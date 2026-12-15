@@ -8,6 +8,11 @@
 //! only on exit 0) and the floor `cred/state.json` keeps after it are the
 //! vectors'; the steps before any read (pairing, verification, the device
 //! list, the cred agent) give their own exit codes.
+//!
+//! The stand-in is compiled out of release builds (a release build has no
+//! Station API to call yet: exit 1, `API_PENDING`), so every test that needs
+//! it is ignored there and run in a debug build (CI's "Run the debug-hook
+//! tests" step); the release builds' own answer is tested in both.
 #![cfg(unix)]
 mod support;
 
@@ -36,6 +41,10 @@ fn value_of<'a>(case: &'a Value, scope: &str) -> &'a str {
 /// code, the value on stdout alone, a reason on stderr otherwise, and a
 /// value fetched only for the one returned.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn the_vectors_cred_get_cases_through_the_binary() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
@@ -85,6 +94,10 @@ fn the_vectors_cred_get_cases_through_the_binary() {
 /// The current repository's `origin` names the project (no `--project`),
 /// in any spelling of the remote; outside a repository only global is read.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn the_current_repository_names_the_project() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
@@ -173,6 +186,10 @@ fn the_current_repository_names_the_project() {
 /// The vectors' 13 whole reads through the binary: the floor each starts
 /// from in `cred/state.json`, the exit code and the floor after.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn the_vectors_whole_reads_through_the_binary() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
@@ -217,6 +234,10 @@ fn the_vectors_whole_reads_through_the_binary() {
 /// `atem cred list`: names, scopes and versions, never a value, and no
 /// value fetched.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn a_listing_shows_names_never_values() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
@@ -294,6 +315,10 @@ fn get(sandbox: &Sandbox, doc: Option<&Value>) -> Ran {
 /// Station unreachable, or no Station API at all, exit 1; a name outside
 /// the name rule exit 1.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn the_steps_before_a_read_give_their_exit_codes() {
     let sandbox = Sandbox::new();
     let v = scenario::vectors();
@@ -370,6 +395,10 @@ fn the_steps_before_a_read_give_their_exit_codes() {
 /// runtime`, on its Astation link); one that doesn't complete (here: no
 /// Astation answers) is exit 4, with the unlock's reason.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn a_terminal_asks_for_the_unlock() {
     let sandbox = Sandbox::new();
     support::profile::write_pairing(&sandbox.config(), cs::ASTATION, 1);
@@ -409,6 +438,10 @@ fn a_terminal_asks_for_the_unlock() {
 /// A value goes out exactly: a multi-line one (a PEM key) byte for byte on
 /// a pipe, a newline after it only on a terminal.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn a_value_goes_out_exactly() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
@@ -456,6 +489,10 @@ fn a_value_goes_out_exactly() {
 /// An unlocked cred agent of a build before the credential ops (no
 /// `"creds": 1`) is exit 1 with what to do, never exit 4.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn an_older_agent_is_exit_1() {
     use std::io::{BufRead, BufReader, Write};
     let sandbox = Sandbox::new();
@@ -518,6 +555,10 @@ fn no_unlock_is_asked_when_nothing_can_be_fetched() {
 /// runtime refuses it: the caller has an agent of its in its process
 /// ancestry. Exit 4, nothing unlocked.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
 fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
     let sandbox = Sandbox::new();
     support::profile::write_pairing(&sandbox.config(), cs::ASTATION, 1);
@@ -560,4 +601,55 @@ fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
     assert_eq!(cs::agent_status(&sandbox)["unlocked"], false);
     frontend.send(b"\x1dx");
     sandbox.track();
+}
+
+/// What every build answers without a Station to fetch from, and a release
+/// build always (its stand-in compiled out, `ATEM_TEST_CRED_STATION` read
+/// by nothing): `get` and `list` stop at the fetch with exit 1, naming the
+/// API they wait for, after the local checks and before the agent's (a
+/// locked agent is never asked to unlock), with nothing on stdout.
+#[test]
+fn without_a_station_api_a_read_is_exit_1() {
+    let sandbox = Sandbox::new();
+    let _agent = ready_host(&sandbox);
+    let v = scenario::vectors();
+    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let mut runs = vec![
+        run(
+            &sandbox,
+            &["cred", "get", "OPENAI_API_KEY"],
+            &sandbox.home,
+            None,
+        )
+        .0,
+        run(&sandbox, &["cred", "list"], &sandbox.home, None).0,
+    ];
+    if !cfg!(debug_assertions) {
+        // Release: the stand-in's variable changes nothing.
+        runs.push(
+            run(
+                &sandbox,
+                &["cred", "get", "OPENAI_API_KEY"],
+                &sandbox.home,
+                Some(&doc),
+            )
+            .0,
+        );
+    }
+    for ran in runs {
+        assert_eq!(ran.code, 1, "{ran:?}");
+        assert_eq!(ran.stdout, "", "{ran:?}");
+        assert!(ran.stderr.contains("/api/cred/v1"), "{ran:?}");
+        assert!(!ran.stderr.contains("unlock"), "{ran:?}");
+    }
+    // The local checks still come first: no pairing is exit 5.
+    let unpaired = Sandbox::new();
+    let ran = run(
+        &unpaired,
+        &["cred", "get", "OPENAI_API_KEY"],
+        &unpaired.home,
+        None,
+    )
+    .0;
+    assert_eq!(ran.code, 5, "{ran:?}");
 }
