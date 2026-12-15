@@ -154,8 +154,9 @@ atem cred get OPENAI_API_KEY --global        # global only
 atem cred list [--all]                       # names, scopes and versions, never values
 ```
 
-`atem cred get` prints the value alone on stdout; its exit code says what
-happened: 0 found, 2 not found, 3 this device has no grant for a scope it
+`atem cred get` prints the value alone on stdout (exactly: a newline
+follows it only on a terminal, so `> file` gets its very bytes); its exit
+code says what happened: 0 found, 2 not found, 3 this device has no grant for a scope it
 reaches (it never falls back to global then), 4 the keys are locked (from a
 terminal outside an agent session it asks for the unlock first), 5 the host
 isn't paired, verified or has no usable device list, 6 an integrity failure,

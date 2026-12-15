@@ -2028,8 +2028,11 @@ device-list head:
 - a grant whose signer fails either way is ignored, as any grant that
   doesn't verify.
 
-**Floors** (#236 question 1, review I1). `cred/state.json` keeps, per
-account, one floor: `(counter, hash or none)`, starting at `(0, none)`.
+**Floors** (#236 question 1, review I1). A host keeps, per account, one
+floor: `(counter, hash or none)`, starting at `(0, none)`, in
+`cred/cred_floors.json` (a file of its own beside `cred/state.json`, under
+its lock, written atomically, so an older atem that rewrites `state.json`
+can't drop it; Atem's reading after the read path's security review).
 - A grant's `dir_counter` above the floor's counter raises the counter to
   it and clears the hash; one at or below it changes nothing.
 - A directory below the floor's counter is refused. One at the floor's
@@ -2058,7 +2061,7 @@ account, one floor: `(counter, hash or none)`, starting at `(0, none)`.
 - What remains: a rogue or broken manager can still sign a valid counter at
   or near 2^62 and jam the hosts that accept it, since nothing above it
   can follow. With no local reset, recovering such a host means editing
-  its floor in `cred/state.json` by hand (and removing that manager from
+  its floor in `cred/cred_floors.json` by hand (and removing that manager from
   the device list).
 - What stays (withholding): the relay can withhold anything newer, but
   can't serve anything older than a host's floor. A global fallback stays
@@ -2093,14 +2096,20 @@ text above leaves a case open, for Astation's confirmation):
 - **No directory on the Station** (an account that never had credentials):
   exit 3, "this device has no credentials grant yet" (the launch mode's
   `cred_no_grant`, `no_index_grant`), the grants' `dir_counter`s still
-  raising the floor.
+  raising the floor; but when a verified grant of the read (its
+  `dir_counter` is at least 1) or this host's floor shows a directory
+  existed, the Station is withholding it: exit 1.
 - **The directory fetched again** (a manifest above its pin) is checked
   against the floor and recorded as the first one, and the read goes on
   with it under this read's original grants, as the core's `check_read`
-  does: its index grant at the new `index_kid` (exit 3), the scope's grant
-  at the new pin (exit 3), the manifests asked before dropped and asked
-  again for the scopes that follow. A directory that doesn't come the
-  second time is exit 1.
+  does: the scope's grant at the new pin (exit 3), the manifests asked
+  before dropped and asked again for the scopes that follow. When it names
+  another `index_kid` (an index-key rotation landed between the two
+  requests), this read's index grant at the new kid computes every
+  `scope_hmac` and `name_hmac` again and every scope of the order is
+  decided again under the new directory; a read whose grants hold no index
+  grant at the new kid stops with exit 1 (a read again clears it), never a
+  fallback. A directory that doesn't come the second time is exit 1.
 - **The cred agent judges every grant itself**, against the committed
   device list for its own device (the shared core opens a key only from a
   `VerifiedGrant`), besides the caller's check; a key it opened is kept by
@@ -2125,9 +2134,20 @@ text above leaves a case open, for Astation's confirmation):
   granted stops the listing (exit 3, no fallback shown). `--all` lists every
   scope in the directory, naming those this host can, and marks one not
   granted instead of stopping.
-- **The value** goes to stdout followed by a newline; every message to
-  stderr. A usage error that clap itself catches exits 2, as clap does,
-  told apart from "not found" by its stderr ("Commands").
+- **The value** goes to stdout exactly, a newline after it only when
+  stdout is a terminal (so `> file` and a pipe get its very bytes); every
+  message to stderr. A usage error that clap itself catches exits 2, as
+  clap does, told apart from "not found" by its stderr ("Commands").
+- **The Station's words** (a refusal's code and detail, a parser's words
+  about an answer) reach stderr only plain: control, format and line or
+  paragraph separator characters dropped, each Station text cut at 256
+  bytes.
+- **The Station before the unlock:** `get` makes its Station client first;
+  one that can't fetch (no Station API yet) is exit 1 at once, and no
+  unlock is asked for a read that can't succeed.
+- **A local bound:** a read computes at most 1,024 scopes at once (the
+  cred agent's bound); `atem cred list --all` on a host that can name more
+  projects is exit 1, saying so, never an integrity failure.
 - **The agent's build:** `atem cred get|list` never start a cred agent;
   they check a running one against this build per connection as every
   command that may start one does (a locked agent of another build is
@@ -2150,10 +2170,13 @@ checked by its tests.
 **Paths and auth.** On the host's relay base, as `/api/vault` and
 `/api/memory`: `GET /api/cred/v1/device?id=<instance_id>` and `POST
 /api/cred/v1/read?id=<instance_id>`, each with `Authorization: session
-<session_id>` (the pairing's session). The Station maps the session to the
-host's device (its `atem_device_id`, the grants' `device_id`) and its
-account; a body names no device or account. JSON bodies (`Content-Type:
-application/json`), UTF-8, each with `"v": 1`.
+<session_id>` (the pairing's session). The session is bound to the host's
+`atem_device_id` (the grants' `device_id`) and its account when it is
+granted; the Station serves only that device's grants and attributes
+every value fetch in its log to it, and `?id=` must name the same host as
+that binding (otherwise 403 `forbidden`: the fetch log's attribution
+depends on it). A body names no device or account. JSON bodies
+(`Content-Type: application/json`), UTF-8, each with `"v": 1`.
 
 **Encodings.** A statement is the core's `Signed` as `SignedWire`
 (`{"statement", "signature"}`: base64 of its exact bytes and of `r ‖ s`); a
@@ -2165,8 +2188,10 @@ statement through byte for byte (the host hashes and verifies what it
 receives).
 
 **`GET device`.** 200 with the account's newest directory the Station holds
-and every credential grant it holds for this device (index and scope
-grants, any kid; at most 2,048):
+and this device's credential grants at the current kids only: the index
+grant at the directory's `index_kid` and each scope grant at the kid the
+directory pins for its scope (a grant at an older kid is never served; at
+most 2,048):
 
 ```json
 {
@@ -2249,7 +2274,10 @@ credentials grant yet". Never a 404 for it.
 The Station serves a manifest, and a scope's rows, only for a scope this
 device is granted at the kid the current directory pins (#236, taken by
 Astation), and a row only for a name the scope's current manifest lists,
-at that manifest's version. **What it doesn't serve it leaves out of a
+at that manifest's version. **It never serves a manifest older than the
+one the directory it last served this session pins** (a lagging replica
+answers neither: a `POST read` reads the state of that directory or a
+newer one). **What it doesn't serve it leaves out of a
 200** (`{"v": 1}` when nothing): a scope not in the directory, not granted
 at its current kid, or unknown; a name not listed. Never an error for one
 missing item, so one scope can't fail a batch, and the host's own rules
@@ -2259,6 +2287,10 @@ fallback). The host labels nothing it didn't ask for and checks each
 statement's own fields against what it asked.
 
 **Refusals**, each with the body `{"error": "<code>", "detail"?: "<words>"}`:
+`error` is one of the fixed codes below (`[a-z_]`, at most 64 bytes);
+`detail` is plain words (printable, no control or format characters, at
+most 256 bytes). A host strips whatever else a Station sends there and
+cuts each at its bound before it reaches a terminal.
 
 ```json
 {"error": "invalid_request", "detail": "1 to 64 hmacs a request"}
@@ -2279,7 +2311,10 @@ A host takes any answer but 200 as the Station refusing: exit 1
 retries nothing on its own.
 
 **Bounds.** A request body at most 256 KiB; a response body at most 16
-MiB (a host refuses a larger one unread: exit 1); a statement at most 256
+MiB: a host caps it while it reads it, never after (a `Content-Length`
+above it refused before any byte, a body without one refused once it
+passes the bound, the rest left unread: exit 1; `wire::read_response`,
+`wire::read_capped`); a statement at most 256
 KiB, as the core refuses one before decoding its fields (a full directory
 is about 105 KB, a full manifest about 94 KB); at most 64 scopes a
 manifest-only read (a host with more asks in several), 1,024 names a
@@ -2294,7 +2329,10 @@ serves a value outside the `value` form.
 **Readers.** The host ignores a response field it doesn't know (only
 signed data decides), and refuses a body without `"v": 1`. The Station
 refuses a request field it doesn't know (400), so a host never sends one
-it would ignore.
+it would ignore. **The host follows no redirect:** its client is built
+with redirects off (`wire::http_client`) and its reader takes any 3xx as
+the Station refusing (exit 1), so a session token is never sent to
+another origin.
 
 ### Commands
 
@@ -2315,6 +2353,10 @@ atem cred lock        # wipe keys from agent memory now and stop the agent
 atem cred add <name> [--global]
                       # optional: opens the add dialog on the Mac; value typed there
 ```
+
+The value goes to stdout exactly as stored; a newline follows it only
+when stdout is a terminal, so `atem cred get NAME > file` and a pipe get
+its very bytes (a PEM key's own final newline included).
 
 A usage error also exits 2: clap's own (an unknown flag, a missing name,
 `--project` with `--global`), told apart from "not found" by its stderr,
@@ -2777,14 +2819,16 @@ Android; owner decision 2026-12-13):**
   second copy that must never decide anything. Each cred-agent op carries
   the grant it uses.
 - `cred/state.json`: pinned Astation keys and generation (and a pending
-  replacement, if any), the account epoch floor, the credentials floor per
-  account (`(counter, hash or none)`: "Floors"; #236 question 1, review
-  I1), highest `blob_version` seen, the current unlock ticket, the
+  replacement, if any), the account epoch floor, highest `blob_version` seen, the current unlock ticket, the
   latest signed account state, scope directory and revocation list, the
   home Astation that holds the storage key, the last storage kid it is
   known to hold, and every storage kid the device abandoned. Every
   read-modify-write of it holds an `flock` on `cred/state.lock`, so the cred
   agent and other atem commands never drop each other's changes.
+- `cred/cred_floors.json`: the credentials floor per account (`(counter,
+  hash or none)`: "Floors"; #236 question 1, review I1), beside
+  `state.json` and under its lock, written atomically, only ever raised; a
+  file no older build touches.
 - `agent.log`; the agent socket (`$XDG_RUNTIME_DIR/atem/cred-agent.sock`
   when set, else `agent.sock` here) and its `<socket>.lock`; `agent.lock`,
   which the one agent serving these key files holds (`flock`) for its life,
@@ -2795,12 +2839,12 @@ Android; owner decision 2026-12-13):**
 - Credential values: never cached on disk. `knowledge.db` holds plain memory
   and keeps refusing credentials. A session in the `credentials` launch mode
   holds its one credential in its worker's memory only.
-- Built: the credentials floor in `cred/state.json` (`cred_floors`, per
-  data account, `TrustStore::advance_cred_floor`; a rewrite keeps every
-  top-level field it doesn't know, so a later build's fields survive it,
-  while builds released before that drop them, a downgrade lowering the
-  floor to `(0, none)` until the next grant raises it); index subkeys and scope
-  keys in the agent (`src/memory/cred_keys.rs`). **Not implemented:** in
+- Built: the credentials floor in `cred/cred_floors.json`
+  (`creds::floors`); a rewrite of `cred/state.json` keeps every top-level
+  field it doesn't know, so a later build's fields survive it (builds
+  released before that drop them); index subkeys and scope keys in the
+  agent (`src/memory/cred_keys.rs`, each boxed, its maps allocated for
+  their bound up front). **Not implemented:** in
   `cred/state.json`, `blob_version`, unlock ticket and revocation list
   (build steps 3 and 7).
   Granted `K`s go into `device_keys.sealed`.
