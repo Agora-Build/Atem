@@ -614,6 +614,9 @@ depends on:
 A delegated task gets an attempt (I.6.4) when all of these hold, in one host-work transaction:
 
 1. It is `queued`, no earlier task of its session holds it, and its deadline hasn't passed (I.6.5 for the clock).
+   **Changed (owner decision 2026-12-15, for Astation's agreement):** a rollback task (`work_interrupt` with
+   `rollback`, host-work-v1 §11.2, task-delete.md) is looked at right after the tasks in flight, ahead of the tasks
+   queued before it, so it runs next on its session, after the turn it follows.
 2. Its sender has no `revoke` record, isn't removed from the device list, isn't held, and no device-list update is
    deferred on this host. **Changed to match Atem's spec:** the source says "isn't named in a deferred device-list
    entry"; the host can't tell whom a deferred entry names, so the deferred-entry rule below replaces it. **Changed

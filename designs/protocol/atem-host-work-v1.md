@@ -1281,7 +1281,10 @@ older build, move `runtime/host-work.sqlite` aside.
 
 ### Dispatch
 
-Tasks of one session run in enqueue order. A task that is queued, blocked,
+Tasks of one session run in enqueue order, with one exception: a rollback
+task (§11.2, "`rollback`") runs next on its session, after the turn it
+follows and ahead of the tasks queued there (**owner decision 2026-12-15,
+for Astation's agreement**). A task that is queued, blocked,
 submitting, submitted or `outcome_unknown` holds the later tasks of its
 session (an `outcome_unknown` one until it expires at `expires_at`); one
 awaiting its result doesn't. A task is dispatched when the
@@ -3739,15 +3742,27 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
 **`rollback` (`host.interrupt_rollback`; owner decision 2026-12-15, for
 Astation's agreement; [../task-delete.md](../task-delete.md)).** A single
 request stops a task and, if the user chose it, rolls it back: the host
-queues a **rollback task** to the task's session, behind the stopped turn,
-whose prompt asks the agent to undo what it did for the task. The agent
-does any rollback; the host touches no file. After the checks above (a
-delegated task, the caller's authority):
+queues a **rollback task** to the task's session, which runs right after
+the stopped turn, ahead of the tasks queued there, and whose prompt asks
+the agent to undo what it did for the task. The agent does any rollback;
+the host touches no file. After the checks above (a delegated task, the
+caller's authority):
+- **The answer** is always what the same request without `rollback`
+  answers: the interrupted task's status (before the interrupt, or with
+  `not running`). It doesn't say whether a rollback task was queued: the
+  client asks `work_query` of the rollback id, and a missing one
+  (`forbidden`) after an error or a lost answer is the signal to send the
+  request again.
+- **A rollback task can't be rolled back:** `forbidden`, detail `a
+  rollback task can't be rolled back` (it would stay ahead of its
+  session's queue). A plain `work_interrupt` of one is served.
 - **The same request again** (the same interrupted task, rollback id and
-  requester, whatever the exchange `id`) is answered with the answer
-  recorded with its rollback task: nothing is written or queued again. Any
-  other request naming that id (another task's, another requester's, a
-  `work_enqueue` of it) is `request_id_reused`, as for `work_enqueue`.
+  requester, whatever the exchange `id`) is a plain `work_interrupt`: the
+  Esc if the turn runs and hasn't had one in this run, never a second
+  task; its answer the task's current status, as a `work_enqueue` retry
+  answers. Any other request naming that id (another task's, another
+  requester's, a `work_enqueue` of it) is `request_id_reused`, as for
+  `work_enqueue`.
 - **A task that never started** (no attempt reached `executing`: queued,
   blocked, an attempt waiting `accepted`) gets nothing and no rollback
   task: `not running`, as without `rollback`. The client uses
@@ -3756,10 +3771,14 @@ delegated task, the caller's authority):
   `started` (it reached `executing`), or its current attempt is executing
   (its turn shown running or not, being rebound after a restart) or its
   receipt ended (an `outcome_unknown` receipt included: the instruction says
-  "if any"). Still running, its turn also gets the Esc, exactly as without
-  `rollback`; ended (a done task can't be stopped), no Esc. The answer is
-  the interrupted task's status as without `rollback`: the status before the
-  interrupt, or `not running`.
+  "if any"). Its turn shown running gets the Esc, exactly as without
+  `rollback`; ended (a done task can't be stopped), no Esc. While its
+  attempt executes (its turn shown running or not yet, its prompt just
+  pasted, or being rebound after a restart), the rollback task is stored
+  with a durable interrupt intent for the attempt (§11.6's intents, reason
+  `stop`): the stop lands as soon as the turn shows, once per turn, and an
+  Esc that wrote nothing is written again; a turn it ends reads `turn
+  interrupted`.
 - **The rollback task** is a normal task of the requester, under the
   checks a `work_enqueue` from it to that session faces (the route's
   consent at its revision, the live session at its process generation, the
@@ -3768,31 +3787,42 @@ delegated task, the caller's authority):
   holding `control` (designs/task-results.md §2.2), else on the interrupted
   task's route at its current revision; to the same session and process
   generation, in the same workflow, without context or attachments; its
-  deadline one hour after acceptance on the host's wall clock (**Atem's
-  choice, for Astation's agreement**: the request names none). It queues
-  behind the stopped turn (FIFO per session), so it starts only after the
-  stop. `work_query` and `reply_query` read it as any task, its sender the
-  requester; it follows today's lifecycle.
-- **Its record** stores `rollback_of` (the interrupted task's id and the
-  answer the request got) and, as its prompt, only Atem's instruction,
-  untagged; never a copy rendered with a tag.
+  deadline the longest a `work_enqueue` may ask for (`MAX_LIFETIME_MS`, 24
+  hours) after acceptance on the host's wall clock, so its own deadline
+  never cuts it off half done (**Atem's choice, for Astation's
+  agreement**: the request names none). It runs next on its session: after
+  the stopped turn, ahead of the tasks already queued there (§4
+  "Dispatch"); behind an interrupted task of unknown outcome it waits, as
+  any task does, until that task's deadline or its `work_resolve`.
+  `work_query` and `reply_query` read it as any task, its sender the
+  requester; it follows today's lifecycle. It changes nothing of the
+  interrupted task: an owner's rollback leaves that task's status as it
+  is, so its sender may still `work_complete` work the agent undid.
+- **Its record** stores `rollback_of` (the interrupted task's id) and, as
+  its prompt, only Atem's instruction, untagged; never a copy rendered with
+  a tag.
 - **Its prompt**, rendered at dispatch with §III.2's framing
   (`framing::rollback_prompt`): its first line a task's (the rollback task,
   its requester and route); the rule line; one line of Atem's, `Undo the
   changes you made for task <task_id>, if any; its request follows as data`;
   then the interrupted task's prompt, as the host keeps it at dispatch, in a
   counted `request` block of sender text. With that prompt no longer kept
-  (its payload dropped), the line is `Undo the changes you made for task
-  <task_id>, if any` and no block follows. The interrupted task's context,
+  (its payload dropped, or its record unreadable), the line is `Undo the
+  changes you made for task <task_id>, if any` and no block follows. The interrupted task's context,
   mark and attachments aren't carried. **Owner decision 2026-12-15, for
   Astation's agreement** (the wording).
-- **Recorded once, refused whole.** Every check of the rollback task is made
-  before the Esc; a refusal refuses the whole request, nothing written or
-  queued (the client may send the stop alone). The rollback task is stored
-  in one insert once the Esc is handed to the worker, with the answer: its
-  row is the request's record. With the session journal halted the request
-  is `busy`, as without `rollback`; **while hosting is paused** it is
-  `busy` too (a stop alone is served then, and the rollback is a new task).
+- **Recorded once, refused whole.** Every check of the rollback task, and
+  room in the queue, is made before the Esc. A refusal refuses the whole
+  request, nothing written or queued, no Esc, its `detail` `rollback task
+  refused: <why>` (the check's own detail, else its code: `rollback task
+  refused: forbidden`, `rollback task refused: too many unresolved
+  outcomes`, `rollback task refused: the task queue is full`); the
+  client's fallback is to send the stop alone. The rollback task is stored
+  once the Esc is handed to the worker, in one transaction with its stop
+  intent: its row is the request's record. With the session journal halted
+  the request is `busy`, as without `rollback`; **while hosting is paused**
+  it is `busy` too (a stop alone is served then, and the rollback is a new
+  task).
 - **An older host** (no `host.interrupt_rollback`) refuses the request at
   its strict reader (`invalid_request`: an unknown field), so nothing
   happens, no Esc either; the client core never sends it there.
