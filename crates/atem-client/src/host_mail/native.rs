@@ -407,16 +407,11 @@ pub fn native_seal_info(fields: &NativeFields) -> Vec<u8> {
 }
 
 /// An `interrupt`'s rollback (owner decision 2026-12-15, for Astation's
-/// agreement): after the turn is stopped, the host queues a rollback task
-/// of this id to the same session, behind the stopped turn; the agent does
-/// the undo. `task_id` is a fresh UUID v4, never the interrupted task's.
-/// The channel's `work_interrupt {task_id, rollback?: {task_id}}` carries
-/// the same.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeRollback {
-    pub task_id: String,
-}
+/// agreement): the channel's `work_interrupt` rollback, the same type, so
+/// the two never drift. After the turn is stopped, the host queues a
+/// rollback task of this id to the same session, behind the stopped turn;
+/// the agent does the undo.
+pub use crate::session::host_work::Rollback as NativeRollback;
 
 /// What a native envelope seals (§1.5): strict I-JSON with no `null`, as
 /// `jcs`.
@@ -494,10 +489,7 @@ impl NativePlain {
             }
             NativePlain::Cancel { task_id } => is_uuid_v4(task_id),
             NativePlain::Interrupt { task_id, rollback } => {
-                is_uuid_v4(task_id)
-                    && rollback
-                        .as_ref()
-                        .is_none_or(|r| is_uuid_v4(&r.task_id) && r.task_id != *task_id)
+                is_uuid_v4(task_id) && rollback.as_ref().is_none_or(|r| r.valid_for(task_id))
             }
             NativePlain::Complete { task_id, result } => is_uuid_v4(task_id) && result.valid(),
         };

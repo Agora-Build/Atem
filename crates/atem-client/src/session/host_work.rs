@@ -570,6 +570,15 @@ pub struct Rollback {
     pub task_id: String,
 }
 
+impl Rollback {
+    /// Whether it may roll back `interrupted`: its id a UUID v4 that isn't
+    /// the interrupted task's. The channel's reader and the native
+    /// envelope's both ask this.
+    pub fn valid_for(&self, interrupted: &str) -> bool {
+        is_uuid_v4(&self.task_id) && self.task_id != interrupted
+    }
+}
+
 /// How `work_resolve` settles an `outcome_unknown` task: `failed`, with the
 /// detail the task then shows, or `done`, which makes it `completed` with
 /// the result snapshot (`host.delegated`, I.4.6).
@@ -871,9 +880,7 @@ impl Request {
                     task_id, rollback, ..
                 } => {
                     is_owner_task_id(task_id)
-                        && rollback
-                            .as_ref()
-                            .is_none_or(|r| is_uuid_v4(&r.task_id) && r.task_id != *task_id)
+                        && rollback.as_ref().is_none_or(|r| r.valid_for(task_id))
                 }
                 Self::Cancel { task_id, .. } => is_uuid_v4(task_id),
                 Self::WorkResolve {
