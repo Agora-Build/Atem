@@ -149,13 +149,15 @@ const TABLES: &str = "
 /// outside the `native_mailbox_` prefix as host senders' `mail_stops` is
 /// outside `mailbox_`): natives' early stops (designs/offline-tasks.md
 /// §3.5), each its sender's device, its own object id, the task it names,
-/// its kind and plaintext, its object's expiry and the head it was signed
-/// at.
+/// its kind, its object's expiry and the head it was signed at. No
+/// plaintext: applying one reads nothing more (a `cancel` cancels its
+/// task; an `interrupt` or a `complete` finds a task just admitted neither
+/// running nor awaiting its result, so an early `complete`'s result is
+/// never used and isn't kept; row 6 review, M2).
 const ADMISSION: &str = "
     CREATE TABLE IF NOT EXISTS native_stops (
         device_id TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
-        kind TEXT NOT NULL, plain BLOB NOT NULL, expires_at INTEGER NOT NULL,
-        signed_seq INTEGER NOT NULL,
+        kind TEXT NOT NULL, expires_at INTEGER NOT NULL, signed_seq INTEGER NOT NULL,
         PRIMARY KEY(device_id, object_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS native_stops_task ON native_stops(device_id, task_id);
     CREATE INDEX IF NOT EXISTS native_stops_expiry ON native_stops(expires_at);";
@@ -601,17 +603,11 @@ pub fn refusal_of(db: &Connection, evidence: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// `row`, a stop (`plain`, of kind `kind`) of `task_id` opened before its
-/// task, kept as an early stop until its object's expiry, bound to its
-/// sender; false when its sender has [`MAX_EARLY_STOPS`] already (it stays
-/// in the inbox).
-pub fn keep_stop(
-    tx: &Transaction,
-    row: &NativeRow,
-    task_id: &str,
-    kind: &str,
-    plain: &[u8],
-) -> Result<bool> {
+/// `row`, a stop of kind `kind` of `task_id` opened before its task, kept
+/// as an early stop until its object's expiry, bound to its sender (no
+/// plaintext: nothing applying it reads one); false when its sender has
+/// [`MAX_EARLY_STOPS`] already (it stays in the inbox).
+pub fn keep_stop(tx: &Transaction, row: &NativeRow, task_id: &str, kind: &str) -> Result<bool> {
     let kept: u64 = tx.query_row(
         "SELECT count(*) FROM native_stops WHERE device_id=?1",
         [&row.device_id],
@@ -621,19 +617,29 @@ pub fn keep_stop(
         return Ok(false);
     }
     tx.execute(
-        "INSERT OR IGNORE INTO native_stops(device_id, object_id, task_id, kind, plain,
-            expires_at, signed_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT OR IGNORE INTO native_stops(device_id, object_id, task_id, kind,
+            expires_at, signed_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             row.device_id,
             row.object_id,
             task_id,
             kind,
-            plain,
             row.expires_at,
             row.signed_seq
         ],
     )?;
     Ok(true)
+}
+
+/// Whether native `device_id` has [`MAX_EARLY_STOPS`] kept: a held stop of
+/// its still finds no room (read only, no transaction).
+pub fn stops_full(db: &Connection, device_id: &str) -> Result<bool> {
+    let kept: u64 = db.query_row(
+        "SELECT count(*) FROM native_stops WHERE device_id=?1",
+        [device_id],
+        |r| r.get(0),
+    )?;
+    Ok(kept >= MAX_EARLY_STOPS)
 }
 
 /// An early stop taken by its task's admission ([`take_stops`]).

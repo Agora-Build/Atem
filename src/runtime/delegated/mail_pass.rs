@@ -677,7 +677,10 @@ impl HostBridge {
             // tasks.md §3.5).
             MailboxKind::Native => mailbox_store::prune_in(store, kind, now_ms)
                 .and_then(|_| native_mail_store::prune_stops(&store.db, now_ms))
-                .map(drop),
+                .map(|pruned| {
+                    // A place freed: a held stop is decided again.
+                    self.work.native_held_due |= pruned > 0;
+                }),
         };
         if let Err(error) = pruned {
             log_limited(&UNPRUNED[slot(kind)], || {

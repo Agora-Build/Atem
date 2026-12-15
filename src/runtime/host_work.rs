@@ -2817,7 +2817,10 @@ impl Store {
     /// native mailbox (each one a claimed object of a native holding
     /// `control`), and it closes as any settled record does, a day past its
     /// deadline. A record of its id there already is `request_id_reused`
-    /// (the caller deduplicated first).
+    /// (the caller deduplicated first). A refused task's closed record keeps
+    /// only its ids and deadline: its target's `session_id` and
+    /// `process_gen` are empty, which code walking records' targets must
+    /// allow for.
     pub fn insert_closed(&self, record: &WorkRecord) -> Result<()> {
         if !matches!(record.status.state, WorkState::Failed | WorkState::Expired) {
             bail!("a closed record is failed or expired");

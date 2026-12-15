@@ -11,10 +11,15 @@
 //!   host work's 100 ms cadence. Each inbox row is decided in its own
 //!   `BEGIN IMMEDIATE` transaction of the host-work store, with its removal,
 //!   at most 128 a pass. A row that can't be decided now (a fault, never a
-//!   refusal) stays and is tried again; one still failing after
+//!   verdict) stays and is tried again; one still failing after
 //!   [`MAX_ADMIT_FAILURES`] tries in a row and [`SETTLE_AFTER_MS`] since its
 //!   first failure is settled (refused `busy`, removed, a runtime.log line),
-//!   as host senders' rows are. While hosting is paused the rows wait.
+//!   as host senders' rows are. A fault inside a reused rule is no verdict
+//!   either (row 6 review, M1): a store that can't be read, a caller rule
+//!   not decidable yet, a list not serving, a rollback task's session whose
+//!   project isn't read yet (`PlanRefused::transient`). While hosting is
+//!   paused the rows wait. A held row is decided again only when something
+//!   it waits on changed or every [`HELD_EVERY_MS`] (M4).
 //! - **A `task`**, in `work_enqueue`'s order (§3.3), on the committed
 //!   device list and the delegated clock's `D`:
 //!   1. **Duplicate:** a record of its `task_id` with the same principal and
@@ -48,20 +53,27 @@
 //!   row becomes `not admitted: <reason>` after the same dedup (by a digest
 //!   of what the row holds) and the standing.
 //! - **Stops** (§3.5), each the sender's own delegated task's, after its
-//!   standing (else a refusal row): a `cancel` by `work_cancel`'s delegated
+//!   standing (else a refusal row), an `outcome_unknown` task reconciled
+//!   first as the channel's ops do: a `cancel` by `work_cancel`'s delegated
 //!   rule (an attempt that hasn't started gets the durable cancel mark,
-//!   `WorkRecord::cancel_id`, and its withdrawal after the commit, as a
-//!   host sender's cancel does); a `complete` by `work_complete`'s; an
+//!   `WorkRecord::cancel_id`, and its withdrawal after the commit) and a
+//!   `complete` by `work_complete`'s, both through the rule host senders'
+//!   admission uses (`mailbox_cancel`, `mailbox_complete`); an
 //!   `interrupt` by `work_interrupt`'s own checks and effects
 //!   (`HostBridge::interrupt_plan`, `store_rollback`, `interrupt_now`),
 //!   its `rollback` included: the rollback task and its durable stop are
 //!   stored with the row's removal, and the Esc of a turn shown running
 //!   goes once that commits; a rollback part refused refuses the whole
-//!   stop. A stop of another principal's task, or of a task outside the
-//!   delegated lifecycle, changes nothing. A stop's answer goes nowhere:
-//!   the task's state shows it.
-//! - **Early stops:** a stop whose task isn't here yet is kept (`native_stops`),
-//!   bound to its sender, until its object's expiry, at most 32 per sender
+//!   stop. A plain `interrupt` is at most once: its Esc goes after the
+//!   commit, never twice (a second Esc could read as Claude Code's rewind);
+//!   the reports of earlier Escs are read before the row is decided, and
+//!   while the session journal is halted one of a running turn waits,
+//!   uncounted, for the restart (M3). A stop of another principal's task,
+//!   or of a task outside the delegated lifecycle, changes nothing. A
+//!   stop's answer goes nowhere: the task's state shows it.
+//! - **Early stops:** a stop whose task isn't here yet is kept (`native_stops`:
+//!   its kind, expiry and signed head, no plaintext, M2), bound to its
+//!   sender, until its object's expiry, at most 32 per sender
 //!   (a 33rd stays in the inbox, held). The task's admission takes them in
 //!   its own transaction, and so does a channel `work_enqueue` of that
 //!   `task_id` by the same native ([`HostBridge::store_enqueued_task`]):
@@ -69,10 +81,12 @@
 //!   signed at, unexpired) cancels the task; an `interrupt` or a `complete`
 //!   finds a task just admitted neither running nor awaiting its result,
 //!   so it changes nothing.
-use super::delegated_admit_pass::{MAX_ADMIT_FAILURES, SETTLE_AFTER_MS};
+use super::delegated_admit_pass::{Completion, MAX_ADMIT_FAILURES, SETTLE_AFTER_MS};
 use super::delegated_interrupts::{Interrupt, InterruptPlan};
 use super::*;
+use crate::runtime::delegated::authority::Refused;
 use crate::runtime::delegated::effects::Followup;
+use crate::runtime::delegated::intents::AttemptNow;
 use crate::runtime::delegated::mailbox::MailboxKind;
 use crate::runtime::delegated::native_mail_store::{
     self as inbox, ClosedRow, NativeRow, RowObject, kind,
@@ -90,6 +104,13 @@ const REQUEST_ID_REUSED: &str = "request_id_reused";
 
 /// Inbox rows decided per pass, at most (the inbox holds 128).
 const ROWS_PER_PASS: usize = 128;
+
+/// How often held rows (stops waiting for room among their sender's early
+/// stops) are decided again when nothing they wait on changed (row 6
+/// review, M4): a stop taken or pruned, or a task stored, decides them on
+/// the next pass; this cadence catches the rest (the device list moving, an
+/// expiry).
+const HELD_EVERY_MS: u64 = 10_000;
 
 static UNADMITTED: AtomicU64 = AtomicU64::new(0);
 
@@ -124,17 +145,13 @@ enum Decision {
     /// The task admitted (§3.3 step 7), with its sender's authority.
     Task(WorkRecord, Sender),
     /// A stop of a task not here yet: kept as an early stop, or held.
-    Early {
-        task_id: String,
-        kind: &'static str,
-        plain: Vec<u8>,
-    },
-    /// A cancel of the sender's queued or blocked task, no attempt live.
+    Early { task_id: String, kind: &'static str },
+    /// A cancel of the sender's own task (its current authority checked),
+    /// by `work_cancel`'s delegated rule in the row's transaction
+    /// (`mailbox_cancel`, host senders' too).
     Cancel(WorkRecord),
-    /// A cancel of the sender's task whose live attempt hasn't started: the
-    /// durable mark, then its withdrawal after the commit.
-    CancelMark(WorkRecord, String),
-    /// A complete of the sender's task awaiting its result.
+    /// A complete of the sender's own task, by `work_complete`'s rule
+    /// (`mailbox_complete`, host senders' too).
     Complete(WorkRecord, hw::ContextSnapshot),
     /// An interrupt, as `work_interrupt` carries one out, by its sender.
     Interrupt(InterruptPlan, Sender),
@@ -233,17 +250,36 @@ impl HostBridge {
         };
         let mut decided = false;
         let mut failed = Vec::new();
+        // Held rows only when something they wait on may have changed, or
+        // at their own slower cadence (M4).
+        let now = self.clock.now();
+        let held_due = std::mem::take(&mut self.work.native_held_due)
+            || self
+                .work
+                .native_held_at
+                .is_none_or(|at| now.saturating_sub(at) >= HELD_EVERY_MS);
+        if held_due {
+            self.work.native_held_at = Some(now);
+        }
         for row in rows {
             // A receipt-database fault meanwhile pauses hosting until the
             // restart: the rest wait.
             if self.work.error {
                 break;
             }
+            if row.held && !held_due {
+                continue;
+            }
             // A row that can't be decided now stays, holding its sender's
             // starts (fail closed), through a restart too; the rows after
             // it, another native's included, are decided all the same.
             match self.admit_native_row(&row, &at, cx) {
-                Ok(changed) => decided |= changed,
+                Ok(changed) => {
+                    decided |= changed;
+                    // A row taken may have freed or used an early stop's
+                    // place, or stored a task a held stop names.
+                    self.work.native_held_due |= changed && !row.held;
+                }
                 Err(error) => {
                     super::delegated_mail_pass::log_limited(&UNADMITTED, || {
                         format!(
@@ -259,7 +295,6 @@ impl HostBridge {
         // `SETTLE_AFTER_MS` since its first failure on the monotonic clock
         // is settled, so it never holds its sender's starts for good; a
         // count goes once its row no longer fails.
-        let now = self.clock.now();
         let mut counts = std::mem::take(&mut self.work.native_admit_failures);
         for (row, error) in failed {
             let (tries, first) = counts.remove(&row.n).unwrap_or((0, now));
@@ -318,6 +353,14 @@ impl HostBridge {
     ) -> anyhow::Result<bool> {
         let decision = self.native_decision(row, at, cx)?;
         if matches!(decision, Decision::Waits) {
+            return Ok(false);
+        }
+        // A held stop that still finds no room: nothing to write (M4).
+        if row.held
+            && matches!(decision, Decision::Early { .. })
+            && let Some(store) = self.work.store.as_ref()
+            && inbox::stops_full(&store.db, &row.device_id)?
+        {
             return Ok(false);
         }
         let after = {
@@ -672,11 +715,7 @@ impl HostBridge {
                 NativePlain::Complete { .. } => kind::COMPLETE,
                 NativePlain::Task { .. } => unreachable!("a task is no stop"),
             };
-            return Ok(Decision::Early {
-                task_id,
-                kind,
-                plain: plain.to_bytes()?.to_vec(),
-            });
+            return Ok(Decision::Early { task_id, kind });
         };
         // Another principal's task, or one outside the delegated lifecycle
         // (a v1 task): nothing.
@@ -687,36 +726,51 @@ impl HostBridge {
         else {
             return Ok(Decision::Nothing);
         };
-        let sender = self.delegated_caller(&a, &task, &adm) == Ok(Caller::Sender);
         Ok(match plain {
-            NativePlain::Cancel { .. } if !sender => Decision::Nothing,
-            // `work_cancel`'s delegated rule, the cancel durable first when
-            // an attempt is live (as a host sender's, review N1).
-            NativePlain::Cancel { .. } => match store.live_attempt(&task_id)? {
-                Some(attempt) if !self.attempt_started(&attempt.attempt_id, &task_id) => {
-                    Decision::CancelMark(task, attempt.attempt_id)
+            NativePlain::Cancel { .. } | NativePlain::Complete { .. } => {
+                // Its sender with current authority (design I.4.5): a rule
+                // that can't be decided now, or a list that doesn't serve,
+                // is a fault, tried again; no other verdict reaches the task
+                // (M1).
+                match self.delegated_caller(&a, &task, &adm) {
+                    Ok(Caller::Sender) => {}
+                    Err(Refused::Unchecked | Refused::ProjectPending | Refused::NoList) => {
+                        anyhow::bail!("its sender's authority can't be decided now")
+                    }
+                    Ok(Caller::Owner) | Err(_) => return Ok(Decision::Nothing),
                 }
-                Some(_) => Decision::Nothing,
-                None if matches!(task.status.state, WorkState::Queued | WorkState::Blocked) => {
-                    Decision::Cancel(task)
+                match plain {
+                    NativePlain::Complete { result, .. } => {
+                        Decision::Complete(task, result.clone())
+                    }
+                    _ => Decision::Cancel(task),
                 }
-                None => Decision::Nothing,
-            },
-            NativePlain::Complete { .. } if !sender => Decision::Nothing,
-            // `work_complete`'s rule.
-            NativePlain::Complete { result, .. } => match task.status.state {
-                WorkState::AwaitingResult => Decision::Complete(task, result.clone()),
-                WorkState::Completed if task.status.result.as_ref() != Some(result) => {
-                    Self::reused(&task_id)
-                }
-                _ => Decision::Nothing,
-            },
+            }
             // `work_interrupt`'s own checks, its rollback's included.
             NativePlain::Interrupt { rollback, .. } => {
+                // The reports of earlier Escs first, as its Esc takes them:
+                // a store fault is found now, never after the row's commit
+                // (M3).
+                if self.take_interrupt_reports().is_err() {
+                    self.work_fail();
+                    anyhow::bail!("the interrupt reports can't be read");
+                }
                 self.keep_task_project(&task);
                 let host = self.work_host();
                 match self.interrupt_plan(&a, &host, task, rollback.as_ref(), at.wall, cx) {
                     Ok(Interrupt::NotRunning(_)) => Decision::Nothing,
+                    // A plain interrupt of a turn that runs, while the
+                    // session journal is halted: its Esc can't go before
+                    // the restart and nothing durable would carry it, so it
+                    // waits (uncounted: a halt ends only with the restart;
+                    // M3). With `rollback`, the stop intent carries it.
+                    Ok(Interrupt::Go(plan))
+                        if plan.rollback.is_none()
+                            && matches!(plan.now, AttemptNow::Running { .. })
+                            && self.host.journal_halted() =>
+                    {
+                        Decision::Waits
+                    }
                     Ok(Interrupt::Go(mut plan)) => {
                         if let Some(adm) = plan
                             .rollback
@@ -727,19 +781,24 @@ impl HostBridge {
                         }
                         Decision::Interrupt(plan, a)
                     }
-                    // Not decidable now (the store, a halted journal):
-                    // tried again.
-                    Err(refused) if refused.code == "busy" && refused.detail.is_none() => {
-                        anyhow::bail!("the interrupt can't be decided now (busy)")
-                    }
+                    // Not decidable now (a store fault, the rule or the list
+                    // not decidable yet, the rollback's session's project
+                    // not read yet): tried again (M1).
+                    Err(refused) if refused.transient => anyhow::bail!(
+                        "the interrupt can't be decided now ({})",
+                        refused.error.code
+                    ),
                     // Refused whole: its rule, or its rollback part.
-                    Err(refused) => Decision::Refused {
-                        reason: refused.code.into(),
-                        why: match &refused.detail {
-                            Some(detail) => format!("{} ({detail})", refused.code),
-                            None => refused.code.into(),
-                        },
-                    },
+                    Err(refused) => {
+                        let error = refused.error;
+                        Decision::Refused {
+                            reason: error.code.into(),
+                            why: match &error.detail {
+                                Some(detail) => format!("{} ({detail})", error.code),
+                                None => error.code.into(),
+                            },
+                        }
+                    }
                 }
             }
             NativePlain::Task { .. } => unreachable!("a task is no stop"),
@@ -781,12 +840,8 @@ impl HostBridge {
                 store.enqueue(&record)?;
                 after.kept = Some((record, a));
             }
-            Decision::Early {
-                task_id,
-                kind,
-                plain,
-            } => {
-                if !inbox::keep_stop(tx, row, &task_id, kind, &plain)? {
+            Decision::Early { task_id, kind } => {
+                if !inbox::keep_stop(tx, row, &task_id, kind)? {
                     // A 33rd: it stays in the inbox, held.
                     if row.held {
                         return Ok(None);
@@ -796,27 +851,18 @@ impl HostBridge {
                 }
             }
             Decision::Cancel(mut task) => {
-                task.status.state = WorkState::Cancelled;
-                task.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
-                store.save_work(&task)?;
-            }
-            Decision::CancelMark(mut task, attempt_id) => {
-                // The start check refuses the attempt from now on, so its
-                // withdrawal, whoever makes it (the followup, the dispatch,
-                // the start's recovery), settles the task `cancelled`.
-                task.cancel_id = Some(row.object_id.clone());
-                store.save_work(&task)?;
-                after.followups.push(Followup::Withdraw {
-                    task_id: task.task.task_id.clone(),
-                    attempt_id,
-                    then: Event::Cancelled,
-                });
+                // Not reached (an attempt that started, a task past
+                // `queued` and `blocked`): nothing.
+                self.mailbox_cancel(store, &mut task, &row.object_id, &mut after.followups)?;
             }
             Decision::Complete(mut task, result) => {
-                task.status.state = WorkState::Completed;
-                task.status.result = Some(result);
-                task.status.detail = crate::runtime::host_work::RESULT_PUBLISHED.into();
-                store.save_work(&task)?;
+                if self.mailbox_complete(store, &mut task, &result)? == Completion::Reused {
+                    inbox::refuse_row(tx, row, REQUEST_ID_REUSED, at.now_d)?;
+                    after.line = Some(format!(
+                        "atem runtime: native {}'s mailbox object {} refused: task {} completed with another result (request_id_reused)",
+                        row.device_id, row.object_id, task.task.task_id
+                    ));
+                }
             }
             Decision::Interrupt(plan, a) => {
                 self.store_rollback(tx, &plan)?;
@@ -951,6 +997,8 @@ impl HostBridge {
             Ok(Ok(()))
         })();
         stored.map_err(crate::runtime::store_busy::store_busy("enqueue"))??;
+        // A task a held stop may name, and places its stops freed.
+        self.work.native_held_due = true;
         self.new_task_kept(record, a);
         Ok(())
     }

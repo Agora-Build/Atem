@@ -448,6 +448,14 @@ pub(super) struct State {
     /// as [`Work::admit_failures`] (designs/offline-tasks.md §3.3). This
     /// store's.
     native_admit_failures: HashMap<i64, (u32, u64)>,
+    /// Something a held native inbox row waits on may have changed (an
+    /// early stop taken or pruned, a task stored): held rows are decided
+    /// again on the next pass, else only every few seconds
+    /// (`admit_native.rs`, row 6 review M4).
+    native_held_due: bool,
+    /// When held native rows were last decided (the session host's
+    /// monotonic clock, ms).
+    native_held_at: Option<u64>,
     /// The owed results (by task) whose sealing failed: their tries in a
     /// row so far and when the first failed (review N4). This store's.
     result_failures: HashMap<String, (u32, u64)>,
@@ -600,6 +608,8 @@ impl State {
             mail_limits: Default::default(),
             admit_failures: HashMap::new(),
             native_admit_failures: HashMap::new(),
+            native_held_due: true,
+            native_held_at: None,
             result_failures: HashMap::new(),
             admit_due: true,
             results_due: true,

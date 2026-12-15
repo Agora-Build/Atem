@@ -992,20 +992,21 @@ fn admissions_rows_and_early_stops() {
     // Early stops.
     let tx = b.store.immediate().unwrap();
     let mut row = rows[0].clone();
-    let plain = cancel.to_bytes().unwrap();
     for i in 0..MAX_EARLY_STOPS {
         row.object_id = uuid();
         let task = if i < 2 { "task-a".to_string() } else { uuid() };
-        assert!(keep_stop(&tx, &row, &task, kind::CANCEL, &plain).unwrap());
+        assert!(keep_stop(&tx, &row, &task, kind::CANCEL).unwrap());
     }
+    assert!(stops_full(&tx, "dev-phone").unwrap());
     row.object_id = uuid();
     assert!(
-        !keep_stop(&tx, &row, "task-b", kind::CANCEL, &plain).unwrap(),
+        !keep_stop(&tx, &row, "task-b", kind::CANCEL).unwrap(),
         "the 33rd"
     );
     let mut theirs = row.clone();
     theirs.device_id = "dev-tablet".into();
-    assert!(keep_stop(&tx, &theirs, "task-a", kind::INTERRUPT, &plain).unwrap());
+    assert!(keep_stop(&tx, &theirs, "task-a", kind::INTERRUPT).unwrap());
+    assert!(!stops_full(&tx, "dev-tablet").unwrap());
     let taken = take_stops(&tx, "dev-phone", "task-a").unwrap();
     assert_eq!(taken.len(), 2, "all of its sender's for that task");
     assert!(
@@ -1013,8 +1014,30 @@ fn admissions_rows_and_early_stops() {
             .iter()
             .all(|s| s.kind == kind::CANCEL && s.signed_seq == 7)
     );
-    assert!(keep_stop(&tx, &row, "task-b", kind::CANCEL, &plain).unwrap());
+    assert!(!stops_full(&tx, "dev-phone").unwrap());
+    assert!(keep_stop(&tx, &row, "task-b", kind::CANCEL).unwrap());
     tx.commit().unwrap();
+    // No plaintext kept (M2): a stop's kind, expiry and head only.
+    let columns: Vec<String> = {
+        let mut q = db
+            .prepare("SELECT name FROM pragma_table_info('native_stops') ORDER BY cid")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        columns,
+        [
+            "device_id",
+            "object_id",
+            "task_id",
+            "kind",
+            "expires_at",
+            "signed_seq"
+        ]
+    );
     // The phone's 30 and task-b's, the tablet's one.
     assert_eq!(stops(db).unwrap().len() as u64, MAX_EARLY_STOPS);
     assert_eq!(prune_stops(db, 99).unwrap(), 0);

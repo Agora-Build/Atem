@@ -151,6 +151,34 @@ pub(super) enum Interrupt {
     Go(InterruptPlan),
 }
 
+/// Why `work_interrupt`'s checks refused ([`HostBridge::interrupt_plan`]):
+/// the error its channel answers, and whether it can clear on its own. A
+/// fault is no verdict: a store that can't be read (a `busy` with nothing
+/// more to say), a caller rule that can't be decided yet, a device list not
+/// serving, a rollback task's session whose project isn't read yet (after a
+/// restart). A channel answers either the same way; a native's mailbox
+/// `interrupt` waits on a fault and is tried again, and only a verdict
+/// refuses it (designs/offline-tasks.md §3.5; row 6 review, M1).
+pub(super) struct PlanRefused {
+    pub(super) error: HostWorkError,
+    pub(super) transient: bool,
+}
+
+impl From<HostWorkError> for PlanRefused {
+    /// A `busy` with nothing more to say is a fault; anything else a
+    /// verdict.
+    fn from(error: HostWorkError) -> Self {
+        let transient = error.code == "busy" && error.detail.is_none();
+        PlanRefused { error, transient }
+    }
+}
+
+impl From<&'static str> for PlanRefused {
+    fn from(code: &'static str) -> Self {
+        HostWorkError::from(code).into()
+    }
+}
+
 /// A `work_interrupt` its checks passed, nothing written yet.
 pub(super) struct InterruptPlan {
     pub(super) task_id: String,
@@ -531,7 +559,10 @@ impl HostBridge {
         // As every request about the task (PR 11): its launch project
         // registered first (ruling T20c).
         self.keep_task_project(&r);
-        let plan = match self.interrupt_plan(a, req.host(), r, rollback, wall, cx)? {
+        let plan = match self
+            .interrupt_plan(a, req.host(), r, rollback, wall, cx)
+            .map_err(|refused| refused.error)?
+        {
             Interrupt::NotRunning(status) => return Ok(not_running(status)),
             Interrupt::Go(plan) => plan,
         };
@@ -573,18 +604,28 @@ impl HostBridge {
         rollback: Option<&hw::Rollback>,
         wall: u64,
         cx: &mut Cx,
-    ) -> Result<Interrupt, HostWorkError> {
+    ) -> Result<Interrupt, PlanRefused> {
+        use crate::runtime::delegated::authority::Refused;
         let task_id = r.task.task_id.clone();
         let adm = r.delegated.as_ref().ok_or("forbidden")?;
+        // The rule's own code, `busy` while it can't be decided yet (ruling
+        // T32b); with no list serving, a fault too.
         self.delegated_caller_by(a, &r, adm, interrupter)
-            .map_err(crate::runtime::delegated::authority::Refused::code)?;
+            .map_err(|refused| PlanRefused {
+                error: refused.code().into(),
+                transient: matches!(
+                    refused,
+                    Refused::Unchecked | Refused::ProjectPending | Refused::NoList
+                ),
+            })?;
         // A rollback of a rollback task would keep it ahead of its
         // session's queue for ever.
         if rollback.is_some() && r.rollback_of.is_some() {
             return Err(HostWorkError {
                 code: "forbidden",
                 detail: Some(ROLLBACK_OF_A_ROLLBACK.into()),
-            });
+            }
+            .into());
         }
         // The same request again is a plain `work_interrupt`; another
         // rollback of a task that has one is refused (one per task).
@@ -602,7 +643,8 @@ impl HostBridge {
                         return Err(HostWorkError {
                             code: "forbidden",
                             detail: Some(ALREADY_ROLLED_BACK.into()),
-                        });
+                        }
+                        .into());
                     }
                     Some((rb, digest))
                 }
@@ -622,7 +664,16 @@ impl HostBridge {
                 if !self.task_started(&task_id, &now)? {
                     return Ok(Interrupt::NotRunning(status));
                 }
-                let record = self.rollback_task(a, &r, rb, digest, wall, cx.sessions)?;
+                // Refused, it is the rollback's (`rollback task refused:
+                // <why>`); a fault of the check (a store that can't be
+                // read), or its session's project not read yet, can clear.
+                let record = self
+                    .rollback_task(a, &r, rb, digest, wall, cx.sessions)
+                    .map_err(|e| PlanRefused {
+                        transient: (e.code == "busy" && e.detail.is_none())
+                            || self.project_unread(&r.task.target, cx.sessions),
+                        error: rollback_refused(e),
+                    })?;
                 // Room for it, before anything acts.
                 let room = self.work.store.as_ref().ok_or("busy")?.work_room();
                 match room {
@@ -631,7 +682,8 @@ impl HostBridge {
                         return Err(rollback_refused(HostWorkError {
                             code: "busy",
                             detail: Some(HOST_WORK_FULL.into()),
-                        }));
+                        })
+                        .into());
                     }
                     Err(_) => {
                         self.work_fail();
@@ -660,6 +712,23 @@ impl HostBridge {
             sid,
             rollback: planned,
         }))
+    }
+
+    /// Whether `target`'s session runs at its process generation with its
+    /// launch project not read yet (after a restart, its worker record not
+    /// read): a task to it can't be checked now, but will be.
+    fn project_unread(
+        &self,
+        target: &wire::Target,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> bool {
+        SessionId::parse(&target.session_id)
+            .and_then(|id| sessions.get(&id))
+            .is_some_and(|s| {
+                s.process_gen == target.process_gen
+                    && s.state == crate::runtime::broker::SessionState::Running
+                    && self.projects.project_of(s.id.as_str()).is_none()
+            })
     }
 
     /// `plan`'s Esc, when its turn runs as the session's current turn
@@ -814,8 +883,8 @@ impl HostBridge {
     /// rollback is never cut off half done by its own deadline); no context
     /// or attachments. Its stored prompt is Atem's instruction only
     /// (`framing::rollback_line`), the task's own prompt read at dispatch
-    /// (`render_task_prompt`). A refusal says it is the rollback's
-    /// ([`rollback_refused`]).
+    /// (`render_task_prompt`). Its refusal is the check's own: its caller
+    /// says it is the rollback's ([`rollback_refused`]).
     fn rollback_task(
         &self,
         a: &Sender,
@@ -831,7 +900,7 @@ impl HostBridge {
             self.work
                 .config
                 .task_route(&of.route_id)
-                .ok_or_else(|| rollback_refused("forbidden".into()))?
+                .ok_or_else(|| HostWorkError::from("forbidden"))?
         };
         let task = hw::WorkTask {
             task_id: rb.task_id.clone(),
@@ -847,8 +916,7 @@ impl HostBridge {
         record.rollback_of = Some(crate::runtime::host_work::RollbackOf {
             task_id: of.task.task_id.clone(),
         });
-        self.admit_new_task(&mut record, a, sessions, wall)
-            .map_err(rollback_refused)?;
+        self.admit_new_task(&mut record, a, sessions, wall)?;
         Ok(record)
     }
 

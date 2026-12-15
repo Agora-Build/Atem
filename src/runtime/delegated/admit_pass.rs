@@ -238,6 +238,20 @@ impl Signing {
     }
 }
 
+/// What a mailbox `complete` did ([`HostBridge::mailbox_complete`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Completion {
+    /// Completed now with its result.
+    Completed,
+    /// Completed already with this result: nothing more.
+    Again,
+    /// Completed already with another result (`work_complete`'s
+    /// `request_id_reused`).
+    Reused,
+    /// Not awaiting its result: not reached.
+    Unreached,
+}
+
 /// A report or an inbox row admission failed to decide (review M2).
 enum Failed {
     Row(Box<InboxRow>, String),
@@ -1721,48 +1735,30 @@ impl HostBridge {
         // over the task now.
         let unreached = match current {
             None => Some("forbidden"),
-            Some((host_id, admitted)) => match result {
-                None => match store.live_attempt(task_id)? {
-                    // Ruling R46: an attempt that hasn't started (waiting
-                    // `accepted`, or never admitted) is withdrawn after the
-                    // commit, as a revoke withdraws it; the task settles
-                    // `cancelled` from that. Review N1: the cancel is
-                    // durable first, on the task in this transaction, so
-                    // the start check refuses it and whoever withdraws the
-                    // attempt (the followup, the dispatch, the start's
-                    // recovery) settles it `cancelled`.
-                    Some(attempt) if !self.attempt_started(&attempt.attempt_id, task_id) => {
-                        task.cancel_id = Some(row.object_id.clone());
-                        store.save_work(&task)?;
-                        followups.push(Followup::Withdraw {
-                            task_id: task_id.to_owned(),
-                            attempt_id: attempt.attempt_id,
-                            then: Event::Cancelled,
-                        });
-                        None
-                    }
-                    Some(_) => Some("busy"),
-                    None if matches!(task.status.state, WorkState::Queued | WorkState::Blocked) => {
-                        task.status.state = WorkState::Cancelled;
-                        task.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
-                        store.save_work(&task)?;
-                        None
-                    }
-                    None => Some("busy"),
-                },
-                Some(result) if task.status.state == WorkState::AwaitingResult => {
-                    if host_task_covered(list, &me, host_id, admitted, HostOp::Task).is_ok() {
-                        task.status.state = WorkState::Completed;
-                        task.status.result = Some(result.clone());
-                        task.status.detail = crate::runtime::host_work::RESULT_PUBLISHED.into();
-                        store.save_work(&task)?;
-                        None
-                    } else {
-                        Some("forbidden")
+            // Ruling R46, review N1: `work_cancel`'s delegated rule, the
+            // cancel durable on the task first when its attempt hasn't
+            // started (`mailbox_cancel`, shared with natives' admission).
+            Some(_) if result.is_none() => {
+                (!self.mailbox_cancel(store, &mut task, &row.object_id, followups)?)
+                    .then_some("busy")
+            }
+            Some((host_id, admitted)) => {
+                let result = result.expect("a complete");
+                let covered = host_task_covered(list, &me, host_id, admitted, HostOp::Task).is_ok();
+                // An `outcome_unknown` task reconciled first, as the
+                // channel's `work_complete` does.
+                self.mailbox_reconcile(store, &mut task)?;
+                if task.status.state == WorkState::AwaitingResult && !covered {
+                    Some("forbidden")
+                } else {
+                    match self.mailbox_complete(store, &mut task, result)? {
+                        Completion::Completed => None,
+                        Completion::Again | Completion::Reused | Completion::Unreached => {
+                            Some("busy")
+                        }
                     }
                 }
-                Some(_) => Some("busy"),
-            },
+            }
         };
         let record = match &task.message {
             Some(frame) => store.message(&frame.message_id)?,
@@ -1796,6 +1792,96 @@ impl HostBridge {
             return Ok(());
         };
         signing.refusal(tx, sender, cancel_id, "busy")
+    }
+
+    /// An `outcome_unknown` task reconciled from its receipt first, as the
+    /// channel's `work_cancel` and `work_complete` reconcile one, written
+    /// when that changed it: a mailbox stop then finds the state a
+    /// channel's would (row 6 review, M5).
+    pub(super) fn mailbox_reconcile(
+        &self,
+        store: &Store,
+        task: &mut WorkRecord,
+    ) -> anyhow::Result<()> {
+        if task.status.state == WorkState::OutcomeUnknown {
+            let before = task.status.clone();
+            self.reconcile_work(task)?;
+            if task.status != before {
+                store.save_work(task)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A mailbox `cancel` (its object id `cancel_id`) of `task`, its
+    /// sender's own and with current authority, in the admission's
+    /// transaction: `work_cancel`'s delegated rule, shared by host senders'
+    /// and natives' admission. The task reconciled first
+    /// ([`HostBridge::mailbox_reconcile`]). An attempt that hasn't started
+    /// (waiting `accepted`, or never admitted: ruling R46) gets the cancel
+    /// durable on the task first (`cancel_id`, review N1), so the start
+    /// check refuses it and whoever withdraws it (the followup pushed to
+    /// `followups`, the dispatch, the start's recovery) settles the task
+    /// `cancelled`; with no live attempt, `queued` or `blocked` becomes
+    /// `cancelled before submission`. Whether it reached the task (false:
+    /// an attempt that started, or a task past `queued` and `blocked`).
+    pub(super) fn mailbox_cancel(
+        &self,
+        store: &Store,
+        task: &mut WorkRecord,
+        cancel_id: &str,
+        followups: &mut Vec<Followup>,
+    ) -> anyhow::Result<bool> {
+        self.mailbox_reconcile(store, task)?;
+        let task_id = task.task.task_id.clone();
+        Ok(match store.live_attempt(&task_id)? {
+            Some(attempt) if !self.attempt_started(&attempt.attempt_id, &task_id) => {
+                task.cancel_id = Some(cancel_id.to_owned());
+                store.save_work(task)?;
+                followups.push(Followup::Withdraw {
+                    task_id,
+                    attempt_id: attempt.attempt_id,
+                    then: Event::Cancelled,
+                });
+                true
+            }
+            Some(_) => false,
+            None if matches!(task.status.state, WorkState::Queued | WorkState::Blocked) => {
+                task.status.state = WorkState::Cancelled;
+                task.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
+                store.save_work(task)?;
+                true
+            }
+            None => false,
+        })
+    }
+
+    /// A mailbox `complete` of `task` with `result`, its sender's own and
+    /// with current authority, in the admission's transaction:
+    /// `work_complete`'s rule, shared by host senders' and natives'
+    /// admission, the task reconciled first. A task awaiting its result
+    /// completes with it (`explicit correlated result published`).
+    pub(super) fn mailbox_complete(
+        &self,
+        store: &Store,
+        task: &mut WorkRecord,
+        result: &hw::ContextSnapshot,
+    ) -> anyhow::Result<Completion> {
+        self.mailbox_reconcile(store, task)?;
+        Ok(match task.status.state {
+            WorkState::AwaitingResult => {
+                task.status.state = WorkState::Completed;
+                task.status.result = Some(result.clone());
+                task.status.detail = crate::runtime::host_work::RESULT_PUBLISHED.into();
+                store.save_work(task)?;
+                Completion::Completed
+            }
+            WorkState::Completed if task.status.result.as_ref() == Some(result) => {
+                Completion::Again
+            }
+            WorkState::Completed => Completion::Reused,
+            _ => Completion::Unreached,
+        })
     }
 
     /// Whether attempt `attempt_id` of `task_id` started: its receipt
