@@ -1074,7 +1074,7 @@ fn task_turns_carry_their_task_for_every_viewer_and_after_a_restart() {
         "{viewed}"
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut sender, &mut r, &t["task_id"], "awaiting_result");
+    wait_state(&mut sender, &mut r, &t["task_id"], "completed");
     // A new open's page carries it.
     viewer.open_chat(&mut r, &sid, true);
     let page = viewer.gather(&mut r, Duration::from_millis(1000));
