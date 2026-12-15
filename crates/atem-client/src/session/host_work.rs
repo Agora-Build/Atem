@@ -5682,6 +5682,38 @@ mod tests {
         }
     }
 
+    /// The contract texts of a delegated task's wait at the host's start
+    /// check (`requests-v1.json`'s `wait_details`, designs/offline-tasks.md
+    /// §3.7, §7.3: `waiting for the Station's mailbox` and the
+    /// `revocations not yet checked` it gives way to): each is a `blocked`
+    /// status this reader takes and answers its task's `work_query` with,
+    /// within a detail's bound.
+    #[test]
+    fn the_wait_details_read_as_statuses() {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
+        ))
+        .unwrap();
+        let cases = fixtures["wait_details"].as_array().unwrap();
+        assert_eq!(cases.len(), 4);
+        for case in cases {
+            let state: WorkState = serde_json::from_value(case["state"].clone()).unwrap();
+            assert_eq!(state, WorkState::Blocked, "{case}");
+            let detail = case["detail"].as_str().unwrap();
+            assert!(detail.len() <= MAX_DETAIL_BYTES, "{case}");
+            let status = WorkStatus {
+                detail: detail.into(),
+                ..work_status(TASK, state)
+            };
+            assert!(status.valid(), "{case}");
+            let query = work_query(TASK);
+            assert!(
+                work_answer(&query, status).unwrap().answers(&query),
+                "{case}"
+            );
+        }
+    }
+
     /// The implied route (task-results §2.2) is a route as any reader
     /// already takes it: `host_routes` lists it in a `routes` result, which
     /// answers the request, the one session asked included.

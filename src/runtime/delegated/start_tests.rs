@@ -464,6 +464,100 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
     assert_eq!(may_start(&v, &host, Some(0)), Err(Event::GateClosed));
 }
 
+/// designs/offline-tasks.md §3.7, §7.3: `requests-v1.json`'s
+/// `wait_details` (the contract texts clients match, case to status) are
+/// the start check's, case by case and in order: each case's view gives
+/// that event's state and detail, and none of them holds its session.
+#[test]
+fn the_wait_details_are_the_start_checks() {
+    use crate::runtime::delegated::gate::NativeMail;
+    let file: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/host-work/requests-v1.json"
+    ))
+    .unwrap();
+    let theirs: Vec<(&str, &str, &str)> = file["wait_details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap(),
+                c["state"].as_str().unwrap(),
+                c["detail"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let log = log_with(|_| {});
+    let phone = task(&log, PHONE, LATER);
+    let native = |part: NativeMail, undecided: &[&str], station: bool| {
+        let mut v = view(&log);
+        if !station {
+            v.gates.close_stations();
+            v.gates.set_caught_up(BTreeSet::new());
+        }
+        v.gates
+            .set_native_mail(part, undecided.iter().map(|s| s.to_string()).collect());
+        may_start(&v, &phone, Some(0)).unwrap_err()
+    };
+    let host_log = host_log(|_| {});
+    let host = host_task(&host_log, &["project:build"], LATER);
+    let mut v = host_view(&host_log, &["project:build"]);
+    v.gates.set_mailbox(false);
+    let host = may_start(&v, &host, Some(0)).unwrap_err();
+    let ours: Vec<(&str, Event)> = vec![
+        (
+            "native_mailbox_part_closed",
+            native(NativeMail::Closed, &[], true),
+        ),
+        (
+            "native_own_inbox_row",
+            native(NativeMail::Open, &["dev-phone"], true),
+        ),
+        (
+            "native_station_part_closed_too",
+            native(NativeMail::Closed, &[], false),
+        ),
+        ("host_sender_mailbox_part", host),
+    ];
+    for (_, event) in &ours {
+        assert!(!event.holds_session(), "{event:?}");
+    }
+    let ours: Vec<(&str, String, &str)> = ours
+        .into_iter()
+        .map(|(name, event)| {
+            let (state, detail) = event.outcome();
+            let state = serde_json::to_value(state).unwrap();
+            (name, state.as_str().unwrap().to_owned(), detail)
+        })
+        .collect();
+    let ours: Vec<(&str, &str, &str)> = ours
+        .iter()
+        .map(|(name, state, detail)| (*name, state.as_str(), *detail))
+        .collect();
+    assert_eq!(ours, theirs);
+    // And the design's table (§7.3, "The contract text"), row by row.
+    let design = include_str!("../../../designs/offline-tasks.md");
+    let (_, table) = design
+        .split_once("- **The contract text** (§3.7)")
+        .expect("§7.3's table");
+    let rows: Vec<Vec<&str>> = table
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| !l.starts_with('|'))
+        .take_while(|l| l.starts_with('|'))
+        .skip(2)
+        .map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            cells[2].split('`').skip(1).step_by(2).collect()
+        })
+        .collect();
+    let theirs: Vec<Vec<&str>> = theirs
+        .iter()
+        .map(|(_, state, detail)| vec![*state, *detail])
+        .collect();
+    assert_eq!(rows, theirs);
+}
+
 /// designs/offline-tasks.md §3.7 is about a native's tasks: no native
 /// mailbox object names a launch (§1.5's kinds), so a native's `host_launch`
 /// at the spawn boundary doesn't wait for the native mailbox's part or its
