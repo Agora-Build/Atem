@@ -27,9 +27,12 @@ planning (2026-10-09), hardened after an independent security review the
 same day (see "Review findings"). The recovery secret (4) was built as r9's
 Recovery Kit (`crates/atem-client`, Atem v0.8.0; "Recovery kit").
 **Not implemented:** build steps 3, 5, 7 and 8 on the atem side: device-signed
-memory writes and bound associated data, the revocation list, credentials
-(scope and index keys, `atem cred get|list|add`), auto-unlock and ticket
-rolling (`atem cred unlock|lock|projects` are built).
+memory writes and bound associated data, the revocation list, the Station
+calls of the credentials read path (the HTTP wire of the Station's
+`/api/cred/v1` isn't agreed yet), `atem cred add`, auto-unlock and ticket
+rolling (`atem cred unlock|lock|projects` are built, and so is the host's
+credentials read path above its Station calls: the cred agent's credential
+ops, the floor, `atem cred get|list` and `resolve_anthropic`; "Reading").
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081):** the
 credential formats are pinned, with vectors, in "Credentials formats (build
 step 5)" and "Test vectors (build step 5)"; the `credentials` launch mode's
@@ -171,10 +174,13 @@ holding `K` never opens a credential.
 | Storage key | 256-bit random, one per device, replaced at every unlock | Seals `device_keys.sealed` on disk | Astation Keychain only; agent memory while unlocked |
 | Recovery secret `R` | 256-bit random | Root of recovery. See "Recovery kit" | The recovery kit only |
 
-**Not implemented:** scope keys and the index key on Atem's side (credentials,
-build step 5): their derivations, the grants that carry them and the
-statements are built in the shared core (`atem_client::credentials`), and
-atem doesn't hold or use them yet. The device signing key exists but signs storage-key rotations, migration
+Scope keys and the index key on Atem's side (credentials, build step 5):
+their derivations, the grants that carry them and the statements are built
+in the shared core (`atem_client::credentials`); the cred agent opens them
+from the grants a read carries and keeps them in memory only
+(`src/memory/cred_keys.rs`, "Credentials: open questions (#236)", question
+6). **Not implemented:** the Station calls that bring the grants (the API's
+wire isn't agreed). The device signing key exists but signs storage-key rotations, migration
 completions and credential-project reports only, not memory, skill or vault
 writes (build step 3).
 
@@ -302,10 +308,12 @@ exact fields are in "Credentials formats (build step 5)".
 | `atem-sign-rotate-v1` | — | — | Withdrawn: recovery is the r9 membership-log `recovery_add` with a 24-hour wait, and the kit is replaced with `set_recovery_key` ("Recovery kit"). |
 | `atem-sign-veto-v1` | current signing key | account, sign_gen, vetoed new_gen | Cancels a pending replacement from the current Mac. |
 
-**Not implemented:** `atem-cred-grant-v1`, `atem-scope-directory-v1`,
+Built: `atem-cred-grant-v1`, `atem-scope-directory-v1`,
 `atem-cred-row-v1`, `atem-cred-manifest-v1` on Atem's read path (their
-formats, signing and verification are built in the shared core,
-`atem_client::credentials`, agreed for #236), `atem-revoked-v1`,
+formats, signing and verification in the shared core,
+`atem_client::credentials`, agreed for #236; the read path in `src/creds/`,
+its Station calls waiting for the API's wire). **Not implemented:**
+`atem-revoked-v1`,
 `atem-mem-write-v1` and
 `atem-sign-veto-v1` (build steps 3–5; the veto went with the withdrawn
 signing-key rotation, r9 vetoes are device-list entries). atem signs or
@@ -1737,12 +1745,17 @@ named after it was sealed is sealed again, never sent under that hash.
 
 ## Credentials (`atem cred`)
 
-**Not implemented:** this section, except the credential-project reports in
-"Projects and isolation", `atem cred unlock|lock|projects` and the formats:
-the formats of "Credentials formats (build step 5)" are built in the shared
-core (`atem_client::credentials`, with UniFFI and WASM exports), but atem has
-no scope or index keys, no read path and no `atem cred get|list|add` yet
-(build steps 5 and 8). The formats, the read rules and the `credentials`
+**Built:** the credential-project reports in "Projects and isolation",
+`atem cred unlock|lock|projects`, the formats of "Credentials formats (build
+step 5)" in the shared core (`atem_client::credentials`, with UniFFI and WASM
+exports), and the host's read path ("Reading", "Commands": `src/creds/`, the
+cred agent's credential ops in `src/memory/cred_keys.rs`, the floor in
+`cred/state.json`, `atem cred get|list`, `resolve_anthropic`). **Not
+implemented:** the read path's Station calls: #236 names the host's two
+endpoints of the Station's `/api/cred/v1` (`GET device`, `POST read`) but
+not their wire, so atem doesn't call them (`creds::station::API_PENDING`,
+exit 1; debug builds read a stand-in, `ATEM_TEST_CRED_STATION`); `atem cred
+add` (build step 8); the `credentials` launch mode. The formats, the read rules and the `credentials`
 launch mode below were updated for Atem #236 (2026-12-13), and again after
 an independent review of that draft (the "review" findings cited below),
 and are agreed with Astation (#236 7671136081); the owner decided questions 2
@@ -1906,7 +1919,7 @@ no record) runs `atem pair verify` again, and the new ceremony's values are
 carried from then on. Until one or the other, no custodian seals a grant to
 that host, which reads exit 3.
 
-### Reading (`atem cred get`) (not implemented)
+### Reading (`atem cred get`) (built; its Station calls wait for the API's wire)
 
 ```mermaid
 sequenceDiagram
@@ -2059,12 +2072,75 @@ the managers' keys in the pinned device list, with the floor (which reject
 anything forged or stale). The relay controls only the first; the other two
 never leave your devices.
 
+**The host's read path as built** (`src/creds/`; Atem's readings where the
+text above leaves a case open, for Astation's confirmation):
+- **The Station's calls.** The read asks `GET device` (the directory and
+  this device's grants), then one `POST read` for the manifests its order
+  may need (each scope in the directory up to the first this read isn't
+  granted: no fetch logged), then the one row it returns; a list asks
+  display names only. #236 names the endpoints (`/api/cred/v1`, session
+  auth with `?id=`), not their wire: the paths under it, the request bodies
+  (how `POST read` names its scopes and names and asks for its
+  manifest-only and display-name-only forms), the response fields, the
+  answer for an account with no directory yet, and the statuses of a
+  refusal. Until Astation publishes them atem calls nothing and a read
+  stops there with exit 1 (`cred_unavailable`, naming the API). The read
+  takes each answer as labelled with what it asked (a manifest by its
+  scope, a row by its scope and name) and checks the statement's own fields
+  against it, so a manifest of another scope served for this one is the
+  core's `mismatch` (exit 6), not a missing manifest.
+- **No directory on the Station** (an account that never had credentials):
+  exit 3, "this device has no credentials grant yet" (the launch mode's
+  `cred_no_grant`, `no_index_grant`), the grants' `dir_counter`s still
+  raising the floor.
+- **The directory fetched again** (a manifest above its pin) is checked
+  against the floor and recorded as the first one, and the read goes on
+  with it under this read's original grants, as the core's `check_read`
+  does: its index grant at the new `index_kid` (exit 3), the scope's grant
+  at the new pin (exit 3), the manifests asked before dropped and asked
+  again for the scopes that follow. A directory that doesn't come the
+  second time is exit 1.
+- **The cred agent judges every grant itself**, against the committed
+  device list for its own device (the shared core opens a key only from a
+  `VerifiedGrant`), besides the caller's check; a key it opened is kept by
+  the statement's SHA-256 (at most 256) and still re-verified at each use.
+- **`resolve_anthropic` reads only the values it uses:** `both_kinds` and
+  `base_url_only` are decided from the manifest (no row read, so no fetch
+  logged); the key's row is read and checked first (`key_invalid`), then the
+  base URL's (`base_url_invalid`). The vectors' generator checks a scope's
+  `rows_served` before those two refusals; no vector separates the orders.
+- **`--project`** names another project in place of the current one, then
+  global, as the default order; `--global` reads global only. It takes a
+  key (`host/owner/repo`, any case: only its lowercase canonical form is
+  hashed), a remote, a `local:` key (global only) or a short name that
+  exactly one project this host can name ends with (`project_names.json`'s
+  and the current repository's). A name outside the name rule, or an
+  unknown or ambiguous short name, is exit 1, nothing read.
+- **`atem cred list`** shows name, scope and version (no "updated": no
+  statement carries a time), from display-name-only reads checked as the
+  core's `check_row` checks a row, minus the value's own checks (the core
+  has no display-name-only form yet). It follows `get`'s order and rules: a
+  scope not in the directory is left out, and the first one in it not
+  granted stops the listing (exit 3, no fallback shown). `--all` lists every
+  scope in the directory, naming those this host can, and marks one not
+  granted instead of stopping.
+- **The value** goes to stdout followed by a newline; every message to
+  stderr. A usage error that clap itself catches (an unknown flag) exits 2,
+  as clap does, which `get`'s table reads as "not found".
+- **The agent's build:** `atem cred get|list` never start a cred agent;
+  they check a running one against this build per connection as every
+  command that may start one does (a locked agent of another build is
+  asked to stop, then counts as not running: exit 4; an unlocked one is
+  used with the warning when it says `"creds": 1`, else exit 1 with
+  `OLDER_BUILD`).
+
 ### Commands
 
 atem, read-only (tier 2, gated with `auth::require_pairing`).
-**Not implemented:** `atem cred get`, `atem cred list` and `atem cred add`
-(and the exit codes below); `atem cred unlock`, `atem cred lock` and
-`atem cred projects` are built, and `atem status` shows the key state.
+Built: `atem cred get` and `atem cred list`, with the exit codes below
+(their Station calls wait for the API's wire: exit 1 until then), `atem
+cred unlock`, `atem cred lock` and `atem cred projects`, and `atem status`
+shows the key state. **Not implemented:** `atem cred add`.
 
 ```
 atem cred get <name> [--project <key|short-name> | --global]
@@ -2110,12 +2186,16 @@ Memory names a credential like this: "DialF's OpenAI key is cred `openai`
 (project scope)." References to `atem vault get` change to `atem cred get`
 in `designs/atem-memory.md` and in the comment and test in
 `src/memory/secrets.rs` once `atem cred get` exists. **Not implemented:**
-that change; both still say `atem vault get`.
+that change; both still say `atem vault get` (left until `atem cred get`'s
+Station calls work: before that, an agent told to run it would only get
+exit 1).
 
 ### The `credentials` launch mode
 
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081);
-not implemented.** agent-auth.md (Astation's sign-in PR, not on Atem's main
+not implemented, except `resolve_anthropic` and its manifest-only preview
+(`src/creds/read.rs`, `creds::cmd::resolve_anthropic`, run against the
+vectors' 39 cases) for the mode to call.** agent-auth.md (Astation's sign-in PR, not on Atem's main
 yet) defines the sign-in modes a profile allows (`none`, `env`, `oauth`,
 `credentials`), the ops that carry them and how a launch reports a refusal.
 This section is the `credentials` mode's contract; agent-auth.md references
@@ -2441,6 +2521,16 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   (the shared core, against the device list): a same-user caller gains
   nothing from a grant it forged, since a key it sealed itself opens only
   what it already knows.
+- Built (`src/memory/cred_keys.rs`): `cred_hmacs` (an index grant, the
+  scopes and names: each `scope_hmac` and `name_hmac`), `cred_open` (a scope
+  grant, a row and its value's `c1.` text: the value, read by the client
+  from the line into a wiped buffer) and `cred_names` (a scope grant and
+  rows with their display names' texts: the names), each refused with a
+  `code` beside its text (`cred_locked`, `list_unavailable`, or the shared
+  core's refusal class) that the reader maps to its exit code. The agent
+  also runs the signer check itself (the core's `verify_grant`, against the
+  committed device list it reads beside its key files), since the core
+  opens a key only from a grant so verified.
 
 **7. `atem cred get` inside an agent session** (Atem's reading; that it is no security boundary and stays allowed is agreed with Astation, #236 7671136081; the narrow guard below is the owner's open call). *Question:*
 should it refuse there, as a soft guard only?
@@ -2536,8 +2626,11 @@ Android; owner decision 2026-12-13):**
 - Credential values: never cached on disk. `knowledge.db` holds plain memory
   and keeps refusing credentials. A session in the `credentials` launch mode
   holds its one credential in its worker's memory only.
-- **Not implemented:** in `cred/state.json`, the credentials floor, `blob_version`, unlock ticket and revocation list;
-  index subkeys and scope keys in the agent (build steps 3, 5 and 7).
+- Built: the credentials floor in `cred/state.json` (`cred_floors`, per
+  data account, `TrustStore::advance_cred_floor`); index subkeys and scope
+  keys in the agent (`src/memory/cred_keys.rs`). **Not implemented:** in
+  `cred/state.json`, `blob_version`, unlock ticket and revocation list
+  (build steps 3 and 7).
   Granted `K`s go into `device_keys.sealed`.
 
 **Relay (Postgres):**
@@ -3553,10 +3646,12 @@ Suggested build order:
    `set_recovery_key`; the signing-key rotation was withdrawn.
 5. Built: the formats and vectors of #236 ("Credentials formats (build
    step 5)") in the shared core `atem_client::credentials`, with UniFFI and
-   WASM exports. **Not implemented:** the Credentials read path (`atem cred
-   get/list`, the Station fetches, the cred agent's ops) and
-   `resolve_anthropic`, relay tables, and, after Astation's sign-in PR, the
-   `credentials` launch mode.
+   WASM exports; the host's read path (`src/creds/`: the cred agent's ops,
+   the floor, `atem cred get/list` with their exit codes,
+   `resolve_anthropic`), run against the vectors' reads, `cred_get` and
+   `resolve_anthropic` cases. **Not implemented:** the read path's Station
+   calls (the API's wire isn't agreed), relay tables, and, after Astation's
+   sign-in PR, the `credentials` launch mode.
 6. Astation Credentials and Devices tabs (Astation's; its Credentials editor
    today is a local Keychain store, see `docs/credentials.md`).
 7. **Not implemented:** Auto-unlock, its checks and ticket rolling.

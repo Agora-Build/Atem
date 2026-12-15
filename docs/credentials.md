@@ -141,11 +141,28 @@ by account-data encryption. See the [encryption design](../designs/e2e-encryptio
 ## Current availability
 
 `atem status` and `atem cred unlock`, `lock` and `projects` are implemented.
-**Not implemented:** the planned `atem cred get/list` service for retrieving
-values from Astation's Credentials editor (design:
-[e2e-encryption.md](../designs/e2e-encryption.md), "Credentials"). Use that editor on the Mac to add,
-update, copy or delete its values with Touch ID. Memory and skills must contain
-credential names only; the shared-notes vault is separate from this local
+`atem cred get NAME` and `atem cred list` are built on Atem's side (design:
+[e2e-encryption.md](../designs/e2e-encryption.md), "Credentials", "Reading"
+and "Commands"), but they can't fetch anything yet: the Station's credentials
+API they call (`/api/cred/v1`) has no agreed wire, so today they stop with
+exit 1 after the local checks. Once it does:
+
+```sh
+atem cred get OPENAI_API_KEY                 # the current project's value, else global
+atem cred get OPENAI_API_KEY --project dialf # another project (its key, remote or short name)
+atem cred get OPENAI_API_KEY --global        # global only
+atem cred list [--all]                       # names, scopes and versions, never values
+```
+
+`atem cred get` prints the value alone on stdout; its exit code says what
+happened: 0 found, 2 not found, 3 this device has no grant for a scope it
+reaches (it never falls back to global then), 4 the keys are locked (from a
+terminal outside an agent session it asks for the unlock first), 5 the host
+isn't paired, verified or has no usable device list, 6 an integrity failure,
+1 anything else (the Station unreachable, say). **Not implemented:**
+`atem cred add` and the `credentials` launch mode. Use Astation's editor on the
+Mac to add, update, copy or delete values with Touch ID. Memory and skills must
+contain credential names only; the shared-notes vault is separate from this
 credential store.
 
 See the [Astation credentials guide](https://github.com/Agora-Build/Astation/blob/main/docs/credentials.md)
