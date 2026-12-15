@@ -127,7 +127,7 @@ pub struct Observed {
     /// (review finding 2, ruling R39): they hold the gate's mailbox part.
     pub waiting_for_room: u64,
     /// Room freed since: the store's cursor is to be rewound to just before
-    /// it (`mailbox_store::rewind_if_room`).
+    /// it (`mailbox_store::rewind_if_room_in`).
     pub rewind_due: bool,
     /// When every object left on the Station has expired (the Station drops
     /// them then): the rewind is due once `D` passes it, whatever the room.
@@ -327,6 +327,7 @@ impl MailboxClient {
     }
 
     /// Which of the host's two mailboxes this client reads.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn kind(&self) -> MailboxKind {
         if self.native {
             MailboxKind::Native

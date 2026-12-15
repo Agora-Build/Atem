@@ -419,30 +419,23 @@ pub(super) struct State {
     /// (`host_senders_pass`; `host_applied_seq` reads it, the store only
     /// while it is unknown).
     applied_seq: Option<(HostTarget, atem_client::encoding::Hash32, u64)>,
-    /// The identity whose store has host senders' mailbox tables
-    /// (`mail_observe`, with `host.senders` on).
-    mail_prepared: Option<HostTarget>,
+    /// Host senders' mailbox's pass state (with `host.senders` on), and
+    /// the native mailbox's (with `host.native_mail` on;
+    /// designs/offline-tasks.md §3.2): the identity whose store has its
+    /// tables, when its waiting objects were judged again and its records
+    /// pruned (`delegated/mail_pass.rs`).
+    mail: delegated_mail_pass::MailState,
+    native_mail: delegated_mail_pass::MailState,
     /// When the sending host's outbox last pruned its final rows' bytes.
     outbox_pruned_at: Option<Instant>,
-    /// The device-list head, the room freed (`mailbox_store::freed`) and
-    /// the host keys' changes (`host_keys_changed`) the mailbox's waiting
-    /// objects were last judged again at (`mail_rejudge`).
-    mail_rejudged: Option<(HostTarget, u64, atem_client::encoding::Hash32, u64, u64)>,
     /// How many times the host encryption key file changed in this run (a
     /// rotation's promotion, a retirement): the keys this host accepts may
     /// have, so the waiting objects are judged again.
     host_keys_changed: u64,
     /// What the host key pass last brought the key file to (`host_key_pass`).
     host_key_checked: Option<HostKeyChecked>,
-    /// When the waiting objects were last judged again for an expiry
-    /// (at most every `MAIL_REJUDGE_EVERY` while the list stands still).
-    mail_rejudge_at: Option<Instant>,
-    /// The last re-judging failed: tried again only after the throttle.
-    mail_rejudge_failed: bool,
-    /// When the mailbox's claims and evidence were last pruned.
-    mail_pruned_at: Option<Instant>,
-    /// What the mailbox keeps at most (`mailbox_store::Limits`; tests lower
-    /// them).
+    /// What each mailbox keeps at most (`mailbox_store::Limits`; tests
+    /// lower them).
     mail_limits: crate::runtime::delegated::mailbox_store::Limits,
     /// Admission's rows and reports that failed, by key: their tries in a
     /// row so far and when the first of them failed, on the session host's
@@ -461,11 +454,6 @@ pub(super) struct State {
     results_due: bool,
     /// When the kept results were last judged.
     results_drained_at: Option<Instant>,
-    /// Tests: at the mailbox's crash point (after a page's commit, before
-    /// its dones), the dones the store owed and the positions of the dones
-    /// live then.
-    #[cfg(test)]
-    mail_crash_probe: Vec<(Vec<u64>, Vec<u64>)>,
     /// Acknowledgments whose `sent` mark failed to write, and those the
     /// shared builder refused, in this run (their log lines: the first,
     /// then at powers of two).
@@ -598,22 +586,17 @@ impl State {
             followups: Vec::new(),
             host_applied: None,
             applied_seq: None,
-            mail_prepared: None,
+            mail: Default::default(),
+            native_mail: Default::default(),
             outbox_pruned_at: None,
-            mail_rejudged: None,
             host_keys_changed: 0,
             host_key_checked: None,
-            mail_rejudge_at: None,
-            mail_rejudge_failed: false,
-            mail_pruned_at: None,
             mail_limits: Default::default(),
             admit_failures: HashMap::new(),
             result_failures: HashMap::new(),
             admit_due: true,
             results_due: true,
             results_drained_at: None,
-            #[cfg(test)]
-            mail_crash_probe: Vec::new(),
             ack_failures: 0,
             ack_unbuilt: 0,
             unplaced_logged: HashSet::new(),
@@ -4619,6 +4602,7 @@ mod local_tests {
         include!("delegated/reverify_tests.rs");
         include!("delegated/host_effects_tests.rs");
         include!("delegated/mail_pass_tests.rs");
+        include!("delegated/native_mail_pass_tests.rs");
         include!("delegated/host_key_tests.rs");
         include!("delegated/send_pass_tests.rs");
         include!("delegated/admit_tests.rs");

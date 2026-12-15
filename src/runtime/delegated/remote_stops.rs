@@ -185,7 +185,7 @@ impl HostBridge {
     /// longer signing) dropped with why; none while nothing can be sealed
     /// (no list, host key or `D`).
     pub(super) fn remote_stops_pass(&mut self) {
-        if !self.senders_on() || self.work.mail_prepared.as_ref() != Some(&self.work_host()) {
+        if !self.senders_on() || self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
             return;
         }
         let Some(now_d) = self.start_view().now_d_ms else {

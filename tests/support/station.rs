@@ -122,8 +122,12 @@
 //!   receiving host and trust generation, its own `mailbox_id`; `heads`
 //!   carry its head (`native_mailbox`) only on a link whose `host_features`
 //!   listing `host.native_mail` the Station took, as for `host.senders`
-//!   (both names in one message, each retired with it). Its head only, for
-//!   now: nothing is put there (§8 row 8 adds natives' puts).
+//!   (both names in one message, each retired with it). The host's
+//!   `mailbox_sync` and `mailbox_done` naming it are served as host
+//!   senders' mailbox's are (rules 4 and 5; rule 1 extended to the host's
+//!   own two mailboxes). Objects get there only by
+//!   [`FakeStation::store_native`] (no intake check: §8 row 8 adds natives'
+//!   puts).
 //! - Puts ([`FakeStation::put`], from a sending host the test plays, as
 //!   over its own link): rule 1 (the object's sender is the calling host,
 //!   a current host of the account at that generation; its account and
@@ -539,8 +543,8 @@ pub struct FakeStation {
     mailboxes: BTreeMap<(String, u64), Mailbox>,
     mailboxes_minted: u64,
     /// Native mailboxes (designs/offline-tasks.md §2.1), by receiving
-    /// `(host_id, host_trust_gen)`: their ids and heads only for now.
-    native_mailboxes: BTreeMap<(String, u64), MailboxHead>,
+    /// `(host_id, host_trust_gen)`.
+    native_mailboxes: BTreeMap<(String, u64), Mailbox>,
     quota: MailboxQuota,
     refuse_quota: bool,
     /// The mailbox calls refused while on: `mailbox_sync`, `mailbox_done`.
@@ -916,7 +920,9 @@ impl FakeStation {
     }
 
     /// Serves `link` until the host's next call of any kind (a
-    /// `control_ack` included) arrived (at most a minute) and answers it.
+    /// `control_ack` included; the native mailbox's calls, which a host
+    /// with `host.native_mail` makes on its own, answered as they come)
+    /// arrived (at most a minute) and answers it.
     pub fn next_call(&mut self, link: u64) -> Result<ToStation, RelayError> {
         let held = self.hold_next(link, |_| true, Some(&|_: &MailboxToStation| true));
         self.answer_held(held)
@@ -958,6 +964,18 @@ impl FakeStation {
         held: impl Fn(&Result<ToStation, RelayError>) -> bool,
         mailbox: Option<&dyn Fn(&MailboxToStation) -> bool>,
     ) -> Held {
+        self.hold_next_of(link, held, mailbox, false)
+    }
+
+    /// [`FakeStation::hold_next`], taking only the native mailbox's calls
+    /// (`native_only`) or only host senders' mailbox's.
+    fn hold_next_of(
+        &mut self,
+        link: u64,
+        held: impl Fn(&Result<ToStation, RelayError>) -> bool,
+        mailbox: Option<&dyn Fn(&MailboxToStation) -> bool>,
+        native_only: bool,
+    ) -> Held {
         self.attach(link);
         let deadline = Instant::now() + WAIT;
         loop {
@@ -975,9 +993,12 @@ impl FakeStation {
                 continue;
             }
             let take = if mailbox_call(&bytes) {
-                mailbox.is_some_and(|take| {
-                    MailboxToStation::decode(bytes.as_bytes()).is_ok_and(|call| take(&call))
-                })
+                // The native mailbox's calls only when asked for them
+                // ([`FakeStation::hold_native`]); host senders' otherwise.
+                let call = MailboxToStation::decode(bytes.as_bytes());
+                let native = call.as_ref().is_ok_and(|call| self.names_native(call));
+                native == native_only
+                    && mailbox.is_some_and(|take| call.is_ok_and(|call| take(&call)))
             } else {
                 held(&ToStation::decode(bytes.as_bytes()))
             };
@@ -1187,7 +1208,14 @@ impl FakeStation {
                 head: mailbox.head,
             }
         });
-        let native_mailbox = native.then(|| self.own_native_mailbox(link));
+        let native_mailbox = native.then(|| {
+            let now = self.now();
+            let mailbox = self.own_native_mailbox(link, now);
+            MailboxHead {
+                mailbox_id: mailbox.mailbox_id.clone(),
+                head: mailbox.head,
+            }
+        });
         let heads = HeadsWithMailbox {
             heads,
             mailbox,
@@ -2061,10 +2089,33 @@ impl FakeStation {
         self.hold_next(link, |_| false, Some(&held))
     }
 
-    /// The host's mailbox calls the fake read so far (by
+    /// [`FakeStation::hold_mailbox`] for the native mailbox's calls
+    /// (designs/offline-tasks.md §3.2).
+    pub fn hold_native(&mut self, link: u64, held: impl Fn(&MailboxToStation) -> bool) -> Held {
+        self.hold_next_of(link, |_| false, Some(&held), true)
+    }
+
+    /// The host's calls of host senders' mailbox the fake read so far (by
     /// [`FakeStation::serve`] or a hold), with the link each came on, as
-    /// the shared mailbox reader reads them.
+    /// the shared mailbox reader reads them; its puts included. The native
+    /// mailbox's are [`FakeStation::native_calls`].
     pub fn mailbox_calls(&self) -> Vec<(u64, MailboxToStation)> {
+        self.all_mailbox_calls()
+            .into_iter()
+            .filter(|(_, call)| !self.names_native(call))
+            .collect()
+    }
+
+    /// The host's calls of its native mailbox the fake read so far
+    /// (designs/offline-tasks.md §3.2), with the link each came on.
+    pub fn native_calls(&self) -> Vec<(u64, MailboxToStation)> {
+        self.all_mailbox_calls()
+            .into_iter()
+            .filter(|(_, call)| self.names_native(call))
+            .collect()
+    }
+
+    fn all_mailbox_calls(&self) -> Vec<(u64, MailboxToStation)> {
         self.sent
             .iter()
             .zip(&self.sent_on)
@@ -2075,6 +2126,16 @@ impl FakeStation {
                 (*on, call)
             })
             .collect()
+    }
+
+    /// Whether `call` names a native mailbox (any minted here).
+    fn names_native(&self, call: &MailboxToStation) -> bool {
+        let id = match call {
+            MailboxToStation::Sync(sync) => &sync.mailbox_id,
+            MailboxToStation::Done(done) => &done.mailbox_id,
+            MailboxToStation::Put(_) => return false,
+        };
+        self.native_mailboxes.values().any(|m| m.mailbox_id == *id)
     }
 
     // ------------------------------------------------------------ inside
@@ -2100,15 +2161,16 @@ impl FakeStation {
         mailbox
     }
 
-    /// The native mailbox's head of `host_id` in `host_trust_gen`, minted
-    /// at its first use with an id of its own (never a host senders'
-    /// mailbox's).
-    fn native_mailbox_of(&mut self, host_id: &str, host_trust_gen: u64) -> MailboxHead {
+    /// The native mailbox of `host_id` in `host_trust_gen`, minted at its
+    /// first use with an id of its own (never a host senders' mailbox's),
+    /// its expired objects gone (on the Station's clock `now`).
+    fn native_mailbox_of(&mut self, host_id: &str, host_trust_gen: u64, now: u64) -> &mut Mailbox {
         let minted = self.native_mailboxes.len() as u64 + 1;
         let (origin, account) = (self.origin.clone(), self.own.account_id.clone());
-        self.native_mailboxes
+        let mailbox = self
+            .native_mailboxes
             .entry((host_id.to_owned(), host_trust_gen))
-            .or_insert_with(|| MailboxHead {
+            .or_insert_with(|| Mailbox {
                 mailbox_id: uuid_v4(&[
                     "atem fake station native mailbox",
                     &origin,
@@ -2116,27 +2178,84 @@ impl FakeStation {
                     &minted.to_string(),
                 ]),
                 head: 0,
-            })
-            .clone()
+                stored: BTreeMap::new(),
+            });
+        mailbox.stored.retain(|_, stored| stored.expires_at > now);
+        mailbox
     }
 
-    /// The receiving host's own native mailbox's head as `link`'s
-    /// association names it: its trust generation then.
-    fn own_native_mailbox(&mut self, link: u64) -> MailboxHead {
+    /// The receiving host's own native mailbox as `link`'s association
+    /// names it: its trust generation then.
+    fn own_native_mailbox(&mut self, link: u64, now: u64) -> &mut Mailbox {
         let generation = if link < self.retired_below {
             self.prior_gen
         } else {
             self.host_trust_gen
         };
         let host_id = self.host_id.clone();
-        self.native_mailbox_of(&host_id, generation)
+        self.native_mailbox_of(&host_id, generation, now)
     }
 
     /// The `mailbox_id` of the host's own native mailbox (its current trust
     /// generation; designs/offline-tasks.md §2.4).
     pub fn native_mailbox_id(&mut self) -> String {
+        let now = self.now();
         let (host_id, generation) = (self.host_id.clone(), self.host_trust_gen);
-        self.native_mailbox_of(&host_id, generation).mailbox_id
+        self.native_mailbox_of(&host_id, generation, now)
+            .mailbox_id
+            .clone()
+    }
+
+    /// The positions of the objects the host's own native mailbox stores
+    /// now (its current trust generation), ascending.
+    pub fn native_positions(&mut self) -> Vec<u64> {
+        let now = self.now();
+        let (host_id, generation) = (self.host_id.clone(), self.host_trust_gen);
+        self.native_mailbox_of(&host_id, generation, now)
+            .stored
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// `object` (a native's `atem-native-envelope`, or any signed object a
+    /// test wants there) stored at the next position of the host's own
+    /// native mailbox (its current trust generation), with no intake
+    /// check (§8 row 8 adds natives' puts, `native_put_check`); `heads` at
+    /// once on a served link that announced `host.native_mail` (unless
+    /// silenced). Its position.
+    pub fn store_native(&mut self, object: &SignedObject) -> u64 {
+        let now = self.now();
+        let body = object.body();
+        let field = |key: &str| body.get(key).and_then(serde_json::Value::as_str);
+        let stored = Stored {
+            sender: body
+                .get("sender")
+                .and_then(|s| s.get("device_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            id: field("id").unwrap_or_default().to_owned(),
+            hash: atem_client::host_mail::object_hash(object),
+            expires_at: body
+                .get("expires_at")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::MAX),
+            bytes: object.to_json().to_string().len(),
+            object: object.clone(),
+        };
+        let (host_id, generation) = (self.host_id.clone(), self.host_trust_gen);
+        let mailbox = self.native_mailbox_of(&host_id, generation, now);
+        mailbox.head += 1;
+        let position = mailbox.head;
+        mailbox.stored.insert(position, stored);
+        if let Some(link) = self.link
+            && !self.silent
+            && self.announced(link, HOST_NATIVE_MAIL)
+        {
+            self.send_heads();
+        }
+        position
     }
 
     /// The receiving host's own mailbox as `link`'s association names it:
@@ -2249,10 +2368,26 @@ impl FakeStation {
                 MailboxToStation::Put(_) => None,
             };
         }
+        // The host's own native mailbox, when a call names it (rule 1: the
+        // receiving host's own two mailboxes, designs/offline-tasks.md
+        // §2.4); else its own host senders' mailbox.
+        let native = match &call {
+            MailboxToStation::Sync(sync) => {
+                self.own_native_mailbox(link, now).mailbox_id == sync.mailbox_id
+            }
+            MailboxToStation::Done(done) => {
+                self.own_native_mailbox(link, now).mailbox_id == done.mailbox_id
+            }
+            MailboxToStation::Put(_) => false,
+        };
         match call {
             MailboxToStation::Sync(sync) => {
                 let refusing = self.refusing_mailbox[mailbox_slot(MailboxRefusedCall::Sync)];
-                let mailbox = self.own_mailbox(link, now);
+                let mailbox = if native {
+                    self.own_native_mailbox(link, now)
+                } else {
+                    self.own_mailbox(link, now)
+                };
                 if refusing || sync.mailbox_id != mailbox.mailbox_id {
                     return Some(refused(MailboxRefusedCall::Sync));
                 }
@@ -2261,7 +2396,11 @@ impl FakeStation {
             }
             MailboxToStation::Done(done) => {
                 let refusing = self.refusing_mailbox[mailbox_slot(MailboxRefusedCall::Done)];
-                let mailbox = self.own_mailbox(link, now);
+                let mailbox = if native {
+                    self.own_native_mailbox(link, now)
+                } else {
+                    self.own_mailbox(link, now)
+                };
                 if refusing || done.mailbox_id != mailbox.mailbox_id {
                     return Some(refused(MailboxRefusedCall::Done));
                 }

@@ -642,15 +642,32 @@ impl Rig {
         db
     }
 
-    /// The host's Station calls on its link so far, as the shared reader
-    /// reads them, the Station serving the link first.
+    /// The host's Station calls on its link so far (§11.4's; the mailbox
+    /// calls are [`Rig::native_calls`]'s), as the shared reader reads them,
+    /// the Station serving the link first.
     fn calls(&self) -> Vec<atem_client::control::ToStation> {
         let mut station = self.station();
         station.serve(self.link);
         station
             .sent_on(self.link)
             .iter()
+            .filter(|bytes| {
+                atem_client::host_mail::mailbox::MailboxToStation::decode(bytes.as_bytes()).is_err()
+            })
             .map(|bytes| atem_client::control::ToStation::decode(bytes.as_bytes()).unwrap())
+            .collect()
+    }
+
+    /// The host's calls of its native mailbox on its link so far
+    /// (designs/offline-tasks.md §3.2), the Station serving the link first.
+    fn native_calls(&self) -> Vec<atem_client::host_mail::mailbox::MailboxToStation> {
+        let mut station = self.station();
+        station.serve(self.link);
+        station
+            .native_calls()
+            .into_iter()
+            .filter(|(link, _)| *link == self.link)
+            .map(|(_, call)| call)
             .collect()
     }
 
@@ -964,6 +981,17 @@ fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
         "{:?}",
         rig.calls()
     );
+    // Its native mailbox read (§8 row 5): a sync naming the mailbox the
+    // Station announced.
+    let native = rig.station().native_mailbox_id();
+    rig.within("its native mailbox read", || {
+        rig.station().heads_now();
+        rig.native_calls().iter().any(|call| {
+            matches!(call,
+                atem_client::host_mail::mailbox::MailboxToStation::Sync(sync)
+                    if sync.mailbox_id == native)
+        })
+    });
     let key_file = rig.sandbox.config().join("pairing/host_enc_key");
     let made = std::fs::read(&key_file).expect("made at start");
     let features = |rig: &Rig, delegated: bool| {
@@ -1071,6 +1099,7 @@ fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
     rig.station().heads_now();
     features(&rig, false);
     assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+    assert!(rig.native_calls().is_empty(), "{:?}", rig.native_calls());
     assert_eq!(std::fs::read(&key_file).unwrap(), made, "as it was");
 }
 

@@ -14,8 +14,8 @@
 //!   device list's genesis). A new
 //!   identity's store is a new file (host-work's store is moved aside), so
 //!   it starts empty; a row of another identity in this store doesn't load
-//!   ([`read`]: fail closed) and owes nothing.
-//! - **Each page in one transaction** ([`commit_page`], `BEGIN IMMEDIATE`,
+//!   ([`read_in`]: fail closed) and owes nothing.
+//! - **Each page in one transaction** ([`commit_in`], `BEGIN IMMEDIATE`,
 //!   Astation's ask on #120): only from the store's own cursor (a page
 //!   continuing another cursor or mailbox commits nothing:
 //!   [`Commit::Stale`]), each object's decision with its row, the objects
@@ -56,7 +56,7 @@
 //!   when the last of them expires); once room has freed since (an inbox
 //!   row or a kept result gone), or `D` passed that expiry (the Station has
 //!   dropped them), the cursor is rewound durably to just before it
-//!   ([`rewind_if_room`]) and it is read again. A request, cancel or
+//!   ([`rewind_if_room_in`]) and it is read again. A request, cancel or
 //!   complete left there isn't committed: the gate's mailbox part stays
 //!   closed until a read after the rewind passes its position (the highest
 //!   such position this read left there, `skip_inbox_now`, folded at the
@@ -72,14 +72,14 @@
 //!   (no verdict, no row, no id) and marked done all the same (Atem's
 //!   refinement, agreed with Astation 2026-11-16). A waiting object is
 //!   judged again after the device list advances or its expiry passes
-//!   ([`rejudge_pending`]); decided, it owes a done only at a position of
+//!   ([`rejudge_in`]); decided, it owes a done only at a position of
 //!   the mailbox read now: a reset detaches it from its old one. One that
 //!   decides to open with no room for it keeps waiting, marked (`no_room`:
 //!   it holds the gate's mailbox part, as a request, cancel or complete
 //!   left on the Station does; ruling R39: only one waiting for a newer
 //!   sender generation holds none), and is judged again once room frees
-//!   ([`freed`] moves).
-//! - **A reset** ([`mark_reset`], rule 7): marked durably before anything
+//!   ([`freed_in`] moves).
+//! - **A reset** ([`mark_reset_in`], rule 7): marked durably before anything
 //!   is asked for it, as the cursor itself (the announced mailbox at
 //!   position 0, nothing read in it yet), the dones owed to the old mailbox
 //!   dropped, every waiting object detached from its position and any
@@ -97,7 +97,8 @@
 //! the refusals with their evidence and the waiting objects, every rule
 //! above as is; no results (natives get none by mail, §4). The functions
 //! here that take a [`MailboxKind`] (`*_in`) run on either mailbox's
-//! tables; the others are host senders'.
+//! tables, the bridge's; those of the same name without it are host
+//! senders' (the tests' shorthands).
 use super::mailbox::{MailboxKind, Observed};
 use super::sync::HostIdentity;
 use crate::runtime::host_work::Store;
@@ -182,17 +183,13 @@ impl Default for Limits {
 /// native's `device_id`). SQL here is written once, with `{p}` for the
 /// prefix and `{s}` for the sender column ([`Tables::sql`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Tables {
+pub(crate) struct Tables {
     kind: MailboxKind,
 }
 
 impl Tables {
     pub(super) fn of(kind: MailboxKind) -> Tables {
         Tables { kind }
-    }
-
-    pub(super) fn kind(self) -> MailboxKind {
-        self.kind
     }
 
     /// The tables' prefix.
@@ -230,7 +227,7 @@ impl Tables {
 /// What a page's objects are recorded with in either mailbox: its tables,
 /// the delegated clock's `D` and what the mailbox keeps at most.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Book {
+pub(crate) struct Book {
     pub(super) t: Tables,
     pub(super) now_ms: u64,
     pub(super) limits: Limits,
@@ -254,7 +251,7 @@ impl Book {
 /// How one mailbox decides its objects: host senders' ([`DecideCx`]) or
 /// the native mailbox's (`native_mail_store::NativeCx`). [`commit_in`] and
 /// [`rejudge_in`] run the same page and waiting-object rules over either.
-pub(super) trait Judge {
+pub(crate) trait Judge {
     fn book(&self) -> Book;
     /// One page object decided, its rows written (none: it can't be now).
     /// `seen_to`: the furthest position this mailbox was read to before
@@ -439,12 +436,15 @@ pub(super) fn own_cursor(
     }
 }
 
-/// The store as the mailbox client observes it for `identity`.
+/// Host senders' [`read_in`] (the tests' shorthand).
+#[cfg(test)]
 pub fn read(store: &Store, identity: &HostIdentity) -> Result<Observed> {
     read_in(store, MailboxKind::Host, identity)
 }
 
-/// [`read`] of either mailbox's tables.
+/// The store as the mailbox client observes it for `identity`.
+///
+/// In either mailbox's tables ([`MailboxKind`]).
 pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Result<Observed> {
     let t = Tables::of(kind);
     let cursor = own_cursor(&store.db, t, identity)?;
@@ -507,7 +507,7 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
 
 /// The cursor at `at` of `mailbox_id`, and the furthest position read in
 /// it (`read_to`, ruling R35: a rewind lowers the cursor, never this; a
-/// reset sets it to 0, [`mark_reset`]), and the furthest position ever
+/// reset sets it to 0, [`mark_reset_in`]), and the furthest position ever
 /// read under that mailbox id (`seen_to`, review N4: neither a rewind nor
 /// a reset under the same id lowers it; another id starts it afresh), past
 /// which a copy is a new one. SQLite reads every right-hand side on the
@@ -535,17 +535,20 @@ fn set_cursor(
     Ok(())
 }
 
+/// Host senders' [`mark_reset_in`] (the tests' shorthand).
+#[cfg(test)]
+pub fn mark_reset(store: &Store, identity: &HostIdentity, mailbox_id: &str) -> Result<()> {
+    mark_reset_in(store, MailboxKind::Host, identity, mailbox_id)
+}
+
 /// A reset of `identity`'s mailbox (rule 7), marked durably before
 /// anything is asked for it: the cursor at position 0 of the announced
 /// `mailbox_id`, the dones owed to the old mailbox dropped, and every
 /// waiting object detached from its position (review finding 1: under the
 /// same id a position may hold another object now; a waiting object owes a
 /// done only once the read from 0 lists it again).
-pub fn mark_reset(store: &Store, identity: &HostIdentity, mailbox_id: &str) -> Result<()> {
-    mark_reset_in(store, MailboxKind::Host, identity, mailbox_id)
-}
-
-/// [`mark_reset`] of either mailbox's tables.
+///
+/// In either mailbox's tables ([`MailboxKind`]).
 pub fn mark_reset_in(
     store: &Store,
     kind: MailboxKind,
@@ -569,6 +572,12 @@ pub fn mark_reset_in(
     Ok(())
 }
 
+/// Host senders' [`rewind_if_room_in`] (the tests' shorthand).
+#[cfg(test)]
+pub fn rewind_if_room(store: &Store, identity: &HostIdentity, now_ms: u64) -> Result<bool> {
+    rewind_if_room_in(store, MailboxKind::Host, identity, now_ms)
+}
+
 /// Ruling R31: once room has freed (an inbox row or a kept result gone)
 /// since an object was left on the Station for want of it, or once `D`
 /// (`now_ms`) passed the expiry of every object left there (review P4: the
@@ -577,11 +586,8 @@ pub fn mark_reset_in(
 /// owed dones stand), so the next page reads it again: objects decided
 /// meanwhile come back as duplicates and are done again, waiting ones are
 /// re-pointed, gone ones are no longer listed. Whether it did.
-pub fn rewind_if_room(store: &Store, identity: &HostIdentity, now_ms: u64) -> Result<bool> {
-    rewind_if_room_in(store, MailboxKind::Host, identity, now_ms)
-}
-
-/// [`rewind_if_room`] of either mailbox's tables.
+///
+/// In either mailbox's tables ([`MailboxKind`]).
 pub fn rewind_if_room_in(
     store: &Store,
     kind: MailboxKind,
@@ -609,13 +615,16 @@ pub fn rewind_if_room_in(
     Ok(rewound > 0)
 }
 
-/// The dones owed to `identity`'s mailbox, by position (none for another
-/// identity's state: never sent under this one).
+/// Host senders' [`owed_dones_in`] (the tests' shorthand).
+#[cfg(test)]
 pub fn owed_dones(store: &Store, identity: &HostIdentity) -> Result<Vec<u64>> {
     owed_dones_in(store, MailboxKind::Host, identity)
 }
 
-/// [`owed_dones`] of either mailbox's tables.
+/// The dones owed to `identity`'s mailbox, by position (none for another
+/// identity's state: never sent under this one).
+///
+/// In either mailbox's tables ([`MailboxKind`]).
 pub fn owed_dones_in(
     store: &Store,
     kind: MailboxKind,
@@ -634,8 +643,8 @@ pub fn owed_dones_in(
     Ok(positions)
 }
 
-/// The Station answered the done of `position` in `mailbox_id`: no longer
-/// owed.
+/// Host senders' [`done_answered_in`] (the tests' shorthand).
+#[cfg(test)]
 pub fn done_answered(
     store: &Store,
     identity: &HostIdentity,
@@ -645,7 +654,10 @@ pub fn done_answered(
     done_answered_in(store, MailboxKind::Host, identity, mailbox_id, position)
 }
 
-/// [`done_answered`] in either mailbox's tables.
+/// The Station answered the done of `position` in `mailbox_id`: no longer
+/// owed.
+///
+/// In either mailbox's tables ([`MailboxKind`]).
 pub fn done_answered_in(
     store: &Store,
     kind: MailboxKind,
@@ -816,10 +828,8 @@ impl Judge for DecideCx<'_> {
     }
 }
 
-/// `page` of `identity`'s mailbox, in one `BEGIN IMMEDIATE` transaction
-/// (rule 4, the module docs): only from the store's own cursor; each
-/// object decided (`decide`: none when nothing can be decided now) with
-/// its row and its done owed; the cursor moved to `through`.
+/// Host senders' [`commit_in`] (the tests' shorthand).
+#[cfg(test)]
 pub fn commit_page(
     store: &Store,
     identity: &HostIdentity,
@@ -835,9 +845,14 @@ pub fn commit_page(
     )
 }
 
-/// [`commit_page`] in either mailbox's tables, its objects decided by
+/// `page` of `identity`'s mailbox, in one `BEGIN IMMEDIATE` transaction
+/// (rule 4, the module docs): only from the store's own cursor; each
+/// object decided (`decide`: none when nothing can be decided now) with
+/// its row and its done owed; the cursor moved to `through`.
+///
+/// In either mailbox's tables ([`MailboxKind`]), its objects decided by
 /// `decide` (none: nothing can be decided now).
-pub(super) fn commit_in(
+pub(crate) fn commit_in(
     store: &Store,
     kind: MailboxKind,
     identity: &HostIdentity,
@@ -946,12 +961,8 @@ pub(super) fn commit_in(
     Ok(Commit::Committed(Committed { decided }))
 }
 
-/// The waiting objects judged again (after the device list advanced, or
-/// one's expiry passed), in one transaction: each decided now gets its row
-/// and leaves the waiting ones; its done is owed when it waits at a
-/// position of the mailbox read now (a reset detached it: [`mark_reset`]).
-/// One whose bytes no longer parse is refused `malformed`. The decisions
-/// made; an object that can't be decided now keeps waiting.
+/// Host senders' [`rejudge_in`] (the tests' shorthand).
+#[cfg(test)]
 pub fn rejudge_pending(
     store: &Store,
     identity: &HostIdentity,
@@ -960,9 +971,16 @@ pub fn rejudge_pending(
     rejudge_in(store, MailboxKind::Host, identity, cx)
 }
 
-/// [`rejudge_pending`] in either mailbox's tables, each waiting object
+/// The waiting objects judged again (after the device list advanced, or
+/// one's expiry passed), in one transaction: each decided now gets its row
+/// and leaves the waiting ones; its done is owed when it waits at a
+/// position of the mailbox read now (a reset detached it: [`mark_reset_in`]).
+/// One whose bytes no longer parse is refused `malformed`. The decisions
+/// made; an object that can't be decided now keeps waiting.
+///
+/// In either mailbox's tables ([`MailboxKind`]), each waiting object
 /// judged by `judge`.
-pub(super) fn rejudge_in(
+pub(crate) fn rejudge_in(
     store: &Store,
     kind: MailboxKind,
     identity: &HostIdentity,
@@ -1010,14 +1028,9 @@ pub(super) fn rejudge_in(
     Ok(decided)
 }
 
-/// The room freed so far (every inbox row and kept result gone counts):
-/// a waiting object that decided to open with no room for it is judged
-/// again once it moved (review P1).
-pub fn freed(store: &Store) -> Result<u64> {
-    freed_in(store, MailboxKind::Host)
-}
-
-/// [`freed`] in either mailbox's tables.
+/// The room freed so far in either mailbox's tables (every inbox row and
+/// kept result gone counts): a waiting object that decided to open with no
+/// room for it is judged again once it moved (review P1).
 pub fn freed_in(store: &Store, kind: MailboxKind) -> Result<u64> {
     Ok(store
         .db
@@ -1030,13 +1043,8 @@ pub fn freed_in(store: &Store, kind: MailboxKind) -> Result<u64> {
         .unwrap_or(0))
 }
 
-/// The earliest expiry of a waiting object (a waiting object is judged
-/// again once it passed).
-pub fn pending_expiry(store: &Store) -> Result<Option<u64>> {
-    pending_expiry_in(store, MailboxKind::Host)
-}
-
-/// [`pending_expiry`] in either mailbox's tables.
+/// The earliest expiry of a waiting object in either mailbox's tables (a
+/// waiting object is judged again once it passed).
 pub fn pending_expiry_in(store: &Store, kind: MailboxKind) -> Result<Option<u64>> {
     Ok(store.db.query_row(
         &Tables::of(kind).sql("SELECT min(expires_at) FROM {p}pending"),

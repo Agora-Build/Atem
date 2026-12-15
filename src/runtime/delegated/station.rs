@@ -208,7 +208,9 @@ pub struct Station {
     pub mailbox: MailboxClient,
     /// The host's native mailbox (natives' sealed objects,
     /// designs/offline-tasks.md §3.2), only with `native_mail`: a second
-    /// client on the same link ([`MailboxClient::native`]).
+    /// client on the same link ([`MailboxClient::native`], which every
+    /// constructor here sets: `Station::default()` alone would leave a host
+    /// senders' client there).
     pub native: MailboxClient,
     /// The host's puts into other hosts' mailboxes, only with `senders`.
     pub puts: PutClient,
@@ -253,7 +255,7 @@ impl Station {
     /// [`Station::with_features`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Station {
-        Station::default()
+        Station::with_features(false, false)
     }
 
     /// A Station link of a host that runs `host.senders` (`senders`) and

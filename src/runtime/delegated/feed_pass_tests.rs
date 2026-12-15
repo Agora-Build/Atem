@@ -35,6 +35,10 @@ fn fed_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> Senders {
     let mut station = Station::new();
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.to_string()));
     rig.bridge.station = Some(station);
+    // Its Station link reads no native mailbox (`Station::new`), and the
+    // bridge runs none (designs/offline-tasks.md §3.2: the native
+    // mailbox's own tests are `mail_pass_tests.rs`'s).
+    rig.bridge.features.native_mail = false;
     rig.bridge.ensure_feeds();
     rig.bridge.sync_list_view();
     // What a pass does first: the sync sees the link, the time, the feeds.
