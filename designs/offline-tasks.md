@@ -2,10 +2,15 @@
 
 Status: proposal, 2026-12-14; agreed with Astation, #120 7689760742, with
 its notes and one change (item 9), taken 2026-12-14 (Atem's answer, #120
-7699548079). Nothing here is built. Read on main `d5593d0c`; every
+7699548079). **Changed by owner decision 2026-12-15:** the `delete` kind
+(`work_delete`) is replaced by an `interrupt` kind (`work_interrupt`), since
+rollback is now done by the agent (task-delete.md); replaces the `delete`
+kind agreed in #120 7689760742; for Astation's agreement. Nothing here is
+built. Read on main `d5593d0c`; every
 `file:line` cites that tree, except `task-results.md` (PR #242,
-`origin/docs/task-results`, `9e712ebd`), `task-delete.md` (PR #246,
-`origin/docs/task-delete`, `210925a0`), the host-work store's retirement in
+`origin/docs/task-results`, `9e712ebd`), the
+withdrawn `work_delete` design (PR #246, `origin/docs/task-delete`,
+`210925a0`), the host-work store's retirement in
 §5 and §6.1 (main `1eb1d016`), and Astation's files, named as Astation's
 (its main `821faca`, as 7689760742 cites them).
 
@@ -31,14 +36,14 @@ checks as `work_enqueue`. This is that design.
 Related designs: delegated-host-work.md Part II (host senders);
 protocol/atem-host-work-v1.md §11.5 (envelopes, the mailbox calls,
 admission); task-results.md (a task completes at its turn's end; natives use
-the implied route `direct`); task-delete.md (`work_delete`).
+the implied route `direct`); task-delete.md (Delete composed from `work_cancel`, `work_interrupt` and `work_enqueue`).
 
 ## 0. The choices in brief
 
 | Item | Choice |
 |---|---|
 | The object | A third signed, sealed object, `atem-native-envelope`, in §11.5's shape and suite, with its own signing and seal labels. Sender `{device_id}`, signed by the native's device-list `auth_key` (P-256 or Ed25519, as pinned) |
-| Contents | `task` (the inner fields of `work_enqueue`, no attachments), `cancel`, `delete`, `complete` |
+| Contents | `task` (the inner fields of `work_enqueue`, no attachments), `cancel`, `interrupt`, `complete` |
 | Ids | The body's `id` is a fresh object id, never the task id, so task ids stay sealed. Dedup: the mailbox by `(device_id, id)`; the host by `task_id` against its permanent records, across the mailbox and the channel |
 | Expiry | A task's `expires_at` is its envelope's (at most 24 h after `created_at`): the deadline counts from composing |
 | Where the Station keeps it | A **second mailbox per host**, the native mailbox: same calls, same rules, its own `mailbox_id`, cursor and quotas. Host senders' objects never enter it, and natives' never enter theirs |
@@ -155,15 +160,17 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 |---|---|---|
 | `task` | `{"kind":"task","host":<HostTarget>,"route_id":"…","route_revision":n,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
-| `delete` | `{"kind":"delete","task_id":"<UUID v4>"}` | `work_delete` (task-delete.md §1), sent only to a host whose welcome listed `host.work_rollback` |
+| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), with the authority rules it has there (the sender holding `interrupt`, or the owner) |
 | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete`. Under task-results.md §1.5 it matters only in the publishing window; kept for parity |
 
 - `host` and `task.target` name the body's account and recipient
   (`host_id`, `host_trust_gen`); else `plaintext_mismatch`.
 - `task.expires_at` equals the body's `expires_at`; else
   `plaintext_mismatch`.
-- No `interrupt` kind: `delete` stops a turn and rolls back, and a host
-  whose link is back serves `work_interrupt` over a channel.
+- An offline Delete with rollback is an `interrupt` envelope plus a `task`
+  envelope (the rollback prompt, task-delete.md); the task queues behind the
+  stopped turn (FIFO per session). An offline Delete of a task not started
+  is a `cancel`.
 - No `message_publish`: Astation asked for tasks. Messages keep routes
   (task-results.md §5, settled item 2).
 
@@ -354,7 +361,7 @@ and the Station follows the reference mailbox (#120 7689760742, item 4):
 - **reserved for stops, within each of the three limits:** 1/16 of the
   limit's objects, and that many times 4 KiB of its bytes, kept for objects
   of at most 4 KiB. An object over 4 KiB never takes them, so a full queue
-  of tasks never blocks their `cancel` or `delete`, whichever limit is full.
+  of tasks never blocks their `cancel` or `interrupt`, whichever limit is full.
   With the figures above: 4 objects (16 KiB) of a sending native's share,
   16 (64 KiB) of a mailbox's, 32 (128 KiB) of the account's. The Station
   tells them by size only (the kind is sealed, rule 3's "Reserved
@@ -535,7 +542,7 @@ nothing the sender could read. The phone's copy then expires unanswered
 (§4.3); once the Station said the host picked it up (§2.6), the phone
 shows it as refused.
 
-### 3.5 Stops: `cancel`, `delete`, `complete`
+### 3.5 Stops: `cancel`, `interrupt`, `complete`
 
 Each names the sender's own task, by its current authority (design I.4.5),
 whichever transport enqueued it.
@@ -544,12 +551,15 @@ whichever transport enqueued it.
   `cancelled`; an attempt still `accepted` → the durable cancel mark and the
   withdrawal, as a host sender's cancel (`admit_pass.rs:1733`); started →
   nothing.
-- **`delete`:** `work_delete`'s table (task-delete.md §1.5), only with
-  `host.work_rollback`; else nothing.
+- **`interrupt`:** `work_interrupt`'s (host-work-v1 §11.2): a running turn
+  is interrupted once; a task not running is answered as there; nothing is
+  rolled back by the host.
+  An `interrupt` for a task that has ended does nothing (a stop applies only
+  to a running task).
 - **`complete`:** `work_complete`'s (host-work-v1:1100-1102).
 
 No answer goes anywhere: the task's own state says what the stop did (its
-`cancelled` or `deleted; …` detail, or a state the stop came too late for).
+`cancelled` detail, or a state the stop came too late for).
 **An early stop** (its task not here yet: a free between pages, a task
 stored after its stop because its first put's answer was lost and it was
 put again, or a task still to come over a channel) is kept, bound to its
@@ -622,7 +632,7 @@ rules give the phone its own order:
   the tasks' positions follow compose order.
 - **A `quota` refusal holds only the later tasks; stops still go.** The
   refused object is put again first when it is retried, and the tasks
-  composed after it wait behind it. A stop (`cancel`, `delete`, `complete`)
+  composed after it wait behind it. A stop (`cancel`, `interrupt`, `complete`)
   goes in its turn past them, a small one through the stop reserve (§2.3),
   so a stop is never held behind its own task.
 - **A task the Station never stored is dropped with its stop.** When the
@@ -633,7 +643,7 @@ rules give the phone its own order:
   it as an early stop if the task comes after it (§3.5).
 - **On a channel, the phone re-sends first** what it still wants of its
   unconfirmed objects for that host, in compose order, as ordinary
-  `work_enqueue`, `work_cancel`, `work_delete` and `work_complete` with the
+  `work_enqueue`, `work_cancel`, `work_interrupt` and `work_complete` with the
   same ids and content. The host dedups the mailbox copies later (§1.6), and
   the gate (§3.7) keeps a task from starting before a stop still in the
   mailbox is read. A host at a newer generation answers a request naming
