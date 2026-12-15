@@ -27,11 +27,22 @@ Astation's agreement; the Station's far-ahead `expired`, §2.2; a refusal's
 debug hook's `-host.native_mail` turns it off for tests of the behaviour
 before it), `host.native_mail` in the welcome beside `host.delegated`,
 one `host_features` listing it with `host.senders` when that runs (§2.4),
-a `heads.native_mailbox` read on such a link and not acted on yet (row
-5's), and the host encryption key's machinery under `host.senders` or
-`host.native_mail` (the client core sends `host_enc_key_get` and
-`host_enc_key_new` to a host listing either, `host_enc_key_allowed`);
-nothing else. Read on main `d5593d0c`; every
+a `heads.native_mailbox` read on such a link, and the host encryption
+key's machinery under `host.senders` or `host.native_mail` (the client
+core sends `host_enc_key_get` and `host_enc_key_new` to a host listing
+either, `host_enc_key_allowed`); and §8 row 5, the native mailbox on the
+host (§3.2; host-work-v1 §11.5, "The native mailbox on the receiving
+host"): a second `MailboxClient` on the Station link, each Station
+message routed to its client (both take a refusal, which names neither:
+Atem's reading), its tables under `native_mailbox_` (made only with
+`host.native_mail`), each page committed in one transaction with each
+object's `open_native_envelope` verdict (a refused task carrying
+`NativeClosed` kept as a `closed` inbox row for admission's closed
+record, §3.4), back-pressure and pruning as host senders', the mailbox
+messages' 512 KiB bound and their routing to the Station link with
+either mailbox, `atem status`'s part, and the gate's inputs exposed for
+row 7 (the native part and the inbox's natives); admission (row 6) and
+the gate (row 7) not yet. Read on main `d5593d0c`; every
 `file:line` cites that tree, except `task-results.md` (PR #242,
 `origin/docs/task-results`, `9e712ebd`), the
 withdrawn `work_delete` design (PR #246, `origin/docs/task-delete`,
