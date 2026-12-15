@@ -8284,6 +8284,7 @@ exact.
 |---|---|---|
 | `blocked` | `paused` | the sender is held (a `hold` record) |
 | `blocked` | `revocations not yet checked` | the revocation gate (or, for a host sender, the mailbox gate) is closed |
+| `blocked` | `waiting for the Station's mailbox` | (offline-tasks.md §3.7; asked by Astation, #120 7689760742, item 8) a native's task held only by the native mailbox's part of its gate: the part closed (the native mailbox not read to its announced head, a refusal, fault or reset waiting, an object left on the Station for want of room, or whether one is announced not known on the live Station link), or its own inbox row waiting for admission, while its Station's gate or its own caught-up channel is open; with that closed too, `revocations not yet checked`. A contract text: clients may match it, and a change needs a new feature name. It waits as `revocations not yet checked` does: it doesn't hold the session, and a withdrawal for it counts toward the attempt limit |
 | `blocked` | `device list update pending` | the last carriage or fetch stopped at a deferred entry |
 | `blocked` | `waiting for unlock` | a locked cred agent leaves the project scope pending |
 | `blocked` | `journal halted; restart Atem` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) the session journal halted with the device list usable (no fault): the task waits until the restart; session-v1 §I's own text |

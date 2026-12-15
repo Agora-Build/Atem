@@ -7,6 +7,12 @@ pub const PAUSED: &str = "paused";
 /// `blocked`: the revocation gate (or, for a host sender, the mailbox gate)
 /// is closed.
 pub const REVOCATIONS_NOT_YET_CHECKED: &str = "revocations not yet checked";
+/// `blocked` (designs/offline-tasks.md §3.7; Astation's ask, #120
+/// 7689760742, item 8): a native's task held only by the native mailbox's
+/// part of its gate (the part closed, or its own inbox row waiting for
+/// admission), its Station's gate or caught-up channel open. A contract
+/// text clients may match: a change needs a new feature name.
+pub const WAITING_FOR_THE_STATIONS_MAILBOX: &str = "waiting for the Station's mailbox";
 /// `blocked`: the last carriage or fetch stopped at a deferred entry.
 pub const DEVICE_LIST_UPDATE_PENDING: &str = "device list update pending";
 /// `blocked`: a locked cred agent leaves the project scope pending.
@@ -118,9 +124,10 @@ pub use crate::session_protocol::host::DETAIL_WITHDRAWN_BY_HOST as WITHDRAWN_BY_
 
 /// Every text, in the table's order.
 #[cfg(test)]
-pub const ALL: [&str; 28] = [
+pub const ALL: [&str; 29] = [
     PAUSED,
     REVOCATIONS_NOT_YET_CHECKED,
+    WAITING_FOR_THE_STATIONS_MAILBOX,
     DEVICE_LIST_UPDATE_PENDING,
     WAITING_FOR_UNLOCK,
     JOURNAL_HALTED,
@@ -192,6 +199,7 @@ mod tests {
         let ours: Vec<(&str, Vec<&str>)> = vec![
             (blocked, vec![PAUSED]),
             (blocked, vec![REVOCATIONS_NOT_YET_CHECKED]),
+            (blocked, vec![WAITING_FOR_THE_STATIONS_MAILBOX]),
             (blocked, vec![DEVICE_LIST_UPDATE_PENDING]),
             (blocked, vec![WAITING_FOR_UNLOCK]),
             (blocked, vec![JOURNAL_HALTED]),
