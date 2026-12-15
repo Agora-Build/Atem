@@ -828,6 +828,11 @@ impl R9Host {
             ]);
             if self.delegated {
                 features.push(atem_client::session::host_work::DELEGATED_FEATURE.to_owned());
+                // `work_interrupt`'s `rollback`, wherever `work_interrupt`
+                // is served (owner decision 2026-12-15, for Astation's
+                // agreement).
+                features
+                    .push(atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE.to_owned());
             }
             if self.alerts_advertised() {
                 features.push(atem_client::session::host_work::ALERTS_FEATURE.to_owned());

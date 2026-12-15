@@ -1229,6 +1229,7 @@ mod tests {
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
             principal: principal.into(),
             attachment_owner: String::new(),
             control_gen: 1,

@@ -1628,6 +1628,7 @@ impl HostBridge {
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
         })
     }
 

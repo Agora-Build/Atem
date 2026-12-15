@@ -1288,6 +1288,109 @@ impl HostBridge {
         ))
     }
 
+    /// A new task of `a` through `route` (`route_id` at `route_revision`,
+    /// as asked), before its checks: queued, a fresh `receipt_id`, the
+    /// sender's control generation and grant expiry now, its project its
+    /// session's workspace's (fixed at launch; `""`: none, or unknown and
+    /// the session matches no route yet). `work_enqueue`'s, and a rollback
+    /// task's (`work_interrupt` with `rollback`).
+    fn new_work_record(
+        &self,
+        a: &Sender,
+        route_id: &str,
+        route_revision: u64,
+        route: TaskRoute<'_>,
+        digest: String,
+        task: &hw::WorkTask,
+    ) -> WorkRecord {
+        WorkRecord {
+            delegated: None,
+            deadline_passed: false,
+            cancel_id: None,
+            list_stop: None,
+            rollback_of: None,
+            attachment_owner: attachment_owner(a),
+            principal: a.name(),
+            control_gen: self.host.control_gen(&a.name()),
+            authorization_expires_at: a.remote().and_then(|a| a.expires_at),
+            message: None,
+            route_id: route_id.into(),
+            route_revision,
+            profile_id: route.profile_id().into(),
+            profile_revision: route.profile_revision(),
+            project: self.session_task_project(&task.target.session_id),
+            digest,
+            task: task.clone(),
+            status: WorkStatus {
+                task_id: task.task_id.clone(),
+                receipt_id: uuid::Uuid::new_v4().to_string(),
+                state: WorkState::Queued,
+                detail: "waiting for a ready agent".into(),
+                result: None,
+                resolved: None,
+            },
+            turn_id: None,
+            user_message_id: None,
+        }
+    }
+
+    /// The checks a new task of `a` faces before it is stored, as
+    /// `work_enqueue` makes them (host-work-v1 §4 "Enqueue"): the route's
+    /// consent at its revision, the live session at its process generation
+    /// and its match to the route, the sender's scope (`work_allowed`,
+    /// `forbidden`); the deadline within the task lifetime from `wall`
+    /// (`invalid_request`); too many unresolved outcomes (design I.4.6,
+    /// `busy`); and, for a delegated sender, its admission record frozen
+    /// into `record` (design I.4.1; `busy` for a service whose class can't
+    /// be decided now). Nothing is stored.
+    fn admit_new_task(
+        &self,
+        record: &mut WorkRecord,
+        a: &Sender,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+        wall: u64,
+    ) -> Result<(), HostWorkError> {
+        if !self.work_allowed(record, a, sessions) {
+            return Err("forbidden".into());
+        }
+        let expires_at = record.task.expires_at;
+        if expires_at <= wall || expires_at > wall.saturating_add(hw::MAX_LIFETIME_MS) {
+            return Err("invalid_request".into());
+        }
+        self.unresolved_capacity(a)?;
+        record.delegated = self.admission(
+            a,
+            &record.route_id,
+            record.route_revision,
+            &record.task.target.session_id,
+        )?;
+        Ok(())
+    }
+
+    /// Stores `record`, a new task of `a` that passed [`HostBridge::admit_new_task`],
+    /// durable before the reply, with its admission record; its sender's
+    /// control generation kept from now on, its launch project registered,
+    /// and a scoped sender's task kept in its scope by its project once its
+    /// session is gone (`route_target_in_scope`).
+    fn store_new_task(&mut self, record: &WorkRecord, a: &Sender) -> Result<(), HostWorkError> {
+        self.work
+            .store
+            .as_ref()
+            .ok_or("busy")?
+            .enqueue(record)
+            .map_err(crate::runtime::store_busy::store_busy("enqueue"))?;
+        self.host.keep_principal(&record.principal);
+        self.keep_task_project(record);
+        if projects_scoped(a) {
+            keep_project(
+                &mut self.projects,
+                &mut self.work.kept_projects,
+                &record.project,
+            );
+        }
+        Ok(())
+    }
+
     fn work_host(&self) -> HostTarget {
         let ctx = self.host.context();
         HostTarget {
@@ -2607,37 +2710,8 @@ impl HostBridge {
                     &serde_json::to_vec(&(req.host(), route_id, route_revision, task))
                         .map_err(|_| "invalid_request")?,
                 );
-                let mut record = WorkRecord {
-                    delegated: None,
-                    deadline_passed: false,
-                    cancel_id: None,
-                    list_stop: None,
-                    attachment_owner: attachment_owner(&a),
-                    principal,
-                    control_gen: self.host.control_gen(&a.name()),
-                    authorization_expires_at: a.remote().and_then(|a| a.expires_at),
-                    message: None,
-                    route_id: route_id.clone(),
-                    route_revision: *route_revision,
-                    profile_id: route.profile_id().into(),
-                    profile_revision: route.profile_revision(),
-                    // Its session's workspace's project, fixed at launch
-                    // (`""`: none, or unknown and the session matches no
-                    // route yet).
-                    project: self.session_task_project(&task.target.session_id),
-                    digest,
-                    task: task.clone(),
-                    status: WorkStatus {
-                        task_id: task.task_id.clone(),
-                        receipt_id: uuid::Uuid::new_v4().to_string(),
-                        state: WorkState::Queued,
-                        detail: "waiting for a ready agent".into(),
-                        result: None,
-                        resolved: None,
-                    },
-                    turn_id: None,
-                    user_message_id: None,
-                };
+                let mut record =
+                    self.new_work_record(&a, route_id, *route_revision, route, digest, task);
                 if let Some(old) = store
                     .work(&task.task_id)
                     .map_err(crate::runtime::store_busy::store_busy("work"))?
@@ -2692,35 +2766,8 @@ impl HostBridge {
                     }
                     return Ok(ResultBody::Work { work: old.status });
                 }
-                if !self.work_allowed(&record, &a, cx.sessions) {
-                    return Err("forbidden".into());
-                }
-                if task.expires_at <= wall
-                    || task.expires_at > wall.saturating_add(hw::MAX_LIFETIME_MS)
-                {
-                    return Err("invalid_request".into());
-                }
-                // Too many unresolved outcomes (design I.4.6): a new task
-                // is refused, nothing recorded.
-                self.unresolved_capacity(&a)?;
-                // A delegated sender's task: its admission record, stored
-                // with it before the reply (design I.4.1).
-                record.delegated =
-                    self.admission(&a, route_id, *route_revision, &task.target.session_id)?;
-                store
-                    .enqueue(&record)
-                    .map_err(crate::runtime::store_busy::store_busy("enqueue"))?;
-                self.host.keep_principal(&record.principal);
-                self.keep_task_project(&record);
-                // A scoped sender's task stays in its scope by its project
-                // once its session is gone (`route_target_in_scope`).
-                if projects_scoped(&a) {
-                    keep_project(
-                        &mut self.projects,
-                        &mut self.work.kept_projects,
-                        &record.project,
-                    );
-                }
+                self.admit_new_task(&mut record, &a, cx.sessions, wall)?;
+                self.store_new_task(&record, &a)?;
                 Ok(ResultBody::Work {
                     work: record.status,
                 })
@@ -2861,7 +2908,9 @@ impl HostBridge {
                 resolution,
                 ..
             } => self.work_resolve(&a, req, task_id, resolution),
-            Request::WorkInterrupt { task_id, .. } => self.work_interrupt(&a, req, task_id, cx),
+            Request::WorkInterrupt {
+                task_id, rollback, ..
+            } => self.work_interrupt(&a, req, task_id, rollback.as_ref(), wall, cx),
             // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
             // reads under the `launch` op, nothing reserved or granted.
             Request::WorkspaceList { root, project, .. } => {
@@ -3172,6 +3221,7 @@ impl HostBridge {
                     deadline_passed: false,
                     cancel_id: None,
                     list_stop: None,
+                    rollback_of: None,
                     attachment_owner: attachment_owner(a),
                     principal: a.name(),
                     control_gen: self.host.control_gen(&a.name()),
@@ -3679,14 +3729,49 @@ impl HostBridge {
         paths: &[PathBuf],
     ) -> anyhow::Result<Result<(String, framing::Tag), String>> {
         let frame = self.collab_frame(r)?;
+        // A rollback task (`work_interrupt` with `rollback`): the task it
+        // undoes, and that task's prompt as the host keeps it now (`""` once
+        // its payload was dropped).
+        let rollback = match &r.rollback_of {
+            Some(of) => {
+                let store = self
+                    .work
+                    .store
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no host-work store"))?;
+                let request: String = store
+                    .work(&of.task_id)?
+                    .map(|of| of.task.prompt)
+                    .unwrap_or_default();
+                Some((of.task_id.as_str(), request))
+            }
+            None => None,
+        };
         let tag = framing::Tag::random();
         let paths: Option<Vec<String>> = paths
             .iter()
             .map(|p| p.to_str().map(str::to_string))
             .collect();
-        let prompt: Result<String, String> = match &paths {
-            None => Err("a screenshot path is not UTF-8".into()),
-            Some(paths) => {
+        let prompt: Result<String, String> = match (&paths, rollback) {
+            (None, _) => Err("a screenshot path is not UTF-8".into()),
+            // Atem's instruction, then the request as data (owner decision
+            // 2026-12-15): its own first line names the rollback task, its
+            // requester and route, as any task's.
+            (Some(_), Some((of, request))) => framing::rollback_prompt(
+                framing::Header::Task {
+                    task_id: &r.task.task_id,
+                    workflow_id: &r.task.workflow_id,
+                    sender: &r.principal,
+                    session: None,
+                    route_id: &r.route_id,
+                    message_id: None,
+                },
+                of,
+                &request,
+            )
+            .and_then(|p| p.render(&tag))
+            .map_err(|e| format!("the prompt could not be rendered: {e}")),
+            (Some(paths), None) => {
                 let screenshots: Vec<framing::Screenshot> = r
                     .task
                     .attachments
@@ -5227,6 +5312,7 @@ principals = ["local"]
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
             principal: principal.into(),
             attachment_owner: String::new(),
             control_gen,
@@ -5763,6 +5849,7 @@ principals = ["local"]
                 deadline_passed: false,
                 cancel_id: None,
                 list_stop: None,
+                rollback_of: None,
                 principal: "member:owner".into(),
                 attachment_owner: String::new(),
                 control_gen: 0,
@@ -7533,6 +7620,7 @@ launch = "on_message"
                 deadline_passed: false,
                 cancel_id: None,
                 list_stop: None,
+                rollback_of: None,
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
                 control_gen,
@@ -8314,6 +8402,7 @@ launch = "on_message"
                         deadline_passed: false,
                         cancel_id: None,
                         list_stop: None,
+                        rollback_of: None,
                         principal: "browser:b".into(),
                         attachment_owner: String::new(),
                         control_gen: 2,

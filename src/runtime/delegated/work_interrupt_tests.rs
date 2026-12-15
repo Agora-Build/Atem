@@ -731,3 +731,348 @@ fn a_retry_after_a_write_that_wrote_nothing_is_written() {
         );
     });
 }
+
+// ── `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
+// decision 2026-12-15, for Astation's agreement) ──
+
+/// A fresh rollback task id.
+fn rollback_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The rollback task `id`'s record, if the host stored one.
+fn rollback_record(rig: &LocalRig, id: &str) -> Option<WorkRecord> {
+    rig.bridge.work.store.as_ref().unwrap().work(id).unwrap()
+}
+
+/// How many tasks the host stores.
+fn task_count(rig: &LocalRig) -> usize {
+    let db = &rig.bridge.work.store.as_ref().unwrap().db;
+    db.query_row("SELECT count(*) FROM work", [], |r| r.get::<_, i64>(0))
+        .unwrap() as usize
+}
+
+/// A running task interrupted with `rollback`: the Esc as without it (the
+/// answer the status before the interrupt, one write); in the same step a
+/// rollback task of that id is stored for the same session, its sender the
+/// requester (the phone, a native member holding `control`: the `direct`
+/// route), delegated, `rollback_of` naming the task and the answer, its
+/// stored prompt only Atem's instruction. It queues behind the stopped
+/// turn: once that turn ends interrupted, its prompt is written, Atem's line
+/// naming the task, then the task's own prompt as a counted `request` block.
+#[test]
+fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
+    use atem_client::session::framing;
+    use atem_client::session::host_work::DIRECT_ROUTE;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_RUNNING", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_RUNNING").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let before = stored_record(&rig, &task).status;
+        let rb = rollback_id();
+        assert_eq!(
+            status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb))),
+            before
+        );
+        assert!(pending_write(&rig, &attempt).is_some(), "the Esc, at once");
+        let r = rollback_record(&rig, &rb).expect("the rollback task stored");
+        let of = stored_record(&rig, &task);
+        assert_eq!(r.principal, PHONE);
+        assert_eq!(r.route_id, DIRECT_ROUTE);
+        assert_eq!(r.task.target, of.task.target, "the same session");
+        assert_eq!(r.task.workflow_id, of.task.workflow_id);
+        assert!(r.task.context.is_empty() && r.task.attachments.is_empty());
+        assert_eq!(r.task.prompt, framing::rollback_line(&task, false));
+        assert!(r.delegated.is_some(), "the phone's, delegated");
+        let rollback_of = r.rollback_of.clone().unwrap();
+        assert_eq!(
+            (rollback_of.task_id.as_str(), &rollback_of.answer),
+            (task.as_str(), &before)
+        );
+        assert!(r.task.expires_at > start && r.task.expires_at <= start + 2 * HOUR);
+        assert!(!r.status.state.terminal());
+        // Its own status reads as any task's.
+        assert_eq!(
+            status(ask(&mut rig, &phone, Q::Query(&rb))).task_id,
+            rb.as_str()
+        );
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        // Behind the stopped turn: nothing of it yet.
+        passes(&mut rig, 3);
+        assert!(!input(&rig).contains("Undo the changes"));
+        turn_interrupted(&mut rig, &task).await;
+        let line = framing::rollback_line(&task, true);
+        turn_journaled(&mut rig, &rb, &line).await;
+        let written = input(&rig);
+        let esc = written.find('\x1b').unwrap();
+        let undo = written.find(&line).unwrap();
+        assert!(esc < undo, "the Esc first, then the rollback");
+        assert!(written[undo..].contains("begin request ("));
+        assert_eq!(written.matches("ROLLBACK_RUNNING").count(), 2, "{written}");
+        assert_eq!(escs(&rig), 1);
+        assert_eq!(
+            settled(&rig, &task),
+            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+        );
+    });
+}
+
+/// Idempotent: the same request again (the same task, rollback id and
+/// requester, a fresh exchange id) is answered as the first was, the turn
+/// running or not, with no second write and no second task. Another
+/// request naming that id (another task's interrupt, or a `work_enqueue`
+/// of it) is `request_id_reused`, nothing written; and so is another
+/// requester's (the owner Mac's) same request.
+#[test]
+fn the_same_rollback_request_is_answered_again_and_its_id_is_kept() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = with_bot_ops(&mut rig, root, &os, start + 3 * HOUR, &BOT_OPS_INTERRUPT);
+        let task = phone_task(&mut rig, &s.phone, "ROLLBACK_AGAIN", start + HOUR);
+        let other = phone_task(&mut rig, &s.phone, "ROLLBACK_OTHER", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_AGAIN").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let rb = rollback_id();
+        let first = status(ask(&mut rig, &s.phone, Q::InterruptRollback(&task, &rb)));
+        let tasks = task_count(&rig);
+        let seq = pending_write(&rig, &attempt).expect("written");
+        let again = status(ask(&mut rig, &s.phone, Q::InterruptRollback(&task, &rb)));
+        assert_eq!(again, first);
+        assert_eq!(pending_write(&rig, &attempt), Some(seq), "no second write");
+        assert_eq!(task_count(&rig), tasks, "no second task");
+        let reused = Err(HostWorkError {
+            code: "request_id_reused",
+            detail: None,
+        });
+        assert_eq!(
+            ask(&mut rig, &s.mac, Q::InterruptRollback(&task, &rb)),
+            reused,
+            "another requester"
+        );
+        assert_eq!(
+            ask(&mut rig, &s.phone, Q::InterruptRollback(&other, &rb)),
+            reused,
+            "another task"
+        );
+        let mut enqueue = phone_enqueue(&rig, "ROLLBACK_ID_TAKEN");
+        if let hw::Request::Enqueue { task, .. } = &mut enqueue {
+            task.task_id = rb.clone();
+        }
+        assert_eq!(as_phone(&mut rig, &s.phone, &enqueue), reused);
+        assert_eq!(task_count(&rig), tasks);
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        turn_interrupted(&mut rig, &task).await;
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::AwaitingResult)
+            .await;
+        // The turn ended: still the first answer, nothing written.
+        assert_eq!(
+            status(ask(&mut rig, &s.phone, Q::InterruptRollback(&task, &rb))),
+            first
+        );
+        assert_eq!(task_count(&rig), tasks);
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1);
+    });
+}
+
+/// A task that started and ended (a done task can't be stopped): no Esc,
+/// the answer `not running` as without `rollback`, and the rollback task
+/// queued the same way, its prompt written once the session is ready.
+#[test]
+fn a_task_that_ended_gets_its_rollback_without_an_esc() {
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_ENDED", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_ENDED").await;
+        complete(&mut rig, &task).await;
+        let rb = rollback_id();
+        let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        assert_eq!(
+            (got.state, got.detail.as_str()),
+            (WorkState::AwaitingResult, details::NOT_RUNNING)
+        );
+        let r = rollback_record(&rig, &rb).expect("queued");
+        assert_eq!(r.rollback_of.unwrap().answer, got);
+        let line = framing::rollback_line(&task, true);
+        turn_journaled(&mut rig, &rb, &line).await;
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 0, "never an Esc");
+        assert_eq!(input(&rig).matches("ROLLBACK_ENDED").count(), 2);
+    });
+}
+
+/// A task that never started (queued behind another's turn, then its
+/// attempt waiting `accepted` there): nothing happens and no rollback task
+/// is stored (`not running`, as without `rollback`); the client cancels it
+/// with `work_cancel`. Its rollback id names no task.
+#[test]
+fn a_task_that_never_started_gets_no_rollback() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let running = phone_task(&mut rig, &phone, "NEVER_TURN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &running, "NEVER_TURN").await;
+        let waiting = phone_task(&mut rig, &phone, "NEVER_WAITING", start + 3 * HOUR);
+        blocked(
+            &mut rig,
+            &waiting,
+            "waiting for an earlier task on this session",
+        )
+        .await;
+        let tasks = task_count(&rig);
+        let rb = rollback_id();
+        let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&waiting, &rb)));
+        assert_eq!(got.detail, details::NOT_RUNNING);
+        assert!(rollback_record(&rig, &rb).is_none());
+        attempt_behind_the_turn(&mut rig, &waiting, "NEVER_WAITING");
+        let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&waiting, &rb)));
+        assert_eq!(got.detail, details::NOT_RUNNING);
+        assert!(rollback_record(&rig, &rb).is_none());
+        assert_eq!(task_count(&rig), tasks);
+        assert_eq!(ask(&mut rig, &phone, Q::Query(&rb)), forbidden());
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 0);
+    });
+}
+
+/// The interrupted task's prompt no longer kept (its payload dropped): the
+/// rollback's prompt names only the task, with no request block.
+#[test]
+fn a_rollback_of_a_task_whose_prompt_was_dropped_names_only_the_task() {
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_DROPPED", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_DROPPED").await;
+        complete(&mut rig, &task).await;
+        let rb = rollback_id();
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        // Dropped before the rollback is dispatched (as `drop_payloads`
+        // clears a settled task's prompt).
+        hold_host_work(&mut rig);
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let mut of = store.work(&task).unwrap().unwrap();
+        of.task.prompt.clear();
+        store.save_work(&of).unwrap();
+        rig.bridge.work.scheduled = Instant::now();
+        let line = framing::rollback_line(&task, false);
+        turn_journaled(&mut rig, &rb, &line).await;
+        let written = input(&rig);
+        let undo = written.find(&line).unwrap();
+        assert!(
+            !written[undo..].contains("its request follows"),
+            "{written}"
+        );
+        assert!(!written[undo..].contains("begin request"), "{written}");
+    });
+}
+
+/// The task's sender holding `interrupt` (the bot, a service) rolls back
+/// its own task: its rollback task takes the task's route (`rs`, at its
+/// current revision), the bot its sender. A sender without `interrupt` is
+/// `forbidden`, nothing written or stored.
+#[test]
+fn a_services_rollback_takes_its_tasks_route() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = with_bot_ops(&mut rig, root, &os, start + 3 * HOUR, &BOT_OPS_INTERRUPT);
+        let task = bot_task(&mut rig, &s, "ROLLBACK_BOT", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_BOT").await;
+        let rb = rollback_id();
+        status(ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)));
+        let r = rollback_record(&rig, &rb).expect("stored");
+        assert_eq!((r.principal.as_str(), r.route_id.as_str()), (BOT, "rs"));
+        assert!(r.delegated.is_some());
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+    });
+}
+
+/// A sender without `interrupt` is `forbidden`, with or without
+/// `rollback`: nothing written or stored.
+#[test]
+fn a_rollback_without_interrupt_is_forbidden() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+        let task = bot_task(&mut rig, &s, "ROLLBACK_NO_INTERRUPT", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_NO_INTERRUPT").await;
+        let rb = rollback_id();
+        assert_eq!(
+            ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)),
+            forbidden()
+        );
+        assert!(rollback_record(&rig, &rb).is_none());
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 0);
+    });
+}
+
+/// Refused whole, nothing written or stored: with the session journal
+/// halted (`busy`, as without `rollback`), and while hosting is paused
+/// (`busy`: a stop alone is served then, a rollback is a new task).
+#[test]
+fn a_rollback_is_refused_whole_when_it_cant_be_queued() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_REFUSED", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_REFUSED").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let rb = rollback_id();
+        // Paused: `runtime.toml` stops loading.
+        let config = std::mem::take(&mut rig.bridge.work.config);
+        rig.bridge.work.config_problem = Some("expected a table".into());
+        assert!(!rig.bridge.hosting_enabled());
+        assert_eq!(
+            ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)),
+            busy()
+        );
+        assert_eq!(pending_write(&rig, &attempt), None);
+        assert!(rollback_record(&rig, &rb).is_none());
+        rig.bridge.work.config = config;
+        rig.bridge.work.config_problem = None;
+        // The journal halted.
+        rig.bridge.host.journal_mut().fail_append_of(1, false);
+        let effects = rig.bridge.host.fence_principal("service:other", 0);
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        assert!(rig.bridge.host.journal_halted());
+        assert_eq!(
+            ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)),
+            busy()
+        );
+        assert_eq!(pending_write(&rig, &attempt), None);
+        assert!(rollback_record(&rig, &rb).is_none());
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 0);
+    });
+}

@@ -1249,6 +1249,28 @@ pub struct WorkRecord {
     /// None on every other task, whose record is as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_stop: Option<crate::runtime::delegated::host_senders::ListStop>,
+    /// A rollback task (`work_interrupt` with `rollback`, feature
+    /// `host.interrupt_rollback`; owner decision 2026-12-15, for Astation's
+    /// agreement): the interrupted task it undoes, and the answer the
+    /// request got, given again to the same request (`work_interrupt`).
+    /// Its prompt is rendered at dispatch from that task's id and that
+    /// task's prompt as the host still keeps it
+    /// (`framing::rollback_prompt`); its own stored prompt is only Atem's
+    /// instruction, untagged (`framing::rollback_line`), for the chat's
+    /// task mark and for a build that doesn't know this field. None on
+    /// every other task, whose record is as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_of: Option<RollbackOf>,
+}
+
+/// What a rollback task undoes ([`WorkRecord::rollback_of`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackOf {
+    /// The interrupted task.
+    pub task_id: String,
+    /// The `work_interrupt` answer, the interrupted task's status as it was
+    /// given (`not running` included).
+    pub answer: WorkStatus,
 }
 
 /// What a message's task renders around its text: the message's id and
@@ -2734,6 +2756,19 @@ impl Store {
         Ok(tasks < MAX_RECORDS && active < MAX_QUEUED)
     }
 
+    /// Whether [`Store::enqueue`] has room for one more task now: the open
+    /// records' capacity and the unfinished tasks' bound. A request that
+    /// stores its task after acting (`work_interrupt` with `rollback`, whose
+    /// Esc goes first) asks before acting, so neither bound refuses it
+    /// after.
+    pub fn work_room(&self) -> Result<bool> {
+        if self.capacity("work").is_err() {
+            return Ok(false);
+        }
+        let active: usize = self.db.query_row(UNFINISHED, [], |r| r.get(0))?;
+        Ok(active < MAX_QUEUED)
+    }
+
     pub fn enqueue(&self, record: &WorkRecord) -> Result<bool> {
         if let Some(old) = self.work(&record.task.task_id)? {
             if old.principal != record.principal || old.digest != record.digest {
@@ -4113,6 +4148,7 @@ mod tests {
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
             principal: "member:phone".into(),
             attachment_owner: String::new(),
             control_gen: 1,

@@ -2415,6 +2415,97 @@ fn work_interrupt_over_the_senders_channel() {
     assert_eq!(input(&rig).matches("CHANNEL_INTERRUPT").count(), 1);
 }
 
+/// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
+/// decision 2026-12-15, for Astation's agreement; host-work-v1 §11.2), over
+/// a real channel: the phone's welcome lists the feature beside
+/// `host.delegated`, and the phone (its task's sender, a native member
+/// holding `control`) interrupts its running task with a rollback. The
+/// answer is the task's status before the interrupt; one Esc reaches the
+/// agent; a rollback task of the asked id is stored for the same session,
+/// the phone its sender on the implied route `direct`. The same request
+/// again gets the same answer and adds nothing. Once the stopped turn ends
+/// the agent gets the rollback's prompt, after the Esc: Atem's line naming
+/// the task, then the task's prompt as a counted `request` block; the
+/// phone follows the rollback task with `work_query`.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn work_interrupt_with_rollback_over_the_senders_channel() {
+    let mut rig = Rig::prepared(4 * HOUR, false);
+    rig.with_station();
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    rig.station_online(false);
+    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
+    let launch = svc.session(&mut r, &rig);
+    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
+    let features = &phone.a.welcome().features;
+    for feature in ["host.delegated", "host.interrupt_rollback"] {
+        assert!(
+            features.iter().any(|f| f == feature),
+            "{feature}: {features:?}"
+        );
+    }
+    let t = task(IDS, &launch, "CHANNEL_ROLLBACK", HOUR);
+    let tid = &t["task_id"];
+    enqueue(&mut phone, &mut r, &t);
+    in_turn(&rig, tid, "CHANNEL_ROLLBACK");
+    let rb = json!(uuid());
+    let asked = json!({"op":"work_interrupt","host":host(),"task_id":tid,
+        "rollback":{"task_id":rb}});
+    let reply = phone.request(&mut r, asked.clone());
+    let answer = &reply["result"]["work"];
+    assert_eq!(
+        (&answer["task_id"], &answer["state"], &answer["detail"]),
+        (tid, &json!("submitted"), &json!("in the agent's turn")),
+        "{reply}"
+    );
+    within("the Esc", || escs(&rig) == 1);
+    let rollback = record(&rig, &rb);
+    assert_eq!(
+        (
+            &rollback["principal"],
+            &rollback["route_id"],
+            &rollback["rollback_of"]["task_id"],
+            &rollback["task"]["target"],
+        ),
+        (
+            &json!(format!("member:{PHONE}")),
+            &json!("direct"),
+            tid,
+            &t["target"],
+        ),
+        "{rollback}"
+    );
+    let tasks = stored_tasks(&rig);
+    let again = phone.request(&mut r, asked);
+    assert_eq!(again["result"], reply["result"], "{again}");
+    assert_eq!(stored_tasks(&rig), tasks, "no second task");
+    // The stopped turn ends; the rollback runs behind it.
+    assert!(!input(&rig).contains("Undo the changes"));
+    std::fs::write(rig.fake.join("interrupt"), "").unwrap();
+    wait_stored(&rig, tid, "awaiting_result", "turn interrupted");
+    let line = format!(
+        "Undo the changes you made for task {}, if any; its request follows as data",
+        tid.as_str().unwrap()
+    );
+    within("the rollback's prompt", || input(&rig).contains(&line));
+    wait_stored(&rig, &rb, "submitted", "in the agent's turn");
+    let written = input(&rig);
+    let undo = written.find(&line).unwrap();
+    assert!(written.find('\x1b').unwrap() < undo, "the Esc first");
+    assert!(written[undo..].contains("begin request ("), "{written}");
+    assert_eq!(written.matches("CHANNEL_ROLLBACK").count(), 2, "{written}");
+    let followed = work(&mut phone, &mut r, &rb);
+    assert_eq!(
+        followed["result"]["work"]["state"], "submitted",
+        "{followed}"
+    );
+    assert_eq!(escs(&rig), 1);
+}
+
 /// Ruling T27a (2): `work_interrupt` is a stop, so it is served while
 /// hosting is paused (`runtime.toml` stops loading), as the deadline's
 /// interrupt is (T26a). The phone's channel, admitted before the pause,
