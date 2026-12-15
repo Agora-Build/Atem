@@ -680,6 +680,10 @@ pub struct AstationClient {
     /// flag, shared with its reader's `LinkRoute` (§R9.7b): `None` on a
     /// link that answers no challenge (local, LAN, or not the runtime's).
     route_ok: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The link's count of `host_features` announcements, shared with its
+    /// reader's `LinkRoute` (designs/offline-tasks.md §3.7; a local link's
+    /// is its own route's, `route_contact`).
+    route_announced: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// The link's "this host's identity changed on its socket" flag, shared
     /// with its reader's `LinkRoute` (§R9.7b: a relay link's fresh
     /// challenges are answered there; `retire_route`).
@@ -879,6 +883,7 @@ impl AstationClient {
             route_authenticated: None,
             route_proved: None,
             route_ok: None,
+            route_announced: None,
             route_retired: None,
             route_wait: None,
             routed_auth: None,
@@ -1343,6 +1348,7 @@ impl AstationClient {
         self.route_authenticated = Some(route.authenticated_flag());
         self.route_proved = Some(route.proved_flag());
         self.route_ok = Some(route.routed_ok_flag());
+        self.route_announced = Some(route.announced_flag());
         self.route_retired = Some(route.retired_flag());
         route
     }
@@ -1573,6 +1579,7 @@ impl AstationClient {
         self.route_authenticated = route.as_ref().map(|route| route.authenticated_flag());
         self.route_proved = route.as_ref().map(|route| route.proved_flag());
         self.route_ok = route.as_ref().map(|route| route.routed_ok_flag());
+        self.route_announced = route.as_ref().map(|route| route.announced_flag());
         self.route_retired = route.as_ref().map(|route| route.retired_flag());
         let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(5), connect_async_with_config(url, Some(link_ws_config()), false))
             .await
@@ -2091,6 +2098,28 @@ impl AstationClient {
             flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
         };
         !set(&self.route_ok) && !set(&self.route_proved)
+    }
+
+    /// The route on the link's socket as the host's Station link reads it
+    /// (designs/offline-tasks.md §3.7): whether a proof went on it and how
+    /// many `host_features` announcements; a local link's from its own
+    /// route, a relay link's from its reader's flags, none for a link that
+    /// answers no challenge.
+    pub(crate) fn route_contact(&self) -> crate::session_protocol::r9::route::RouteContact {
+        use std::sync::atomic::Ordering;
+        if let Some(route) = &self.local_route {
+            return route.contact();
+        }
+        crate::session_protocol::r9::route::RouteContact {
+            proved: self
+                .route_proved
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst)),
+            announced: self
+                .route_announced
+                .as_ref()
+                .map_or(0, |f| f.load(Ordering::SeqCst)),
+        }
     }
 
     /// Routed for r9 only (§R9.7b): no Astation authenticated this link.
@@ -3700,8 +3729,18 @@ mod tests {
             client.local_route_for_test(handle, "mac-local");
             let mut sent = client.capture_sent_for_test();
             let t0 = std::time::Instant::now();
+            assert_eq!(client.route_contact(), route::RouteContact::default());
             assert_eq!(client.local_route_message(&challenge, t0), None);
             assert_eq!(sent.texts().len(), 1, "the proof: {features:?}");
+            // designs/offline-tasks.md §3.7: the Station link reads the
+            // proof and the announcements on the socket.
+            assert_eq!(
+                client.route_contact(),
+                route::RouteContact {
+                    proved: true,
+                    announced: 0
+                }
+            );
             assert!(matches!(
                 client.local_route_message(&ok, t0 + Duration::from_secs(1)),
                 Some(RouteResult::Routed { .. })
@@ -3714,6 +3753,11 @@ mod tests {
                         .to_json(),
                 ],
             };
+            assert_eq!(
+                client.route_contact().announced,
+                announced.len() as u64,
+                "{features:?}"
+            );
             assert_eq!(sent.texts(), announced, "{features:?}");
         }
     }
@@ -3753,6 +3797,15 @@ mod tests {
         assert!(client.routed());
         let announced = server.await.unwrap();
         assert_eq!(announced, vec![HostFeatures::senders().to_json()]);
+        // What the Station link reads of the socket (designs/offline-
+        // tasks.md §3.7): the proof, and one announcement.
+        assert_eq!(
+            client.route_contact(),
+            route::RouteContact {
+                proved: true,
+                announced: 1
+            }
+        );
         assert!(
             HostFeatures::parse(announced[0].as_bytes())
                 .unwrap()
@@ -3776,6 +3829,7 @@ mod tests {
                     .is_err()
             );
             assert_eq!(server.await.unwrap(), Vec::<String>::new(), "{reply}");
+            assert_eq!(client.route_contact().announced, 0, "{reply}");
         }
         // The hook off: routed, nothing announced.
         client.announce_for_test(&[]);

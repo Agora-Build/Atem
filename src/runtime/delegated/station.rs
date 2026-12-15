@@ -58,6 +58,7 @@ use super::mailbox::MailboxClient;
 use super::puts::PutClient;
 use super::start::StationFetch;
 use super::sync::FeedSync;
+use crate::session_protocol::r9::route::RouteContact;
 use atem_client::SignedObject;
 use atem_client::control::{
     Accept, ControlSync, ControlSyncResult, Heads, MembershipFetch, RefusedCall, RelayError, ToHost,
@@ -173,6 +174,121 @@ pub enum MailTo {
     Both,
 }
 
+/// What the host knows of its native mailbox's announcement on the live
+/// Station link ([`Station::native_known`]; designs/offline-tasks.md §3.7,
+/// and the gate's ruling on row 5's re-review: only (a) no Station on the
+/// link or (b) the live link's `heads`, read after this host's
+/// announcement on its socket, carrying none, count as not announced;
+/// what isn't known yet counts as closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeKnown {
+    /// No Station on the link: no link at all, or Astation's local link on
+    /// whose socket no Station has shown itself (no route proof, no
+    /// announcement, no Station message: VII.A test 20's host reached only
+    /// on the local network). Nothing to wait for.
+    NoStation,
+    /// The live link's `heads`, read after this host's announcement on its
+    /// socket, tell none: the second such `heads` (the first may have been
+    /// sent before the Station read the announcement), or one carrying
+    /// host senders' mailbox (the same announcement, so the Station took
+    /// it). Nothing to wait for.
+    NotAnnounced,
+    /// The live link's `heads` carry this host's native mailbox (its
+    /// client's `open` decides).
+    Announced,
+    /// Not known on the live link yet, why: counts as closed.
+    Unknown(&'static str),
+}
+
+/// [`NativeKnown::Unknown`]: an identity change on the live link
+/// (§11.4): nothing read on that socket counts until a new one.
+pub const NATIVE_MOVED: &str = "this host's identity changed";
+/// [`NativeKnown::Unknown`]: the Station suspended this host's service
+/// (III.5): a relay or routed socket's until a new socket, Astation's local
+/// link's until its feed is read again.
+pub const NATIVE_SUSPENDED: &str = "the Station suspended this host's service";
+/// [`NativeKnown::Unknown`]: no `heads` on this link generation yet.
+pub const NATIVE_NO_HEADS: &str = "waiting for the Station's heads";
+/// [`NativeKnown::Unknown`]: `heads`, but no announcement of this host's
+/// on the link's socket (the Station takes one only after a verified route
+/// proof).
+pub const NATIVE_UNANNOUNCED: &str = "this host hasn't announced host.native_mail on this link yet";
+/// [`NativeKnown::Unknown`]: this host announced on the link's socket, and
+/// no `heads` read since tells yet.
+pub const NATIVE_AWAITING: &str = "waiting for the Station's heads after this host's announcement";
+/// [`NativeKnown::Unknown`]: a native mailbox the `heads` carried since
+/// this host's latest announcement, then didn't (the Station retired the
+/// announcement: a fresh proof under way), until this host's next.
+pub const NATIVE_DROPPED: &str = "the Station stopped announcing this host's native mailbox";
+
+/// What the link told of the native mailbox's announcement
+/// ([`Station::native_known`]): per socket, the route on it and the
+/// `heads` read since this host's latest announcement there; per link
+/// generation, whether a `heads` came.
+#[derive(Debug, Default)]
+struct NativeSeen {
+    socket: Option<u64>,
+    link_gen: Option<u64>,
+    /// The route on the socket ([`Station::on_route`]).
+    contact: RouteContact,
+    /// A Station's message read on the socket.
+    station_read: bool,
+    /// A `heads` read on this link generation.
+    heads_this_gen: bool,
+    /// Since this host's latest announcement on the socket: `heads` read,
+    /// whether one carried the native mailbox, whether one carried host
+    /// senders' mailbox, and whether one dropped the native mailbox after
+    /// one carried it.
+    heads_after: u32,
+    carried: bool,
+    taken: bool,
+    dropped: bool,
+}
+
+impl NativeSeen {
+    /// The link now (`None`: down, its socket kept): a new socket starts
+    /// afresh, a new generation waits for its own `heads`.
+    fn on_link(&mut self, link: Option<&StationLink>) {
+        if let Some(link) = link
+            && self.socket != Some(link.socket)
+        {
+            *self = NativeSeen {
+                socket: Some(link.socket),
+                ..NativeSeen::default()
+            };
+        }
+        let link_gen = link.map(|l| l.link_gen);
+        if self.link_gen != link_gen {
+            self.link_gen = link_gen;
+            self.heads_this_gen = false;
+        }
+    }
+
+    fn on_route(&mut self, contact: RouteContact) {
+        if contact.announced != self.contact.announced {
+            self.heads_after = 0;
+            self.carried = false;
+            self.taken = false;
+            self.dropped = false;
+        }
+        self.contact = contact;
+    }
+
+    fn on_heads(&mut self, carried: bool, taken: bool) {
+        self.heads_this_gen = true;
+        if self.contact.announced == 0 {
+            return;
+        }
+        self.heads_after = self.heads_after.saturating_add(1);
+        if carried {
+            self.carried = true;
+        } else if self.carried {
+            self.dropped = true;
+        }
+        self.taken |= taken;
+    }
+}
+
 /// A call the host sends its Station on the link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
@@ -222,6 +338,9 @@ pub struct Station {
     pub native: MailboxClient,
     /// The host's puts into other hosts' mailboxes, only with `senders`.
     pub puts: PutClient,
+    /// What the link told of the host's native mailbox's announcement
+    /// ([`Station::native_known`]), only with `native_mail`.
+    native_seen: NativeSeen,
     /// The host's monotonic clock at the last tick (ms).
     now: u64,
     /// `heads` read.
@@ -271,6 +390,7 @@ impl Default for Station {
             mailbox: MailboxClient::default(),
             native: MailboxClient::native(),
             puts: PutClient::default(),
+            native_seen: NativeSeen::default(),
             now: 0,
             heads: 0,
             refusals: [0; 3],
@@ -320,6 +440,7 @@ impl Station {
                 self.mailbox.on_link(None);
                 self.native.on_link(None);
                 self.puts.on_link(None);
+                self.native_seen.on_link(None);
             }
             return;
         };
@@ -337,8 +458,63 @@ impl Station {
                 self.mailbox.on_link(self.link.as_ref());
                 self.native.on_link(self.link.as_ref());
                 self.puts.on_link(self.link.as_ref());
+                self.native_seen.on_link(self.link.as_ref());
             }
         }
+    }
+
+    /// The route on the link's socket as the link's client has it now
+    /// (`AstationClient::route_contact`: a proof went on it, and how many
+    /// `host_features` announcements), for [`Station::native_known`]. A
+    /// new announcement starts the count of `heads` read after it again.
+    pub fn on_route(&mut self, contact: RouteContact) {
+        if self.link.is_some() {
+            self.native_seen.on_route(contact);
+        }
+    }
+
+    /// What the host knows now of its native mailbox's announcement on the
+    /// live link (designs/offline-tasks.md §3.7; the gate's ruling, row 5's
+    /// re-review): with no Station on the link nothing is to wait for; a
+    /// native mailbox counts as not announced only once the live link's
+    /// `heads`, read after this host's `host_features` announcement on its
+    /// socket, tell none; anything else not known yet counts as closed
+    /// ([`NativeKnown`]).
+    pub fn native_known(&self) -> NativeKnown {
+        let Some(link) = &self.link else {
+            return NativeKnown::NoStation;
+        };
+        if self.feed.moved_socket().is_some() {
+            return NativeKnown::Unknown(NATIVE_MOVED);
+        }
+        if self.feed.suspension_holds() {
+            return NativeKnown::Unknown(NATIVE_SUSPENDED);
+        }
+        let seen = &self.native_seen;
+        // Astation's local link with no Station behind it on this socket
+        // (VII.A test 20: a host reached only on the local network).
+        if link.kind == LinkKind::Local
+            && seen.contact == RouteContact::default()
+            && !seen.station_read
+        {
+            return NativeKnown::NoStation;
+        }
+        if !seen.heads_this_gen {
+            return NativeKnown::Unknown(NATIVE_NO_HEADS);
+        }
+        if self.native.announced().is_some() {
+            return NativeKnown::Announced;
+        }
+        if seen.contact.announced == 0 {
+            return NativeKnown::Unknown(NATIVE_UNANNOUNCED);
+        }
+        if seen.dropped {
+            return NativeKnown::Unknown(NATIVE_DROPPED);
+        }
+        if seen.taken || seen.heads_after >= 2 {
+            return NativeKnown::NotAnnounced;
+        }
+        NativeKnown::Unknown(NATIVE_AWAITING)
     }
 
     /// The link now (the feeds read its origin).
@@ -392,6 +568,8 @@ impl Station {
             self.after_suspension += 1;
             return Inbound::Nothing;
         }
+        // A Station is behind the link (designs/offline-tasks.md §3.7).
+        self.native_seen.station_read = true;
         // The mailbox's messages only while a mailbox of the host's own
         // runs (`host.senders`, `host.native_mail`), each for its client.
         if (self.senders || self.native_mail)
@@ -422,6 +600,7 @@ impl Station {
         match ToHost::decode_mailboxes(bytes.as_bytes(), accept) {
             Ok((ToHost::Heads(heads), mailboxes)) => {
                 self.heads += 1;
+                let taken = mailboxes.mailbox.is_some();
                 if self.senders {
                     // Puts go once the Station associated the link: a
                     // `heads` with this host's mailbox.
@@ -429,8 +608,15 @@ impl Station {
                     self.mailbox.on_heads(mailboxes.mailbox);
                 }
                 // The native mailbox's head, for its own client
-                // (designs/offline-tasks.md §3.2).
+                // (designs/offline-tasks.md §3.2), and what the `heads`
+                // tells of its announcement (§3.7): host senders' mailbox
+                // beside it says the Station took this host's
+                // announcement, which lists both.
                 if self.native_mail {
+                    if !self.feed.socket_ended() {
+                        self.native_seen
+                            .on_heads(mailboxes.native_mailbox.is_some(), taken);
+                    }
                     self.native.on_heads(mailboxes.native_mailbox);
                 }
                 // Another identity's association: nothing fetched, no head
@@ -617,6 +803,7 @@ impl Station {
             "feed": self.feed.dump(),
             "mailbox": self.senders.then(|| self.mailbox.dump()),
             "native_mailbox": self.native_mail.then(|| self.native.dump()),
+            "native_known": self.native_mail.then(|| format!("{:?}", self.native_known())),
             "puts": self.senders.then(|| self.puts.dump()),
         })
     }
@@ -997,6 +1184,184 @@ mod tests {
     }
 
     const MAILBOX: &str = "9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f";
+
+    /// The route on the link's socket: a proof went, `announced`
+    /// announcements.
+    fn contact(announced: u64) -> RouteContact {
+        RouteContact {
+            proved: true,
+            announced,
+        }
+    }
+
+    /// designs/offline-tasks.md §3.7 (and the gate's ruling): a native
+    /// mailbox counts as not announced only with no Station on the link (no
+    /// link at all, or Astation's local link with no Station shown on its
+    /// socket: no proof, announcement or Station message), or once the live
+    /// link's `heads`, read after this host's announcement on its socket,
+    /// tell none: the second such `heads` (the first may have crossed the
+    /// announcement), or one carrying host senders' mailbox (the same
+    /// announcement taken). Everything else is not known yet, never "none":
+    /// before the first `heads` on a link generation, `heads` with no
+    /// announcement of this host's on the socket, the first after one, and
+    /// one dropping a native mailbox announced since this host's latest
+    /// announcement (until the next). A new announcement starts the count
+    /// again; a new link generation on the same socket waits for its own
+    /// `heads`; a new socket starts afresh.
+    #[test]
+    fn the_native_mailbox_is_not_announced_only_when_the_host_can_tell() {
+        let native = Some((NATIVE_MAILBOX, 3));
+        let mut s = Station::with_features(false, true);
+        assert_eq!(s.native_known(), NativeKnown::NoStation, "no link");
+        // Astation's local link, no Station shown on its socket.
+        s.sync_link(
+            Some(1),
+            1,
+            || LinkKind::Local,
+            || Some("https://s.test".into()),
+        );
+        s.on_route(RouteContact::default());
+        assert_eq!(s.native_known(), NativeKnown::NoStation);
+        // A proof went on it: a Station is behind it.
+        s.on_route(RouteContact {
+            proved: true,
+            announced: 0,
+        });
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_HEADS));
+        // A Station's message on another local socket shows one too.
+        s.sync_link(
+            Some(2),
+            2,
+            || LinkKind::Local,
+            || Some("https://s.test".into()),
+        );
+        assert_eq!(s.native_known(), NativeKnown::NoStation);
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_UNANNOUNCED));
+
+        // A routed link: a Station from the start.
+        let mut s = Station::with_features(false, true);
+        up(&mut s, 1);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_HEADS));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_UNANNOUNCED));
+        s.on_route(contact(1));
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+        s.receive(&heads(5), None, None);
+        assert_eq!(
+            s.native_known(),
+            NativeKnown::Unknown(NATIVE_AWAITING),
+            "the first may have crossed it"
+        );
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+        // A new generation on the same socket: its own heads first.
+        up(&mut s, 2);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_HEADS));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+        // Announced: whatever came before.
+        s.receive(&heads_with_mailboxes(5, None, native), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Announced);
+        // Dropped since this host's latest announcement: not known until
+        // its next.
+        s.receive(&heads(5), None, None);
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_DROPPED));
+        s.on_route(contact(2));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+        s.receive(&heads_with_mailboxes(5, None, native), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Announced);
+        // The link down: no Station link at all.
+        s.sync_link(None, 0, || LinkKind::Routed, || None);
+        assert_eq!(s.native_known(), NativeKnown::NoStation);
+        // A new socket starts afresh.
+        s.sync_link(
+            Some(3),
+            2,
+            || LinkKind::Routed,
+            || Some("https://s.test".into()),
+        );
+        s.on_route(contact(1));
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_HEADS));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+
+        // With host senders: their mailbox in the same heads tells.
+        let mut s = Station::with_features(true, true);
+        up(&mut s, 1);
+        s.on_route(contact(1));
+        s.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 1)), None),
+            None,
+            None,
+        );
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+    }
+
+    /// The gate's ruling (row 5's re-review): an identity change on the
+    /// live link and a suspension (a relay socket's, or a local link's
+    /// until its feed is read again: here, until its generation ends) leave
+    /// the native mailbox not known, whatever was told before; a new socket
+    /// (or, on the local link, generation) reads it again.
+    #[test]
+    fn an_identity_change_or_a_suspension_leaves_the_native_mailbox_unknown() {
+        let mut s = Station::with_features(false, true);
+        s.on_identity(identity(1));
+        up(&mut s, 1);
+        s.on_route(contact(1));
+        s.receive(&heads(5), None, None);
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+        s.on_identity(identity(2));
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_MOVED));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_MOVED));
+
+        let mut s = Station::with_features(false, true);
+        up(&mut s, 1);
+        s.on_route(contact(1));
+        s.receive(
+            &heads_with_mailboxes(5, None, Some((NATIVE_MAILBOX, 3))),
+            None,
+            None,
+        );
+        assert_eq!(s.native_known(), NativeKnown::Announced);
+        assert!(s.on_suspended(TEXT));
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_SUSPENDED));
+        s.sync_link(
+            Some(2),
+            2,
+            || LinkKind::Routed,
+            || Some("https://s.test".into()),
+        );
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_HEADS));
+
+        let mut s = Station::with_features(false, true);
+        s.sync_link(
+            Some(1),
+            1,
+            || LinkKind::Local,
+            || Some("https://s.test".into()),
+        );
+        s.on_route(contact(1));
+        s.receive(&heads(5), None, None);
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+        assert!(s.on_suspended(TEXT));
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_SUSPENDED));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_SUSPENDED));
+        s.sync_link(
+            Some(2),
+            1,
+            || LinkKind::Local,
+            || Some("https://s.test".into()),
+        );
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+    }
 
     /// host-work-v1 §11.5 rule 6: with `host.senders` on, `heads` is read
     /// with its optional mailbox head and the host records its own

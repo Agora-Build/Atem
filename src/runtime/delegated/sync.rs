@@ -821,6 +821,14 @@ impl FeedSync {
         self.moved || self.suspended
     }
 
+    /// Whether the Station's suspension of this host's service holds on
+    /// the link (III.5): a relay or routed socket's until a new socket,
+    /// Astation's local link's until its feed is read again (or its
+    /// generation ends).
+    pub fn suspension_holds(&self) -> bool {
+        self.suspended || self.suspension_hold
+    }
+
     /// The link's socket (its last one while the link is down), while its
     /// association is another host identity's than the host's now
     /// ([`FeedSync::on_identity`]): the App reconnects it, so the next link

@@ -81,7 +81,7 @@ use atem_client::host_route::{
     HostChallenge, HostRouteBody, RelayReply, RouteKind, host_route_message, sign_host_route_as,
 };
 use atem_client::membership::Head;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -295,6 +295,17 @@ impl ProofEnd {
     }
 }
 
+/// What the host's Station link reads of the route on its socket
+/// ([`LinkRoute::contact`], through the link's client; designs/offline-
+/// tasks.md §3.7): whether a proof went on the socket (a Station is behind
+/// it), and how many `host_features` announcements went on it (a `heads`
+/// tells whether a native mailbox is announced only after one).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteContact {
+    pub proved: bool,
+    pub announced: u64,
+}
+
 /// One link's challenge state: the room and `atem_id` it was opened with,
 /// its latest proof and what became of it (a local link's: in its current
 /// authentication), whether Astation authenticated it, the route identity
@@ -313,6 +324,10 @@ pub struct LinkRoute {
     /// Set here once the relay's `host_route_ok` for the link's latest
     /// proof came: the link is routed.
     routed_ok: Arc<AtomicBool>,
+    /// How many `host_features` announcements this link's socket got
+    /// ([`LinkRoute::announcement`]; read by the link's client for the
+    /// host's Station link, designs/offline-tasks.md §3.7).
+    announced: Arc<AtomicU64>,
     /// The route identity the link's socket is bound to: the host's at its
     /// first proof (a local link's at its first authentication, when the
     /// device list could serve then).
@@ -354,6 +369,7 @@ impl LinkRoute {
             authenticated: Arc::default(),
             proved: Arc::default(),
             routed_ok: Arc::default(),
+            announced: Arc::default(),
             bound: None,
             retired: Arc::default(),
             lines_before: Vec::new(),
@@ -463,6 +479,22 @@ impl LinkRoute {
     /// came: the link proved its route (§R9.7b).
     pub fn routed_ok_flag(&self) -> Arc<AtomicBool> {
         self.routed_ok.clone()
+    }
+
+    /// The count of this link's `host_features` announcements (read by
+    /// the link's client: a relay link's route lives in its reader).
+    pub fn announced_flag(&self) -> Arc<AtomicU64> {
+        self.announced.clone()
+    }
+
+    /// What the host's Station link reads of this link's route now
+    /// (designs/offline-tasks.md §3.7): whether a proof went on its socket,
+    /// and how many `host_features` announcements.
+    pub fn contact(&self) -> RouteContact {
+        RouteContact {
+            proved: self.proved.load(Ordering::SeqCst),
+            announced: self.announced.load(Ordering::SeqCst),
+        }
     }
 
     /// The flag the link's client sets when this host's identity changed on
@@ -1004,10 +1036,14 @@ impl LinkRoute {
                 ));
             }
         }
-        HostFeatures::new(&kept)
+        let features = HostFeatures::new(&kept)
             .ok()
             .filter(|_| !kept.is_empty())
-            .map(|features| features.to_json())
+            .map(|features| features.to_json());
+        if features.is_some() {
+            self.announced.fetch_add(1, Ordering::SeqCst);
+        }
+        features
     }
 
     /// The verdict for the link's latest proof came at `now`.
@@ -2789,6 +2825,64 @@ mod tests {
             UNANSWERED_AFTER,
             Duration::from_millis(crate::runtime::delegated::sync::SYNC_TIMEOUT_MS)
         );
+    }
+
+    /// designs/offline-tasks.md §3.7: what the host's Station link reads
+    /// of a link's route ([`LinkRoute::contact`]): whether a proof went on
+    /// its socket, and how many `host_features` announcements (each one
+    /// [`LinkRoute::announcement`] gave, none it left out); a relay link's
+    /// through the flags its client keeps, as a local link's.
+    #[test]
+    fn a_routes_contact_counts_its_proofs_and_announcements() {
+        const NAMES: &[&str] = &["host.native_mail"];
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        let flags = (relay.proved_flag(), relay.announced_flag());
+        let seen = || RouteContact {
+            proved: flags.0.load(Ordering::SeqCst),
+            announced: flags.1.load(Ordering::SeqCst),
+        };
+        assert_eq!(relay.contact(), RouteContact::default());
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        assert_eq!(
+            relay.contact(),
+            RouteContact {
+                proved: true,
+                announced: 0
+            }
+        );
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+        assert!(relay.announcement(verdict.as_ref(), NAMES).is_some());
+        assert_eq!(relay.contact().announced, 1);
+        // Nothing announced: not counted.
+        assert_eq!(relay.announcement(verdict.as_ref(), &[]), None);
+        assert_eq!(relay.announcement(None, NAMES), None);
+        assert_eq!(relay.contact().announced, 1);
+        assert_eq!(seen(), relay.contact());
+        // A local link's, and a fresh proof's `ok` after Astation
+        // authenticated it again on the same socket: counted again.
+        let mut local = LinkRoute::local(ready(&log), ROOM, "atem-x");
+        assert_eq!(local.contact(), RouteContact::default());
+        local.authenticated();
+        assert!(local.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        let verdict = local.on_reply_at(&ok("host-1", head), at(1_000));
+        assert!(local.announcement(verdict.as_ref(), NAMES).is_some());
+        assert_eq!(
+            local.contact(),
+            RouteContact {
+                proved: true,
+                announced: 1
+            }
+        );
+        local.authenticated();
+        assert!(local.answer_at(&challenge_for(ROOM).1, at(2_000)).is_some());
+        let verdict = local.on_reply_at(&ok("host-1", head), at(3_000));
+        assert!(local.announcement(verdict.as_ref(), NAMES).is_some());
+        assert_eq!(local.contact().announced, 2);
     }
 
     /// #120 7428460136: `host_features` listing `host.senders` follows each

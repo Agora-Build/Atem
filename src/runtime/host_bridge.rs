@@ -1608,6 +1608,10 @@ impl HostBridge {
             || station_link_kind(app),
             || app.astation_client.selected_station_origin(),
         );
+        // The route on the link's socket (a proof, the `host_features`
+        // announcements), for what the link tells of the native mailbox's
+        // announcement (designs/offline-tasks.md §3.7).
+        station.on_route(app.astation_client.route_contact());
         // The gate follows the link and the time (60 s without `heads`)
         // at every pass, whatever the Station sends.
         self.feed_advance(host_work_bridge::sync_clocks());

@@ -53,7 +53,9 @@ use super::DelegatedSender;
 use std::collections::BTreeSet;
 
 /// Whether a delegated sender's gate is open now; `fetched`: the Station
-/// whose gate has its device-list part (`StartView::fetched`).
+/// whose gate has its device-list part (`StartView::fetched`). The start
+/// check reads [`Gates::wait_for`], which says which part holds it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub trait GateView {
     fn open_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> bool;
 }
