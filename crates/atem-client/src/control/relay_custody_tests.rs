@@ -372,3 +372,33 @@ fn the_stations_answer_is_its_result() {
     let read = CustodyPutResult::decode(result.to_text().unwrap().as_bytes()).unwrap();
     assert_eq!(read, result);
 }
+
+/// A builder writes only what its reader gives back exactly: an object or
+/// stored text with white space around it (which the frame's reader would
+/// read without) is refused, white space inside kept.
+#[test]
+fn a_builder_writes_what_reads_back_exactly() {
+    for text in [" {}", "{} ", "\n{\"a\":1}\n"] {
+        assert_eq!(
+            CustodyPut::with_object_text(REQUEST, text)
+                .to_text()
+                .unwrap_err(),
+            RelayError::Malformed("object"),
+            "{text:?}"
+        );
+        assert_eq!(
+            CustodyPutResult::new(REQUEST, Outcome::Stored, Some(text.into()))
+                .to_text()
+                .unwrap_err(),
+            RelayError::Malformed("stored"),
+            "{text:?}"
+        );
+    }
+    let inner = "{ \"a\" : 1 }";
+    let put = CustodyPut::with_object_text(REQUEST, inner);
+    let read = CustodyPut::decode(put.to_text().unwrap().as_bytes()).unwrap();
+    assert_eq!(read, put);
+    let result = CustodyPutResult::new(REQUEST, Outcome::Stored, Some(inner.into()));
+    let read = CustodyPutResult::decode(result.to_text().unwrap().as_bytes()).unwrap();
+    assert_eq!(read, result);
+}

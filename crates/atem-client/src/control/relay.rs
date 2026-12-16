@@ -1530,7 +1530,9 @@ impl CustodyPut {
 
     /// The wire text, the object verbatim, checked by the reader itself: a
     /// lowercase UUID v4 `request_id`, an object that is one strict I-JSON
-    /// object, at most 262,144 bytes in all.
+    /// object, at most 262,144 bytes in all, read back exactly as this put
+    /// (an object text with white space around it is refused: the reader
+    /// would keep it without).
     pub fn to_text(&self) -> Result<String> {
         check_request_id(&self.request_id)?;
         check_object_text(&self.object, "object")?;
@@ -1550,7 +1552,9 @@ impl CustodyPut {
             r#type: "relay",
         })
         .map_err(|_| RelayError::Malformed("object"))?;
-        Self::decode(text.as_bytes())?;
+        if Self::decode(text.as_bytes())? != *self {
+            return Err(RelayError::Malformed("object"));
+        }
         Ok(text)
     }
 
@@ -1652,7 +1656,9 @@ impl CustodyPutResult {
         Ok(())
     }
 
-    /// The wire text, `stored` verbatim, checked by the reader itself.
+    /// The wire text, `stored` verbatim, checked by the reader itself and
+    /// read back exactly as this answer (a stored text with white space
+    /// around it is refused: the reader would keep it without).
     pub fn to_text(&self) -> Result<String> {
         self.check()?;
         #[derive(serde::Serialize)]
@@ -1682,7 +1688,9 @@ impl CustodyPutResult {
             r#type: "relay",
         })
         .map_err(|_| RelayError::Malformed("stored"))?;
-        Self::decode(text.as_bytes())?;
+        if Self::decode(text.as_bytes())? != *self {
+            return Err(RelayError::Malformed("stored"));
+        }
         Ok(text)
     }
 

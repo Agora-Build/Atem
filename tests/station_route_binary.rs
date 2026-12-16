@@ -464,6 +464,8 @@ fn rebuilt(message: &ToHost) -> String {
         ToHost::ControlSyncRefused(_) => refused(RefusedCall::ControlSync).to_json(),
         ToHost::MembershipFetchRefused(_) => refused(RefusedCall::MembershipFetch).to_json(),
         ToHost::ControlAckRefused(_) => refused(RefusedCall::ControlAck).to_json(),
+        // Unlock custody's answer keeps its `stored` verbatim: its text.
+        ToHost::CustodyPutResult(m) => return m.to_text().unwrap(),
     }
     .unwrap()
     .to_string()
