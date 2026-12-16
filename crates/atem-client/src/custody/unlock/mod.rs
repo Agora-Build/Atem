@@ -10,6 +10,11 @@
 //!   order ([`check_request`]), its [`DeniedCode`]s and the [`Verdict`]
 //!   with the confirmations the owner gives; a custodian on a frozen list
 //!   releases nothing;
+//! - [`grant`]: `atem-unlock-grant-v2` ([`UnlockGrantV2`]), its wire
+//!   ([`GrantWire`]), the custodian's builder ([`UnlockGrantRequest`],
+//!   [`sign_unlock_grant`]) and the host's acceptance, steps 1 to 4 at its
+//!   committed head or the home's branch ([`check_grant`], [`Judge`]), then
+//!   step 5 on what the open with `E` gave ([`CheckedGrant::finish_open`]);
 //! - [`window`]: old disk images' time bound: W ([`W_MS`]), the stale-key
 //!   confirmation's facts ([`StaleKey`]), the release log and its alarm
 //!   ([`Released`], [`release_alarm`]), UTC dates.
@@ -17,12 +22,17 @@
 //! Every Atem reading here, for Astation's agreement, is marked where it is
 //! made.
 pub mod check;
+pub mod grant;
 pub mod request;
 pub mod window;
 
 pub use check::{
     CheckedRequest, Confirmation, DeniedCode, HeldKid, Mode, REQUEST_WINDOW_MS, RequestRefusal,
     Verdict, check_request,
+};
+pub use grant::{
+    CheckedGrant, GrantCode, GrantRefusal, GrantWire, Judge, UnlockGrantRequest, UnlockGrantV2,
+    check_grant, sign_unlock_grant,
 };
 pub use request::{MAX_BOOT_ID_BYTES, UnlockRequest, request_hash, unlock_info};
 pub use window::{

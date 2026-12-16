@@ -13,7 +13,15 @@
 //!   prompt, the stale-key prompt with its facts, or auto-release) or its
 //!   refusal (with `held` for `storage_kid_not_current`), at its head and
 //!   clock (`custodian_now` of its wall clock and high-water mark);
-//! - `release_logs`: the release log's alarm.
+//! - `release_logs`: the release log's alarm;
+//! - `grants`: each `atem-unlock-grant-v2` (and the v1 and eight-field ones
+//!   it refuses) rebuilt byte for byte: its statement, its P-256 signature
+//!   (RFC 6979, which the `p256` crate reproduces; a high S from it), the
+//!   seal's `info`, the seal from `ikm_e` to `E` and `sealed_hash`; the two
+//!   real custodians' grants by the core's own builder;
+//! - `grant_checks`: the host's check of each (steps 1 to 4 at its committed
+//!   head, or the home's branch with its pinned `astation_sign_pub`), then
+//!   step 5's open with `E`, to the storage key.
 //!
 //! The rest of the file (rows 1 and 2) is `tests/custody.rs`'s. The file
 //! holds `epoch` 2^53 (`epoch-too-big`), beyond strict I-JSON, so it is read
@@ -23,15 +31,18 @@ mod support;
 use std::collections::BTreeMap;
 
 use atem_client::custody::unlock::{
-    Confirmation, DeniedCode, HeldKid, Mode, REQUEST_WINDOW_MS, Released, Verdict, W_MS,
-    check_request, release_alarm, request_hash, unlock_info,
+    Confirmation, DeniedCode, GrantCode, GrantRefusal, GrantWire, HeldKid, Judge, Mode,
+    REQUEST_WINDOW_MS, Released, UnlockGrantRequest, UnlockGrantV2, Verdict, W_MS, check_grant,
+    check_request, release_alarm, request_hash, sign_unlock_grant, unlock_info,
 };
 use atem_client::custody::unlock::{RequestRefusal, UnlockRequest};
 use atem_client::custody::{CustodyBody, CustodyObject, custodian_now, read_copy};
-use atem_client::encoding::{Hash32, hex};
+use atem_client::domain::{SignLabel, SigningInput};
+use atem_client::encoding::{Hash32, enc, hex};
 use atem_client::hpke;
+use atem_client::keys::Alg;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange};
-use atem_client::{KeyId, KeyProvider, SignedObject, SoftwareKeys};
+use atem_client::{KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 use serde_json::{Value, json};
 use support::{Book, fixtures_dir, strict, unhex32};
 
@@ -842,4 +853,576 @@ fn the_release_log_beyond_the_file() {
             .date,
         "287396-10-12"
     );
+}
+
+// ------------------------------------------------------------- grants
+
+/// The storage key every grant in the file releases (epoch 2's).
+const EPOCH_2_KEY: [u8; 32] = [0xf2; 32];
+
+/// The host the grants are checked by: its account and device.
+const ACCOUNT: &str = "acct-test-1";
+const HOST: &str = "host-a";
+
+fn grant_case<'a>(rig: &'a Rig, name: &str) -> &'a Value {
+    rig.cases("grants")
+        .iter()
+        .find(|g| g["name"] == name)
+        .unwrap_or_else(|| panic!("no grant {name}"))
+}
+
+fn wire_of(rig: &Rig, name: &str) -> GrantWire {
+    GrantWire::from_json(&grant_case(rig, name)["wire"]).unwrap()
+}
+
+/// The P-256 secret a grant's `details.signature` was made with: its
+/// signer's own, or dev-evil's for the forgeries.
+fn secret_of(rig: &Rig, grant: &str) -> [u8; 32] {
+    let signer = match grant {
+        "by-dev-desk" | "by-svc" | "by-unknown" | "forged" => "dev-evil",
+        "by-dev-phone" => "dev-phone",
+        "by-dev-ipad" => "dev-ipad",
+        _ => "dev-mac",
+    };
+    unhex32(s(&rig.v["inputs"]["keys"][signer]["auth_secret"]))
+}
+
+/// RFC 6979 P-256 over SHA-256 of `message`, low S, with the `p256` crate.
+fn p256_sign(secret: &[u8; 32], message: &[u8]) -> Vec<u8> {
+    use p256::ecdsa::signature::Signer as _;
+    let key = p256::ecdsa::SigningKey::from_slice(secret).unwrap();
+    let signature: p256::ecdsa::Signature = key.sign(message);
+    signature
+        .normalize_s()
+        .unwrap_or(signature)
+        .to_bytes()
+        .to_vec()
+}
+
+/// Every grant, byte for byte: the statement (read back strictly, or
+/// refused for the v1 and eight-field ones), the signature, `info`, the seal
+/// from `ikm_e`, `sealed_hash` and the wire's base64.
+#[test]
+fn every_grant_is_rebuilt_byte_for_byte() {
+    let rig = Rig::load();
+    let grants = rig.cases("grants");
+    assert_eq!(grants.len(), 15);
+    let (r2, _) = rig.signed("for-epoch-2");
+    let e_pub = rig.e_pub();
+    for case in grants {
+        let name = s(&case["name"]);
+        let d = &case["details"];
+        let statement = unhex(s(&d["statement"]));
+        let signature = unhex(s(&d["signature"]));
+        // The wire is the details, standard base64.
+        let wire = GrantWire::from_json(&case["wire"]).unwrap();
+        assert_eq!(wire.statement, statement, "{name}");
+        assert_eq!(wire.signature, signature, "{name}");
+        assert_eq!(hex(&wire.encapped_key), s(&d["encapped_key"]), "{name}");
+        assert_eq!(hex(&wire.ciphertext), s(&d["ciphertext"]), "{name}");
+        assert_eq!(wire.to_json(), case["wire"], "{name}");
+        // The statement.
+        match UnlockGrantV2::parse(&statement) {
+            Ok(grant) => {
+                assert_eq!(grant.encode(), statement, "{name}");
+                assert_eq!(grant.signing_input().as_bytes(), &statement[..]);
+            }
+            Err(refusal) => {
+                assert!(matches!(name, "v1" | "extra-field"), "{name}: {refusal}");
+                assert_eq!(refusal.code, GrantCode::Malformed);
+            }
+        }
+        // The signature: RFC 6979 by the p256 crate, a high S made from it.
+        let low = p256_sign(&secret_of(&rig, name), &statement);
+        if name == "high-s" {
+            assert_ne!(signature, low);
+            let high = p256::ecdsa::Signature::from_slice(&signature).unwrap();
+            assert_eq!(high.normalize_s().unwrap().to_bytes().to_vec(), low);
+        } else {
+            assert_eq!(hex(&low), s(&d["signature"]), "{name}");
+        }
+        // Every grant answers for-epoch-2: one info, one key sealed to E.
+        let info = unlock_info(ACCOUNT, HOST, "5c6d7e8f", request_hash(&r2).as_bytes());
+        assert_eq!(hex(&info), s(&d["info"]), "{name}");
+        let sealed =
+            hpke::seal_with_ikm(&e_pub, &info, b"", &EPOCH_2_KEY, &unhex32(s(&d["ikm_e"])))
+                .unwrap();
+        assert_eq!(hex(&sealed.enc), s(&d["encapped_key"]), "{name}");
+        assert_eq!(hex(&sealed.ct), s(&d["ciphertext"]), "{name}");
+        assert_eq!(sealed.hash().to_hex(), s(&d["sealed_hash"]), "{name}");
+        assert_eq!(wire.sealed_hash().to_hex(), s(&d["sealed_hash"]), "{name}");
+    }
+}
+
+/// The two custodians' grants are the core's own builder's: the checked
+/// request, the seal from `ikm_e`, the signature through the key provider.
+#[test]
+fn the_custodians_grants_are_the_builders() {
+    let rig = Rig::load();
+    let (statement, signature) = rig.signed("for-epoch-2");
+    for (name, custodian) in [("by-dev-mac", "dev-mac"), ("by-dev-phone", "dev-phone")] {
+        let case = grant_case(&rig, name);
+        let held = rig.body(&format!("e2-{custodian}"));
+        let checked = check_request(
+            &rig.lists[&7],
+            custodian,
+            Some(&held),
+            &statement,
+            &signature,
+            CHECK_NOW,
+            Mode::Prompt,
+        )
+        .unwrap();
+        let request = UnlockGrantRequest::new_with_ikm(
+            &rig.lists[&7],
+            &checked,
+            &EPOCH_2_KEY,
+            &unhex32(s(&case["details"]["ikm_e"])),
+        )
+        .unwrap();
+        assert_eq!(request.signer(), custodian);
+        assert_eq!(request.confirmations(), [Confirmation::Fresh]);
+        assert_eq!(hex(request.bytes()), s(&case["details"]["statement"]));
+        let wire = sign_unlock_grant(
+            &rig.book.provider,
+            &KeyId::new(format!("{custodian}/auth")),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(wire.to_json(), case["wire"], "{name}");
+    }
+}
+
+fn grant_outcome(got: &Result<[u8; 32], GrantRefusal>) -> String {
+    match got {
+        Ok(_) => "accepted".into(),
+        Err(r) => r.code.as_str().into(),
+    }
+}
+
+/// The host's whole acceptance of `wire` for the request `request`: steps 1
+/// to 4, then step 5's open with `E`'s secret.
+fn accept(
+    rig: &Rig,
+    wire: &GrantWire,
+    request: &[u8],
+    judge: Judge,
+) -> Result<[u8; 32], GrantRefusal> {
+    let checked = check_grant(wire, request, judge, ACCOUNT, HOST)?;
+    let e = unhex32(s(&rig.v["inputs"]["keys"]["E"]["secret"]));
+    let opened = hpke::open_with_secret(
+        &e,
+        checked.encapped_key(),
+        checked.ciphertext(),
+        checked.info(),
+        b"",
+    )
+    .ok();
+    checked
+        .finish_open(opened.as_deref().map(|p| &p[..]))
+        .map(|key| *key)
+}
+
+/// Every grant check: at the host's committed head, or with no list the
+/// home's branch, then the open with `E`.
+#[test]
+fn every_grant_check_gives_its_outcome() {
+    let rig = Rig::load();
+    let cases = rig.cases("grant_checks");
+    assert_eq!(cases.len(), 18);
+    for case in cases {
+        let name = s(&case["name"]);
+        let (request, _) = rig.signed(s(&case["request"]));
+        let wire = wire_of(&rig, s(&case["grant"]));
+        let home;
+        let judge = if case["host_head"].is_null() {
+            home = PublicKey::new(Alg::P256, &unhex(s(&case["home_astation_sign_pub"]))).unwrap();
+            Judge::Home {
+                astation_sign_pub: &home,
+            }
+        } else {
+            Judge::List(rig.list(&case["host_head"]))
+        };
+        let got = accept(&rig, &wire, &request, judge);
+        let expect = &case["expect"];
+        assert_eq!(
+            grant_outcome(&got),
+            s(&expect["outcome"]),
+            "{name}: {got:?}"
+        );
+        if let Ok(key) = got {
+            assert_eq!(hex(&key), s(&expect["storage_key"]), "{name}");
+        }
+    }
+}
+
+/// The order of the host's checks: for each adjacent pair, a grant that
+/// fails both reports the earlier.
+#[test]
+fn a_grant_check_reports_the_earlier_of_every_adjacent_pair() {
+    let rig = Rig::load();
+    let (r2, _) = rig.signed("for-epoch-2");
+    let by_mac = wire_of(&rig, "by-dev-mac");
+    let good = UnlockGrantV2::parse(&by_mac.statement).unwrap();
+    let evil = unhex32(s(&rig.v["inputs"]["keys"]["dev-evil"]["auth_secret"]));
+    let mac = unhex32(s(&rig.v["inputs"]["keys"]["dev-mac"]["auth_secret"]));
+    // A grant of these fields, signed with `secret`, sealed as by-dev-mac.
+    let make = |change: &dyn Fn(&mut UnlockGrantV2), secret: &[u8; 32]| {
+        let mut g = good.clone();
+        change(&mut g);
+        let statement = g.encode();
+        GrantWire {
+            signature: p256_sign(secret, &statement),
+            statement,
+            ..by_mac.clone()
+        }
+    };
+    let at = |head: u64| Judge::List(&rig.lists[&head]);
+    let code = |wire: &GrantWire, judge: Judge| {
+        check_grant(wire, &r2, judge, ACCOUNT, HOST)
+            .map(|_| ())
+            .map_err(|r| r.code)
+    };
+    // 1 before 2: an eighth field, by a signer the list doesn't hold.
+    let mut fields: Vec<Vec<u8>> =
+        atem_client::encoding::dec(&make(&|g| g.signer = "dev-newphone".into(), &evil).statement)
+            .unwrap()
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+    fields.push(b"x".to_vec());
+    let statement = enc(&fields.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let eight = GrantWire {
+        signature: p256_sign(&evil, &statement),
+        statement,
+        ..by_mac.clone()
+    };
+    assert_eq!(code(&eight, at(7)), Err(GrantCode::Malformed));
+    // 2 before 3: each class, with a signature by another key.
+    assert_eq!(
+        code(&make(&|g| g.signer = "dev-newphone".into(), &evil), at(7)),
+        Err(GrantCode::SignerUnknown)
+    );
+    assert_eq!(
+        code(&make(&|g| g.signer = "dev-desk".into(), &evil), at(7)),
+        Err(GrantCode::SignerNotP256)
+    );
+    assert_eq!(
+        code(&make(&|g| g.signer = "dev-phone".into(), &evil), at(8)),
+        Err(GrantCode::SignerNotCustodian)
+    );
+    assert_eq!(
+        code(&make(&|g| g.signer = "dev-ipad".into(), &evil), at(7)),
+        Err(GrantCode::SignerNotCustodian)
+    );
+    // 3 before 4: a forged signature on a grant that names another account.
+    assert_eq!(
+        code(&make(&|g| g.account = "acct-test-2".into(), &evil), at(7)),
+        Err(GrantCode::BadSignature)
+    );
+    // 4 alone: the same, signed by dev-mac.
+    assert_eq!(
+        code(&make(&|g| g.account = "acct-test-2".into(), &mac), at(7)),
+        Err(GrantCode::Mismatch)
+    );
+    assert_eq!(code(&make(&|_| {}, &mac), at(7)), Ok(()));
+    // The home's branch: 1 before 2, 2 (a home key that isn't P-256) before
+    // 3, 3 before 4.
+    let home = rig.book.public("dev-mac/auth");
+    let desk = rig.book.public("dev-desk/auth");
+    fn home_judge(key: &PublicKey) -> Judge<'_> {
+        Judge::Home {
+            astation_sign_pub: key,
+        }
+    }
+    assert_eq!(code(&eight, home_judge(&home)), Err(GrantCode::Malformed));
+    assert_eq!(
+        code(&make(&|_| {}, &evil), home_judge(&desk)),
+        Err(GrantCode::SignerNotP256)
+    );
+    assert_eq!(
+        code(
+            &make(&|g| g.account = "acct-test-2".into(), &evil),
+            home_judge(&home)
+        ),
+        Err(GrantCode::BadSignature)
+    );
+    assert_eq!(
+        code(
+            &make(&|g| g.account = "acct-test-2".into(), &mac),
+            home_judge(&home)
+        ),
+        Err(GrantCode::Mismatch)
+    );
+    // With no list the signer isn't judged: the home's key decides.
+    assert_eq!(
+        code(
+            &make(&|g| g.signer = "dev-newphone".into(), &mac),
+            home_judge(&home)
+        ),
+        Ok(())
+    );
+}
+
+/// Step 4's mismatches, each alone, signed by dev-mac at head 7: another
+/// account or device, another request, another kid, another seal; and the
+/// request in flight itself (another account or device than the host's, or
+/// one that doesn't read), and a list of another account than the host's
+/// (Atem's readings, fail closed).
+#[test]
+fn every_mismatch_is_step_4s() {
+    let rig = Rig::load();
+    let (r2, _) = rig.signed("for-epoch-2");
+    let (r1, _) = rig.signed("for-epoch-1");
+    let list = &rig.lists[&7];
+    let mismatch = |wire: &GrantWire, request: &[u8], account: &str, device: &str| {
+        check_grant(wire, request, Judge::List(list), account, device)
+            .err()
+            .map(|r| r.code)
+    };
+    let by_mac = wire_of(&rig, "by-dev-mac");
+    assert_eq!(mismatch(&by_mac, &r2, ACCOUNT, HOST), None);
+    for other in [
+        "other-kid",
+        "other-request",
+        "other-sealed-hash",
+        "other-account",
+        "other-device",
+    ] {
+        assert_eq!(
+            mismatch(&wire_of(&rig, other), &r2, ACCOUNT, HOST),
+            Some(GrantCode::Mismatch),
+            "{other}"
+        );
+    }
+    // A grant for the request in flight, answering another one.
+    assert_eq!(
+        mismatch(&by_mac, &r1, ACCOUNT, HOST),
+        Some(GrantCode::Mismatch)
+    );
+    // Another seal under the same statement.
+    let other_seal = GrantWire {
+        ciphertext: wire_of(&rig, "by-dev-phone").ciphertext,
+        ..by_mac.clone()
+    };
+    assert_eq!(
+        mismatch(&other_seal, &r2, ACCOUNT, HOST),
+        Some(GrantCode::Mismatch)
+    );
+    // The host's own account or device other than the grant's.
+    assert_eq!(
+        mismatch(&by_mac, &r2, "acct-test-2", HOST),
+        Some(GrantCode::Mismatch)
+    );
+    assert_eq!(
+        mismatch(&by_mac, &r2, ACCOUNT, "host-b"),
+        Some(GrantCode::Mismatch)
+    );
+    // A request in flight that doesn't read.
+    assert_eq!(
+        mismatch(&by_mac, b"not a request", ACCOUNT, HOST),
+        Some(GrantCode::Mismatch)
+    );
+}
+
+/// Step 5: the open. A grant that passed 1 to 4 but whose seal doesn't open
+/// (or doesn't hold 32 bytes) is `open_failed`; `E` is kept, and the next
+/// grant for the same request opens with it (plan ruling O12, Atem's reading
+/// for Astation's agreement).
+#[test]
+fn a_grant_that_doesnt_open_leaves_e_for_the_next() {
+    let rig = Rig::load();
+    let (r2, _) = rig.signed("for-epoch-2");
+    let list = &rig.lists[&7];
+    let mac = unhex32(s(&rig.v["inputs"]["keys"]["dev-mac"]["auth_secret"]));
+    let by_mac = wire_of(&rig, "by-dev-mac");
+    // dev-mac signs over a ciphertext that doesn't open under the info.
+    let mut ciphertext = by_mac.ciphertext.clone();
+    ciphertext[0] ^= 1;
+    let statement = UnlockGrantV2 {
+        sealed_hash: Hash32::of_enc(&[&by_mac.encapped_key, &ciphertext]),
+        ..UnlockGrantV2::parse(&by_mac.statement).unwrap()
+    }
+    .encode();
+    let broken = GrantWire {
+        signature: p256_sign(&mac, &statement),
+        statement,
+        encapped_key: by_mac.encapped_key.clone(),
+        ciphertext,
+    };
+    assert!(check_grant(&broken, &r2, Judge::List(list), ACCOUNT, HOST).is_ok());
+    assert_eq!(
+        grant_outcome(&accept(&rig, &broken, &r2, Judge::List(list))),
+        "open_failed"
+    );
+    // E still opens the next grant.
+    assert_eq!(
+        accept(&rig, &by_mac, &r2, Judge::List(list)).unwrap(),
+        EPOCH_2_KEY
+    );
+    // The plaintext's length.
+    let checked = check_grant(&by_mac, &r2, Judge::List(list), ACCOUNT, HOST).unwrap();
+    for bad in [&[0u8; 31][..], &[0u8; 33][..], &[][..]] {
+        assert_eq!(
+            checked.finish_open(Some(bad)).unwrap_err().code,
+            GrantCode::OpenFailed
+        );
+    }
+    assert_eq!(
+        checked.finish_open(None).unwrap_err().code,
+        GrantCode::OpenFailed
+    );
+    assert_eq!(
+        *checked.finish_open(Some(&EPOCH_2_KEY)).unwrap(),
+        EPOCH_2_KEY
+    );
+    assert_eq!(checked.signer(), "dev-mac");
+    assert_eq!(checked.storage_kid(), "5c6d7e8f");
+}
+
+/// The custodian's whole path, with fresh seals: read its copy now, check
+/// the request, build the grant from the key it opened, sign it through its
+/// provider; the host's check accepts it and `E` opens the key.
+#[test]
+fn a_custodians_grant_is_what_the_host_accepts() {
+    let rig = Rig::load();
+    let list = &rig.lists[&7];
+    let (statement, signature) = rig.signed("for-epoch-2");
+    let opened = read_copy(
+        &rig.bytes("e2-dev-mac"),
+        list,
+        "dev-mac",
+        None,
+        CHECK_NOW,
+        &rig.book.provider,
+        &KeyId::new("dev-mac/enc"),
+    )
+    .unwrap();
+    let checked = check_request(
+        list,
+        "dev-mac",
+        Some(&opened.body),
+        &statement,
+        &signature,
+        CHECK_NOW,
+        Mode::Prompt,
+    )
+    .unwrap();
+    let request = UnlockGrantRequest::new(list, &checked, &opened.storage_key).unwrap();
+    let again = UnlockGrantRequest::new(list, &checked, &opened.storage_key).unwrap();
+    assert_ne!(
+        request.encapped_key(),
+        again.encapped_key(),
+        "a fresh ephemeral each time"
+    );
+    let wire =
+        sign_unlock_grant(&rig.book.provider, &KeyId::new("dev-mac/auth"), &request).unwrap();
+    assert_eq!(
+        accept(&rig, &wire, &statement, Judge::List(list)).unwrap(),
+        EPOCH_2_KEY
+    );
+    // And through the home's branch, when dev-mac is the home.
+    let home = rig.book.public("dev-mac/auth");
+    assert_eq!(
+        accept(
+            &rig,
+            &wire,
+            &statement,
+            Judge::Home {
+                astation_sign_pub: &home
+            }
+        )
+        .unwrap(),
+        EPOCH_2_KEY
+    );
+    // The wire reads back.
+    assert_eq!(GrantWire::from_json(&wire.to_json()).unwrap(), wire);
+    // The stale-key path's grant takes both confirmations.
+    let past = opened.body.rotation.created_at + W_MS + 1;
+    let r = UnlockRequest {
+        time: past / 1000,
+        ..UnlockRequest::parse(&statement).unwrap()
+    };
+    let (late_statement, late_signature) = rig.sign(&r, "unlock_auth");
+    let stale = check_request(
+        list,
+        "dev-mac",
+        Some(&opened.body),
+        &late_statement,
+        &late_signature,
+        past,
+        Mode::Stale,
+    )
+    .unwrap();
+    assert_eq!(
+        UnlockGrantRequest::new(list, &stale, &opened.storage_key)
+            .unwrap()
+            .confirmations(),
+        [Confirmation::Fresh, Confirmation::StaleKey]
+    );
+}
+
+/// The builder refuses, before anything is sealed or signed, what a host
+/// would refuse or a custodian mustn't release: a key that isn't the held
+/// copy's (`no_custody`), a signer no longer a custodian at the list it
+/// signs at, or on a frozen list (`not_a_custodian`); `finish` refuses a
+/// signature by any other key.
+#[test]
+fn the_grant_builder_refuses_what_it_mustnt_sign() {
+    let rig = Rig::load();
+    let (statement, signature) = rig.signed("for-epoch-2");
+    let held = rig.body("e2-dev-phone");
+    let checked = check_request(
+        &rig.lists[&7],
+        "dev-phone",
+        Some(&held),
+        &statement,
+        &signature,
+        CHECK_NOW,
+        Mode::Prompt,
+    )
+    .unwrap();
+    let refused = UnlockGrantRequest::new(&rig.lists[&7], &checked, &[0xf3; 32]).unwrap_err();
+    assert_eq!(refused.code, DeniedCode::NoCustody);
+    // dev-phone demoted at 8, while the owner was asked.
+    let refused = UnlockGrantRequest::new(&rig.lists[&8], &checked, &EPOCH_2_KEY).unwrap_err();
+    assert_eq!(refused.code, DeniedCode::NotACustodian);
+    let refused = UnlockGrantRequest::new(&rig.frozen_at_7(), &checked, &EPOCH_2_KEY).unwrap_err();
+    assert_eq!(refused.code, DeniedCode::NotACustodian);
+    // Signed by another key.
+    let request = UnlockGrantRequest::new(&rig.lists[&7], &checked, &EPOCH_2_KEY).unwrap();
+    assert_eq!(
+        hex(request.statement().request_hash.as_bytes()),
+        request_hash(&statement).to_hex()
+    );
+    let by_mac = rig
+        .book
+        .provider
+        .sign(&KeyId::new("dev-mac/auth"), &request.signing_input())
+        .unwrap();
+    assert!(request.finish(&by_mac).is_err());
+    assert!(sign_unlock_grant(&rig.book.provider, &KeyId::new("dev-mac/auth"), &request).is_err());
+    assert!(request.finish(&[0; 63]).is_err());
+    let own = rig
+        .book
+        .provider
+        .sign(&KeyId::new("dev-phone/auth"), &request.signing_input())
+        .unwrap();
+    // Either S verifies to the same low-S signature.
+    let high = {
+        let low =
+            p256::ecdsa::Signature::from_slice(&request.finish(&own).unwrap().signature).unwrap();
+        let (r, s) = low.split_scalars();
+        p256::ecdsa::Signature::from_scalars(r, -*s)
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    };
+    assert_eq!(
+        request.finish(&high).unwrap().signature,
+        request.finish(&own).unwrap().signature
+    );
+    // The signing input names its label.
+    assert_eq!(request.signing_input().label(), SignLabel::UnlockGrantV2);
+    let _ = SigningInput::fields(SignLabel::UnlockGrantV2, &[]);
 }
