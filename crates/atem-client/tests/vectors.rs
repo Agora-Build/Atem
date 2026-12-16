@@ -11607,7 +11607,7 @@ fn station_call_vectors() -> Value {
 // as its compact JSON (`custody_frames_carry_the_custody_vectors_objects`).
 
 use atem_client::control::{CustodyPut, CustodyPutResult};
-use atem_client::custody::{Code as CustodyCode, Outcome};
+use atem_client::custody::{Code as CustodyCode, Outcome, ReferenceStore};
 
 /// `custody/custody-v1.json`'s objects by name, each as its compact JSON
 /// (that file holds `epoch` 2^53, beyond strict I-JSON: read as plain JSON).
@@ -11619,6 +11619,38 @@ fn custody_objects() -> BTreeMap<String, String> {
         .unwrap()
         .iter()
         .map(|o| (s(o, "name").to_owned(), o["object"].to_string()))
+        .collect()
+}
+
+/// `custody/custody-v1.json`'s device list at each head (log L and C7 to
+/// C13), as the custody vectors' Station judged them.
+fn custody_lists() -> BTreeMap<u64, Membership> {
+    let bytes = std::fs::read(fixtures_dir().join("custody/custody-v1.json")).unwrap();
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    let entries: Vec<Entry> = file["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| Entry::from_strict(&strict(&item["entry"])).unwrap())
+        .collect();
+    let genesis = Hash32::from_hex(s(&file["inputs"], "genesis_hash")).unwrap();
+    let now = HostNow {
+        wall_ms: 1_793_264_500_000,
+        mono_ms: 1_000,
+        boot_id: "boot-1".into(),
+    };
+    (1..=entries.len())
+        .map(|head| {
+            let list = Membership::verify_chain(
+                s(&file["inputs"], "account_id"),
+                &genesis,
+                &entries[..head],
+                &now,
+            )
+            .unwrap()
+            .membership;
+            (head as u64, list)
+        })
         .collect()
 }
 
@@ -11720,11 +11752,32 @@ fn custody_call_vectors() -> Value {
     );
 
     // ------------------------------------------------- custody_put_result
-    let results: [(&str, &str, &str, Outcome, Option<&str>); 8] = [
+    // Each result is the core's reference Station's answer (its put rule,
+    // `put_check`, on custody-v1's objects at its heads), never written by
+    // hand: the puts before it, its own put, and what the golden names.
+    let lists = custody_lists();
+    let answer_of = |puts: &[(u64, &str, &str)]| {
+        let mut store = ReferenceStore::default();
+        let mut last = None;
+        for (head, name, link_host) in puts {
+            last = Some(store.put(objects[*name].as_bytes(), link_host, &lists[head]));
+        }
+        last.unwrap()
+    };
+    type Scenario<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [(u64, &'a str, &'a str)],
+        Outcome,
+        Option<&'a str>,
+    );
+    let results: [Scenario; 8] = [
         (
             "custody_put_result_stored",
             "the answer to custody_put (its request_id): stored, the slot's object after the put is the put's own, verbatim (custody-v1's dev-mac-slot, step 0)",
             &r_put,
+            &[(6, "e1-dev-mac", "host-a")],
             Outcome::Stored,
             Some("e1-dev-mac"),
         ),
@@ -11732,6 +11785,7 @@ fn custody_call_vectors() -> Value {
             "custody_put_result_unchanged",
             "the same copy put again (the same jcs(body), sig, enc and ct): unchanged, with the slot's copy (dev-mac-slot, step 1)",
             &r_unchanged,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e1-dev-mac", "host-a")],
             Outcome::Unchanged,
             Some("e1-dev-mac"),
         ),
@@ -11739,6 +11793,7 @@ fn custody_call_vectors() -> Value {
             "custody_put_result_conflict",
             "another copy at the slot's order (e1-conflict): custody_conflict, with the slot's copy (dev-mac-slot, step 2)",
             &r_conflict,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e1-conflict", "host-a")],
             Outcome::CustodyConflict,
             Some("e1-dev-mac"),
         ),
@@ -11746,20 +11801,23 @@ fn custody_call_vectors() -> Value {
             "custody_put_result_superseded",
             "a copy below the slot's (e1-dev-mac over e2-dev-mac): custody_superseded, with the slot's copy (dev-mac-slot, step 4)",
             &r_superseded,
+            &[(7, "e2-dev-mac", "host-a"), (7, "e1-dev-mac", "host-a")],
             Outcome::CustodySuperseded,
             Some("e2-dev-mac"),
         ),
         (
             "custody_put_result_refused_with_the_slots_copy",
-            "a refusal carries the slot's object too: e2-dev-mac, signed at seq 7, put on a Station at 6 whose slot holds e1-dev-mac: head_unknown",
+            "a refusal carries the slot's object too: e2-dev-mac, signed at seq 7, put on a Station at 6 whose slot holds e1-dev-mac: head_unknown (refusal-with-the-slots-copy, step 1)",
             &r_slot,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e2-dev-mac", "host-a")],
             Outcome::Refused(CustodyCode::HeadUnknown),
             Some("e1-dev-mac"),
         ),
         (
             "custody_put_result_refused_on_an_empty_slot",
-            "a refusal on an empty slot: no stored (dev-phone's copy after its demotion deleted it; dev-phone-slot, step 2)",
+            "a refusal on an empty slot: no stored (dev-phone's copy, deleted at its demotion; dev-phone-slot, step 2)",
             &r_empty,
+            &[(7, "e2-dev-phone", "host-a"), (8, "e2-dev-phone", "host-a")],
             Outcome::Refused(CustodyCode::NotACustodian),
             None,
         ),
@@ -11767,30 +11825,40 @@ fn custody_call_vectors() -> Value {
             "custody_put_result_malformed",
             "the answer to custody_put_of_an_object_that_is_no_copy: malformed; the put names no slot, so no stored",
             &r_malformed,
+            &[(6, "unknown-field", "host-a")],
             Outcome::Refused(CustodyCode::Malformed),
             None,
         ),
         (
             "custody_put_result_not_this_host",
-            "host-a's copy put on host-b's link: not_this_host; it names no slot of the link's host, so no stored, whatever another host's slot holds (Atem's reading, for Astation's agreement)",
+            "host-a's copy put on host-b's link while host-a's slot holds it: not_this_host; it names no slot of the link's host, so no stored (Atem's reading, for Astation's agreement; refusal-with-the-slots-copy, step 2)",
             &r_other_host,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e1-dev-mac", "host-b")],
             Outcome::Refused(CustodyCode::NotThisHost),
             None,
         ),
     ];
-    for (name, note, request_id, outcome, stored) in results {
+    for (name, note, request_id, puts, outcome, stored) in results {
+        let given = answer_of(puts);
+        assert_eq!(
+            given.outcome, outcome,
+            "{name}: the reference Station's outcome"
+        );
+        assert_eq!(
+            given.stored.as_deref(),
+            stored.map(|n| objects[n].as_bytes()),
+            "{name}: the reference Station's stored"
+        );
         let mut fields = json!({"request_id": request_id, "outcome": outcome.as_str()});
         if let Some(stored) = stored {
             fields["stored"] = value(stored);
         }
-        valid(
-            &mut g,
-            name,
-            "custody_put_result",
-            note,
-            fields,
-            answer(request_id, outcome, stored),
-        );
+        let text = CustodyPutResult::of_answer(request_id, &given)
+            .unwrap()
+            .to_text()
+            .unwrap();
+        assert_eq!(text, answer(request_id, outcome, stored), "{name}");
+        valid(&mut g, name, "custody_put_result", note, fields, text);
     }
 
     // ------------------------------------------------------- the bound
@@ -12043,7 +12111,7 @@ fn custody_call_vectors() -> Value {
     ];
 
     json!({
-        "note": "Unlock custody's two frames (e2e-encryption.md \"Unlock custody (#234)\", \"The Station\"; agreed with Astation, #120 7727695614), as the shared core's builders write them, under their own key so the binding suites read the rest of this file as before (their exports are plan row 5's). `custody_put{request_id, object}` (host → Station) and `custody_put_result{request_id, outcome, stored?}` (Station → host), each strict as every relay message (at most `max_message_bytes` as sent, before any parse; one strict I-JSON parse; exactly its fields; `request_id` a lowercase UUID v4). `object` and `stored` are JSON objects kept as their exact text: the frame reads them only as objects, and their own checks are the put's (`custody::put_check`, whose `malformed` is an outcome the Station answers) and the host's (`custody::read_answer`). Every object a golden carries is one of `custody/custody-v1.json`'s, as its compact JSON. `outcome` is exactly one of the put's: `stored`, `unchanged`, `custody_conflict`, `custody_superseded`, or a refusal of its checks (`malformed`, `not_this_host`, `binding`, `head_unknown`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`). `stored` is the slot's object after the put, verbatim, absent when the slot is empty and never null (the custody vectors' `\"stored\": null` is test notation, plan ruling O21): present for the order's four outcomes, absent for `malformed` and `not_this_host` (the put names no slot of the link's host: Atem's reading, for Astation's agreement), either for the other refusals. `calls`, `at_the_bound` (`accepts`: the length of the object or stored text the reader keeps, and a result's outcome), `invalid` and `matching` (`calls` are put texts, `verdicts` parallel to them: `answers`, the same `request_id`, or `request_id`) have the shapes of the §11.4 sections above. No refusal frame exists for a put (plan ruling O20).",
+        "note": "Unlock custody's two frames (e2e-encryption.md \"Unlock custody (#234)\", \"The Station\"; agreed with Astation, #120 7727695614), as the shared core's builders write them, under their own key so the binding suites read the rest of this file as before (their exports are plan row 5's). `custody_put{request_id, object}` (host → Station) and `custody_put_result{request_id, outcome, stored?}` (Station → host), each strict as every relay message (at most `max_message_bytes` as sent, before any parse; one strict I-JSON parse; exactly its fields; `request_id` a lowercase UUID v4). `object` and `stored` are JSON objects kept as their exact text: the frame reads them only as objects (Atem's reading, for Astation's agreement), and their own checks are the put's (`custody::put_check`, whose `malformed` is an outcome the Station answers for any strict I-JSON object; one that isn't strict I-JSON is a frame it drops) and the host's (`custody::read_answer`). Every object a golden carries is one of `custody/custody-v1.json`'s, as its compact JSON, and each result is the core's reference Station's answer (`custody::ReferenceStore`) to the puts its note names. `outcome` is exactly one of the put's (Atem's reading, for Astation's agreement: an outcome outside them is a frame the host drops, and puts again): `stored`, `unchanged`, `custody_conflict`, `custody_superseded`, or a refusal of its checks (`malformed`, `not_this_host`, `binding`, `head_unknown`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`). `stored` is the slot's object after the put, verbatim, absent when the slot is empty and never null (the custody vectors' `\"stored\": null` is test notation, plan ruling O21): present for the order's four outcomes, absent for `malformed` and `not_this_host` (the put names no slot of the link's host), either for the other refusals (Atem's readings, for Astation's agreement). `calls`, `at_the_bound` (`accepts`: the length of the object or stored text the reader keeps, and a result's outcome), `invalid` and `matching` (`calls` are put texts, `verdicts` parallel to them: `answers`, the same `request_id`, or `request_id`) have the shapes of the §11.4 sections above. No refusal frame exists for a put (plan ruling O20).",
         "calls": g.calls,
         "at_the_bound": at_bound,
         "invalid": g.invalid,

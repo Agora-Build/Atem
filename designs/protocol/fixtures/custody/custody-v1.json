@@ -3665,6 +3665,39 @@
           }
         }
       ]
+    },
+    {
+      "name": "refusal-with-the-slots-copy",
+      "note": "a refusal answers with the slot's copy (here e2-dev-mac, signed at seq 7, put at 6: head_unknown, the slot holding e1-dev-mac); a put for another host names no slot of the link's host, so it answers none, whatever that slot holds (Atem's reading, for Astation's agreement)",
+      "steps": [
+        {
+          "head": 6,
+          "put": "e1-dev-mac",
+          "link_host": "host-a",
+          "expect": {
+            "outcome": "stored",
+            "stored": "e1-dev-mac"
+          }
+        },
+        {
+          "head": 6,
+          "put": "e2-dev-mac",
+          "link_host": "host-a",
+          "expect": {
+            "outcome": "head_unknown",
+            "stored": "e1-dev-mac"
+          }
+        },
+        {
+          "head": 6,
+          "put": "e1-dev-mac",
+          "link_host": "host-b",
+          "expect": {
+            "outcome": "not_this_host",
+            "stored": null
+          }
+        }
+      ]
     }
   ],
   "station_keeps": [
@@ -4120,6 +4153,167 @@
       "expect": {
         "action": "alarm",
         "why": "the next epoch would pass 2^53-1: atem pair verify --again"
+      }
+    },
+    {
+      "name": "other-custodian",
+      "note": "this rotation's copy for another custodian (dev-phone's, logged) answering dev-mac's put: no answer about dev-mac's slot, nothing moves",
+      "head": 7,
+      "station_before": [],
+      "put": "e2-dev-mac",
+      "answer": {
+        "outcome": "unchanged",
+        "stored": "e2-dev-phone"
+      },
+      "write_log": [
+        {
+          "object": "e1-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 1,
+          "storage_kid": "4e5f6a7b",
+          "sealed_hash": "a916a05a066d80c9943ce2e44dbce3b6c0cc47a4c08a9d4fec54f35c66beb396"
+        },
+        {
+          "object": "e2-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 2,
+          "storage_kid": "5c6d7e8f",
+          "sealed_hash": "4264e57e84796b05d6a931a4f4ff599654dfc7952055dedb8712a3374ccc16fe"
+        },
+        {
+          "object": "e2-dev-phone",
+          "host_trust_gen": 1,
+          "epoch": 2,
+          "storage_kid": "5c6d7e8f",
+          "sealed_hash": "ddc85810b990ab82564141ac9e04ccfc4bcc12f6a2d8481a86e805f365818e38"
+        }
+      ],
+      "held_keys": {
+        "4e5f6a7b": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "5c6d7e8f": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2"
+      },
+      "expect": {
+        "action": "retry",
+        "why": "this rotation's copy for another custodian: nothing moves"
+      }
+    },
+    {
+      "name": "refusal-with-a-forgery",
+      "note": "a refusal moves nothing, whatever stored it carries: here a copy the host never wrote, which under an order outcome raises the alarm",
+      "head": 8,
+      "station_before": [],
+      "put": "honest-e4-dev-mac",
+      "answer": {
+        "outcome": "bad_sealed",
+        "stored": "forged-e4-dev-mac"
+      },
+      "write_log": [
+        {
+          "object": "e1-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 1,
+          "storage_kid": "4e5f6a7b",
+          "sealed_hash": "a916a05a066d80c9943ce2e44dbce3b6c0cc47a4c08a9d4fec54f35c66beb396"
+        },
+        {
+          "object": "e2-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 2,
+          "storage_kid": "5c6d7e8f",
+          "sealed_hash": "4264e57e84796b05d6a931a4f4ff599654dfc7952055dedb8712a3374ccc16fe"
+        },
+        {
+          "object": "e3-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 3,
+          "storage_kid": "6d7e8f90",
+          "sealed_hash": "28c627062d77162d5427810a503dcaa3297ad0b4cc6d355a854698585ac1eb47"
+        },
+        {
+          "object": "honest-e4-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 4,
+          "storage_kid": "c3d4e5f6",
+          "sealed_hash": "633921f342e16c2d84658a3c6c9d828a25341e9ebbc12e4c07019b7b59dcc42c"
+        }
+      ],
+      "held_keys": {
+        "6d7e8f90": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+        "c3d4e5f6": "f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9"
+      },
+      "expect": {
+        "action": "retry",
+        "why": "bad_sealed"
+      }
+    },
+    {
+      "name": "below-the-put",
+      "note": "the host's own epoch-1 copy answering its epoch-4 put, the log pruned to epochs 3 and 4 (plan ruling O1): no Station answers below the put, so nothing moves (read as before, it would be never written: a false alarm at a Station's will)",
+      "head": 8,
+      "station_before": [],
+      "put": "honest-e4-dev-mac",
+      "answer": {
+        "outcome": "stored",
+        "stored": "e1-dev-mac"
+      },
+      "write_log": [
+        {
+          "object": "e3-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 3,
+          "storage_kid": "6d7e8f90",
+          "sealed_hash": "28c627062d77162d5427810a503dcaa3297ad0b4cc6d355a854698585ac1eb47"
+        },
+        {
+          "object": "honest-e4-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 4,
+          "storage_kid": "c3d4e5f6",
+          "sealed_hash": "633921f342e16c2d84658a3c6c9d828a25341e9ebbc12e4c07019b7b59dcc42c"
+        }
+      ],
+      "held_keys": {
+        "6d7e8f90": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+        "c3d4e5f6": "f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9"
+      },
+      "expect": {
+        "action": "retry",
+        "why": "a copy below the put: no Station answers so"
+      }
+    },
+    {
+      "name": "another-generations-put",
+      "note": "generation 1's epoch-3 put answered after generation 2 committed (head 9), with the host's own generation-2 copy: no epoch is computed across generations, nothing moves",
+      "head": 9,
+      "station_before": [],
+      "put": "e3-dev-mac",
+      "answer": {
+        "outcome": "stored",
+        "stored": "g2e1-dev-mac"
+      },
+      "write_log": [
+        {
+          "object": "e3-dev-mac",
+          "host_trust_gen": 1,
+          "epoch": 3,
+          "storage_kid": "6d7e8f90",
+          "sealed_hash": "28c627062d77162d5427810a503dcaa3297ad0b4cc6d355a854698585ac1eb47"
+        },
+        {
+          "object": "g2e1-dev-mac",
+          "host_trust_gen": 2,
+          "epoch": 1,
+          "storage_kid": "7e8f90a1",
+          "sealed_hash": "2d74a15336a92ce730ab2260ef8efe4d25d647418ea5698abc4cadb7e85fb305"
+        }
+      ],
+      "held_keys": {
+        "6d7e8f90": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+        "7e8f90a1": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4"
+      },
+      "expect": {
+        "action": "retry",
+        "why": "an answer to another generation's put: nothing moves"
       }
     }
   ],

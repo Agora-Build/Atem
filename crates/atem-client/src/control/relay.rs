@@ -28,10 +28,12 @@
 //! is empty. Both keep their object as its exact text as received, and read
 //! it only as a JSON object: its checks are the put's
 //! ([`crate::custody::put_check`]) and the host's
-//! ([`crate::custody::read_answer`]). A result answers its put by
-//! `request_id` ([`CustodyPutResult::answers`]); no refusal frame exists for
-//! a put (plan ruling O20: a put on a link that proved no route gets no
-//! answer, and the host puts again after its proof).
+//! ([`crate::custody::read_answer`]). That, `outcome` read as exactly one
+//! of the put's, and which outcomes carry `stored` are **Atem's readings,
+//! for Astation's agreement** ([`CustodyPutResult`]). A result answers its
+//! put by `request_id` ([`CustodyPutResult::answers`]); no refusal frame
+//! exists for a put (plan ruling O20: a put on a link that proved no route
+//! gets no answer, and the host puts again after its proof).
 //!
 //! A `mailbox` field joins `heads` for host senders (II.5; host-work-v1
 //! §11.5 rule 6), and a `native_mailbox` field for a host reading natives'
@@ -1489,10 +1491,13 @@ fn check_object_text(text: &str, what: &'static str) -> Result<()> {
 ///
 /// `object` is a JSON object kept as its exact text as received
 /// ([`CustodyPut::object_bytes`]): the Station stores those bytes and serves
-/// them verbatim. The frame reads it only as an object: its own checks (the
-/// custody object's grammar and its 16 KiB, the signature, the slot's order)
-/// are the put's ([`crate::custody::put_check`]), whose `malformed` is an
-/// outcome the Station answers, never a frame it drops.
+/// them verbatim. The frame reads it only as an object (**Atem's reading,
+/// for Astation's agreement**): its own checks (the custody object's grammar
+/// and its 16 KiB, the signature, the slot's order) are the put's
+/// ([`crate::custody::put_check`]), whose `malformed` is an outcome the
+/// Station answers for any strict I-JSON object. An object that isn't one
+/// (not an object, or not strict I-JSON: a duplicate key, a fraction) makes
+/// the frame one the Station drops unanswered.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CustodyPut {
     pub request_id: String,
@@ -1591,20 +1596,28 @@ impl std::fmt::Debug for CustodyPut {
 }
 
 /// `custody_put_result{request_id, outcome, stored?}` (Station → host): the
-/// Station's answer to the put `request_id` names. `outcome` is one of the
-/// put's ([`Outcome`]: `stored`, `unchanged`, `custody_conflict`,
-/// `custody_superseded`, or a refusal of its checks). `stored` is the object
-/// the slot holds after the put, verbatim (a JSON object, its exact text as
+/// Station's answer to the put `request_id` names. `outcome` is exactly one
+/// of the put's ([`Outcome`]: `stored`, `unchanged`, `custody_conflict`,
+/// `custody_superseded`, or a refusal of its checks), and any other is a
+/// frame the host drops (and puts again). `stored` is the object the slot
+/// holds after the put, verbatim (a JSON object, its exact text as
 /// received), and absent when the slot is empty: never `null` (`stored:
 /// null` in the custody vectors is test notation, plan ruling O21).
 ///
 /// Which outcomes carry it, read strictly: the order's four always (the slot
 /// holds a copy after them), `malformed` and `not_this_host` never (the put
-/// names no slot of the link's host: Atem's reading, for Astation's
-/// agreement), the other refusals when the slot holds a copy.
+/// names no slot of the link's host), the other refusals when the slot
+/// holds a copy.
 ///
-/// The host acts only through `stored`, once it verifies
-/// ([`crate::custody::read_answer`]): the outcome alone moves nothing.
+/// The closed list of outcomes, `stored` read only as a JSON object and
+/// which outcomes carry it are **Atem's readings, for Astation's
+/// agreement** (R9, R10, R11 and R6): the Station must write them so, or
+/// the host drops its answer.
+///
+/// The host reads an answer ([`crate::custody::read_answer`]) by its
+/// outcome and its `stored`: a refusal moves nothing, whatever it carries
+/// (R12, Atem's reading), and an order outcome moves something only once
+/// its `stored` verifies.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CustodyPutResult {
     pub request_id: String,
@@ -1624,16 +1637,16 @@ impl CustodyPutResult {
     }
 
     /// The Station's answer to the put `request_id` named, as
-    /// [`crate::custody::put_check`] decided it.
-    pub fn of_answer(request_id: impl Into<String>, answer: &PutAnswer) -> Self {
-        CustodyPutResult::new(
-            request_id,
-            answer.outcome,
-            answer
-                .stored
-                .as_ref()
-                .map(|b| String::from_utf8_lossy(b).into_owned()),
-        )
+    /// [`crate::custody::put_check`] decided it, `stored` verbatim: bytes
+    /// that aren't UTF-8 are refused (`malformed`), never changed.
+    pub fn of_answer(request_id: impl Into<String>, answer: &PutAnswer) -> Result<Self> {
+        let stored = match &answer.stored {
+            None => None,
+            Some(bytes) => Some(
+                String::from_utf8(bytes.clone()).map_err(|_| RelayError::Malformed("stored"))?,
+            ),
+        };
+        Ok(CustodyPutResult::new(request_id, answer.outcome, stored))
     }
 
     /// The slot's object's exact bytes, when the answer carries it.

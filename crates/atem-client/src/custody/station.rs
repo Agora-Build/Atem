@@ -43,14 +43,36 @@
 //!
 //! **A slot that doesn't read** as a copy of the put's own slot (bytes that
 //! aren't a custody object, or another slot's copy) counts as empty, so a
-//! put replaces it (**Atem's reading**: the Station's store, not the wire;
-//! a Station that stored through this rule never holds one).
+//! put replaces it (**Atem's reading, for Astation's agreement**: the
+//! Station's store, not the wire; a Station that stored through this rule
+//! never holds one). The answer says so ([`PutAnswer::slot_unreadable`]),
+//! for the Station to log: if a later core read its stored copies more
+//! strictly, a put of any order would replace them (custodians' floors make
+//! that `stale`, never a lost key), and the log is how the Station would
+//! know.
+//!
+//! **One atomic step per slot** (**Atem's reading, for Astation's
+//! agreement**). [`put_check`] is a pure judgment of the bytes its caller
+//! read from the slot. The Station must make the read, the judgment and the
+//! write one atomic step per slot: a compare-and-swap (write only if the
+//! slot still holds exactly the bytes judged, else read and judge again),
+//! or the slot's row locked from the read to the write. So must its
+//! deletions ([`keeps`]) be against the slot they judged. Otherwise two
+//! puts for one slot (two Station replicas, or a retry racing its original)
+//! both judge the same slot, both answer `stored`, and the later write can
+//! leave the lower copy while the host read `done` for the higher one: it
+//! completes a rotation that custodian doesn't hold. The reference store
+//! ([`super::reference::ReferenceStore`]) is the model: its `put` is one
+//! step, and its `judge` and `commit` are the two halves a store whose read
+//! and write are apart runs, `commit` the compare-and-swap.
 //!
 //! **Deletion** ([`keeps`]): a stored copy is deleted when its custodian
 //! stops being a custodian (removed or demoted), when the host is removed,
 //! and when a newer `add_host` of the host commits: it is kept only while
 //! its host's newest generation at the Station's head is the copy's and its
-//! custodian is a custodian there.
+//! custodian is a custodian there. A copy that doesn't read is kept and
+//! logged, never deleted for that (Atem's reading, for Astation's
+//! agreement): it can't be judged.
 use super::custodians::{Standing, standing};
 use super::object::CustodyObject;
 use super::reader::{check_signed, require_custodian, require_its_key, require_sealed};
@@ -190,6 +212,10 @@ pub struct PutAnswer {
     /// bytes when `stored`, else the slot's, `None` when the slot is empty
     /// (or the put names none).
     pub stored: Option<Vec<u8>>,
+    /// The slot's bytes were there but didn't read as a copy of the put's
+    /// slot, so they counted as empty (and a `stored` put replaces them):
+    /// for the Station to log (R7, Atem's reading).
+    pub slot_unreadable: bool,
 }
 
 impl std::fmt::Debug for PutAnswer {
@@ -199,6 +225,7 @@ impl std::fmt::Debug for PutAnswer {
             .field("reason", &self.reason)
             .field("slot", &self.slot)
             .field("stored", &self.stored.as_ref().map(|b| b.len()))
+            .field("slot_unreadable", &self.slot_unreadable)
             .finish()
     }
 }
@@ -210,23 +237,27 @@ impl std::fmt::Debug for PutAnswer {
 /// of the link's account at its head; `slot`, the bytes the Station holds in
 /// the slot [`slot_of`] names, if any. The Station writes `stored` into
 /// `slot` when the outcome is [`Outcome::Stored`], and answers
-/// `custody_put_result` with the outcome and `stored`.
+/// `custody_put_result` with the outcome and `stored`. The read, this
+/// judgment and the write are one atomic step per slot (the module docs:
+/// a compare-and-swap, or the slot's row locked).
 pub fn put_check(
     object: &[u8],
     link_host: &str,
     list: &Membership,
     slot: Option<&[u8]>,
 ) -> PutAnswer {
-    let refused = |refusal: Refusal, slot: Option<Slot>, stored: Option<&[u8]>| PutAnswer {
-        outcome: Outcome::Refused(refusal.code),
-        reason: refusal.reason,
-        slot,
-        stored: stored.map(<[u8]>::to_vec),
-    };
+    let refused =
+        |refusal: Refusal, named: Option<Slot>, stored: Option<&[u8]>, unread| PutAnswer {
+            outcome: Outcome::Refused(refusal.code),
+            reason: refusal.reason,
+            slot: named,
+            stored: stored.map(<[u8]>::to_vec),
+            slot_unreadable: unread,
+        };
     // 1.
     let put = match CustodyObject::parse(object) {
         Ok(put) => put,
-        Err(refusal) => return refused(refusal, None, None),
+        Err(refusal) => return refused(refusal, None, None, false),
     };
     let named = Slot::of(&put);
     // 2.
@@ -238,6 +269,7 @@ pub fn put_check(
             ),
             None,
             None,
+            false,
         );
     }
     // What the slot holds, if it reads as a copy of this slot.
@@ -248,9 +280,10 @@ pub fn put_check(
             .map(|copy| (copy, bytes))
     });
     let held_bytes = held.as_ref().map(|(_, bytes)| *bytes);
+    let unread = slot.is_some() && held.is_none();
     // 3 to 5.
     if let Err(refusal) = checks(&put, list) {
-        return refused(refusal, Some(named), held_bytes);
+        return refused(refusal, Some(named), held_bytes, unread);
     }
     // 6.
     let answer = |outcome, reason: &str, stored: &[u8]| PutAnswer {
@@ -258,6 +291,7 @@ pub fn put_check(
         reason: reason.to_owned(),
         slot: Some(named.clone()),
         stored: Some(stored.to_vec()),
+        slot_unreadable: unread,
     };
     if let Some((copy, bytes)) = &held {
         if put.order() < copy.order() {
@@ -309,10 +343,17 @@ fn same_bytes(a: &CustodyObject, b: &CustodyObject) -> bool {
 /// newest `add_host` there is of the copy's generation, and its custodian is
 /// a custodian there. Otherwise the Station deletes it: its custodian was
 /// removed or demoted, its host removed, or a newer `add_host` of its host
-/// committed. A copy that doesn't read isn't kept.
+/// committed.
+///
+/// A copy that doesn't read is kept (**Atem's reading, for Astation's
+/// agreement**): none of the three conditions can be judged on it, and a
+/// rule that deleted what it can't read would delete, at the next head, every
+/// copy an older core stored if a later one read them more strictly, which
+/// a locked host could need. The Station logs it; a put for its slot
+/// replaces it (R7, [`PutAnswer::slot_unreadable`]).
 pub fn keeps(copy: &[u8], list: &Membership) -> bool {
     let Ok(copy) = CustodyObject::parse(copy) else {
-        return false;
+        return true;
     };
     let body = copy.body();
     list.host(&body.rotation.host_id)
@@ -462,6 +503,7 @@ pub(crate) mod tests {
             reason: "stored".into(),
             slot: None,
             stored: Some(b"{\"secret-looking\":1}".to_vec()),
+            slot_unreadable: false,
         };
         let shown = format!("{answer:?}");
         assert!(shown.contains("Some(20)"), "{shown}");

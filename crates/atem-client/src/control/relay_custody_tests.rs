@@ -366,11 +366,23 @@ fn the_stations_answer_is_its_result() {
     let membership = crate::custody::station::tests::list();
     let object = copy().to_bytes();
     let answer = put_check(&object, "host-b", &membership, Some(&object));
-    let result = CustodyPutResult::of_answer(REQUEST, &answer);
+    let result = CustodyPutResult::of_answer(REQUEST, &answer).unwrap();
     assert_eq!(result.outcome, Outcome::Refused(Code::NotThisHost));
     assert_eq!(result.stored(), None);
     let read = CustodyPutResult::decode(result.to_text().unwrap().as_bytes()).unwrap();
     assert_eq!(read, result);
+    // `stored` verbatim or not at all: bytes that aren't UTF-8 are refused,
+    // never changed.
+    let mut stored = answer.clone();
+    stored.outcome = Outcome::Unchanged;
+    stored.stored = Some(b"{\"a\":\"\xff\"}".to_vec());
+    assert_eq!(
+        CustodyPutResult::of_answer(REQUEST, &stored).unwrap_err(),
+        RelayError::Malformed("stored")
+    );
+    stored.stored = Some(object.clone());
+    let result = CustodyPutResult::of_answer(REQUEST, &stored).unwrap();
+    assert_eq!(result.stored(), Some(object.as_slice()));
 }
 
 /// A builder writes only what its reader gives back exactly: an object or

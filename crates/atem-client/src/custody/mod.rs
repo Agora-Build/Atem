@@ -36,7 +36,11 @@
 //!   against the slot's copy ([`put_check`]: `stored`, `unchanged`,
 //!   `custody_conflict`, `custody_superseded` or a refusal, with the slot's
 //!   object after the put), and which stored copies it keeps at a head
-//!   ([`keeps`]);
+//!   ([`keeps`]); the Station must read, judge and write a slot as one
+//!   atomic step;
+//! - [`reference`]: the Station's custody store as a pure state machine
+//!   ([`ReferenceStore`]): each put one atomic step, or judged and committed
+//!   by compare-and-swap;
 //! - [`answers`]: the host's reading of the Station's answers through their
 //!   `stored` object ([`read_answer`]), with its write log ([`WriteLog`])
 //!   and the keys it holds ([`HeldKeys`]): `done`, the next epoch, the
@@ -52,9 +56,10 @@ pub mod bridge;
 pub mod custodians;
 pub mod object;
 pub mod reader;
+pub mod reference;
 pub mod station;
 
-pub use answers::{Action, Alarm, HeldKeys, PutRef, Retry, WriteLog, Written, read_answer};
+pub use answers::{Alarm, AnswerAction, HeldKeys, PutRef, Retry, WriteLog, Written, read_answer};
 pub use bridge::check_bridge;
 pub use custodians::{Custodian, Standing, custodian, custodians, standing};
 pub use object::{
@@ -64,6 +69,7 @@ pub use object::{
 #[cfg(feature = "test-vectors")]
 pub use object::{seal_body_with_ikm, seal_copy_with_ikm};
 pub use reader::{CheckedCopy, FUTURE_MS, Floor, Opened, check_copy, custodian_now, read_copy};
+pub use reference::{Judged, ReferenceStore};
 pub use station::{Outcome, PutAnswer, Slot, keeps, put_check, slot_of};
 
 /// Why a copy is refused: the codes of a custodian's read (its checks 1 to

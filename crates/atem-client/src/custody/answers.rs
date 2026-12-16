@@ -14,7 +14,7 @@
 //!   object verifies under the host's own newest `add_host` key (a read's
 //!   steps 1 to 7, at the host's committed head) and is a copy of this host.
 //!   An answer without one, with one that doesn't verify, or that refused
-//!   the put, changes nothing: the host puts again later ([`Action::Retry`]).
+//!   the put, changes nothing: the host puts again later ([`AnswerAction::Retry`]).
 //! - **Done**: the verified object is in the write log with this
 //!   rotation's generation, epoch and kid. That covers `stored`,
 //!   `unchanged`, and a `custody_conflict` naming another sealing of the
@@ -33,14 +33,37 @@
 //! - **The next epoch**: a verified copy of its own that isn't this
 //!   rotation starts the rotation again at one more than the larger of the
 //!   write log's highest epoch for the generation and that copy's
-//!   ([`Action::NextEpoch`], [`WriteLog::next_epoch`]): `custody_superseded`
+//!   ([`AnswerAction::NextEpoch`], [`WriteLog::next_epoch`]): `custody_superseded`
 //!   after `cred/state.json` came back from a backup, or a
 //!   `custody_conflict` naming another kid of its own at this epoch.
-//! - **Alarm** ([`Action::Alarm`]; runtime.log, `atem status`; the remedy
-//!   is `atem pair verify --again`): a verified copy it never wrote (its
-//!   `host_channel_key` leaked); a copy naming a kid it holds with any other
-//!   `key_check` (a forgery, such as the current kid at epoch 2^53−1 with a
-//!   garbage key); a next epoch beyond 2^53−1.
+//! - **Alarm** ([`AnswerAction::Alarm`]; runtime.log, `atem status`; the
+//!   remedy is `atem pair verify --again`): a verified copy it never wrote
+//!   (its `host_channel_key` leaked); a copy naming a kid it holds with any
+//!   other `key_check` (a forgery, such as the current kid at epoch 2^53−1
+//!   with a garbage key), logged or not: a copy the log holds (its
+//!   generation, epoch, kid and `sealed_hash`) re-signed under another
+//!   `key_check` is the host's own sealed part under a key check that opens
+//!   nothing; a next epoch beyond 2^53−1.
+//!
+//! **What no honest Station answers** moves nothing (**Atem's readings, for
+//! Astation's agreement**; host-side, no wire change):
+//! - A copy below the put's order ([`Retry::BelowThePut`]): `stored`
+//!   carries the put itself, `unchanged` and `custody_conflict` a copy at
+//!   its order, `custody_superseded` a higher one. Read as before, the
+//!   host's own copy that O1's pruning dropped from the log would raise a
+//!   false "never written" alarm, at a Station's will, and a logged one
+//!   would restart the rotation for nothing.
+//! - A copy of another generation than the put's
+//!   ([`Retry::OtherGeneration`]): the put is an older generation's, its
+//!   answer read after the host's own `add_host` moved; no epoch is computed
+//!   across generations.
+//!
+//! **For the runtime and the agent (rows 8 and 9).** A rotation the host
+//! abandons (restarted at [`AnswerAction::NextEpoch`], or after an alarm)
+//! must retire its puts' request ids, so their late answers are drained and
+//! never read: such an answer is consistent with its own [`PutRef`], and
+//! once the log's pruning dropped that rotation's entries, its copy would
+//! read as never written.
 use zeroize::Zeroizing;
 
 use super::object::{CustodyBody, CustodyObject, Order, STORAGE_KEY_BYTES};
@@ -268,11 +291,17 @@ pub enum Retry {
     /// This rotation's copy of its own, for another custodian than the
     /// put's (Atem's reading).
     OtherCustodian,
+    /// A copy below the put's order, which no honest Station answers (Atem's
+    /// reading).
+    BelowThePut,
+    /// A copy of another generation than the put's: the put is an older
+    /// generation's (Atem's reading).
+    OtherGeneration,
 }
 
 /// What the host does with an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
+pub enum AnswerAction {
     /// The custodian's put is done.
     Done,
     /// Start the rotation again at this epoch.
@@ -284,29 +313,35 @@ pub enum Action {
     Retry(Retry),
 }
 
-impl Action {
+impl AnswerAction {
     /// The vectors' `action`.
     pub const fn code(&self) -> &'static str {
         match self {
-            Action::Done => "done",
-            Action::NextEpoch(_) => "next_epoch",
-            Action::Alarm(_) => "alarm",
-            Action::Retry(_) => "retry",
+            AnswerAction::Done => "done",
+            AnswerAction::NextEpoch(_) => "next_epoch",
+            AnswerAction::Alarm(_) => "alarm",
+            AnswerAction::Retry(_) => "retry",
         }
     }
 
     /// Why, in words (the vectors' `why`).
     pub fn why(&self) -> &str {
         match self {
-            Action::Done => "this rotation's copy, in the write log",
-            Action::NextEpoch(_) => "past its write log and the Station's copy, its own",
-            Action::Alarm(alarm) => alarm.why(),
-            Action::Retry(Retry::Refused(outcome)) => outcome.as_str(),
-            Action::Retry(Retry::Unverified(_)) => {
+            AnswerAction::Done => "this rotation's copy, in the write log",
+            AnswerAction::NextEpoch(_) => "past its write log and the Station's copy, its own",
+            AnswerAction::Alarm(alarm) => alarm.why(),
+            AnswerAction::Retry(Retry::Refused(outcome)) => outcome.as_str(),
+            AnswerAction::Retry(Retry::Unverified(_)) => {
                 "the answer's object doesn't verify: nothing moves"
             }
-            Action::Retry(Retry::OtherCustodian) => {
+            AnswerAction::Retry(Retry::OtherCustodian) => {
                 "this rotation's copy for another custodian: nothing moves"
+            }
+            AnswerAction::Retry(Retry::BelowThePut) => {
+                "a copy below the put: no Station answers so"
+            }
+            AnswerAction::Retry(Retry::OtherGeneration) => {
+                "an answer to another generation's put: nothing moves"
             }
         }
     }
@@ -323,33 +358,41 @@ pub fn read_answer(
     log: &WriteLog,
     held: &HeldKeys,
     list: &Membership,
-) -> Action {
+) -> AnswerAction {
     if !outcome.carries_stored() {
-        return Action::Retry(Retry::Refused(outcome));
+        return AnswerAction::Retry(Retry::Refused(outcome));
     }
     let copy = match verified(stored, put, list) {
         Ok(copy) => copy,
-        Err(refusal) => return Action::Retry(Retry::Unverified(refusal)),
+        Err(refusal) => return AnswerAction::Retry(Retry::Unverified(refusal)),
     };
     let body = copy.body();
+    if body.rotation.host_trust_gen != put.order.host_trust_gen {
+        return AnswerAction::Retry(Retry::OtherGeneration);
+    }
+    if body.order() < put.order {
+        return AnswerAction::Retry(Retry::BelowThePut);
+    }
+    let kid = &body.rotation.storage_kid;
+    if held.holds(kid) && !held.checks(body) {
+        return AnswerAction::Alarm(Alarm::ForgedKeyCheck);
+    }
     let logged = log.holds(body);
-    if logged && body.order() == put.order && body.rotation.storage_kid == put.storage_kid {
+    if logged && body.order() == put.order && *kid == put.storage_kid {
         return if body.custodian.device_id == put.device_id {
-            Action::Done
+            AnswerAction::Done
         } else {
-            Action::Retry(Retry::OtherCustodian)
+            AnswerAction::Retry(Retry::OtherCustodian)
         };
     }
+    // Held kids were judged above: an unlogged copy is its own only by the
+    // key it names.
     if !logged && !held.checks(body) {
-        return Action::Alarm(if held.holds(&body.rotation.storage_kid) {
-            Alarm::ForgedKeyCheck
-        } else {
-            Alarm::NeverWritten
-        });
+        return AnswerAction::Alarm(Alarm::NeverWritten);
     }
     match log.next_epoch(put.order.host_trust_gen, Some(body.rotation.epoch)) {
-        Some(epoch) => Action::NextEpoch(epoch),
-        None => Action::Alarm(Alarm::EpochOverflow),
+        Some(epoch) => AnswerAction::NextEpoch(epoch),
+        None => AnswerAction::Alarm(Alarm::EpochOverflow),
     }
 }
 

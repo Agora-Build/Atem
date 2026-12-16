@@ -1047,13 +1047,22 @@ def host_judge(state, host, written, held_keys, rotation, outcome, stored, devic
         body = verified(stored)
         if body is None:
             return {"action": "retry", "why": "the answer's object doesn't verify: nothing moves"}
+        # What no honest Station answers moves nothing (Atem's readings, for
+        # Astation's agreement): a copy of another generation than the put's,
+        # and one below the put (its own copy the log pruned would otherwise
+        # read as never written).
+        if body["host_trust_gen"] != gen:
+            return {"action": "retry", "why": "an answer to another generation's put: nothing moves"}
+        if order(body) < (gen, epoch):
+            return {"action": "retry", "why": "a copy below the put: no Station answers so"}
+        # A held kid with another key_check is a forgery, logged or not.
+        if body["storage_kid"] in held_keys and not keyed(body):
+            return {"action": "alarm", "why": "forgery: a copy naming a kid the host holds, with another key_check: atem pair verify --again"}
         if order(body) == (gen, epoch) and body["storage_kid"] == kid and logged(body):
             if device is not None and body["custodian"]["device_id"] != device:
                 return {"action": "retry", "why": "this rotation's copy for another custodian: nothing moves"}
             return {"action": "done"}
         if not (logged(body) or keyed(body)):
-            if body["storage_kid"] in held_keys:
-                return {"action": "alarm", "why": "forgery: a copy naming a kid the host holds, with another key_check: atem pair verify --again"}
             return {"action": "alarm", "why": "a copy the host never wrote, under its own key: atem pair verify --again"}
         nxt = next_epoch(written, gen, [body["epoch"]])
         if nxt > MAX_SAFE:
@@ -1543,6 +1552,11 @@ def build():
     station_seq("opaque-seal", "the Station can't open a copy: a seal made with another AAD, or a key_check over another key, is stored, and its custodian refuses it", [
         (6, "tampered-aad", None, "stored"),
     ])
+    station_seq("refusal-with-the-slots-copy", "a refusal answers with the slot's copy (here e2-dev-mac, signed at seq 7, put at 6: head_unknown, the slot holding e1-dev-mac); a put for another host names no slot of the link's host, so it answers none, whatever that slot holds (Atem's reading, for Astation's agreement)", [
+        (6, "e1-dev-mac", None, "stored"),
+        (6, "e2-dev-mac", None, "head_unknown"),
+        (6, "e1-dev-mac", "host-b", "not_this_host"),
+    ])
 
     keeps = []
     for object_name in ("e1-dev-phone", "e2-dev-phone", "e3-dev-mac", "g2e1-dev-mac", "hostb-e1-dev-phone"):
@@ -1611,6 +1625,20 @@ def build():
     assert host_case("epoch-overflow", "the host's own copy at epoch 2^53-1: its next epoch would pass 2^53-1",
                      head=8, before=["e1-dev-mac", "own-max-dev-mac"], put="honest-e4-dev-mac",
                      written=["e1-dev-mac", "own-max-dev-mac", "honest-e4-dev-mac"], held=[STORAGE[1], HONEST4])["action"] == "alarm"
+    # Answers no honest Station gives (Atem's readings, for Astation's
+    # agreement; host-side, no wire change).
+    assert host_case("other-custodian", "this rotation's copy for another custodian (dev-phone's, logged) answering dev-mac's put: no answer about dev-mac's slot, nothing moves",
+                     head=7, before=[], put="e2-dev-mac", written=["e1-dev-mac", "e2-dev-mac", "e2-dev-phone"],
+                     held=[STORAGE[1], STORAGE[2]], answer=("unchanged", ref("e2-dev-phone")))["action"] == "retry"
+    assert host_case("refusal-with-a-forgery", "a refusal moves nothing, whatever stored it carries: here a copy the host never wrote, which under an order outcome raises the alarm",
+                     head=8, before=[], put="honest-e4-dev-mac", written=["e1-dev-mac", "e2-dev-mac", "e3-dev-mac", "honest-e4-dev-mac"],
+                     held=[STORAGE[3], HONEST4], answer=("bad_sealed", ref("forged-e4-dev-mac")))["action"] == "retry"
+    assert host_case("below-the-put", "the host's own epoch-1 copy answering its epoch-4 put, the log pruned to epochs 3 and 4 (plan ruling O1): no Station answers below the put, so nothing moves (read as before, it would be never written: a false alarm at a Station's will)",
+                     head=8, before=[], put="honest-e4-dev-mac", written=["e3-dev-mac", "honest-e4-dev-mac"],
+                     held=[STORAGE[3], HONEST4], answer=("stored", ref("e1-dev-mac")))["action"] == "retry"
+    assert host_case("another-generations-put", "generation 1's epoch-3 put answered after generation 2 committed (head 9), with the host's own generation-2 copy: no epoch is computed across generations, nothing moves",
+                     head=9, before=[], put="e3-dev-mac", written=["e3-dev-mac", "g2e1-dev-mac"],
+                     held=[STORAGE[3], GEN2], answer=("stored", ref("g2e1-dev-mac")))["action"] == "retry"
     assert next_epoch({(1, 1, "k", "h"), (1, 3, "k3", "h3")}, 1, [1]) == 4
 
     # ---- unlock requests and a custodian's check

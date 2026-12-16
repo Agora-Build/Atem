@@ -17,12 +17,12 @@
 //!   open, `finish_open`);
 //! - `bridges`: each outcome and floor;
 //! - `station`: each put's outcome and the object its slot then holds, by
-//!   the core's put rule (`put_check`) with its deletions (`keeps`) at each
-//!   step's head; `station_keeps`, which copies the Station keeps at heads 6
+//!   the core's reference store (`ReferenceStore`: `put_check` with its
+//!   deletions, `keeps`, at each step's head); `station_keeps`, which copies the Station keeps at heads 6
 //!   to 13;
 //! - `host_answers`: the host's reading of each answer (`read_answer`), its
 //!   action, epoch and why, each answer replayed through the core's
-//!   Station.
+//!   reference Station but those no honest Station gives.
 //!
 //! The file holds `epoch` 2^53 (`epoch-too-big`), beyond strict I-JSON, so
 //! it is read with plain `serde_json` and each object handed to the core as
@@ -31,13 +31,13 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use atem_client::custody::answers::Action as HostAction;
+use atem_client::custody::Alarm;
 use atem_client::custody::object::seal_body_with_ikm;
 use atem_client::custody::{
-    Code, Custodian, CustodyObject, Floor, HeldKeys, Order, Outcome, PutAnswer, PutRef, Rotation,
-    SealedCopy, Slot, Standing, WriteLog, Written, check_bridge, check_copy, custodian_now,
-    custodians, keeps, put_check, read_answer, read_copy, seal_copy, seal_copy_with_ikm, seal_info,
-    slot_of, standing,
+    AnswerAction, Code, Custodian, CustodyObject, Floor, HeldKeys, Order, Outcome, PutAnswer,
+    PutRef, ReferenceStore, Retry, Rotation, SealedCopy, Slot, Standing, WriteLog, Written,
+    check_bridge, check_copy, custodian_now, custodians, keeps, put_check, read_answer, read_copy,
+    seal_copy, seal_copy_with_ikm, seal_info, slot_of, standing,
 };
 use atem_client::domain::{SignLabel, SigningInput};
 use atem_client::encoding::{Hash32, b64u, b64u_decode, hex};
@@ -1613,29 +1613,18 @@ fn a_rotation_is_never_sealed_on_a_frozen_list_or_to_nobody() {
 
 // ------------------------------------------------------------ the Station
 
-/// A Station's custody store run by the core's rule
-/// (`custody::station`): one slot per (host, custodian), the deletions at
-/// the head of each put (`keeps`), then the put's checks (`put_check`),
-/// the object stored only when the answer says so.
-#[derive(Default)]
-struct Slots(BTreeMap<Slot, Vec<u8>>);
+/// The Station's custody store: the core's reference store
+/// (`custody::reference`), each put one atomic step (the deletions at its
+/// head, `put_check` on the slot, the write).
+type Slots = ReferenceStore;
 
-impl Slots {
-    fn put(&mut self, list: &Membership, link_host: &str, object: &[u8]) -> PutAnswer {
-        self.0.retain(|_, copy| keeps(copy, list));
-        let held = slot_of(object).and_then(|slot| self.0.get(&slot).cloned());
-        let answer = put_check(object, link_host, list, held.as_deref());
-        if answer.outcome == Outcome::Stored {
-            let slot = answer.slot.clone().expect("a stored put names its slot");
-            let stored = answer
-                .stored
-                .clone()
-                .expect("a stored put answers its object");
-            assert_eq!(stored, object, "the object stored verbatim");
-            self.0.insert(slot, stored);
-        }
-        answer
+fn put_into(slots: &mut Slots, list: &Membership, link_host: &str, object: &[u8]) -> PutAnswer {
+    let answer = slots.put(object, link_host, list);
+    if answer.outcome == Outcome::Stored {
+        let slot = answer.slot.clone().expect("a stored put names its slot");
+        assert_eq!(slots.get(&slot), Some(object), "the object stored verbatim");
     }
+    answer
 }
 
 /// A step's `stored` (an object's name, or `null`: test notation for an
@@ -1663,7 +1652,8 @@ fn every_station_sequence_gives_each_outcome_and_slot() {
         let mut slots = Slots::default();
         for (i, step) in sequence["steps"].as_array().unwrap().iter().enumerate() {
             let what = format!("{} step {i}: {}", s(&sequence["name"]), s(&step["put"]));
-            let answer = slots.put(
+            let answer = put_into(
+                &mut slots,
                 rig.list(&step["head"]),
                 s(&step["link_host"]),
                 &rig.bytes(s(&step["put"])),
@@ -1679,8 +1669,8 @@ fn every_station_sequence_gives_each_outcome_and_slot() {
             puts += 1;
         }
     }
-    assert_eq!(sequences.len(), 7);
-    assert_eq!(puts, 35);
+    assert_eq!(sequences.len(), 8);
+    assert_eq!(puts, 38);
     for outcome in [
         "stored",
         "unchanged",
@@ -1721,9 +1711,12 @@ fn the_station_keeps_a_copy_only_while_it_counts() {
         }
     }
     assert_eq!(cases.len(), 5);
-    // A copy that doesn't read is never kept.
-    assert!(!keeps(b"{}", &rig.lists[&6]));
-    assert!(!keeps(&rig.bytes("unknown-field"), &rig.lists[&6]));
+    // A copy that doesn't read is kept (nothing can judge it), at any head:
+    // a put replaces it, and the Station logs it.
+    for head in [6, 10] {
+        assert!(keeps(b"{}", &rig.lists[&head]));
+        assert!(keeps(&rig.bytes("unknown-field"), &rig.lists[&head]));
+    }
 }
 
 /// The design's order for a put, "in this order", pinned for every
@@ -1878,6 +1871,7 @@ fn the_order_and_the_slot() {
     assert_ne!(pretty, e1);
     let answer = put_check(&pretty, "host-a", at(6), Some(&e1));
     assert_eq!(answer.outcome, Outcome::Unchanged);
+    assert!(!answer.slot_unreadable);
     assert_eq!(
         answer.stored.as_deref(),
         Some(e1.as_slice()),
@@ -1919,6 +1913,7 @@ fn the_order_and_the_slot() {
         let answer = put_check(&e1, "host-a", at(6), Some(&slot));
         assert_eq!(answer.outcome, Outcome::Stored, "{slot:?}");
         assert_eq!(answer.stored.as_deref(), Some(e1.as_slice()));
+        assert!(answer.slot_unreadable, "said, for the Station to log");
     }
     // Same order, other bytes: conflict; lower: superseded; higher: stored.
     let resealed = rig.bytes("e2-dev-mac-again");
@@ -1991,7 +1986,17 @@ fn host_log(rig: &Rig, case: &Value) -> (WriteLog, HeldKeys) {
     (log, held)
 }
 
-/// The nine readings of a Station's answer: each action, its epoch and
+/// The host answers whose answer no honest Station gives (a Station's
+/// forgery, the generator's `answer=`): read as given, never replayed.
+const STATION_LIES: [&str; 5] = [
+    "unverified-answer",
+    "other-custodian",
+    "refusal-with-a-forgery",
+    "below-the-put",
+    "another-generations-put",
+];
+
+/// The readings of a Station's answer: each action, its epoch and
 /// why; each answer replayed through the core's Station (but the one whose
 /// answer is a Station's forgery).
 #[test]
@@ -2009,13 +2014,13 @@ fn every_host_answer_gives_its_action() {
             Value::Null => None,
             name => Some(rig.bytes(s(name))),
         };
-        if name != "unverified-answer" {
+        if !STATION_LIES.contains(&name) {
             let mut slots = Slots::default();
             for before in case["station_before"].as_array().unwrap() {
-                let answer = slots.put(list, "host-a", &rig.bytes(s(before)));
+                let answer = put_into(&mut slots, list, "host-a", &rig.bytes(s(before)));
                 assert_eq!(answer.outcome, Outcome::Stored, "{name}: before");
             }
-            let answer = slots.put(list, "host-a", &put.to_bytes());
+            let answer = put_into(&mut slots, list, "host-a", &put.to_bytes());
             assert_eq!(
                 (answer.outcome, answer.stored.clone()),
                 (outcome, stored.clone()),
@@ -2035,7 +2040,7 @@ fn every_host_answer_gives_its_action() {
         if let Some(epoch) = expect.get("epoch") {
             assert_eq!(
                 action,
-                HostAction::NextEpoch(epoch.as_u64().unwrap()),
+                AnswerAction::NextEpoch(epoch.as_u64().unwrap()),
                 "{name}"
             );
         }
@@ -2044,7 +2049,7 @@ fn every_host_answer_gives_its_action() {
         }
         actions.insert(action.code());
     }
-    assert_eq!(cases.len(), 9);
+    assert_eq!(cases.len(), 13);
     assert_eq!(
         actions,
         ["alarm", "done", "next_epoch", "retry"]
@@ -2084,7 +2089,7 @@ fn an_answer_moves_nothing_unless_its_copy_is_checked() {
     let refused = Outcome::Refused(Code::HeadUnknown);
     assert_eq!(
         read(refused, Some(&e3), 8),
-        HostAction::Retry(atem_client::custody::Retry::Refused(refused))
+        AnswerAction::Retry(Retry::Refused(refused))
     );
     // A code that isn't a put's outcome is no answer either.
     let stale = Outcome::Refused(Code::Stale);
@@ -2093,10 +2098,7 @@ fn an_answer_moves_nothing_unless_its_copy_is_checked() {
     for stored in [None, Some(&b"{}"[..]), Some(&b"not json"[..])] {
         let action = read(Outcome::Unchanged, stored, 7);
         assert!(
-            matches!(
-                action,
-                HostAction::Retry(atem_client::custody::Retry::Unverified(_))
-            ),
+            matches!(action, AnswerAction::Retry(Retry::Unverified(_))),
             "{action:?}"
         );
         assert_eq!(
@@ -2106,7 +2108,7 @@ fn an_answer_moves_nothing_unless_its_copy_is_checked() {
     }
     // Signed beyond the host's committed head: unverified, not an alarm.
     let action = read(Outcome::CustodySuperseded, Some(&e3), 7);
-    let HostAction::Retry(atem_client::custody::Retry::Unverified(why)) = action else {
+    let AnswerAction::Retry(Retry::Unverified(why)) = action else {
         panic!("{action:?}")
     };
     assert_eq!(why.code, Code::ListBehind);
@@ -2120,7 +2122,7 @@ fn an_answer_moves_nothing_unless_its_copy_is_checked() {
         &held,
         &rig.lists[&8],
     );
-    let HostAction::Retry(atem_client::custody::Retry::Unverified(why)) = action else {
+    let AnswerAction::Retry(Retry::Unverified(why)) = action else {
         panic!("{action:?}")
     };
     assert_eq!(why.code, Code::NotThisHost);
@@ -2129,7 +2131,7 @@ fn an_answer_moves_nothing_unless_its_copy_is_checked() {
     // slot. Answering dev-phone's own put, it is done.
     assert_eq!(
         read(Outcome::Unchanged, Some(&rig.bytes("e2-dev-phone")), 7),
-        HostAction::Retry(atem_client::custody::Retry::OtherCustodian)
+        AnswerAction::Retry(Retry::OtherCustodian)
     );
     assert_eq!(
         read_answer(
@@ -2140,9 +2142,9 @@ fn an_answer_moves_nothing_unless_its_copy_is_checked() {
             &held,
             &rig.lists[&7],
         ),
-        HostAction::Done
+        AnswerAction::Done
     );
-    assert_eq!(read(Outcome::Stored, Some(&e2), 7), HostAction::Done);
+    assert_eq!(read(Outcome::Stored, Some(&e2), 7), AnswerAction::Done);
 }
 
 /// Its own by `key_check` alone (the log lost it), or by the log alone (no
@@ -2166,7 +2168,7 @@ fn an_own_copy_moves_the_epoch_and_a_foreign_one_raises_the_alarm() {
             &none,
             list
         ),
-        HostAction::NextEpoch(4)
+        AnswerAction::NextEpoch(4)
     );
     // Not logged, its key held: own by key_check.
     let log = log_of(&rig, &["e1-dev-mac", "e2-dev-mac"]);
@@ -2181,7 +2183,7 @@ fn an_own_copy_moves_the_epoch_and_a_foreign_one_raises_the_alarm() {
             &held,
             list
         ),
-        HostAction::NextEpoch(4)
+        AnswerAction::NextEpoch(4)
     );
     // Another kid of its own at the rotation's epoch (a `custody_conflict`):
     // logged, but not this rotation: the next epoch.
@@ -2197,7 +2199,7 @@ fn an_own_copy_moves_the_epoch_and_a_foreign_one_raises_the_alarm() {
             &none,
             list,
         ),
-        HostAction::NextEpoch(3)
+        AnswerAction::NextEpoch(3)
     );
     // Neither: never written; its kid held under another key: a forgery.
     assert_eq!(
@@ -2209,7 +2211,7 @@ fn an_own_copy_moves_the_epoch_and_a_foreign_one_raises_the_alarm() {
             &none,
             list
         ),
-        HostAction::Alarm(atem_client::custody::Alarm::NeverWritten)
+        AnswerAction::Alarm(Alarm::NeverWritten)
     );
     let mut wrong = HeldKeys::default();
     wrong.hold("6d7e8f90", &[0xf4; 32]);
@@ -2222,7 +2224,7 @@ fn an_own_copy_moves_the_epoch_and_a_foreign_one_raises_the_alarm() {
             &wrong,
             list
         ),
-        HostAction::Alarm(atem_client::custody::Alarm::ForgedKeyCheck)
+        AnswerAction::Alarm(Alarm::ForgedKeyCheck)
     );
 }
 
@@ -2282,4 +2284,253 @@ fn held_keys_never_show_a_key() {
     for byte in ["f2", "f3", "f4", "242", "243", "244"] {
         assert!(!shown.contains(byte), "{shown}");
     }
+}
+
+/// No honest Station answers a put with a copy below it (`stored` carries
+/// the put itself, `unchanged` and `custody_conflict` a copy at its order,
+/// `custody_superseded` a higher one): such an answer moves nothing,
+/// whatever the write log keeps. Pruned (plan ruling O1), the host's own
+/// epoch-1 copy would read as never written (a false alarm); kept, it would
+/// restart the rotation for nothing.
+#[test]
+fn a_copy_below_the_put_moves_nothing() {
+    let rig = Rig::load();
+    let list = &rig.lists[&8];
+    let put = PutRef::of(&rig.parsed("honest-e4-dev-mac"));
+    let e1 = rig.bytes("e1-dev-mac");
+    let mut held = HeldKeys::default();
+    held.hold("6d7e8f90", &[0xf3; 32]);
+    held.hold("c3d4e5f6", &[0xf9; 32]);
+    let pruned = log_of(&rig, &["e3-dev-mac", "honest-e4-dev-mac"]);
+    let full = log_of(
+        &rig,
+        &[
+            "e1-dev-mac",
+            "e2-dev-mac",
+            "e3-dev-mac",
+            "honest-e4-dev-mac",
+        ],
+    );
+    for outcome in [
+        Outcome::Stored,
+        Outcome::Unchanged,
+        Outcome::CustodyConflict,
+        Outcome::CustodySuperseded,
+    ] {
+        for (what, log) in [("pruned", &pruned), ("full", &full)] {
+            let action = read_answer(outcome, Some(&e1), &put, log, &held, list);
+            assert_eq!(
+                action,
+                AnswerAction::Retry(Retry::BelowThePut),
+                "{outcome}, a {what} log"
+            );
+            assert_eq!(action.why(), "a copy below the put: no Station answers so");
+        }
+    }
+    // At the put's order, the same answer is read as before.
+    assert_eq!(
+        read_answer(
+            Outcome::Stored,
+            Some(&rig.bytes("honest-e4-dev-mac")),
+            &put,
+            &pruned,
+            &held,
+            list
+        ),
+        AnswerAction::Done
+    );
+}
+
+/// A copy the log holds (its generation, epoch, kid and `sealed_hash`) that
+/// names a kid the host holds with another `key_check` is the design's
+/// second alarm, not `done`: someone holding the host's key re-signed the
+/// host's own sealed part under a key_check that opens nothing. The
+/// Station can't tell: it stores it.
+#[test]
+fn a_logged_copy_under_another_key_check_is_the_second_alarm() {
+    let rig = Rig::load();
+    let list = &rig.lists[&8];
+    let honest = rig.parsed("honest-e4-dev-mac");
+    let mut body = honest.object().body().clone();
+    body["key_check"] = json!(Hash32([0; 32]).to_hex());
+    let forged = SignedObject::sign(&rig.book.provider, &host_key_id("host-a"), body)
+        .unwrap()
+        .with_sealed(atem_client::signed::SealedPart {
+            enc: honest.enc().to_vec(),
+            ct: honest.ct().to_vec(),
+        });
+    let forged = forged.to_json().to_string().into_bytes();
+    let parsed = CustodyObject::parse(&forged).unwrap();
+    assert_eq!(parsed.body().sealed_hash, honest.body().sealed_hash);
+    let answer = put_check(&forged, "host-a", list, None);
+    assert_eq!(answer.outcome, Outcome::Stored, "the Station stores it");
+    let log = log_of(&rig, &["e3-dev-mac", "honest-e4-dev-mac"]);
+    assert!(log.holds(parsed.body()), "it reads as logged");
+    let mut held = HeldKeys::default();
+    held.hold("c3d4e5f6", &[0xf9; 32]);
+    let action = read_answer(
+        Outcome::Stored,
+        Some(&forged),
+        &PutRef::of(&honest),
+        &log,
+        &held,
+        list,
+    );
+    assert_eq!(action, AnswerAction::Alarm(Alarm::ForgedKeyCheck));
+    // Without the key held, nothing tells it apart: done (the honest
+    // reading; the host holds `.next` throughout a rotation).
+    assert_eq!(
+        read_answer(
+            Outcome::Stored,
+            Some(&forged),
+            &PutRef::of(&honest),
+            &log,
+            &HeldKeys::default(),
+            list,
+        ),
+        AnswerAction::Done
+    );
+}
+
+/// An answer to an older generation's put, its copy of the newer one (the
+/// host's own `add_host` moved meanwhile): no epoch is computed across
+/// generations; nothing moves.
+#[test]
+fn an_answer_to_another_generations_put_moves_nothing() {
+    let rig = Rig::load();
+    let list = &rig.lists[&9];
+    let put = PutRef::of(&rig.parsed("e3-dev-mac"));
+    let log = log_of(&rig, &["e3-dev-mac", "g2e1-dev-mac"]);
+    let mut held = HeldKeys::default();
+    held.hold("6d7e8f90", &[0xf3; 32]);
+    held.hold("7e8f90a1", &[0xf4; 32]);
+    let action = read_answer(
+        Outcome::Stored,
+        Some(&rig.bytes("g2e1-dev-mac")),
+        &put,
+        &log,
+        &held,
+        list,
+    );
+    assert_eq!(action, AnswerAction::Retry(Retry::OtherGeneration));
+}
+
+/// Two puts for one slot, judged against the same slot and committed in
+/// either order (two Station replicas): the reference store's
+/// compare-and-swap judges the later commit again, so the slot never ends
+/// below a copy it answered `stored`, and the host never reads `done` for a
+/// copy the slot doesn't hold. Without the swap, the last write wins and the
+/// slot goes back.
+#[test]
+fn two_puts_for_one_slot_never_leave_the_older() {
+    let rig = Rig::load();
+    let list = &rig.lists[&8];
+    let (e1, e2, e3) = (
+        rig.bytes("e1-dev-mac"),
+        rig.bytes("e2-dev-mac"),
+        rig.bytes("e3-dev-mac"),
+    );
+    let slot = slot_of(&e1).unwrap();
+    let settle = |store: &mut ReferenceStore, judged, object: &[u8]| {
+        let mut judged = judged;
+        loop {
+            match store.commit(judged) {
+                Ok(answer) => return answer,
+                Err(_) => judged = store.judge(object, "host-a", list),
+            }
+        }
+    };
+    for newer_first in [true, false] {
+        let mut store = ReferenceStore::default();
+        assert_eq!(store.put(&e1, "host-a", list).outcome, Outcome::Stored);
+        let older = store.judge(&e2, "host-a", list);
+        let newer = store.judge(&e3, "host-a", list);
+        assert_eq!(older.answer().outcome, Outcome::Stored);
+        assert_eq!(newer.answer().outcome, Outcome::Stored);
+        let (older, newer) = if newer_first {
+            let n = settle(&mut store, newer, &e3);
+            (settle(&mut store, older, &e2), n)
+        } else {
+            let o = settle(&mut store, older, &e2);
+            (o, settle(&mut store, newer, &e3))
+        };
+        assert_eq!(
+            store.get(&slot),
+            Some(e3.as_slice()),
+            "newer first: {newer_first}"
+        );
+        assert_eq!(newer.outcome, Outcome::Stored);
+        assert_eq!(
+            older.outcome,
+            if newer_first {
+                Outcome::CustodySuperseded
+            } else {
+                Outcome::Stored
+            }
+        );
+        // The host reads `done` for the newer put, whose copy the slot holds.
+        let log = log_of(&rig, &["e1-dev-mac", "e2-dev-mac", "e3-dev-mac"]);
+        let held = HeldKeys::default();
+        let put3 = PutRef::of(&rig.parsed("e3-dev-mac"));
+        assert_eq!(
+            read_answer(
+                newer.outcome,
+                newer.stored.as_deref(),
+                &put3,
+                &log,
+                &held,
+                list
+            ),
+            AnswerAction::Done
+        );
+    }
+    // Without the swap: both judged against e1, written blind, the newer
+    // first: the slot ends at e2 though e3 was answered stored.
+    let blind_newer = put_check(&e3, "host-a", list, Some(&e1));
+    let blind_older = put_check(&e2, "host-a", list, Some(&e1));
+    assert_eq!(
+        (blind_newer.outcome, blind_older.outcome),
+        (Outcome::Stored, Outcome::Stored)
+    );
+    let mut blind = BTreeMap::new();
+    for answer in [blind_newer, blind_older] {
+        blind.insert(answer.slot.unwrap(), answer.stored.unwrap());
+    }
+    assert_eq!(
+        blind[&slot], e2,
+        "the rollback the compare-and-swap prevents"
+    );
+}
+
+/// A slot whose bytes don't read as a copy of it counts as empty (R7): a put
+/// replaces it, and the answer and the reference store say so, for the
+/// Station to log.
+#[test]
+fn an_unreadable_slot_is_replaced_and_counted() {
+    let rig = Rig::load();
+    let list = &rig.lists[&6];
+    let e1 = rig.bytes("e1-dev-mac");
+    let slot = slot_of(&e1).unwrap();
+    let mut store = ReferenceStore::default();
+    store.restore(slot.clone(), b"not a copy".to_vec());
+    let answer = store.put(&e1, "host-a", list);
+    assert_eq!(answer.outcome, Outcome::Stored);
+    assert!(answer.slot_unreadable);
+    assert_eq!(store.get(&slot), Some(e1.as_slice()));
+    assert_eq!(store.unreadable_overwrites(), std::slice::from_ref(&slot));
+    // Read again: a readable slot, nothing more counted.
+    let again = store.put(&e1, "host-a", list);
+    assert_eq!(again.outcome, Outcome::Unchanged);
+    assert!(!again.slot_unreadable);
+    assert_eq!(store.unreadable_overwrites().len(), 1);
+    // The deletions at a head: host-a's copies go when it is removed (10);
+    // bytes that don't read stay, for the Station to log.
+    let other = Slot {
+        host_id: "host-a".into(),
+        device_id: "dev-phone".into(),
+    };
+    store.restore(other.clone(), b"{}".to_vec());
+    assert_eq!(store.sync(&rig.lists[&10]), std::slice::from_ref(&slot));
+    assert_eq!(store.get(&slot), None);
+    assert_eq!(store.get(&other), Some(&b"{}"[..]));
 }
