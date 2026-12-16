@@ -1216,10 +1216,11 @@ impl Attached {
     /// `host_enc_key_get`: a native manager asks the host for the encryption
     /// key it vouches for, to draft the `host_enc_key` entry
     /// ([`crate::session::r9::host_enc_key_get`]). Only to a host that
-    /// advertised `host.senders` ("host feature not available" otherwise:
-    /// nothing is sealed). The answer, a `host_enc_key` of this channel's
-    /// host at its trust generation, arrives as a `session`
-    /// [`Event::Family`] message (read it with
+    /// advertised `host.senders` or `host.native_mail`, either of which
+    /// brings the key (designs/offline-tasks.md §3.1; "host feature not
+    /// available" otherwise: nothing is sealed). The answer, a
+    /// `host_enc_key` of this channel's host at its trust generation,
+    /// arrives as a `session` [`Event::Family`] message (read it with
     /// [`crate::session::r9::HostEncKey::from_data`]).
     pub fn send_host_enc_key_get(
         &mut self,
@@ -1231,16 +1232,15 @@ impl Attached {
     }
 
     /// A `host_enc_key_get` message, however it was built: read as the host
-    /// reads it, sent only to a host that advertised `host.senders` and
-    /// tracked until its answer comes ([`Attached::on_frame`] takes no
-    /// answer nobody asked for).
+    /// reads it, sent only to a host that advertised `host.senders` or
+    /// `host.native_mail` and tracked until its answer comes
+    /// ([`Attached::on_frame`] takes no answer nobody asked for).
     fn send_host_enc_key_get_message(
         &mut self,
         message: &Value,
         now_ms: u64,
     ) -> Result<Vec<u8>, ConnectError> {
-        let senders = crate::session::host_work::SENDERS_FEATURE;
-        if !self.welcome.features.iter().any(|f| f == senders) {
+        if !crate::session::r9::host_enc_key_allowed(&self.welcome.features) {
             return Err(ConnectError::Request("host feature not available"));
         }
         let request = crate::session::r9::HostEncKeyGet::decode(message.to_string().as_bytes())
@@ -1263,9 +1263,10 @@ impl Attached {
     /// UUID v4) is the change's: keep it for a retry after a lost answer,
     /// which gets the same pending key, as does any other manager's request
     /// while that key is pending. Only to a host that advertised
-    /// `host.senders` ("host feature not available" otherwise: nothing is
-    /// sealed). The answer, a `host_enc_key` echoing this request's `id` and
-    /// `request_id` with `state: "pending"`, of this channel's host at its
+    /// `host.senders` or `host.native_mail` ("host feature not available"
+    /// otherwise: nothing is sealed). The answer, a `host_enc_key` echoing
+    /// this request's `id` and `request_id` with `state: "pending"`, of
+    /// this channel's host at its
     /// trust generation, arrives as a `session` [`Event::Family`] message
     /// (read it with [`crate::session::r9::HostEncKey::from_data`]). Verify
     /// its `enc_sig` against the manager's own log, and run `check_change`
@@ -1284,15 +1285,15 @@ impl Attached {
     }
 
     /// A `host_enc_key_new` message, however it was built: read as the host
-    /// reads it, sent only to a host that advertised `host.senders` and
-    /// tracked (its `id` and `request_id`) until its answer comes.
+    /// reads it, sent only to a host that advertised `host.senders` or
+    /// `host.native_mail` and tracked (its `id` and `request_id`) until its
+    /// answer comes.
     fn send_host_enc_key_new_message(
         &mut self,
         message: &Value,
         now_ms: u64,
     ) -> Result<Vec<u8>, ConnectError> {
-        let senders = crate::session::host_work::SENDERS_FEATURE;
-        if !self.welcome.features.iter().any(|f| f == senders) {
+        if !crate::session::r9::host_enc_key_allowed(&self.welcome.features) {
             return Err(ConnectError::Request("host feature not available"));
         }
         let request = crate::session::r9::HostEncKeyNew::decode(message.to_string().as_bytes())

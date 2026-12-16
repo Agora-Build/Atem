@@ -118,9 +118,14 @@
 //!
 //! Delegated host work (step 4, Decision 10; nothing is advertised or on
 //! without it):
-//! - `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.senders]`,
+//! - `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.senders][,-host.native_mail]`,
 //!   read once when the runtime starts (`host_features`): the features a
-//!   test or dev host runs. `host.alerts` or `host.senders` without
+//!   test or dev host runs. `host.delegated` brings `host.native_mail`, as
+//!   every opt-in does (designs/offline-tasks.md §3.1), and
+//!   `-host.native_mail` turns it off, for tests of the behaviour before
+//!   it, whichever opt-in turned `host.delegated` on (`host.native_mail`
+//!   itself may be named, saying the same again). `host.alerts`,
+//!   `host.senders` or either form of `host.native_mail` without
 //!   `host.delegated` is ignored, and an unknown name refuses the value,
 //!   both with a runtime.log line; a refused value turns nothing on.
 //!   `RuntimeClient` never passes it to a runtime it starts
@@ -177,7 +182,13 @@
 //!     record committed, before its followups (withdrawals, fences,
 //!     intents) and its acknowledgments;
 //!   - `crash_after_ack_handoff`: right after acknowledgments carrying a
-//!     result were handed to the link, before their sent marks are written.
+//!     result were handed to the link, before their sent marks are written;
+//!   - with `host.native_mail`, `crash_after_native_mailbox_commit`: right
+//!     after a native mailbox page's decisions and owed dones committed,
+//!     before its dones; and `crash_after_native_admission_commit`: right
+//!     after a native inbox row's admission and its removal committed,
+//!     before what follows the commit (a stop's Esc or withdrawal, the
+//!     task's bookkeeping).
 //!
 //!   While `<dir>/hold_crash` exists a crash point that fired waits before
 //!   the kill (the link's writer goes on), so a test can see what went out.
@@ -204,8 +215,8 @@
 /// The delegated features this runtime runs (session-v1 R9.14,
 /// host-work-v1 §11.6), decided once at its start
 /// (`host_work::startup_features`): the private config's opt-ins, the debug
-/// hook, and what the host-work store keeps. `alerts` and `senders`
-/// require `delegated`, and `delegated` requires `controls`.
+/// hook, and what the host-work store keeps. `alerts`, `senders` and
+/// `native_mail` require `delegated`, and `delegated` requires `controls`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostFeatures {
     /// `host.delegated`, only on a host that opted in (`[delegated]`,
@@ -217,8 +228,18 @@ pub struct HostFeatures {
     /// `host.alerts`: owner alerts (`alert_list`).
     pub alerts: bool,
     /// `host.senders`: host senders (delegated host-work design Part II):
-    /// the host encryption key and `host_enc_key_get`.
+    /// the host's mailbox, sends to other hosts and their admission, and
+    /// the host encryption key ([`HostFeatures::host_key`]).
     pub senders: bool,
+    /// `host.native_mail` (designs/offline-tasks.md §3.1): with
+    /// `delegated` in the on mode, whichever opt-in turned it on
+    /// (`[delegated]`, `[host_senders]` or the debug hook); listed in the
+    /// welcome beside `host.delegated` (with hosting on), announced in
+    /// `host_features` ([`HostFeatures::announced`]), and it brings the
+    /// host encryption key ([`HostFeatures::host_key`]). Never in
+    /// controls-only mode or off. The debug hook's `-host.native_mail`
+    /// turns it off, for tests of the behaviour before it.
+    pub native_mail: bool,
     /// The control feeds' enforcement for services (host-work-v1 §11.1,
     /// §11.4): the host's Station link (its `heads`, `control_sync`,
     /// `control_ack`, `membership_fetch`, the local link's proxied route
@@ -233,11 +254,18 @@ pub struct HostFeatures {
     pub controls: bool,
 }
 
+/// The debug hook's name that turns `host.native_mail` off
+/// ([`HostFeatures::parse`]).
+const NO_NATIVE_MAIL: &str = "-host.native_mail";
+
 impl HostFeatures {
     /// A hook value: comma-separated feature names (spaces around them
-    /// ignored; empty: none). `host.alerts` or `host.senders` without
-    /// `host.delegated` is ignored; an unknown name refuses the whole
-    /// value.
+    /// ignored; empty: none). `host.delegated` brings `host.native_mail`
+    /// (designs/offline-tasks.md §3.1), which naming it says again and
+    /// `-host.native_mail` turns off (both at once refuse the value).
+    /// `host.alerts`, `host.senders` or either form of `host.native_mail`
+    /// without `host.delegated` is ignored; an unknown name refuses the
+    /// whole value.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(value: &str) -> Result<Self, String> {
         Self::read(value).map(|(features, _)| features)
@@ -247,33 +275,83 @@ impl HostFeatures {
     /// for want of `host.delegated`, in the order above.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     fn read(value: &str) -> Result<(Self, Vec<&'static str>), String> {
-        use atem_client::session::host_work::{ALERTS_FEATURE, DELEGATED_FEATURE, SENDERS_FEATURE};
+        use atem_client::session::host_work::{
+            ALERTS_FEATURE, DELEGATED_FEATURE, NATIVE_MAIL_FEATURE, SENDERS_FEATURE,
+        };
         let value = value.trim();
         let (mut delegated, mut alerts, mut senders) = (false, false, false);
+        let (mut native_mail, mut no_native_mail) = (false, false);
         if !value.is_empty() {
             for name in value.split(',').map(str::trim) {
                 match name {
                     n if n == DELEGATED_FEATURE => delegated = true,
                     n if n == ALERTS_FEATURE => alerts = true,
                     n if n == SENDERS_FEATURE => senders = true,
+                    n if n == NATIVE_MAIL_FEATURE => native_mail = true,
+                    NO_NATIVE_MAIL => no_native_mail = true,
                     n => return Err(format!("unknown feature {n:?}")),
                 }
             }
         }
-        let ignored = [(alerts, ALERTS_FEATURE), (senders, SENDERS_FEATURE)]
-            .into_iter()
-            .filter(|(named, _)| *named && !delegated)
-            .map(|(_, name)| name)
-            .collect();
+        if native_mail && no_native_mail {
+            return Err(format!(
+                "both {NATIVE_MAIL_FEATURE} and {NO_NATIVE_MAIL} named"
+            ));
+        }
+        let ignored = [
+            (alerts, ALERTS_FEATURE),
+            (senders, SENDERS_FEATURE),
+            (native_mail, NATIVE_MAIL_FEATURE),
+            (no_native_mail, NO_NATIVE_MAIL),
+        ]
+        .into_iter()
+        .filter(|(named, _)| *named && !delegated)
+        .map(|(_, name)| name)
+        .collect();
         Ok((
             Self {
                 delegated,
                 alerts: alerts && delegated,
                 senders: senders && delegated,
+                native_mail: delegated && !no_native_mail,
                 controls: delegated,
             },
             ignored,
         ))
+    }
+
+    /// The host encryption key's machinery runs (designs/offline-tasks.md
+    /// §3.1): `host.senders` or `host.native_mail`, each with `delegated`.
+    /// The key made at a start that finds none for its generation, the
+    /// commit watch's stamp, the key file following the committed list
+    /// (`host_key_pass`), `host_enc_key_get` and `host_enc_key_new` for
+    /// managers, and `atem status`'s `Host key:`.
+    pub fn host_key(&self) -> bool {
+        self.delegated && (self.senders || self.native_mail)
+    }
+
+    /// A mailbox of the host's own is read on its Station link: host
+    /// senders' (`host.senders`, host-work-v1 §11.5) or its native mailbox
+    /// (`host.native_mail`, designs/offline-tasks.md §3.2), each with
+    /// `delegated`. The Station's mailbox messages then reach the Station
+    /// link and keep their own 512 KiB bound (rule 9).
+    pub fn mailboxes(&self) -> bool {
+        self.delegated && (self.senders || self.native_mail)
+    }
+
+    /// The names `host_features` announces after each verified route proof
+    /// (session-v1 R9.7b "Host features"; designs/offline-tasks.md §2.4):
+    /// `host.senders` and `host.native_mail` as each runs, in one message;
+    /// none: no announcement.
+    pub fn announced(&self) -> Vec<&'static str> {
+        use atem_client::host_features::{HOST_NATIVE_MAIL, HOST_SENDERS};
+        [
+            (self.delegated && self.senders, HOST_SENDERS),
+            (self.delegated && self.native_mail, HOST_NATIVE_MAIL),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
     }
 }
 
@@ -699,9 +777,10 @@ mod imp {
                     }
                     if features.delegated {
                         eprintln!(
-                            "atem runtime: ATEM_TEST_HOST_FEATURES (debug build): host.delegated on{}{}",
+                            "atem runtime: ATEM_TEST_HOST_FEATURES (debug build): host.delegated on{}{}{}",
                             if features.alerts { ", host.alerts on" } else { "" },
-                            if features.senders { ", host.senders on" } else { "" }
+                            if features.senders { ", host.senders on" } else { "" },
+                            if features.native_mail { "" } else { ", host.native_mail off" }
                         );
                     }
                     features
@@ -1187,9 +1266,10 @@ pub fn host_work_held() -> bool {
     false
 }
 
-/// Host senders' admission waits (`<pty faults>/hold_admission`): no inbox
-/// row is decided, no refusal reported and no status sealed while it
-/// exists, so a test sees the mailbox's own rows. Release builds: never.
+/// Host senders' and natives' admission waits (`<pty faults>/
+/// hold_admission`): no inbox row of either mailbox is decided, no refusal
+/// reported and no status sealed while it exists, so a test sees the
+/// mailboxes' own rows. Release builds: never.
 pub fn admission_held() -> bool {
     #[cfg(debug_assertions)]
     return imp::admission_held();
@@ -1269,13 +1349,121 @@ mod tests {
         assert_eq!(writes.0, [b"Frozen at seq 4\n".to_vec()]);
     }
 
+    /// The hook's features: `host.native_mail` runs with `host.delegated`
+    /// (designs/offline-tasks.md §3.1).
     fn on(delegated: bool, alerts: bool, senders: bool) -> HostFeatures {
         HostFeatures {
             delegated,
             alerts,
             senders,
+            native_mail: delegated,
             controls: delegated,
         }
+    }
+
+    /// [`on`] without `host.native_mail` (the hook's `-host.native_mail`).
+    fn without_native_mail(delegated: bool, alerts: bool, senders: bool) -> HostFeatures {
+        HostFeatures {
+            native_mail: false,
+            ..on(delegated, alerts, senders)
+        }
+    }
+
+    /// designs/offline-tasks.md §3.1: `host.native_mail` runs whenever
+    /// `host.delegated` does, so the hook's `host.delegated` brings it and
+    /// its existing names keep their meaning. Naming `host.native_mail`
+    /// says the same again; `-host.native_mail` turns it off, for tests of
+    /// the behaviour before it (a debug-only form: a release build never
+    /// reads the hook, so it runs whenever `host.delegated` does). Either
+    /// without `host.delegated` is ignored, as `host.alerts` and
+    /// `host.senders` are, and both at once refuse the value.
+    #[test]
+    fn host_features_parse_turns_native_mail_on_with_delegated_and_off_on_request() {
+        assert!(HostFeatures::parse("host.delegated").unwrap().native_mail);
+        assert!(!HostFeatures::parse("").unwrap().native_mail);
+        assert_eq!(
+            HostFeatures::parse("host.delegated,host.native_mail"),
+            Ok(on(true, false, false))
+        );
+        assert_eq!(
+            HostFeatures::parse("host.delegated,-host.native_mail"),
+            Ok(without_native_mail(true, false, false))
+        );
+        assert_eq!(
+            HostFeatures::parse(" -host.native_mail , host.senders,host.delegated,host.alerts"),
+            Ok(without_native_mail(true, true, true))
+        );
+        assert_eq!(
+            HostFeatures::read("-host.native_mail"),
+            Ok((on(false, false, false), vec!["-host.native_mail"]))
+        );
+        assert_eq!(
+            HostFeatures::read("host.native_mail,host.senders"),
+            Ok((
+                on(false, false, false),
+                vec!["host.senders", "host.native_mail"]
+            ))
+        );
+        for refused in [
+            "host.delegated,host.native_mail,-host.native_mail",
+            "host.delegated,-host.senders",
+            "host.delegated,-host.delegated",
+            "host.delegated,host.native-mail",
+            "host.delegated,- host.native_mail",
+            "host.delegated,!host.native_mail",
+        ] {
+            let error = HostFeatures::parse(refused).expect_err(refused);
+            assert!(!error.is_empty(), "{refused}");
+        }
+    }
+
+    /// The host encryption key's machinery (designs/offline-tasks.md §3.1)
+    /// runs with `host.senders` or `host.native_mail`, and `host_features`
+    /// announces each that runs, in one message.
+    #[test]
+    fn the_host_key_and_the_announcement_follow_senders_and_native_mail() {
+        let parse = |value: &str| HostFeatures::parse(value).unwrap();
+        for (value, key, announced) in [
+            ("", false, &[][..]),
+            ("host.delegated", true, &["host.native_mail"][..]),
+            (
+                "host.delegated,host.senders",
+                true,
+                &["host.senders", "host.native_mail"][..],
+            ),
+            (
+                "host.delegated,host.senders,-host.native_mail",
+                true,
+                &["host.senders"][..],
+            ),
+            ("host.delegated,-host.native_mail", false, &[][..]),
+        ] {
+            assert_eq!(parse(value).host_key(), key, "{value}");
+            // A mailbox of the host's own runs exactly when a name is
+            // announced (offline-tasks.md §3.2).
+            assert_eq!(parse(value).mailboxes(), key, "{value}");
+            assert_eq!(parse(value).announced(), announced, "{value}");
+            // What the route announces: the shared builder takes it whole.
+            assert!(
+                atem_client::host_features::HostFeatures::new(&parse(value).announced()).is_ok(),
+                "{value}"
+            );
+        }
+        // Controls only: neither.
+        let controls = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        assert!(!controls.host_key());
+        assert!(!controls.mailboxes());
+        assert!(controls.announced().is_empty());
+        // Native mail without `delegated` (a hand-made value): no mailbox.
+        let lone = HostFeatures {
+            native_mail: true,
+            senders: true,
+            ..HostFeatures::default()
+        };
+        assert!(!lone.mailboxes());
     }
 
     /// Decision 10: `host.delegated[,host.alerts][,host.senders]`;

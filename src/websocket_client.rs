@@ -98,15 +98,15 @@ pub(crate) fn session_family(text: &str) -> Option<&'static str> {
 /// §R9.9: the relay's `push_ack`), from its `type`.
 #[cfg(test)]
 fn is_relay_message(text: &str) -> bool {
-    is_relay_message_with(
-        text,
-        crate::runtime::test_hooks::host_features().controls,
-    )
+    let features = crate::runtime::test_hooks::host_features();
+    is_relay_message_with(text, features.controls, features.mailboxes())
 }
 
 /// Classify relay messages using this link's control-feed setting
-/// (`station_messages`: the runtime's `HostFeatures::controls`).
-fn is_relay_message_with(text: &str, station_messages: bool) -> bool {
+/// (`station_messages`: the runtime's `HostFeatures::controls`) and
+/// whether a mailbox of the runtime's own runs (`mailboxes`:
+/// `HostFeatures::mailboxes`).
+fn is_relay_message_with(text: &str, station_messages: bool, mailboxes: bool) -> bool {
     #[derive(Deserialize)]
     struct Peek {
         #[serde(rename = "type")]
@@ -116,16 +116,19 @@ fn is_relay_message_with(text: &str, station_messages: bool) -> bool {
         Ok(peek) => peek.kind.is_some_and(|kind| kind == "relay"),
         // One the peek can't read (a duplicate key, a message cut short) is
         // a relay message only with the control feeds on, and only when its
-        // top-level names say it is a Station's to this host: it goes to
-        // the Station link, whose strict reader answers it as a Station
-        // fault (host-work-v1 §11.4; Task 33 review m2). Otherwise, and with
-        // the feeds off (as on main: ruling T33c, N1), it is dropped unread.
+        // top-level names say it is a Station's to this host (with a mailbox
+        // of the host's own running, a mailbox message to it too): it goes
+        // to the Station link, whose strict reader answers it as a Station
+        // fault (host-work-v1 §11.4, §11.5; Task 33 review m2). Otherwise,
+        // and with the feeds off (as on main: ruling T33c, N1), it is
+        // dropped unread.
         Err(_) => {
             station_messages
-                && crate::session_protocol::r9::peek::relay_op(
-                    text,
-                    crate::session_protocol::r9::is_station_message,
-                )
+                && crate::session_protocol::r9::peek::relay_op(text, |op| {
+                    crate::session_protocol::r9::is_station_message(op)
+                        || (mailboxes
+                            && crate::session_protocol::r9::is_mailbox_message_to_host(op))
+                })
         }
     }
 }
@@ -244,9 +247,14 @@ pub enum AstationMessage {
     ChannelTooLarge(String),
 
     /// A relay message for Atem (`{"type":"relay",…}`, §R9.9: `push_ack`)
-    /// as its raw JSON text, for the runtime's r9 push.
+    /// as its raw JSON text, for the runtime's r9 push; with the route
+    /// counts on its socket when the link's reader read it (a relay or
+    /// routed link's, whose route lives in the reader; none for Astation's
+    /// local link, whose route the App moves in its drain and which the App
+    /// stamps as it queues it): the host's Station link judges a `heads` at
+    /// its place on the socket (designs/offline-tasks.md §3.7).
     #[serde(skip)]
-    Relay(String),
+    Relay(String, Option<crate::session_protocol::r9::route::RouteContact>),
     /// A relay message over 256 KiB (§R9.9, host-work-v1 §11.4), dropped by
     /// the reader before anything else reads it: after the two scans every
     /// message gets (a channel envelope? a session family?), its length,
@@ -677,6 +685,11 @@ pub struct AstationClient {
     /// flag, shared with its reader's `LinkRoute` (§R9.7b): `None` on a
     /// link that answers no challenge (local, LAN, or not the runtime's).
     route_ok: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What the host's Station link reads of the link's route (a Station's
+    /// sign, the proofs, the `host_features` announcements handed to the
+    /// socket), shared with its reader's `LinkRoute` (designs/offline-
+    /// tasks.md §3.7; a local link's is its own route's, `route_contact`).
+    route_contact: Option<crate::session_protocol::r9::route::ContactCell>,
     /// The link's "this host's identity changed on its socket" flag, shared
     /// with its reader's `LinkRoute` (§R9.7b: a relay link's fresh
     /// challenges are answered there; `retire_route`).
@@ -702,12 +715,18 @@ pub struct AstationClient {
     /// connect then fails ([`ServiceSuspendedError`]); a local link keeps
     /// it for the App (`take_connect_suspension`).
     connect_suspension: Option<String>,
-    /// The runtime's `host.senders` (`HostFeatures::senders`, as its start
-    /// decided them: the `[host_senders]` opt-in, or the debug hook; set by
-    /// `with_runtime_host_features`, off for any other client): its links
-    /// announce `host_features` after each verified route proof, on the
-    /// same socket (#120 7428460136; `LinkRoute::announcement`).
-    announce_senders: bool,
+    /// The names the runtime announces (`HostFeatures::announced`, as its
+    /// start decided them: `host.senders` with the `[host_senders]` opt-in
+    /// or the debug hook, `host.native_mail` with `host.delegated`,
+    /// designs/offline-tasks.md §3.1; set by `with_runtime_host_features`,
+    /// none for any other client): its links announce them in one
+    /// `host_features` after each verified route proof, on the same socket
+    /// (#120 7428460136; `LinkRoute::announcement`).
+    announce: Vec<&'static str>,
+    /// A mailbox of the runtime's own runs (`HostFeatures::mailboxes`:
+    /// `host.senders` or `host.native_mail`): a mailbox message keeps its
+    /// own bound (host-work-v1 §11.5 rule 9; designs/offline-tasks.md §2.4).
+    mailbox_bound: bool,
     /// The runtime's control feeds (`HostFeatures::controls`): a Station's
     /// message to this host that the peek can't read still reaches the
     /// Station link (`is_relay_message_with`).
@@ -870,13 +889,15 @@ impl AstationClient {
             route_authenticated: None,
             route_proved: None,
             route_ok: None,
+            route_contact: None,
             route_retired: None,
             route_wait: None,
             routed_auth: None,
             local_room: None,
             local_route: None,
             connect_suspension: None,
-            announce_senders: false,
+            announce: Vec::new(),
+            mailbox_bound: false,
             station_messages: false,
         }
     }
@@ -885,7 +906,8 @@ impl AstationClient {
         mut self,
         features: crate::runtime::test_hooks::HostFeatures,
     ) -> Self {
-        self.announce_senders = features.senders;
+        self.announce = features.announced();
+        self.mailbox_bound = features.mailboxes();
         self.station_messages = features.controls;
         self
     }
@@ -920,8 +942,9 @@ impl AstationClient {
     /// is answered from the link's route while Astation has authenticated
     /// the link (one proof at a time: the authentication's first at once, a
     /// fresh one 30 s after the previous one's verdict), a verdict checked;
-    /// a verified proof's `ok` followed on the link by `host_features` with
-    /// the runtime's `host.senders` on (#120 7428460136).
+    /// a verified proof's `ok` followed on the link by `host_features`
+    /// listing what the runtime announces (#120 7428460136;
+    /// designs/offline-tasks.md §2.4).
     /// The verdict, when one counted.
     pub(crate) fn local_route_message(
         &mut self,
@@ -939,9 +962,13 @@ impl AstationClient {
         let verdict = route.on_reply_at(text, read_at);
         // #120 7428460136: after a verified proof, on the same socket, in
         // order with what the host sends next (Astation's proxy forwards it
-        // unchanged).
-        if let Some(features) = route.announcement(verdict.as_ref(), self.announce_senders) {
-            let _ = self.try_send_wire(features, false);
+        // unchanged). Counted for the Station link only once handed to the
+        // socket (designs/offline-tasks.md §3.7).
+        let contact = route.contact_cell();
+        if let Some(features) = route.announcement(verdict.as_ref(), &self.announce)
+            && self.try_send_wire(features, false).is_ok()
+        {
+            crate::session_protocol::r9::route::announced_on(&contact);
         }
         verdict
     }
@@ -1331,16 +1358,25 @@ impl AstationClient {
         self.route_authenticated = Some(route.authenticated_flag());
         self.route_proved = Some(route.proved_flag());
         self.route_ok = Some(route.routed_ok_flag());
+        self.route_contact = Some(route.contact_cell());
         self.route_retired = Some(route.retired_flag());
         route
     }
 
-    /// Pretend the runtime's `host.senders` is `on` for this client's links,
-    /// mid-test (`with_runtime_host_features` sets it when a client is
-    /// built).
+    /// Pretend the runtime announces `names` on this client's links (and
+    /// runs a mailbox of its own when they name `host.senders` or
+    /// `host.native_mail`), mid-test
+    /// (`with_runtime_host_features` sets them when a client is built).
     #[cfg(test)]
-    pub(crate) fn announce_senders_for_test(&mut self, on: bool) {
-        self.announce_senders = on;
+    pub(crate) fn announce_for_test(&mut self, names: &[&'static str]) {
+        self.announce = names.to_vec();
+        self.mailbox_bound = names.iter().any(|name| {
+            [
+                atem_client::host_features::HOST_SENDERS,
+                atem_client::host_features::HOST_NATIVE_MAIL,
+            ]
+            .contains(name)
+        });
     }
 
     /// Pretend Astation began authenticating this local link again, as
@@ -1553,6 +1589,7 @@ impl AstationClient {
         self.route_authenticated = route.as_ref().map(|route| route.authenticated_flag());
         self.route_proved = route.as_ref().map(|route| route.proved_flag());
         self.route_ok = route.as_ref().map(|route| route.routed_ok_flag());
+        self.route_contact = route.as_ref().map(|route| route.contact_cell());
         self.route_retired = route.as_ref().map(|route| route.retired_flag());
         let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(5), connect_async_with_config(url, Some(link_ws_config()), false))
             .await
@@ -1594,7 +1631,8 @@ impl AstationClient {
         });
 
         let route_tx = msg_tx.clone();
-        let announce_senders = self.announce_senders;
+        let announce = self.announce.clone();
+        let mailbox_bound = self.mailbox_bound;
         let station_messages = self.station_messages;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
@@ -1669,12 +1707,13 @@ impl AstationClient {
                             // 256 KiB is dropped before anything else reads it:
                             // the length first, then a scan of its `type` that
                             // builds no tree; only its size is passed on.
-                            // With `host.senders`, a mailbox message keeps
-                            // 512 KiB (host-work-v1
+                            // While a mailbox of the host's own runs
+                            // (`host.senders` or `host.native_mail`), a
+                            // mailbox message keeps 512 KiB (host-work-v1
                             // §11.5 rule 9).
                             None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
-                                && is_relay_message_with(&text, station_messages)
-                                && text.len() > crate::app::hosted::relay_bound_with(&text, announce_senders) => {
+                                && is_relay_message_with(&text, station_messages, mailbox_bound)
+                                && text.len() > crate::app::hosted::relay_bound_with(&text, mailbox_bound) => {
                                 Some(AstationMessage::RelayTooLarge(text.len()))
                             }
                             None if removed_op_detail(&text).is_some() => {
@@ -1730,15 +1769,19 @@ impl AstationClient {
                             }
                             // §R9.7b: the relay's reply to this link's proof,
                             // checked here (never passed on raw). After a
-                            // verified proof, with the runtime's
-                            // `host.senders` on, `host_features` goes on this
+                            // verified proof, with names the runtime
+                            // announces, `host_features` goes on this
                             // socket's own queue before anything the App
                             // sends once it hears of the verdict (#120
                             // 7428460136).
-                            None if is_relay_message_with(&text, station_messages) => match route.as_mut().map(|route| {
+                            None if is_relay_message_with(&text, station_messages, mailbox_bound) => match route.as_mut().map(|route| {
                                 let verdict = route.on_reply(&text);
-                                if let Some(features) = route.announcement(verdict.as_ref(), announce_senders) {
-                                    let _ = route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None });
+                                if let Some(features) = route.announcement(verdict.as_ref(), &announce)
+                                    && route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None }).is_ok()
+                                {
+                                    // Counted for the Station link only once
+                                    // handed to the socket (designs/offline-tasks.md §3.7).
+                                    route.announced_sent();
                                 }
                                 (verdict, atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some())
                             }) {
@@ -1751,7 +1794,13 @@ impl AstationClient {
                                 None if local_link && atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some() => {
                                     Some(AstationMessage::LocalRoute(text, std::time::Instant::now()))
                                 }
-                                _ => Some(AstationMessage::Relay(text)),
+                                // Stamped with the route's counts now, in
+                                // order with the route events this reader
+                                // counted (designs/offline-tasks.md §3.7).
+                                _ => {
+                                    let stamp = route.as_ref().map(|route| route.contact());
+                                    Some(AstationMessage::Relay(text, stamp))
+                                }
                             },
                             // The pairing bootstrap: read strictly (bound,
                             // exact shapes), never through the generic decoder.
@@ -2069,6 +2118,48 @@ impl AstationClient {
             flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
         };
         !set(&self.route_ok) && !set(&self.route_proved)
+    }
+
+    /// Tests: the route on the link's socket reads as `contact` (a relay
+    /// link's flags, as its reader would set them).
+    #[cfg(test)]
+    pub(crate) fn route_contact_for_test(
+        &mut self,
+        contact: crate::session_protocol::r9::route::RouteContact,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        self.route_proved = Some(Arc::new(AtomicBool::new(contact.proofs > 0)));
+        self.route_contact = Some(Arc::new(std::sync::Mutex::new(contact)));
+    }
+
+    /// The route on the link's socket as the host's Station link reads it
+    /// (designs/offline-tasks.md §3.7): a Station's sign, the proofs, the
+    /// `host_features` announcements handed to it; a local link's from its
+    /// own route, a relay link's from its reader's cell, none for a link
+    /// that answers no challenge.
+    pub(crate) fn route_contact(&self) -> crate::session_protocol::r9::route::RouteContact {
+        if let Some(route) = &self.local_route {
+            return route.contact();
+        }
+        self.route_contact
+            .as_ref()
+            .map(|cell| *cell.lock().unwrap_or_else(|e| e.into_inner()))
+            .unwrap_or_default()
+    }
+
+    /// The Station retired the announcement on the link's socket (its
+    /// open-link `service_suspended` on Astation's local link, which stays:
+    /// host-work-v1 §11.5 rule 6), counted in the route's cell in the order
+    /// the App reads it with the announcements (designs/offline-tasks.md
+    /// §3.7): the host's Station link reads the live count, never an older
+    /// copy.
+    pub(crate) fn note_route_retired(&self) {
+        if let Some(route) = &self.local_route {
+            route.note_retired();
+        } else if let Some(cell) = &self.route_contact {
+            crate::session_protocol::r9::route::retired_on(cell);
+        }
     }
 
     /// Routed for r9 only (§R9.7b): no Astation authenticated this link.
@@ -3412,12 +3503,19 @@ mod tests {
         let cut = r#"{"type":"relay","op":"control_sync_result","records":[{"#;
         let twice = r#"{"type":"relay","type":"relay","op":"heads","feeds":[]}"#;
         let ack = r#"{"type":"relay","type":"relay","op":"push_ack","acks":[]}"#;
-        assert!(is_relay_message_with(cut, true));
-        assert!(is_relay_message_with(twice, true));
-        assert!(!is_relay_message_with(ack, true));
+        assert!(is_relay_message_with(cut, true, false));
+        assert!(is_relay_message_with(twice, true, false));
+        assert!(!is_relay_message_with(ack, true, false));
         for text in [cut, twice, ack] {
-            assert!(!is_relay_message_with(text, false), "{text}");
+            assert!(!is_relay_message_with(text, false, false), "{text}");
         }
+        // A mailbox page that doesn't read reaches the Station link (a
+        // Station fault there) only while a mailbox of the host's own runs
+        // (host senders' or the native one: offline-tasks.md §3.2).
+        let page = r#"{"type":"relay","type":"relay","op":"mailbox_sync_result","objects":[]}"#;
+        assert!(is_relay_message_with(page, true, true));
+        assert!(!is_relay_message_with(page, true, false));
+        assert!(!is_relay_message_with(page, false, true));
         assert!(!crate::runtime::test_hooks::host_features().delegated);
         assert!(!is_relay_message(cut), "the hook off in tests");
         assert!(!is_relay_message(&format!(r#"{{"type":"session","x":{}1{}}}"#, "[".repeat(300), "]".repeat(300))));
@@ -3617,13 +3715,16 @@ mod tests {
 
     /// The announcement follows the runtime's own host features
     /// (`with_runtime_host_features`, as `host_work::startup_features`
-    /// decided them: the `[host_senders] enabled = true` opt-in, or the
-    /// debug hook): after a verified proof, a link of a runtime that runs
-    /// `host.senders` announces it; one that runs only the control feeds,
-    /// or nothing, never does, and neither does any other client. Driven
-    /// through the local route, so it fails if announcing ignores them.
+    /// decided them): after a verified proof, a link of a runtime that runs
+    /// `host.delegated` announces `host.native_mail` (designs/offline-tasks.md
+    /// §3.1), with `host.senders` in the same message when it runs that
+    /// too (the `[host_senders] enabled = true` opt-in, or the debug hook),
+    /// and `host.senders` alone with the hook's `-host.native_mail`; one
+    /// that runs only the control feeds, or nothing, never announces, and
+    /// neither does any other client. Driven through the local route, so it
+    /// fails if announcing ignores them.
     #[test]
-    fn links_announce_only_with_the_runtimes_host_senders() {
+    fn links_announce_what_the_runtime_runs() {
         use crate::runtime::test_hooks::HostFeatures;
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteResult};
@@ -3637,21 +3738,25 @@ mod tests {
         }
         .to_json()
         .to_string();
-        let opted_in = HostFeatures {
-            delegated: true,
-            senders: true,
-            controls: true,
-            ..HostFeatures::default()
-        };
+        let hook = |value: &str| HostFeatures::parse(value).unwrap();
         let controls_only = HostFeatures {
             controls: true,
             ..HostFeatures::default()
         };
         for (features, announces) in [
-            (Some(opted_in), true),
-            (Some(controls_only), false),
-            (Some(HostFeatures::default()), false),
-            (None, false),
+            (
+                Some(hook("host.delegated,host.senders")),
+                &["host.senders", "host.native_mail"][..],
+            ),
+            (Some(hook("host.delegated")), &["host.native_mail"][..]),
+            (
+                Some(hook("host.delegated,host.senders,-host.native_mail")),
+                &["host.senders"][..],
+            ),
+            (Some(hook("host.delegated,-host.native_mail")), &[][..]),
+            (Some(controls_only), &[][..]),
+            (Some(HostFeatures::default()), &[][..]),
+            (None, &[][..]),
         ] {
             let handle = route::new_handle();
             route::set(&handle, route_ready(&log, "ws host"));
@@ -3664,18 +3769,75 @@ mod tests {
             client.local_route_for_test(handle, "mac-local");
             let mut sent = client.capture_sent_for_test();
             let t0 = std::time::Instant::now();
+            assert_eq!(client.route_contact(), route::RouteContact::default());
             assert_eq!(client.local_route_message(&challenge, t0), None);
             assert_eq!(sent.texts().len(), 1, "the proof: {features:?}");
+            // designs/offline-tasks.md §3.7: the Station link reads the
+            // proof and the announcements on the socket.
+            assert_eq!(
+                client.route_contact(),
+                route::RouteContact {
+                    station_seen: true,
+                    proofs: 1,
+                    retirements: 1,
+                    announced: 0,
+                    announced_proof: 0,
+                    announced_retirements: 0
+                }
+            );
             assert!(matches!(
                 client.local_route_message(&ok, t0 + Duration::from_secs(1)),
                 Some(RouteResult::Routed { .. })
             ));
             let announced = match announces {
-                true => vec![atem_client::host_features::HostFeatures::senders().to_json()],
-                false => Vec::new(),
+                [] => Vec::new(),
+                names => vec![
+                    atem_client::host_features::HostFeatures::new(names)
+                        .unwrap()
+                        .to_json(),
+                ],
             };
+            assert_eq!(
+                client.route_contact().announced,
+                announced.len() as u64,
+                "{features:?}"
+            );
             assert_eq!(sent.texts(), announced, "{features:?}");
         }
+    }
+
+    /// designs/offline-tasks.md §3.7 (the review's M2): an announcement is
+    /// counted for the host's Station link only once it was handed to the
+    /// socket; one whose send failed (the link's writer gone) never is, so
+    /// no `heads` read after it can tell "no native mailbox".
+    #[test]
+    fn an_announcement_whose_send_failed_is_never_counted() {
+        use crate::runtime::test_hooks::HostFeatures;
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteResult};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let challenge = HostChallenge::new("mac-local").to_json().to_string();
+        let ok = RelayReply::Ok { host_id: "host-1".into(), head: log.log.head() }.to_json().to_string();
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let state = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(state.path());
+        // No writer: every send fails.
+        let mut client = local_client(state.path())
+            .with_runtime_host_features(HostFeatures::parse("host.delegated").unwrap());
+        client.local_route_for_test(handle, "mac-local");
+        let t0 = std::time::Instant::now();
+        assert_eq!(client.local_route_message(&challenge, t0), None);
+        assert!(matches!(
+            client.local_route_message(&ok, t0 + Duration::from_secs(1)),
+            Some(RouteResult::Routed { .. })
+        ));
+        assert_eq!(
+            client.route_contact(),
+            route::RouteContact { station_seen: true, proofs: 1, retirements: 1, announced: 0, announced_proof: 0, announced_retirements: 0 }
+        );
     }
 
     /// #120 7428460136 on the relay: with the runtime's `host.senders` on, a
@@ -3688,7 +3850,7 @@ mod tests {
     async fn a_relay_link_announces_host_features_after_its_verified_proof() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route;
-        use atem_client::host_features::HostFeatures;
+        use atem_client::host_features::{HOST_SENDERS, HostFeatures};
         use atem_client::host_route::{HostRouteRefusal, RelayReply};
         let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
         log.add_host("host-1", 1, &secret("ws host"));
@@ -3703,7 +3865,7 @@ mod tests {
         let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
         let _profile = crate::test_profile::use_dir(state.path());
         let mut client = client.with_host_route(handle);
-        client.announce_senders_for_test(true);
+        client.announce_for_test(&[HOST_SENDERS]);
         // Verified: routed, and announced once on that socket.
         let (base, server) = announcement_relay("mac-room", ok.clone()).await;
         client
@@ -3713,6 +3875,19 @@ mod tests {
         assert!(client.routed());
         let announced = server.await.unwrap();
         assert_eq!(announced, vec![HostFeatures::senders().to_json()]);
+        // What the Station link reads of the socket (designs/offline-
+        // tasks.md §3.7): the proof, and one announcement.
+        assert_eq!(
+            client.route_contact(),
+            route::RouteContact {
+                station_seen: true,
+                proofs: 1,
+                retirements: 1,
+                announced: 1,
+                announced_proof: 1,
+                announced_retirements: 1
+            }
+        );
         assert!(
             HostFeatures::parse(announced[0].as_bytes())
                 .unwrap()
@@ -3736,9 +3911,10 @@ mod tests {
                     .is_err()
             );
             assert_eq!(server.await.unwrap(), Vec::<String>::new(), "{reply}");
+            assert_eq!(client.route_contact().announced, 0, "{reply}");
         }
         // The hook off: routed, nothing announced.
-        client.announce_senders_for_test(false);
+        client.announce_for_test(&[]);
         let (base, server) = announcement_relay("mac-room", ok).await;
         client
             .connect_relay_identity_without_pairing(&base, "mac-room")
@@ -3829,8 +4005,96 @@ mod tests {
         // And the challenge never reaches the App as a relay message.
         assert!(!matches!(
             client.recv_message_async().await,
-            Some(AstationMessage::Relay(_))
+            Some(AstationMessage::Relay(..))
         ));
+    }
+
+    /// The re-review's F4: a relay link's reader stamps each Station
+    /// message with the route counts on its socket as it reads it, in order
+    /// with the route events it counts itself: a `heads` read after this
+    /// host's announcement carries it, one read after a fresh challenge
+    /// carries the retirement, whenever the App and the broker get to them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relay_links_reader_stamps_each_station_message_with_its_routes_counts() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteContact};
+        use atem_client::host_features::HOST_NATIVE_MAIL;
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let ok = RelayReply::Ok {
+            host_id: "host-1".into(),
+            head: log.log.head(),
+        }
+        .to_json()
+        .to_string();
+        let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = client.with_host_route(handle);
+        client.announce_for_test(&[HOST_NATIVE_MAIL]);
+        let heads = |n: u64| format!(r#"{{"type":"relay","op":"heads","v":1,"n":{n}}}"#);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let challenge = HostChallenge::new("mac-room").to_json().to_string();
+            socket.send(Message::Text(challenge)).await.unwrap();
+            // The proof, the ok, then this host's announcement.
+            let mut waiting_for_proof = true;
+            while let Some(Ok(frame)) = socket.next().await {
+                let Message::Text(text) = frame else { continue };
+                if waiting_for_proof && text.contains("\"host_route\"") {
+                    waiting_for_proof = false;
+                    socket.send(Message::Text(ok.clone())).await.unwrap();
+                } else if atem_client::host_features::is_host_features(&text) {
+                    break;
+                }
+            }
+            // A `heads` after the announcement, a fresh challenge (too
+            // early: ignored, its retirement counted), a `heads` after it.
+            socket.send(Message::Text(heads(1))).await.unwrap();
+            let fresh = HostChallenge::new("mac-room").to_json().to_string();
+            socket.send(Message::Text(fresh)).await.unwrap();
+            socket.send(Message::Text(heads(2))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = socket.close(None).await;
+        });
+        client
+            .connect_relay_identity_without_pairing(&format!("http://{address}"), "mac-room")
+            .await
+            .unwrap();
+        assert!(client.routed());
+        let announced = RouteContact {
+            station_seen: true,
+            proofs: 1,
+            retirements: 1,
+            announced: 1,
+            announced_proof: 1,
+            announced_retirements: 1,
+        };
+        let mut stamps = Vec::new();
+        while stamps.len() < 2 {
+            let message = tokio::time::timeout(Duration::from_secs(5), client.recv_message_async())
+                .await
+                .expect("the Station's messages")
+                .expect("the link still up");
+            if let AstationMessage::Relay(text, stamp) = message {
+                stamps.push((text, stamp));
+            }
+        }
+        assert_eq!(stamps[0], (heads(1), Some(announced)));
+        let retired = RouteContact {
+            retirements: 2,
+            ..announced
+        };
+        assert_eq!(stamps[1], (heads(2), Some(retired)));
+        assert!(retired.retired());
+        assert_eq!(client.route_contact(), retired);
+        server.await.unwrap();
     }
 
     /// What the test local Astation does, in order ([`proxying_astation`]).
@@ -4123,7 +4387,7 @@ mod tests {
         assert!(
             !others
                 .iter()
-                .any(|m| matches!(m, AstationMessage::LocalRoute(..) | AstationMessage::Relay(_))),
+                .any(|m| matches!(m, AstationMessage::LocalRoute(..) | AstationMessage::Relay(..))),
             "never passed on"
         );
     }
@@ -4226,7 +4490,7 @@ mod tests {
     fn a_local_link_announces_host_features_after_each_verified_proof() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteResult};
-        use atem_client::host_features::{HostFeatures, is_host_features};
+        use atem_client::host_features::{HOST_SENDERS, HostFeatures, is_host_features};
         use atem_client::host_route::{HostChallenge, HostRouteRefusal, RelayReply};
         let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
         log.add_host("host-1", 1, &secret("ws host"));
@@ -4236,7 +4500,7 @@ mod tests {
         let _profile = crate::test_profile::use_dir(state.path());
         let mut client = local_client(state.path());
         client.local_route_for_test(handle, "mac-local");
-        client.announce_senders_for_test(true);
+        client.announce_for_test(&[HOST_SENDERS]);
         let mut sent = client.capture_sent_for_test();
         let challenge = || HostChallenge::new("mac-local").to_json().to_string();
         let ok = RelayReply::Ok {
@@ -4292,7 +4556,7 @@ mod tests {
         ));
         assert_eq!(sent.texts(), announced, "again");
         // The hook off: the `ok` counts, nothing is announced.
-        client.announce_senders_for_test(false);
+        client.announce_for_test(&[]);
         assert_eq!(client.local_route_message(&challenge(), at(124_000)), None);
         assert_eq!(sent.texts().len(), 1, "a fresh proof");
         assert!(matches!(
@@ -4671,10 +4935,57 @@ mod tests {
             }
         }).await.expect("four messages");
         assert!(matches!(&got[0], AstationMessage::RelayTooLarge(n) if *n == RELAY_MESSAGE_BYTES + 1), "{got:?}");
-        assert!(matches!(&got[1], AstationMessage::Relay(t) if t.len() == RELAY_MESSAGE_BYTES), "{:?}", got[1..].iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
+        assert!(matches!(&got[1], AstationMessage::Relay(t, _) if t.len() == RELAY_MESSAGE_BYTES), "{:?}", got[1..].iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
         assert!(matches!(&got[2], AstationMessage::RelayTooLarge(n) if *n > RELAY_MESSAGE_BYTES), "{:?}", got[2..].iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
         assert!(matches!(&got[3], AstationMessage::Channel(t) if t.contains("\"h2\"")), "{got:?}");
         server.abort();
+    }
+
+    /// host-work-v1 §11.5 rule 9, designs/offline-tasks.md §2.4: with only
+    /// `host.native_mail` running (`[delegated]` alone), a mailbox page
+    /// over 256 KiB is passed on whole (its 512 KiB bound), while a `heads`
+    /// that size is still dropped; with no mailbox of the host's own, the
+    /// page is dropped too, as on main.
+    #[tokio::test]
+    async fn a_native_mailbox_page_over_256_kib_is_passed_on_with_native_mail_alone() {
+        use crate::app::hosted::RELAY_MESSAGE_BYTES;
+        let relay = |op: &str, total: usize| {
+            let head = r#"{"pad":""#;
+            let tail = format!(r#"","op":"{op}","type":"relay"}}"#);
+            format!("{head}{}{tail}", "A".repeat(total - head.len() - tail.len()))
+        };
+        let big = RELAY_MESSAGE_BYTES + 1024;
+        for (features, kept) in [("host.delegated", true), ("host.delegated,-host.native_mail", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (page, heads) = (relay("mailbox_sync_result", big), relay("heads", big));
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async_with_config(socket, Some(super::link_ws_config())).await.unwrap();
+                socket.send(Message::Text(page)).await.unwrap();
+                socket.send(Message::Text(heads)).await.unwrap();
+                let _ = socket.next().await;
+            });
+            let features = crate::runtime::test_hooks::HostFeatures::parse(features).unwrap();
+            let mut client = AstationClient::new().with_runtime_host_features(features);
+            client.connect_raw(&format!("ws://{address}")).await.unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(WAIT, async {
+                while got.len() < 2 {
+                    match client.recv_message() {
+                        Some(message) => got.push(message),
+                        None => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            }).await.expect("two messages");
+            if kept {
+                assert!(matches!(&got[0], AstationMessage::Relay(t, _) if t.len() == big), "{:?}", got.iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
+            } else {
+                assert!(matches!(&got[0], AstationMessage::RelayTooLarge(n) if *n == big), "{:?}", got.iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
+            }
+            assert!(matches!(&got[1], AstationMessage::RelayTooLarge(n) if *n == big), "heads keep 256 KiB");
+            server.abort();
+        }
     }
 
     /// The race at a close, pinned: the reader queues its last message and

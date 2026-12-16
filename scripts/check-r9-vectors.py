@@ -64,7 +64,9 @@ results (a completed status whose result names its task's own reply among
 them: designs/task-results.md §1.2) and `reply` results and of its
 `answers` correlation; its `turn_end_details`, the contract texts of a
 task's status as its turn ends (designs/task-results.md §1.4, §1.12),
-each read as a status; and of its
+each read as a status; its `wait_details`, the contract texts of a
+delegated task's wait at the start check (designs/offline-tasks.md §3.7,
+§7.3: `waiting for the Station's mailbox`), each read as a status; and of its
 `host_routes` requests, `routes` results and their correlation (agreed
 with Astation, #120 comment 7370905131), the workspace form's too
 (`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'
@@ -7725,6 +7727,44 @@ def check_host_work_turn_end_details(file, data, report):
             )
 
 
+# ------------------------------- host-work/requests-v1 (wait details)
+
+# The contract texts of a delegated task's wait at the host's start check
+# (designs/offline-tasks.md §3.7, §7.3; asked by Astation, #120 7689760742,
+# item 8): (case name, state, detail).
+WAIT_DETAILS = [
+    ("native_mailbox_part_closed", "blocked", "waiting for the Station's mailbox"),
+    ("native_own_inbox_row", "blocked", "waiting for the Station's mailbox"),
+    ("native_station_part_closed_too", "blocked", "revocations not yet checked"),
+    ("host_sender_mailbox_part", "blocked", "revocations not yet checked"),
+    # Atem's reading, for Astation's agreement: a caught-up channel stands
+    # in for the feed and device-list parts.
+    ("native_behind_its_caught_up_channel", "blocked", "waiting for the Station's mailbox"),
+]
+
+
+def check_host_work_wait_details(file, data, report):
+    """host-work/requests-v1's `wait_details` (designs/offline-tasks.md
+    §3.7, §7.3): the contract texts clients match, case to state and
+    detail, exactly offline-tasks.md §7.3's table; each read as a `work`
+    status in its state, with no result."""
+    with report.case(file, "wait details") as case:
+        cases = data.get("wait_details")
+        if not case.check(isinstance(cases, list) and all(isinstance(c, dict) for c in cases), "a list of cases"):
+            return
+        got = [(c.get("name"), c.get("state"), c.get("detail")) for c in cases]
+        case.equal(got, WAIT_DETAILS, "§7.3's contract texts, case to state and detail")
+        case.check(
+            all(set(c) == {"name", "case", "state", "detail"} and isinstance(c.get("case"), str) and c["case"] for c in cases),
+            "each case named, described and nothing else",
+        )
+        task_id = "22222222-2222-4222-8222-222222222222"
+        for name, state, detail in WAIT_DETAILS:
+            status = {"task_id": task_id, "receipt_id": "55555555-5555-4555-8555-555555555555",
+                      "state": state, "detail": detail, "result": None}
+            case.check(work_status_ok(status), f"{name}: its status ({state}) reads")
+
+
 # ------------------------------------------ host-work/requests-v1 (routes)
 
 # `host_routes` (`host.routes`, agreed with Astation, #120 comment
@@ -9100,6 +9140,7 @@ def main(argv):
     requests_data = load_strict(fixtures / f"{requests}.json")
     check_host_work_task_requests(requests, requests_data, report)
     check_host_work_turn_end_details(requests, requests_data, report)
+    check_host_work_wait_details(requests, requests_data, report)
     check_host_work_routes(requests, requests_data, report)
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)

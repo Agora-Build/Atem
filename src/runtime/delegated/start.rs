@@ -34,7 +34,7 @@
 //!   calls into the session host.
 use super::details;
 use super::fetch::ListPart;
-use super::gate::{GateView, Gates};
+use super::gate::{GateWait, Gates};
 use super::host_senders::{HostOp, HostSender, host_sender_permits, host_standing};
 use super::{Admission, DelegatedSender, SenderStanding};
 use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord};
@@ -79,6 +79,11 @@ pub enum Event {
     AuthorityChanged,
     /// The sender's revocation gate is closed (I.5.8).
     GateClosed,
+    /// A native's gate is open but for the native mailbox's part
+    /// (designs/offline-tasks.md §3.7): the part closed, or the native's
+    /// own inbox row waiting for admission. Waits as [`Event::GateClosed`]
+    /// does.
+    MailboxClosed,
     /// The host's last carriage stopped at a deferred entry.
     Deferred,
     /// Host-work's effects of the device list's entries aren't written up
@@ -108,6 +113,10 @@ impl Event {
             Event::RouteChanged => (WorkState::Failed, details::ROUTE_CHANGED),
             Event::AuthorityChanged => (WorkState::Failed, details::AUTHORITY_CHANGED),
             Event::GateClosed => (WorkState::Blocked, details::REVOCATIONS_NOT_YET_CHECKED),
+            Event::MailboxClosed => (
+                WorkState::Blocked,
+                details::WAITING_FOR_THE_STATIONS_MAILBOX,
+            ),
             Event::Deferred | Event::EffectsPending => {
                 (WorkState::Blocked, details::DEVICE_LIST_UPDATE_PENDING)
             }
@@ -119,13 +128,18 @@ impl Event {
     }
 
     /// A task blocked by it keeps its place in its session's queue. Not for
-    /// `paused`, `revocations not yet checked` and `device list update
+    /// `paused`, `revocations not yet checked`, `waiting for the Station's
+    /// mailbox` (designs/offline-tasks.md §3.7) and `device list update
     /// pending` (§11.6, "Waiting doesn't hold the session"): later tasks of
     /// other senders, local ones included, may pass it.
     pub fn holds_session(&self) -> bool {
         !matches!(
             self,
-            Event::Held | Event::GateClosed | Event::Deferred | Event::EffectsPending
+            Event::Held
+                | Event::GateClosed
+                | Event::MailboxClosed
+                | Event::Deferred
+                | Event::EffectsPending
         )
     }
 
@@ -421,7 +435,9 @@ impl StartView {
 /// 4. the deadline passed: `expired`;
 /// 5. the journal halted (2a), a control state that doesn't read (5), the
 ///    sender held (2), a deferred entry (2), the gate closed (5), a
-///    project scope pending (3): `blocked`.
+///    native's gate open but for the native mailbox's part (5,
+///    designs/offline-tasks.md §3.7), a project scope pending (3):
+///    `blocked`.
 ///
 /// Expiry alone is ignored: a lapsed grant is judged as it stood (3).
 /// Before all of them, a task its host sender cancelled while its attempt
@@ -669,10 +685,15 @@ fn scope_pending(
 
 /// What makes it wait: the journal halted (2a), a control state that
 /// doesn't read (5), the sender held (2), a deferred entry (2), the gate
-/// closed (5), then a project scope pending (3). The control state that
-/// doesn't read holds every task (fail closed), but of launches (`launch`)
-/// a service's only: a native's authority is the device list's, never a
-/// control record's (ruling T35a).
+/// closed (5: its Station's part or channel first, `GateClosed`, then, for
+/// a native's task, the native mailbox's part alone, `MailboxClosed`,
+/// designs/offline-tasks.md §3.7), then a project scope pending (3). The
+/// control state that doesn't read holds every task (fail closed), but of
+/// launches (`launch`) a service's only: a native's authority is the device
+/// list's, never a control record's (ruling T35a). Nor does the native
+/// mailbox's part hold a native's launch (Atem's reading): no native
+/// mailbox object names a launch (offline-tasks.md §1.5), and §3.7's
+/// reason is a stop of one of its tasks.
 fn waits(
     view: &StartView,
     list: &ListState,
@@ -711,8 +732,13 @@ fn waits(
                 })
         }
     };
-    if !gate_of.is_some_and(|sender| view.gates.open_for(&sender, fetched)) {
+    let Some(sender) = gate_of else {
         return Err(Event::GateClosed);
+    };
+    match view.gates.wait_for(&sender, fetched) {
+        Some(GateWait::Station) => return Err(Event::GateClosed),
+        Some(GateWait::Mailbox) if !launch => return Err(Event::MailboxClosed),
+        Some(GateWait::Mailbox) | None => {}
     }
     if scope_pending {
         return Err(Event::ScopePending);

@@ -219,7 +219,11 @@ results = true
     /// the host answers no local challenge (nothing to wait for).
     fn prove(&self) {
         if self.hook != Hook::Off {
-            support::station::serve_until_verified(&self.station, self.link, true);
+            support::station::serve_until_verified(
+                &self.station,
+                self.link,
+                &[support::station::HOST_SENDERS],
+            );
         }
     }
 
@@ -618,8 +622,23 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
             assert!(old.wait().unwrap().success());
         }
         host.link = host.next_link(host.link);
-        support::station::serve_until_verified(&host.station, host.link, enabled);
-        assert_eq!(host.station().announced(host.link), enabled);
+        // Opted out, nothing announced; in, both names (`host.native_mail`
+        // comes with `host.delegated`, designs/offline-tasks.md §3.1).
+        let announced: &[&str] = if enabled {
+            &[
+                support::station::HOST_SENDERS,
+                support::station::HOST_NATIVE_MAIL,
+            ]
+        } else {
+            &[]
+        };
+        support::station::serve_until_verified(&host.station, host.link, announced);
+        for name in [
+            support::station::HOST_SENDERS,
+            support::station::HOST_NATIVE_MAIL,
+        ] {
+            assert_eq!(host.station().announced(host.link, name), enabled, "{name}");
+        }
         assert_eq!(host.sandbox.records()[0]["worker_pid"], worker);
     };
     restart(&mut pair.b, &off, false);

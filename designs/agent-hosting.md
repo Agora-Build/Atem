@@ -220,10 +220,17 @@ setting is (below): read only at a runtime's start (`atem runtime check`,
 then `atem runtime restart`); a file that doesn't load at the start leaves
 it off for that whole run. Its welcome then lists `host.delegated` (and,
 with it, `host.interrupt_rollback`: `work_interrupt`'s optional `rollback`,
-designs/task-delete.md), not `host.senders`: the host reads its Station's control feed and fetches its
-device list as the revocation gate needs, but makes no host encryption key
-at its start, sends no `host_features` announcement, reads no mailbox, and
-`host_senders_status` answers `disabled`. `[host_senders] enabled = true`
+designs/task-delete.md, and `host.native_mail`, designs/offline-tasks.md
+§3.1), not `host.senders`: the host reads its Station's control feed and
+fetches its device list as the revocation gate needs, and, for
+`host.native_mail`, makes its host encryption key at its start when it has
+none, hands it to a manager (`host_enc_key_get`, `host_enc_key_new`),
+keeps it following the device list, shows it as `atem status`'s `Host
+key:`, and announces `host.native_mail` alone in `host_features`; it reads
+no host senders' mailbox, and `host_senders_status` answers `disabled`.
+It reads its native mailbox, admits what it opens and holds natives'
+starts behind it (offline-tasks.md §8 rows 5 to 7, built, with row 8's
+binary tests). `[host_senders] enabled = true`
 implies it, so `[delegated] enabled = false` beside it doesn't load (the
 error names both fields). The start's `runtime.log` line names the setting
 (`delegated host work: on (opted in: runtime.toml [delegated] enabled =

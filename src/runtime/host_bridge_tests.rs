@@ -7010,19 +7010,26 @@ fn host_enc_key(pairing: &crate::paths::PairingPaths) -> Option<(u64, Vec<u8>)> 
     Some((file["host_trust_gen"].as_u64().unwrap(), bytes))
 }
 
-/// A runtime start with the hook's `host.senders` on a pinned host that
-/// has no key (paired before it existed) makes one for its trust
-/// generation, and the next start keeps it. A re-pin read while it runs
-/// (`atem pair verify`: the next generation) gets a new key. With the hook
-/// off, as on main, none is made; with no pinned list, none either.
+/// A runtime start with the host encryption key's machinery on
+/// (`host.native_mail`, which `host.delegated` brings, as `[delegated]`
+/// alone does: designs/offline-tasks.md §3.1; or `host.senders`) on a
+/// pinned host that has no key (paired before it existed) makes one for
+/// its trust generation, and the next start keeps it. A re-pin read while
+/// it runs (`atem pair verify`: the next generation) gets a new key. With
+/// the hook off, as on main, or `host.delegated` without native mail
+/// (`-host.native_mail`), none is made; with no pinned list, none either;
+/// `host.senders` alone makes one too.
 #[test]
-fn the_host_enc_key_is_made_at_start_only_with_host_senders_on_a_pinned_host() {
+fn the_host_enc_key_is_made_at_start_with_host_senders_or_native_mail_on_a_pinned_host() {
     use crate::runtime::test_hooks::HostFeatures;
     use crate::session_protocol::membership::r9log::{TestLog, secret};
     use crate::session_protocol::membership::{HostPin, MembershipHost};
     let _profile = crate::test_profile::temp();
     let senders = HostFeatures::parse("host.delegated,host.senders").unwrap();
     let delegated = HostFeatures::parse("host.delegated").unwrap();
+    let no_native_mail = HostFeatures::parse("host.delegated,-host.native_mail").unwrap();
+    let senders_only =
+        HostFeatures::parse("host.delegated,host.senders,-host.native_mail").unwrap();
     let dir = short_dir();
     let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
     let pairing = sources.paths.pairing.clone();
@@ -7047,15 +7054,17 @@ fn the_host_enc_key_is_made_at_start_only_with_host_senders_on_a_pinned_host() {
         MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret(seed)).unwrap();
     };
     pin(&log, TRUST_GEN, "bridge host");
-    // The hook off, or `host.delegated` alone: none, as on main.
-    for features in [HostFeatures::default(), delegated] {
+    // The hook off, or `host.delegated` without native mail: none, as on
+    // main.
+    for features in [HostFeatures::default(), no_native_mail] {
         drop(open(features));
         assert_eq!(host_enc_key(&pairing), None, "{features:?}");
         assert!(!pairing.host_enc_generated.exists());
     }
-    // `host.senders`: made at start for the host's generation, kept at the
-    // next start.
-    drop(open(senders));
+    // `host.delegated` alone (native mail, as `[delegated]` alone): made
+    // at start for the host's generation, kept at the next start (with
+    // `host.senders` too).
+    drop(open(delegated));
     let (generation, made) = host_enc_key(&pairing).expect("made at start");
     assert_eq!(generation, TRUST_GEN);
     assert!(pairing.host_enc_generated.exists());
@@ -7077,4 +7086,13 @@ fn the_host_enc_key_is_made_at_start_only_with_host_senders_on_a_pinned_host() {
     let (generation, remade) = host_enc_key(&pairing).expect("made for the new pin");
     assert_eq!(generation, TRUST_GEN + 1);
     assert_ne!(remade, made);
+    drop(bridge);
+
+    // `host.senders` alone (`-host.native_mail`): a key file lost since is
+    // made again at start.
+    std::fs::remove_file(&pairing.host_enc_key).unwrap();
+    drop(open(senders_only));
+    let (generation, again) = host_enc_key(&pairing).expect("made again at start");
+    assert_eq!(generation, TRUST_GEN + 1);
+    assert_ne!(again, remade);
 }

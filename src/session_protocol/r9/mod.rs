@@ -9,7 +9,9 @@
 //! `control_records`, `host_enc_key_get` and `host_enc_key_new`, of
 //! `host.senders`, which only an opted-in host or the debug-only hook lists) is
 //! `unsupported_version`; with it listed, `control_records` is handed to the
-//! runtime ([`ControlRecordsCall`]) and the two key ops served.
+//! runtime ([`ControlRecordsCall`]) and the two key ops served. The two key
+//! ops are served with `host.native_mail` listed too (designs/offline-tasks.md
+//! §3.1: it brings the host encryption key).
 //!
 //! Sans-I/O. The transport seam is the channel envelope ([`envelope`]):
 //! [`R9Host::link_up`]/[`R9Host::link_down`] for Atem's link, every
@@ -427,12 +429,14 @@ pub struct R9Host {
     /// While host work is off (hosting paused), `work_interrupt` is still
     /// taken: a stop (ruling T27a), when the runtime can serve it.
     host_work_stops: bool,
-    /// `host.delegated`, `host.alerts` and `host.senders` (the last two
-    /// only with `delegated`), as the runtime turned them on at its start
-    /// (its opt-in or the debug-only hook); listed only with hosting on.
+    /// `host.delegated`, `host.alerts`, `host.senders` and
+    /// `host.native_mail` (the last three only with `delegated`), as the
+    /// runtime turned them on at its start (its opt-in or the debug-only
+    /// hook); listed only with hosting on.
     delegated: bool,
     alerts: bool,
     senders: bool,
+    native_mail: bool,
     /// The Station's messages to this host go to the Station link
     /// ([`R9Host::relay_message`]): with `delegated`, and with the
     /// runtime's control feeds on without it (`HostFeatures::controls`: an
@@ -522,7 +526,7 @@ pub struct R9Host {
     push: push::HostPush,
     /// The Station's messages to this host (host-work-v1 §11.4), as
     /// received, for the bridge's Station link (taken every pass).
-    station_inbox: Vec<String>,
+    station_inbox: Vec<(String, Option<route::RouteContact>)>,
     /// Lines driven by the router's or the relay's input, rate-limited.
     input_log: LineLimit,
     /// The latest monotonic time seen (for lines without a clock at hand).
@@ -673,19 +677,22 @@ fn close_reason(e: &ChannelError) -> &'static str {
     }
 }
 
-/// The feature of an op that exists only for delegated host work (plan
-/// decision 4): `control_records`, `host_enc_key_get` and
-/// `host_enc_key_new` are `host.senders`'s; `work_interrupt` and
+/// The features of an op that exists only for delegated host work (plan
+/// decision 4), any one of which listed serves it; the first is the one a
+/// refusal names: `control_records` is `host.senders`'s;
+/// `host_enc_key_get` and `host_enc_key_new` are `host.senders`'s and
+/// `host.native_mail`'s (the host encryption key's machinery runs with
+/// either, designs/offline-tasks.md §3.1); `work_interrupt` and
 /// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s.
-fn delegated_feature_of(op: &str) -> Option<&'static str> {
+fn delegated_features_of(op: &str) -> Option<&'static [&'static str]> {
+    use atem_client::session::host_work::{
+        ALERTS_FEATURE, DELEGATED_FEATURE, NATIVE_MAIL_FEATURE, SENDERS_FEATURE,
+    };
     match op {
-        "control_records" | "host_enc_key_get" | "host_enc_key_new" => {
-            Some(atem_client::session::host_work::SENDERS_FEATURE)
-        }
-        "work_interrupt" | "work_resolve" => {
-            Some(atem_client::session::host_work::DELEGATED_FEATURE)
-        }
-        "alert_list" => Some(atem_client::session::host_work::ALERTS_FEATURE),
+        "control_records" => Some(&[SENDERS_FEATURE]),
+        "host_enc_key_get" | "host_enc_key_new" => Some(&[SENDERS_FEATURE, NATIVE_MAIL_FEATURE]),
+        "work_interrupt" | "work_resolve" => Some(&[DELEGATED_FEATURE]),
+        "alert_list" => Some(&[ALERTS_FEATURE]),
         _ => None,
     }
 }
@@ -771,6 +778,13 @@ impl R9Host {
         self.senders = senders;
     }
 
+    /// The runtime's `host.native_mail` (designs/offline-tasks.md §3.1:
+    /// with `delegated` in the on mode). It requires `delegated`
+    /// ([`R9Host::set_delegated_features`]).
+    pub fn set_native_mail_feature(&mut self, native_mail: bool) {
+        self.native_mail = native_mail;
+    }
+
     /// The runtime's control feeds (`HostFeatures::controls`): the
     /// Station's messages to this host are taken for its Station link.
     /// `delegated` needs it; an opted-out host that keeps a control state
@@ -782,6 +796,13 @@ impl R9Host {
     /// Whether this host currently offers `host.senders` in its welcome.
     fn senders_advertised(&self) -> bool {
         self.host_work_enabled && self.delegated && self.senders
+    }
+
+    /// Whether this host currently offers `host.native_mail` in its welcome
+    /// (designs/offline-tasks.md §3.1, §7.1): beside `host.delegated`, with
+    /// hosting on.
+    fn native_mail_advertised(&self) -> bool {
+        self.host_work_enabled && self.delegated && self.native_mail
     }
 
     /// Whether this host's welcome lists `host.alerts`: hosting on, and the
@@ -828,6 +849,12 @@ impl R9Host {
             ]);
             if self.delegated {
                 features.push(atem_client::session::host_work::DELEGATED_FEATURE.to_owned());
+                // Beside it, a host that reads natives' sealed objects from
+                // its native mailbox: a phone may seal to it while it is
+                // offline (designs/offline-tasks.md §3.1, §7.1).
+                if self.native_mail_advertised() {
+                    features.push(atem_client::session::host_work::NATIVE_MAIL_FEATURE.to_owned());
+                }
                 // `work_interrupt`'s `rollback`, wherever `work_interrupt`
                 // is served (owner decision 2026-12-15, for Astation's
                 // agreement).
@@ -970,6 +997,7 @@ impl R9Host {
             delegated: false,
             alerts: false,
             senders: false,
+            native_mail: false,
             station: false,
             host_work_requests: VecDeque::new(),
             control_records: VecDeque::new(),
@@ -2369,8 +2397,14 @@ impl R9Host {
                     _ => false,
                 };
             let unadvertised = op
-                .and_then(delegated_feature_of)
-                .filter(|feature| !self.advertised_features().iter().any(|f| f == feature))
+                .and_then(delegated_features_of)
+                .filter(|features| {
+                    let advertised = self.advertised_features();
+                    !features
+                        .iter()
+                        .any(|feature| advertised.iter().any(|f| f == feature))
+                })
+                .map(|features| features[0])
                 .filter(|_| !stop_while_paused);
             if matches!(
                 data.get("op").and_then(Value::as_str),
@@ -2501,7 +2535,8 @@ impl R9Host {
                     }
                     return Vec::new();
                 }
-                // Only with `host.senders` listed (refused above otherwise).
+                // Only with `host.senders` or `host.native_mail` listed
+                // (refused above otherwise).
                 Some("host_enc_key_get") => {
                     self.host_enc_key_op(att, authority, plain, re.as_deref(), parts);
                     return Vec::new();
@@ -2517,7 +2552,8 @@ impl R9Host {
     }
 
     /// `host_enc_key_get` → `host_enc_key{re}` (session-v1 R9.14 item 8;
-    /// only while the welcome lists `host.senders`): the host encryption key
+    /// only while the welcome lists `host.senders` or `host.native_mail`,
+    /// designs/offline-tasks.md §3.1): the host encryption key
     /// of the welcome's trust generation and its `enc_sig`, for a native
     /// member holding `manage` at the current head, checked here on every
     /// request as the host policy checks it (R9.8a; services and browsers
@@ -2595,7 +2631,8 @@ impl R9Host {
     /// `host_enc_key_new{request_id}` → `host_enc_key{re, request_id,
     /// state: "pending"}` (the routine rotation, agreed with Astation on
     /// 2026-11-23, #120 comment 7089435308; only while the welcome lists
-    /// `host.senders`): the welcome's trust generation's one pending key
+    /// `host.senders` or `host.native_mail`): the welcome's trust
+    /// generation's one pending key
     /// and its `enc_sig`, for a native member holding `manage` at the
     /// current head, checked here on every request and retry, as for
     /// `host_enc_key_get`. The first request makes the key, its id in the
@@ -3249,7 +3286,16 @@ impl R9Host {
     /// ends the resends of what it names; a Station's message to this host
     /// (host-work-v1 §11.4) goes to the Station link, as received
     /// ([`R9Host::take_station_messages`]).
+    #[cfg(test)]
     pub fn relay_message(&mut self, text: &str) {
+        self.relay_message_stamped(text, None);
+    }
+
+    /// [`R9Host::relay_message`], a Station's message kept with `stamp`:
+    /// the route counts on its socket when the host read it, so the Station
+    /// link judges it at its place on the socket (designs/offline-tasks.md
+    /// §3.7; [`R9Host::take_station_stamped`]).
+    pub fn relay_message_stamped(&mut self, text: &str, stamp: Option<route::RouteContact>) {
         // With the control feeds on (`host.delegated`, or an opted-out host
         // that keeps a control state), the `op` alone is peeked with no
         // whole-value parse: a Station page that isn't strict JSON elsewhere
@@ -3265,18 +3311,19 @@ impl R9Host {
             struct Peek {
                 op: Option<String>,
             }
-            // With `host.senders` too, the Station's mailbox messages to
-            // this host (host-work-v1 §11.5).
-            let senders = self.senders;
+            // With a mailbox of the host's own too (`host.senders`, or
+            // `host.native_mail`: designs/offline-tasks.md §2.4), the
+            // Station's mailbox messages to this host (host-work-v1 §11.5).
+            let mailboxes = self.senders || self.native_mail;
             let is_station =
-                |op: &str| is_station_message(op) || (senders && is_mailbox_message_to_host(op));
+                |op: &str| is_station_message(op) || (mailboxes && is_mailbox_message_to_host(op));
             let station = match serde_json::from_str::<Peek>(text) {
                 Ok(Peek { op }) => op.as_deref().is_some_and(is_station),
                 Err(_) => peek::relay_op(text, is_station),
             };
             if station {
                 // At most the App's relay messages of a pass (`RELAY_LIMIT`).
-                self.station_inbox.push(text.to_owned());
+                self.station_inbox.push((text.to_owned(), stamp));
                 return;
             }
         }
@@ -3289,7 +3336,7 @@ impl R9Host {
             .is_some_and(is_station_message)
         {
             // At most the App's relay messages of a pass (`RELAY_LIMIT`).
-            self.station_inbox.push(text.to_owned());
+            self.station_inbox.push((text.to_owned(), stamp));
             return;
         }
         let matched = self.push.ack(&value);
@@ -3303,7 +3350,17 @@ impl R9Host {
     /// The Station's messages received since the last call, in order (the
     /// bridge reads them with the shared reader, or drops them while
     /// `host.delegated` is off).
+    #[cfg(test)]
     pub fn take_station_messages(&mut self) -> Vec<String> {
+        self.take_station_stamped()
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// [`R9Host::take_station_messages`], each with its stamp
+    /// ([`R9Host::relay_message_stamped`]).
+    pub fn take_station_stamped(&mut self) -> Vec<(String, Option<route::RouteContact>)> {
         std::mem::take(&mut self.station_inbox)
     }
 

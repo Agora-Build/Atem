@@ -73,6 +73,8 @@ pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 mod collab_bridge;
 #[path = "collab_launch_bridge.rs"]
 mod collab_launch_bridge;
+#[path = "delegated/admit_native.rs"]
+mod delegated_admit_native;
 #[path = "delegated/admit_pass.rs"]
 mod delegated_admit_pass;
 #[path = "delegated/dispatch.rs"]
@@ -419,36 +421,45 @@ pub(super) struct State {
     /// (`host_senders_pass`; `host_applied_seq` reads it, the store only
     /// while it is unknown).
     applied_seq: Option<(HostTarget, atem_client::encoding::Hash32, u64)>,
-    /// The identity whose store has host senders' mailbox tables
-    /// (`mail_observe`, with `host.senders` on).
-    mail_prepared: Option<HostTarget>,
+    /// Host senders' mailbox's pass state (with `host.senders` on), and
+    /// the native mailbox's (with `host.native_mail` on;
+    /// designs/offline-tasks.md §3.2): the identity whose store has its
+    /// tables, when its waiting objects were judged again and its records
+    /// pruned (`delegated/mail_pass.rs`).
+    mail: delegated_mail_pass::MailState,
+    native_mail: delegated_mail_pass::MailState,
     /// When the sending host's outbox last pruned its final rows' bytes.
     outbox_pruned_at: Option<Instant>,
-    /// The device-list head, the room freed (`mailbox_store::freed`) and
-    /// the host keys' changes (`host_keys_changed`) the mailbox's waiting
-    /// objects were last judged again at (`mail_rejudge`).
-    mail_rejudged: Option<(HostTarget, u64, atem_client::encoding::Hash32, u64, u64)>,
     /// How many times the host encryption key file changed in this run (a
     /// rotation's promotion, a retirement): the keys this host accepts may
     /// have, so the waiting objects are judged again.
     host_keys_changed: u64,
     /// What the host key pass last brought the key file to (`host_key_pass`).
     host_key_checked: Option<HostKeyChecked>,
-    /// When the waiting objects were last judged again for an expiry
-    /// (at most every `MAIL_REJUDGE_EVERY` while the list stands still).
-    mail_rejudge_at: Option<Instant>,
-    /// The last re-judging failed: tried again only after the throttle.
-    mail_rejudge_failed: bool,
-    /// When the mailbox's claims and evidence were last pruned.
-    mail_pruned_at: Option<Instant>,
-    /// What the mailbox keeps at most (`mailbox_store::Limits`; tests lower
-    /// them).
+    /// What each mailbox keeps at most (`mailbox_store::Limits`; tests
+    /// lower them).
     mail_limits: crate::runtime::delegated::mailbox_store::Limits,
     /// Admission's rows and reports that failed, by key: their tries in a
     /// row so far and when the first of them failed, on the session host's
     /// monotonic clock (reviews M2, N2: one is settled after a bound of
     /// both). This store's: cleared when another opens.
     admit_failures: HashMap<String, (u32, u64)>,
+    /// The native inbox's rows admission failed to decide, by row number,
+    /// as [`Work::admit_failures`] (designs/offline-tasks.md §3.3). This
+    /// store's.
+    native_admit_failures: HashMap<i64, (u32, u64)>,
+    /// Something a held native inbox row waits on may have changed (an
+    /// early stop taken or pruned, a task stored): held rows are decided
+    /// again on the next pass, else only every few seconds
+    /// (`admit_native.rs`, row 6 review M4).
+    native_held_due: bool,
+    /// When held native rows were last decided (the session host's
+    /// monotonic clock, ms).
+    native_held_at: Option<u64>,
+    /// The mailbox whose `mailbox_sync` went last on the link: with both
+    /// waiting, the other goes first (`mail_outgoing`: rule 8's one live
+    /// sync per link, shared).
+    mail_sync_last: Option<crate::runtime::delegated::mailbox::MailboxKind>,
     /// The owed results (by task) whose sealing failed: their tries in a
     /// row so far and when the first failed (review N4). This store's.
     result_failures: HashMap<String, (u32, u64)>,
@@ -461,11 +472,6 @@ pub(super) struct State {
     results_due: bool,
     /// When the kept results were last judged.
     results_drained_at: Option<Instant>,
-    /// Tests: at the mailbox's crash point (after a page's commit, before
-    /// its dones), the dones the store owed and the positions of the dones
-    /// live then.
-    #[cfg(test)]
-    mail_crash_probe: Vec<(Vec<u64>, Vec<u64>)>,
     /// Acknowledgments whose `sent` mark failed to write, and those the
     /// shared builder refused, in this run (their log lines: the first,
     /// then at powers of two).
@@ -598,22 +604,21 @@ impl State {
             followups: Vec::new(),
             host_applied: None,
             applied_seq: None,
-            mail_prepared: None,
+            mail: Default::default(),
+            native_mail: Default::default(),
             outbox_pruned_at: None,
-            mail_rejudged: None,
             host_keys_changed: 0,
             host_key_checked: None,
-            mail_rejudge_at: None,
-            mail_rejudge_failed: false,
-            mail_pruned_at: None,
             mail_limits: Default::default(),
             admit_failures: HashMap::new(),
+            native_admit_failures: HashMap::new(),
+            native_held_due: true,
+            native_held_at: None,
+            mail_sync_last: None,
             result_failures: HashMap::new(),
             admit_due: true,
             results_due: true,
             results_drained_at: None,
-            #[cfg(test)]
-            mail_crash_probe: Vec::new(),
             ack_failures: 0,
             ack_unbuilt: 0,
             unplaced_logged: HashSet::new(),
@@ -946,6 +951,7 @@ impl HostBridge {
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
                     self.work.admit_failures.clear();
+                    self.work.native_admit_failures.clear();
                     self.work.result_failures.clear();
                     // Load retained control state before admitting services.
                     self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
@@ -966,6 +972,7 @@ impl HostBridge {
         self.r9
             .set_delegated_features(self.features.delegated, self.features.alerts);
         self.r9.set_senders_feature(self.features.senders);
+        self.r9.set_native_mail_feature(self.features.native_mail);
         self.r9.set_station_feature(self.features.controls);
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
@@ -1964,9 +1971,14 @@ impl HostBridge {
         };
         let config = self.work.config.clone();
         let senders = self.features.senders;
+        let native_mail =
+            self.mailbox_runs(crate::runtime::delegated::mailbox::MailboxKind::Native);
         let mut view = self.start_view();
         view.host_id = host_id;
         view.senders = senders;
+        // Natives' native mailbox part closed by default while it runs
+        // (designs/offline-tasks.md §3.7), never "as before".
+        view.gates.native_runs(native_mail);
         view.scopes = scopes;
         // As `work_config` gave it when it loaded (a pass runs only with a
         // file that loaded and hosting on).
@@ -2013,9 +2025,10 @@ impl HostBridge {
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
-        // Host senders' encryption key brought to the committed list (a
-        // rotation's promotion, a retirement at its deadline), hosting on
-        // or off, before anything of the pass opens mail.
+        // The host encryption key (`host.senders` or `host.native_mail`)
+        // brought to the committed list (a rotation's promotion, a
+        // retirement at its deadline), hosting on or off, before anything
+        // of the pass opens mail.
         self.host_key_pass();
         let identity = self.work_host();
         // A stop always wins (ruling T27a): while hosting is paused the r9
@@ -2202,6 +2215,9 @@ impl HostBridge {
         if self.work.admit_due || Instant::now() >= self.work.scheduled {
             self.work.admit_due = false;
             self.admit_mail(cx);
+            // Natives' objects the native mailbox committed (with
+            // `host.native_mail`; designs/offline-tasks.md §3.3).
+            self.admit_native(cx);
         }
         if Instant::now() >= self.work.scheduled {
             self.work.scheduled = Instant::now() + Duration::from_millis(100);
@@ -2380,6 +2396,7 @@ impl HostBridge {
                 // The new store numbers its inbox rows afresh: no failure
                 // count of the old one's carries over (review N2).
                 self.work.admit_failures.clear();
+                self.work.native_admit_failures.clear();
                 self.work.result_failures.clear();
                 true
             }
@@ -2773,7 +2790,9 @@ impl HostBridge {
                     return Ok(ResultBody::Work { work: old.status });
                 }
                 self.admit_new_task(&mut record, &a, cx.sessions, wall)?;
-                self.store_new_task(&record, &a)?;
+                // A native's early stops its native mailbox kept for this
+                // task taken with it (designs/offline-tasks.md §3.5).
+                self.store_enqueued_task(&mut record, &a)?;
                 Ok(ResultBody::Work {
                     work: record.status,
                 })
@@ -4617,6 +4636,8 @@ mod local_tests {
         include!("delegated/reverify_tests.rs");
         include!("delegated/host_effects_tests.rs");
         include!("delegated/mail_pass_tests.rs");
+        include!("delegated/native_mail_pass_tests.rs");
+        include!("delegated/admit_native_tests.rs");
         include!("delegated/host_key_tests.rs");
         include!("delegated/send_pass_tests.rs");
         include!("delegated/admit_tests.rs");
@@ -6235,6 +6256,7 @@ principals = ["local"]
                 device_list_seq: seq,
                 projects_matched: vec![],
                 host: None,
+                mailbox: None,
             };
             assert_eq!(record.delegated.as_ref(), Some(&admission));
             let hw::Request::Enqueue { task, .. } = &req else {

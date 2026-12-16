@@ -1872,7 +1872,7 @@ impl Server {
                 .bridge
                 .as_ref()
                 .and_then(HostBridge::host_senders_status),
-            senders: app.host_features.senders,
+            host_key: app.host_features.host_key(),
         }
     }
 

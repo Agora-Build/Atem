@@ -25,9 +25,20 @@ struct HostSenders {
 }
 
 fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSenders {
+    let features = HostFeatures::parse("host.delegated,host.senders").unwrap();
+    host_senders_host_with(rig, root, os, features)
+}
+
+/// [`host_senders_host`] running `features` (its list opened under them).
+fn host_senders_host_with(
+    rig: &mut LocalRig,
+    root: &Path,
+    os: &ManualOs,
+    features: HostFeatures,
+) -> HostSenders {
     use crate::session_protocol::membership::r9log::secret;
     use crate::session_protocol::membership::{HostPin, MembershipHost};
-    rig.bridge.features = HostFeatures::parse("host.delegated,host.senders").unwrap();
+    rig.bridge.features = features;
     let mut log = TestLog::genesis("acct", &secret("delegated astation"));
     log.add_host("host", 1, &secret("delegated host"));
     log.add_native("dev-phone", &["control", "view"]);

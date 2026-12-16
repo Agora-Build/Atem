@@ -1035,7 +1035,7 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         ad_inbox_stop(&rig, &late.recipients[0].recipient_id, false, now + 60_000);
         ad_admit(&mut rig);
         sp_d(&rig, now + 60_000);
-        rig.bridge.work.mail_pruned_at = None;
+        rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
         assert!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
@@ -1069,7 +1069,7 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         // A kept one expires, the minute prune frees its room: the 33rd is
         // kept, the gate opens again.
         sp_d(&rig, now + 60_000);
-        rig.bridge.work.mail_pruned_at = None;
+        rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
         sp_d(&rig, now);
         let kept = |rig: &LocalRig| {
@@ -1344,6 +1344,7 @@ fn unread_objects_a_reset_and_a_skipped_request_hold_every_host_sender() {
         ad_inbox_request(&rig, &message);
         mb_tick(&mut rig, &mut host, 0);
         assert_eq!(both(&rig), (false, true));
+        // (No native mailbox part: this rig runs host senders alone.)
         assert_eq!(
             rig.bridge.mail_status().as_deref(),
             Some(
@@ -1691,7 +1692,7 @@ fn early_stops_are_never_pruned_under_a_clock_anchor() {
         sp_d(&rig, now + 3 * 60_000);
         ad_inbox_stop(&rig, &uuid::Uuid::new_v4().to_string(), false, now + 60_000);
         ad_admit(&mut rig);
-        rig.bridge.work.mail_pruned_at = None;
+        rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
         assert_eq!(db(&rig).unwrap().len(), 2, "held under the anchor");
         assert_eq!(ad_inbox_rows(&rig), 0);
@@ -1699,7 +1700,7 @@ fn early_stops_are_never_pruned_under_a_clock_anchor() {
         ad_anchor(&mut rig, &os, true);
         ad_admit(&mut rig);
         assert_eq!(db(&rig).unwrap().len(), 2, "admission prunes nothing");
-        rig.bridge.work.mail_pruned_at = None;
+        rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
         assert!(db(&rig).unwrap().is_empty());
     });
@@ -1993,6 +1994,88 @@ fn a_cancel_whose_attempt_started_is_answered_busy() {
             1
         );
         assert_eq!(stored_record(&rig, &accepted).cancel_id, None);
+    });
+}
+
+/// B's `task` of `prompt` runs: its agent replies and its turn ends, so it
+/// awaits its result (a message's task).
+async fn ad_run_awaiting(rig: &mut LocalRig, task: &str, prompt: &str) {
+    rig.until(|r| input(r).contains(prompt)).await;
+    rig.until(|r| stored_record(r, task).turn_id.is_some())
+        .await;
+    reply(rig, task, "the answer", &[]).unwrap();
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    rig.until(|r| stored_record(r, task).status.state == WorkState::AwaitingResult)
+        .await;
+}
+
+/// Row 6 re-review, Minor 3: B's `complete` and `cancel` find an
+/// `outcome_unknown` task as the channel's `work_complete` and
+/// `work_cancel` would, reconciled from its receipt first (row 6 review
+/// M5: `mailbox_reconcile`, the rule natives' admission shares). Each task
+/// ran to its turn's end, awaiting its result (a message's task), and is
+/// recorded `outcome_unknown`: the `complete`
+/// completes the first with B's result, no refusal going back; the
+/// `cancel` of the second reconciles it, saved as awaiting its result, and
+/// isn't reached (`busy` by its own id).
+#[test]
+fn a_host_senders_stop_reconciles_an_outcome_unknown_task_first() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = sp_host(&mut rig, root, &os);
+        ad_deliver(&mut rig, &mut host, &[]);
+        let unknown = |rig: &LocalRig, task: &str| {
+            let mut r = stored_record(rig, task);
+            r.status.state = WorkState::OutcomeUnknown;
+            r.status.detail = details::AGENT_EXITED.into();
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .save_work(&r)
+                .unwrap();
+        };
+        let refusals = |rig: &LocalRig, id: &str| -> Vec<String> {
+            ad_statuses(rig)
+                .into_iter()
+                .filter_map(|(_, s)| match s {
+                    ResultPlain::Refusal { object_id, refused } if object_id == id => Some(refused),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let first = host_task(&mut rig, &host.s, "AD_RECONCILE_COMPLETE", start + HOUR);
+        ad_run_awaiting(&mut rig, &first, "AD_RECONCILE_COMPLETE").await;
+        unknown(&rig, &first);
+        let complete = ad_inbox_stop(&rig, &first, true, start + HOUR);
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        let done = stored_record(&rig, &first).status;
+        assert_eq!(
+            (done.state, done.result),
+            (WorkState::Completed, Some(ad_snapshot()))
+        );
+        assert_eq!(refusals(&rig, &complete), Vec::<String>::new());
+
+        let second = host_task(&mut rig, &host.s, "AD_RECONCILE_CANCEL", start + HOUR);
+        // Host senders' gate open for the start (this rig's passes keep no
+        // Station link).
+        rig.bridge.start_view().gates.set_mailbox(true);
+        ad_run_awaiting(&mut rig, &second, "AD_RECONCILE_CANCEL").await;
+        unknown(&rig, &second);
+        let cancel = ad_inbox_stop(&rig, &second, false, start + HOUR);
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        assert_eq!(
+            stored_record(&rig, &second).status.state,
+            WorkState::AwaitingResult,
+            "reconciled, saved"
+        );
+        assert_eq!(refusals(&rig, &cancel), ["busy"]);
     });
 }
 
@@ -2442,7 +2525,7 @@ fn recorded_refusals_are_bounded() {
             admit::MAX_REFUSALS_PER_SENDER
         );
         sp_d(&rig, now + HOUR + 48 * HOUR);
-        rig.bridge.work.mail_pruned_at = None;
+        rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
         assert_eq!(rows(&rig, "mail_refusals"), 0);
     });

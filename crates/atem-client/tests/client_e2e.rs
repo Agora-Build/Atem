@@ -2060,7 +2060,7 @@ mod control_records {
 mod host_enc_key_get {
     use super::*;
     use atem_client::membership::{Action, check_change, verify_host_enc_sig};
-    use atem_client::session::host_work::SENDERS_FEATURE;
+    use atem_client::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
     use atem_client::session::r9::{HostEncKey, host_enc_key_get};
     use support::host::HOST_ENC_PUB;
 
@@ -2102,6 +2102,38 @@ mod host_enc_key_get {
             Some(ConnectError::Request("host feature not available"))
         );
         assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+    }
+
+    /// designs/offline-tasks.md §3.1: `host.native_mail` brings the host
+    /// encryption key, so a host listing it without `host.senders` is sent
+    /// the op, by the method and by the generic `send`, and its answer is
+    /// taken.
+    #[test]
+    fn a_host_listing_native_mail_alone_is_sent_the_op() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(NATIVE_MAIL_FEATURE.into()));
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let features = &attached.welcome().features;
+        assert!(
+            !features.iter().any(|f| f == SENDERS_FEATURE),
+            "{features:?}"
+        );
+        let (id, frame) = attached.send_host_enc_key_get(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            answer_of(e).is_some()
+        });
+        let answer = answer_of(&events).unwrap();
+        assert_eq!(answer.re, id);
+        assert_eq!(answer.enc_key.as_bytes(), HOST_ENC_PUB);
+        let frame = attached.send(&host_enc_key_get(MINE), now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            answer_of(e).is_some()
+        });
+        assert_eq!(answer_of(&events).unwrap().re, MINE);
     }
 
     /// The answer is everything a manager needs to draft the entry: the
@@ -2254,7 +2286,7 @@ mod host_enc_key_get {
 mod host_enc_key_new {
     use super::*;
     use atem_client::membership::{Action, check_change, verify_host_enc_sig};
-    use atem_client::session::host_work::SENDERS_FEATURE;
+    use atem_client::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
     use atem_client::session::r9::{HostEncKey, host_enc_key_get, host_enc_key_new};
     use support::host::HOST_ENC_PENDING_PUB;
 
@@ -2294,6 +2326,36 @@ mod host_enc_key_new {
             Some(ConnectError::Request("host feature not available"))
         );
         assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+    }
+
+    /// designs/offline-tasks.md §3.1: a host listing `host.native_mail`
+    /// without `host.senders` is sent the op too, by the method and by the
+    /// generic `send`.
+    #[test]
+    fn a_host_listing_native_mail_alone_is_sent_the_op() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(NATIVE_MAIL_FEATURE.into()));
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        assert!(
+            !attached
+                .welcome()
+                .features
+                .iter()
+                .any(|f| f == SENDERS_FEATURE)
+        );
+        let (id, frame) = attached.send_host_enc_key_new(MINE, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            answer_of(e).is_some()
+        });
+        let w = attached.welcome().clone();
+        let answer = answer_of(&events).unwrap();
+        assert!(answer.answers_new(&id, MINE, &w.atem_device_id, w.host_trust_gen));
+        assert_eq!(answer.enc_key.as_bytes(), HOST_ENC_PENDING_PUB);
+        assert!(attached.send(&host_enc_key_new(RETRY, MINE), now()).is_ok());
     }
 
     /// Two managers (here the Mac and a retry under a fresh `id`) get the

@@ -1226,9 +1226,10 @@ pub struct WorkRecord {
     /// whose record is as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_passed: bool,
-    /// A host sender's `cancel` that reached the task while its attempt
-    /// waited `accepted` (design II.8; review N1): the cancel's object id,
-    /// written in the admission's transaction. The start check refuses the
+    /// A host sender's or a native's mailbox `cancel` that reached the
+    /// task while its attempt waited `accepted` (design II.8; review N1;
+    /// designs/offline-tasks.md §3.5): the cancel's object id, written in
+    /// the admission's transaction. The start check refuses the
     /// task (`Event::Cancelled`), so the attempt's withdrawal, whoever makes
     /// it (the admission's followup, the dispatch, the start's recovery),
     /// settles it `cancelled`; an attempt found started instead runs, and
@@ -2807,6 +2808,38 @@ impl Store {
         Ok(true)
     }
 
+    /// A closed record (designs/offline-tasks.md §3.4): a task the host took
+    /// from a native's mailbox and couldn't admit, inserted settled
+    /// (`failed` or `expired`, with why), in the caller's transaction. It
+    /// takes no queue slot, and is stored whatever the open records'
+    /// capacity (`the host is at capacity` is one of its reasons): it is
+    /// what its sender reads of the task, their number is bounded by the
+    /// native mailbox (each one a claimed object of a native holding
+    /// `control`), and it closes as any settled record does, a day past its
+    /// deadline. A record of its id there already is `request_id_reused`
+    /// (the caller deduplicated first). A refused task's closed record keeps
+    /// only its ids and deadline: its target's `session_id` and
+    /// `process_gen` are empty, which code walking records' targets must
+    /// allow for.
+    pub fn insert_closed(&self, record: &WorkRecord) -> Result<()> {
+        if !matches!(record.status.state, WorkState::Failed | WorkState::Expired) {
+            bail!("a closed record is failed or expired");
+        }
+        if self.work(&record.task.task_id)?.is_some() {
+            bail!("request_id_reused");
+        }
+        let state = serde_json::to_value(record.status.state)?;
+        self.db.execute(
+            "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
+            params![
+                record.task.task_id,
+                serde_json::to_string(record)?,
+                state.as_str().unwrap()
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Tasks awaiting their result or whose outcome is unknown expire at
     /// their deadline, whoever sent them and whatever became of their reply
     /// or return grant (spec section 10), so none waits, or holds its
@@ -3611,7 +3644,8 @@ pub enum HostMode {
     /// true` ([`Config::opted_in_by`]), or the debug hook's
     /// `host.delegated`, named by `by`): `host.delegated` in the welcome,
     /// new tasks of native members and covered services delegated, the
-    /// control feeds read and enforced; `host.senders` only with
+    /// control feeds read and enforced, `host.native_mail` with it
+    /// (designs/offline-tasks.md §3.1); `host.senders` only with
     /// `[host_senders]` (or the hook's).
     On { by: &'static str },
     /// Not opted in (neither setting), with something kept from an
@@ -3630,12 +3664,17 @@ pub enum HostMode {
 impl HostMode {
     /// The features the mode runs (`host_senders`: `[host_senders] enabled
     /// = true`), the debug hook's `host.alerts` with `host.delegated`.
+    /// `host.native_mail` runs whenever `host.delegated` does
+    /// (designs/offline-tasks.md §3.1), unless the debug hook, with
+    /// `host.delegated`, turns it off (`-host.native_mail`; a release
+    /// build's hook is always off).
     fn features(&self, host_senders: bool, hook: HostFeatures) -> HostFeatures {
         match self {
             HostMode::On { .. } => HostFeatures {
                 delegated: true,
                 alerts: hook.alerts,
                 senders: host_senders || hook.senders,
+                native_mail: !hook.delegated || hook.native_mail,
                 controls: true,
             },
             HostMode::ControlsOnly(_) => HostFeatures {
@@ -4839,6 +4878,7 @@ mod tests {
                 device_list_seq: 3,
                 projects_matched: vec![],
                 host: None,
+                mailbox: None,
             });
             store
                 .db
@@ -4887,6 +4927,7 @@ mod tests {
             device_list_seq: 3,
             projects_matched: vec![],
             host: None,
+            mailbox: None,
         }
     }
 
@@ -8021,8 +8062,10 @@ profile_id = "backend-codex"
             write_config(dir.path(), text);
             startup_logged(dir.path())
         };
+        // `host.native_mail` with either (designs/offline-tasks.md §3.1).
         let delegated = HostFeatures {
             delegated: true,
+            native_mail: true,
             controls: true,
             ..HostFeatures::default()
         };
@@ -8058,6 +8101,46 @@ profile_id = "backend-codex"
             line,
             "delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
         );
+    }
+
+    /// designs/offline-tasks.md §3.1: `host.native_mail` runs whenever
+    /// `host.delegated` does, in the on mode, whichever opt-in turned it on
+    /// (`[delegated]`, `[host_senders]`, the debug hook), and the hook's
+    /// `-host.native_mail` turns it off (debug builds only: a release
+    /// build's hook is always off). Never in controls-only mode or off,
+    /// whatever the hook says. The host encryption key's machinery comes
+    /// with it.
+    #[test]
+    fn native_mail_runs_with_delegated_in_the_on_mode_only() {
+        let hook = |value: &str| HostFeatures::parse(value).unwrap();
+        let by = HostMode::On {
+            by: "runtime.toml [delegated] enabled = true",
+        };
+        let controls = HostMode::ControlsOnly(Ok(Kept::default()));
+        for (mode, host_senders, hook_value, native_mail, senders) in [
+            (&by, false, "", true, false),
+            (&by, true, "", true, true),
+            (&by, false, "host.delegated", true, false),
+            (&by, false, "host.delegated,-host.native_mail", false, false),
+            (&by, true, "host.delegated,-host.native_mail", false, true),
+            // Ignored without `host.delegated`, as the hook's other names.
+            (&by, false, "-host.native_mail", true, false),
+            (&controls, false, "", false, false),
+            (&controls, true, "host.delegated", false, false),
+            (&HostMode::Off, false, "", false, false),
+        ] {
+            let features = mode.features(host_senders, hook(hook_value));
+            assert_eq!(
+                (features.native_mail, features.senders),
+                (native_mail, senders),
+                "{mode:?} {host_senders} {hook_value:?}"
+            );
+            assert_eq!(
+                features.host_key(),
+                native_mail || senders,
+                "{mode:?} {host_senders} {hook_value:?}"
+            );
+        }
     }
 
     /// `[delegated] enabled = false` alone is not opted in, as a missing

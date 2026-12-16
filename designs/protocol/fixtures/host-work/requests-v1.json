@@ -55215,5 +55215,37 @@
       "state": "submitted",
       "detail": "turn ended; reading its answer"
     }
+  ],
+  "wait_details": [
+    {
+      "name": "native_mailbox_part_closed",
+      "case": "A native's task held only by the native mailbox's part of its gate (a Station mailbox fault, refusal or reset; the native mailbox not read to its head; an object left on the Station for want of room; whether one is announced not known on the live Station link), its Station's gate or its own caught-up channel open",
+      "state": "blocked",
+      "detail": "waiting for the Station's mailbox"
+    },
+    {
+      "name": "native_own_inbox_row",
+      "case": "A native's task held by a native mailbox inbox row of its own sender waiting for admission",
+      "state": "blocked",
+      "detail": "waiting for the Station's mailbox"
+    },
+    {
+      "name": "native_station_part_closed_too",
+      "case": "The same with the gate's feed or device-list part closed too, and no caught-up channel of the native's",
+      "state": "blocked",
+      "detail": "revocations not yet checked"
+    },
+    {
+      "name": "host_sender_mailbox_part",
+      "case": "A host sender's task held by its mailbox part (host senders' mailbox not read to its head, or its own inbox row waiting for admission)",
+      "state": "blocked",
+      "detail": "revocations not yet checked"
+    },
+    {
+      "name": "native_behind_its_caught_up_channel",
+      "case": "A native's task behind its own caught-up channel, the gate's feed or device-list part closed, the native mailbox's part closed: the channel stands in for those parts, so only the mailbox holds it (Atem's reading, for Astation's agreement)",
+      "state": "blocked",
+      "detail": "waiting for the Station's mailbox"
+    }
   ]
 }

@@ -907,15 +907,32 @@ pub fn control_records_result(id: &str, re: &str, results: &[RecordResult]) -> V
     .to_json()
 }
 
-/// `host_enc_key_get{}` (C→H, feature [`SENDERS_FEATURE`]; delegated
-/// host-work design II.4.1, session-v1 R9.14): a native manager asks the
-/// host for the encryption key it vouches for, to draft the `host_enc_key`
-/// device-list entry. The host answers one [`HostEncKey`]. Only native
-/// members holding `manage` at the host's head get it (the channel admits
-/// no service or browser; `manage` is checked when the host handles it).
-/// Nothing here advertises the op.
+/// Whether a host whose welcome lists `features` serves `host_enc_key_get`
+/// and `host_enc_key_new`: [`SENDERS_FEATURE`] or [`NATIVE_MAIL_FEATURE`]
+/// listed, either of which brings the host encryption key
+/// (designs/offline-tasks.md §3.1). The client core sends neither to a
+/// host without one ("host feature not available").
 ///
 /// [`SENDERS_FEATURE`]: crate::session::host_work::SENDERS_FEATURE
+/// [`NATIVE_MAIL_FEATURE`]: crate::session::host_work::NATIVE_MAIL_FEATURE
+pub fn host_enc_key_allowed(features: &[String]) -> bool {
+    use crate::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
+    features
+        .iter()
+        .any(|f| f == SENDERS_FEATURE || f == NATIVE_MAIL_FEATURE)
+}
+
+/// `host_enc_key_get{}` (C→H, feature [`SENDERS_FEATURE`] or
+/// [`NATIVE_MAIL_FEATURE`], [`host_enc_key_allowed`]; delegated host-work
+/// design II.4.1, session-v1 R9.14): a native manager asks the host for the
+/// encryption key it vouches for, to draft the `host_enc_key` device-list
+/// entry. The host answers one [`HostEncKey`]. Only native members holding
+/// `manage` at the host's head get it (the channel admits no service or
+/// browser; `manage` is checked when the host handles it). Nothing here
+/// advertises the op.
+///
+/// [`SENDERS_FEATURE`]: crate::session::host_work::SENDERS_FEATURE
+/// [`NATIVE_MAIL_FEATURE`]: crate::session::host_work::NATIVE_MAIL_FEATURE
 pub fn host_enc_key_get(id: &str) -> Value {
     session(json!({"v": 1, "op": "host_enc_key_get", "id": id}))
 }
@@ -954,11 +971,11 @@ impl HostEncKeyGet {
     }
 }
 
-/// `host_enc_key_new{id, request_id}` (C→H, feature [`SENDERS_FEATURE`];
-/// the routine rotation of a host's encryption key, agreed with Astation on
-/// 2026-11-23, #120 comment 7089435308): a native manager asks the host for
-/// a *new* key, to draft a `host_enc_key` entry that rotates the one the
-/// device list holds. The host answers one [`HostEncKey`] with this
+/// `host_enc_key_new{id, request_id}` (C→H, feature [`SENDERS_FEATURE`] or
+/// [`NATIVE_MAIL_FEATURE`], [`host_enc_key_allowed`]; the routine rotation
+/// of a host's encryption key, agreed with Astation on 2026-11-23, #120
+/// comment 7089435308): a native manager asks the host for a *new* key, to
+/// draft a `host_enc_key` entry that rotates the one the device list holds. The host answers one [`HostEncKey`] with this
 /// request's `request_id` and `state: "pending"`: the key the host made for
 /// a rotation (or its own key no entry has set yet), at most one such key
 /// at a time; whether the device list holds it by now is for the manager's
@@ -971,6 +988,7 @@ impl HostEncKeyGet {
 /// the answer echoes.
 ///
 /// [`SENDERS_FEATURE`]: crate::session::host_work::SENDERS_FEATURE
+/// [`NATIVE_MAIL_FEATURE`]: crate::session::host_work::NATIVE_MAIL_FEATURE
 pub fn host_enc_key_new(id: &str, request_id: &str) -> Value {
     session(json!({"v": 1, "op": "host_enc_key_new", "id": id, "request_id": request_id}))
 }

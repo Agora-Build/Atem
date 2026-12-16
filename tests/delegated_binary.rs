@@ -85,6 +85,10 @@ struct Rig {
     alerts: bool,
     /// With the hook, `host.senders` too.
     senders: bool,
+    /// With the hook, `host.native_mail` (which `host.delegated` brings,
+    /// designs/offline-tasks.md §3.1); off: `-host.native_mail`, the
+    /// behaviour before it.
+    native_mail: bool,
     /// Context snapshots from `<sandbox>/context` (`ATEM_TEST_CONTEXT_DIR`).
     context: bool,
 }
@@ -148,6 +152,7 @@ impl Rig {
             hook: true,
             alerts: false,
             senders: false,
+            native_mail: true,
             context: false,
         }
     }
@@ -174,9 +179,14 @@ impl Rig {
     /// The fake Station online from now on, as a Station is: a thread
     /// answers every call of the host's newest link and announces `heads`
     /// (on a new link at once, then every second), with `cover`, its feed
-    /// covering [`SVC`] first. Then waits until the host's own Station's
-    /// gate is open (its feed read to the announced head, the device list
-    /// holding the announced head).
+    /// covering [`SVC`] first. As a real Station does, it serves a link
+    /// once the host proved on it which host it is, through Astation's
+    /// local proxy (its `heads` carry the host's native mailbox once the
+    /// host announced `host.native_mail` there, designs/offline-tasks.md
+    /// §2.4: natives' gate reads it, §3.7). Then waits until the host's own
+    /// Station's gate is open (its feed read to the announced head, the
+    /// device list holding the announced head, and its native mailbox read
+    /// to its head when it runs one).
     fn station_online(&self, cover: bool) {
         {
             let mut station = self.station();
@@ -184,6 +194,8 @@ impl Rig {
                 let record = station.record_for(SVC, ControlAction::Cover);
                 station.append(record);
             }
+            let atem_id = support::station::atem_id(&self.sandbox.config());
+            station.require_proof(support::astation::ASTATION, &atem_id);
             station.silence_heads(false);
         }
         let station = self.station.clone().expect("the fake Station");
@@ -191,11 +203,18 @@ impl Rig {
         self.gate_open();
     }
 
-    /// Waits until the host's own Station's gate is open (state dump).
+    /// Waits until the host's own Station's gate is open (state dump),
+    /// and its native mailbox's part with it when the host runs one
+    /// (designs/offline-tasks.md §3.7): announced on the Station's `heads`
+    /// and read to its head (`open`; none announced would be a fake
+    /// Station that stopped carrying it).
     fn gate_open(&self) {
         within("the host's own Station's gate", || {
             let station = dumped(self)["station"].clone();
-            station["feed"]["open"] == true && station["list_part"] == true
+            let native = station["native_part"].as_str();
+            station["feed"]["open"] == true
+                && station["list_part"] == true
+                && native.is_none_or(|part| part == "open")
         });
     }
 
@@ -235,6 +254,9 @@ impl Rig {
             }
             if self.senders {
                 features.push_str(",host.senders");
+            }
+            if !self.native_mail {
+                features.push_str(",-host.native_mail");
             }
             command.env("ATEM_TEST_HOST_FEATURES", features);
         }
@@ -1768,6 +1790,18 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     rig.start();
     let mut r = Router::new(&rig.astation);
     let link = r.link;
+    // As a real Station does, it serves the link once the host proved on
+    // it which host it is and announced what it runs, through Astation's
+    // local proxy: its `heads` then carry the host's native mailbox, which
+    // natives' gate reads (designs/offline-tasks.md §3.7).
+    let atem_id = support::station::atem_id(&rig.sandbox.config());
+    rig.station()
+        .require_proof(support::astation::ASTATION, &atem_id);
+    support::station::serve_until_verified(
+        rig.station.as_ref().unwrap(),
+        link,
+        &[support::station::HOST_NATIVE_MAIL],
+    );
     // The Mac launches the session (services wait for the host's first
     // complete read of its feed, ruling T35d, B), and its channel goes: a
     // native channel left open would pass its gate (I.5.8).
@@ -3761,12 +3795,15 @@ fn a_record_against_a_live_attempt() {
     assert_eq!(escs(&rig), 0);
 }
 
-/// Host senders (delegated host work II.4.1), behind the hook's
-/// `host.senders`: on this host, pinned before the key existed, the
-/// runtime makes the host encryption key at its start; the Mac (a manager)
-/// gets it over its channel, with an `enc_sig` the shared core verifies
-/// with the host's `host_key`; the phone (no `manage`) is `forbidden`; a
-/// restart keeps the key. Without `host.senders` none is made.
+/// The host encryption key (delegated host work II.4.1), behind the
+/// hook's `host.native_mail` (which `host.delegated` brings,
+/// designs/offline-tasks.md §3.1) or `host.senders`: without either
+/// (`-host.native_mail`) none is made; with `host.delegated` alone, on
+/// this host, pinned before the key existed, the runtime makes it at its
+/// start; the Mac (a manager) gets it over its channel, with an `enc_sig`
+/// the shared core verifies with the host's `host_key`; the phone (no
+/// `manage`) is `forbidden`; a restart with `host.senders` too keeps the
+/// key.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3775,25 +3812,29 @@ fn a_record_against_a_live_attempt() {
 fn host_senders_hand_a_manager_the_host_encryption_key() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     let key_file = rig.sandbox.config().join("pairing").join("host_enc_key");
+    rig.native_mail = false;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
-    assert!(
-        !mac.a.welcome().features.iter().any(|f| f == "host.senders"),
-        "host.delegated alone"
-    );
-    assert!(!key_file.exists(), "none without host.senders");
+    for feature in ["host.senders", "host.native_mail"] {
+        assert!(
+            !mac.a.welcome().features.iter().any(|f| f == feature),
+            "host.delegated without native mail: {feature}"
+        );
+    }
+    assert!(!key_file.exists(), "none without either");
     mac.close(&mut r);
     rig.kill();
 
-    rig.senders = true;
+    rig.native_mail = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
+    let features = mac.a.welcome().features.clone();
     assert!(
-        mac.a.welcome().features.iter().any(|f| f == "host.senders"),
-        "{:?}",
-        mac.a.welcome().features
+        features.iter().any(|f| f == "host.native_mail")
+            && !features.iter().any(|f| f == "host.senders"),
+        "{features:?}"
     );
     let made = std::fs::read(&key_file).expect("made at start");
     let answer = mac.request(&mut r, json!({"op": "host_enc_key_get"}));
@@ -3821,13 +3862,19 @@ fn host_senders_hand_a_manager_the_host_encryption_key() {
     let refused = phone.request(&mut r, json!({"op": "host_enc_key_get"}));
     assert_eq!(refused["code"], "forbidden", "{refused}");
 
-    // A restart keeps it.
+    // A restart with `host.senders` too keeps it.
     mac.close(&mut r);
     phone.close(&mut r);
     rig.kill();
+    rig.senders = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
+    assert!(
+        mac.a.welcome().features.iter().any(|f| f == "host.senders"),
+        "{:?}",
+        mac.a.welcome().features
+    );
     let again = mac.request(&mut r, json!({"op": "host_enc_key_get"}));
     let again = atem_client::session::r9::HostEncKey::from_data(&again).unwrap();
     assert_eq!(again.enc_key, answer.enc_key);

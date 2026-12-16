@@ -314,18 +314,22 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
     }
 
     /// The Station serves the host's link until the host proved itself
-    /// there and, with `host.senders`, announced it (`host_features`, #120
-    /// 7428460136). With the hook off a local link answers no challenge
-    /// (its Station calls need the hook): nothing to wait for.
+    /// there and announced what it runs (`host_features`, #120 7428460136:
+    /// `host.native_mail` with `host.delegated`, designs/offline-tasks.md
+    /// §3.1, and `host.senders` with it). With the hook off a local link
+    /// answers no challenge (its Station calls need the hook): nothing to
+    /// wait for.
     fn prove(&self) {
+        use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
         if self.via == Via::Local && self.hook == Hook::Off {
             return;
         }
-        support::station::serve_until_verified(
-            &self.station,
-            self.link(),
-            self.hook == Hook::Senders,
-        );
+        let announced: &[&str] = match self.hook {
+            Hook::Off => &[],
+            Hook::Delegated => &[HOST_NATIVE_MAIL],
+            Hook::Senders => &[HOST_SENDERS, HOST_NATIVE_MAIL],
+        };
+        support::station::serve_until_verified(&self.station, self.link(), announced);
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to
@@ -2050,23 +2054,37 @@ fn an_identity_change_on_the_live_link_sends_no_done_under_the_new_identity() {
 
 // ── The hook off ──
 
-/// Hook off = main: with `host.delegated` alone (no `host.senders`), the
-/// host announces nothing after its proof, and a `heads` naming a mailbox
-/// anyway (a Station that sends it to every host) is one the link's reader
-/// refuses, unread; no mailbox is synced or marked done, no mailbox state
-/// is kept, and the store gets no mailbox table and the pairing no host
-/// encryption key.
+/// Hook off = main for host senders: with `host.delegated` alone (no
+/// `host.senders`), the host announces only `host.native_mail` after its
+/// proof (designs/offline-tasks.md §3.1), and a `heads` naming its host
+/// senders' mailbox anyway (a Station that sends it to every host) is one
+/// the link's reader refuses, unread; no mailbox is synced or marked done,
+/// no mailbox state is kept, and the store gets no mailbox table. The
+/// pairing gets the host encryption key: native mail brings it.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made() {
+    use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
     let rig = Rig::start(Via::Relay, Hook::Delegated);
-    let to = Receiver::other(HOST, 1, "the host's key, never made");
+    let to = Receiver::other(HOST, 1, "a key the host doesn't hold");
     rig.put(&rig.sender.request(&to, rig.log.log.head(), "A"));
-    assert!(rig.station().host_features().is_empty(), "no announcement");
-    assert!(!rig.station().announced(rig.link()));
+    let native_mail = atem_client::host_features::HostFeatures::new(&[HOST_NATIVE_MAIL])
+        .unwrap()
+        .to_json();
+    assert_eq!(
+        rig.station()
+            .host_features()
+            .iter()
+            .map(|seen| seen.message.as_str())
+            .collect::<Vec<_>>(),
+        [native_mail.as_str()],
+        "native mail alone"
+    );
+    assert!(!rig.station().announced(rig.link(), HOST_SENDERS));
+    assert!(rig.station().announced(rig.link(), HOST_NATIVE_MAIL));
     {
         let mut station = rig.station();
         station.serve(rig.link());
@@ -2086,7 +2104,7 @@ fn without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made() 
             .contains("Station message(s) the reader refused were dropped")
     );
     assert_eq!(mailbox_tables(&rig), 0);
-    assert!(!rig.sandbox.config().join("pairing/host_enc_key").exists());
+    assert!(rig.sandbox.config().join("pairing/host_enc_key").exists());
     assert_eq!(rig.station().mailbox_positions(), [1], "nothing done");
 }
 

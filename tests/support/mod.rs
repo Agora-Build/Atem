@@ -7,6 +7,7 @@ pub mod astation;
 pub mod cred_station;
 pub mod delegated;
 pub mod host_clock;
+pub mod phone;
 pub mod profile;
 pub mod r9;
 pub mod r9log;

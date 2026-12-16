@@ -119,11 +119,12 @@ pub struct StatusReport {
     /// aren't safe to remove and how many expire at the next daily expiry;
     /// only with hosting on and a created workspace.
     pub workspaces: Option<Line>,
-    /// Host senders' encryption key (`Host key:`, host-work-v1 §11.5): from
-    /// the key file, the current key's id, a pending one and the previous
-    /// one with its deadline on the delegated clock. Only while the running
-    /// runtime reports `host.senders` on (the opt-in, or the debug hook)
-    /// and the file exists.
+    /// The host encryption key (`Host key:`, host-work-v1 §11.5): from the
+    /// key file, the current key's id, a pending one and the previous one
+    /// with its deadline on the delegated clock. Only while the running
+    /// runtime reports its machinery on (`host.senders` or
+    /// `host.native_mail`: the opt-ins, or the debug hook) and the file
+    /// exists.
     pub host_key: Option<Line>,
     /// `Agent hosting:` only while `runtime.toml` exists and doesn't load:
     /// why, as the runtime says it when it turns hosting off
@@ -441,12 +442,12 @@ pub fn gather_full(
         _ => None,
     };
     // What the running runtime runs, never this process's own environment.
-    let senders = matches!(
+    let host_key = matches!(
         runtime,
         Look::Running {
             status: Some(status),
             ..
-        } if status.senders
+        } if status.host_key
     );
     let connected =
         matches!(runtime, Look::Running { status: Some(status), .. } if status.astation);
@@ -488,7 +489,7 @@ pub fn gather_full(
         delegated,
         host_senders,
         workspaces,
-        host_key: host_key_line(src, senders),
+        host_key: host_key_line(src, host_key),
         hosting: hosting_line(src),
         notes,
     }
@@ -508,13 +509,14 @@ fn hosting_line(src: &Sources) -> Option<Line> {
 }
 
 /// `Host key:` (host-work-v1 §11.5): only while the running runtime reports
-/// `host.senders` on (`senders`: the `[host_senders] enabled = true` opt-in,
-/// or the debug hook, as its start decided them; only such a runtime keeps
-/// the key file reconciled with the device list, so without one a line
-/// could name a key the list voided), from the key file, whichever build
-/// made it. No runtime running: no line.
-fn host_key_line(src: &Sources, senders: bool) -> Option<Line> {
-    if !senders {
+/// the host encryption key's machinery on (`running`: `host.senders` or
+/// `host.native_mail`, designs/offline-tasks.md §3.1: the `[delegated]` or
+/// `[host_senders]` opt-in, or the debug hook, as its start decided them;
+/// only such a runtime keeps the key file reconciled with the device list,
+/// so without one a line could name a key the list voided), from the key
+/// file, whichever build made it. No runtime running: no line.
+fn host_key_line(src: &Sources, running: bool) -> Option<Line> {
+    if !running {
         return None;
     }
     crate::session_protocol::r9::host_enc::status_text(
@@ -1503,13 +1505,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// `Host key:` (host senders' encryption key and its routine rotation,
-    /// host-work-v1 §11.5): only while the running runtime reports
-    /// `host.senders` on (opted in, or the debug hook, in any build); then
-    /// read from the key file, the current key's id, a pending one and the
-    /// previous one with its deadline; no line without a key file, without
-    /// a runtime, or from a runtime that doesn't run host senders (whatever
-    /// this process's own hook says), and only the line is added.
+    /// `Host key:` (the host encryption key and its routine rotation,
+    /// host-work-v1 §11.5): only while the running runtime reports the key's
+    /// machinery on (`host.senders` or `host.native_mail`, opted in with
+    /// `[delegated]` or `[host_senders]`, or the debug hook, in any build;
+    /// designs/offline-tasks.md §3.1); then read from the key file, the
+    /// current key's id, a pending one and the previous one with its
+    /// deadline; no line without a key file, without a runtime, or from a
+    /// runtime that runs neither (whatever this process's own hook says),
+    /// and only the line is added.
     #[test]
     fn the_host_key_line_reads_the_key_file() {
         use atem_client::encoding::b64u;
@@ -1533,17 +1537,18 @@ pub(crate) mod tests {
             .to_string(),
         );
         let text = format!("enc_kid {kid} (current)");
-        // No runtime, or one that doesn't run host senders: no line.
+        // No runtime, or one that runs neither: no line.
         assert_eq!(host_key_line(&src, false), None);
         assert_eq!(report(dir.path()).host_key, None);
         let off = gather_full(&src, None, &running(RuntimeStatus::default()));
         assert_eq!(off.host_key, None);
-        // A runtime that runs them (an opted-in release host too).
+        // A runtime that runs it (an opted-in release host too: with
+        // `[delegated]` alone too).
         let got = gather_full(
             &src,
             None,
             &running(RuntimeStatus {
-                senders: true,
+                host_key: true,
                 ..Default::default()
             }),
         );

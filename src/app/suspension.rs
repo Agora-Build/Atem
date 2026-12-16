@@ -235,6 +235,12 @@ impl App {
             SuspendedOn::Relay { socket }
         };
         self.suspension_notices += 1;
+        // The Station retired the socket's announcement: counted in the
+        // route's cell now, in order with the announcements this read
+        // handed over (designs/offline-tasks.md §3.7).
+        if local {
+            self.astation_client.note_route_retired();
+        }
         self.record_suspension(Suspension {
             text,
             on,
@@ -452,6 +458,68 @@ mod tests {
             lines.due("next 2", t0 + LINE_EVERY),
             Due::Log { suppressed: 0 }
         );
+    }
+
+    /// designs/offline-tasks.md §3.7 (row 7's F3): on Astation's local link
+    /// (which stays), the Station's verdict that let this host announce,
+    /// then its open-link `service_suspended`, read in one App drain: the
+    /// announcement and the retirement are counted in the route's cell in
+    /// that order, so the host's Station link reads the announcement
+    /// retired, never newer than the retirement.
+    #[test]
+    fn a_local_suspension_retires_the_announcement_read_before_it() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let state = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut log = TestLog::genesis("acct-1", &secret("susp astation"));
+        log.add_host("host-1", 1, &secret("susp host"));
+        let handle = route::new_handle();
+        route::set(
+            &handle,
+            RouteState::Ready {
+                id: RouteIdentity {
+                    account_id: "acct-1".into(),
+                    genesis_hash: log.log.genesis_hash(),
+                    host_id: "host-1".into(),
+                    head: log.log.head(),
+                    chain: std::sync::Arc::new(
+                        log.log.entries().iter().map(|e| e.hash()).collect(),
+                    ),
+                },
+                key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(
+                    "susp host",
+                ))),
+            },
+        );
+        let mut app = App::new();
+        app.astation_client = crate::websocket_client::AstationClient::new();
+        app.astation_client.set_via_for_test(LinkVia::Local);
+        app.astation_client.local_route_for_test(handle, "room");
+        app.astation_client
+            .announce_for_test(&[atem_client::host_features::HOST_NATIVE_MAIL]);
+        let _sent = app.astation_client.capture_sent_for_test();
+        app.astation_connected = true;
+        let t0 = Instant::now();
+        let challenge = HostChallenge::new("room").to_json().to_string();
+        let ok = RelayReply::Ok {
+            host_id: "host-1".into(),
+            head: log.log.head(),
+        }
+        .to_json()
+        .to_string();
+        // One drain: the challenge, the verdict (the announcement handed
+        // over), then the notice.
+        app.local_route_message(&challenge, t0);
+        app.local_route_message(&ok, t0 + Duration::from_secs(1));
+        let announced = app.astation_client.route_contact();
+        assert_eq!(announced.announced, 1);
+        assert!(!announced.retired());
+        app.service_suspended("service suspended: account disabled at Agora.Build".into());
+        let contact = app.astation_client.route_contact();
+        assert_eq!(contact.announced, 1, "the same announcement");
+        assert!(contact.retired(), "retired after it: {contact:?}");
     }
 
     fn app_on(socket: u64) -> App {

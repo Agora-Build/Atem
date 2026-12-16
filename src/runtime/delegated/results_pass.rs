@@ -102,7 +102,7 @@ impl HostBridge {
     /// `host.senders` on and the store's tables made): the drain when due,
     /// then the deliveries.
     pub(super) fn results_pass(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
-        if !self.senders_on() || self.work.mail_prepared.as_ref() != Some(&self.work_host()) {
+        if !self.senders_on() || self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
             return;
         }
         let due = std::mem::take(&mut self.work.results_due)
@@ -284,7 +284,7 @@ impl HostBridge {
     /// started looked at again (the module docs). Wall time, as stage 1's
     /// return grants.
     pub(super) fn remote_deliveries(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
-        if !self.senders_on() || self.work.mail_prepared.as_ref() != Some(&self.work_host()) {
+        if !self.senders_on() || self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
             return;
         }
         let Some(store) = self.work.store.as_ref() else {

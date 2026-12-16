@@ -4675,6 +4675,15 @@ mod delegated_work_ops {
             let features = welcome(rig, handle).features;
             let listed = [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE]
                 .map(|feature| features.iter().any(|f| f == feature));
+            // `host.native_mail` beside `host.delegated`
+            // (designs/offline-tasks.md §3.1), whichever turned it on.
+            assert_eq!(
+                features
+                    .iter()
+                    .any(|f| f == atem_client::session::host_work::NATIVE_MAIL_FEATURE),
+                listed[0],
+                "{features:?}"
+            );
             // `work_interrupt`'s `rollback` wherever `work_interrupt` is
             // served (owner decision 2026-12-15).
             assert_eq!(
@@ -4726,6 +4735,7 @@ mod delegated_work_ops {
             rig.engine
                 .set_delegated_features(features.delegated, features.alerts);
             rig.engine.set_senders_feature(features.senders);
+            rig.engine.set_native_mail_feature(features.native_mail);
             rig.engine.enable_host_work(hosting);
             let handle = format!("ch-{n}");
             rig.advance(1000);
@@ -4782,6 +4792,83 @@ mod delegated_work_ops {
                 "{events:?}"
             );
         }
+        assert!(rig.relay.is_empty());
+    }
+
+    /// designs/offline-tasks.md §3.1: the welcome lists `host.native_mail`
+    /// beside `host.delegated`, only with hosting on and only while the
+    /// runtime runs it (the debug hook's `-host.native_mail` turns it off;
+    /// an engine handed it without `host.delegated` lists nothing of it).
+    /// `host_senders_status` stays about host senders: `disabled` with
+    /// native mail alone.
+    #[test]
+    fn welcome_lists_native_mail_beside_delegated() {
+        use crate::runtime::test_hooks::HostFeatures;
+        use atem_client::session::host_work::NATIVE_MAIL_FEATURE;
+        let mut rig = Rig::new();
+        rig.link_up();
+        let cases = [
+            ("host.delegated", true, true),
+            ("host.delegated", false, false),
+            ("host.delegated,host.senders", true, true),
+            ("host.delegated,-host.native_mail", true, false),
+            ("host.delegated,host.senders,-host.native_mail", true, false),
+        ];
+        for (n, (hook, hosting, listed)) in cases.into_iter().enumerate() {
+            let features = HostFeatures::parse(hook).unwrap();
+            rig.engine
+                .set_delegated_features(features.delegated, features.alerts);
+            rig.engine.set_senders_feature(features.senders);
+            rig.engine.set_native_mail_feature(features.native_mail);
+            rig.engine.enable_host_work(hosting);
+            let handle = format!("ch-nm-{n}");
+            rig.advance(1000);
+            rig.connect(&handle, phone());
+            let features = welcome(&mut rig, &handle).features;
+            assert_eq!(
+                features.iter().any(|f| f == NATIVE_MAIL_FEATURE),
+                listed,
+                "{hook} hosting {hosting}: {features:?}"
+            );
+        }
+        // Native mail alone, hosting on: a manager's `host_senders_status`
+        // still reads `disabled`.
+        rig.engine.set_delegated_features(true, false);
+        rig.engine.set_senders_feature(false);
+        rig.engine.set_native_mail_feature(true);
+        rig.engine.enable_host_work(true);
+        rig.advance(1000);
+        rig.connect(
+            "ch-nm-mac",
+            Identity::native(r9log::MAC, r9log::auth(r9log::MAC)),
+        );
+        assert!(
+            welcome(&mut rig, "ch-nm-mac")
+                .features
+                .iter()
+                .any(|f| f == NATIVE_MAIL_FEATURE)
+        );
+        let mono = rig.now.host.mono_ms;
+        let (id, request) = rig.attached("ch-nm-mac").host_senders_status(mono).unwrap();
+        rig.send_frame("ch-nm-mac", &request);
+        assert!(matches!(
+            &rig.events("ch-nm-mac")[..],
+            [CEvent::HostSendersStatus(result)]
+                if result.re == id
+                    && result.state == atem_client::session::host_senders_status::State::Disabled
+        ));
+        // Handed native mail without `host.delegated`: not listed.
+        rig.engine.set_delegated_features(false, false);
+        rig.engine.set_senders_feature(false);
+        rig.engine.set_native_mail_feature(true);
+        rig.engine.enable_host_work(true);
+        rig.advance(1000);
+        rig.connect("ch-nm-alone", phone());
+        let features = welcome(&mut rig, "ch-nm-alone").features;
+        assert!(
+            !features.iter().any(|f| f == NATIVE_MAIL_FEATURE),
+            "{features:?}"
+        );
         assert!(rig.relay.is_empty());
     }
 
@@ -5288,11 +5375,12 @@ fn a_station_page_that_isnt_strict_still_reaches_the_station_link() {
 }
 
 /// host-work-v1 §11.5: the Station's mailbox messages to this host (a
-/// page that isn't strict JSON included) go to the Station link only with
-/// `host.senders` on (and `host.delegated`); off, they don't (as on main).
-/// The host's own calls never do.
+/// page that isn't strict JSON included) go to the Station link only while
+/// a mailbox of the host's own runs: `host.senders`, or `host.native_mail`
+/// alone (designs/offline-tasks.md §2.4), with `host.delegated`; with
+/// neither, they don't (as on main). The host's own calls never do.
 #[test]
-fn mailbox_messages_go_to_the_station_link_only_with_host_senders() {
+fn mailbox_messages_go_to_the_station_link_only_with_a_mailbox() {
     let mut rig = Rig::new();
     rig.link_up();
     rig.engine.set_delegated_features(true, false);
@@ -5309,18 +5397,23 @@ fn mailbox_messages_go_to_the_station_link_only_with_host_senders() {
         rig.engine.relay_message(text);
     }
     assert!(rig.engine.take_station_messages().is_empty());
-    rig.engine.set_senders_feature(true);
-    for text in mailbox {
-        rig.engine.relay_message(text);
-    }
-    for text in [
+    let calls = [
         r#"{"type":"relay","op":"mailbox_sync","after":0}"#,
         r#"{"type":"relay","op":"mailbox_done","position":1}"#,
         r#"{"type":"relay","op":"mailbox_put"}"#,
-    ] {
-        rig.engine.relay_message(text);
+    ];
+    for (senders, native_mail) in [(true, false), (false, true), (true, true)] {
+        rig.engine.set_senders_feature(senders);
+        rig.engine.set_native_mail_feature(native_mail);
+        for text in mailbox.iter().chain(&calls) {
+            rig.engine.relay_message(text);
+        }
+        assert_eq!(
+            rig.engine.take_station_messages(),
+            mailbox,
+            "senders {senders}, native mail {native_mail}"
+        );
     }
-    assert_eq!(rig.engine.take_station_messages(), mailbox);
 }
 
 /// Ruling T33c, N1: with `host.delegated` off (as on main, and in every

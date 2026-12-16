@@ -328,13 +328,15 @@ fn the_check_compares_the_deadline_with_d() {
 }
 
 /// Which waits hold their session (§11.6, "Waiting doesn't hold the
-/// session"): `paused`, `revocations not yet checked` and `device list
+/// session"): `paused`, `revocations not yet checked`, `waiting for the
+/// Station's mailbox` (designs/offline-tasks.md §3.7) and `device list
 /// update pending` don't; every other event does or settles the task.
 #[test]
 fn only_holds_gates_and_deferrals_let_the_session_go() {
     for (event, holds) in [
         (Event::Held, false),
         (Event::GateClosed, false),
+        (Event::MailboxClosed, false),
         (Event::Deferred, false),
         (Event::ScopePending, true),
         (Event::Halted, true),
@@ -352,6 +354,250 @@ fn only_holds_gates_and_deferrals_let_the_session_go() {
     ] {
         assert!(event.outcome().0.terminal(), "{event:?}");
     }
+}
+
+/// designs/offline-tasks.md §3.7, "The wait's detail": a native's task held
+/// only by the native mailbox's part (its Station's gate or its own
+/// caught-up channel open, the part closed or its own inbox row waiting)
+/// is `blocked`, `waiting for the Station's mailbox`, which doesn't hold
+/// the session and whose withdrawal counts toward the attempt limit, as a
+/// closed gate's; with the Station's part closed too (and no channel of
+/// its), it keeps `revocations not yet checked`. Another native's rows,
+/// services and host senders never wait for it; every settling event and
+/// every earlier wait (the journal, a hold, a deferral) comes first.
+#[test]
+fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
+    use crate::runtime::delegated::gate::NativeMail;
+    let log = log_with(|_| {});
+    let phone = task(&log, PHONE, LATER);
+    let bot = task(&log, BOT, LATER);
+    let with = |part: NativeMail, undecided: &[&str]| {
+        let mut v = view(&log);
+        v.gates
+            .set_native_mail(part, undecided.iter().map(|s| s.to_string()).collect());
+        v
+    };
+    for part in [NativeMail::Off, NativeMail::NotAnnounced, NativeMail::Open] {
+        assert_eq!(
+            may_start(&with(part, &[]), &phone, Some(0)),
+            Ok(()),
+            "{part:?}"
+        );
+    }
+    // The part closed, the Station's gate and the channel open.
+    let closed = with(NativeMail::Closed, &[]);
+    assert_eq!(
+        may_start(&closed, &phone, Some(0)),
+        Err(Event::MailboxClosed)
+    );
+    assert_eq!(
+        Event::MailboxClosed.outcome(),
+        (WorkState::Blocked, "waiting for the Station's mailbox")
+    );
+    assert!(!Event::MailboxClosed.holds_session());
+    assert!(Event::MailboxClosed.counts_withdrawal());
+    assert_eq!(may_start(&closed, &bot, Some(0)), Ok(()), "a service");
+    // Behind its caught-up channel alone (the Station's gate closed): only
+    // the mailbox holds it.
+    let mut channel = with(NativeMail::Closed, &[]);
+    channel.gates.close_stations();
+    channel
+        .gates
+        .set_native_mail(NativeMail::Closed, BTreeSet::new());
+    assert_eq!(
+        may_start(&channel, &phone, Some(0)),
+        Err(Event::MailboxClosed)
+    );
+    // With no channel either: the Station's part first.
+    channel.gates.set_caught_up(BTreeSet::new());
+    assert_eq!(may_start(&channel, &phone, Some(0)), Err(Event::GateClosed));
+    // Its own inbox row, the part open or none announced; another
+    // native's rows hold nothing of it.
+    for part in [NativeMail::NotAnnounced, NativeMail::Open] {
+        assert_eq!(
+            may_start(&with(part, &["dev-phone"]), &phone, Some(0)),
+            Err(Event::MailboxClosed),
+            "{part:?}"
+        );
+        assert_eq!(
+            may_start(&with(part, &["dev-tablet"]), &phone, Some(0)),
+            Ok(()),
+            "{part:?}"
+        );
+    }
+    // The earlier waits and every settling event come first.
+    let mut held = with(NativeMail::Closed, &["dev-phone"]);
+    held.standings.insert(
+        PHONE.into(),
+        SenderStanding {
+            held: true,
+            ..SenderStanding::default()
+        },
+    );
+    assert_eq!(may_start(&held, &phone, Some(0)), Err(Event::Held));
+    let mut deferred = with(NativeMail::Closed, &[]);
+    deferred.list.as_mut().unwrap().deferred = Some(DeferredStop {
+        seq: 99,
+        until_ms: u64::MAX,
+        on: None,
+    });
+    assert_eq!(may_start(&deferred, &phone, Some(0)), Err(Event::Deferred));
+    let mut halted = with(NativeMail::Closed, &[]);
+    halted.halted = true;
+    assert_eq!(may_start(&halted, &phone, Some(0)), Err(Event::Halted));
+    assert_eq!(may_start(&closed, &phone, Some(LATER)), Err(Event::Expired));
+    let removed = log_with(|log| {
+        log.remove("dev-phone");
+    });
+    let mut gone = view(&removed);
+    gone.gates
+        .set_native_mail(NativeMail::Closed, BTreeSet::new());
+    assert_eq!(may_start(&gone, &phone, Some(0)), Err(Event::Removed));
+    // Host senders keep theirs.
+    let host_log = host_log(|_| {});
+    let host = host_task(&host_log, &["project:build"], LATER);
+    let mut v = host_view(&host_log, &["project:build"]);
+    v.gates
+        .set_native_mail(NativeMail::Closed, BTreeSet::from(["host-b".to_string()]));
+    assert_eq!(may_start(&v, &host, Some(0)), Ok(()));
+    v.gates.set_mailbox(false);
+    assert_eq!(may_start(&v, &host, Some(0)), Err(Event::GateClosed));
+}
+
+/// designs/offline-tasks.md §3.7, §7.3: `requests-v1.json`'s
+/// `wait_details` (the contract texts clients match, case to status) are
+/// the start check's, case by case and in order: each case's view gives
+/// that event's state and detail, and none of them holds its session.
+#[test]
+fn the_wait_details_are_the_start_checks() {
+    use crate::runtime::delegated::gate::NativeMail;
+    let file: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/host-work/requests-v1.json"
+    ))
+    .unwrap();
+    let theirs: Vec<(&str, &str, &str)> = file["wait_details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap(),
+                c["state"].as_str().unwrap(),
+                c["detail"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let log = log_with(|_| {});
+    let phone = task(&log, PHONE, LATER);
+    let native = |part: NativeMail, undecided: &[&str], station: bool| {
+        let mut v = view(&log);
+        if !station {
+            v.gates.close_stations();
+            v.gates.set_caught_up(BTreeSet::new());
+        }
+        v.gates
+            .set_native_mail(part, undecided.iter().map(|s| s.to_string()).collect());
+        may_start(&v, &phone, Some(0)).unwrap_err()
+    };
+    let host_log = host_log(|_| {});
+    let host = host_task(&host_log, &["project:build"], LATER);
+    let mut v = host_view(&host_log, &["project:build"]);
+    v.gates.set_mailbox(false);
+    let host = may_start(&v, &host, Some(0)).unwrap_err();
+    // Behind its own caught-up channel, the Station's parts closed (Atem's
+    // reading, for Astation's agreement: the channel stands in for them).
+    let native_behind_its_channel = {
+        let mut v = view(&log);
+        v.gates.close_stations();
+        v.gates.set_native_mail(NativeMail::Closed, BTreeSet::new());
+        may_start(&v, &phone, Some(0)).unwrap_err()
+    };
+    let ours: Vec<(&str, Event)> = vec![
+        (
+            "native_mailbox_part_closed",
+            native(NativeMail::Closed, &[], true),
+        ),
+        (
+            "native_own_inbox_row",
+            native(NativeMail::Open, &["dev-phone"], true),
+        ),
+        (
+            "native_station_part_closed_too",
+            native(NativeMail::Closed, &[], false),
+        ),
+        ("host_sender_mailbox_part", host),
+        (
+            "native_behind_its_caught_up_channel",
+            native_behind_its_channel,
+        ),
+    ];
+    for (_, event) in &ours {
+        assert!(!event.holds_session(), "{event:?}");
+    }
+    let ours: Vec<(&str, String, &str)> = ours
+        .into_iter()
+        .map(|(name, event)| {
+            let (state, detail) = event.outcome();
+            let state = serde_json::to_value(state).unwrap();
+            (name, state.as_str().unwrap().to_owned(), detail)
+        })
+        .collect();
+    let ours: Vec<(&str, &str, &str)> = ours
+        .iter()
+        .map(|(name, state, detail)| (*name, state.as_str(), *detail))
+        .collect();
+    assert_eq!(ours, theirs);
+    // And the design's table (§7.3, "The contract text"), row by row.
+    let design = include_str!("../../../designs/offline-tasks.md");
+    let (_, table) = design
+        .split_once("- **The contract text** (§3.7)")
+        .expect("§7.3's table");
+    let rows: Vec<Vec<&str>> = table
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| !l.starts_with('|'))
+        .take_while(|l| l.starts_with('|'))
+        .skip(2)
+        .map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            cells[2].split('`').skip(1).step_by(2).collect()
+        })
+        .collect();
+    let theirs: Vec<Vec<&str>> = theirs
+        .iter()
+        .map(|(_, state, detail)| vec![*state, *detail])
+        .collect();
+    assert_eq!(rows, theirs);
+}
+
+/// designs/offline-tasks.md §3.7 is about a native's tasks: no native
+/// mailbox object names a launch (§1.5's kinds), so a native's `host_launch`
+/// at the spawn boundary doesn't wait for the native mailbox's part or its
+/// own inbox rows (Atem's reading); its Station's gate or caught-up channel
+/// still holds it as before.
+#[test]
+fn a_natives_launch_doesnt_wait_for_the_native_mailbox() {
+    use crate::runtime::delegated::details;
+    use crate::runtime::delegated::gate::NativeMail;
+    let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
+    let launch = StartLaunch {
+        admission: task(&log, PHONE, LATER).admission,
+        profile: config(1).profile("p").unwrap().clone(),
+        workspace: workspace(),
+        expires_at: 1_000,
+    };
+    let mut v = view(&log);
+    v.gates.set_native_mail(
+        NativeMail::Closed,
+        BTreeSet::from(["dev-phone".to_string()]),
+    );
+    assert_eq!(launch_check(&v, &launch, 0), LaunchVerdict::Go);
+    v.gates.close_stations();
+    v.gates.set_caught_up(BTreeSet::new());
+    assert_eq!(
+        launch_check(&v, &launch, 0),
+        LaunchVerdict::Wait(details::REVOCATIONS_NOT_YET_CHECKED)
+    );
 }
 
 /// `t` admitted under the implied route `direct` (designs/task-results.md
@@ -726,6 +972,26 @@ fn conditions_2_to_5_withdraw_at_executing() {
             // version's gates).
             Box::new(|v| v.gates = Gates::default()),
             Event::GateClosed,
+        ),
+        (
+            "the native mailbox's part closed (5, offline-tasks.md §3.7)",
+            Box::new(|v| {
+                v.gates.set_native_mail(
+                    crate::runtime::delegated::gate::NativeMail::Closed,
+                    BTreeSet::new(),
+                )
+            }),
+            Event::MailboxClosed,
+        ),
+        (
+            "the phone's own native inbox row (5, offline-tasks.md §3.7)",
+            Box::new(|v| {
+                v.gates.set_native_mail(
+                    crate::runtime::delegated::gate::NativeMail::Open,
+                    BTreeSet::from(["dev-phone".to_string()]),
+                )
+            }),
+            Event::MailboxClosed,
         ),
     ];
     let mut rt = setup();

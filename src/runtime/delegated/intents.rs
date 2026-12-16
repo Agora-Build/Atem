@@ -10,7 +10,9 @@
 //!   its own transaction, `effects::act`), and a `work_interrupt` with
 //!   `rollback` of an executing attempt ([`IntentReason::Stop`], written
 //!   with the rollback task in one transaction: the stop lands even while
-//!   the turn isn't shown yet, or is being rebound after a restart). Written in a `BEGIN IMMEDIATE`
+//!   the turn isn't shown yet, or is being rebound after a restart), or a
+//!   native's plain mailbox `interrupt` of a turn not shown running yet
+//!   (the same stop, written with its inbox row's removal). Written in a `BEGIN IMMEDIATE`
 //!   transaction (`Store::immediate`, or the feed store's `FeedTx`) and
 //!   committed before it is carried out; one per attempt and reason (and
 //!   revocation). Only the intent that decided an interrupt records the
@@ -102,8 +104,10 @@ pub enum IntentReason {
     Revoke { revocation: String },
     /// A `work_interrupt` with `rollback` (host-work-v1 §11.2; owner
     /// decision 2026-12-15) of an executing attempt: its stop, durable
-    /// with the rollback task queued behind it. Its turn, if this ends it,
-    /// reads `turn interrupted`, as `work_interrupt`'s does.
+    /// with the rollback task queued behind it; or a native's plain
+    /// mailbox `interrupt` of a turn not shown running yet
+    /// (designs/offline-tasks.md §3.5). Its turn, if this ends it, reads
+    /// `turn interrupted`, as `work_interrupt`'s does.
     Stop,
 }
 
@@ -688,6 +692,7 @@ mod tests {
                 device_list_seq: 3,
                 projects_matched: vec![],
                 host: None,
+                mailbox: None,
             }),
         };
         store.enqueue(&r).unwrap();

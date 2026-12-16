@@ -23,10 +23,13 @@ fn bot_record(log: &TestLog, action: ControlAction, n: u64) -> ControlRecord {
 /// its commit). The rig has no Station link: one is set up for the page and
 /// gone after it, the gates as the test left them (a pass on the rig's own
 /// link would close them). What the records ask of the bridge after their
-/// commit (withdrawals, fences) waits for the next pass.
+/// commit (withdrawals, fences) waits for the next pass. The Station link
+/// the rig had (none, or its own link's) is put back after it, with what
+/// that link told (designs/offline-tasks.md §3.7).
 fn feed(rig: &mut LocalRig, log: &TestLog, records: &[&ControlRecord]) {
     use crate::runtime::delegated::station::{Call, LinkKind, Station};
     let gates = rig.bridge.start_view().gates.clone();
+    let before = rig.bridge.station.take();
     let mut station = Station::new();
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.to_string()));
     rig.bridge.station = Some(station);
@@ -49,7 +52,7 @@ fn feed(rig: &mut LocalRig, log: &TestLog, records: &[&ControlRecord]) {
         _ => None,
     };
     assert_eq!(cursor, Some(head), "the page applied");
-    rig.bridge.station = None;
+    rig.bridge.station = before;
     rig.bridge.start_view().gates = gates;
 }
 
@@ -2543,7 +2546,8 @@ fn a_revokes_fence_lost_to_a_crash_is_written_at_the_next_load() {
         passes(&mut rig, 2);
         assert_eq!(rig.bridge.host.control_gen(BOT), before + 1);
         // The Station's feed read again: the gate open (for the phone's
-        // later task).
+        // later task); its `heads` tell no native mailbox again.
+        no_native_mailbox(&mut rig);
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         ended_by_the_fence(&mut rig, &s, &busy, &v1, start).await;
         // Once: another start writes no fence more.

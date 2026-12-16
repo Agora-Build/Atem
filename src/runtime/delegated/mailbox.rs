@@ -77,6 +77,20 @@
 //!   (final readings item 6's proviso, #120 comment 7028723996), read from
 //!   the store's rows each time it is observed, so a restart, or a store
 //!   fault that keeps a row undecided, still holds them.
+//!
+//! **The native mailbox** (designs/offline-tasks.md §3.2, `host.native_mail`):
+//! a second client on the same Station link ([`MailboxClient::native`]),
+//! with its own sync, cursor, dones, resets, pacing, rewinds and refusals,
+//! every rule above as is, within rule 8's link budget, which the two
+//! share (the bridge's `mail_outgoing`, [`MailboxClient::take_outgoing_with`]:
+//! one sync live on the link, 4 dones each while both owe dones, all 8 for
+//! one owing alone). It reads the mailbox
+//! `heads.native_mailbox` announces, and its store is the native mailbox's
+//! tables (`mailbox_store`, [`MailboxKind::Native`]). Its gate part and its
+//! inbox's senders (natives' `device_id`s) are the gate's inputs for natives
+//! (§3.7); only natives are to wait for them, as only host senders wait for
+//! host senders'. Which client a Station's message is for is the Station
+//! link's routing (`station.rs`).
 use super::fetch::{HEADS_PACE_MS, REFUSAL_BACKOFF_MS, STALL_PAUSE_MS};
 use super::station::StationLink;
 use super::sync::{ALERT_EVERY_MS, HostIdentity, RETIRED_KEPT, SYNC_TIMEOUT_MS};
@@ -84,6 +98,7 @@ use atem_client::control::{MailboxHead, RelayError};
 use atem_client::host_mail::mailbox::{
     MailboxDone, MailboxDoneResult, MailboxMismatch, MailboxSync, MailboxSyncResult,
 };
+pub use atem_client::host_mail::reference::MailboxKind;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
@@ -115,15 +130,17 @@ pub struct Observed {
     /// (review finding 2, ruling R39): they hold the gate's mailbox part.
     pub waiting_for_room: u64,
     /// Room freed since: the store's cursor is to be rewound to just before
-    /// it (`mailbox_store::rewind_if_room`).
+    /// it (`mailbox_store::rewind_if_room_in`).
     pub rewind_due: bool,
     /// When every object left on the Station has expired (the Station drops
     /// them then): the rewind is due once `D` passes it, whatever the room.
     pub skip_expires: Option<u64>,
-    /// The senders (`host_id`) of those rows: each row holds its own
-    /// sender's task starts only, never the gate's mailbox part (final
-    /// readings item 6's proviso, #120 comment 7028723996; ruling R47 for a
-    /// stop admission holds for room).
+    /// The senders of those rows (host senders' `host_id`s; in the native
+    /// mailbox, natives' `device_id`s, the claimed devices of its waiting
+    /// objects too, final review M1): each row holds its own sender's
+    /// task starts only, never the gate's mailbox part (final readings item
+    /// 6's proviso, #120 comment 7028723996; ruling R47 for a stop
+    /// admission holds for room; designs/offline-tasks.md §3.7).
     pub undecided: std::collections::BTreeSet<String>,
 }
 
@@ -192,9 +209,14 @@ struct DoneAsk {
     sent_at: u64,
 }
 
-/// §11.4's refusal lines, for the mailbox's two calls (rule 8).
+/// §11.4's refusal lines, for the mailbox's two calls (rule 8), host
+/// senders' mailbox's and the native mailbox's.
 const REFUSED_SYNC: &str = "the Station refused this host's mailbox_sync (forbidden); retrying";
 const REFUSED_DONE: &str = "the Station refused this host's mailbox_done (forbidden); retrying";
+const REFUSED_NATIVE_SYNC: &str =
+    "the Station refused this host's mailbox_sync of its native mailbox (forbidden); retrying";
+const REFUSED_NATIVE_DONE: &str =
+    "the Station refused this host's mailbox_done of its native mailbox (forbidden); retrying";
 
 /// While more dones than this are owed, no page is asked (review O5): a
 /// Station that serves pages but never answers dones can't grow them
@@ -209,6 +231,9 @@ pub const MAX_LIVE_DONES: usize = 8;
 /// docs give the rules).
 #[derive(Debug, Default)]
 pub struct MailboxClient {
+    /// The native mailbox's client ([`MailboxClient::native`]); else host
+    /// senders'.
+    native: bool,
     link_gen: Option<u64>,
     socket: Option<u64>,
     /// The host's identity moved since the link's socket was authenticated:
@@ -295,6 +320,87 @@ pub(crate) fn fresh_request_id() -> String {
 }
 
 impl MailboxClient {
+    /// The client of the host's native mailbox (designs/offline-tasks.md
+    /// §3.2): the same rules, its own state; `MailboxClient::default()` is
+    /// host senders'.
+    pub fn native() -> MailboxClient {
+        MailboxClient {
+            native: true,
+            ..MailboxClient::default()
+        }
+    }
+
+    /// Which of the host's two mailboxes this client reads (tests).
+    #[cfg(test)]
+    pub fn kind(&self) -> MailboxKind {
+        if self.native {
+            MailboxKind::Native
+        } else {
+            MailboxKind::Host
+        }
+    }
+
+    /// Whether `request_id` is a sync this client asked: live, or retired
+    /// and still kept (the latest [`RETIRED_KEPT`]). The Station link's
+    /// routing of a page between the host's two mailboxes.
+    pub fn asked_sync(&self, request_id: &str) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|ask| ask.call.request_id == request_id)
+            || self.retired.iter().any(|id| id == request_id)
+    }
+
+    /// Whether `request_id` is a done this client sent: live, or retired
+    /// and still kept.
+    pub fn asked_done(&self, request_id: &str) -> bool {
+        self.dones.iter().any(|d| d.call.request_id == request_id)
+            || self.retired_dones.iter().any(|id| id == request_id)
+    }
+
+    /// Whether a sync of this client is live on the link (handed to it, not
+    /// yet answered, retired or timed out): a `mailbox_sync_refused` on
+    /// the link may answer it.
+    pub fn live_sync(&self) -> bool {
+        self.in_flight.as_ref().is_some_and(|ask| ask.sent)
+    }
+
+    /// Whether this client has a sync asked and not yet handed to the link
+    /// (waiting for the link's one live sync, `mail_outgoing`).
+    pub fn sync_waits(&self) -> bool {
+        self.in_flight.as_ref().is_some_and(|ask| !ask.sent)
+    }
+
+    /// Its dones live on the link now.
+    pub fn live_done_count(&self) -> usize {
+        self.dones.len()
+    }
+
+    /// Whether it has dones to send or answers to wait for: one live, or a
+    /// position its store owes (the link's dones are split between the
+    /// host's two mailboxes only while both have, `mail_outgoing`).
+    pub fn owes_dones(&self) -> bool {
+        !self.dones.is_empty() || self.observed.as_ref().is_some_and(|o| o.owed_count > 0)
+    }
+
+    /// Whether a done of this client is live on the link: a
+    /// `mailbox_done_refused` on the link may answer it.
+    pub fn live_dones(&self) -> bool {
+        !self.dones.is_empty()
+    }
+
+    /// Whether `mailbox_id` is this client's mailbox: the one announced on
+    /// this link generation, or the one its store read.
+    pub fn names(&self, mailbox_id: &str) -> bool {
+        self.announced
+            .as_ref()
+            .is_some_and(|a| a.mailbox_id == mailbox_id)
+            || self
+                .observed
+                .as_ref()
+                .and_then(|o| o.cursor.as_ref())
+                .is_some_and(|(id, _)| id == mailbox_id)
+    }
+
     /// The link as the Station link has it (`None`: down). A new generation
     /// starts afresh: every live call retired, nothing announced, no
     /// refusal's backoff or resynchronization (a page asked on it reads
@@ -362,7 +468,9 @@ impl MailboxClient {
     /// `heads` past its backoff asks then).
     pub fn tick(&mut self, now: u64) {
         self.now = now;
+        // A sync waiting for its turn on the link (unsent) isn't unanswered.
         if let Some(ask) = &self.in_flight
+            && ask.sent
             && now >= ask.sent_at.saturating_add(SYNC_TIMEOUT_MS)
         {
             self.timeouts += 1;
@@ -544,7 +652,12 @@ impl MailboxClient {
             return;
         }
         self.refusals += 1;
-        self.alert(Alert::SyncRefused, REFUSED_SYNC.into());
+        let text = if self.native {
+            REFUSED_NATIVE_SYNC
+        } else {
+            REFUSED_SYNC
+        };
+        self.alert(Alert::SyncRefused, text.into());
         self.retire_live();
         self.resync = Some(Resync::Refused);
         self.refused_at = Some(self.now);
@@ -581,7 +694,12 @@ impl MailboxClient {
     /// again on the next link generation.
     pub fn on_done_refused(&mut self) {
         self.refusals += 1;
-        self.alert(Alert::DoneRefused, REFUSED_DONE.into());
+        let text = if self.native {
+            REFUSED_NATIVE_DONE
+        } else {
+            REFUSED_DONE
+        };
+        self.alert(Alert::DoneRefused, text.into());
         self.dones_refused = true;
         // One while a suspension is in effect is the suspension's (the
         // suspended Station refuses the link's calls): its hold stays the
@@ -618,10 +736,23 @@ impl MailboxClient {
     /// and a done for each owed position not live (at most
     /// [`MAX_LIVE_DONES`] live), only in the mailbox this link generation's
     /// `heads` announced and the store has read (never to one being reset).
+    /// (Tests: the bridge shares the link's budget, `take_outgoing_with`.)
+    #[cfg(test)]
     pub fn take_outgoing(&mut self) -> Outgoing {
+        self.take_outgoing_with(true, MAX_LIVE_DONES)
+    }
+
+    /// [`MailboxClient::take_outgoing`] within a share of the link's rule 8
+    /// budget, which the host's two mailboxes share (the Station link,
+    /// `mail_outgoing`): its sync only when `sync_ok` (none of the other
+    /// mailbox is live: it waits, unsent, and its 35 s count from its
+    /// hand-off), at most `max_dones` dones live.
+    pub fn take_outgoing_with(&mut self, sync_ok: bool, max_dones: usize) -> Outgoing {
         let mut out = Outgoing::default();
-        if let Some(ask) = self.in_flight.as_mut().filter(|ask| !ask.sent) {
+        let now = self.now;
+        if let Some(ask) = self.in_flight.as_mut().filter(|ask| sync_ok && !ask.sent) {
             ask.sent = true;
+            ask.sent_at = now;
             out.sync.push(ask.call.clone());
         }
         if self.link_gen.is_none()
@@ -643,7 +774,7 @@ impl MailboxClient {
             return out;
         };
         for &position in &observed.owed {
-            if self.dones.len() >= MAX_LIVE_DONES {
+            if self.dones.len() >= max_dones.min(MAX_LIVE_DONES) {
                 break;
             }
             if self
@@ -686,6 +817,16 @@ impl MailboxClient {
         }
     }
 
+    /// Why the gate's part is closed while the store isn't loaded for the
+    /// host's identity ([`MailboxClient::closed`]).
+    pub const UNLOADED: &'static str = "the mailbox state isn't loaded";
+
+    /// Whether the store is loaded for the host's identity (its rows, and
+    /// so [`MailboxClient::undecided`], read).
+    pub fn loaded(&self) -> bool {
+        self.observed.is_some()
+    }
+
     /// The gate's mailbox part (design II.5; the module docs).
     pub fn open(&self) -> bool {
         self.closed().is_none()
@@ -704,7 +845,7 @@ impl MailboxClient {
             return Some("the Station suspended this host's service".into());
         }
         let Some(observed) = &self.observed else {
-            return Some("the mailbox state isn't loaded".into());
+            return Some(Self::UNLOADED.into());
         };
         match self.resync {
             Some(Resync::Refused) => {
@@ -719,7 +860,11 @@ impl MailboxClient {
             None => {}
         }
         let Some(announced) = &self.announced else {
-            return Some("the Station announced no mailbox for this host".into());
+            return Some(if self.native {
+                "the Station announced no native mailbox for this host".into()
+            } else {
+                "the Station announced no mailbox for this host".into()
+            });
         };
         if self.reset {
             return Some("the mailbox was reset; reading it again from position 0".into());
@@ -763,10 +908,18 @@ impl MailboxClient {
     /// store isn't loaded).
     pub fn holding(&self) -> Option<String> {
         let observed = self.observed.as_ref().filter(|o| o.inbox > 0)?;
+        // Their principals: `host:<host_id>`, or a native's
+        // `member:<device_id>`.
         let senders: Vec<String> = observed
             .undecided
             .iter()
-            .map(|host_id| format!("host:{host_id}"))
+            .map(|sender| {
+                if self.native {
+                    format!("member:{sender}")
+                } else {
+                    format!("host:{sender}")
+                }
+            })
             .collect();
         Some(format!(
             "{} mailbox object(s) wait for admission, holding the tasks of {} only",
@@ -791,8 +944,9 @@ impl MailboxClient {
         (self.alerts_in_run, self.last_alert.as_deref())
     }
 
-    /// The host's own mailbox as last announced.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The host's own mailbox as last announced on this link generation
+    /// (none: none announced, or not since the link's last change, an
+    /// identity change or a suspension).
     pub fn announced(&self) -> Option<&MailboxHead> {
         self.announced.as_ref()
     }
@@ -800,12 +954,14 @@ impl MailboxClient {
     /// For the state dump.
     pub fn dump(&self) -> Value {
         json!({
+            "kind": if self.native { "native" } else { "host" },
             "announced": self.announced.as_ref().map(|a| json!({"mailbox_id": a.mailbox_id, "head": a.head})),
             "cursor": self.observed.as_ref().and_then(|o| o.cursor.as_ref()).map(|(id, at)| json!({"mailbox_id": id, "cursor": at})),
             "inbox": self.observed.as_ref().map(|o| o.inbox),
             "undecided": self.observed.as_ref().map(|o| o.undecided.iter().collect::<Vec<_>>()),
             "holding": self.holding(),
             "in_flight": self.in_flight.as_ref().map(|a| json!({"request_id": a.call.request_id, "after": a.call.after})),
+            "sync_waits": self.sync_waits(),
             "open": self.open(),
             "closed": self.closed(),
             "reset": self.reset,
@@ -870,12 +1026,16 @@ impl MailboxClient {
         self.epoch += 1;
         self.resync = Some(Resync::Fault(code));
         self.stalled_at = Some(self.now);
-        self.alert(
-            Alert::Fault,
+        let text = if self.native {
+            format!(
+                "Station sent a native mailbox page it shouldn't ({code}); the native mailbox's gate part stays closed and the page is asked again"
+            )
+        } else {
             format!(
                 "Station sent a mailbox page it shouldn't ({code}); host senders' gate stays closed and the page is asked again"
-            ),
-        );
+            )
+        };
+        self.alert(Alert::Fault, text);
         PageCheck::Fault(code)
     }
 
@@ -925,7 +1085,12 @@ impl MailboxClient {
         if *id != announced.mailbox_id || announced.head < at.max(read_to) {
             if !self.reset {
                 eprintln!(
-                    "atem runtime: host senders' mailbox was reset; reading it again from position 0"
+                    "atem runtime: {} was reset; reading it again from position 0",
+                    if self.native {
+                        "the native mailbox"
+                    } else {
+                        "host senders' mailbox"
+                    }
                 );
             }
             self.reset = true;

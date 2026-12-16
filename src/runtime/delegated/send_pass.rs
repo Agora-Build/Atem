@@ -108,7 +108,7 @@ impl HostBridge {
             return Ok(None);
         }
         self.mail_observe();
-        if self.mail_store().is_none() || self.work.mail_prepared.as_ref() != Some(&host) {
+        if self.mail_store().is_none() || self.work.mail.prepared.as_ref() != Some(&host) {
             bail!(
                 "host senders' outbox unavailable (the control feeds aren't loaded); see `atem status`"
             );
@@ -214,7 +214,7 @@ impl HostBridge {
     /// off, or while it isn't this identity's.
     pub(super) fn outbox_store(&self) -> Option<&Store> {
         let (store, identity) = self.mail_store()?;
-        (self.work.mail_prepared.as_ref() == Some(&identity.host)).then_some(store)
+        (self.work.mail.prepared.as_ref() == Some(&identity.host)).then_some(store)
     }
 
     /// The pass's tick: a put unanswered for 35 s retired; rows past their

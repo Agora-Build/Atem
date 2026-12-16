@@ -150,6 +150,61 @@ fn a_routine_rotation_keeps_the_old_key_for_mail_in_flight_for_24_hours() {
     });
 }
 
+/// designs/offline-tasks.md §3.1 (§8 row 4): the key's machinery runs with
+/// `host.native_mail`, which `host.delegated` brings as `[delegated]` alone
+/// does, without `host.senders`: the list opened under it gets the commit
+/// watch, which stamps a rotation's application with the start view's `D`
+/// before the list is written, and the key pass promotes the new key and
+/// erases the old one once its window ends on `D`. With neither
+/// (`-host.native_mail`) the pass does nothing.
+#[test]
+fn the_key_follows_the_list_with_native_mail_alone() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let delegated = HostFeatures::parse("host.delegated").unwrap();
+        assert!(!delegated.senders && delegated.host_key());
+        let mut s = host_senders_host_with(&mut rig, root, &os, delegated);
+        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
+            .paths
+            .pairing;
+        crate::session_protocol::r9::host_enc::ensure(&pairing, &rig.bridge.dir, 1);
+        let old = mb_enc_pub(&pairing);
+        let entry = mb_enc_entry(&s, &old, false);
+        sign_and_carry(&mut rig, &mut s, entry);
+        rig.bridge.pairing = Some(pairing);
+        rig.bridge.take_reading();
+        let d0 = rig.bridge.start_view().now_d_ms.unwrap();
+        let new = hk_new_key(&rig);
+        let entry = mb_enc_entry(&s, &new, false);
+        sign_and_carry(&mut rig, &mut s, entry);
+        let stamp = hk_file(&rig)["applied"].clone();
+        assert_eq!(stamp["d_ms"], d0, "stamped at the commit: {stamp}");
+        assert_eq!(stamp["seq"], s.log.log.head().seq);
+        rig.bridge.host_key_pass();
+        let file = hk_file(&rig);
+        assert_eq!(
+            file["current"]["pub"],
+            json!(atem_client::encoding::b64u(new.as_bytes()))
+        );
+        assert_eq!(
+            file["previous"]["pub"],
+            json!(atem_client::encoding::b64u(old.as_bytes()))
+        );
+        // The window ends on `D`: with neither feature, the pass does
+        // nothing; with native mail, the old secret is erased.
+        rig.bridge.start_view().now_d_ms =
+            Some(d0 + crate::session_protocol::r9::host_enc::RETAIN_MS);
+        rig.bridge.features = HostFeatures::parse("host.delegated,-host.native_mail").unwrap();
+        rig.bridge.work.host_key_checked = None;
+        rig.bridge.host_key_pass();
+        assert!(hk_file(&rig).get("previous").is_some(), "nothing ran");
+        rig.bridge.features = delegated;
+        rig.bridge.host_key_pass();
+        assert!(hk_file(&rig).get("previous").is_none());
+    });
+}
+
 /// `retire_previous` (a suspected compromise): the old secret is erased
 /// when the entry is applied, before any mail is opened under the new
 /// state; mail in flight to the old key is refused, the new key's opens.

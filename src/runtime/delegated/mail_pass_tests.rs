@@ -22,10 +22,34 @@ struct MbHost {
 }
 
 fn mb_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
+    // Host senders' mailbox alone: the runtime's features as its Station
+    // link reads them (the native mailbox off, designs/offline-tasks.md
+    // §3.7: with it on, natives' gate would wait for a native mailbox this
+    // link never reads).
+    mb_host_with(
+        rig,
+        root,
+        os,
+        "host.delegated,host.senders,-host.native_mail",
+        (true, false),
+    )
+}
+
+/// [`mb_host`] running `features` (the debug hook's value), its Station
+/// link reading host senders' mailbox and the native mailbox as
+/// `(senders, native_mail)` say.
+fn mb_host_with(
+    rig: &mut LocalRig,
+    root: &Path,
+    os: &ManualOs,
+    features: &str,
+    (senders, native_mail): (bool, bool),
+) -> MbHost {
     use crate::runtime::delegated::station::{LinkKind, Station};
     use crate::session_protocol::membership::r9log::secret;
     use atem_client::KeyProvider;
-    let mut s = host_senders_host(rig, root, os);
+    let features = HostFeatures::parse(features).unwrap();
+    let mut s = host_senders_host_with(rig, root, os, features);
     let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
         .paths
         .pairing;
@@ -57,8 +81,19 @@ fn mb_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
     rig.bridge.pairing = Some(pairing);
     // `D` and the clock as a pass reads them (the manual OS's).
     rig.bridge.take_reading();
-    let mut station = Station::with_senders(true);
+    let mut station = Station::with_features(senders, native_mail);
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
+    // A link whose route proved itself and announced what the host runs
+    // (designs/offline-tasks.md §3.7: a native mailbox's `heads` tell only
+    // after an announcement).
+    station.on_route(crate::session_protocol::r9::route::RouteContact {
+        station_seen: true,
+        proofs: 1,
+        retirements: 1,
+        announced: 1,
+        announced_proof: 1,
+        announced_retirements: 1,
+    });
     rig.bridge.station = Some(station);
     rig.bridge.station_identity();
     let mut sender = atem_client::SoftwareKeys::new();
@@ -129,7 +164,7 @@ fn mb_receive(rig: &mut LocalRig, text: &str) {
         .unwrap()
         .receive(text, applied, None);
     match inbound {
-        Inbound::Mailbox(message) => rig.bridge.mail_inbound(message),
+        Inbound::Mailbox(to, message) => rig.bridge.mail_inbound(to, message),
         Inbound::Heads(..) => rig.bridge.mail_step(),
         other => panic!("not a mailbox message: {other:?}"),
     }
@@ -298,7 +333,7 @@ fn a_mailbox_page_commits_before_its_done_goes() {
         let head = rig.bridge.membership.as_ref().unwrap().head();
         let cancel = mb_cancel(&rig, &host, "host-b", &host.sender, head);
         mb_receive(&mut rig, &mb_page(&syncs[0], 1, &[cancel]));
-        assert_eq!(rig.bridge.work.mail_crash_probe, [(vec![1], vec![])]);
+        assert_eq!(rig.bridge.work.mail.crash_probe, [(vec![1], vec![])]);
         let observed = mb_store(&rig);
         assert_eq!(
             (observed.cursor, observed.inbox),
@@ -600,7 +635,7 @@ fn without_host_senders_no_mailbox_table_is_made() {
         let os = ManualOs::at(host_now().wall_ms);
         let _s = host_senders_host(&mut rig, root, &os);
         rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        let mut station = Station::new();
+        let mut station = Station::with_features(false, true);
         station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
         rig.bridge.station = Some(station);
         let membership = rig.bridge.membership.as_ref().unwrap().head();
@@ -632,7 +667,13 @@ fn without_host_senders_no_mailbox_table_is_made() {
         rig.bridge.mail_step();
         rig.bridge.mail_tick(1_000_000);
         assert!(rig.bridge.mail_outgoing().is_empty());
-        assert!(rig.bridge.mail_status().is_none());
+        // No host senders' part: their mailbox doesn't run. The native
+        // mailbox (`host.delegated` brings native mail) isn't known on the
+        // link yet: closed, saying why (designs/offline-tasks.md §3.7).
+        assert_eq!(
+            rig.bridge.mail_status().as_deref(),
+            Some("the native mailbox not checked (waiting for the Station's heads)")
+        );
         assert!(!crate::runtime::delegated::mailbox_store::made_in(
             rig.bridge.work.store.as_ref().unwrap()
         ));
@@ -770,14 +811,14 @@ fn nothing_is_pruned_while_a_clock_anchor_is_pending() {
         clock_tick(&mut rig);
         assert!(rig.bridge.work.clock.as_ref().unwrap().anchored());
         rig.bridge.start_view().now_d_ms = Some(host_now().wall_ms + 3 * 24 * HOUR);
-        rig.bridge.work.mail_pruned_at = None;
+        rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
         assert_eq!(claims(&rig), 1, "held under the anchor");
         // The OS syncs at that reading: the anchor goes; pruning runs.
         os.0.lock().unwrap().synced = crate::runtime::host_clock::os::Synced::Yes;
         clock_tick(&mut rig);
         assert!(!rig.bridge.work.clock.as_ref().unwrap().anchored());
-        rig.bridge.work.mail_pruned_at = None;
+        rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
         assert_eq!(claims(&rig), 0);
     });

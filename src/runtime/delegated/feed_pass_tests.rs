@@ -35,6 +35,10 @@ fn fed_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> Senders {
     let mut station = Station::new();
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.to_string()));
     rig.bridge.station = Some(station);
+    // Its Station link reads no native mailbox (`Station::new`), and the
+    // bridge runs none (designs/offline-tasks.md §3.2: the native
+    // mailbox's own tests are `mail_pass_tests.rs`'s).
+    rig.bridge.features.native_mail = false;
     rig.bridge.ensure_feeds();
     rig.bridge.sync_list_view();
     // What a pass does first: the sync sees the link, the time, the feeds.
@@ -610,7 +614,7 @@ fn the_reset_mark_is_no_table_with_the_hook_off() {
             client: &rig.app.astation_client,
             sessions: &mut rig.sessions,
         };
-        rig.bridge.station_pass(vec![page], &mut cx);
+        rig.bridge.station_pass(vec![(page, None)], &mut cx);
         assert!(rig.bridge.station.is_none());
         assert_eq!(rig.bridge.feeds_status(), None);
         let store = rig.bridge.work.store.as_ref().expect("hosting on");
@@ -717,7 +721,8 @@ fn a_page_handled_after_the_deadline_is_taken_before_the_tick() {
             client: &rig.app.astation_client,
             sessions: &mut rig.sessions,
         };
-        rig.bridge.station_pass_at(vec![page], late, &mut cx);
+        rig.bridge
+            .station_pass_at(vec![(page, None)], late, &mut cx);
         let feed = &rig.bridge.station.as_ref().unwrap().feed;
         assert_eq!(feed.dump()["timeouts"], 0, "{}", feed.dump());
         assert_eq!(feed.dump()["pages"], 1, "{}", feed.dump());
@@ -769,6 +774,7 @@ fn station_pass(rig: &mut LocalRig, ms: u64, messages: Vec<String>) {
         client: &rig.app.astation_client,
         sessions: &mut rig.sessions,
     };
+    let messages = messages.into_iter().map(|text| (text, None)).collect();
     rig.bridge.station_pass_at(messages, now, &mut cx);
 }
 

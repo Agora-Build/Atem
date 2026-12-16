@@ -813,7 +813,7 @@ impl App {
         // credentials, encryption, mark tasks, r8 session messages).
         if self.astation_routed && !self.astation_connected {
             match message {
-                AstationMessage::Relay(text) => self.relay_message(text),
+                AstationMessage::Relay(text, stamp) => self.relay_message(text, stamp),
                 AstationMessage::RelayTooLarge(bytes) => self.relay_dropped(bytes),
                 AstationMessage::HostRouteRefused(code) => {
                     self.drop_astation_link(format!("The relay refused this host's route ({code}); reconnecting"));
@@ -915,8 +915,8 @@ impl App {
             AstationMessage::SessionWire(text) => {
                 self.session_wire(text);
             }
-            AstationMessage::Relay(text) => {
-                self.relay_message(text);
+            AstationMessage::Relay(text, stamp) => {
+                self.relay_message(text, stamp);
             }
             AstationMessage::LocalRoute(text, read_at) => {
                 self.local_route_message(&text, read_at);

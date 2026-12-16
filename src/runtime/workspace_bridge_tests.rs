@@ -223,7 +223,11 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
         let ws = handed[0].workspace.clone();
         assert_eq!(ws.dir, root.join("proj-a"));
         assert_eq!(
-            (ws.root.as_str(), ws.path.as_str(), ws.project.as_deref().unwrap()),
+            (
+                ws.root.as_str(),
+                ws.path.as_str(),
+                ws.project.as_deref().unwrap()
+            ),
             (root.to_str().unwrap(), "proj-a", "local:proj-a")
         );
         assert!(!ws.no_repo_config, "an existing directory: its own config");
@@ -889,7 +893,10 @@ fn ws_a_launch_waits_while_its_workspaces_project_is_read() {
             "{answer:?}"
         );
         let launched = rig.bridge.take_remote_launches();
-        assert_eq!(launched[0].workspace.project.as_deref(), Some("local:proj-r"));
+        assert_eq!(
+            launched[0].workspace.project.as_deref(),
+            Some("local:proj-r")
+        );
 
         // A local send whose launch waits for its workspace's project.
         std::fs::create_dir_all(root.join("launch-q")).unwrap();
@@ -1522,7 +1529,8 @@ fn ws_a_pinned_list_keeps_its_keys_past_the_bound() {
     for name in &names {
         kept.listed(&mut projects, name);
     }
-    let held = |projects: &ProjectScopes, n: &String| projects.key_of(&task_project_key(n)).is_some();
+    let held =
+        |projects: &ProjectScopes, n: &String| projects.key_of(&task_project_key(n)).is_some();
     assert!(names.iter().all(|n| held(&projects, n)), "all kept hashed");
     // Unpinned, the next listing brings it back to the bound.
     kept.pin_lists(Vec::new());
@@ -1899,6 +1907,7 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
             device_list_seq: 1,
             projects_matched: vec![],
             host: None,
+            mailbox: None,
         };
         record.delegated = Some(admission(serde_json::Value::Null));
         assert_ne!(blocker(&mut rig, &record), unavailable);
@@ -2123,6 +2132,20 @@ async fn ws_created(rig: &mut LocalRig, id: &str) {
         .await;
 }
 
+/// The fake agent's arguments, once its `argv` file holds them whole: it
+/// is created before it is written, so its existence alone can be read
+/// empty on a slow runner.
+async fn fake_argv(rig: &mut LocalRig, path: &std::path::Path) -> Vec<String> {
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+    };
+    let wait = path.to_path_buf();
+    rig.until(move |_| read(&wait).is_some()).await;
+    read(path).unwrap()
+}
+
 /// Launch `id`'s record.
 fn ws_record(rig: &LocalRig, id: &str) -> Option<LaunchRecord> {
     rig.bridge.work.store.as_ref().unwrap().launch(id).unwrap()
@@ -2294,10 +2317,7 @@ fn ws_a_create_of_a_repo_launches_in_its_worktree_when_ready() {
         let handed = rig.bridge.take_remote_launches();
         assert_eq!(handed.len(), 1);
         let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
-        let argv = root.join(format!("fake-{sid}/argv"));
-        rig.until(|_| argv.exists()).await;
-        let argv: Vec<String> =
-            serde_json::from_str(&std::fs::read_to_string(&argv).unwrap()).unwrap();
+        let argv = fake_argv(&mut rig, &root.join(format!("fake-{sid}/argv"))).await;
         let at = argv.iter().position(|a| a == "--setting-sources").unwrap();
         assert_eq!(
             argv[at..at + 3],
@@ -2308,10 +2328,12 @@ fn ws_a_create_of_a_repo_launches_in_its_worktree_when_ready() {
         let (_, _) = ws_launch_as(&mut rig, None, ws_at(root, "own"));
         let handed = rig.bridge.take_remote_launches();
         let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
-        let argv = root.join(format!("fake-{sid}/argv"));
-        rig.until(|_| argv.exists()).await;
-        let argv = std::fs::read_to_string(&argv).unwrap();
-        assert!(!argv.contains("--setting-sources") && !argv.contains("--strict-mcp-config"));
+        let argv = fake_argv(&mut rig, &root.join(format!("fake-{sid}/argv"))).await;
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a == "--setting-sources" || a == "--strict-mcp-config")
+        );
     });
 }
 

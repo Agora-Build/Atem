@@ -495,6 +495,24 @@ impl Rig {
         self.station.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// As a real Station does, the Station serves the host's local link
+    /// once the host proved on it which host it is, through Astation's
+    /// proxy, and announced what it runs: its `heads` then carry the host's
+    /// native mailbox, which natives' gate reads (designs/offline-tasks.md
+    /// §3.7: a native's task never starts while the host can't tell whether
+    /// one is announced). For the tests whose native member's tasks start
+    /// at the Station's gate.
+    fn prove_local(&self) {
+        let atem_id = support::station::atem_id(&self.sandbox.config());
+        self.station()
+            .require_proof(support::astation::ASTATION, &atem_id);
+        support::station::serve_until_verified(
+            &self.station,
+            self.link(),
+            &[support::station::HOST_NATIVE_MAIL],
+        );
+    }
+
     /// The Station answers what the host asked so far, then announces its
     /// heads on the host's link now.
     fn announce(&self) {
@@ -1373,7 +1391,10 @@ fn the_hosts_station_calls_match_the_goldens() {
 /// Station). A native member's task (the phone, its own channel gone)
 /// waits for the host's own Station's gate; a service's for the gate of
 /// its current coverage's origin, closed again when no `heads` came for 60
-/// seconds and opened by the next one. `atem status` says why.
+/// seconds and opened by the next one. `atem status` says why. The host
+/// proved itself on the link and read its native mailbox first (the
+/// Station's first `heads` carry it): natives' gate needs it
+/// (designs/offline-tasks.md §3.7), even behind a caught-up channel.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1381,6 +1402,27 @@ fn the_hosts_station_calls_match_the_goldens() {
 )]
 fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     let rig = Rig::full(Via::Local);
+    rig.prove_local();
+    // Proved, no `heads` yet: the feed part and the native mailbox's part
+    // (designs/offline-tasks.md §3.7) wait for them, as `atem status` says.
+    let line = rig.status_feeds(&format!("{GATE_CLOSED} (waiting for the Station's heads)"));
+    assert!(
+        line.contains("the native mailbox not checked (waiting for the Station's heads)"),
+        "{line}"
+    );
+    // The Station's first `heads`: the host reads its native mailbox (the
+    // Station answering) and the feed (empty) from its start, the sync
+    // held unanswered: the gate stays closed.
+    let held = {
+        let mut station = rig.station();
+        station.on_link(rig.link());
+        station.heads_now();
+        station.hold_call(rig.link())
+    };
+    assert_eq!(sync_of(&held), rig.sync(0));
+    rig.serve_until("the native mailbox read", |rig| {
+        rig.dump()["station"]["native_part"] == "open"
+    });
     let mut r = Router::on(&rig.astation, rig.link());
     // Services wait for the host's first complete read of its Station's
     // feed (ruling T35d, B). The phone, a native member whose channel
@@ -1408,16 +1450,6 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     });
     complete_turn(&rig, &busy["task_id"]);
     wait_stored(&rig, &native["task_id"], "blocked", GATE_CLOSED);
-    rig.status_feeds(&format!("{GATE_CLOSED} (waiting for the Station's heads)"));
-
-    // The Station's heads: the host reads the feed (empty) from its start.
-    let held = {
-        let mut station = rig.station();
-        station.on_link(rig.link());
-        station.heads_now();
-        station.hold_call(rig.link())
-    };
-    assert_eq!(sync_of(&held), rig.sync(0));
     // Asked and not answered: still closed.
     rig.two_passes();
     assert!(!rig.gate_open(), "{}", rig.dump()["station"]);
@@ -3310,6 +3342,7 @@ fn resume_host_work(rig: &Rig) {
 )]
 fn revoke_without_interrupt_lets_the_running_turn_finish() {
     let rig = Rig::full(Via::Local);
+    rig.prove_local();
     let link = rig.link();
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
@@ -3628,6 +3661,7 @@ fn revoke_while_offline_then_reconnect_never_starts() {
 )]
 fn kill_during_the_sync_and_repeat() {
     let mut rig = Rig::full(Via::Local);
+    rig.prove_local();
     let principal = format!("service:{SVC}");
     let (launch, running, v1, queued, covered, at, revoke) = {
         let mut r = Router::on(&rig.astation, rig.link());

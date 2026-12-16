@@ -1822,21 +1822,27 @@ The delegated host-work design ([../delegated-host-work.md](../delegated-host-wo
 agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
 hosts while the sender is offline, and host-to-host senders. Its wire adds
 three features, defined in `atem_client::session::host_work`
-(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), and a fourth
-listed wherever `host.delegated` is (`INTERRUPT_ROLLBACK_FEATURE`):
+(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), and two more
+listed beside `host.delegated` (`INTERRUPT_ROLLBACK_FEATURE`, and
+`NATIVE_MAIL_FEATURE` in the on mode, designs/offline-tasks.md §3.1):
 
 | Feature | Ops |
 |---|---|
 | `host.delegated` | `work_interrupt`, `work_resolve` (§11.2) |
 | `host.interrupt_rollback` | `work_interrupt`'s optional `rollback` (§11.2, "`rollback`"; **owner decision 2026-12-15, for Astation's agreement**): listed wherever `host.delegated` is |
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
-| `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
+| `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"; served with `host.native_mail` too); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
+| `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. Only the welcome needs hosting on: the start decides the feature, so the announcement and the key run whenever the start turned it on, paused included, as `host.senders`'s do. **Built (§8 rows 4 to 8):** the welcome, the announcement and the key; the native mailbox read on the receiving host (§11.5, "The native mailbox on the receiving host"), its admission ("Admission of natives' objects") and natives' gate ("Natives' gate"; §11.6's `waiting for the Station's mailbox`); the binary tests (`tests/native_mail_binary.rs`) |
 
 In an ordinary build, `[host_senders].enabled = true` activates
 `host.senders` and `host.delegated` at startup, and `[delegated].enabled =
-true` activates `host.delegated` alone (the owner's decision of
-2026-12-13): no `host.senders`, no `host_features` announcement and no
-mailbox (§11.5), `host_senders_status` `disabled`. `[host_senders]`
+true` activates `host.delegated` without host senders (the owner's
+decision of 2026-12-13): no `host.senders`, no host senders' mailbox
+(§11.5), `host_senders_status` `disabled`. Either brings `host.native_mail`
+(designs/offline-tasks.md §3.1; no setting of its own): the
+`host_features` announcement then lists `host.native_mail` (with
+`host.senders` when that runs), and the host encryption key's machinery
+runs. `[host_senders]`
 implies `[delegated]`: an explicit `[delegated].enabled = false` beside it
 doesn't load. A runtime decides at each start which of three modes it
 runs, and `runtime.log` names it and why (`delegated host work: on`,
@@ -1945,19 +1951,28 @@ test hook can also enable delegated features: an `atem runtime` started with
 `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
 environment (no client passes `ATEM_TEST_*` to a runtime it starts) lists
 them in its `welcome` and serves their ops. The hook also accepts
-`host.senders` with `host.delegated`. With host senders enabled, the host
-lists it with hosting on, holds its host encryption key
+`host.senders` with `host.delegated`. Its `host.delegated` brings
+`host.native_mail`, as every opt-in does, and `-host.native_mail` beside it
+turns `host.native_mail` off, for tests of the behaviour before it (a
+debug-only form: a release build never reads the hook). With host senders
+enabled, the host lists it with hosting on, holds its host encryption key
 (design II.4.1) and answers `host_enc_key_get` and `host_enc_key_new`
 (session-v1 R9.14 item 8; the routine rotation, §11.5) and
-`control_records` (§11.1 "Carriage", as built). A host refuses
+`control_records` (§11.1 "Carriage", as built); with `host.native_mail`
+alone it holds the key and answers the two key ops, never
+`control_records`. A host refuses
 each op of a feature it doesn't list as it refuses any such op: a session op
 (`control_records`, `host_enc_key_get`, `host_enc_key_new`) is `unsupported_version` with no
 effect (session-v1 R9.8; **Atem's choice of code, agreed with Astation (2026-11-11, #120
-comment 6810116314)**), and a host-work request (`work_interrupt`, `work_resolve`,
+comment 6810116314)**; the two key ops on a host that lists neither
+`host.senders` nor `host.native_mail`, the detail naming `host.senders` as
+before), and a host-work request (`work_interrupt`, `work_resolve`,
 `alert_list`) is `busy` (§7, §11.2, §11.3). Clients check
 `welcome.features` first; the client core
-refuses to send `control_records`, `host_enc_key_get` or `host_enc_key_new`
-to a host that doesn't list `host.senders` (`host feature not available`). The lifecycle
+refuses to send `control_records` to a host that doesn't list
+`host.senders`, and `host_enc_key_get` or `host_enc_key_new` to one that
+lists neither `host.senders` nor `host.native_mail`
+(`session::r9::host_enc_key_allowed`; `host feature not available`). The lifecycle
 these ops serve (§11.6) and session-v1's side of it (R9.14) also govern the
 receiving host's authority and the device list's effects on their tasks
 (§11.6 "Host senders on the receiving host"), and the envelopes, the
@@ -5736,7 +5751,9 @@ record's `retired`, below): a retired key never waits.
 
 **The routine rotation of a host's key** (agreed with Astation on
 2026-11-23, #120 comment 7089435308, on Atem's proposal in #120 comment
-7086542274; **built behind the debug-only hook's `host.senders`**:
+7086542274; **built behind the debug-only hook's `host.senders`**, and
+run by every host running `host.senders` or `host.native_mail`
+(designs/offline-tasks.md §3.1, §8 row 4: `[delegated]` alone included):
 `session_protocol/r9/host_enc.rs`, `runtime/delegated/host_key_pass.rs`;
 session-v1 R9.14 item 8). Readings of Atem's where the agreement is silent
 are marked **Atem's reading**, with Astation's answer where it gave one.
@@ -6094,7 +6111,9 @@ choice, a Station that answers otherwise doesn't match the vectors):
 **On the receiving host** (built with `host.senders`, the release opt-in or
 the debug hook's, which needs `host.delegated`; `runtime/delegated/mailbox.rs`,
 `mailbox_store.rs`, `mail_pass.rs`; with it off a host reads its link
-exactly as without this section):
+exactly as without this section, unless it runs `host.native_mail`, whose
+native mailbox is read the same way: "The native mailbox on the receiving
+host" below):
 
 - its Station link reads `heads` with its mailbox head (rule 6), keeps 512
   KiB for the mailbox messages it tells by their top-level `type` and `op`
@@ -6730,7 +6749,7 @@ bound of rule 9.
 | `mailbox_done` | host → Station | `request_id`, `mailbox_id`, `position`: the host is through with the object at that position |
 | `mailbox_done_result` | Station → host | `request_id`, `mailbox_id` and `position` (the call's, echoed) |
 | `mailbox_sync_refused`, `mailbox_done_refused` | Station → host | `code`, exactly `forbidden`, as §11.4's refusals |
-| `host_features` | host → Station | `features`: the names this connection supports (rule 6; only `host.senders` is defined), unsigned, on a connection whose latest route proof verified |
+| `host_features` | host → Station | `features`: the names this connection supports (rule 6; `host.senders` and `host.native_mail` are defined, both in one message when both run), unsigned, on a connection whose latest route proof verified |
 | `heads` (§11.4) | Station → host | gains `mailbox: {mailbox_id, head}`: the calling host's own mailbox, on a connection that announced `host.senders` (rule 6) |
 
 ```json
@@ -6905,7 +6924,8 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    `features` (in any order; the shared builder emits them sorted), `v` 1,
    at most 1,024 bytes as received, `features` at most 8 distinct names,
    each 1 to 64 bytes of `[a-z0-9._-]`; names the reader doesn't define are
-   ignored (a newer host may list more), and only `host.senders` is defined.
+   ignored (a newer host may list more), and `host.senders` and
+   `host.native_mail` (§11.5, "Native envelopes") are defined.
    It is unsigned and grants nothing: the route proof already authenticated
    the connection. **A verified proof on the same socket is required**: the
    host sends it once after each `host_route_ok` its route counts for its
@@ -6918,7 +6938,11 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    counts. The announcement is not authorization: mailbox calls still need
    independent authorization against the current route and device list, at
    every call and at reply delivery. The host sends the announcement when
-   `host.senders` is enabled in the runtime's startup settings.
+   `host.senders` or `host.native_mail` runs, as the runtime's start
+   decided them: one message listing each that runs (`HostFeatures::
+   announced`; `host.native_mail` alone with `[delegated]` alone, both
+   with `[host_senders]`), on the same rules (designs/offline-tasks.md
+   §2.4, §8 row 4).
 7. **Resets** (design II.4.3; as §11.4's "Resets"). An announced
    `mailbox_id` other than the one the host read, or a head below the
    host's cursor (in a `heads` or a page), is a reset: the host marks it
@@ -6935,7 +6959,11 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    call: a retry and a call on a new link generation get new ids. The
    Station answers every call within 30 seconds, as it answers §11.4's, or
    fences the link.
-   - **Sync.** One `mailbox_sync` is live per link generation. A page
+   - **Sync.** One `mailbox_sync` is live per link generation (on a host
+     reading both its mailboxes, host senders' and its native one, one
+     across both: the link's limit, shared; Atem's reading, for
+     Astation's agreement, "The native mailbox on the receiving host"). A
+     page
      applies only as the answer to the live call: the same `request_id`,
      `mailbox_id` and `after`, on the link generation, account and genesis
      captured with the call. A page of a retired call (one unanswered for
@@ -6945,7 +6973,8 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
      with the live id that doesn't answer the live call, is a Station fault
      (§11.4's hourly alert; the gate stays closed).
    - **Puts and dones.** At most 8 puts and 8 dones are live per link
-     generation, each with its own id. `mailbox_stored` and
+     generation, each with its own id (the dones across both of a host's
+     mailboxes, as above). `mailbox_stored` and
      `mailbox_put_refused` apply only to a live put with that `request_id`
      and `id`, and `mailbox_done_result` only to a live done with that
      `request_id`, `mailbox_id` and `position`; an answer to a retired call
@@ -7294,7 +7323,7 @@ Astation requires, so a build without it couldn't pair.
   reason. A ceremony over a device list still pinned (only when the
   verification state was lost while the list stayed, as a re-verify on the
   live link) replaces the live generation's record too; with `host.senders`
-  on, a reconcile at the old generation can rebuild it until the pin adds the
+  or `host.native_mail` on, a reconcile at the old generation can rebuild it until the pin adds the
   revealed id again, within the accepted residual for a record of another
   generation. The private key stays in memory until the pin.
 - **At the pin** the key is kept as the `current` key of
@@ -7359,8 +7388,14 @@ vectors `fixtures/r9-vectors-native-envelope.json`, run by
 2, "The native mailbox" below); and the phone's builders in the bindings
 (§8 row 3: `native_mail_seal_task`, `native_mail_seal_stop`,
 `SigningPurpose::NativeMail`; atem-client-bindings.md, "A phone's native
-mail"). Not built yet: the host's native mailbox, admission and gate
-(offline-tasks.md §8 rows 4 to 8).
+mail"). Built since (§8 rows 4 to 7): the host's feature, its native
+mailbox read ("The native mailbox on the receiving host" below), the
+admission of what it opens ("Admission of natives' objects" below) and
+natives' gate ("Natives' gate" below; §11.6's `waiting for the
+Station's mailbox`), and the binary tests (§8 row 8,
+`tests/native_mail_binary.rs`: the real runtime, the fake Station's
+native mailbox taking a phone's puts by `native_put_check`, and a phone
+that seals with the shared core).
 
 ```json
 {"body":{"type":"atem-native-envelope","v":1,"account_id":"acct-test-1","genesis_hash":"<hex>",
@@ -7523,7 +7558,10 @@ mail"). Not built yet: the host's native mailbox, admission and gate
   same message); read where accepted (`Accept::native_mailbox`), refused
   by every other reader as `mailbox` is (host senders' `decode_with`
   never reads it: a `heads` carrying one is `unknown_field` there, never
-  read and dropped). One `mailbox_id` named for both mailboxes is
+  read and dropped). A host running `host.native_mail` announces it
+  (§8 row 4) and its Station link reads such a `heads` as `heads`
+  (`ToHost::decode_mailboxes`), the native head for the native mailbox's
+  client (below, §8 row 5). One `mailbox_id` named for both mailboxes is
   `malformed`. `mailbox_sync` and `mailbox_done` name either of the
   receiving host's own two mailboxes by `mailbox_id`, from its own link
   only.
@@ -7573,6 +7611,457 @@ them open; each is in the shared core and its vectors; items 2, 5, 6 and
    escalation (vectors: `wait_ended`).
 7. **A cancelled `recovery_add` is final:** `sender_not_active` at any
    head, never pending.
+
+#### The native mailbox on the receiving host (offline-tasks.md §3.2; built, §8 row 5)
+
+A host running `host.native_mail` reads its native mailbox on its own
+Station link, as it reads host senders' mailbox, with the mailbox calls'
+rules (above) as they are:
+
+- **A second client** (`MailboxClient::native`, `runtime/delegated/
+  mailbox.rs`): its own `mailbox_sync` (a fresh `request_id` each),
+  cursor and owed dones, within the link's rule 8 budget (below), resets (another
+  `mailbox_id`, or a head below the furthest position read), pacing, 35 s
+  retirement, rewinds and refusals. It reads the mailbox
+  `heads.native_mailbox` names, so only after the host announced
+  `host.native_mail` on that socket; its calls name that `mailbox_id`. An
+  identity change on the live link or a suspension retires its calls as
+  host senders' are retired.
+- **Rule 8's limits are the link's, shared by the host's two mailboxes**
+  (**Atem's reading, for Astation's agreement**; `mail_outgoing`): one
+  `mailbox_sync` live on the link at a time across both, and at most 8
+  `mailbox_done` live across both (4 each while both owe dones; a mailbox
+  owing alone may use all 8, as host senders' do on a Station with no
+  native mailbox). A mailbox's
+  sync waits, unsent (its 35 s count from its hand-off), while the
+  other's is live; when both wait, the one that didn't send the last goes
+  first, so the two alternate and neither starves. The two pace each
+  other: a Station that leaves one mailbox's syncs unanswered delays the
+  other's reads by up to 35 s a turn (and keeps the native part closed
+  longer), a Station fault under rule 8 (every call answered within 30
+  seconds, or the link fenced). That keeps within rule
+  8 whichever way a Station counts it, per link (its text) or per
+  mailbox; a Station counting per mailbox loses only some speed. It also
+  makes every refusal of a live sync answer one mailbox's call; a late
+  refusal, with no sync live, still goes to both (the routing below). (The first build read rule 8 per mailbox, two live
+  syncs and 16 dones per link; changed at the final review, I3.)
+- **Routing on the one link** (`station.rs`, `MailTo`), with both
+  mailboxes running: a page goes to the client that asked its
+  `request_id` (live, or retired and still kept), else to the client whose
+  mailbox its `mailbox_id` names, where it is a fault; a page naming
+  neither, or one the reader refused whose ids can't be read, is a fault
+  for both. A done's answer goes to the client that sent its
+  `request_id`. **Refusals (Atem's reading, for Astation's agreement):** `mailbox_sync_refused`
+  and `mailbox_done_refused` name a call kind, never a request or a
+  mailbox (rule 8), yet one can be a single mailbox's (rules 1 and 7: a
+  call naming that mailbox's `mailbox_id` from before its reset). A
+  refusal answers a call sent on the link, so it goes to the client whose
+  call of that kind is live on this link generation (handed to the link,
+  unanswered); to both when both have one (whose it answers can't be
+  told: both fail closed); and to both when neither has one (it answers
+  no live call: fail closed). The residual: when both have a live call of
+  its kind, a refusal meant for one holds the other too (a done refusal
+  holds its dones for the link generation, a sync refusal closes its part
+  until a page asked after the 30 s backoff reads).
+  **Atem's proposal, for Astation's agreement:** both refusals echo the
+  refused call's `mailbox_id` (its caller's own id, which reveals nothing,
+  as a put's refusal echoes its put, rule 3), so a host routes each to its
+  own mailbox and no refusal crosses over.
+- **Its tables** (`runtime/host-work.sqlite`, made only with
+  `host.native_mail`): host senders' mailbox's shape under a
+  `native_mailbox_` prefix, each row's sender a native's `device_id`: the
+  cursor bound to the host identity, the dones owed, the claims
+  `(device_id, id)` with their `sealed_hash`, the inbox, the refusals with
+  their evidence (16 MiB of bytes, 1,024 unauthenticated rows), and the
+  waiting objects. No results table: natives get none by mail.
+- **Each page in one `BEGIN IMMEDIATE` transaction**, only from the
+  store's own cursor: each object's `open_native_envelope` verdict, with
+  this host's identity and keys (the receiver's view host senders' mail is
+  opened with, `host_enc::recipient_at`), its committed device list and
+  the delegated clock's `D`; an opened `task`, `cancel`, `interrupt` or
+  `complete` is an inbox row (its plaintext, the body's `expires_at` and
+  `signed_at_head.seq`) with its claim; a refusal after the copy proved
+  the phone's is claimed and recorded with its sender and id, and when it
+  carries `NativeClosed` it is also an inbox row of kind `closed`
+  (`{task_id, workflow_id, expires_at, reason}`), for admission's closed
+  record (offline-tasks.md §3.4); a refusal before it is evidence only;
+  a waiting object is held once (64 per claimed device, 256 in all; an
+  overflow marked done with no verdict). The same `sealed_hash` again is
+  a duplicate with the first verdict, another sealed part `id_reused`
+  evidence. Nothing is reported to anyone. Then the dones owed and the
+  cursor; the dones go only after the commit. **Atem's readings, for
+  Astation's agreement:** bytes
+  that read as one of a host's own objects (a Station that misroutes) are
+  refused `wrong_kind` under their `object_hash`, other unreadable bytes
+  `malformed` under the SHA-256 of the bytes as fetched; a copy a day past
+  its expiry is done as expired, evidence only, as for host senders.
+- **Back-pressure and bounded storage**, as host senders': the inbox holds
+  32 per sending native and 128 in all; an object that doesn't fit is left
+  on the Station (no row, no claim, no done), charged to its sender's
+  quota, and read again once room frees (an inbox row gone) or every such
+  object expired; claims and evidence are pruned 24 h after their object's
+  expiry.
+- **Natives' gate** reads the native mailbox's part and the natives
+  whose own inbox rows wait for admission ("Natives' gate" below).
+- **A re-verify or a new host identity** moves the host-work store aside
+  with the native mailbox's rows: an object committed and not yet
+  admitted, and a done still owed, go with it (offline-tasks.md §5).
+- **Mailbox messages** keep their 512 KiB bound and reach the Station link
+  whenever a mailbox of the host's own runs (host senders' or the native
+  one), so a native page over 256 KiB is never dropped on a host running
+  `host.native_mail` alone.
+- `atem status`'s `Control feeds:` line has the native mailbox's part
+  whenever it holds natives' tasks, and once one is announced: `the native
+  mailbox read to its head`, `the native mailbox not checked (<why>)`
+  (not read to its head, or not known on the live link: `this host's
+  identity changed`, `the Station suspended this host's service`,
+  `waiting for the Station's heads`, ...), its inbox rows waiting (with
+  none announced: `the native mailbox not announced; N mailbox object(s)
+  wait for admission, holding the tasks of member:<id> only`), its
+  faults' and refusals' count and the latest, as host senders'
+  mailbox's. With nothing to wait for and no row, none. A debug build's crash point
+  `crash_after_native_mailbox_commit` kills the runtime after a page's
+  commit, before its dones, and `crash_after_native_admission_commit`
+  after an inbox row's admission and removal committed, before what
+  follows the commit (a stop's Esc or withdrawal).
+
+#### Natives' gate (offline-tasks.md §3.7; built, §8 row 7)
+
+With `host.native_mail`, a native's starts (every task of its, the
+channel-sent ones included: a stop waiting in the native mailbox may be
+for any of them) need, beside its gate as before (the host's own
+Station's gate, its feed and device-list parts, or its own caught-up
+channel), the **native mailbox's part**: the native mailbox read to its
+announced head, no refusal, fault or reset waiting, nothing left on the
+Station for want of room (the client's own part, as host senders'
+mailbox's); and **none of its own inbox rows** waiting for admission,
+and none of its own waiting objects (signed beyond this host's head, or
+for a key this host made: a stop of a queued task may wait there, and
+re-judging it may lag the list, after a failed re-judge or with no
+receiver to judge with; final review M1; Atem's reading, for Astation's
+agreement), read from the committed rows: another native's rows never
+hold it, and a device this host's list holds had its copy verified
+before it waited.
+Host senders' and services' gates are unchanged: they never wait for the
+native mailbox. (`runtime/delegated/gate.rs`, `start.rs`; the bridge's
+`native_mail_gate`, published to the start view after every Station
+step, mailbox step and admission.)
+
+- **None announced.** With no native mailbox to wait for, the part is
+  open and the caught-up channel still opens a native's gate alone (VII.A
+  test 20). That is only:
+  - (a) no Station on the link: no Astation link at all (no Station link,
+    and the channel layer down too, so no channel can be caught up), or
+    Astation's local link on whose socket no Station has shown itself
+    (no challenge or verdict read, one the strict reader refuses
+    included, no route proof sent, no `host_features` announcement, no
+    Station message read) 35 s after that link generation began
+    (`NO_STATION_SIGN_MS`, the local route proof's own bound for a
+    verdict that never came; on the monotonic clock alone, so the grace
+    never ends while the host sleeps): a host reached only on the local
+    network;
+  - (b) the live link's `heads`, read after this host's `host_features`
+    announcement on that socket, carrying no `native_mailbox`, that
+    announcement newer than every proof and retirement on the socket (and
+    the native mailbox counts as announced only from a `heads` carrying it
+    read since that announcement)
+    (`Station::native_known`; the link's client keeps, per socket, the
+    proofs sent and each announcement handed to the socket, never one
+    whose send failed, with the proofs sent when it was: `RouteContact`).
+- **Not known yet counts as closed** (**Atem's reading, for Astation's
+  agreement**; fail closed):
+  - Astation authenticating the link again over its open socket (no
+    Station link while the channel layer, and its channels, stay up:
+    R9.7a item 6 as amended);
+  - a fresh local link (a connect, or Astation authenticating it again)
+    with no sign of a Station on its socket, for its first 35 s;
+  - before the first `heads` on a link generation;
+  - no `heads` for 60 s on the live link (the feed part's own rule, which
+    a native's caught-up channel would otherwise bypass);
+  - after an identity change on the live link (§11.4);
+  - while a suspension holds (III.5: a relay or routed socket's until a
+    new socket, Astation's local link's until its feed is read again);
+  - `heads` with no announcement of this host's on the socket;
+  - a retirement read on the socket after its latest announcement: a
+    Station challenge, answered or not (too early, ignored, another
+    room's or identity's, or one the reader refuses), a proof (a fresh
+    challenge's, or a re-authentication's), or the open-link
+    `service_suspended` of Astation's local link (which stays): rule 6
+    retires the announcement, so the `heads` after it lack the native
+    mailbox whatever the Station holds. Until this host's next
+    announcement there, nothing told before counts, a native mailbox
+    announced and read before included; a verdict that comes late or
+    never, so no announcement follows, keeps it so. Each is counted in
+    the route's cell in the order the host read it with its
+    announcements (the App counts a suspension notice as it reads it),
+    so the Station link never reads an older count;
+  - a `heads` read before this host's latest announcement on the socket,
+    or while the one before was retired, however late the broker judges
+    it: each Station message carries the route counts on its socket when
+    the link read it (its stamp: the relay link's reader stamps it as it
+    reads it, in order with the route events it counts; the App stamps
+    Astation's local link's as it reads them, in order with the
+    challenges, verdicts and notices of the same drain), and a `heads`
+    tells of the native mailbox only when stamped at the socket's current
+    announcement, not retired. A phone's stop stored while a fresh proof
+    is verified gives such a store `heads` without the native mailbox; it
+    may reach the broker in the same pass as the proof's ok, the next
+    announcement and the Station's association `heads`, and still counts
+    as before the announcement (the re-review's F4);
+  - the first `heads` after this host's announcement on the socket, and
+    the first after one that dropped a native mailbox the `heads` carried
+    (below);
+  - the native mailbox's state not loaded for this identity (its rows
+    can't be read), and, while `host.native_mail` runs, before the
+    bridge's first link sync (the part is never "off" then).
+- **Atem's readings, for Astation's agreement:**
+  - The first `heads` read after an announcement doesn't tell (the Station
+    may have sent it before reading the announcement); the second does,
+    or one carrying host senders' `mailbox` (both names go in one
+    announcement, so the Station took it). On a Station that doesn't know
+    `host.native_mail`, natives' starts so wait up to its next `heads`
+    (its 30 s) after each new announcement.
+  - A `heads` that drops a native mailbox the `heads` carried, with no
+    proof or retirement since this host's latest announcement (the
+    Station's own drop), is read as after an announcement: not known at
+    the drop, none at the next `heads` without it (rule (b)), so a Station
+    that stops announcing it never holds natives for good. One after a
+    proof or a retirement is the retirement's (above): not known until the
+    next announcement.
+  - A fresh local link with no sign of a Station waits 35 s before it
+    counts as having none, so a LAN-only native's starts wait up to 35 s
+    after each (re)connect or re-authentication. **Atem's proposal, for
+    Astation's agreement:** on a
+    local link Astation forwards its Station's challenge, or a notice that
+    it has no Station, before it routes any channel `open` to the host:
+    the host could then read a channel before any such sign as not known,
+    and nothing would wait.
+  - Residual: a second `heads` also sent after this host handed its
+    announcement to the socket but before the Station read it (an object
+    stored while the announcement is in transit: one way, not a proof's
+    verification). A `heads` sent before the announcement, or while the
+    one before was retired, never counts after it, whenever the broker
+    judges it (the stamps, above).
+- **The wait's detail** (offline-tasks.md §3.7; Astation's ask, #120
+  7689760742, item 8): a native's task held only by the native mailbox's
+  part, or by its own inbox row, its Station's gate or caught-up channel
+  open, is `blocked`, `waiting for the Station's mailbox` (§11.6's Details
+  table, a contract text; vectors `requests-v1.json`'s `wait_details`).
+  With the Station's part closed too and no caught-up channel, it keeps
+  `revocations not yet checked`, as host senders' tasks do for their
+  mailbox part. It waits as that one does: it doesn't hold the session,
+  and a withdrawal for it at `executing` counts toward the attempt limit.
+  **Atem's reading, for Astation's agreement:** a native whose caught-up
+  channel stands in for its Station's gate, the native mailbox's part
+  closed, is held only by the part (`waiting for the Station's mailbox`),
+  pinned by `wait_details`' case `native_behind_its_caught_up_channel`.
+- **Launches.** **Atem's reading, for Astation's agreement:** a native's
+  `host_launch` at the spawn boundary doesn't wait for the native
+  mailbox's part or its own inbox rows: no native mailbox object names a
+  launch (offline-tasks.md §1.5), and §3.7's reason is a stop of one of
+  its tasks.
+
+#### Admission of natives' objects (offline-tasks.md §3.3 to §3.5; built, §8 row 6)
+
+A host running `host.native_mail` admits what its native mailbox opened
+(`runtime/delegated/admit_native.rs`), as host senders' admission does
+theirs:
+
+- **When.** While hosting runs, gate open or not (an inbox row holds its
+  own sender's starts, so admission never waits for the gate): on the pass
+  after a page's commit or a re-judging decided an object, else on host
+  work's 100 ms cadence; while hosting is paused the rows wait. Each inbox
+  row is decided in its own `BEGIN IMMEDIATE` transaction with its
+  removal, at most 128 a pass, so no crash comes between a row's admission
+  and its removal. A row that can't be decided (a fault, not a verdict)
+  stays and is tried again; one still failing after 8 tries in a row and a
+  minute on the monotonic clock is settled: a refusal row `busy`, removed,
+  a runtime.log line. A fault inside the rules admission reuses is no
+  verdict either: a store that can't be read, a caller rule not decidable
+  yet, a device list not serving, an `interrupt`'s rollback task to a
+  session whose launch project isn't read yet (after a restart); only a
+  verdict refuses or settles a row. A held stop (below) is decided again
+  only when something it waits on changed (an early stop taken or pruned,
+  a task stored) or every 10 s, never with a write transaction while it
+  still finds no room.
+- **A `task`**, in `work_enqueue`'s order, on the committed device list
+  and the delegated clock's `D`:
+  1. **Duplicate:** a record of its `task_id` with the same principal and
+     digest (`work_enqueue`'s, over `host`, `route_id`, `route_revision`,
+     `task`) is nothing more, whichever transport came first; another is
+     `request_id_reused`: a refusal row (the native mailbox's, under the
+     object's `object_hash`, reported to no one) and a runtime.log line,
+     no record.
+  2. **The sender's standing** (`native_standing`: `control` at the
+     committed head and at every head since `signed_at_head.seq`): else a
+     refusal row with its reason (`no_control`, `control_lapsed`, …), no
+     record. Before any record (security review M1).
+  3. **The deadline** (the envelope's `expires_at`) past on `D`, not
+     judged under a clock anchor: a closed record, `expired`, `expired
+     before the host took it`.
+  4. **The route:** `direct` (a native holding `control`) or a configured
+     route whose principals name it, at the revision named, by the
+     channel's own consent check: else closed, `not admitted: route
+     changed`, the route recorded as named.
+  5. **The target:** a session registered at the task's `process_gen`,
+     `running`, its launch project known, matching the route (the
+     channel's own match): else closed, `not admitted: target session
+     ended`; its project still being read, the row waits (nothing
+     written, nothing counted). **Atem's reading, for Astation's
+     agreement:** a running session the route doesn't reach is `not
+     admitted: target session ended` too, the text §3.3 step 5 gives its
+     whole step (with `direct` it can't arise).
+  6. **Capacity:** the 64 or 256 unresolved outcomes, `not admitted: too
+     many unresolved outcomes`; then the 256 unfinished tasks or the
+     store's open records, `not admitted: the host is at capacity`.
+  7. **The record:** a delegated task, `queued`, its admission record
+     `Admission::for_native` (what the native's channel's `work_enqueue`
+     would freeze: `member:<id>`, its `auth_key`'s digest, every op, no
+     scope or expiry, the committed head's `seq`) with the object it came
+     in (`mailbox: {object_id, signed_seq}`, for logs); its early stops
+     taken in the same transaction.
+
+  A closed record is a delegated task settled at once (`failed` or
+  `expired`, §11.6's details), its deadline the envelope's, so its
+  sender's `work_query` finds it; it takes no queue slot. **Atem's
+  reading, for Astation's agreement:** it is stored whatever the open
+  records' capacity (each one a claimed object of a native holding
+  `control`, bounded by the native mailbox, and closed as any settled
+  record a day past its deadline), since §3.4 never drops a task the host
+  took. A refused task's `closed` row becomes `not admitted: <reason>`
+  (`invalid_task`, `attachments_not_allowed`) after the same dedup and
+  standing; with no task to digest, its digest is of what the row holds
+  (its ids, the envelope's `expires_at` and the reason), so the same
+  refusal again is a duplicate and a channel's task of that id
+  `request_id_reused`. Its record keeps only the task's ids and the
+  envelope's deadline: its target is this host's triple with an empty
+  `session_id` and `process_gen` (code walking records' targets checks
+  for that), no prompt, no context, no route or profile. **Atem's
+  reading, for Astation's agreement:** it is `not admitted: <reason>`
+  whatever its deadline (the task was never admissible), never `expired
+  before the host took it`.
+- **Stops**, each the sender's own delegated task's, after its standing
+  (else a refusal row), an `outcome_unknown` task reconciled from its
+  receipt first, as the channel's ops reconcile one (one rule for host
+  senders' and natives' admission, `mailbox_cancel`, `mailbox_complete`):
+  a `cancel` by `work_cancel`'s delegated rule (`queued` or `blocked`
+  becomes `cancelled before submission`; an attempt that hasn't started
+  gets the durable cancel mark, `cancel_id`, and its withdrawal once the
+  row commits, so the task settles `cancelled`; one that started runs); a
+  `complete` by `work_complete`'s (a task awaiting its result completes
+  with the snapshot; a completed one with another result is
+  `request_id_reused`); an `interrupt` by `work_interrupt`'s own checks
+  and effects (§11.2), `rollback` included (**Atem's reading, for
+  Astation's agreement: a mailbox `interrupt` with `rollback` does what
+  #265's channel `work_interrupt` with `rollback` does**): the rollback
+  task (the native's, through `direct`, with the stop's provenance, and
+  any early stop its native kept for its id taken as it is stored: a
+  `cancel(R)` read before `interrupt(T, R)` cancels R; final review I1)
+  and its durable stop intent are stored with the row's removal, and the
+  Esc of a turn shown running goes once that commits. While the rollback
+  task's session's launch project isn't read yet (after a restart) the
+  row waits, uncounted, as a task's does at step 5, so it is never
+  settled for it before its own expiry (settled, it would lose the
+  stop's Esc too; final review M3); a rollback part refused
+  (`forbidden`, `request_id_reused`, a full queue, too many unresolved
+  outcomes) refuses the whole stop, a refusal row. An `interrupt` of a
+  task that ended, without `rollback`, does nothing. A plain `interrupt`
+  of a turn not shown running yet (its prompt not taken) is never lost:
+  the same durable stop intent (#265's) is stored with the row's removal,
+  which settles the row; it writes one Esc when the turn shows (one per
+  attempt and turn) and ends with the attempt if the turn never shows
+  (**Atem's reading, for Astation's agreement**: a mailbox object can't
+  be asked again, so it doesn't answer `not running` as a channel's
+  `work_interrupt` does).
+  **Atem's reading, for Astation's agreement: a plain `interrupt` of a
+  turn shown running is at most once, across a crash only.** Its Esc goes
+  after the row's commit, so a crash between the two loses it (as a
+  channel request lost in flight is), and nothing writes it twice: a
+  second Esc to the same turn could read as Claude Code's rewind (Esc
+  Esc). The reports of earlier Escs are read before the row is decided,
+  and while the session journal is halted a plain `interrupt` of a
+  running turn waits in the inbox, uncounted (its Esc can't go, and
+  nothing durable would carry it); with `rollback`, the durable stop
+  intent carries the Esc instead. Only a restart ends a halt. While the
+  start's reconciliation still matches a turn to its adopted worker's
+  chat (session-v1 R9.14 item 6), a plain `interrupt` of it waits too,
+  uncounted, as an interrupt intent does: a mailbox object can't be asked
+  again, unlike a channel request, which `work_interrupt` answers `not
+  running` then (**Atem's reading, for Astation's agreement**; bounded by
+  the reconciliation's own deadline). Then the Esc goes when that turn was rebound, still running
+  (its worker adopted); a turn that ended or an agent gone
+  (`outcome_unknown`) gets nothing, and the row goes. So it never
+  outlives the reconciliation. A stop of another
+  principal's task, or of a v1 task, changes nothing: an `interrupt` by
+  mail reaches only its sender's own tasks, never another's as a native
+  holding `control` may over a channel (offline-tasks.md §3.5, "Each names
+  the sender's own task"; **Atem's reading, for Astation's agreement**). A
+  stop's answer goes nowhere:
+  the task's own state says what it did.
+- **Early stops:** a stop whose task isn't here yet is kept
+  (`native_stops`, made with the native mailbox's tables: its kind,
+  expiry and signed head, never its plaintext, which applying it doesn't
+  read), bound to its sender, until its object's expiry (pruned with the mailbox's minute
+  prune, never under a clock anchor), at most 32 per native (a 33rd stays
+  in the inbox, held, holding its sender's starts). The task's admission
+  takes them in its own transaction, and so does a channel `work_enqueue`
+  of that `task_id` by the same native (offline-tasks.md §3.5, item 7's
+  reading), and the storing of a rollback task of that id, on either
+  transport (final review I1): a `cancel` still in effect cancels the
+  task. **Atem's
+  readings, for Astation's agreement:** an early stop applies only while
+  its sender's standing holds at the head it signed at and before its
+  expiry on `D` (as a host sender's early stop is bound to its generation
+  and epoch); an early `interrupt` or `complete` finds a task just
+  admitted neither running nor awaiting its result, so it is taken and
+  changes nothing; a channel `work_enqueue` finding early stops it can't
+  judge (no committed list) is `busy`.
+- **Across transports** (offline-tasks.md §1.6, §3.8): a channel
+  `work_enqueue` and the mailbox copy of the same task are one task;
+  whichever comes second is a duplicate (the channel answers the task's
+  status). The same holds for the stops, which find the state the first
+  left. A request naming an older `host` is `stale_target`, before any
+  other check.
+
+#### Proposals and questions for Astation (offline tasks, the host's side; rows 4 to 8)
+
+Besides the readings marked above, each **for Astation's agreement**:
+
+1. **Mailbox refusals echo the call's `mailbox_id`** ("The native
+   mailbox on the receiving host", Atem's proposal): then no refusal
+   crosses from one of a host's mailboxes to the other (with rule 8's
+   budget shared, a sync refusal already answers one call; a done refusal
+   can still answer either).
+2. **Owed dones at a re-verify** (offline-tasks.md §5, Atem's note): a
+   done the host still owed at a re-verify goes with its store, so the
+   Station never sees that object picked up and the re-seal rule could run
+   it twice. Which does Astation prefer: (a) the host drains its owed
+   dones, for a bounded time, before the rerun's rebind (it touches the
+   operations path), or (b) a Station-side allowance under rule 1: a
+   re-verified host may send dones for its previous generation's
+   mailbox?
+3. **The phone sends `cancel`, never `interrupt`, for a task it hasn't
+   seen start** (offline-tasks.md §3.5, task-delete.md): an early
+   `interrupt` finds a task just admitted not running and changes
+   nothing, so the task would run; an early `interrupt` with `rollback`
+   gets no rollback either. Please confirm.
+4. **A whole refusal of an `interrupt` with `rollback`** (its rollback
+   part refused: `forbidden`, `request_id_reused`, a full queue, too many
+   unresolved outcomes) writes no Esc, and by mail the phone never learns
+   of it: on its next channel it reads the task's state (`work_query`)
+   and sends the stop alone if it still wants it.
+5. **A mailbox stop waits while hosting is paused** (offline-tasks.md
+   §3.3: the rows wait), though its channel twin, `work_interrupt`, is
+   served then (§11.2): should a plain mailbox `interrupt` (stops only
+   take work away) be decided while hosting is paused? A question for
+   Astation and the owner.
+6. **`heads` at once after a `host_features` announcement, or the
+   announced features echoed in `heads`** ("Natives' gate"): either
+   removes natives' wait for a second `heads` (up to the Station's 30 s)
+   after each new announcement.
+7. **On a local link, the Station's challenge or a "no Station" notice
+   before any channel `open`** ("Natives' gate", Atem's proposal): it
+   removes a LAN-only native's 35 s wait after each (re)connect.
 
 #### Readings waiting for Astation
 
@@ -7689,7 +8178,9 @@ host-work transaction (design I.4.3):
    its principals. `direct` (§4) always does while its sender is a native
    member (`member:`).
 5. The revocation gate for the sender's feed is open (for a host sender,
-   the mailbox gate too).
+   the mailbox gate too; for a native with `host.native_mail`, the native
+   mailbox's part and none of its own inbox rows waiting, §11.5,
+   "Natives' gate").
 6. The session is live, with chat, `ready`, no draft, no lease held, no
    approval open, and its attachments verified. It is one the route
    reaches: its process generation, the route's profile's provider, a
@@ -7705,9 +8196,10 @@ The sender's channel and online status are not conditions.
   receipt's `rejected` (`withdrawn by the host`), and the task takes the
   event's state: `cancelled`, `failed`, or `blocked` for a hold.
 - **Waiting doesn't hold the session.** A task `blocked` for `paused`,
-  `revocations not yet checked` or `device list update pending` doesn't
-  hold its session's queue, so later tasks of other senders, local ones
-  included, may pass it. One sender's tasks keep their order.
+  `revocations not yet checked`, `waiting for the Station's mailbox` or
+  `device list update pending` doesn't hold its session's queue, so later
+  tasks of other senders, local ones included, may pass it. One sender's
+  tasks keep their order.
 - **Deferred entries.** While the host's last carriage or relay fetch
   stopped at a deferred device-list entry, every unstarted delegated
   remote task waits (`blocked`, `device list update pending`), for at
@@ -8023,6 +8515,7 @@ exact.
 |---|---|---|
 | `blocked` | `paused` | the sender is held (a `hold` record) |
 | `blocked` | `revocations not yet checked` | the revocation gate (or, for a host sender, the mailbox gate) is closed |
+| `blocked` | `waiting for the Station's mailbox` | (offline-tasks.md §3.7; asked by Astation, #120 7689760742, item 8) a native's task held only by the native mailbox's part of its gate: the part closed (the native mailbox not read to its announced head, a refusal, fault or reset waiting, an object left on the Station for want of room, or whether one is announced not known on the live Station link), or its own inbox row waiting for admission, while its Station's gate or its own caught-up channel is open; with that closed too, `revocations not yet checked`. A contract text: clients may match it, and a change needs a new feature name. It waits as `revocations not yet checked` does: it doesn't hold the session, and a withdrawal for it counts toward the attempt limit |
 | `blocked` | `device list update pending` | the last carriage or fetch stopped at a deferred entry |
 | `blocked` | `waiting for unlock` | a locked cred agent leaves the project scope pending |
 | `blocked` | `journal halted; restart Atem` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) the session journal halted with the device list usable (no fault): the task waits until the restart; session-v1 §I's own text |
@@ -8033,7 +8526,9 @@ exact.
 | `failed` | `sender's authority changed` | a frozen, faulted or held device list |
 | `failed` | `too many attempts` | 8 attempts |
 | `failed` | `expired before the spawn` | a launch still waiting at the spawn boundary at its expiry |
+| `failed` | `not admitted: route changed`, `not admitted: target session ended`, `not admitted: too many unresolved outcomes`, `not admitted: the host is at capacity`, `not admitted: attachments_not_allowed`, `not admitted: invalid_task` | a closed record (offline-tasks.md §3.4, agreed with Astation, #120 7689760742, item 6): a native's task the host took from its native mailbox and couldn't admit, at admission's step 4 (the route), 5 (the target session), 6 (the unresolved outcomes, then the other limits), or refused by the native mailbox for what it says after its copy proved its sender's (`not admitted: <reason>`, the reasons that carry `NativeClosed`); its deadline the envelope's |
 | `expired` | `interrupted at deadline` | a running turn interrupted at the task's deadline: a task (`work_enqueue`) expires with it (designs/task-results.md §1.4); a message's or a host sender's task is `awaiting_result` with it, then `expired` as today |
+| `expired` | `expired before the host took it` | a closed record (offline-tasks.md §3.4): a native's task from its native mailbox whose deadline (its envelope's `expires_at`) passed on `D` before admission took it |
 | `outcome_unknown` | `deadline passed; outcome unknown` | its deadline passed unresolved |
 | `outcome_unknown` | `agent exited`, `outcome could not be established`, `write interrupted` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) why, as its attempt's receipt says (session-v1 R9.14 item 6; design I.6.3: "the task follows"): its agent exited; no turn state proves its turn ran or is current (a restart's reconciliation); a write failed after it may have reached the agent. The reason the owner's alert names (§11.3) |
 | (a `work_interrupt` result) | `not running` | the task's turn isn't the session's current turn (§11.2) |

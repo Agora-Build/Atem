@@ -118,7 +118,12 @@ These two features' results are host-work results too:
 Listed by a host that opted in (`[host_senders] enabled = true`; or a debug
 host with its debug-only hook): `host.senders`'s two session ops,
 `control_records` and `host_enc_key_get`, go through `send_json` the same way
-(session-v1 R9.8, R9.14). The core refuses them without the feature, reads them
+(session-v1 R9.8, R9.14). `host_enc_key_get` (and `host_enc_key_new`,
+below) also goes to a host listing `host.native_mail`, which brings the
+host encryption key (designs/offline-tasks.md §3.1: `[delegated] enabled =
+true` alone lists it); `control_records` only to one listing
+`host.senders`. The core refuses them without the feature (the key ops
+without either, `session::r9::host_enc_key_allowed`), reads them
 as the host does and tracks each request, and their answers arrive as
 `ClientEvent::Family` with `op` `control_records_result` or `host_enc_key`. A
 `host_enc_key` answer is taken only from the channel's host at its trust
@@ -1239,8 +1244,8 @@ object, a fresh `request_id` each put), `relay_decode_to_host_with`
 (`heads` with the host's own mailbox, `RelayAccept{mailbox: true}`, and
 its native mailbox, `RelayAccept{native_mailbox: true}`, defaulting to
 false: designs/offline-tasks.md §2.4) and `relay_host_features` /
-`relay_decode_host_features` (a host's announcement of `host.senders` on
-its connection): host-work-v1 §11.5's mailbox calls and rule 6's `heads`.
+`relay_decode_host_features` (a host's announcement of `host.senders` and
+`host.native_mail` on its connection, one message): host-work-v1 §11.5's mailbox calls and rule 6's `heads`.
 `relay_mailbox_decode_to_station` reads a native member's put too, as
 `RelayMailboxToStation::NativeMailboxPut{request_id, object_json,
 object_hash, body}`, `body` a `NativeBodyData` (the native's `device_id`
