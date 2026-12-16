@@ -99,14 +99,20 @@ pub(crate) fn session_family(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 fn is_relay_message(text: &str) -> bool {
     let features = crate::runtime::test_hooks::host_features();
-    is_relay_message_with(text, features.controls, features.mailboxes())
+    is_relay_message_with(
+        text,
+        features.controls || features.custody,
+        features.mailboxes(),
+        features.custody,
+    )
 }
 
-/// Classify relay messages using this link's control-feed setting
-/// (`station_messages`: the runtime's `HostFeatures::controls`) and
-/// whether a mailbox of the runtime's own runs (`mailboxes`:
-/// `HostFeatures::mailboxes`).
-fn is_relay_message_with(text: &str, station_messages: bool, mailboxes: bool) -> bool {
+/// Classify relay messages using this link's Station setting
+/// (`station_messages`: the runtime's `HostFeatures::controls`, or unlock
+/// custody's plumbing, which runs a Station link too), whether a mailbox of
+/// the runtime's own runs (`mailboxes`: `HostFeatures::mailboxes`), and
+/// whether custody's does (`custody`: `HostFeatures::custody`, #234).
+fn is_relay_message_with(text: &str, station_messages: bool, mailboxes: bool, custody: bool) -> bool {
     #[derive(Deserialize)]
     struct Peek {
         #[serde(rename = "type")]
@@ -128,6 +134,8 @@ fn is_relay_message_with(text: &str, station_messages: bool, mailboxes: bool) ->
                     crate::session_protocol::r9::is_station_message(op)
                         || (mailboxes
                             && crate::session_protocol::r9::is_mailbox_message_to_host(op))
+                        || (custody
+                            && crate::session_protocol::r9::is_custody_message_to_host(op))
                 })
         }
     }
@@ -727,10 +735,14 @@ pub struct AstationClient {
     /// `host.senders` or `host.native_mail`): a mailbox message keeps its
     /// own bound (host-work-v1 §11.5 rule 9; designs/offline-tasks.md §2.4).
     mailbox_bound: bool,
-    /// The runtime's control feeds (`HostFeatures::controls`): a Station's
-    /// message to this host that the peek can't read still reaches the
-    /// Station link (`is_relay_message_with`).
+    /// The runtime's control feeds (`HostFeatures::controls`), or unlock
+    /// custody's plumbing (`HostFeatures::custody`, which runs a Station
+    /// link too): a Station's message to this host that the peek can't read
+    /// still reaches the Station link (`is_relay_message_with`).
     station_messages: bool,
+    /// Unlock custody's plumbing (`HostFeatures::custody`, #234): a
+    /// custody answer the peek can't read reaches the Station link too.
+    custody_messages: bool,
 }
 
 /// A relay link's connect the Station refused with `service_suspended`
@@ -899,6 +911,7 @@ impl AstationClient {
             announce: Vec::new(),
             mailbox_bound: false,
             station_messages: false,
+            custody_messages: false,
         }
     }
 
@@ -908,7 +921,8 @@ impl AstationClient {
     ) -> Self {
         self.announce = features.announced();
         self.mailbox_bound = features.mailboxes();
-        self.station_messages = features.controls;
+        self.station_messages = features.controls || features.custody;
+        self.custody_messages = features.custody;
         self
     }
 
@@ -1020,6 +1034,22 @@ impl AstationClient {
     /// once a list is pinned, #234: `App::route_reconnect_due`).
     pub(crate) fn local_route_missing(&self) -> bool {
         matches!(self.via, Some(LinkVia::Local)) && self.local_route.is_none()
+    }
+
+    /// A local link whose route has never proved on its socket (and isn't
+    /// retired): the Station's challenge came while the host couldn't
+    /// answer it (its list held or frozen, not pinned yet), and the proxy
+    /// sends no fresh one unprompted. Unlock custody's plumbing reconnects
+    /// it once the host can answer again (`App::route_reconnect_due`; row
+    /// 7's review, M5).
+    pub(crate) fn local_route_unproved(&self) -> bool {
+        matches!(self.via, Some(LinkVia::Local))
+            && self.local_route.as_ref().is_some_and(|route| {
+                !route.retired()
+                    && !route
+                        .proved_flag()
+                        .load(std::sync::atomic::Ordering::SeqCst)
+            })
     }
 
     /// The local route answers nothing more on this socket (retired, or a
@@ -1642,6 +1672,7 @@ impl AstationClient {
         let announce = self.announce.clone();
         let mailbox_bound = self.mailbox_bound;
         let station_messages = self.station_messages;
+        let custody_messages = self.custody_messages;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
         // The peer's close code, once the reader read its close frame.
@@ -1720,7 +1751,7 @@ impl AstationClient {
                             // mailbox message keeps 512 KiB (host-work-v1
                             // §11.5 rule 9).
                             None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
-                                && is_relay_message_with(&text, station_messages, mailbox_bound)
+                                && is_relay_message_with(&text, station_messages, mailbox_bound, custody_messages)
                                 && text.len() > crate::app::hosted::relay_bound_with(&text, mailbox_bound) => {
                                 Some(AstationMessage::RelayTooLarge(text.len()))
                             }
@@ -1782,7 +1813,7 @@ impl AstationClient {
                             // socket's own queue before anything the App
                             // sends once it hears of the verdict (#120
                             // 7428460136).
-                            None if is_relay_message_with(&text, station_messages, mailbox_bound) => match route.as_mut().map(|route| {
+                            None if is_relay_message_with(&text, station_messages, mailbox_bound, custody_messages) => match route.as_mut().map(|route| {
                                 let verdict = route.on_reply(&text);
                                 if let Some(features) = route.announcement(verdict.as_ref(), &announce)
                                     && route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None }).is_ok()
@@ -3511,19 +3542,37 @@ mod tests {
         let cut = r#"{"type":"relay","op":"control_sync_result","records":[{"#;
         let twice = r#"{"type":"relay","type":"relay","op":"heads","feeds":[]}"#;
         let ack = r#"{"type":"relay","type":"relay","op":"push_ack","acks":[]}"#;
-        assert!(is_relay_message_with(cut, true, false));
-        assert!(is_relay_message_with(twice, true, false));
-        assert!(!is_relay_message_with(ack, true, false));
+        assert!(is_relay_message_with(cut, true, false, false));
+        assert!(is_relay_message_with(twice, true, false, false));
+        assert!(!is_relay_message_with(ack, true, false, false));
         for text in [cut, twice, ack] {
-            assert!(!is_relay_message_with(text, false, false), "{text}");
+            assert!(!is_relay_message_with(text, false, false, false), "{text}");
         }
         // A mailbox page that doesn't read reaches the Station link (a
         // Station fault there) only while a mailbox of the host's own runs
         // (host senders' or the native one: offline-tasks.md §3.2).
         let page = r#"{"type":"relay","type":"relay","op":"mailbox_sync_result","objects":[]}"#;
-        assert!(is_relay_message_with(page, true, true));
-        assert!(!is_relay_message_with(page, true, false));
-        assert!(!is_relay_message_with(page, false, true));
+        assert!(is_relay_message_with(page, true, true, false));
+        assert!(!is_relay_message_with(page, true, false, false));
+        assert!(!is_relay_message_with(page, false, true, false));
+        // Unlock custody (#234; row 7's review, M4): its answer that
+        // doesn't read reaches the Station link only with custody's
+        // plumbing on, which also runs that link (so a Station message that
+        // doesn't read does too, feeds or not: `with_runtime_host_features`).
+        let answer = r#"{"type":"relay","type":"relay","op":"custody_put_result","outcome":"stored"}"#;
+        assert!(is_relay_message_with(answer, true, false, true));
+        assert!(!is_relay_message_with(answer, true, false, false));
+        assert!(!is_relay_message_with(answer, false, false, false));
+        let custody = AstationClient::new().with_runtime_host_features(
+            crate::runtime::test_hooks::HostFeatures {
+                custody: true,
+                ..Default::default()
+            },
+        );
+        assert!(custody.station_messages && custody.custody_messages);
+        let plain = AstationClient::new()
+            .with_runtime_host_features(crate::runtime::test_hooks::HostFeatures::default());
+        assert!(!plain.station_messages && !plain.custody_messages);
         assert!(!crate::runtime::test_hooks::host_features().delegated);
         assert!(!is_relay_message(cut), "the hook off in tests");
         assert!(!is_relay_message(&format!(r#"{{"type":"session","x":{}1{}}}"#, "[".repeat(300), "]".repeat(300))));

@@ -80,7 +80,11 @@
 //!   request_id, outcome, stored?}` (`stored` the slot's object's exact
 //!   text); one per file that isn't a copy, `{file, error}`. A writer
 //!   writes each file to a temporary name and renames it into place (any
-//!   name other than `put-<n>.json` is never read).
+//!   name other than `put-<n>.json` is never read). A row 7 stand-in only:
+//!   the rotation driver (row 9) drops it, or keeps it only on a test path
+//!   that also writes the cred agent's write log, since beside the driver a
+//!   hook copy the Station stores would read as a copy the host never wrote
+//!   (`custody::read_answer`'s alarm, and `atem pair verify --again`).
 //!
 //! For chat force send's capture with the real agents
 //! (`tests/force_send_capture.rs`):

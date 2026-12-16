@@ -30,6 +30,11 @@ const CLOCK_EVERY: Duration = Duration::from_secs(1);
 /// scheduling pass (`take_reading`).
 const READ_EVERY: Duration = Duration::from_millis(100);
 
+/// How long a custody-only host (#234: agent hosting off) waits before it
+/// tries again to open a host-work store that couldn't be opened
+/// (`work_config`; row 7's review, M3).
+pub(super) const CUSTODY_STORE_RETRY: Duration = Duration::from_secs(60);
+
 /// How often the payloads of host-work records settled a day past their
 /// deadline are dropped, and collaboration counters whose windows passed
 /// are pruned (counters also at each counted send).
@@ -313,6 +318,11 @@ pub(super) struct State {
     workspaces: Option<crate::runtime::workspaces::WorkspaceDb>,
     /// Why they last couldn't be opened, as `runtime.log` said.
     workspaces_error: Option<String>,
+    /// On a custody-only host (#234, agent hosting off): why the host-work
+    /// store, which keeps the delegated clock, last couldn't be opened, as
+    /// `runtime.log` said (once per reason), and when it is tried again
+    /// ([`CUSTODY_STORE_RETRY`]). For the rotation driver's status (row 9).
+    custody_store: Option<(String, Instant)>,
     /// Each session's workspace as recorded (by id): its root as
     /// configured and its path under it, what routes match on
     /// (`session_in_route`). A record moves (its root re-spelled, a created
@@ -563,6 +573,7 @@ impl State {
             config_problem: None,
             workspaces: None,
             workspaces_error: None,
+            custody_store: None,
             spots: HashMap::new(),
             facts: std::sync::Mutex::new(crate::runtime::workspace_launch::DirFactsCache::new(
                 budget.clone(),
@@ -942,9 +953,23 @@ impl HostBridge {
         let exists = state.join("host-work.sqlite").exists();
         let wanted =
             self.work.config.enabled || (self.features.controls && exists) || self.custody_runs();
-        if wanted && self.work.store.is_none() && !self.work.error {
+        // Wanted for custody alone: a store that couldn't be opened is
+        // tried again only after a minute (row 7's review, M3).
+        let custody_only = !self.work.config.enabled && (!self.features.controls || !exists);
+        let held_back = custody_only
+            && self
+                .work
+                .custody_store
+                .as_ref()
+                .is_some_and(|(_, retry)| Instant::now() < *retry);
+        if wanted && !held_back && self.work.store.is_none() && !self.work.error {
             match Store::open(&state) {
                 Ok(store) => {
+                    if self.work.custody_store.take().is_some() {
+                        eprintln!(
+                            "atem runtime: unlock custody: the host-work store opened; the delegated clock runs"
+                        );
+                    }
                     // An opted-in host's store keeps a control state from
                     // its open, never read if fresh (ruling T35d, B): this
                     // pass's `hello`s come before its first load. Only an
@@ -964,12 +989,29 @@ impl HostBridge {
                         self.read_kept();
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     if self.features.controls && exists {
                         self.work.kept = Some(KeptControls::Unreadable);
                     }
                     if self.work.config.enabled {
                         self.work_fail();
+                    } else if custody_only {
+                        // Said once per reason, then tried again after a
+                        // minute: the delegated clock custody dates its
+                        // copies on waits for it.
+                        let why = format!("{error:#}");
+                        if self
+                            .work
+                            .custody_store
+                            .as_ref()
+                            .is_none_or(|(said, _)| *said != why)
+                        {
+                            eprintln!(
+                                "atem runtime: unlock custody: the host-work store ({}) can't be opened ({why}); the delegated clock waits for it, tried again every minute",
+                                state.join("host-work.sqlite").display()
+                            );
+                        }
+                        self.work.custody_store = Some((why, Instant::now() + CUSTODY_STORE_RETRY));
                     }
                 }
             }

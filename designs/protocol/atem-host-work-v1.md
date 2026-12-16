@@ -4136,11 +4136,15 @@ the custody puts, and nothing else of this section (no `control_sync`, no
 ignored). Its puts go on every link kind: the relay, a routed relay link,
 and Astation's local link, where the host answers the proxied route proof
 whenever custody runs (e2e-encryption.md "The Station", "Build change").
-One put in flight per slot, each with a fresh `request_id`; a put goes
+One put in flight per slot, each with a fresh `request_id`, and at most 8
+live per link generation (rule 8's mailbox cap, which the custody design
+doesn't set for its puts; whether the Station counts them against rule 8
+is a question for Astation); a put goes
 only once the Station's `heads` came on the link generation (the Station
 associated the link), so a put on a link that proved no route gets no
 answer and goes again after the proof (plan ruling O20); one unanswered
-for 35 s is retired and goes again at the next `heads`; a new link
+for 35 s (judged after the pass's messages, as every Station call here)
+is retired and goes again at the next `heads`; a new link
 generation, an identity change and a suspension retire them (**Atem's
 readings**: the design names the route proof as the put's credential,
 not when a host puts).

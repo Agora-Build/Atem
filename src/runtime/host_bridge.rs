@@ -1815,8 +1815,14 @@ impl HostBridge {
         } else {
             Vec::new()
         };
-        // Unlock custody's copies handed in this pass (the debug hook's,
-        // until the rotation driver's, row 9), then its puts due.
+        // Unlock custody's puts unanswered for 35 s retired, after the
+        // pass's messages, so an answer read in its put's deadline pass
+        // answers it (ruling C1b-a, as the feed sync and the mailboxes);
+        // then the copies handed in this pass (the debug hook's, until the
+        // rotation driver's, row 9), and its puts due.
+        if let Some(station) = self.station.as_mut() {
+            station.custody.tick(now.mono_ms);
+        }
         self.custody_wanted();
         let Some(station) = self.station.as_mut() else {
             return;

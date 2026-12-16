@@ -7,9 +7,11 @@
 //! `custody::read_answer`, with the write log the cred agent keeps (rows 8
 //! and 9).
 //!
-//! - **One put in flight per slot** (`(host_id, custodian.device_id)`).
-//!   A newer copy for a slot whose put is live waits for that put's answer
-//!   (or its retirement), then goes; another slot's goes at once.
+//! - **One put in flight per slot** (`(host_id, custodian.device_id)`),
+//!   and at most [`MAX_LIVE_CUSTODY_PUTS`] (8, rule 8's cap on mailbox
+//!   puts) live per link generation. A newer copy for a slot whose put is
+//!   live waits for that put's answer (or its retirement), then goes;
+//!   another slot's goes at once, within the cap.
 //! - **Puts wait for the Station's `heads` on the link generation**: the
 //!   Station associated the link with this host (its route proof, §R9.7b,
 //!   the put's credential), as host senders' puts wait for theirs. A put on
@@ -23,7 +25,9 @@
 //!   unsolicited. Neither moves anything.
 //! - **Retirement**: a put unanswered for 35 s (the Station calls' window,
 //!   `sync::SYNC_TIMEOUT_MS`), whose copy goes again, with a fresh id, at
-//!   the link's next `heads`; every put at a new link generation (the
+//!   the link's next `heads` (a copy handed in again meanwhile waits too:
+//!   at most one put per slot per `heads` on a link that answers nothing);
+//!   every put at a new link generation (the
 //!   client starts afresh: its copies go again once that generation's
 //!   `heads` came), at an identity change on the live link (nothing more on
 //!   that socket, host-work-v1 §11.4 "An identity change") and at the
@@ -39,6 +43,13 @@ use atem_client::control::{CustodyPut, CustodyPutResult, RelayError};
 use atem_client::custody::{CustodyObject, Slot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+
+/// The most custody puts live per link generation: rule 8's cap on host
+/// senders' mailbox puts (host-work-v1 §11.5), which the custody design
+/// doesn't set for its own (**Atem's reading**; whether the Station
+/// counts custody puts against rule 8's budget is a question for
+/// Astation). The rest wait for an answer or a retirement.
+pub const MAX_LIVE_CUSTODY_PUTS: usize = 8;
 
 /// What an answer is to the live puts ([`CustodyPuts::on_result`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,8 +188,10 @@ impl CustodyPuts {
 
     /// `object` is to be put in its slot (replacing a copy queued for it
     /// and not put yet; one live there keeps its put, and this one goes
-    /// after its answer): its slot. A copy whose put the shared builder
-    /// refuses is refused here, never queued.
+    /// after its answer; one waiting for the next `heads` after a
+    /// retirement keeps waiting, so a slot whose put went unanswered gets
+    /// at most one put per `heads`): its slot. A copy whose put the shared
+    /// builder refuses is refused here, never queued.
     pub fn put(&mut self, object: &CustodyObject) -> Result<Slot, RelayError> {
         CustodyPut::new(
             crate::runtime::delegated::mailbox::fresh_request_id(),
@@ -186,11 +199,12 @@ impl CustodyPuts {
         )
         .to_text()?;
         let slot = slot_of(object);
+        let waits = self.wanted.get(&slot).is_some_and(|w| w.waits);
         self.wanted.insert(
             slot.clone(),
             Wanted {
                 object: object.clone(),
-                waits: false,
+                waits,
             },
         );
         Ok(slot)
@@ -200,13 +214,17 @@ impl CustodyPuts {
     /// has no put live and that waits for no `heads`, once the Station
     /// associated the link (none with no link, before its `heads`, on a
     /// socket whose identity moved or that the Station suspended this
-    /// host's service on).
+    /// host's service on), at most [`MAX_LIVE_CUSTODY_PUTS`] live, in slot
+    /// order.
     pub fn outgoing(&mut self) -> Vec<CustodyPut> {
         if self.link.is_none() || self.moved || self.suspended || !self.associated {
             return Vec::new();
         }
         let mut out = Vec::new();
         for (slot, wanted) in &self.wanted {
+            if self.live.len() + out.len() >= MAX_LIVE_CUSTODY_PUTS {
+                break;
+            }
             if wanted.waits || self.live.contains_key(slot) {
                 continue;
             }

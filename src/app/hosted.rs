@@ -346,9 +346,13 @@ impl App {
     /// is dropped and reconnected at once, so the new link answers the
     /// relay's challenge and is routed. With unlock custody's plumbing on
     /// (#234, plan row 7(a)), so is a local link opened without the route
-    /// its proxied proof needs (no list was pinned then) once
-    /// `local_route_proof` says the host answers that proof now: the new
-    /// link answers the Station's challenge Astation's proxy forwards. Only
+    /// its proxied proof needs (no list was pinned then), or with it but
+    /// never proved on its socket (the Station's challenge came while the
+    /// list was held or frozen, and Astation's proxy sends no fresh one
+    /// unprompted; row 7's review, M5), once `local_route_proof` says the
+    /// host answers that proof now: the new link answers the Station's
+    /// challenge Astation's proxy forwards. With the control feeds alone a
+    /// local link is never reconnected so, as before. Only
     /// while the host can still answer one (else the event is dropped,
     /// logged). Once per event: any other local link, a link that already
     /// proved, or no link at all (the next connect proves) ends it too.
@@ -362,7 +366,8 @@ impl App {
         self.route_reconnect = None;
         let local = self.host_features.custody
             && self.local_route_proof
-            && self.astation_client.local_route_missing();
+            && (self.astation_client.local_route_missing()
+                || self.astation_client.local_route_unproved());
         if !self.r9_link_up() || !(self.astation_client.route_unproved() || local) {
             return false;
         }
@@ -827,8 +832,29 @@ mod tests {
             assert!(app.astation_connected, "{why}");
             assert!(app.route_reconnect.is_none(), "{why}: consumed");
         }
-        // A local link that has its route: kept.
+        // Row 7's review, M5: a local link that has its route but never
+        // proved (the challenge came while the list was held or frozen, and
+        // no fresh one followed): reconnected once too, with custody on.
         let mut app = linked(true, false, true);
+        let handle = app.host_route.clone();
+        app.astation_client.local_route_for_test(handle, "room");
+        assert!(app.route_reconnect_due(false, false));
+        assert!(!app.astation_connected);
+        // One that proved: kept.
+        let mut app = linked(true, false, true);
+        let handle = app.host_route.clone();
+        app.astation_client.local_route_for_test(handle, "room");
+        let _sent = app.astation_client.capture_sent_for_test();
+        let challenge = atem_client::host_route::HostChallenge::new("room")
+            .to_json()
+            .to_string();
+        app.astation_client
+            .local_route_message(&challenge, Instant::now());
+        assert!(!app.route_reconnect_due(false, false));
+        assert!(app.astation_connected);
+        // With the control feeds alone a never-proved local link is kept,
+        // as before (the pre-existing case, unchanged without the gate).
+        let mut app = linked(false, true, true);
         let handle = app.host_route.clone();
         app.astation_client.local_route_for_test(handle, "room");
         assert!(!app.route_reconnect_due(false, false));

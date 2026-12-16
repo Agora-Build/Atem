@@ -786,8 +786,6 @@ impl Station {
         deferred: Option<u64>,
     ) -> Option<MembershipFetch> {
         self.now = now_mono;
-        // Custody's puts unanswered for 35 s retired, whatever the socket.
-        self.custody.tick(now_mono);
         // Nothing on a socket of another identity's association, or one
         // the Station suspended this host's service on (III.5).
         if self.feed.socket_ended() {

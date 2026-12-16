@@ -192,3 +192,112 @@ fn the_station_link_runs_for_custody_without_the_control_feeds() {
         assert!(!rig.bridge.membership.as_ref().unwrap().has_publisher());
     });
 }
+
+/// Row 7's review, M1 (ruling C1b-a, as the feed sync and the mailboxes
+/// do): custody's 35 s retirement runs after the pass's messages, so an
+/// answer read in the pass that reaches its put's deadline (a slow pass,
+/// a host that slept) answers it, never drained.
+#[test]
+fn an_answer_read_in_its_puts_deadline_pass_counts() {
+    use atem_client::control::{CustodyPutResult, Heads};
+    use atem_client::custody::Outcome;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (log, _) = pin_phone_log(&mut rig, root);
+        let copy = log.custody_copy("host", 1, &secret("delegated host"), MAC, 1);
+        let mut sent = rig.app.astation_client.capture_sent_for_test();
+        rig.app.astation_routed = true;
+        rig.app.astation_link_gen = 7;
+        rig.bridge.features = custody_alone();
+        rig.bridge.r9.set_custody_feature(true);
+        pass(&mut rig);
+        rig.bridge
+            .station
+            .as_mut()
+            .expect("a Station link")
+            .custody
+            .put(&copy)
+            .unwrap();
+        let heads = Heads {
+            feeds: Vec::new(),
+            membership: log.log.head(),
+        };
+        // The heads and the put at the pass's clocks `now`.
+        let now = sync_clocks();
+        let mut cx = Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        };
+        rig.bridge.station_pass_at(
+            vec![(heads.to_json().unwrap().to_string(), None)],
+            now,
+            &mut cx,
+        );
+        let put = calls(&mut sent)
+            .into_iter()
+            .find(|c| c["op"] == "custody_put")
+            .expect("the put");
+        // Its answer, read in the pass at its deadline.
+        let request_id = put["request_id"].as_str().unwrap().to_string();
+        let stored = String::from_utf8(copy.to_bytes()).unwrap();
+        let answer = CustodyPutResult::new(request_id, Outcome::Stored, Some(stored));
+        let deadline = crate::runtime::delegated::sync::Clocks {
+            mono_ms: now.mono_ms + crate::runtime::delegated::sync::SYNC_TIMEOUT_MS,
+            boot_ms: now.boot_ms,
+        };
+        let mut cx = Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        };
+        rig.bridge
+            .station_pass_at(vec![(answer.to_text().unwrap(), None)], deadline, &mut cx);
+        let custody = rig.bridge.station.as_ref().unwrap().dump()["custody"].clone();
+        assert_eq!(custody["answered"], 1, "{custody}");
+        assert_eq!(custody["drained"], 0, "{custody}");
+        assert_eq!(custody["timeouts"], 0, "{custody}");
+    });
+}
+
+/// Row 7's review, M3: on a custody-only host (agent hosting off), a
+/// host-work store that can't be opened (here: not private) is said once
+/// (`custody_store_error`, runtime.log), not retried every pass but after
+/// [`CUSTODY_STORE_RETRY`], and the clock waits for it; once it opens, the
+/// clock is built and the error clears.
+#[test]
+fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
+    use std::os::unix::fs::PermissionsExt;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        pin_phone_log(&mut rig, root);
+        rig.bridge.features = custody_alone();
+        let file = root.join("runtime/host-work.sqlite");
+        rig.bridge.work.store = None;
+        rig.bridge.work.clock = None;
+        rig.bridge.work.available = true;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_none());
+        let (error, retry) = rig.bridge.work.custody_store.clone().expect("said");
+        assert!(error.contains("not private"), "{error}");
+        assert!(retry >= Instant::now() + CUSTODY_STORE_RETRY - Duration::from_secs(5));
+        // Fixed, but not tried again before the minute is out.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_none(), "held back");
+        rig.bridge.ensure_clock();
+        assert!(
+            rig.bridge.work.clock.is_none(),
+            "the clock waits for the store"
+        );
+        // The minute out: opened, the error cleared, the clock built.
+        rig.bridge.work.custody_store.as_mut().unwrap().1 = Instant::now();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_some());
+        assert!(rig.bridge.work.custody_store.is_none());
+        rig.bridge.ensure_clock();
+        assert!(rig.bridge.work.clock.is_some());
+    });
+}

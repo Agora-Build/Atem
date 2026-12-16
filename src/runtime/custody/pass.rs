@@ -3,7 +3,10 @@
 //! and the answers they matched. The rotation driver (row 9) takes both
 //! over; until then a debug build's `ATEM_TEST_CUSTODY_PUTS` hook hands
 //! the copies and is told the answers (`test_hooks::custody_puts`), and a
-//! release build has neither: nothing is put.
+//! release build has neither: nothing is put. Row 9 drops the hook, or
+//! keeps it only on a test path that also writes the cred agent's write
+//! log: beside the driver, a hook copy the Station stores would read as a
+//! copy the host never wrote (an alarm, and `--again`).
 use super::*;
 use crate::runtime::custody::puts::Answered;
 

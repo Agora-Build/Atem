@@ -293,3 +293,62 @@ fn a_dropped_slot_and_an_abandoned_rotation_drain_their_answers() {
     assert!(c.outgoing().is_empty());
     assert_eq!(c.dump()["wanted"], 0);
 }
+
+/// Row 7's review, M2: a copy handed in again after its put went
+/// unanswered for 35 s (the driver's own cadence) keeps waiting for the
+/// link's next `heads`: at most one put per slot per `heads` on a link
+/// that may not answer, never at once.
+#[test]
+fn a_copy_handed_in_again_after_a_retirement_waits_for_the_next_heads() {
+    let log = log();
+    let mut c = client();
+    let epoch1 = copy(&log, MAC, 1);
+    c.put(&epoch1).unwrap();
+    assert_eq!(c.outgoing().len(), 1);
+    c.tick(1_000 + 35_000);
+    c.put(&epoch1).unwrap();
+    assert!(c.outgoing().is_empty(), "the same copy again: still waits");
+    c.put(&copy(&log, MAC, 2)).unwrap();
+    assert!(
+        c.outgoing().is_empty(),
+        "a newer copy for the slot: waits too"
+    );
+    // Another slot, never retired, goes at once.
+    c.put(&copy(&log, PAD, 1)).unwrap();
+    assert_eq!(c.outgoing().len(), 1);
+    c.on_heads();
+    let again = c.outgoing();
+    assert_eq!(again.len(), 1);
+    assert_eq!(copy_of(&again[0]).body().rotation.epoch, 2);
+}
+
+/// Row 7's review, M6: at most [`MAX_LIVE_CUSTODY_PUTS`] puts live on a
+/// link generation, as rule 8 caps host senders' mailbox puts (host-work-v1
+/// §11.5): the rest wait for an answer or a retirement, in slot order.
+#[test]
+fn live_puts_are_capped_per_link_generation() {
+    let mut log = log();
+    let devices: Vec<String> = (0..MAX_LIVE_CUSTODY_PUTS + 2)
+        .map(|n| format!("dev-custodian-{n:02}"))
+        .collect();
+    for device in &devices {
+        log.add_native(device, &["manage", "view"]);
+    }
+    let mut c = client();
+    for device in &devices {
+        c.put(&copy(&log, device, 1)).unwrap();
+    }
+    let first = c.outgoing();
+    assert_eq!(first.len(), MAX_LIVE_CUSTODY_PUTS);
+    assert!(c.outgoing().is_empty(), "the cap holds");
+    // One answer frees one place.
+    assert!(matches!(
+        c.on_result(&answer(&first[0], Outcome::Stored)),
+        Answered::Put { .. }
+    ));
+    assert_eq!(c.outgoing().len(), 1);
+    // A new link generation: retired, the cap again from its heads.
+    c.on_link(Some(&link(2, 1)));
+    c.on_heads();
+    assert_eq!(c.outgoing().len(), MAX_LIVE_CUSTODY_PUTS);
+}

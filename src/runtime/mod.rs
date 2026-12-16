@@ -176,7 +176,11 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     // from an earlier opt-in or a store that can't be read), or unlock
     // custody's plumbing on a host with a pinned list (#234), its local
     // link answers the Station's challenge that Astation's proxy forwards
-    // (design I.5.8). The broker sets it again at every pass.
+    // (design I.5.8). The broker sets it again at every pass, from the
+    // list as it opened (`HostBridge::custody_list`): only this first
+    // connect reads the pin file alone, and a list that then doesn't open
+    // (or an unpairing's leftover) answers no proof anyway (its route
+    // state is off).
     let pinned = profile
         .as_ref()
         .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());
