@@ -16,16 +16,30 @@
 //! unlock-auth key, whose public half a custodian takes from the copy it
 //! holds (`unlock_auth_pub`), which the host's device-list key signed.
 //!
-//! The reader is strict ([`UnlockRequest::parse`]); anything it refuses is
-//! not an `atem-unlock-request-v1` (a custodian's `bad_request`). Its rules
-//! beyond the label and the field count are Atem's reading, for Astation's
-//! agreement (the design names the fields, not their bounds): `account` 1 to
-//! 128 bytes of UTF-8 (a custody copy's `account_id`); `device_id` the list's
-//! id rule; `boot_id` UTF-8, at most 128 bytes, no control character (a
-//! custodian shows it; empty where the host's OS has none); `ticket` empty
-//! (step 2a: "Require `ticket` to be empty until build step 7", which
-//! defines auto-unlock tickets); `e_pub` and `nonce` 32 bytes; `time` 8
-//! bytes (Unix seconds); `storage_kid` 8 lowercase hex.
+//! Two readers, both bounded at [`MAX_STATEMENT_BYTES`] before anything is
+//! decoded:
+//! - **a custodian's** ([`UnlockRequest::parse`]) is strict; anything it
+//!   refuses is not an `atem-unlock-request-v1` (a custodian's
+//!   `bad_request`, step 2). Its rules beyond the label and the field count
+//!   are Atem's reading, for Astation's agreement (the design names the
+//!   fields, not their bounds): `account` 1 to 128 bytes of UTF-8 (a custody
+//!   copy's `account_id`); `device_id` the list's id rule (a custodian serves
+//!   only hosts its list holds); `boot_id` at most 128 bytes with no control,
+//!   format (bidi, zero-width), line or paragraph separator character (a
+//!   custodian shows it; empty where the host's OS has none: the display
+//!   rule of the Station's service texts, blank allowed); `ticket` empty
+//!   (step 2a: "Require `ticket` to be empty until build step 7", which
+//!   defines auto-unlock tickets); `e_pub` 32 bytes and no low-order point
+//!   (no seal can be made to one, so it is refused before any prompt);
+//!   `nonce` 32 bytes; `time` 8 bytes (Unix seconds); `storage_kid` 8
+//!   lowercase hex;
+//! - **the host's own and the home's** ([`UnlockRequest::decode`]) is step
+//!   2a's: the label, the nine fields, UTF-8 texts and the three fixed
+//!   lengths, nothing more. The host reads back what it wrote itself, and its
+//!   `device_id` is its `atem_id`, which may keep a non-ASCII host name
+//!   (atem-identity.md) on a host verified before device lists: the id rule
+//!   would refuse its own request and leave it unable to unlock. A home
+//!   Astation's branch reads requests as step 2a does, with its own checks.
 use crate::custody::object::{MAX_ACCOUNT_ID_BYTES, kid_ok};
 use crate::domain::{self, SignLabel, SigningInput};
 use crate::encoding::{Hash32, dec, enc, u64_field};
@@ -35,6 +49,35 @@ use crate::membership::entry::id_ok;
 
 /// `boot_id`: at most this many bytes.
 pub const MAX_BOOT_ID_BYTES: usize = 128;
+
+/// A statement (a request's or a grant's) is at most this long, checked
+/// before it is decoded. A real request is about 530 bytes, a grant about
+/// 400.
+pub const MAX_STATEMENT_BYTES: usize = 1024;
+
+/// What a custodian shows: no control (Cc), format (Cf: bidi overrides,
+/// zero-width), line or paragraph separator character (the display rule of
+/// `host_route::service_text_ok`, blank allowed).
+pub(crate) fn shown_ok(text: &str) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    !text.chars().any(|c| {
+        matches!(
+            c.general_category(),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        )
+    })
+}
+
+/// Whether `public` is an X25519 point of small order: no seal can be made
+/// to it (every Diffie-Hellman with it is all zero, which HPKE refuses).
+pub(crate) fn low_order(public: &[u8; 32]) -> bool {
+    // A clamped scalar is a multiple of the cofactor 8, so the product with a
+    // point of order dividing 8 is the identity, whose u is 0.
+    x25519_dalek::x25519([0x42; 32], *public) == [0u8; 32]
+}
 
 /// A host's request for its storage key, sealed back to the single-use
 /// `e_pub`.
@@ -94,9 +137,9 @@ impl UnlockRequest {
         if !id_ok(&self.device_id) {
             return Err(Error::Malformed("device_id is outside the id rule"));
         }
-        if self.boot_id.len() > MAX_BOOT_ID_BYTES || self.boot_id.chars().any(char::is_control) {
+        if self.boot_id.len() > MAX_BOOT_ID_BYTES || !shown_ok(&self.boot_id) {
             return Err(Error::Malformed(
-                "boot_id isn't at most 128 bytes without a control character",
+                "boot_id isn't at most 128 bytes of text a custodian can show",
             ));
         }
         if !self.ticket.is_empty() {
@@ -107,12 +150,34 @@ impl UnlockRequest {
         if !kid_ok(&self.storage_kid) {
             return Err(Error::Malformed("storage_kid isn't 8 lowercase hex"));
         }
+        if low_order(&self.e_pub) {
+            return Err(Error::Malformed(
+                "e_pub is a low-order point: no seal can be made to it",
+            ));
+        }
         Ok(())
     }
 
-    /// The strict reader of a statement's exact bytes: the label, exactly
-    /// nine fields, each by its rule. Every refusal is `Error::Malformed`.
+    /// A custodian's strict reader of a statement's exact bytes: the label,
+    /// exactly nine fields, each by its rule ([`check`](Self::check)). Every
+    /// refusal is `Error::Malformed`.
     pub fn parse(statement: &[u8]) -> Result<UnlockRequest> {
+        let request = Self::decode(statement)?;
+        request.check()?;
+        Ok(request)
+    }
+
+    /// Step 2a's decode, lossless: the label, nine fields, UTF-8 texts,
+    /// `e_pub` and `nonce` of 32 bytes and `time` of 8, and no other rule.
+    /// For the host reading back its own request in flight (whose
+    /// `device_id`, its `atem_id`, may be outside the id rule) and for a
+    /// home Astation's branch; a custodian uses [`parse`](Self::parse).
+    /// Every refusal is `Error::Malformed`; over [`MAX_STATEMENT_BYTES`] is
+    /// refused before anything is decoded.
+    pub fn decode(statement: &[u8]) -> Result<UnlockRequest> {
+        if statement.len() > MAX_STATEMENT_BYTES {
+            return Err(Error::Malformed("an unlock request is at most 1 KiB"));
+        }
         let fields = dec(statement)?;
         if fields.first().copied() != Some(Self::LABEL.as_bytes()) {
             return Err(Error::Malformed("not an atem-unlock-request-v1"));
@@ -140,7 +205,6 @@ impl UnlockRequest {
             time: u64::from_be_bytes(time),
             storage_kid: text(fields[8])?,
         };
-        request.check()?;
         // Lossless: the statement is exactly its fields' encoding.
         debug_assert_eq!(request.encode(), statement);
         Ok(request)
@@ -293,6 +357,76 @@ mod tests {
                 matches!(UnlockRequest::parse(&bytes), Err(Error::Malformed(_))),
                 "{what}"
             );
+        }
+    }
+
+    /// M6 and M7: what a custodian shows has no bidi, zero-width or
+    /// separator character; a low-order `e_pub` is refused before any
+    /// prompt. Step 2a's decode (the host's own, the home's) takes both, and
+    /// a device id outside the id rule (a non-ASCII `atem_id`), a ticket and
+    /// any kid text; both refuse a statement over 1 KiB before decoding.
+    #[test]
+    fn the_hosts_own_decode_is_step_2as() {
+        let r = request();
+        for boot_id in [
+            "boot\u{202e}1",
+            "boot\u{200b}1",
+            "boot\u{2028}1",
+            "boot\u{2029}1",
+        ] {
+            let shown = UnlockRequest {
+                boot_id: boot_id.into(),
+                ..r.clone()
+            };
+            assert!(
+                UnlockRequest::parse(&shown.encode()).is_err(),
+                "{boot_id:?}"
+            );
+            assert_eq!(UnlockRequest::decode(&shown.encode()), Ok(shown));
+        }
+        let mut p_minus_1 = [0xff; 32];
+        p_minus_1[0] = 0xec;
+        p_minus_1[31] = 0x7f;
+        let mut one = [0; 32];
+        one[0] = 1;
+        // The order-8 point of RFC 7748's small-order list.
+        let order_8 = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ];
+        for e_pub in [[0; 32], one, p_minus_1, order_8] {
+            assert!(low_order(&e_pub));
+            let bad = UnlockRequest { e_pub, ..r.clone() };
+            assert!(UnlockRequest::parse(&bad.encode()).is_err());
+            assert_eq!(UnlockRequest::decode(&bad.encode()), Ok(bad));
+        }
+        assert!(!low_order(&r.e_pub));
+        let own = UnlockRequest {
+            device_id: "私のパソコン端末-e29b-550e8400".into(),
+            ticket: "t".into(),
+            storage_kid: "0A1B2C3D".into(),
+            ..r.clone()
+        };
+        assert!(UnlockRequest::parse(&own.encode()).is_err());
+        assert_eq!(UnlockRequest::decode(&own.encode()), Ok(own));
+        // The bound, before decoding.
+        let at = UnlockRequest {
+            boot_id: String::new(),
+            account: "a".repeat(MAX_STATEMENT_BYTES - (r.encode().len() - 6 - 36)),
+            ..r.clone()
+        };
+        let at_bytes = at.encode();
+        assert_eq!(at_bytes.len(), MAX_STATEMENT_BYTES);
+        assert!(UnlockRequest::decode(&at_bytes).is_ok());
+        let over = UnlockRequest {
+            account: format!("{}a", at.account),
+            ..at
+        };
+        assert!(UnlockRequest::decode(&over.encode()).is_err());
+        // Both refuse what isn't step 2a's shape.
+        for bad in [&b"x"[..], &r.encode()[..20]] {
+            assert!(UnlockRequest::decode(bad).is_err());
         }
     }
 

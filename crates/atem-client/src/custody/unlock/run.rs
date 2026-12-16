@@ -11,10 +11,14 @@
 //! end an unlock before the owner answers elsewhere.
 //!
 //! [`UnlockRun`] is the host's record of one `atem cred unlock`: its
-//! requests (by `unlock_id`), what each custodian answered, and what ended
-//! it. It is told only what the host accepted: [`Answer::Granted`] is a grant
-//! that passed [`super::check_grant`] and opened with `E`; a grant that
-//! didn't is no answer here (`unlock_result` `refused` to its custodian).
+//! requests (by `unlock_id`), what each custodian last answered (one
+//! recorded refusal per request and custodian, the latest, so a custodian
+//! can't grow the record), and what ended it. It is told only what the host
+//! accepted: [`Answer::Granted`] is a grant whose step 5 completed (it
+//! passed [`super::check_grant`], opened with `E`, and its key opened the
+//! sealed file that carries that kid); a grant that didn't is no answer here
+//! (`unlock_result` `refused` to its custodian), so a current custodian with
+//! a wrong key of the right kid can't end an unlock without unlocking it.
 //! A `denied.code` this core doesn't know isn't an [`Answer`] at all (its
 //! reader refuses it), so it never ends an unlock either.
 //!
@@ -37,7 +41,10 @@
 //! owner's denial on either request ends both, as a grant does (the owner's
 //! one decision covers the unlock); each request expires on its own (at its
 //! `created_at` + 300 s, [`UNLOCK_TTL_MS`]), and the run ends `expired` only
-//! when no request of it is open.
+//! when no request of it is open. The cost of the first, for the apps: after
+//! a retry one `atem cred unlock` can show the owner two prompts nothing
+//! links, and denying one as a duplicate fails the unlock (row 4 may let
+//! the retry's hint name the first `unlock_id`, so an app merges them).
 //!
 //! **`revoked`** (plan ruling O16): the owner's "Deny and revoke" is
 //! `owner_denied` with `revoked`; [`Ended::OwnerDenied`] keeps it with the
@@ -55,8 +62,9 @@ pub const UNLOCK_TTL_MS: u64 = 300_000;
 /// A custodian's answer to one of the run's requests, as the host took it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// A grant the host accepted: steps 1 to 4 passed and it opened with
-    /// `E`.
+    /// A grant the host accepted: steps 1 to 4 passed, it opened with `E`,
+    /// and its key opened the sealed file that carries that kid (step 5
+    /// complete).
     Granted,
     /// `denied{code, reason, revoked?, held?}`.
     Denied {
@@ -189,6 +197,9 @@ impl UnlockRun {
                 })
             }
             Answer::Denied { code, held, .. } => {
+                // One entry per request and custodian: its latest answer.
+                self.recorded
+                    .retain(|r| !(r.unlock_id == unlock_id && r.custodian == custodian));
                 self.recorded.push(Recorded {
                     unlock_id: unlock_id.to_owned(),
                     custodian: custodian.to_owned(),
@@ -274,7 +285,8 @@ impl UnlockRun {
         self.ended.as_ref()
     }
 
-    /// The automatic refusals recorded, in order.
+    /// The automatic refusals recorded: each custodian's latest per
+    /// request, in the order of those answers.
     pub fn recorded(&self) -> &[Recorded] {
         &self.recorded
     }
@@ -348,6 +360,34 @@ mod tests {
         assert!(!run.expire("u-9"));
         assert_eq!(run.ended(), None);
         assert_eq!(UNLOCK_TTL_MS, 300_000);
+    }
+
+    /// M4: a custodian answering again replaces its recorded refusal for that
+    /// request; the record holds one entry per request and custodian.
+    #[test]
+    fn a_custodian_cant_grow_the_record() {
+        let mut run = UnlockRun::new("u-1", "5c6d7e8f");
+        for _ in 0..1000 {
+            run.answer("u-1", "dev-mac", denied(DeniedCode::Time));
+        }
+        run.answer("u-1", "dev-phone", denied(DeniedCode::NoCustody));
+        run.answer("u-1", "dev-mac", denied(DeniedCode::BadRequest));
+        let recorded: Vec<_> = run
+            .recorded()
+            .iter()
+            .map(|r| (r.custodian.as_str(), r.code))
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("dev-phone", DeniedCode::NoCustody),
+                ("dev-mac", DeniedCode::BadRequest)
+            ]
+        );
+        // Per request: the retry's answers are its own.
+        assert!(run.retry("u-2", "4e5f6a7b"));
+        run.answer("u-2", "dev-mac", denied(DeniedCode::Time));
+        assert_eq!(run.recorded().len(), 3);
     }
 
     /// O16: `revoked` is kept with the owner's denial and the custodian

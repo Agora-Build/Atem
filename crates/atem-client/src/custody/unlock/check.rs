@@ -9,7 +9,10 @@
 //! 2. `bad_request`: the request isn't an `atem-unlock-request-v1`
 //!    ([`UnlockRequest::parse`]);
 //! 3. `no_custody`: it holds no copy for the request's `device_id` (read
-//!    now, by a custodian's read);
+//!    now, by a custodian's read): none, or one a read wouldn't accept now
+//!    (`require_held`: another account or genesis than its list's, a host
+//!    no longer current at its head, or not the host's newest generation
+//!    there);
 //! 4. `bad_request`: the signature doesn't verify with the copy's
 //!    `unlock_auth_pub`, or the account isn't its list's;
 //! 5. `storage_kid_not_current`: the request's `storage_kid` isn't the
@@ -42,13 +45,26 @@
 //! ([`crate::custody::reader`]): it releases nothing. And the host itself
 //! still accepts grants on a frozen list, by its last committed head (the
 //! design's "The cred agent reads the list itself"), so its owner can unlock
-//! it through a custodian whose list isn't frozen.
+//! it through a custodian whose list isn't frozen. The cost, for Astation: a
+//! fork across the account (every custodian's list frozen) keeps every
+//! locked host locked until a manager reconciles the list.
 //!
 //! **What the custodian holds** (`held`): the body of the copy its read
 //! accepted for the request's host, now ([`crate::custody::Opened::body`]),
 //! or the one a manager handoff carried
-//! ([`crate::custody::check_bridge`]); none when it has neither. A copy of
-//! another host than the request's `device_id` is `no_custody` too.
+//! ([`crate::custody::check_bridge`]); none when it has neither. The core
+//! takes no body on trust: step 3 checks again what a read now would (the
+//! copy's account and genesis are the list's, its host is current at the
+//! list's head, at the copy's generation), so a host removed, or verified
+//! again (`--again`: a new generation), since the read, or another
+//! account's copy, is `no_custody`; and the grant's builder checks it again
+//! at the list it signs at.
+//!
+//! **At signing** ([`super::UnlockGrantRequest::new`]) the custodian's
+//! standing, the held copy's (step 3's check) and steps 6 and 7 are checked
+//! again, at the list and the clock it signs by: the owner may have taken a
+//! while. A verdict that would now ask more than the owner gave (a copy that
+//! crossed W while asked) is `copy_too_old`.
 use serde_json::{Value, json};
 
 use super::request::{UnlockRequest, request_hash};
@@ -288,6 +304,7 @@ pub struct CheckedRequest {
     request_hash: Hash32,
     held: CustodyBody,
     custodian: Custodian,
+    mode: Mode,
     verdict: Verdict,
 }
 
@@ -320,6 +337,11 @@ impl CheckedRequest {
     pub fn verdict(&self) -> &Verdict {
         &self.verdict
     }
+
+    /// How the custodian meant to release, as it was checked.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
 }
 
 /// Step 1 for `device_id` at `list`'s head, a frozen list first: the
@@ -342,6 +364,75 @@ pub(crate) fn require_custodian(
                 standing(list, device_id).as_str()
             ),
         )
+    })
+}
+
+/// Step 3: `held` is a copy of the request's host (`device_id`) that a read
+/// at `list`'s head would accept now: its account and genesis the list's,
+/// its host current there, at the copy's generation (the host's newest).
+/// Anything else is `no_custody` ("holds no copy … read now").
+pub(crate) fn require_held<'a>(
+    list: &Membership,
+    held: Option<&'a CustodyBody>,
+    device_id: &str,
+) -> Result<&'a CustodyBody, RequestRefusal> {
+    let no_custody = |why: String| RequestRefusal::new(DeniedCode::NoCustody, why);
+    let held = held
+        .filter(|held| held.rotation.host_id == device_id)
+        .ok_or_else(|| no_custody(format!("no copy held for {device_id}")))?;
+    let r = &held.rotation;
+    if r.account_id != list.account_id() || r.genesis_hash != list.genesis_hash() {
+        return Err(no_custody(
+            "the copy held is another account's or genesis's than the custodian's list".into(),
+        ));
+    }
+    match list.host(device_id) {
+        None => Err(no_custody(format!(
+            "{device_id} isn't current at the custodian's head: no copy of it counts"
+        ))),
+        Some(host) if host.host_trust_gen != r.host_trust_gen => Err(no_custody(format!(
+            "the copy held is of generation {}, not {device_id}'s newest ({})",
+            r.host_trust_gen, host.host_trust_gen
+        ))),
+        Some(_) => Ok(held),
+    }
+}
+
+/// Steps 6 and 7 at the custodian's clock `now_ms`, and the verdict `mode`
+/// gives.
+pub(crate) fn release_verdict(
+    request: &UnlockRequest,
+    held: &CustodyBody,
+    now_ms: u64,
+    mode: Mode,
+) -> Result<Verdict, RequestRefusal> {
+    // 6. In i128: `time` is any u64 of seconds.
+    let skew = (i128::from(request.time) * 1000 - i128::from(now_ms)).abs();
+    if skew > i128::from(REQUEST_WINDOW_MS) {
+        return Err(RequestRefusal::new(
+            DeniedCode::Time,
+            format!("the request's time is {skew} ms from the custodian's clock"),
+        ));
+    }
+    // 7.
+    let age = now_ms.saturating_sub(held.rotation.created_at);
+    Ok(if age > W_MS {
+        match mode {
+            Mode::Stale => Verdict::StaleKeyPrompt(StaleKey::of(held, now_ms)),
+            Mode::Prompt | Mode::Auto => {
+                return Err(RequestRefusal::new(
+                    DeniedCode::CopyTooOld,
+                    format!(
+                        "the copy was made {age} ms before the custodian's clock, more than W: only the stale-key confirmation releases it"
+                    ),
+                ));
+            }
+        }
+    } else {
+        match mode {
+            Mode::Auto => Verdict::AutoRelease,
+            Mode::Prompt | Mode::Stale => Verdict::Prompt,
+        }
     })
 }
 
@@ -371,14 +462,7 @@ pub fn check_request(
         )
     })?;
     // 3.
-    let held = held
-        .filter(|held| held.rotation.host_id == request.device_id)
-        .ok_or_else(|| {
-            RequestRefusal::new(
-                DeniedCode::NoCustody,
-                format!("no copy held for {}", request.device_id),
-            )
-        })?;
+    let held = require_held(list, held, &request.device_id)?;
     // 4.
     if !request.verify(signature, &held.rotation.unlock_auth_pub) {
         return Err(RequestRefusal::new(
@@ -404,40 +488,15 @@ pub fn check_request(
             held: Some(kid),
         });
     }
-    // 6. In i128: `time` is any u64 of seconds.
-    let skew = (i128::from(request.time) * 1000 - i128::from(now_ms)).abs();
-    if skew > i128::from(REQUEST_WINDOW_MS) {
-        return Err(RequestRefusal::new(
-            DeniedCode::Time,
-            format!("the request's time is {skew} ms from the custodian's clock"),
-        ));
-    }
-    // 7.
-    let age = now_ms.saturating_sub(held.rotation.created_at);
-    let verdict = if age > W_MS {
-        match mode {
-            Mode::Stale => Verdict::StaleKeyPrompt(StaleKey::of(held, now_ms)),
-            Mode::Prompt | Mode::Auto => {
-                return Err(RequestRefusal::new(
-                    DeniedCode::CopyTooOld,
-                    format!(
-                        "the copy was made {age} ms before the custodian's clock, more than W: only the stale-key confirmation releases it"
-                    ),
-                ));
-            }
-        }
-    } else {
-        match mode {
-            Mode::Auto => Verdict::AutoRelease,
-            Mode::Prompt | Mode::Stale => Verdict::Prompt,
-        }
-    };
+    // 6 and 7.
+    let verdict = release_verdict(&request, held, now_ms, mode)?;
     Ok(CheckedRequest {
         request_hash: request_hash(statement),
         statement: statement.to_vec(),
         request,
         held: held.clone(),
         custodian,
+        mode,
         verdict,
     })
 }

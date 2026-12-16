@@ -29,13 +29,16 @@
 //!
 //! 1. `malformed`: not the v2 label, not seven fields, an id outside the id
 //!    rule, a kid that isn't 8 lowercase hex characters, a hash that isn't
-//!    32 bytes ([`UnlockGrantV2::parse`]; and a wire that doesn't read);
-//! 2. the signer's class at the host's committed head ([`Judge::List`]):
+//!    32 bytes ([`UnlockGrantV2::parse`]; and a wire that doesn't read; a
+//!    statement over 1 KiB);
+//! 2. the signer's class at the host's committed head ([`Judge::list`]):
 //!    absent, `signer_unknown` (the host's list may be behind); an Ed25519
 //!    manager, `signer_not_p256`; removed, demoted or a service,
 //!    `signer_not_custodian`. With no list pinned, the home's branch instead
-//!    ([`Judge::Home`]): the home Astation's `astation_sign_pub` the host
-//!    pinned in `cred/state.json`, the Mac's device-list `auth_key`;
+//!    ([`Judge::of`] with no list): the home Astation's `astation_sign_pub`
+//!    the host pinned in `cred/state.json`, the Mac's device-list
+//!    `auth_key`. With a list pinned the home is a custodian like any other:
+//!    no [`Judge`] takes the home's branch then;
 //! 3. `bad_signature`: not 64 bytes, a high S, or not verifying with the
 //!    signer's `auth_key` (or the home's key);
 //! 4. `mismatch`: another `account` or `device_id` than the host's own, a
@@ -60,10 +63,21 @@
 //!   `signer_not_p256`;
 //! - step 1: `account` needs only to be UTF-8 (the design's list names no
 //!   bound; its value is step 4's); the wire is exactly its three fields
-//!   and the grant's two, each standard base64 with canonical padding;
-//! - step 4 also refuses a request in flight that doesn't read or names
+//!   and the grant's two, each standard base64 with canonical padding, each
+//!   at most 1 KiB decoded, checked before decoding;
+//! - step 1: `device_id` is read as a host's own id, 1 to 128 bytes of UTF-8
+//!   with nothing a custodian couldn't show, not the list's id rule: a host
+//!   verified before device lists may keep a non-ASCII `atem_id`
+//!   (atem-identity.md), and its home's branch must name it. Step 4 requires
+//!   it to be the host's own, so on the list's branch it is a list
+//!   `host_id` all the same;
+//! - step 4 also refuses a request in flight that doesn't read (step 2a's
+//!   decode, the host's own reader, [`UnlockRequest::decode`]) or names
 //!   another account or device than the host's, and on the list's branch a
 //!   list of another account than the host's: fail closed;
+//! - the home's branch verifies the home's key, not its `signer`: there
+//!   [`CheckedGrant::signer`] is none, and the grant's `signer` is only the
+//!   home's claim, never a verified device;
 //! - step 5 (plan ruling O12, posted to Astation on #234 7761400937): `E` is
 //!   used once, by the open that succeeds. A grant that passes 1 to 4 but
 //!   doesn't open is refused to its custodian (`unlock_result` `refused`)
@@ -73,8 +87,12 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use super::check::{CheckedRequest, Confirmation, DeniedCode, RequestRefusal, require_custodian};
-use super::request::{UnlockRequest, request_hash, unlock_info};
+use super::check::{
+    CheckedRequest, Confirmation, DeniedCode, RequestRefusal, Verdict, release_verdict,
+    require_custodian, require_held,
+};
+use super::request::{MAX_STATEMENT_BYTES, UnlockRequest, request_hash, shown_ok, unlock_info};
+use super::window::StaleKey;
 use crate::custody::custodians::{Standing, custodian, standing};
 use crate::custody::object::{STORAGE_KEY_BYTES, kid_ok};
 use crate::domain::{SignLabel, SigningInput};
@@ -130,6 +148,9 @@ impl UnlockGrantV2 {
     /// Step 1: the strict reader of a statement's exact bytes. Every
     /// refusal is `malformed`.
     pub fn parse(statement: &[u8]) -> std::result::Result<UnlockGrantV2, GrantRefusal> {
+        if statement.len() > MAX_STATEMENT_BYTES {
+            return Err(GrantRefusal::malformed("a grant is at most 1 KiB"));
+        }
         let fields =
             dec(statement).map_err(|_| GrantRefusal::malformed("the statement doesn't decode"))?;
         if fields.first().copied() != Some(Self::LABEL.as_bytes()) {
@@ -162,13 +183,26 @@ impl UnlockGrantV2 {
         let grant = UnlockGrantV2 {
             account: text(fields[1])?,
             signer: id(fields[2], "signer is outside the id rule")?,
-            device_id: id(fields[3], "device_id is outside the id rule")?,
+            device_id: own_id(text(fields[3])?)?,
             storage_kid,
             request_hash: hash(fields[5], "the request hash isn't 32 bytes")?,
             sealed_hash: hash(fields[6], "sealed_hash isn't 32 bytes")?,
         };
         debug_assert_eq!(grant.encode(), statement);
         Ok(grant)
+    }
+}
+
+/// Step 1's `device_id`: a host's own id (its `atem_device_id`), which a host
+/// verified before device lists may hold outside the list's id rule (a
+/// non-ASCII `atem_id`): 1 to 128 bytes of UTF-8 a custodian can show.
+fn own_id(id: String) -> std::result::Result<String, GrantRefusal> {
+    if (1..=128).contains(&id.len()) && shown_ok(&id) {
+        Ok(id)
+    } else {
+        Err(GrantRefusal::malformed(
+            "device_id isn't 1 to 128 bytes of a host's id",
+        ))
     }
 }
 
@@ -210,10 +244,17 @@ impl GrantWire {
                 .filter(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
                 .ok_or_else(|| GrantRefusal::malformed(what))
         }
+        // Each field at most 1 KiB decoded, refused by its text's length
+        // before it is decoded.
+        const MAX_TEXT: usize = MAX_STATEMENT_BYTES.div_ceil(3) * 4;
         let b64 = |o: &Map<String, Value>, k: &str| {
             o[k].as_str()
+                .filter(|t| t.len() <= MAX_TEXT)
                 .and_then(|t| STANDARD.decode(t).ok())
-                .ok_or_else(|| GrantRefusal::malformed("a field isn't standard base64"))
+                .filter(|bytes| bytes.len() <= MAX_STATEMENT_BYTES)
+                .ok_or_else(|| {
+                    GrantRefusal::malformed("a field isn't standard base64 of at most 1 KiB")
+                })
         };
         let o = exactly(
             value,
@@ -325,18 +366,50 @@ impl std::fmt::Display for GrantRefusal {
 
 impl std::error::Error for GrantRefusal {}
 
-/// Who judges a grant's signer (step 2).
+/// Who judges a grant's signer (step 2): the host's committed device list
+/// when one is pinned, else the home Astation's branch. Only [`Judge::of`]
+/// gives the home's branch, and only with no list: with a list pinned the
+/// home is a custodian like any other (e2e-encryption.md "The home
+/// Astation's branch"), so a caller can't take the home's branch for a host
+/// that has a list.
 #[derive(Debug, Clone, Copy)]
-pub enum Judge<'a> {
+pub struct Judge<'a>(By<'a>);
+
+#[derive(Debug, Clone, Copy)]
+enum By<'a> {
+    List(&'a Membership),
+    Home(&'a PublicKey),
+}
+
+impl<'a> Judge<'a> {
     /// The host's committed device list: a custodian at its head (its last
     /// committed head on a frozen list).
-    List(&'a Membership),
-    /// No list pinned: the home Astation's branch, with the
+    pub fn list(list: &'a Membership) -> Judge<'a> {
+        Judge(By::List(list))
+    }
+
+    /// The host's judge: its committed `list` when one is pinned (the home's
+    /// key then decides nothing), else the home's branch with the
     /// `astation_sign_pub` the host pinned for its home (P-256 SEC1, the
-    /// Mac's device-list `auth_key`). The host takes this branch only for
-    /// its home, the paired Astation, on a link that Astation
-    /// authenticated (plan ruling O26); the core checks the signature.
-    Home { astation_sign_pub: &'a PublicKey },
+    /// Mac's device-list `auth_key`); none with neither. The host takes the
+    /// home's branch only for its home, the paired Astation, on a link that
+    /// Astation authenticated (plan ruling O26); the core checks the
+    /// signature.
+    pub fn of(
+        list: Option<&'a Membership>,
+        home_astation_sign_pub: Option<&'a PublicKey>,
+    ) -> Option<Judge<'a>> {
+        match (list, home_astation_sign_pub) {
+            (Some(list), _) => Some(Judge::list(list)),
+            (None, Some(home)) => Some(Judge(By::Home(home))),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether this is the home's branch.
+    pub fn is_home(&self) -> bool {
+        matches!(self.0, By::Home(_))
+    }
 }
 
 /// Step 2 on the list's branch: the signer's `auth_key` if it is a
@@ -387,9 +460,9 @@ pub fn check_grant(
     // 1.
     let statement = UnlockGrantV2::parse(&grant.statement)?;
     // 2.
-    let key = match judge {
-        Judge::List(list) => signer_key(list, &statement.signer)?,
-        Judge::Home { astation_sign_pub } => {
+    let key = match judge.0 {
+        By::List(list) => signer_key(list, &statement.signer)?,
+        By::Home(astation_sign_pub) => {
             if astation_sign_pub.alg() != Alg::P256 {
                 return Err(GrantRefusal::new(
                     GrantCode::SignerNotP256,
@@ -411,7 +484,7 @@ pub fn check_grant(
         ));
     }
     // 4.
-    if let Judge::List(list) = judge
+    if let By::List(list) = judge.0
         && list.account_id() != account_id
     {
         return Err(GrantRefusal::mismatch(
@@ -423,7 +496,7 @@ pub fn check_grant(
             "another account or device than the host's",
         ));
     }
-    let in_flight = UnlockRequest::parse(request)
+    let in_flight = UnlockRequest::decode(request)
         .map_err(|_| GrantRefusal::mismatch("the request in flight isn't an unlock request"))?;
     if in_flight.account != account_id || in_flight.device_id != device_id {
         return Err(GrantRefusal::mismatch(
@@ -453,6 +526,7 @@ pub fn check_grant(
         encapped_key: grant.encapped_key.clone(),
         ciphertext: grant.ciphertext.clone(),
         info,
+        by_home: judge.is_home(),
     })
 }
 
@@ -465,6 +539,7 @@ pub struct CheckedGrant {
     encapped_key: Vec<u8>,
     ciphertext: Vec<u8>,
     info: Vec<u8>,
+    by_home: bool,
 }
 
 impl CheckedGrant {
@@ -472,10 +547,18 @@ impl CheckedGrant {
         &self.grant
     }
 
-    /// Who granted it: the custodian's device id (the home's, on its
-    /// branch, as its grant names it).
-    pub fn signer(&self) -> &str {
-        &self.grant.signer
+    /// Who granted it, verified: the custodian whose standing at the host's
+    /// committed head the check found. None on the home's branch, which
+    /// verifies the home's pinned key, not its `signer`: the grant's
+    /// `signer` there ([`grant`](Self::grant)) is only the home's claim,
+    /// never to be recorded as a verified device.
+    pub fn signer(&self) -> Option<&str> {
+        (!self.by_home).then_some(self.grant.signer.as_str())
+    }
+
+    /// Whether the home's branch accepted it.
+    pub fn by_home(&self) -> bool {
+        self.by_home
     }
 
     /// The kid of the key released: the sealed file to open with it.
@@ -526,34 +609,51 @@ impl CheckedGrant {
 /// A grant waiting for its signature: built from a [`CheckedRequest`] and
 /// the key the custodian holds, sealed, held as its exact bytes. Nothing
 /// changes the held statement or seal. The signature is the custodian's
-/// `auth_key`'s with a fresh confirmation every time (the confirmations the
-/// verdict names, [`confirmations`](Self::confirmations), come first).
+/// `auth_key`'s with a fresh confirmation every time; the confirmations the
+/// verdict names ([`confirmations`](Self::confirmations), with the
+/// stale-key facts to show, [`stale_key`](Self::stale_key)) are what the
+/// signer asks, and [`finish`](Self::finish) takes the ones the owner gave.
 #[derive(Debug, Clone)]
 pub struct UnlockGrantRequest {
     statement: UnlockGrantV2,
     bytes: Vec<u8>,
     key: PublicKey,
     sealed: Sealed,
-    confirmations: &'static [Confirmation],
+    verdict: Verdict,
 }
 
 impl UnlockGrantRequest {
     /// The grant for `checked`, by its custodian at `list`'s head (the list
-    /// it signs at), releasing `storage_key`, sealed with a fresh ephemeral.
-    /// Refused before anything is sealed: the signer isn't a custodian at
-    /// `list`'s head, or the list is frozen (`not_a_custodian`; the owner
-    /// may have taken a while); the list is another account's than the
-    /// request's (`bad_request`); `storage_key` isn't the held copy's (its
-    /// `key_check`; `no_custody`); a request `e_pub` no seal takes (a
-    /// low-order point; `bad_request`).
+    /// it signs at) and its clock `now_ms` ([`crate::custody::custodian_now`]),
+    /// releasing `storage_key`, sealed with a fresh ephemeral. The owner may
+    /// have taken a while, so it is refused before anything is sealed, as
+    /// the checks would refuse it now:
+    /// - the signer isn't a custodian at `list`'s head, or the list is frozen
+    ///   (`not_a_custodian`);
+    /// - the list is another account's than the request's (`bad_request`);
+    /// - the held copy isn't one a read would accept at `list`'s head: its
+    ///   host removed, or verified again (a newer generation), since the
+    ///   check (`no_custody`, step 3);
+    /// - the request's `time` is now more than 300 s away (`time`), or the
+    ///   copy now beyond W (`copy_too_old`), or the verdict would now ask a
+    ///   confirmation the owner wasn't asked (a copy that crossed W while
+    ///   asked: `copy_too_old`; check it again through the stale-key path);
+    /// - `storage_key` isn't the held copy's (its `key_check`; `no_custody`);
+    /// - the request's `e_pub` takes no seal (a low-order point, which the
+    ///   check refuses already; `bad_request`).
     pub fn new(
         list: &Membership,
         checked: &CheckedRequest,
         storage_key: &[u8; STORAGE_KEY_BYTES],
+        now_ms: u64,
     ) -> std::result::Result<UnlockGrantRequest, RequestRefusal> {
-        Self::build(list, checked, storage_key, |recipient, info, key| {
-            hpke::seal(recipient, info, b"", key)
-        })
+        Self::build(
+            list,
+            checked,
+            storage_key,
+            now_ms,
+            |recipient, info, key| hpke::seal(recipient, info, b"", key),
+        )
     }
 
     /// `new` with the HPKE ephemeral `DeriveKeyPair(ikm_e)` (known-answer
@@ -563,17 +663,23 @@ impl UnlockGrantRequest {
         list: &Membership,
         checked: &CheckedRequest,
         storage_key: &[u8; STORAGE_KEY_BYTES],
+        now_ms: u64,
         ikm_e: &[u8; 32],
     ) -> std::result::Result<UnlockGrantRequest, RequestRefusal> {
-        Self::build(list, checked, storage_key, |recipient, info, key| {
-            hpke::seal_with_ikm(recipient, info, b"", key, ikm_e)
-        })
+        Self::build(
+            list,
+            checked,
+            storage_key,
+            now_ms,
+            |recipient, info, key| hpke::seal_with_ikm(recipient, info, b"", key, ikm_e),
+        )
     }
 
     fn build(
         list: &Membership,
         checked: &CheckedRequest,
         storage_key: &[u8; STORAGE_KEY_BYTES],
+        now_ms: u64,
         seal: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<Sealed>,
     ) -> std::result::Result<UnlockGrantRequest, RequestRefusal> {
         let signer = require_custodian(list, checked.custodian())?;
@@ -584,7 +690,14 @@ impl UnlockGrantRequest {
                 "the request's account isn't the custodian's list's",
             ));
         }
-        let held = checked.held();
+        let held = require_held(list, Some(checked.held()), &request.device_id)?;
+        let verdict = release_verdict(request, held, now_ms, checked.mode())?;
+        if verdict.confirmations() != checked.verdict().confirmations() {
+            return Err(RequestRefusal::new(
+                DeniedCode::CopyTooOld,
+                "the copy crossed W while the owner was asked: only the stale-key confirmation releases it now",
+            ));
+        }
         if held.rotation.key_check(storage_key) != held.key_check {
             return Err(RequestRefusal::new(
                 DeniedCode::NoCustody,
@@ -617,7 +730,7 @@ impl UnlockGrantRequest {
             statement,
             key: signer.auth_key,
             sealed,
-            confirmations: checked.verdict().confirmations(),
+            verdict,
         })
     }
 
@@ -636,9 +749,26 @@ impl UnlockGrantRequest {
         &self.statement.signer
     }
 
-    /// The confirmations the owner gives first, in order (the verdict's).
+    /// The confirmations the owner gives, in order (the verdict's, at the
+    /// clock it was built by): the signer asks each, and
+    /// [`finish`](Self::finish) takes the ones given.
     pub fn confirmations(&self) -> &'static [Confirmation] {
-        self.confirmations
+        self.verdict.confirmations()
+    }
+
+    /// The verdict it was built under.
+    pub fn verdict(&self) -> &Verdict {
+        &self.verdict
+    }
+
+    /// The stale-key confirmation's facts (the key's age in days, the host,
+    /// the date) the signer shows with its second confirmation, when the
+    /// verdict asks one; none otherwise.
+    pub fn stale_key(&self) -> Option<&StaleKey> {
+        match &self.verdict {
+            Verdict::StaleKeyPrompt(facts) => Some(facts),
+            Verdict::Prompt | Verdict::AutoRelease => None,
+        }
     }
 
     pub fn encapped_key(&self) -> &[u8] {
@@ -657,8 +787,16 @@ impl UnlockGrantRequest {
     /// The grant on the wire with `signature` (64-byte `r‖s`, either S)
     /// normalized to low S, once it verifies under the custodian's
     /// `auth_key` over the held statement; `Error::BadSignature` otherwise
-    /// (another statement, another key).
-    pub fn finish(&self, signature: &[u8]) -> Result<GrantWire> {
+    /// (another statement, another key). `confirmed` are the confirmations
+    /// the owner gave, in order: exactly the verdict's
+    /// ([`confirmations`](Self::confirmations)), else nothing is released
+    /// (`Error::Malformed`): the stale-key confirmation is never skipped.
+    pub fn finish(&self, signature: &[u8], confirmed: &[Confirmation]) -> Result<GrantWire> {
+        if confirmed != self.confirmations() {
+            return Err(Error::Malformed(
+                "the owner's confirmations aren't the ones the verdict asks",
+            ));
+        }
         if signature.len() != 64 {
             return Err(Error::BadSignature);
         }
@@ -674,14 +812,22 @@ impl UnlockGrantRequest {
 }
 
 /// Signs `request` at once with `key` through `provider` (the owner's fresh
-/// confirmation is the provider's), then [`UnlockGrantRequest::finish`].
+/// confirmation is the provider's), then [`UnlockGrantRequest::finish`]
+/// with the confirmations the owner gave (`confirmed`). Nothing is signed
+/// unless they are the verdict's.
 pub fn sign_unlock_grant(
     provider: &dyn KeyProvider,
     key: &KeyId,
     request: &UnlockGrantRequest,
+    confirmed: &[Confirmation],
 ) -> Result<GrantWire> {
+    if confirmed != request.confirmations() {
+        return Err(Error::Malformed(
+            "the owner's confirmations aren't the ones the verdict asks",
+        ));
+    }
     let signature = provider.sign(key, &request.signing_input())?;
-    request.finish(&signature)
+    request.finish(&signature, confirmed)
 }
 
 #[cfg(test)]
@@ -717,6 +863,30 @@ mod tests {
         let g = grant();
         assert_eq!(UnlockGrantV2::parse(&g.encode()), Ok(g.clone()));
         assert_eq!(fields_of(&g)[0], b"atem-unlock-grant-v2");
+        // `device_id` is a host's own id: outside the list's id rule too
+        // (a non-ASCII `atem_id`); step 4 compares it with the host's.
+        for device_id in ["私のパソコン端末-e29b-550e8400", "host/a", &"h".repeat(128)] {
+            let g = UnlockGrantV2 {
+                device_id: device_id.into(),
+                ..grant()
+            };
+            assert_eq!(UnlockGrantV2::parse(&g.encode()), Ok(g));
+        }
+        // At most 1 KiB, before decoding.
+        let at = UnlockGrantV2 {
+            account: "a".repeat(MAX_STATEMENT_BYTES - (grant().encode().len() - 6)),
+            ..grant()
+        };
+        assert_eq!(at.encode().len(), MAX_STATEMENT_BYTES);
+        assert!(UnlockGrantV2::parse(&at.encode()).is_ok());
+        let over = UnlockGrantV2 {
+            account: format!("{}a", at.account),
+            ..grant()
+        };
+        assert_eq!(
+            UnlockGrantV2::parse(&over.encode()).map_err(|r| r.code),
+            Err(GrantCode::Malformed)
+        );
         // `account` needs only to be UTF-8: step 4 judges its value.
         for account in ["", "é", &"a".repeat(300)] {
             let g = UnlockGrantV2 {
@@ -750,7 +920,13 @@ mod tests {
             ("a signer outside the id rule", with(2, b"dev mac")),
             ("an empty signer", with(2, b"")),
             ("a signer of 129 bytes", with(2, &[b'd'; 129])),
-            ("a device_id outside the id rule", with(3, b"host/a")),
+            ("an empty device_id", with(3, b"")),
+            ("a device_id of 129 bytes", with(3, &[b'h'; 129])),
+            ("a device_id with a control character", with(3, b"host\na")),
+            (
+                "a device_id with a bidi override",
+                with(3, "host\u{202e}a".as_bytes()),
+            ),
             ("an uppercase kid", with(4, b"5C6D7E8F")),
             ("a kid of 9", with(4, b"5c6d7e8f0")),
             ("a request hash of 31 bytes", with(5, &[1; 31])),
@@ -779,6 +955,20 @@ mod tests {
         assert_eq!(
             wire.sealed_hash(),
             Hash32::of_enc(&[&[4; 32][..], &[5; 48][..]])
+        );
+        // Each field's text is bounded before it is decoded: 1 KiB decoded.
+        let at_bound = GrantWire {
+            ciphertext: vec![5; MAX_STATEMENT_BYTES],
+            ..wire.clone()
+        };
+        assert!(GrantWire::from_json(&at_bound.to_json()).is_ok());
+        let over = GrantWire {
+            ciphertext: vec![5; MAX_STATEMENT_BYTES + 1],
+            ..wire.clone()
+        };
+        assert_eq!(
+            GrantWire::from_json(&over.to_json()).map_err(|r| r.code),
+            Err(GrantCode::Malformed)
         );
         let mut bad = vec![
             json!(null),

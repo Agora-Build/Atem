@@ -38,7 +38,9 @@ use atem_client::custody::unlock::{
     REQUEST_WINDOW_MS, Released, UnlockGrantRequest, UnlockGrantV2, Verdict, W_MS, check_grant,
     check_request, release_alarm, request_hash, sign_unlock_grant, unlock_info,
 };
-use atem_client::custody::{CustodyBody, CustodyObject, custodian_now, read_copy};
+use atem_client::custody::{
+    CustodyBody, CustodyObject, Rotation, Standing, custodian_now, read_copy, standing,
+};
 use atem_client::domain::{SignLabel, SigningInput};
 use atem_client::encoding::{Hash32, enc, hex};
 use atem_client::hpke;
@@ -979,6 +981,7 @@ fn the_custodians_grants_are_the_builders() {
             &rig.lists[&7],
             &checked,
             &EPOCH_2_KEY,
+            CHECK_NOW,
             &unhex32(s(&case["details"]["ikm_e"])),
         )
         .unwrap();
@@ -989,6 +992,7 @@ fn the_custodians_grants_are_the_builders() {
             &rig.book.provider,
             &KeyId::new(format!("{custodian}/auth")),
             &request,
+            &[Confirmation::Fresh],
         )
         .unwrap();
         assert_eq!(wire.to_json(), case["wire"], "{name}");
@@ -1039,11 +1043,9 @@ fn every_grant_check_gives_its_outcome() {
         let home;
         let judge = if case["host_head"].is_null() {
             home = PublicKey::new(Alg::P256, &unhex(s(&case["home_astation_sign_pub"]))).unwrap();
-            Judge::Home {
-                astation_sign_pub: &home,
-            }
+            Judge::of(None, Some(&home)).unwrap()
         } else {
-            Judge::List(rig.list(&case["host_head"]))
+            Judge::list(rig.list(&case["host_head"]))
         };
         let got = accept(&rig, &wire, &request, judge);
         let expect = &case["expect"];
@@ -1079,7 +1081,7 @@ fn a_grant_check_reports_the_earlier_of_every_adjacent_pair() {
             ..by_mac.clone()
         }
     };
-    let at = |head: u64| Judge::List(&rig.lists[&head]);
+    let at = |head: u64| Judge::list(&rig.lists[&head]);
     let code = |wire: &GrantWire, judge: Judge| {
         check_grant(wire, &r2, judge, ACCOUNT, HOST)
             .map(|_| ())
@@ -1133,9 +1135,7 @@ fn a_grant_check_reports_the_earlier_of_every_adjacent_pair() {
     let home = rig.book.public("dev-mac/auth");
     let desk = rig.book.public("dev-desk/auth");
     fn home_judge(key: &PublicKey) -> Judge<'_> {
-        Judge::Home {
-            astation_sign_pub: key,
-        }
+        Judge::of(None, Some(key)).unwrap()
     }
     assert_eq!(code(&eight, home_judge(&home)), Err(GrantCode::Malformed));
     assert_eq!(
@@ -1188,7 +1188,7 @@ fn a_host_or_the_recovery_key_is_no_custodian() {
             ..by_mac.clone()
         };
         let refused =
-            check_grant(&wire, &r2, Judge::List(&rig.lists[&13]), ACCOUNT, HOST).unwrap_err();
+            check_grant(&wire, &r2, Judge::list(&rig.lists[&13]), ACCOUNT, HOST).unwrap_err();
         assert_eq!(
             refused.code,
             GrantCode::SignerNotCustodian,
@@ -1209,7 +1209,7 @@ fn every_mismatch_is_step_4s() {
     let (r1, _) = rig.signed("for-epoch-1");
     let list = &rig.lists[&7];
     let mismatch = |wire: &GrantWire, request: &[u8], account: &str, device: &str| {
-        check_grant(wire, request, Judge::List(list), account, device)
+        check_grant(wire, request, Judge::list(list), account, device)
             .err()
             .map(|r| r.code)
     };
@@ -1304,18 +1304,18 @@ fn a_grant_that_doesnt_open_leaves_e_for_the_next() {
         encapped_key: by_mac.encapped_key.clone(),
         ciphertext,
     };
-    assert!(check_grant(&broken, &r2, Judge::List(list), ACCOUNT, HOST).is_ok());
+    assert!(check_grant(&broken, &r2, Judge::list(list), ACCOUNT, HOST).is_ok());
     assert_eq!(
-        grant_outcome(&accept(&rig, &broken, &r2, Judge::List(list))),
+        grant_outcome(&accept(&rig, &broken, &r2, Judge::list(list))),
         "open_failed"
     );
     // E still opens the next grant.
     assert_eq!(
-        accept(&rig, &by_mac, &r2, Judge::List(list)).unwrap(),
+        accept(&rig, &by_mac, &r2, Judge::list(list)).unwrap(),
         EPOCH_2_KEY
     );
     // The plaintext's length.
-    let checked = check_grant(&by_mac, &r2, Judge::List(list), ACCOUNT, HOST).unwrap();
+    let checked = check_grant(&by_mac, &r2, Judge::list(list), ACCOUNT, HOST).unwrap();
     for bad in [&[0u8; 31][..], &[0u8; 33][..], &[][..]] {
         assert_eq!(
             checked.finish_open(Some(bad)).unwrap_err().code,
@@ -1330,7 +1330,7 @@ fn a_grant_that_doesnt_open_leaves_e_for_the_next() {
         *checked.finish_open(Some(&EPOCH_2_KEY)).unwrap(),
         EPOCH_2_KEY
     );
-    assert_eq!(checked.signer(), "dev-mac");
+    assert_eq!(checked.signer(), Some("dev-mac"));
     assert_eq!(checked.storage_kid(), "5c6d7e8f");
 }
 
@@ -1362,17 +1362,22 @@ fn a_custodians_grant_is_what_the_host_accepts() {
         Mode::Prompt,
     )
     .unwrap();
-    let request = UnlockGrantRequest::new(list, &checked, &opened.storage_key).unwrap();
-    let again = UnlockGrantRequest::new(list, &checked, &opened.storage_key).unwrap();
+    let request = UnlockGrantRequest::new(list, &checked, &opened.storage_key, CHECK_NOW).unwrap();
+    let again = UnlockGrantRequest::new(list, &checked, &opened.storage_key, CHECK_NOW).unwrap();
     assert_ne!(
         request.encapped_key(),
         again.encapped_key(),
         "a fresh ephemeral each time"
     );
-    let wire =
-        sign_unlock_grant(&rig.book.provider, &KeyId::new("dev-mac/auth"), &request).unwrap();
+    let wire = sign_unlock_grant(
+        &rig.book.provider,
+        &KeyId::new("dev-mac/auth"),
+        &request,
+        &[Confirmation::Fresh],
+    )
+    .unwrap();
     assert_eq!(
-        accept(&rig, &wire, &statement, Judge::List(list)).unwrap(),
+        accept(&rig, &wire, &statement, Judge::list(list)).unwrap(),
         EPOCH_2_KEY
     );
     // And through the home's branch, when dev-mac is the home.
@@ -1382,9 +1387,7 @@ fn a_custodians_grant_is_what_the_host_accepts() {
             &rig,
             &wire,
             &statement,
-            Judge::Home {
-                astation_sign_pub: &home
-            }
+            Judge::of(None, Some(&home)).unwrap()
         )
         .unwrap(),
         EPOCH_2_KEY
@@ -1409,7 +1412,7 @@ fn a_custodians_grant_is_what_the_host_accepts() {
     )
     .unwrap();
     assert_eq!(
-        UnlockGrantRequest::new(list, &stale, &opened.storage_key)
+        UnlockGrantRequest::new(list, &stale, &opened.storage_key, past)
             .unwrap()
             .confirmations(),
         [Confirmation::Fresh, Confirmation::StaleKey]
@@ -1436,15 +1439,19 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
         Mode::Prompt,
     )
     .unwrap();
-    let refused = UnlockGrantRequest::new(&rig.lists[&7], &checked, &[0xf3; 32]).unwrap_err();
+    let refused =
+        UnlockGrantRequest::new(&rig.lists[&7], &checked, &[0xf3; 32], CHECK_NOW).unwrap_err();
     assert_eq!(refused.code, DeniedCode::NoCustody);
     // dev-phone demoted at 8, while the owner was asked.
-    let refused = UnlockGrantRequest::new(&rig.lists[&8], &checked, &EPOCH_2_KEY).unwrap_err();
+    let refused =
+        UnlockGrantRequest::new(&rig.lists[&8], &checked, &EPOCH_2_KEY, CHECK_NOW).unwrap_err();
     assert_eq!(refused.code, DeniedCode::NotACustodian);
-    let refused = UnlockGrantRequest::new(&rig.frozen_at_7(), &checked, &EPOCH_2_KEY).unwrap_err();
+    let refused =
+        UnlockGrantRequest::new(&rig.frozen_at_7(), &checked, &EPOCH_2_KEY, CHECK_NOW).unwrap_err();
     assert_eq!(refused.code, DeniedCode::NotACustodian);
     // Signed by another key.
-    let request = UnlockGrantRequest::new(&rig.lists[&7], &checked, &EPOCH_2_KEY).unwrap();
+    let request =
+        UnlockGrantRequest::new(&rig.lists[&7], &checked, &EPOCH_2_KEY, CHECK_NOW).unwrap();
     assert_eq!(
         hex(request.statement().request_hash.as_bytes()),
         request_hash(&statement).to_hex()
@@ -1454,9 +1461,31 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
         .provider
         .sign(&KeyId::new("dev-mac/auth"), &request.signing_input())
         .unwrap();
-    assert!(request.finish(&by_mac).is_err());
-    assert!(sign_unlock_grant(&rig.book.provider, &KeyId::new("dev-mac/auth"), &request).is_err());
-    assert!(request.finish(&[0; 63]).is_err());
+    assert!(request.finish(&by_mac, &[Confirmation::Fresh]).is_err());
+    assert!(
+        sign_unlock_grant(
+            &rig.book.provider,
+            &KeyId::new("dev-mac/auth"),
+            &request,
+            &[Confirmation::Fresh]
+        )
+        .is_err()
+    );
+    assert!(request.finish(&[0; 63], &[Confirmation::Fresh]).is_err());
+    // The owner's confirmations must be the verdict's (the stale-key one is
+    // never skipped, never added).
+    let own = rig
+        .book
+        .provider
+        .sign(&KeyId::new("dev-phone/auth"), &request.signing_input())
+        .unwrap();
+    assert!(request.finish(&own, &[]).is_err());
+    assert!(
+        request
+            .finish(&own, &[Confirmation::Fresh, Confirmation::StaleKey])
+            .is_err()
+    );
+    assert_eq!(request.stale_key(), None);
     let own = rig
         .book
         .provider
@@ -1464,8 +1493,13 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
         .unwrap();
     // Either S verifies to the same low-S signature.
     let high = {
-        let low =
-            p256::ecdsa::Signature::from_slice(&request.finish(&own).unwrap().signature).unwrap();
+        let low = p256::ecdsa::Signature::from_slice(
+            &request
+                .finish(&own, &[Confirmation::Fresh])
+                .unwrap()
+                .signature,
+        )
+        .unwrap();
         let (r, s) = low.split_scalars();
         p256::ecdsa::Signature::from_scalars(r, -*s)
             .unwrap()
@@ -1473,8 +1507,14 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
             .to_vec()
     };
     assert_eq!(
-        request.finish(&high).unwrap().signature,
-        request.finish(&own).unwrap().signature
+        request
+            .finish(&high, &[Confirmation::Fresh])
+            .unwrap()
+            .signature,
+        request
+            .finish(&own, &[Confirmation::Fresh])
+            .unwrap()
+            .signature
     );
     // The signing input names its label.
     assert_eq!(request.signing_input().label(), SignLabel::UnlockGrantV2);
@@ -1540,5 +1580,496 @@ fn every_unlock_run_ends_only_by_a_grant_a_denial_or_expiry() {
             .collect();
         assert_eq!(json!(recorded), expect["recorded"], "{name}");
         assert_eq!(run.is_open("u-1"), run.ended().is_none(), "{name}");
+    }
+}
+
+// ------------------------------------------------ the review's fixes (row 3)
+
+/// A provider that counts the signatures it was asked for: a refused grant
+/// never asks the owner.
+struct Counting<'a> {
+    keys: &'a SoftwareKeys,
+    signs: std::cell::Cell<usize>,
+}
+
+impl KeyProvider for Counting<'_> {
+    fn public_key(&self, key: &KeyId) -> atem_client::Result<PublicKey> {
+        self.keys.public_key(key)
+    }
+
+    fn sign(&self, key: &KeyId, input: &SigningInput) -> atem_client::Result<Vec<u8>> {
+        self.signs.set(self.signs.get() + 1);
+        self.keys.sign(key, input)
+    }
+
+    fn x25519(
+        &self,
+        key: &KeyId,
+        peer: &[u8; 32],
+    ) -> atem_client::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.keys.x25519(key, peer)
+    }
+
+    fn hpke_open(
+        &self,
+        key: &KeyId,
+        enc: &[u8],
+        ct: &[u8],
+        info: &[u8],
+        aad: &[u8],
+    ) -> atem_client::Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.keys.hpke_open(key, enc, ct, info, aad)
+    }
+}
+
+/// I1: a copy is held only while a read would accept it now: its account
+/// and genesis the custodian's list's, its host current there at the copy's
+/// generation. A host removed (head 10), or verified again (head 9: its
+/// newest generation is 2, the copy's 1), or another account's copy, is
+/// `no_custody`, though the custodian is one at those heads.
+#[test]
+fn a_held_copy_counts_only_while_a_read_would_accept_it() {
+    let rig = Rig::load();
+    let held = rig.body("e2-dev-mac");
+    let (statement, signature) = rig.signed("for-epoch-2");
+    let check = |list: &Membership, held: &CustodyBody| {
+        check_request(
+            list,
+            "dev-mac",
+            Some(held),
+            &statement,
+            &signature,
+            CHECK_NOW,
+            Mode::Prompt,
+        )
+        .map(|_| ())
+        .map_err(|r| r.code)
+    };
+    for head in [9, 10] {
+        assert_eq!(standing(&rig.lists[&head], "dev-mac"), Standing::Custodian);
+    }
+    assert!(rig.lists[&10].host("host-a").is_none());
+    assert_eq!(check(&rig.lists[&10], &held), Err(DeniedCode::NoCustody));
+    assert_eq!(rig.lists[&9].host("host-a").unwrap().host_trust_gen, 2);
+    assert_eq!(check(&rig.lists[&9], &held), Err(DeniedCode::NoCustody));
+    let other = |change: &dyn Fn(&mut Rotation)| {
+        let mut body = held.clone();
+        change(&mut body.rotation);
+        body
+    };
+    let other_account = other(&|r| r.account_id = "acct-test-2".into());
+    assert_eq!(
+        check(&rig.lists[&7], &other_account),
+        Err(DeniedCode::NoCustody)
+    );
+    let other_genesis = other(&|r| r.genesis_hash = Hash32([7; 32]));
+    assert_eq!(
+        check(&rig.lists[&7], &other_genesis),
+        Err(DeniedCode::NoCustody)
+    );
+    let older = other(&|r| r.host_trust_gen = 2);
+    assert_eq!(check(&rig.lists[&7], &older), Err(DeniedCode::NoCustody));
+    // The same copy at 7, where host-a is current at generation 1: held.
+    assert_eq!(check(&rig.lists[&7], &held), Ok(()));
+    // At 9 the generation-2 copy is the one held: its own request prompts.
+    let g2 = rig.body("g2e1-dev-mac");
+    let signer = [
+        "unlock_auth",
+        "unlock_auth_after_again",
+        "unlock_auth_after_reset",
+    ]
+    .into_iter()
+    .find(|k| {
+        rig.unlock_keys
+            .public_key(&KeyId::new(*k))
+            .unwrap()
+            .as_bytes()
+            == g2.rotation.unlock_auth_pub
+    })
+    .unwrap();
+    let request = UnlockRequest {
+        storage_kid: g2.rotation.storage_kid.clone(),
+        ..UnlockRequest::parse(&statement).unwrap()
+    };
+    let (g2_statement, g2_signature) = rig.sign(&request, signer);
+    let checked = check_request(
+        &rig.lists[&9],
+        "dev-mac",
+        Some(&g2),
+        &g2_statement,
+        &g2_signature,
+        CHECK_NOW,
+        Mode::Prompt,
+    );
+    assert_eq!(code_of(&checked), "prompt");
+}
+
+/// I1's place in the order: the held copy's standing is step 3's, after the
+/// request's own form (2) and before its signature (4) and kid (5).
+#[test]
+fn the_held_copys_standing_is_step_3s() {
+    let rig = Rig::load();
+    let held = rig.body("e2-dev-mac");
+    let (good, _) = rig.signed("for-epoch-2");
+    let base = UnlockRequest::parse(&good).unwrap();
+    let code = |head: u64, held: &CustodyBody, (statement, signature): (Vec<u8>, Vec<u8>)| {
+        check_request(
+            &rig.lists[&head],
+            "dev-mac",
+            Some(held),
+            &statement,
+            &signature,
+            CHECK_NOW,
+            Mode::Prompt,
+        )
+        .map(|_| ())
+        .map_err(|r| r.code)
+    };
+    // 2 before 3: a bad request, for a removed host.
+    assert_eq!(
+        code(10, &held, (b"garbage".to_vec(), vec![0; 64])),
+        Err(DeniedCode::BadRequest)
+    );
+    // 3 before 4: a removed host, an older generation, another account's
+    // copy, each with a signature by another key.
+    let other_key = rig.sign(&base, "unlock_auth_after_reset");
+    assert_eq!(
+        code(10, &held, other_key.clone()),
+        Err(DeniedCode::NoCustody)
+    );
+    assert_eq!(
+        code(9, &held, other_key.clone()),
+        Err(DeniedCode::NoCustody)
+    );
+    let mut other_account = held.clone();
+    other_account.rotation.account_id = "acct-test-2".into();
+    assert_eq!(
+        code(7, &other_account, other_key),
+        Err(DeniedCode::NoCustody)
+    );
+    // 3 before 5: a removed host, another kid.
+    let other_kid = UnlockRequest {
+        storage_kid: "4e5f6a7b".into(),
+        ..base.clone()
+    };
+    assert_eq!(
+        code(10, &held, rig.sign(&other_kid, "unlock_auth")),
+        Err(DeniedCode::NoCustody)
+    );
+}
+
+/// I1 and M1 at signing: the builder checks again, at the list it signs at
+/// and the clock it signs by, the host's standing (removed, or verified
+/// again, while the owner was asked: `no_custody`), the request's time
+/// (`time`) and W (`copy_too_old`, or a stale-key confirmation the owner
+/// wasn't asked for).
+#[test]
+fn the_builder_checks_the_host_and_the_clock_again() {
+    let rig = Rig::load();
+    let list = &rig.lists[&7];
+    let held = rig.body("e2-dev-mac");
+    let (statement, signature) = rig.signed("for-epoch-2");
+    let checked = check_request(
+        list,
+        "dev-mac",
+        Some(&held),
+        &statement,
+        &signature,
+        CHECK_NOW,
+        Mode::Prompt,
+    )
+    .unwrap();
+    fn build(
+        list: &Membership,
+        checked: &atem_client::custody::unlock::CheckedRequest,
+        now: u64,
+    ) -> Result<(), DeniedCode> {
+        UnlockGrantRequest::new(list, checked, &EPOCH_2_KEY, now)
+            .map(|_| ())
+            .map_err(|r| r.code)
+    }
+    assert_eq!(build(list, &checked, CHECK_NOW), Ok(()));
+    assert_eq!(
+        build(&rig.lists[&10], &checked, CHECK_NOW),
+        Err(DeniedCode::NoCustody)
+    );
+    assert_eq!(
+        build(&rig.lists[&9], &checked, CHECK_NOW),
+        Err(DeniedCode::NoCustody)
+    );
+    // The request's time: 300 s still signs, 1 ms more doesn't.
+    let at = UnlockRequest::parse(&statement).unwrap().time * 1000;
+    assert_eq!(build(list, &checked, at + REQUEST_WINDOW_MS), Ok(()));
+    assert_eq!(
+        build(list, &checked, at + REQUEST_WINDOW_MS + 1),
+        Err(DeniedCode::Time)
+    );
+    // W crossed while the owner was asked.
+    let created = held.rotation.created_at;
+    let at_w = |mode: Mode| {
+        let r = UnlockRequest {
+            time: (created + W_MS) / 1000,
+            ..UnlockRequest::parse(&statement).unwrap()
+        };
+        let (statement, signature) = rig.sign(&r, "unlock_auth");
+        check_request(
+            list,
+            "dev-mac",
+            Some(&held),
+            &statement,
+            &signature,
+            created + W_MS,
+            mode,
+        )
+        .unwrap()
+    };
+    for mode in [Mode::Prompt, Mode::Auto, Mode::Stale] {
+        let checked = at_w(mode);
+        assert_eq!(build(list, &checked, created + W_MS), Ok(()), "{mode:?}");
+        // Prompt and auto: past W. Stale: within W it was one confirmation;
+        // past W it needs the stale-key one, which the owner wasn't asked.
+        assert_eq!(
+            build(list, &checked, created + W_MS + 1),
+            Err(DeniedCode::CopyTooOld),
+            "{mode:?}"
+        );
+    }
+    // A stale-key prompt beyond W stays one: it signs later still.
+    let r = UnlockRequest {
+        time: (created + W_MS + 60_000) / 1000,
+        ..UnlockRequest::parse(&statement).unwrap()
+    };
+    let (late, late_signature) = rig.sign(&r, "unlock_auth");
+    let stale = check_request(
+        list,
+        "dev-mac",
+        Some(&held),
+        &late,
+        &late_signature,
+        created + W_MS + 60_000,
+        Mode::Stale,
+    )
+    .unwrap();
+    let request =
+        UnlockGrantRequest::new(list, &stale, &EPOCH_2_KEY, created + W_MS + 120_000).unwrap();
+    assert_eq!(
+        request.confirmations(),
+        [Confirmation::Fresh, Confirmation::StaleKey]
+    );
+    // M2: the stale-key facts travel with the request to the signer.
+    let facts = request.stale_key().unwrap();
+    assert_eq!(
+        (facts.days, facts.host.as_str(), facts.date.as_str()),
+        (7, "host-a", "2026-10-30")
+    );
+    // Without the stale-key confirmation nothing is signed, and the
+    // provider (the owner's prompt) isn't even asked.
+    let counting = Counting {
+        keys: &rig.book.provider,
+        signs: std::cell::Cell::new(0),
+    };
+    let mac = KeyId::new("dev-mac/auth");
+    assert!(sign_unlock_grant(&counting, &mac, &request, &[Confirmation::Fresh]).is_err());
+    assert!(sign_unlock_grant(&counting, &mac, &request, &[]).is_err());
+    assert_eq!(counting.signs.get(), 0);
+    assert!(
+        sign_unlock_grant(
+            &counting,
+            &mac,
+            &request,
+            &[Confirmation::Fresh, Confirmation::StaleKey]
+        )
+        .is_ok()
+    );
+    assert_eq!(counting.signs.get(), 1);
+}
+
+/// M3: with a list pinned the home is a custodian like any other: the
+/// home's key decides nothing, and the home's branch is only for a host
+/// with no list. On that branch the grant's `signer` is the home's own
+/// claim, never a verified device.
+#[test]
+fn the_homes_branch_is_only_for_a_host_with_no_list() {
+    let rig = Rig::load();
+    let (r2, _) = rig.signed("for-epoch-2");
+    let by_mac = wire_of(&rig, "by-dev-mac");
+    let mac = unhex32(s(&rig.v["inputs"]["keys"]["dev-mac"]["auth_secret"]));
+    let home = rig.book.public("dev-mac/auth");
+    assert!(Judge::of(None, None).is_none());
+    assert!(Judge::of(None, Some(&home)).unwrap().is_home());
+    assert!(
+        !Judge::of(Some(&rig.lists[&7]), Some(&home))
+            .unwrap()
+            .is_home()
+    );
+    assert!(!Judge::list(&rig.lists[&7]).is_home());
+    // A grant the home signed naming a signer the list doesn't hold.
+    let statement = UnlockGrantV2 {
+        signer: "dev-newphone".into(),
+        ..UnlockGrantV2::parse(&by_mac.statement).unwrap()
+    }
+    .encode();
+    let wire = GrantWire {
+        signature: p256_sign(&mac, &statement),
+        statement,
+        ..by_mac.clone()
+    };
+    let with_list = Judge::of(Some(&rig.lists[&7]), Some(&home)).unwrap();
+    assert_eq!(
+        check_grant(&wire, &r2, with_list, ACCOUNT, HOST)
+            .unwrap_err()
+            .code,
+        GrantCode::SignerUnknown
+    );
+    let checked = check_grant(
+        &wire,
+        &r2,
+        Judge::of(None, Some(&home)).unwrap(),
+        ACCOUNT,
+        HOST,
+    )
+    .unwrap();
+    assert_eq!(checked.signer(), None);
+    assert_eq!(checked.grant().signer, "dev-newphone");
+    // A home demoted at 8 (dev-phone): with the list, its grant is refused.
+    let phone = rig.book.public("dev-phone/auth");
+    let by_phone = wire_of(&rig, "by-dev-phone");
+    assert_eq!(
+        check_grant(
+            &by_phone,
+            &r2,
+            Judge::of(Some(&rig.lists[&8]), Some(&phone)).unwrap(),
+            ACCOUNT,
+            HOST
+        )
+        .unwrap_err()
+        .code,
+        GrantCode::SignerNotCustodian
+    );
+    assert!(
+        check_grant(
+            &by_phone,
+            &r2,
+            Judge::of(None, Some(&phone)).unwrap(),
+            ACCOUNT,
+            HOST
+        )
+        .is_ok()
+    );
+}
+
+/// I2: a host verified before device lists may keep a non-ASCII `atem_id`
+/// (atem-identity.md). A custodian's strict reader refuses its request, but
+/// the host reads its own request (`decode`), and its home's v2 grant
+/// naming it is accepted on the home's branch and opens with `E`.
+#[test]
+fn a_host_with_a_non_ascii_atem_id_unlocks_through_its_home() {
+    let rig = Rig::load();
+    let cjk = "私のパソコン端末-e29b-550e8400";
+    let (r2, _) = rig.signed("for-epoch-2");
+    let request = UnlockRequest {
+        device_id: cjk.into(),
+        ..UnlockRequest::parse(&r2).unwrap()
+    };
+    let (statement, signature) = rig.sign(&request, "unlock_auth");
+    assert!(UnlockRequest::parse(&statement).is_err());
+    assert_eq!(UnlockRequest::decode(&statement).unwrap(), request);
+    // A custodian refuses it: no list holds such a host.
+    let held = rig.body("e2-dev-mac");
+    let refused = check_request(
+        &rig.lists[&7],
+        "dev-mac",
+        Some(&held),
+        &statement,
+        &signature,
+        CHECK_NOW,
+        Mode::Prompt,
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, DeniedCode::BadRequest);
+    // The home's v2 grant, sealed to E, naming the host.
+    let hash = request_hash(&statement);
+    let info = unlock_info(ACCOUNT, cjk, &request.storage_kid, hash.as_bytes());
+    let sealed = hpke::seal(&rig.e_pub(), &info, b"", &EPOCH_2_KEY).unwrap();
+    let grant = UnlockGrantV2 {
+        account: ACCOUNT.into(),
+        signer: "dev-mac".into(),
+        device_id: cjk.into(),
+        storage_kid: request.storage_kid.clone(),
+        request_hash: hash,
+        sealed_hash: sealed.hash(),
+    };
+    assert_eq!(UnlockGrantV2::parse(&grant.encode()).unwrap(), grant);
+    let mac = unhex32(s(&rig.v["inputs"]["keys"]["dev-mac"]["auth_secret"]));
+    let wire = GrantWire {
+        signature: p256_sign(&mac, &grant.encode()),
+        statement: grant.encode(),
+        encapped_key: sealed.enc.to_vec(),
+        ciphertext: sealed.ct.clone(),
+    };
+    let home = rig.book.public("dev-mac/auth");
+    let checked = check_grant(
+        &wire,
+        &statement,
+        Judge::of(None, Some(&home)).unwrap(),
+        ACCOUNT,
+        cjk,
+    )
+    .unwrap();
+    let e = unhex32(s(&rig.v["inputs"]["keys"]["E"]["secret"]));
+    let opened = hpke::open_with_secret(
+        &e,
+        checked.encapped_key(),
+        checked.ciphertext(),
+        checked.info(),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(*checked.finish_open(Some(&opened)).unwrap(), EPOCH_2_KEY);
+    // Another host's id, or one with a control character, is no host's own.
+    assert_eq!(
+        check_grant(
+            &wire,
+            &statement,
+            Judge::of(None, Some(&home)).unwrap(),
+            ACCOUNT,
+            "host-a"
+        )
+        .unwrap_err()
+        .code,
+        GrantCode::Mismatch
+    );
+}
+
+/// M7: a request whose `e_pub` is a low-order point (no seal can be made
+/// to it) is `bad_request` at step 2, before any prompt.
+#[test]
+fn a_low_order_e_pub_is_refused_before_the_prompt() {
+    let rig = Rig::load();
+    let (r2, _) = rig.signed("for-epoch-2");
+    let held = rig.body("e2-dev-mac");
+    let mut p_minus_1 = [0xff; 32];
+    p_minus_1[0] = 0xec;
+    p_minus_1[31] = 0x7f;
+    let mut one = [0; 32];
+    one[0] = 1;
+    for e_pub in [[0; 32], one, p_minus_1] {
+        let request = UnlockRequest {
+            e_pub,
+            ..UnlockRequest::parse(&r2).unwrap()
+        };
+        let (statement, signature) = rig.sign(&request, "unlock_auth");
+        let refused = check_request(
+            &rig.lists[&7],
+            "dev-mac",
+            Some(&held),
+            &statement,
+            &signature,
+            CHECK_NOW,
+            Mode::Prompt,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, DeniedCode::BadRequest);
+        assert!(hpke::seal(&e_pub, b"", b"", &EPOCH_2_KEY).is_err());
     }
 }

@@ -38,7 +38,9 @@ pub use grant::{
     CheckedGrant, GrantCode, GrantRefusal, GrantWire, Judge, UnlockGrantRequest, UnlockGrantV2,
     check_grant, sign_unlock_grant,
 };
-pub use request::{MAX_BOOT_ID_BYTES, UnlockRequest, request_hash, unlock_info};
+pub use request::{
+    MAX_BOOT_ID_BYTES, MAX_STATEMENT_BYTES, UnlockRequest, request_hash, unlock_info,
+};
 pub use run::{Answer, Ended, Recorded, Step, UNLOCK_TTL_MS, UnlockRun};
 pub use window::{
     DAY_MS, KEEP_ALIVE_MS, RELEASE_MARGIN_MS, ReleaseAlarm, Released, StaleKey, W_MS,
