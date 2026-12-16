@@ -4077,7 +4077,8 @@ fetches its own device list over its one link; the Station counts the
 acknowledgments and reports revocations to the Portal (design I.5.8,
 "Transport", "Which host is calling", "Heads", "Acknowledgment" and
 "Delivery progress is not application"; I.6.5). A host in §11's **Off**
-mode (not opted in, nothing kept) makes none of these calls. **Built in step 4 (2026-11-14), behind the
+mode (not opted in, nothing kept) makes none of these calls (unlock
+custody's aside, below: its `membership_fetch` and its puts). **Built in step 4 (2026-11-14), behind the
 debug-only hook:** with the control feeds on (an opted-in host, or §11's
 controls-only mode), the host makes all three of
 its calls, `membership_fetch`, `control_sync` and `control_ack`. They are
@@ -4125,7 +4126,24 @@ per slot. Types: `atem_client::control::relay` (`CustodyPut`,
 `CustodyPutResult`) and `atem_client::custody` (`put_check`, `keeps`,
 `ReferenceStore`, `read_answer`); vectors in
 [fixtures/r9-vectors-station-calls.json](fixtures/r9-vectors-station-calls.json)'s
-`custody`. No host makes them yet (the custody build's row 7).
+`custody`. **Built behind a debug-only gate** (the custody build's row 7,
+the hook's `host.unlock`, released at its cutover, row 13): on a host
+with a pinned device list the Station link runs for custody in every
+mode, the control feeds off included (plan ruling O8): its device-list
+part (`heads`, then `membership_fetch`, as above: "The host's head") and
+the custody puts, and nothing else of this section (no `control_sync`, no
+`control_ack`, no mailbox call; a feed's message it never asked for is
+ignored). Its puts go on every link kind: the relay, a routed relay link,
+and Astation's local link, where the host answers the proxied route proof
+whenever custody runs (e2e-encryption.md "The Station", "Build change").
+One put in flight per slot, each with a fresh `request_id`; a put goes
+only once the Station's `heads` came on the link generation (the Station
+associated the link), so a put on a link that proved no route gets no
+answer and goes again after the proof (plan ruling O20); one unanswered
+for 35 s is retired and goes again at the next `heads`; a new link
+generation, an identity change and a suspension retire them (**Atem's
+readings**: the design names the route proof as the put's credential,
+not when a host puts).
 
 ```json
 {"type":"relay","op":"control_sync","request_id":"87b0db11-7508-437c-82de-658f0edace06",

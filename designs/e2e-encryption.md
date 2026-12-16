@@ -1298,6 +1298,10 @@ copy's head is older than that removal, until the host rotates.
     src/app.rs:68, set at src/runtime/mod.rs:177), so most hosts have no
     credential for `custody_put` on Astation's local link. Once custody
     ships, the host answers it in every mode on a host with a pinned list.
+    Built behind the debug-only gate `host.unlock` (the custody plan's row
+    7, `app::local_route_proof_for`), with the Station link's device-list
+    part and the custody puts on every link kind, the control feeds off
+    included (host-work-v1 §11.4).
 - **Reading.** A custodian reads
   `GET /api/remote/v1/logs/{genesis}/hosts/{host_id}/custody/{device_id}`.
   - It is authorized per custodian device: the caller authenticates as
@@ -1918,7 +1922,9 @@ owner's decisions of 2026-12-12):
      `created_at`, which the runtime fills in as it builds the bodies, is
      a reading of the delegated clock `D`. **Build change:** the runtime
      builds that clock (src/runtime/host_clock/mod.rs) whenever custody
-     runs, not only with the control feeds on.
+     runs, not only with the control feeds on (built behind the debug-only
+     gate `host.unlock`, row 7: the host-work store opened for it with
+     agent hosting off).
   2. It builds one copy per custodian at the committed head, logs each,
      and puts each. A custodian that joins meanwhile gets this epoch too;
      one that leaves gets no more puts.
@@ -2332,9 +2338,10 @@ for, which this text carries:
 **Atem's build items** for custody, besides the shared core
 (`atem_client::custody`) and its bindings:
 - the proxy-kind route proof answered in every mode
-  (`local_route_proof_for`, src/app.rs:68);
+  (`local_route_proof_for`, src/app.rs:68; built behind the debug-only
+  gate, row 7);
 - the delegated clock built whenever custody runs
-  (src/runtime/host_clock/mod.rs);
+  (src/runtime/host_clock/mod.rs; built behind the gate, row 7);
 - `atem pair verify --again` (`verify_start`, src/status.rs:874–899);
 - `custody_put` and `custody_put_result` in the relay frame decoders
   (crates/atem-client-ffi/src/station.rs:309, :328);
