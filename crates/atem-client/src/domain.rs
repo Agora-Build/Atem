@@ -86,6 +86,20 @@ pub enum SignLabel {
     /// newest `add_host`'s `host_key`), its sealed part beside it. A label
     /// nothing else uses.
     Custody,
+    /// `atem-unlock-request-v1` (`custody::unlock`; e2e-encryption.md
+    /// "Wire messages (build step 2a)", unchanged by "Unlock custody
+    /// (#234)"): a host's request for its storage key, over fields (the
+    /// statement is `enc([label, account, device_id, boot_id, ticket, e_pub,
+    /// nonce, u64(time), storage_kid])`, no JSON body), Ed25519 by its
+    /// unlock-auth key. The cred agent signs it with its own key; a
+    /// custodian checks it with the `unlock_auth_pub` its copy names.
+    UnlockRequest,
+    /// `atem-unlock-grant-v2` (`custody::unlock`; e2e-encryption.md "The
+    /// grant back: `atem-unlock-grant-v2`", agreed with Astation, #120
+    /// 7727695614): a custodian's answer to one unlock request, over
+    /// fields, P-256 by its device-list `auth_key`, with a fresh
+    /// confirmation every time. It replaces `atem-unlock-grant-v1`.
+    UnlockGrantV2,
 }
 
 impl SignLabel {
@@ -113,6 +127,8 @@ impl SignLabel {
             SignLabel::ScopeDirectory => "atem-scope-directory-v1",
             SignLabel::CredGrant => "atem-cred-grant-v1",
             SignLabel::Custody => "atem-custody-v1",
+            SignLabel::UnlockRequest => "atem-unlock-request-v1",
+            SignLabel::UnlockGrantV2 => "atem-unlock-grant-v2",
         }
     }
 
@@ -258,6 +274,10 @@ pub const CUSTODY_KEY_CHECK: &str = "atem-custody-key-check-v1";
 /// confirmation. The challenge's format is Astation's, so nothing signs
 /// under it yet: no [`SignLabel`] until Astation gives it.
 pub const ASTATION_CUSTODY_READ: &str = "astation-custody-read-v1";
+/// The HPKE `info` label of a storage key released to an unlock request's
+/// `e_pub` (`custody::unlock::unlock_info`; step 2a's, unchanged): `enc([this,
+/// account, device_id, storage_kid, SHA-256(request statement bytes)])`.
+pub const UNLOCK_INFO: &str = "atem-unlock-info-v1";
 
 #[cfg(test)]
 mod tests {
@@ -265,7 +285,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 22] = [
+    const LABELS: [SignLabel; 24] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -288,6 +308,8 @@ mod tests {
         SignLabel::CredGrant,
         SignLabel::NativeEnvelope,
         SignLabel::Custody,
+        SignLabel::UnlockRequest,
+        SignLabel::UnlockGrantV2,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -314,6 +336,8 @@ mod tests {
             SignLabel::CredGrant => 19,
             SignLabel::NativeEnvelope => 20,
             SignLabel::Custody => 21,
+            SignLabel::UnlockRequest => 22,
+            SignLabel::UnlockGrantV2 => 23,
         }
     }
 
@@ -479,6 +503,36 @@ mod tests {
         assert!(LABELS.iter().all(|l| l.as_str() != ASTATION_CUSTODY_READ));
     }
 
+    /// Unlock custody's statements (e2e-encryption.md "Unlock custody
+    /// (#234)": "A custodian's checks of an unlock request", "The grant
+    /// back"; "Wire messages (build step 2a)"): the host's unlock request,
+    /// unchanged since step 2a, and a custodian's v2 grant, each signed over
+    /// fields with no body type, and the seal's `info` label, distinct from
+    /// every other domain string (`every_domain_string_is_distinct`, which
+    /// also keeps the retired v1 grant's and storage statements' labels from
+    /// ever being reused).
+    #[test]
+    fn the_unlock_statements_have_their_own_labels() {
+        assert_eq!(SignLabel::UnlockRequest.as_str(), "atem-unlock-request-v1");
+        assert_eq!(SignLabel::UnlockGrantV2.as_str(), "atem-unlock-grant-v2");
+        for label in [SignLabel::UnlockRequest, SignLabel::UnlockGrantV2] {
+            // No JSON body carries them.
+            assert_eq!(SignLabel::of_body_type(label.as_str()), None);
+            assert_eq!(
+                SignLabel::of_body_type(label.as_str().trim_end_matches("-v1")),
+                None
+            );
+        }
+        assert_eq!(UNLOCK_INFO, "atem-unlock-info-v1");
+        // A request's signing input is its statement: the label, then the
+        // fields.
+        let input = SigningInput::fields(SignLabel::UnlockRequest, &[b"acct", b"dev"]);
+        assert_eq!(
+            crate::encoding::dec(input.as_bytes()).unwrap(),
+            [&b"atem-unlock-request-v1"[..], b"acct", b"dev"]
+        );
+    }
+
     #[test]
     fn every_domain_string_is_distinct() {
         let signing = LABELS.map(SignLabel::as_str);
@@ -518,8 +572,17 @@ mod tests {
             CUSTODY_SEAL,
             CUSTODY_KEY_CHECK,
             ASTATION_CUSTODY_READ,
+            UNLOCK_INFO,
             // The signer report's retired v1 label: never reused.
             "atem-signer-report-v1",
+            // The labels unlock custody retires (e2e-encryption.md "The
+            // grant back"), the host's own until then: never reused.
+            "atem-unlock-grant-v1",
+            "atem-storage-rotate-v1",
+            "atem-storage-ack-v1",
+            "atem-storage-confirm-v1",
+            "atem-storage-abandon-v1",
+            "atem-storage-key-info-v1",
         ];
         let mut all: Vec<&str> = signing.iter().chain(others.iter()).copied().collect();
         let n = all.len();

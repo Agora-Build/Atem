@@ -217,6 +217,15 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         | SignLabel::CredManifest
         | SignLabel::ScopeDirectory
         | SignLabel::CredGrant => (SigningPurpose::Credentials, None),
+        // A custodian's unlock grant (e2e-encryption.md "Unlock custody
+        // (#234)"): a fresh confirmation every time, over fields, so no
+        // body. Its own purpose, `UnlockGrant`, comes with custody's
+        // exports (row 5 of the build); until then no binding builds one,
+        // and it asks as a credential statement does: fresh, every time.
+        SignLabel::UnlockGrantV2 => (SigningPurpose::Credentials, None),
+        // A host's unlock request, by its unlock-auth key: the host's own
+        // signing (the cred agent's key), never an app's; over fields.
+        SignLabel::UnlockRequest => (SigningPurpose::HostSigning, None),
         // A control record (delegated host-work I.5.3), by its signer.
         SignLabel::HostWorkControl => {
             let body = body();
@@ -779,6 +788,27 @@ mod tests {
             assert_eq!(request.body_json, None);
         }
         assert!(SigningPurpose::Credentials.needs_fresh_confirmation());
+    }
+
+    /// Unlock custody's statements (e2e-encryption.md "Unlock custody
+    /// (#234)"), each over fields, so no body: a custodian's grant asks a
+    /// fresh confirmation every time ("A custodian's checks of an unlock
+    /// request"; its own purpose comes with custody's exports, row 5 of the
+    /// build); a host's request is the host's own signing, never an app's.
+    #[test]
+    fn the_unlock_statements_name_their_purposes() {
+        let grant = SigningInput::fields(SignLabel::UnlockGrantV2, &[b"acct-1", b"dev-mac"]);
+        let request = sign_request(&KeyId::new("k"), &grant);
+        assert!(request.fresh_confirmation);
+        assert!(request.purpose.needs_fresh_confirmation());
+        assert_eq!(request.label, "atem-unlock-grant-v2");
+        assert_eq!(request.body_json, None);
+        let unlock = SigningInput::fields(SignLabel::UnlockRequest, &[b"acct-1", b"host-a"]);
+        let request = sign_request(&KeyId::new("k"), &unlock);
+        assert_eq!(request.purpose, SigningPurpose::HostSigning);
+        assert!(!request.fresh_confirmation);
+        assert_eq!(request.label, "atem-unlock-request-v1");
+        assert_eq!(request.body_json, None);
     }
 
     /// A control record's purpose follows its signer (I.5.4): a native
