@@ -1,0 +1,48 @@
+//! Unlock custody's unlock statements and rules (e2e-encryption.md "Unlock
+//! custody (#234)", agreed with Astation, #120 7727695614; W = 7 days, owner
+//! decision 2026-12-14), the one definition the host, the Mac and the phones
+//! share:
+//!
+//! - [`request`]: `atem-unlock-request-v1` (step 2a's, unchanged), its
+//!   strict reader, [`request_hash`] and the seal's [`unlock_info`]
+//!   (`atem-unlock-info-v1`);
+//! - [`check`]: a custodian's checks of a request, 1 to 7 in the design's
+//!   order ([`check_request`]), its [`DeniedCode`]s and the [`Verdict`]
+//!   with the confirmations the owner gives; a custodian on a frozen list
+//!   releases nothing;
+//! - [`grant`]: `atem-unlock-grant-v2` ([`UnlockGrantV2`]), its wire
+//!   ([`GrantWire`]), the custodian's builder ([`UnlockGrantRequest`],
+//!   [`sign_unlock_grant`]) and the host's acceptance, steps 1 to 4 at its
+//!   committed head or the home's branch ([`check_grant`], [`Judge`]), then
+//!   step 5 on what the open with `E` gave ([`CheckedGrant::finish_open`]);
+//! - [`window`]: old disk images' time bound: W ([`W_MS`]), the stale-key
+//!   confirmation's facts ([`StaleKey`]), the release log and its alarm
+//!   ([`Released`], [`release_alarm`]), UTC dates;
+//! - [`run`]: which answers end an unlock ([`UnlockRun`]: a grant, the
+//!   owner's denial or expiry; automatic refusals recorded), with the retry
+//!   for a held kid (plan rulings O10 and O11) and `revoked` (O16).
+//!
+//! Every Atem reading here, for Astation's agreement, is marked where it is
+//! made.
+pub mod check;
+pub mod grant;
+pub mod request;
+pub mod run;
+pub mod window;
+
+pub use check::{
+    CheckedRequest, Confirmation, DeniedCode, HeldKid, Mode, REQUEST_WINDOW_MS, RequestRefusal,
+    Verdict, check_request,
+};
+pub use grant::{
+    CheckedGrant, GrantCode, GrantRefusal, GrantWire, Judge, SignRefusal, UnlockGrantRequest,
+    UnlockGrantV2, check_grant, sign_unlock_grant,
+};
+pub use request::{
+    MAX_BOOT_ID_BYTES, MAX_STATEMENT_BYTES, UnlockRequest, request_hash, unlock_info,
+};
+pub use run::{Answer, Ended, Recorded, Step, UNLOCK_TTL_MS, UnlockRun};
+pub use window::{
+    DAY_MS, KEEP_ALIVE_MS, RELEASE_MARGIN_MS, ReleaseAlarm, Released, StaleKey, W_MS,
+    legacy_pin_by, release_alarm, utc_date,
+};

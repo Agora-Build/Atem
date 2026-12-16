@@ -52,14 +52,15 @@
 //! host's own agent accepts grants on a frozen list. No refusal is
 //! `list_frozen` here, unlike the core's verifiers that admit, authorize
 //! or verify credentials, which refuse on a frozen list: Atem's reading,
-//! for Astation's agreement. A read releases nothing to anyone; whether a
-//! custodian on a frozen list answers an unlock request is the request
-//! check's to decide.
+//! for Astation's agreement. A read releases nothing to anyone. A custodian
+//! on a frozen list answers an unlock request `not_a_custodian` and
+//! releases nothing (`custody::unlock::check_request`, Atem's reading, for
+//! Astation's agreement).
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::custodians::{Standing, custodian, standing};
-use super::object::{CustodyObject, Order, STORAGE_KEY_BYTES};
+use super::object::{CustodyBody, CustodyObject, Order, STORAGE_KEY_BYTES};
 use super::{Code, CustodyResult, Refusal};
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::encoding::Hash32;
@@ -342,18 +343,22 @@ impl CheckedCopy {
             storage_key,
             host_id: body.rotation.host_id.clone(),
             floor: Floor::of(&self.object),
+            body: body.clone(),
         })
     }
 }
 
 /// An accepted read: the storage key (wiped when dropped), the host it is
-/// the key of, and the reader's new floor for that host (keep it under
-/// `host_id`, with [`Floor::raise`] if reads of a host may run at once).
+/// the key of, the reader's new floor for that host (keep it under
+/// `host_id`, with [`Floor::raise`] if reads of a host may run at once), and
+/// the copy's body, which a custodian's checks of an unlock request take as
+/// the copy it holds (`custody::unlock::check_request`).
 pub struct Opened {
     pub storage_key: Zeroizing<[u8; STORAGE_KEY_BYTES]>,
     /// The copy's own `host_id`: the host whose floor this is.
     pub host_id: String,
     pub floor: Floor,
+    pub body: CustodyBody,
 }
 
 impl std::fmt::Debug for Opened {
@@ -362,6 +367,7 @@ impl std::fmt::Debug for Opened {
             .field("storage_key", &"<32 bytes>")
             .field("host_id", &self.host_id)
             .field("floor", &self.floor)
+            .field("body", &self.body)
             .finish()
     }
 }

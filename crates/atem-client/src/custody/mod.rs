@@ -38,13 +38,22 @@
 //!   object after the put), and which stored copies it keeps at a head
 //!   ([`keeps`]); the Station must read, judge and write a slot as one
 //!   atomic step;
-//! - [`reference`]: the Station's custody store as a pure state machine
-//!   ([`ReferenceStore`]): each put one atomic step, or judged and committed
-//!   by compare-and-swap;
+//! - [`reference`](mod@reference): the Station's custody store as a pure
+//!   state machine ([`ReferenceStore`]): each put one atomic step, or judged
+//!   and committed by compare-and-swap;
 //! - [`answers`]: the host's reading of the Station's answers through their
 //!   `stored` object ([`read_answer`]), with its write log ([`WriteLog`])
 //!   and the keys it holds ([`HeldKeys`]): `done`, the next epoch, the
-//!   alarm, or nothing moves.
+//!   alarm, or nothing moves;
+//! - [`unlock`]: the unlock statements and rules: `atem-unlock-request-v1`
+//!   (its one definition, which the host's `src/memory/` re-exports) and
+//!   its seal's `info`, a custodian's checks of a request
+//!   ([`unlock::check_request`]), the time bound (W, the stale-key facts,
+//!   the release log), `atem-unlock-grant-v2` (the custodian's builder and
+//!   the host's check, with the home's branch, [`unlock::check_grant`]),
+//!   and which answers end an unlock ([`unlock::UnlockRun`]). Their codes
+//!   are their own ([`unlock::DeniedCode`], [`unlock::GrantCode`]): a
+//!   custodian's `denied.code` and the host's refusal of a grant.
 //!
 //! Every refusal is a [`Refusal`]: its [`Code`], the stable code the
 //! vectors use (`designs/protocol/fixtures/custody/custody-v1.json`,
@@ -58,6 +67,7 @@ pub mod object;
 pub mod reader;
 pub mod reference;
 pub mod station;
+pub mod unlock;
 
 pub use answers::{Alarm, AnswerAction, HeldKeys, PutRef, Retry, WriteLog, Written, read_answer};
 pub use bridge::check_bridge;

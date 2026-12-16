@@ -1013,9 +1013,11 @@ behind the same sealed file.
 ### Unlock custody (#234) (not implemented)
 
 **Agreed with Astation (Atem #234; #120 7727695614); not implemented,
-but for the shared core's object and reader (row 1 of the build) and the
+but for the shared core's object and reader (row 1 of the build), the
 Station's put rule, the relay frames and the host's reading of the answers
-(row 2): `atem_client::custody`, below.**
+(row 2), and the unlock statements, a custodian's checks of a request, the
+time bound and which answers end an unlock (row 3): `atem_client::custody`,
+below.**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1048,8 +1050,13 @@ core: the object, its strict reader, the seal's `info`, `key_check`,
 custodian's read in two phases with its floor and clock, and the bridge;
 the Station's put rule and deletions, `custody_put` and
 `custody_put_result` in the relay frames, and the host's reading of the
-answers; its UniFFI exports and the unlock statements are still to be
-written), as credentials get `atem_client::credentials`: the host
+answers; and, in `custody::unlock`, `atem-unlock-request-v1` (its one
+definition, which the host's `src/memory/` re-exports) with
+`atem-unlock-info-v1`, `atem-unlock-grant-v2` (the custodian's builder and
+the host's check with the home's branch), a custodian's checks of a
+request, the time bound's window, stale-key facts and release log, and
+which answers end an unlock; its UniFFI exports are still to be written),
+as credentials get `atem_client::credentials`: the host
 builds the object, the Station checks it, and the Mac and the phones read
 it through the bindings. The bindings give the checks (a read's, a put's, a
 request's and a grant's), the seal's `info` and the `key_check` check, and
@@ -1239,8 +1246,9 @@ A custodian whose device list is frozen (a fork, §R9.4) reads at its last
 committed head, as a custodian that is merely behind does: no check above
 refuses a frozen list (Atem's reading, for Astation's agreement; the core's
 verifiers that admit or authorize refuse on a frozen list). A read
-releases nothing to anyone; whether a custodian on a frozen list answers an
-unlock request is its request check's to decide.
+releases nothing to anyone. A custodian on a frozen list releases nothing:
+its request check refuses `not_a_custodian` ("A custodian's checks of an
+unlock request", Atem's reading, for Astation's agreement).
 
 Then it raises its floor to the copy and checks the copy against its
 release log ("Old disk images: the time bound"). A custodian reads its copy of a
@@ -1488,7 +1496,20 @@ once; the first valid grant wins.
     `time`, `bad_request`, and `copy_too_old` outside the stale-key path)
     are recorded, and `atem cred unlock` shows them, but the unlock stays
     open for the other custodians. So a just-promoted custodian with no
-    copy can't end an unlock before the owner answers elsewhere.
+    copy can't end an unlock before the owner answers elsewhere. Built in
+    the shared core (row 3): `custody::unlock::UnlockRun`, the host's
+    record of one unlock (`DeniedCode::ends_unlock`: only `owner_denied`).
+    Atem's readings, for Astation's agreement: `revoked` counts only beside
+    `owner_denied`, and is kept with the custodian that sent it (plan
+    ruling O16: from an r9 custodian the host records a hint naming that
+    device, shown in `atem status`; only the Astation-link path keeps
+    today's `revoked` recording, which blocks `atem pair verify`); a
+    `denied.code` the core doesn't know is no answer, so never ends one;
+    the record keeps one refusal per request and custodian, its latest, so
+    no custodian can grow it; a grant ends the unlock only once its step 5
+    is complete, the sealed file that carries its kid opened with its key
+    (a key that opens `E`'s seal but not the file is `refused`, and the
+    unlock stays open).
   - The host replies `unlock_result{unlock_id, outcome}`, where `outcome`
     is `accepted`, `recorded` (an automatic refusal), `refused` (a grant
     that didn't verify) or `ended` (another custodian's grant came first,
@@ -1552,6 +1573,69 @@ exception is a policy auto-unlock inside W (build step 7). The stale-key
 path needs a second, distinct confirmation, after the first. It shows the
 key's age and is never remembered, batched or reused.
 
+Built in the shared core (row 3): `custody::unlock::check_request` runs
+the seven checks in this order (every adjacent pair pinned by a test) and
+gives the `Verdict` with the confirmations it takes (`prompt`: fresh;
+`stale_key_prompt`: fresh, then the stale-key confirmation with its facts,
+only through the stale-key path beyond W; `auto_release`: none, never
+beyond W), or the `DeniedCode` (with `held` for `storage_kid_not_current`).
+The request is `custody::unlock::UnlockRequest`, the one definition the
+host's `src/memory/` re-exports (plan ruling O29). A request's `time` is
+compared at the millisecond: exactly 300 s and exactly W still pass.
+**Atem's readings, for Astation's agreement:**
+- **A frozen list.** A custodian whose own list is frozen (a fork, §R9.4)
+  releases nothing: step 1, `not_a_custodian` ("it isn't one at its head":
+  its head isn't settled), before anything else, as the core's verifiers
+  refuse on a frozen list. It is recorded and never ends the unlock, so the
+  owner can answer on a custodian whose list isn't frozen. Its read of a
+  copy still judges at the committed head; the host still accepts grants
+  on a frozen list ("The cred agent reads the list itself"). The cost, to
+  weigh: a fork across the account, every custodian's list frozen, keeps
+  every locked host locked until a manager reconciles the list.
+- **What "an `atem-unlock-request-v1`" is,** to a custodian. Beyond the
+  label and the nine fields: `account` 1 to 128 bytes of UTF-8, `device_id`
+  the id rule (a custodian serves only hosts its list holds), `boot_id` at
+  most 128 bytes with no control, format (bidi, zero-width), line or
+  paragraph separator character (a custodian shows it; the display rule of
+  the Station's service texts, blank allowed), `ticket` empty (step 2a's
+  rule until build step 7), `e_pub` 32 bytes and no low-order point (no
+  seal can be made to one: refused at step 2, before any prompt), `nonce`
+  32 bytes, `time` 8, `storage_kid` 8 lowercase hex; at most 1 KiB, checked
+  before decoding. The host reads its own request in flight, and a home's
+  branch reads requests, as step 2a does (`UnlockRequest::decode`: the
+  label, nine fields, UTF-8 texts and the fixed lengths): a host verified
+  before device lists may keep a non-ASCII `atem_id` as its device id
+  (atem-identity.md), and must still unlock (over v1 today, the home's
+  branch later).
+- **The copy held** is the body of the copy the custodian's read accepted
+  now (or a handoff's bridged copy). The core takes no body on trust: step
+  3 is `no_custody` unless the copy is one a read would accept at the
+  custodian's head now: its account and genesis the list's, its host
+  current there, at the copy's generation (the host's newest). So a host
+  removed, or verified again (`--again`'s new generation), since the read,
+  or another account's copy, holds nothing.
+- **At signing.** The grant's builder checks again, at the list and the
+  clock it signs by (the owner may have taken a while): the custodian's
+  standing (a demotion, or a freeze: `not_a_custodian`), the held copy's
+  (step 3's check: a removal, or a new generation, while the owner was
+  asked: `no_custody`), steps 6 and 7 (`time`, `copy_too_old`; and a copy
+  that crossed W while asked would now need the stale-key confirmation the
+  owner wasn't asked: `copy_too_old`), and the key against the held copy's
+  `key_check` (`no_custody`). It signs only with the confirmations the
+  verdict asks, given by the owner (`UnlockGrantRequest::finish` takes
+  them), and carries the stale-key facts to its signer
+  (`UnlockGrantRequest::stale_key`), so the second confirmation can show
+  them. The owner's prompt runs between that build and the release, so the
+  release runs every one of those checks again after the signature, at the
+  list and clock as they are then (`finish(signature, confirmed, list,
+  now)`; the one-call `sign_unlock_grant` reads them once the provider's
+  prompt has returned): a host removed, a demotion or a freeze, the
+  request's 300 s or a copy crossing W during the prompt, and nothing is
+  released (`SignRefusal::Refused`, the `denied` code to answer with). The
+  seal the signed statement names is made at the build, before the prompt
+  (the signature covers its `sealed_hash`); it never leaves the request
+  unless the release passes.
+
 **The home Astation's branch** (the migration; **agreed with Astation, #120
 7727695614**). Until a host's first custody rotation, its home Astation
 holds its storage key as today. It answers that host's `unlockRequest` as
@@ -1588,7 +1672,11 @@ custody in one sitting. If the rerun fails, the host keeps its storage key
 and `atem status` warns: "run `atem pair verify` before <date>", the date
 the home drops the legacy key (W after its first v2 release). Such a host
 must pin its list within W, or it needs the reset. The branch ships
-together with Astation's v2 signer.
+together with Astation's v2 signer. Built in the shared core (row 3): the
+home's branch is `custody::unlock::check_grant` with `Judge::Home`; the
+date is `custody::unlock::legacy_pin_by` (plan ruling O14: the host records
+`legacy_release_at` at its first v2 grant from its home, and names the day
+W after it a day early, in UTC).
 
 **The grant back: `atem-unlock-grant-v2`** (**agreed with Astation, #120
 7727695614**). The grant names its signer instead of a `sign_gen`, as the
@@ -1649,6 +1737,46 @@ The host accepts a grant in this order:
    request's, a `sealed_hash` other than the seal's.
 5. The open with `E` (used once), whose plaintext must be 32 bytes; then
    the sealed file that carries that kid.
+
+Built in the shared core (row 3), `custody::unlock::grant`:
+`UnlockGrantV2` (its strict reader is step 1), `GrantWire` (today's
+`unlockGrant` shape), the custodian's `UnlockGrantRequest` (built from a
+checked request and the key it holds, sealed with a fresh ephemeral; its
+signature normalized to low S and checked under its `auth_key`) and
+`sign_unlock_grant`, and the host's `check_grant` (steps 1 to 4, by its
+committed list or the home's pinned key) with `CheckedGrant::finish_open`
+for step 5 on what the cred agent's open gave. Every adjacent pair of the
+order is pinned by a test, the home's branch's too. **Atem's readings, for
+Astation's agreement:**
+- Step 2: a signer the list holds but never as a member (a host, current
+  or removed, or the recovery key) is `signer_not_custodian`, as the
+  credentials reader's `signer_not_manager`; so is the subject of a
+  `recovery_add` still pending or cancelled on the host (the list isn't
+  behind). On the home's branch, a pinned key that isn't P-256 is
+  `signer_not_p256`.
+- Step 1: `account` need only be UTF-8 (step 4 judges its value); the
+  wire is exactly its fields, standard base64 with canonical padding, each
+  at most 1 KiB, bounded before decoding. `device_id` is read as a host's
+  own id (1 to 128 bytes of UTF-8 a custodian can show), not the list's id
+  rule: a host verified before device lists may keep a non-ASCII `atem_id`,
+  and its home's grant must name it. Step 4 requires it to be the host's
+  own, so on the list's branch it is a list `host_id` all the same. This
+  departs from step 1's "an id outside the id rule" for `device_id` only
+  (`signer` keeps the id rule).
+- The home's branch only for a host with no list: `Judge::of(list, home)`
+  takes the committed list whenever one is pinned (the home is then a
+  custodian like any other, and its key decides nothing). On the home's
+  branch the grant's `signer` is the home's claim, unverified:
+  `CheckedGrant::signer` is none there, never to be recorded as a verified
+  device.
+- Step 4 also refuses a request in flight that doesn't read or names
+  another account or device than the host's, and on the list's branch a
+  list of another account: fail closed.
+- Step 5 (plan ruling O12, posted to Astation on #234 7761400937): `E` is
+  used once, by the open that succeeds. A grant that passes 1 to 4 but
+  doesn't open is `refused` to its custodian and `E` is kept for the next.
+- After a custody alarm the host still accepts grants (plan ruling O24:
+  the alarm stops new copies, not unlocks).
 
 **The cred agent reads the list itself** (**agreed with Astation, #120
 7727695614**). The cred agent holds the keys, so it decides who receives
@@ -1736,6 +1864,15 @@ sealed file.
        resolved hint is late), and the host rotates after the first grant,
        so the second release postdates the new copy; a clock skew under 5
        minutes does the same.
+
+  Built in the shared core (row 3), `custody::unlock::window`: `W_MS`,
+  `KEEP_ALIVE_MS` and `RELEASE_MARGIN_MS`; `StaleKey` (the age in whole
+  days, the host, `created_at` + 24 hours; its `text` the vectors'
+  example); the log's `Released` (its strict JSON form, for the app to
+  keep) and `release_alarm` (the first logged release of a lower order more
+  than 10 minutes after the newer copy was made; exactly 10 minutes raises
+  none). The dates are UTC days (plan ruling O23: the alarm's date is the
+  newer copy's `created_at`, as the vectors' generator writes it).
 - **What remains** with the bound: an image of the host's disk no older
   than W, through a custodian the Station kept stale, with the owner's
   approval, opens. An older image opens only if the owner confirms the
@@ -1805,6 +1942,22 @@ owner's decisions of 2026-12-12):
     asked again once, with that kid; one naming any other kid ends the
     unlock. On the Astation link that refusal is unsigned, so a forged one
     costs one request at most.
+  - **Atem's readings, for Astation's agreement** (plan rulings O10 and
+    O11, posted to Astation on #234 7761400937), as the shared core
+    builds them (`custody::unlock::UnlockRun::retry_kid` and `retry`):
+    - (O10) The retry is a new unlock: a fresh `unlock_id`, `E`, request
+      and hints to every custodian (a new request has a new hash, and the
+      hints' sealed `request_hash` names the first). The first stays open;
+      the first grant on either ends both. One retry per unlock.
+    - (O11) One naming any other kid is recorded, and the unlock stays
+      open, as every automatic refusal ("What ends an unlock" above, where
+      automatic refusals never end an unlock); it doesn't end it.
+    - Beyond the plan: the owner's denial on either request ends both, as
+      a grant does; each request expires on its own, and the unlock ends
+      `expired` when none is open. The cost: after a retry one `atem cred
+      unlock` can show the owner two prompts nothing links, and denying
+      one as a duplicate fails the unlock. Row 4 may let the retry's hint
+      name the first `unlock_id`, so an app merges the two.
 
   The file states, and what an unlock does:
 
@@ -1922,8 +2075,13 @@ bindings' phases), every bridge, the Station's sequences (by the core's
 reference store, `custody::ReferenceStore`: `put_check` and `keeps`),
 which copies the Station keeps at each head, and the host's readings of
 answers (each answer replayed through the core's Station but those no
-honest Station gives). The
-requests, grants and hints are to be run as the build reaches them. The
+honest Station gives). `crates/atem-client/tests/custody_unlock.rs`
+reproduces the requests (read and written back byte for byte, their
+signatures and hashes, and step 2a's known answers), every custodian check
+of them, the release logs, the unlock runs, every grant (statements, RFC
+6979 signatures with the `p256` crate, `info` and seals from `ikm_e`; the
+two custodians' by the core's own builder) and every host check of them
+through the open with `E`. The hints are to be run with row 4. The
 frames' own vectors are `r9-vectors-station-calls.json`'s `custody`
 (goldens, texts at the bound, refused texts, correlation), run by
 atem-client's `tests/vectors.rs` and by `scripts/check-r9-vectors.py`'s
