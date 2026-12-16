@@ -1684,7 +1684,7 @@ fn outgoing(conn: &Conn, request: &Request) -> Result<Outgoing> {
 /// state, field operations; the prune `Crypt` and `HeldKid` run follows the
 /// signed states, so running it twice changes nothing more). A request that
 /// changes the agent never goes twice: a dropped connection is its error.
-fn resendable(request: &Request) -> bool {
+pub(crate) fn resendable(request: &Request) -> bool {
     match request {
         Request::Status
         | Request::PublicKeys
@@ -1697,8 +1697,17 @@ fn resendable(request: &Request) -> bool {
         // not changes no answer).
         | Request::CredHmacs { .. }
         | Request::CredOpen { .. }
-        | Request::CredNames { .. } => true,
-        Request::CredentialProjects { .. }
+        | Request::CredNames { .. }
+        // Custody's state, read only.
+        | Request::CustodyStatus => true,
+        // Each custody request but its status may write the custody state
+        // or the key files (a seal for a custodian that joined, an answer's
+        // alarm or epoch).
+        Request::CustodyBegin { .. }
+        | Request::CustodySealFor { .. }
+        | Request::CustodyAnswer { .. }
+        | Request::CustodyComplete { .. }
+        | Request::CredentialProjects { .. }
         | Request::LoadUnlocked { .. }
         | Request::InstallGrant { .. }
         | Request::BeginUnlock { .. }
