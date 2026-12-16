@@ -4117,9 +4117,13 @@ Astation, #120 7727695614), on the same link and read as strictly as
 every message here (the paragraph below), but none of this section's
 wire rules is theirs and §11's modes don't gate them: custody's own
 rules do (its put's checks, its outcomes and which carry `stored`). Both
-keep their object as a JSON object's exact text. Types:
-`atem_client::control::relay` (`CustodyPut`, `CustodyPutResult`) and
-`atem_client::custody` (`put_check`, `keeps`, `read_answer`); vectors in
+keep their object as a JSON object's exact text. The closed list of
+outcomes, `object` and `stored` read only as JSON objects, and which
+outcomes carry `stored` are **Atem's readings, for Astation's agreement**
+(e2e-encryption.md, "The Station"), as is the Station's one atomic step
+per slot. Types: `atem_client::control::relay` (`CustodyPut`,
+`CustodyPutResult`) and `atem_client::custody` (`put_check`, `keeps`,
+`ReferenceStore`, `read_answer`); vectors in
 [fixtures/r9-vectors-station-calls.json](fixtures/r9-vectors-station-calls.json)'s
 `custody`. No host makes them yet (the custody build's row 7).
 
