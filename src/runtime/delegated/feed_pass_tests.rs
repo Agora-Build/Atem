@@ -1067,7 +1067,8 @@ fn a_failed_sent_mark_sends_nothing_again_on_that_connection() {
             .db
             .execute_batch("DROP TRIGGER no_mark;")
             .unwrap();
-        // The next connection: the revoke's result, kept, goes again.
+        // The next connection: the revoke's result, kept, goes again (once
+        // the Station's `heads` came there).
         rig.bridge.station.as_mut().unwrap().sync_link(
             Some(2),
             2,
@@ -1075,7 +1076,11 @@ fn a_failed_sent_mark_sends_nothing_again_on_that_connection() {
             || Some(ORIGIN.to_string()),
         );
         rig.bridge.r9_link = Some(2);
-        station_pass(&mut rig, 1_000, vec![]);
+        station_pass(
+            &mut rig,
+            1_000,
+            vec![heads_text(&[(ORIGIN, OWN_FEED, 1)], head)],
+        );
         let again = acks_in(&sent.texts());
         assert!(
             again.iter().any(|ack| ack.results.iter().any(|r| matches!(
@@ -1488,6 +1493,73 @@ fn a_relay_suspension_is_lifted_once_the_gate_opens_on_any_link() {
         bridge_page(&mut rig, 1, &[(1, &cover)]);
         rig.bridge.lift_suspension(&mut rig.app.service_suspension);
         assert!(rig.app.service_suspension.is_none());
+    });
+}
+
+/// Host-work-v1 §11.4 ("When a host acknowledges"): an ack goes on a link
+/// only once the Station's `heads` came on it. A Station serves a link's
+/// calls only once it associated the link (through Astation's `:8080`,
+/// once the host's route proof verified) and refuses them until then; a
+/// refused ack holds every later ack on its connection, so an ack sent in
+/// that window (results owed at a restart, the cursor's first ack of a
+/// run) held the connection's acks for its whole life
+/// (`sigkill_at_each_crash_point`'s step 5 on CI). Here a revoke's result,
+/// owed again on every connection, waits on a new link generation until
+/// the Station's `heads` there, then goes in the pass that reads them.
+#[test]
+fn acks_wait_for_the_stations_heads_on_each_link() {
+    use crate::runtime::delegated::station::LinkKind;
+    use atem_client::control::ControlAction;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let s = fed_host(&mut rig, root, &os);
+        let head = s.log.log.head();
+        let cover = own_record(&s.log, "svc-bot", ControlAction::Cover, 1);
+        let revoke = own_record(
+            &s.log,
+            "svc-bot",
+            ControlAction::Revoke {
+                interrupt_running: false,
+            },
+            2,
+        );
+        bridge_heads(&mut rig, 2, head);
+        bridge_page(&mut rig, 2, &[(1, &cover), (2, &revoke)]);
+        assert_eq!(
+            send_acks(&mut rig),
+            [
+                cover.record_id().to_string(),
+                revoke.record_id().to_string()
+            ]
+        );
+        // A new connection (a restart's, a reconnection's): nothing before
+        // the Station's `heads` there, the revoke's result owed all the same.
+        rig.bridge.station.as_mut().unwrap().sync_link(
+            Some(2),
+            2,
+            || LinkKind::Local,
+            || Some(ORIGIN.to_string()),
+        );
+        rig.bridge.feed_advance(clocks_after(1_000));
+        assert!(send_acks(&mut rig).is_empty(), "no ack before its heads");
+        let mut sent = rig.app.astation_client.capture_sent_for_test();
+        rig.bridge.r9_link = Some(2);
+        station_pass(&mut rig, 1_100, vec![]);
+        assert!(acks_in(&sent.texts()).is_empty(), "nor in a pass");
+        // The Station's `heads`: the pass that reads them sends it.
+        let heads = heads_text(&[(ORIGIN, OWN_FEED, 2)], head);
+        station_pass(&mut rig, 1_200, vec![heads]);
+        let acks = acks_in(&sent.texts());
+        assert_eq!(acks.len(), 1, "{acks:?}");
+        assert!(
+            acks[0].results.iter().any(|r| matches!(
+                r,
+                atem_client::control::AckResult::Record { record_id, .. }
+                    if record_id == revoke.record_id()
+            )),
+            "{acks:?}"
+        );
     });
 }
 

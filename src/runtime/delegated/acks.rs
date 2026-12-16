@@ -61,7 +61,11 @@
 //!   own revoke (bounded by its 25 hours) are always kept (review I1).
 //! - **A connection** is a link generation on its socket
 //!   ([`StationLink`]): a restart, a reconnection and a re-authentication
-//!   each start a new one.
+//!   each start a new one. Nothing goes on one before the Station's
+//!   `heads` came there (the bridge's `acks_due`): until it associated the
+//!   link (through Astation's `:8080`, until the host's route proof
+//!   verified) the Station refuses its calls, and a refusal holds the
+//!   connection (below).
 //! - **A refusal** (`control_ack_refused`, Decision 20) advances nothing
 //!   here: no result is taken as delivered, dropped or moved on; the sync
 //!   closes the gates. **Atem's reading:** nothing more is sent on the

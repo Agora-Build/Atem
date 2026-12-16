@@ -1870,6 +1870,14 @@ fn feed_read(rig: &mut LocalRig, s: &HostSenders, n: u64) -> crate::websocket_cl
     sent
 }
 
+/// The Station's `heads` on a new link, as it sends them on every
+/// connection (its own feed at 0, as [`feed_read`] left it; the device list
+/// at `s`'s head): acks wait for them there (§11.4 "Only after the link's
+/// `heads`").
+fn link_heads(s: &HostSenders) -> String {
+    heads_text(&[(ORIGIN, OWN_FEED, 0)], s.log.log.head())
+}
+
 /// The entry results among `texts`' acks, in order.
 fn entry_results(texts: &[String]) -> Vec<atem_client::control::AckResult> {
     acks_in(texts)
@@ -1977,7 +1985,7 @@ fn a_host_sender_revoke_is_acknowledged_once_its_effects_are_written() {
             [(HOST_B.to_owned(), format!("entry:{revoke}"), revoke as i64)]
         );
         let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 300, vec![]);
+        station_pass(&mut rig, 300, vec![link_heads(&s)]);
         let acks = acks_in(&sent.texts());
         assert_eq!(acks.len(), 1, "{acks:?}");
         let ack = &acks[0];
@@ -2030,7 +2038,7 @@ fn a_host_sender_revoke_is_acknowledged_once_its_effects_are_written() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), again);
         let mut sent = station_up(&mut rig, 3);
-        station_pass(&mut rig, 500, vec![]);
+        station_pass(&mut rig, 500, vec![link_heads(&s)]);
         let texts = sent.texts();
         assert_eq!(
             entry_results(&texts),
@@ -2108,7 +2116,7 @@ fn a_revokes_result_is_written_once_across_crashes() {
         ticks(&mut rig, 1);
         assert_eq!(entry_rows(&rig).len(), 1);
         let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![]);
+        station_pass(&mut rig, 0, vec![link_heads(&s)]);
         station_pass(&mut rig, 100, vec![]);
         assert_eq!(
             entry_results(&sent.texts()),
@@ -2150,11 +2158,11 @@ fn a_revokes_result_is_owed_while_the_control_state_doesnt_read() {
         assert_eq!(settled(&rig, &queued), outcome(Event::Revoked));
         assert_eq!(entry_rows(&rig).len(), 1);
         let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![]);
+        station_pass(&mut rig, 0, vec![link_heads(&s)]);
         assert!(acks_in(&sent.texts()).is_empty(), "no ack while damaged");
         restart(&mut rig, root, &os, false, true);
         let mut sent = station_up(&mut rig, 3);
-        station_pass(&mut rig, 100, vec![]);
+        station_pass(&mut rig, 100, vec![link_heads(&s)]);
         assert_eq!(
             entry_results(&sent.texts()),
             [entry_result(
@@ -2188,13 +2196,13 @@ fn without_host_senders_no_revoke_result_is_owed() {
         let revoke = s.log.log.head().seq;
         passes(&mut rig, 2);
         let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![]);
+        station_pass(&mut rig, 0, vec![link_heads(&s)]);
         assert!(entry_rows(&rig).is_empty());
         assert!(entry_results(&sent.texts()).is_empty());
         rig.bridge.features = HostFeatures::parse("host.delegated,host.senders").unwrap();
         passes(&mut rig, 1);
         let mut sent = station_up(&mut rig, 3);
-        station_pass(&mut rig, 100, vec![]);
+        station_pass(&mut rig, 100, vec![link_heads(&s)]);
         assert_eq!(
             entry_results(&sent.texts()),
             [entry_result(
@@ -2242,7 +2250,7 @@ fn this_hosts_own_revocation_as_a_sender_is_not_acknowledged() {
             [(HOST_B.to_owned(), format!("entry:{other}"), other as i64)]
         );
         let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![]);
+        station_pass(&mut rig, 0, vec![link_heads(&s)]);
         assert_eq!(
             entry_results(&sent.texts()),
             [entry_result(
@@ -2294,7 +2302,7 @@ fn a_readmit_stops_its_revokes_result_from_being_resent() {
         let first = s.log.log.head().seq;
         ticks(&mut rig, 1);
         let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![]);
+        station_pass(&mut rig, 0, vec![link_heads(&s)]);
         assert_eq!(
             entry_results(&sent.texts()),
             [entry_result(
@@ -2309,7 +2317,7 @@ fn a_readmit_stops_its_revokes_result_from_being_resent() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), readmit);
         let mut sent = station_up(&mut rig, 3);
-        station_pass(&mut rig, 100, vec![]);
+        station_pass(&mut rig, 100, vec![link_heads(&s)]);
         assert!(entry_results(&sent.texts()).is_empty(), "no longer sent");
         assert_eq!(
             lifted_rows(&rig),
@@ -2317,7 +2325,7 @@ fn a_readmit_stops_its_revokes_result_from_being_resent() {
         );
         restart(&mut rig, root, &os, false, true);
         let mut sent = station_up(&mut rig, 4);
-        station_pass(&mut rig, 200, vec![]);
+        station_pass(&mut rig, 200, vec![link_heads(&s)]);
         assert!(
             entry_results(&sent.texts()).is_empty(),
             "after a restart too"
@@ -2357,7 +2365,7 @@ fn a_readmit_stops_its_revokes_result_from_being_resent() {
         );
         restart(&mut rig, root, &os, false, true);
         let mut sent = station_up(&mut rig, 5);
-        station_pass(&mut rig, 300, vec![]);
+        station_pass(&mut rig, 300, vec![link_heads(&s)]);
         station_pass(&mut rig, 400, vec![]);
         assert!(entry_results(&sent.texts()).is_empty());
     });
@@ -2481,7 +2489,7 @@ fn stored_entry_results_wait_while_host_senders_is_off() {
         rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
         restart(&mut rig, root, &os, false, true);
         let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![]);
+        station_pass(&mut rig, 0, vec![link_heads(&s)]);
         station_pass(&mut rig, 100, vec![]);
         let texts = sent.texts();
         assert!(!acks_in(&texts).is_empty(), "the cursor's ack goes");
@@ -2502,7 +2510,7 @@ fn stored_entry_results_wait_while_host_senders_is_off() {
         assert_eq!(sent_gen, None, "untouched");
         rig.bridge.features = HostFeatures::parse("host.delegated,host.senders").unwrap();
         let mut sent = station_up(&mut rig, 3);
-        station_pass(&mut rig, 200, vec![]);
+        station_pass(&mut rig, 200, vec![link_heads(&s)]);
         assert_eq!(
             entry_results(&sent.texts()),
             [entry_result(

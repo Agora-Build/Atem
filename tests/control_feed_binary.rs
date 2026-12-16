@@ -1832,9 +1832,11 @@ fn the_reference_ledger_counts_each_effect_once() {
             })
         });
     };
-    // A new connection: sent again; nothing counted twice.
+    // A new connection: sent again (once the Station's `heads` came on
+    // it, §11.4 "Only after the link's `heads`"); nothing counted twice.
     let before = rig.station().acks_sent().len();
     reauthenticate(&rig, 0xa);
+    rig.announce();
     sent_again(&rig, before);
     assert_eq!(
         (done(&rig), pending(&rig)),
@@ -4194,6 +4196,12 @@ fn relay_switch_waits_for_the_new_feed() {
     let before = rig.station().acks_sent().len();
     rig.kill();
     rig.start_again();
+    // B's `heads` on the new link, which the acks wait for (§11.4 "Only
+    // after the link's `heads`").
+    rig.until_station("the link to B again", |s| {
+        s["link"]["origin"] == OTHER_STATION
+    });
+    rig.announce();
     rig.serve_until("B's results again", |rig| {
         let acks = rig.station().acks_sent();
         let again: std::collections::BTreeSet<String> = acks[before..]

@@ -823,6 +823,16 @@ impl FeedSync {
         self.moved || self.suspended
     }
 
+    /// Whether the Station's `heads` came on this link generation (on a
+    /// socket whose association is the host's, not suspended): the
+    /// Station associated the link, so it serves its calls. Until then a
+    /// Station that requires the host's route proof (through Astation's
+    /// `:8080`, until the proof verified) refuses them, and a refused ack
+    /// holds the connection's acks (§11.4).
+    pub fn heads_read(&self) -> bool {
+        self.heads_at.is_some()
+    }
+
     /// Whether the Station's suspension of this host's service holds on
     /// the link (III.5): a relay or routed socket's until a new socket,
     /// Astation's local link's until its feed is read again (or its

@@ -4929,6 +4929,13 @@ or for a new identity's store replacing one that kept a control state):
 - **The cursor.** An ack also goes when the committed cursor moved since
   the last ack of the run, with whatever results are due (none for a page
   of no record).
+- **Only after the link's `heads`** (**built 2026-12-16**). On each link
+  generation an ack goes only once the Station's `heads` came there, as
+  the host's other calls wait for them: the Station serves a link's calls
+  only once it associated the link (through Astation's `:8080`, once the
+  host's route proof verified) and refuses them until then, and a refused
+  ack holds the connection's acks (below). What is owed at a restart or a
+  reconnection, and the run's first cursor ack, wait for it.
 - **A refusal** (**Atem's reading, for Astation**). A `control_ack_refused`
   advances nothing in the book (no result taken as delivered or dropped,
   no resend's schedule moved) and closes the gate, as each of the three
