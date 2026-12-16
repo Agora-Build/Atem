@@ -78,8 +78,10 @@
 //! - **A native's `interrupt` from its native mailbox**
 //!   (designs/offline-tasks.md §3.5) takes the same path: the same checks
 //!   (`interrupt_plan`), the same rollback task and stop intent
-//!   (`store_rollback`, in the inbox row's own transaction), the same Esc
-//!   (`interrupt_now`, once that commits). Its answer goes nowhere
+//!   (`store_stop`, in the inbox row's own transaction), the same Esc
+//!   (`interrupt_now`, once that commits). A plain one of a turn not shown
+//!   running yet gets that durable stop intent too (`InterruptPlan::stop`):
+//!   a mailbox object can't be asked again. Its answer goes nowhere
 //!   (`admit_native.rs`).
 use super::*;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
@@ -188,9 +190,13 @@ pub(super) struct InterruptPlan {
     /// The attempt now, and its session (its receipt's).
     pub(super) now: AttemptNow,
     pub(super) sid: Option<String>,
-    /// The rollback task to store, and whether its stop intent goes with
-    /// it (its attempt executes).
-    pub(super) rollback: Option<(WorkRecord, bool)>,
+    /// The rollback task to store.
+    pub(super) rollback: Option<WorkRecord>,
+    /// Whether the durable stop intent ([`IntentReason::Stop`]) is stored
+    /// with it ([`HostBridge::store_stop`]): a rollback's while its attempt
+    /// executes, and a native's plain mailbox `interrupt` of a turn not
+    /// shown running yet (its caller sets it, `admit_native.rs`).
+    pub(super) stop: bool,
 }
 
 /// What a `work_interrupt` with `rollback` digests (its own request,
@@ -567,11 +573,11 @@ impl HostBridge {
             Interrupt::Go(plan) => plan,
         };
         let answer = self.interrupt_now(&plan, cx)?;
-        if let Some((record, _)) = &plan.rollback {
+        if let Some(record) = &plan.rollback {
             let store = self.work.store.as_ref().ok_or("busy")?;
             let stored = (|| -> anyhow::Result<()> {
                 let tx = store.immediate()?;
-                self.store_rollback(&tx, &plan)?;
+                self.store_stop(&tx, &plan)?;
                 tx.commit()?;
                 Ok(())
             })();
@@ -700,6 +706,10 @@ impl HostBridge {
             }
             None => None,
         };
+        let (rollback, stop) = match planned {
+            Some((record, stop)) => (Some(record), stop),
+            None => (None, false),
+        };
         let sid = self
             .host
             .attempt_receipt(&attempt, &task_id)
@@ -710,7 +720,8 @@ impl HostBridge {
             status,
             now,
             sid,
-            rollback: planned,
+            rollback,
+            stop,
         }))
     }
 
@@ -752,26 +763,30 @@ impl HostBridge {
         }
     }
 
-    /// `plan`'s rollback task stored in `tx`, with, while its attempt
-    /// executes, its durable stop intent ([`IntentReason::Stop`]): nothing
-    /// without a rollback task.
-    pub(super) fn store_rollback(
+    /// `plan`'s durable stop intent ([`IntentReason::Stop`], when
+    /// `plan.stop`: its attempt executes) and its rollback task, if any,
+    /// stored in `tx`: nothing without either. The one writer of a stop
+    /// intent, for a rollback (#265) and a native's plain mailbox
+    /// `interrupt` of a turn not shown running yet.
+    pub(super) fn store_stop(
         &self,
         tx: &rusqlite::Transaction,
         plan: &InterruptPlan,
     ) -> anyhow::Result<()> {
-        let Some((record, stop)) = &plan.rollback else {
+        if !plan.stop && plan.rollback.is_none() {
             return Ok(());
-        };
+        }
         let store = self
             .work
             .store
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no host-work store"))?;
-        if *stop {
+        if plan.stop {
             store.write_intent(tx, &plan.task_id, &plan.attempt, IntentReason::Stop)?;
         }
-        store.enqueue(record)?;
+        if let Some(record) = &plan.rollback {
+            store.enqueue(record)?;
+        }
         Ok(())
     }
 

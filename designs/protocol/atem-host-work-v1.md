@@ -7913,9 +7913,15 @@ theirs:
   shown running goes once that commits; a rollback part refused
   (`forbidden`, `request_id_reused`, a full queue, too many unresolved
   outcomes) refuses the whole stop, a refusal row. An `interrupt` of a
-  task that ended, without `rollback`, does nothing. **Atem's reading,
-  for Astation's agreement: a plain `interrupt` is at most once.** Its Esc
-  goes after the row's commit, so a crash between the two loses it (as a
+  task that ended, without `rollback`, does nothing. A plain `interrupt`
+  of a turn not shown running yet (its prompt not taken) is never lost:
+  the same durable stop intent (#265's) is stored with the row's removal,
+  which settles the row; it writes one Esc when the turn shows (one per
+  attempt and turn) and ends with the attempt if the turn never shows (the
+  coordinator's ruling on row 8; a mailbox object can't be asked again).
+  **Atem's reading, for Astation's agreement: a plain `interrupt` of a
+  turn shown running is at most once, across a crash only.** Its Esc goes
+  after the row's commit, so a crash between the two loses it (as a
   channel request lost in flight is), and nothing writes it twice: a
   second Esc to the same turn could read as Claude Code's rewind (Esc
   Esc). The reports of earlier Escs are read before the row is decided,

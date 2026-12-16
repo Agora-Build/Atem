@@ -60,12 +60,19 @@
 //!   `complete` by `work_complete`'s, both through the rule host senders'
 //!   admission uses (`mailbox_cancel`, `mailbox_complete`); an
 //!   `interrupt` by `work_interrupt`'s own checks and effects
-//!   (`HostBridge::interrupt_plan`, `store_rollback`, `interrupt_now`),
+//!   (`HostBridge::interrupt_plan`, `store_stop`, `interrupt_now`),
 //!   its `rollback` included: the rollback task and its durable stop are
 //!   stored with the row's removal, and the Esc of a turn shown running
 //!   goes once that commits; a rollback part refused refuses the whole
-//!   stop. A plain `interrupt` is at most once: its Esc goes after the
-//!   commit, never twice (a second Esc could read as Claude Code's rewind);
+//!   stop. A plain `interrupt` of a turn not shown running yet (its prompt
+//!   not taken, `AttemptNow::NotShown`) gets the same durable stop intent
+//!   (#265's, `IntentReason::Stop`) with the row's removal, which settles
+//!   it: the intent writes one Esc when the turn shows (one per attempt
+//!   and turn) and ends with the attempt if it never does (a mailbox
+//!   object can't be asked again). A plain `interrupt` of a turn shown
+//!   running is at most once only across a crash between the row's commit
+//!   and its Esc: the Esc goes after the commit, never twice (a second Esc
+//!   could read as Claude Code's rewind);
 //!   the reports of earlier Escs are read before the row is decided, and
 //!   while the session journal is halted one of a running turn waits,
 //!   uncounted (M3). Only a restart ends a halt, and the start's
@@ -810,9 +817,19 @@ impl HostBridge {
                         if let Some(adm) = plan
                             .rollback
                             .as_mut()
-                            .and_then(|(record, _)| record.delegated.as_mut())
+                            .and_then(|record| record.delegated.as_mut())
                         {
                             adm.mailbox = Some(provenance(row));
+                        }
+                        // A plain interrupt of a turn not shown running yet
+                        // (its prompt not taken): the durable stop intent,
+                        // #265's, written with the row's removal, delivers
+                        // its Esc once the turn shows and ends with the
+                        // attempt if it never does; the row settles now (a
+                        // mailbox object can't be asked again; the
+                        // coordinator's ruling on row 8).
+                        if plan.rollback.is_none() && matches!(plan.now, AttemptNow::NotShown) {
+                            plan.stop = true;
                         }
                         Decision::Interrupt(plan, a)
                     }
@@ -900,8 +917,8 @@ impl HostBridge {
                 }
             }
             Decision::Interrupt(plan, a) => {
-                self.store_rollback(tx, &plan)?;
-                if let Some((record, _)) = &plan.rollback {
+                self.store_stop(tx, &plan)?;
+                if let Some(record) = &plan.rollback {
                     after.kept = Some((record.clone(), a));
                 }
                 after.interrupt = Some(plan);

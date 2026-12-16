@@ -1133,6 +1133,86 @@ fn an_rollback_when_the_turn_isnt_shown_ended_or_never_started() {
     });
 }
 
+/// The coordinator's ruling on row 8: a plain `interrupt` of a turn not
+/// shown running yet (`AttemptNow::NotShown`: here the chat withheld, as
+/// for a prompt just pasted) is never lost. The row settles at once with
+/// the durable stop intent (#265's `IntentReason::Stop`, no rollback task),
+/// and no Esc goes yet; once the turn shows, the intent writes exactly one
+/// Esc. A second task's plain `interrupt` in the same window, whose attempt
+/// then ends without the turn ever showing (the agent exits): the intent
+/// ends with it, nothing written.
+#[test]
+fn an_a_plain_interrupt_of_a_turn_not_shown_keeps_a_durable_stop() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        // Shown later: one Esc.
+        let task = phone_task(&mut rig, &phone, "AN_NOT_SHOWN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_NOT_SHOWN").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
+        let row = an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0, "settled at once");
+        assert_eq!(an_refusal(&rig, &row), None);
+        let stops = intents(&rig, &task);
+        assert_eq!(stops.len(), 1);
+        assert_eq!(
+            (&stops[0].attempt_id, &stops[0].reason, stops[0].done_ms),
+            (&attempt, &IntentReason::Stop, None)
+        );
+        assert!(
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .rollback_task_of(&task)
+                .unwrap()
+                .is_none(),
+            "no rollback task"
+        );
+        assert_eq!(pending_write(&rig, &attempt), None, "no Esc yet");
+        passes(&mut rig, 3);
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 0, "never a blind Esc");
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = true;
+        rig.until(|r| escs(r) == 1).await;
+        turn_interrupted(&mut rig, &task).await;
+        rig.until(|r| intents(r, &task)[0].done_ms.is_some()).await;
+        passes(&mut rig, 3);
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1, "exactly one Esc");
+
+        // Never shown: the attempt ends first.
+        let other = phone_task(&mut rig, &phone, "AN_NEVER_SHOWN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &other, "AN_NEVER_SHOWN").await;
+        let attempt = stored_record(&rig, &other).status.receipt_id;
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
+        an_inbox(&rig, &an_interrupt(&other, None), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0, "settled at once");
+        assert_eq!(intents(&rig, &other).len(), 1);
+        std::fs::write(rig.fake.join("exit"), "").unwrap();
+        rig.until(|r| intents(r, &other)[0].done_ms.is_some()).await;
+        assert_ne!(
+            rig.bridge
+                .host
+                .attempt_receipt(&attempt, &other)
+                .unwrap()
+                .state,
+            wire::ReceiptState::Executing,
+            "the attempt ended"
+        );
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1, "nothing written for it");
+    });
+}
+
 /// §3.5's early stops: a stop whose task isn't here yet is kept, bound to
 /// its sender. The task's admission from the mailbox takes it in its own
 /// transaction: a `cancel` cancels it; an `interrupt` (with or without
