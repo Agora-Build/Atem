@@ -94,7 +94,7 @@ use crate::session_protocol::membership::{
 };
 use crate::session_protocol::r9::{
     self as r9host, HostKey, Now as R9Now, Parts as R9Parts, R9Host,
-    route::{RouteIdentity, RouteState},
+    route::{RouteContact, RouteIdentity, RouteState},
 };
 use crate::session_protocol::wire::{
     self, Activity, ApprovalCloseReason, ApprovalDecision, ApprovalRequest, ClientKind, Envelope,
@@ -1650,26 +1650,34 @@ impl HostBridge {
             .map(|d| d.seq)
     }
 
-    /// The Station's messages of this pass, as received, and the host's
-    /// calls ([`Self::station_pass_at`], at the pass's clocks). Nothing while
+    /// The Station's messages of this pass, as received, each with the route
+    /// counts on its socket when it was read, and the host's calls
+    /// ([`Self::station_pass_at`], at the pass's clocks). Nothing while
     /// `host.delegated` is off (no Station: the messages are dropped, and no
     /// clock is read).
-    fn station_pass(&mut self, messages: Vec<String>, cx: &mut Cx) {
+    fn station_pass(&mut self, messages: Vec<(String, Option<RouteContact>)>, cx: &mut Cx) {
         if self.station.is_none() {
             return;
         }
         self.station_pass_at(messages, host_work_bridge::sync_clocks(), cx);
     }
 
-    /// The Station's messages of this pass, as received, at the pass's
-    /// clocks `now`, and the host's calls: the device list's fetch (design
-    /// I.5.8, session-v1 R9.3) and the feed sync's (its tick after the
-    /// messages). A fetch result is applied as any carriage, with no more
-    /// trust than any carrier: the list's own verification (`carry`), then
-    /// the r9 engine's effects (`R9Host::carried`: fences, push recipients,
-    /// `membership_head`). Calls go on the link's control queue, as the
-    /// relay's push messages.
-    fn station_pass_at(&mut self, messages: Vec<String>, now: Clocks, cx: &mut Cx) {
+    /// The Station's messages of this pass, as received (each with the
+    /// route counts it was read under: a `heads` is judged by them, not by
+    /// the route's counts at this pass, designs/offline-tasks.md §3.7), at
+    /// the pass's clocks `now`, and the host's calls: the device list's
+    /// fetch (design I.5.8, session-v1 R9.3) and the feed sync's (its tick
+    /// after the messages). A fetch result is applied as any carriage, with
+    /// no more trust than any carrier: the list's own verification
+    /// (`carry`), then the r9 engine's effects (`R9Host::carried`: fences,
+    /// push recipients, `membership_head`). Calls go on the link's control
+    /// queue, as the relay's push messages.
+    fn station_pass_at(
+        &mut self,
+        messages: Vec<(String, Option<RouteContact>)>,
+        now: Clocks,
+        cx: &mut Cx,
+    ) {
         // An identity the pass took before its Station messages (a re-pin
         // read with the pass's first requests) ends the link's association
         // before any of them is read (§11.4 "An identity change").
@@ -1687,7 +1695,7 @@ impl HostBridge {
             .into_iter()
             .map(StationCall::Fetch)
             .collect();
-        for text in messages {
+        for (text, stamp) in messages {
             let applied = self.membership.as_ref().map(MembershipHost::head);
             let deferred = self.list_deferral();
             // The mailbox's committed cursor before its message (a `heads`
@@ -1696,7 +1704,7 @@ impl HostBridge {
             let Some(station) = self.station.as_mut() else {
                 return;
             };
-            let inbound = station.receive(&text, applied, deferred);
+            let inbound = station.receive_stamped(&text, stamp, applied, deferred);
             // A `heads` may name a head beyond the list: the gate's
             // device-list part follows before anything else runs; so does
             // its feed part after a refusal (Decision 16).
@@ -2213,14 +2221,15 @@ impl HostBridge {
                     self.stale_envelope(link_gen);
                 }
             }
-            for (link_gen, text) in std::mem::take(&mut hosted.relay) {
+            for (link_gen, text, stamp) in std::mem::take(&mut hosted.relay) {
                 // §R9.9: the relay's `push_ack` on the link it was sent on;
-                // §11.4: the Station's messages to this host (below).
+                // §11.4: the Station's messages to this host (below), each
+                // with the route counts it was read under.
                 if Some(link_gen) == self.r9_link {
-                    self.r9.relay_message(&text);
+                    self.r9.relay_message_stamped(&text, Some(stamp));
                 }
             }
-            let station = self.r9.take_station_messages();
+            let station = self.r9.take_station_stamped();
             self.station_pass(station, &mut cx);
             // III.5: a local link's suspension ended with its feed's
             // resynchronization: the acknowledgments' hold ends with it.

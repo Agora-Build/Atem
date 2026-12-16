@@ -396,12 +396,11 @@ fn station_tells_native(rig: &mut LocalRig, native: Option<(&str, u64)>) {
     station_heads(rig, native);
 }
 
-/// The Station's `heads` on the rig's Station link, twice, carrying
-/// `native` (`(mailbox_id, head)`) or no native mailbox, read by the link's
-/// reader only; then a pass.
-fn station_heads(rig: &mut LocalRig, native: Option<(&str, u64)>) {
+/// The Station's `heads` at the rig's device-list head, carrying `native`
+/// (`(mailbox_id, head)`) or no native mailbox.
+fn native_heads_text(rig: &LocalRig, native: Option<(&str, u64)>) -> String {
     let membership = rig.bridge.membership.as_ref().unwrap().head();
-    let heads = atem_client::control::HeadsWithMailbox {
+    atem_client::control::HeadsWithMailbox {
         heads: atem_client::control::Heads {
             feeds: Vec::new(),
             membership,
@@ -414,7 +413,14 @@ fn station_heads(rig: &mut LocalRig, native: Option<(&str, u64)>) {
     }
     .to_json()
     .unwrap()
-    .to_string();
+    .to_string()
+}
+
+/// The Station's `heads` on the rig's Station link, twice, carrying
+/// `native` (`(mailbox_id, head)`) or no native mailbox, read by the link's
+/// reader only; then a pass.
+fn station_heads(rig: &mut LocalRig, native: Option<(&str, u64)>) {
+    let heads = native_heads_text(rig, native);
     for _ in 0..2 {
         rig.bridge
             .station
@@ -780,6 +786,78 @@ fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
         station_heads(&mut rig, Some((NM_MAILBOX, 0)));
         assert_eq!(native_part(&rig), NativePart::Open);
         rig.until(|r| input(r).contains("RETIRED_WAITS")).await;
+        complete(&mut rig, &task).await;
+    });
+}
+
+/// The re-review's F4: the Station's messages are judged by the route
+/// counts on the socket when the link read them, not at the pass that
+/// judges them. A phone's stop stored while a fresh proof is verified
+/// (the announcement retired) gives a store `heads` without the native
+/// mailbox; the proof's ok, this host's next announcement and the
+/// Station's association `heads` (it hasn't read the announcement yet)
+/// all come before the next pass. Only the association `heads` is after
+/// the announcement: a native's task waits `waiting for the Station's
+/// mailbox` (the stop still on the Station, unread), never "none", until
+/// the Station's `heads` on taking the announcement.
+#[test]
+fn a_store_heads_read_while_retired_never_counts_after_the_next_announcement() {
+    use super::delegated_mail_pass::NativePart;
+    use crate::runtime::delegated::station::NATIVE_AWAITING;
+    use crate::session_protocol::r9::route::RouteContact;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, log) = delegated(&mut rig, root, &os, false);
+        let _channel = caught_up_on_astation(&mut rig, &log, false);
+        station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
+        let (syncs, _) = mb_out(&mut rig);
+        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
+        assert_eq!(native_part(&rig), NativePart::Open);
+        let task = enqueue(&mut rig, &phone, "STAMPED_WAITS");
+        rig.until(|r| input(r).contains("STAMPED_WAITS")).await;
+        complete(&mut rig, &task).await;
+        // The fresh challenge and its proof (A1 retired), the store `heads`
+        // X read then; the ok and A2, the association `heads` Y read then:
+        // all handed over before one pass, as the link's reader stamped
+        // them.
+        let retired = RouteContact {
+            station_seen: true,
+            proofs: 2,
+            announced: 1,
+            announced_proof: 1,
+            retirements: 2,
+            announced_retirements: 1,
+        };
+        let announced = RouteContact {
+            announced: 2,
+            announced_proof: 2,
+            announced_retirements: 2,
+            ..retired
+        };
+        let heads = native_heads_text(&rig, None);
+        let link = rig.app.astation_link_gen;
+        // The App's queue to the broker (the rig drives the link by hand).
+        rig.app.hosted.get_or_insert_with(Default::default);
+        let relay = &mut rig.app.hosted.as_mut().expect("hosted").relay;
+        relay.push_back((link, heads.clone(), retired));
+        relay.push_back((link, heads.clone(), announced));
+        rig.app.astation_client.route_contact_for_test(announced);
+        passes(&mut rig, 1);
+        assert_eq!(
+            native_part(&rig),
+            NativePart::Closed(NATIVE_AWAITING.into())
+        );
+        let task = enqueue(&mut rig, &phone, "STAMPED_HOLDS");
+        waits_for_the_mailbox(&mut rig, &task, "STAMPED_HOLDS").await;
+        // The Station's `heads` once it took A2, its native mailbox read to
+        // its head already: open, and the task runs.
+        let heads = native_heads_text(&rig, Some((NM_MAILBOX, 0)));
+        let relay = &mut rig.app.hosted.as_mut().expect("hosted").relay;
+        relay.push_back((link, heads, announced));
+        passes(&mut rig, 1);
+        assert_eq!(native_part(&rig), NativePart::Open);
+        rig.until(|r| input(r).contains("STAMPED_HOLDS")).await;
         complete(&mut rig, &task).await;
     });
 }

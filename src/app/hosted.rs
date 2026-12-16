@@ -68,8 +68,14 @@ pub struct Hosted {
     /// inbox, `too_large` over the envelope bound.
     pub channel_overflow: Vec<(u64, String, &'static str)>,
     /// Relay messages from the link (§R9.9: `push_ack`), with the link
-    /// generation they arrived on, in order (at most `RELAY_LIMIT`).
-    pub relay: VecDeque<(u64, String)>,
+    /// generation they arrived on and the route counts on its socket when
+    /// they were read (designs/offline-tasks.md §3.7), in order (at most
+    /// `RELAY_LIMIT`).
+    pub relay: VecDeque<(
+        u64,
+        String,
+        crate::session_protocol::r9::route::RouteContact,
+    )>,
     /// Relay messages dropped (over a bound), for runtime.log.
     pub relay_dropped: u64,
 }
@@ -143,10 +149,19 @@ impl App {
     /// A relay message (`push_ack`) for the broker's r9 push, while the
     /// link is authenticated; beyond the bound it is dropped (what it
     /// acknowledged is resent and acknowledged again).
-    pub(super) fn relay_message(&mut self, text: String) {
+    pub(super) fn relay_message(
+        &mut self,
+        text: String,
+        stamp: Option<crate::session_protocol::r9::route::RouteContact>,
+    ) {
         if !self.r9_link_up() {
             return;
         }
+        // The route counts on the socket when the message was read: the
+        // relay reader's stamp, else (Astation's local link, whose route
+        // moves in this drain) the route's counts now, in order with the
+        // route events this drain handled (designs/offline-tasks.md §3.7).
+        let stamp = stamp.unwrap_or_else(|| self.astation_client.route_contact());
         let link = self.astation_link_gen;
         let Some(hosted) = self.hosted.as_mut() else {
             return;
@@ -155,7 +170,7 @@ impl App {
             && (text.len() <= RELAY_MESSAGE_BYTES
                 || text.len() <= relay_bound_with(&text, self.host_features.mailboxes()))
         {
-            hosted.relay.push_back((link, text));
+            hosted.relay.push_back((link, text, stamp));
             return;
         }
         self.relay_dropped(text.len());
@@ -486,6 +501,111 @@ pub fn error_detail_text(re: Option<String>, code: ErrorCode, detail: Option<&st
 mod tests {
     use super::*;
 
+    /// The re-review's F4 on Astation's local link, whose route the App
+    /// moves in its drain: each Station message is stamped with the route
+    /// counts as the App reads it, in order with the challenges and
+    /// verdicts of the same drain (a `heads` before the proof's ok: no
+    /// announcement; after it: the announcement; after a fresh challenge:
+    /// retired), and a relay link reader's stamp is kept as it came.
+    #[test]
+    fn station_messages_are_stamped_with_the_route_counts_they_were_read_under() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteContact, RouteIdentity, RouteState};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let state = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut log = TestLog::genesis("acct-1", &secret("stamp astation"));
+        log.add_host("host-1", 1, &secret("stamp host"));
+        let handle = route::new_handle();
+        route::set(
+            &handle,
+            RouteState::Ready {
+                id: RouteIdentity {
+                    account_id: "acct-1".into(),
+                    genesis_hash: log.log.genesis_hash(),
+                    host_id: "host-1".into(),
+                    head: log.log.head(),
+                    chain: std::sync::Arc::new(
+                        log.log.entries().iter().map(|e| e.hash()).collect(),
+                    ),
+                },
+                key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(
+                    "stamp host",
+                ))),
+            },
+        );
+        let mut app = App::new();
+        app.astation_client = crate::websocket_client::AstationClient::new();
+        app.astation_client
+            .set_via_for_test(crate::websocket_client::LinkVia::Local);
+        app.astation_client.local_route_for_test(handle, "room");
+        app.astation_client
+            .announce_for_test(&[atem_client::host_features::HOST_NATIVE_MAIL]);
+        let _sent = app.astation_client.capture_sent_for_test();
+        app.astation_connected = true;
+        app.hosted = Some(Hosted::default());
+        let t0 = Instant::now();
+        let challenge = HostChallenge::new("room").to_json().to_string();
+        let ok = RelayReply::Ok {
+            host_id: "host-1".into(),
+            head: log.log.head(),
+        }
+        .to_json()
+        .to_string();
+        let heads = |n: u64| format!(r#"{{"type":"relay","op":"heads","v":1,"n":{n}}}"#);
+        // One drain: the challenge (answered), a `heads`, the ok (the
+        // announcement handed over), a `heads`, a fresh challenge (too
+        // early: ignored, its retirement counted), a `heads`, and one a
+        // relay link's reader stamped.
+        app.local_route_message(&challenge, t0);
+        app.relay_message(heads(1), None);
+        app.local_route_message(&ok, t0 + std::time::Duration::from_secs(1));
+        app.relay_message(heads(2), None);
+        let fresh = HostChallenge::new("room").to_json().to_string();
+        app.local_route_message(&fresh, t0 + std::time::Duration::from_secs(2));
+        app.relay_message(heads(3), None);
+        let reader = RouteContact {
+            proofs: 7,
+            ..RouteContact::default()
+        };
+        app.relay_message(heads(4), Some(reader));
+        let stamps: Vec<(String, RouteContact)> = app
+            .hosted
+            .as_ref()
+            .unwrap()
+            .relay
+            .iter()
+            .map(|(_, text, stamp)| (text.clone(), *stamp))
+            .collect();
+        let proved = RouteContact {
+            station_seen: true,
+            proofs: 1,
+            retirements: 1,
+            ..RouteContact::default()
+        };
+        let announced = RouteContact {
+            announced: 1,
+            announced_proof: 1,
+            announced_retirements: 1,
+            ..proved
+        };
+        let retired = RouteContact {
+            retirements: 2,
+            ..announced
+        };
+        assert_eq!(
+            stamps,
+            vec![
+                (heads(1), proved),
+                (heads(2), announced),
+                (heads(3), retired),
+                (heads(4), reader),
+            ]
+        );
+        assert!(retired.retired());
+        assert_eq!(app.astation_client.route_contact(), retired);
+    }
+
     /// Task 30 re-review N4: a relay message dropped unread is counted
     /// only while the link carries r9, as `relay_message` takes them.
     #[test]
@@ -530,7 +650,7 @@ mod tests {
             app.hosted = Some(Hosted::default());
             app.astation_routed = true;
             app.host_features = features;
-            app.relay_message(big.clone());
+            app.relay_message(big.clone(), None);
             let hosted = app.hosted.as_ref().unwrap();
             (hosted.relay.len(), hosted.relay_dropped)
         };

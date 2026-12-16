@@ -7769,6 +7769,19 @@ step, mailbox step and admission.)
     the route's cell in the order the host read it with its
     announcements (the App counts a suspension notice as it reads it),
     so the Station link never reads an older count;
+  - a `heads` read before this host's latest announcement on the socket,
+    or while the one before was retired, however late the broker judges
+    it: each Station message carries the route counts on its socket when
+    the link read it (its stamp: the relay link's reader stamps it as it
+    reads it, in order with the route events it counts; the App stamps
+    Astation's local link's as it reads them, in order with the
+    challenges, verdicts and notices of the same drain), and a `heads`
+    tells of the native mailbox only when stamped at the socket's current
+    announcement, not retired. A phone's stop stored while a fresh proof
+    is verified gives such a store `heads` without the native mailbox; it
+    may reach the broker in the same pass as the proof's ok, the next
+    announcement and the Station's association `heads`, and still counts
+    as before the announcement (the re-review's F4);
   - the first `heads` after this host's announcement on the socket, and
     the first after one that dropped a native mailbox the `heads` carried
     (below);
@@ -7796,8 +7809,12 @@ step, mailbox step and admission.)
     it has no Station, before it routes any channel `open` to the host:
     the host could then read a channel before any such sign as not known,
     and nothing would wait.
-  - Residual: a second `heads` also sent before the Station read the
-    announcement (an object stored in that instant).
+  - Residual: a second `heads` also sent after this host handed its
+    announcement to the socket but before the Station read it (an object
+    stored while the announcement is in transit: one way, not a proof's
+    verification). A `heads` sent before the announcement, or while the
+    one before was retired, never counts after it, whenever the broker
+    judges it (the stamps, above).
 - **The wait's detail** (offline-tasks.md §3.7; Astation's ask, #120
   7689760742, item 8): a native's task held only by the native mailbox's
   part, or by its own inbox row, its Station's gate or caught-up channel

@@ -247,9 +247,14 @@ pub enum AstationMessage {
     ChannelTooLarge(String),
 
     /// A relay message for Atem (`{"type":"relay",…}`, §R9.9: `push_ack`)
-    /// as its raw JSON text, for the runtime's r9 push.
+    /// as its raw JSON text, for the runtime's r9 push; with the route
+    /// counts on its socket when the link's reader read it (a relay or
+    /// routed link's, whose route lives in the reader; none for Astation's
+    /// local link, whose route the App moves in its drain and which the App
+    /// stamps as it queues it): the host's Station link judges a `heads` at
+    /// its place on the socket (designs/offline-tasks.md §3.7).
     #[serde(skip)]
-    Relay(String),
+    Relay(String, Option<crate::session_protocol::r9::route::RouteContact>),
     /// A relay message over 256 KiB (§R9.9, host-work-v1 §11.4), dropped by
     /// the reader before anything else reads it: after the two scans every
     /// message gets (a channel envelope? a session family?), its length,
@@ -1789,7 +1794,13 @@ impl AstationClient {
                                 None if local_link && atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some() => {
                                     Some(AstationMessage::LocalRoute(text, std::time::Instant::now()))
                                 }
-                                _ => Some(AstationMessage::Relay(text)),
+                                // Stamped with the route's counts now, in
+                                // order with the route events this reader
+                                // counted (designs/offline-tasks.md §3.7).
+                                _ => {
+                                    let stamp = route.as_ref().map(|route| route.contact());
+                                    Some(AstationMessage::Relay(text, stamp))
+                                }
                             },
                             // The pairing bootstrap: read strictly (bound,
                             // exact shapes), never through the generic decoder.
@@ -3994,8 +4005,96 @@ mod tests {
         // And the challenge never reaches the App as a relay message.
         assert!(!matches!(
             client.recv_message_async().await,
-            Some(AstationMessage::Relay(_))
+            Some(AstationMessage::Relay(..))
         ));
+    }
+
+    /// The re-review's F4: a relay link's reader stamps each Station
+    /// message with the route counts on its socket as it reads it, in order
+    /// with the route events it counts itself: a `heads` read after this
+    /// host's announcement carries it, one read after a fresh challenge
+    /// carries the retirement, whenever the App and the broker get to them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relay_links_reader_stamps_each_station_message_with_its_routes_counts() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteContact};
+        use atem_client::host_features::HOST_NATIVE_MAIL;
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let ok = RelayReply::Ok {
+            host_id: "host-1".into(),
+            head: log.log.head(),
+        }
+        .to_json()
+        .to_string();
+        let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = client.with_host_route(handle);
+        client.announce_for_test(&[HOST_NATIVE_MAIL]);
+        let heads = |n: u64| format!(r#"{{"type":"relay","op":"heads","v":1,"n":{n}}}"#);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let challenge = HostChallenge::new("mac-room").to_json().to_string();
+            socket.send(Message::Text(challenge)).await.unwrap();
+            // The proof, the ok, then this host's announcement.
+            let mut waiting_for_proof = true;
+            while let Some(Ok(frame)) = socket.next().await {
+                let Message::Text(text) = frame else { continue };
+                if waiting_for_proof && text.contains("\"host_route\"") {
+                    waiting_for_proof = false;
+                    socket.send(Message::Text(ok.clone())).await.unwrap();
+                } else if atem_client::host_features::is_host_features(&text) {
+                    break;
+                }
+            }
+            // A `heads` after the announcement, a fresh challenge (too
+            // early: ignored, its retirement counted), a `heads` after it.
+            socket.send(Message::Text(heads(1))).await.unwrap();
+            let fresh = HostChallenge::new("mac-room").to_json().to_string();
+            socket.send(Message::Text(fresh)).await.unwrap();
+            socket.send(Message::Text(heads(2))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = socket.close(None).await;
+        });
+        client
+            .connect_relay_identity_without_pairing(&format!("http://{address}"), "mac-room")
+            .await
+            .unwrap();
+        assert!(client.routed());
+        let announced = RouteContact {
+            station_seen: true,
+            proofs: 1,
+            retirements: 1,
+            announced: 1,
+            announced_proof: 1,
+            announced_retirements: 1,
+        };
+        let mut stamps = Vec::new();
+        while stamps.len() < 2 {
+            let message = tokio::time::timeout(Duration::from_secs(5), client.recv_message_async())
+                .await
+                .expect("the Station's messages")
+                .expect("the link still up");
+            if let AstationMessage::Relay(text, stamp) = message {
+                stamps.push((text, stamp));
+            }
+        }
+        assert_eq!(stamps[0], (heads(1), Some(announced)));
+        let retired = RouteContact {
+            retirements: 2,
+            ..announced
+        };
+        assert_eq!(stamps[1], (heads(2), Some(retired)));
+        assert!(retired.retired());
+        assert_eq!(client.route_contact(), retired);
+        server.await.unwrap();
     }
 
     /// What the test local Astation does, in order ([`proxying_astation`]).
@@ -4288,7 +4387,7 @@ mod tests {
         assert!(
             !others
                 .iter()
-                .any(|m| matches!(m, AstationMessage::LocalRoute(..) | AstationMessage::Relay(_))),
+                .any(|m| matches!(m, AstationMessage::LocalRoute(..) | AstationMessage::Relay(..))),
             "never passed on"
         );
     }
@@ -4836,7 +4935,7 @@ mod tests {
             }
         }).await.expect("four messages");
         assert!(matches!(&got[0], AstationMessage::RelayTooLarge(n) if *n == RELAY_MESSAGE_BYTES + 1), "{got:?}");
-        assert!(matches!(&got[1], AstationMessage::Relay(t) if t.len() == RELAY_MESSAGE_BYTES), "{:?}", got[1..].iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
+        assert!(matches!(&got[1], AstationMessage::Relay(t, _) if t.len() == RELAY_MESSAGE_BYTES), "{:?}", got[1..].iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
         assert!(matches!(&got[2], AstationMessage::RelayTooLarge(n) if *n > RELAY_MESSAGE_BYTES), "{:?}", got[2..].iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
         assert!(matches!(&got[3], AstationMessage::Channel(t) if t.contains("\"h2\"")), "{got:?}");
         server.abort();
@@ -4880,7 +4979,7 @@ mod tests {
                 }
             }).await.expect("two messages");
             if kept {
-                assert!(matches!(&got[0], AstationMessage::Relay(t) if t.len() == big), "{:?}", got.iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
+                assert!(matches!(&got[0], AstationMessage::Relay(t, _) if t.len() == big), "{:?}", got.iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
             } else {
                 assert!(matches!(&got[0], AstationMessage::RelayTooLarge(n) if *n == big), "{:?}", got.iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
             }

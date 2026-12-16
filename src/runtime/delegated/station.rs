@@ -280,9 +280,11 @@ struct NativeSeen {
     heads_this_gen: bool,
     heads_at: Option<Clocks>,
     /// Since this host's latest announcement on the socket (or the latest
-    /// drop): `heads` read, whether one carried the native mailbox, whether
-    /// one carried host senders' mailbox, and whether the count runs from a
-    /// drop of the native mailbox.
+    /// drop; before any, since the socket began, telling nothing): `heads`
+    /// read at the route counts now ([`NativeSeen::on_heads`]), whether one
+    /// carried the native mailbox, whether one carried host senders'
+    /// mailbox, and whether the count runs from a drop of the native
+    /// mailbox.
     heads_after: u32,
     carried: bool,
     taken: bool,
@@ -340,10 +342,24 @@ impl NativeSeen {
         self.contact = contact;
     }
 
-    fn on_heads(&mut self, carried: bool, taken: bool) {
+    /// A `heads` read on the socket under the route counts `stamp` (none:
+    /// not known, tests that drive the link by hand: read as now). It tells
+    /// of the native mailbox only when it was read at the socket's current
+    /// announcement, not retired then: one read before that announcement,
+    /// or while the one before it was retired, was sent before the Station
+    /// could have read it, however late the bridge judges it (the
+    /// re-review's F4: a stop's store `heads` sent while a fresh proof is
+    /// verified, judged at a pass that already counted the proof's ok and
+    /// the next announcement). Before any announcement on the socket they
+    /// are counted too, and tell nothing: [`Station::native_known`] reads
+    /// no announcement first, and the first announcement starts the count
+    /// again ([`NativeSeen::on_route`]).
+    fn on_heads(&mut self, carried: bool, taken: bool, stamp: Option<RouteContact>) {
         self.heads_this_gen = true;
         self.heads_at = self.now;
-        if self.contact.announced == 0 {
+        if let Some(stamp) = stamp
+            && (stamp.announced != self.contact.announced || stamp.retired())
+        {
             return;
         }
         if carried {
@@ -623,6 +639,10 @@ impl Station {
         {
             return NativeKnown::Unknown(NATIVE_HEADS_LATE);
         }
+        // No announcement of this host's on the socket: whatever its `heads`
+        // carry (the Station sends the native mailbox only on a connection
+        // that announced it, and this one's is unknown to the host), before
+        // anything they tell (F1; the re-review's F5).
         if seen.contact.announced == 0 {
             return NativeKnown::Unknown(NATIVE_UNANNOUNCED);
         }
@@ -715,12 +735,29 @@ impl Station {
         self.fetch.tick(now_mono, applied.as_ref(), deferred)
     }
 
-    /// A Station's message on the link (`bytes` as received); `applied`:
-    /// the device list's head (`None`: no list, nothing to fetch), and its
-    /// deferral (`deferred`, the deferred entry's `seq`).
+    /// Tests: a Station's message read under the route counts as they are
+    /// now ([`Station::receive_stamped`] with no stamp).
+    #[cfg(test)]
     pub fn receive(
         &mut self,
         bytes: &str,
+        applied: Option<Head>,
+        deferred: Option<u64>,
+    ) -> Inbound {
+        self.receive_stamped(bytes, None, applied, deferred)
+    }
+
+    /// A Station's message on the link (`bytes` as received), with the
+    /// route counts on its socket when the link's reader (or, for
+    /// Astation's local link, the App) read it (`stamp`; none: not known,
+    /// read as now): a `heads` tells of the native mailbox by them
+    /// (designs/offline-tasks.md §3.7); `applied`: the device list's head
+    /// (`None`: no list, nothing to fetch), and its deferral (`deferred`,
+    /// the deferred entry's `seq`).
+    pub fn receive_stamped(
+        &mut self,
+        bytes: &str,
+        stamp: Option<RouteContact>,
         applied: Option<Head>,
         deferred: Option<u64>,
     ) -> Inbound {
@@ -780,7 +817,7 @@ impl Station {
                 if self.native_mail {
                     if !self.feed.socket_ended() {
                         self.native_seen
-                            .on_heads(mailboxes.native_mailbox.is_some(), taken);
+                            .on_heads(mailboxes.native_mailbox.is_some(), taken, stamp);
                     }
                     self.native.on_heads(mailboxes.native_mailbox);
                 }
@@ -1633,6 +1670,116 @@ mod tests {
         s.receive(&heads(5), None, None);
         s.receive(&heads(5), None, None);
         assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+    }
+
+    /// The re-review's F4: a `heads` is judged by the route counts it was
+    /// read under (its stamp), never by the counts at the pass that judges
+    /// it. A store `heads` sent while a fresh proof is verified (the
+    /// announcement retired), then the proof's ok, this host's next
+    /// announcement and the Station's association `heads`, all read before
+    /// one pass: only the association `heads` is after the announcement,
+    /// so the native mailbox isn't known yet (rule (b)'s first `heads`),
+    /// never "none". A `heads` carrying the native mailbox read before the
+    /// retirement says nothing after the next announcement either.
+    #[test]
+    fn a_heads_is_judged_by_the_route_counts_it_was_read_under() {
+        let native = Some((NATIVE_MAILBOX, 3));
+        // Retired by the fresh challenge and its proof, A1 still the latest.
+        let retired = RouteContact {
+            proofs: 2,
+            retirements: 2,
+            ..contact(1)
+        };
+        let mut s = Station::with_features(false, true);
+        up(&mut s, 1);
+        s.on_route(contact(1));
+        s.receive_stamped(
+            &heads_with_mailboxes(5, None, native),
+            Some(contact(1)),
+            None,
+            None,
+        );
+        assert_eq!(s.native_known(), NativeKnown::Announced);
+        // The pass after: the route reads A2 (the ok and the announcement
+        // counted), then the store `heads` X read while retired, then the
+        // association `heads` Y read after A2, neither with the native
+        // mailbox.
+        s.on_route(contact(2));
+        s.receive_stamped(&heads(5), Some(retired), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+        s.receive_stamped(&heads(5), Some(contact(2)), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+        // The Station's `heads` once it took A2: told.
+        s.receive_stamped(
+            &heads_with_mailboxes(5, None, native),
+            Some(contact(2)),
+            None,
+            None,
+        );
+        assert_eq!(s.native_known(), NativeKnown::Announced);
+        // A `heads` read at A1, before the retirement, judged in a pass
+        // that already counted A2: nothing told, carried or not.
+        let mut s = Station::with_features(false, true);
+        up(&mut s, 1);
+        s.on_route(contact(2));
+        s.receive_stamped(
+            &heads_with_mailboxes(5, None, native),
+            Some(contact(1)),
+            None,
+            None,
+        );
+        s.receive_stamped(&heads(5), Some(contact(1)), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+        // Host senders' mailbox in a `heads` read while retired says
+        // nothing of the next announcement taken either.
+        let mut s = Station::with_features(true, true);
+        up(&mut s, 1);
+        s.on_route(contact(2));
+        s.receive_stamped(
+            &heads_with_mailboxes(5, Some((MAILBOX, 1)), None),
+            Some(retired),
+            None,
+            None,
+        );
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+        // Read at A2 (no stamp: read as now, the tests that drive the link
+        // by hand): told, as before.
+        s.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 1)), None),
+            None,
+            None,
+        );
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+    }
+
+    /// The re-review's F5 (F1's order): a `heads` carrying the native
+    /// mailbox on a socket where this host announced nothing tells nothing
+    /// (the Station sends it only on a connection that announced it: this
+    /// one's is unknown to the host), so the native mailbox isn't known,
+    /// however many such `heads` come; never "announced".
+    #[test]
+    fn a_native_mailbox_on_a_socket_with_no_announcement_is_not_known() {
+        let native = Some((NATIVE_MAILBOX, 3));
+        let mut s = Station::with_features(false, true);
+        up(&mut s, 1);
+        for _ in 0..2 {
+            assert!(matches!(
+                s.receive(&heads_with_mailboxes(5, None, native), None, None),
+                Inbound::Heads(..)
+            ));
+            // The head reaches the native mailbox's client all the same.
+            assert!(s.native.announced().is_some());
+            assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_UNANNOUNCED));
+        }
+        // A proof with no announcement after it: still none on the socket.
+        s.on_route(RouteContact {
+            station_seen: true,
+            proofs: 1,
+            retirements: 1,
+            ..RouteContact::default()
+        });
+        s.receive(&heads_with_mailboxes(5, None, native), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_UNANNOUNCED));
     }
 
     /// The review's I1: on a fresh local link (a connect, or Astation

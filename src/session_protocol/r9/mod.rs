@@ -526,7 +526,7 @@ pub struct R9Host {
     push: push::HostPush,
     /// The Station's messages to this host (host-work-v1 §11.4), as
     /// received, for the bridge's Station link (taken every pass).
-    station_inbox: Vec<String>,
+    station_inbox: Vec<(String, Option<route::RouteContact>)>,
     /// Lines driven by the router's or the relay's input, rate-limited.
     input_log: LineLimit,
     /// The latest monotonic time seen (for lines without a clock at hand).
@@ -3286,7 +3286,16 @@ impl R9Host {
     /// ends the resends of what it names; a Station's message to this host
     /// (host-work-v1 §11.4) goes to the Station link, as received
     /// ([`R9Host::take_station_messages`]).
+    #[cfg(test)]
     pub fn relay_message(&mut self, text: &str) {
+        self.relay_message_stamped(text, None);
+    }
+
+    /// [`R9Host::relay_message`], a Station's message kept with `stamp`:
+    /// the route counts on its socket when the host read it, so the Station
+    /// link judges it at its place on the socket (designs/offline-tasks.md
+    /// §3.7; [`R9Host::take_station_stamped`]).
+    pub fn relay_message_stamped(&mut self, text: &str, stamp: Option<route::RouteContact>) {
         // With the control feeds on (`host.delegated`, or an opted-out host
         // that keeps a control state), the `op` alone is peeked with no
         // whole-value parse: a Station page that isn't strict JSON elsewhere
@@ -3314,7 +3323,7 @@ impl R9Host {
             };
             if station {
                 // At most the App's relay messages of a pass (`RELAY_LIMIT`).
-                self.station_inbox.push(text.to_owned());
+                self.station_inbox.push((text.to_owned(), stamp));
                 return;
             }
         }
@@ -3327,7 +3336,7 @@ impl R9Host {
             .is_some_and(is_station_message)
         {
             // At most the App's relay messages of a pass (`RELAY_LIMIT`).
-            self.station_inbox.push(text.to_owned());
+            self.station_inbox.push((text.to_owned(), stamp));
             return;
         }
         let matched = self.push.ack(&value);
@@ -3341,7 +3350,17 @@ impl R9Host {
     /// The Station's messages received since the last call, in order (the
     /// bridge reads them with the shared reader, or drops them while
     /// `host.delegated` is off).
+    #[cfg(test)]
     pub fn take_station_messages(&mut self) -> Vec<String> {
+        self.take_station_stamped()
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// [`R9Host::take_station_messages`], each with its stamp
+    /// ([`R9Host::relay_message_stamped`]).
+    pub fn take_station_stamped(&mut self) -> Vec<(String, Option<route::RouteContact>)> {
         std::mem::take(&mut self.station_inbox)
     }
 
