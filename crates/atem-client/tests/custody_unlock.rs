@@ -1166,6 +1166,37 @@ fn a_grant_check_reports_the_earlier_of_every_adjacent_pair() {
     );
 }
 
+/// A signer the list holds but never as a member (a host, current or
+/// removed, or the recovery key) is `signer_not_custodian`, not
+/// `signer_unknown`: the list isn't behind (Atem's reading, for Astation's
+/// agreement, as the credentials reader's `signer_not_manager`).
+#[test]
+fn a_host_or_the_recovery_key_is_no_custodian() {
+    let rig = Rig::load();
+    let (r2, _) = rig.signed("for-epoch-2");
+    let by_mac = wire_of(&rig, "by-dev-mac");
+    let evil = unhex32(s(&rig.v["inputs"]["keys"]["dev-evil"]["auth_secret"]));
+    for signer in ["host-a", "host-b", atem_client::membership::RECOVERY_SIGNER] {
+        let statement = UnlockGrantV2 {
+            signer: signer.into(),
+            ..UnlockGrantV2::parse(&by_mac.statement).unwrap()
+        }
+        .encode();
+        let wire = GrantWire {
+            signature: p256_sign(&evil, &statement),
+            statement,
+            ..by_mac.clone()
+        };
+        let refused =
+            check_grant(&wire, &r2, Judge::List(&rig.lists[&13]), ACCOUNT, HOST).unwrap_err();
+        assert_eq!(
+            refused.code,
+            GrantCode::SignerNotCustodian,
+            "{signer}: {refused}"
+        );
+    }
+}
+
 /// Step 4's mismatches, each alone, signed by dev-mac at head 7: another
 /// account or device, another request, another kid, another seal; and the
 /// request in flight itself (another account or device than the host's, or
@@ -1220,6 +1251,27 @@ fn every_mismatch_is_step_4s() {
         mismatch(&by_mac, &r2, ACCOUNT, "host-b"),
         Some(GrantCode::Mismatch)
     );
+    // A request in flight naming another account or device than the host's,
+    // answered by a grant naming the host's own: refused all the same.
+    let mac = unhex32(s(&rig.v["inputs"]["keys"]["dev-mac"]["auth_secret"]));
+    for other in ["other-account", "other-host"] {
+        let (request, _) = rig.signed(other);
+        let statement = UnlockGrantV2 {
+            request_hash: request_hash(&request),
+            ..UnlockGrantV2::parse(&by_mac.statement).unwrap()
+        }
+        .encode();
+        let wire = GrantWire {
+            signature: p256_sign(&mac, &statement),
+            statement,
+            ..by_mac.clone()
+        };
+        assert_eq!(
+            mismatch(&wire, &request, ACCOUNT, HOST),
+            Some(GrantCode::Mismatch),
+            "{other}"
+        );
+    }
     // A request in flight that doesn't read.
     assert_eq!(
         mismatch(&by_mac, b"not a request", ACCOUNT, HOST),

@@ -400,8 +400,12 @@ mod tests {
         assert!(run.retry("u-2", &kid));
         assert_eq!(run.storage_kid("u-2"), Some("4e5f6a7b"));
         assert!(run.is_open("u-1") && run.is_open("u-2"));
-        // One retry per run.
+        // One retry per run, whatever kid a later refusal names.
         assert_eq!(run.retry_kid(&h, &files), None);
+        assert_eq!(
+            run.retry_kid(&held("6d7e8f90", 3), &["5c6d7e8f", "4e5f6a7b", "6d7e8f90"]),
+            None
+        );
         assert!(!run.retry("u-3", "6d7e8f90"));
         // The first grant on either ends both.
         let mut a = run.clone();

@@ -44,7 +44,16 @@
 //! - [`answers`]: the host's reading of the Station's answers through their
 //!   `stored` object ([`read_answer`]), with its write log ([`WriteLog`])
 //!   and the keys it holds ([`HeldKeys`]): `done`, the next epoch, the
-//!   alarm, or nothing moves.
+//!   alarm, or nothing moves;
+//! - [`unlock`]: the unlock statements and rules: `atem-unlock-request-v1`
+//!   (its one definition, which the host's `src/memory/` re-exports) and
+//!   its seal's `info`, a custodian's checks of a request
+//!   ([`unlock::check_request`]), the time bound (W, the stale-key facts,
+//!   the release log), `atem-unlock-grant-v2` (the custodian's builder and
+//!   the host's check, with the home's branch, [`unlock::check_grant`]),
+//!   and which answers end an unlock ([`unlock::UnlockRun`]). Their codes
+//!   are their own ([`unlock::DeniedCode`], [`unlock::GrantCode`]): a
+//!   custodian's `denied.code` and the host's refusal of a grant.
 //!
 //! Every refusal is a [`Refusal`]: its [`Code`], the stable code the
 //! vectors use (`designs/protocol/fixtures/custody/custody-v1.json`,

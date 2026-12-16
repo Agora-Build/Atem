@@ -333,7 +333,9 @@ pub enum Judge<'a> {
     List(&'a Membership),
     /// No list pinned: the home Astation's branch, with the
     /// `astation_sign_pub` the host pinned for its home (P-256 SEC1, the
-    /// Mac's device-list `auth_key`).
+    /// Mac's device-list `auth_key`). The host takes this branch only for
+    /// its home, the paired Astation, on a link that Astation
+    /// authenticated (plan ruling O26); the core checks the signature.
     Home { astation_sign_pub: &'a PublicKey },
 }
 
