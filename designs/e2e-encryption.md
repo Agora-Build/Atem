@@ -1012,7 +1012,9 @@ behind the same sealed file.
 
 ### Unlock custody (#234) (not implemented)
 
-**Agreed with Astation (Atem #234; #120 7727695614); not implemented.**
+**Agreed with Astation (Atem #234; #120 7727695614); not implemented,
+but for the shared core's object and reader (row 1 of the build:
+`atem_client::custody`, below).**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1039,8 +1041,12 @@ What it replaces ("Keys on disk (atem)", "Unlock policy"):
   (src/memory/storage_key.rs:204–266).
 
 `K` grants (`atem-grant-v1`) don't change here. The formats get one
-definition in the shared core, `atem_client::custody` (to be written, with
-UniFFI exports), as credentials get `atem_client::credentials`: the host
+definition in the shared core, `atem_client::custody` (built in the shared
+core: the object, its strict reader, the seal's `info`, `key_check`,
+`sealed_hash` and the host's builder, the custodians at a head, a
+custodian's read in two phases with its floor and clock, and the bridge;
+its UniFFI exports, the Station's put rule and the unlock statements are
+still to be written), as credentials get `atem_client::credentials`: the host
 builds the object, the Station checks it, and the Mac and the phones read
 it through the bindings. The bindings give the checks (a read's, a put's, a
 request's and a grant's), the seal's `info` and the `key_check` check, and
@@ -1805,7 +1811,13 @@ own crates in a throwaway test, which isn't in the repository:
 - the `unlock_requested` hints' signatures and seals;
 - the grants' RFC 6979 bytes with the `p256` crate.
 
-The shared core's tests (to be written) replace it.
+The shared core's tests replace it: `crates/atem-client/tests/custody.rs`
+reproduces the inputs' keys, the chain with its heads, custodians and
+hosts, every object with its making written down (byte for byte, the
+valid copies by the core's own builder), every read (in both of the
+bindings' phases) and every bridge. The Station's sequences, the host's
+readings of answers, the requests, grants and hints are to be run as the
+build reaches them.
 
 The device list is log L (E1–E6) and seven entries of the file's own, each
 signed by dev-mac:

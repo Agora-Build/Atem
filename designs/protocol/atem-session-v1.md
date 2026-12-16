@@ -2237,9 +2237,9 @@ What it does now:
 | `atem-result` (the status or result sent back; planned, host-work-v1 §11.5) | `atem-result-v1`; seal label `atem-result-seal-v1` | the `host_channel_key` of the host that ran the work |
 | `atem-station-binding` (a native manager's Station binding proof; delegated host-work III.5 (b), Atem's answer on #120 comment 7207827118) | `atem-station-binding-v1` | a current native member holding `manage` at the verifier's head (`member:<device_id>`), its `auth_key`, with a fresh confirmation every time; the body is the Station's challenge, exactly (`atem_client::station_binding`). A host signs none |
 | (account Credentials' statements; e2e-encryption.md "Credentials formats (build step 5)", Atem #236; built in the shared core, `atem_client::credentials`) | `atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, each over fields, never a body: the statement is `enc([label, f1, …])` exactly as that section lists its fields | a current native member holding `manage` at the verifier's committed head, whose `auth_key` is P-256, named by the statement's `signer` (owner decision 2026-12-13), with a fresh confirmation every time. A host signs none |
-| `atem-custody` (a host's copy of its storage key for one unlock custodian; agreed for Atem #234, #120 7727695614, e2e-encryption.md "Unlock custody (#234)") | `atem-custody-v1`; its sealed part's HPKE `info` begins with the seal label `atem-custody-seal-v1` | the host's `host_channel_key`: the `host_key` of its newest `add_host`, whose generation the body names (an older generation's copy is refused by the Station and by custodians) |
+| `atem-custody` (a host's copy of its storage key for one unlock custodian; agreed for Atem #234, #120 7727695614, e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::custody`) | `atem-custody-v1`; its sealed part's HPKE `info` begins with the seal label `atem-custody-seal-v1` | the host's `host_channel_key`: the `host_key` of its newest `add_host`, whose generation the body names (an older generation's copy is refused by the Station and by custodians) |
 | (`atem-unlock-grant-v2`, an unlock custodian's grant; agreed for Atem #234, the same section) | `atem-unlock-grant-v2` over fields, never a body: `enc([label, account, signer, device_id, storage_kid, request_hash, sealed_hash])` | a custodian: a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer`. A host signs none |
-| (`astation-custody-read-v1`, reserved for Atem #234, the same section) | `astation-custody-read-v1` over the Station's short-lived read challenge (its format is Astation's) | an unlock custodian's `auth_key`, a routine signature with no owner confirmation, to read its custody copies |
+| (`astation-custody-read-v1`, reserved for Atem #234, the same section; in the shared core as a reserved string only, `domain::ASTATION_CUSTODY_READ`, no signing label until Astation gives the challenge's format) | `astation-custody-read-v1` over the Station's short-lived read challenge (its format is Astation's) | an unlock custodian's `auth_key`, a routine signature with no owner confirmation, to read its custody copies |
 
 Other domain strings (never signing inputs of another kind):
 `atem-membership-hash-v1`, `atem-browser-grant-hash-v1`,
@@ -2254,9 +2254,10 @@ and, planned, the mailbox seals `atem-envelope-seal-v1` and
 account Credentials' `atem-cred-v1` and `atem-cred-name-v1` (associated data),
 `atem-cred-grant-info-v1` (HPKE `info`), `atem-idx-name-v1` and
 `atem-idx-scope-v1` (HKDF `info`) (e2e-encryption.md "Credentials formats
-(build step 5)"), and, agreed for Atem #234, the custody seal
-`atem-custody-seal-v1` (HPKE `info`) and `atem-custody-key-check-v1` (a
-hash; e2e-encryption.md "Unlock custody (#234)").
+(build step 5)"), and, agreed for Atem #234 and built in the shared core,
+the custody seal `atem-custody-seal-v1` (HPKE `info`) and
+`atem-custody-key-check-v1` (a hash; e2e-encryption.md "Unlock custody
+(#234)").
 Vectors: `r9-vectors-encoding`, `r9-vectors-keys`; control records:
 `r9-vectors-host-work-control`; the envelopes and results,
 `r9-vectors-host-envelope`; account Credentials:
