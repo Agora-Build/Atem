@@ -83,7 +83,8 @@
 //! with its own sync, cursor, dones, resets, pacing, rewinds and refusals,
 //! every rule above as is, within rule 8's link budget, which the two
 //! share (the bridge's `mail_outgoing`, [`MailboxClient::take_outgoing_with`]:
-//! one sync live on the link, 4 dones each while both run). It reads the mailbox
+//! one sync live on the link, 4 dones each while both owe dones, all 8 for
+//! one owing alone). It reads the mailbox
 //! `heads.native_mailbox` announces, and its store is the native mailbox's
 //! tables (`mailbox_store`, [`MailboxKind::Native`]). Its gate part and its
 //! inbox's senders (natives' `device_id`s) are the gate's inputs for natives
@@ -367,6 +368,18 @@ impl MailboxClient {
     /// (waiting for the link's one live sync, `mail_outgoing`).
     pub fn sync_waits(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|ask| !ask.sent)
+    }
+
+    /// Its dones live on the link now.
+    pub fn live_done_count(&self) -> usize {
+        self.dones.len()
+    }
+
+    /// Whether it has dones to send or answers to wait for: one live, or a
+    /// position its store owes (the link's dones are split between the
+    /// host's two mailboxes only while both have, `mail_outgoing`).
+    pub fn owes_dones(&self) -> bool {
+        !self.dones.is_empty() || self.observed.as_ref().is_some_and(|o| o.owed_count > 0)
     }
 
     /// Whether a done of this client is live on the link: a

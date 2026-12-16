@@ -623,6 +623,84 @@ fn both_mailboxes_share_the_links_dones_and_its_sync() {
     });
 }
 
+/// Rule 8's dones split only while both mailboxes owe some (the final
+/// re-review, R3): host senders owing alone keep all 8 of the link's live,
+/// as on main (a `[host_senders]` host whose Station has no native
+/// mailbox); once the native mailbox owes too, each keeps at most 4, never
+/// more than 8 in all: the native mailbox's wait for room as host senders'
+/// are answered, and host senders' don't refill past their half.
+#[test]
+fn a_mailbox_owing_dones_alone_keeps_all_eight() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = nm_both(&mut rig, root, &os);
+        let live = |rig: &LocalRig, native: bool| {
+            let station = rig.bridge.station.as_ref().unwrap();
+            let client = if native {
+                &station.native
+            } else {
+                &station.mailbox
+            };
+            client.dump()["dones"].as_array().unwrap().len()
+        };
+        // Read every page the link asks for (heads `host` and `native`).
+        let read = |rig: &mut LocalRig, host: u64, native: u64| {
+            nm_heads(rig, Some((MB_MAILBOX, host)), Some((NM_MAILBOX, native)));
+            let mut dones = Vec::new();
+            for _ in 0..40 {
+                let (syncs, more) = mb_out(rig);
+                dones.extend(more);
+                let Some(sync) = syncs.first() else {
+                    break;
+                };
+                let head = if sync.mailbox_id == MB_MAILBOX {
+                    host
+                } else {
+                    native
+                };
+                let objects = if sync.after < head {
+                    vec![json!(format!("junk {} {}", sync.mailbox_id, sync.after))]
+                } else {
+                    Vec::new()
+                };
+                mb_receive(rig, &mb_page(sync, head, &objects));
+            }
+            dones.extend(mb_out(rig).1);
+            dones
+        };
+        // Host senders alone owe: all 8.
+        let host_dones = read(&mut rig, 10, 0);
+        assert_eq!(mb_store(&rig).owed_count, 10);
+        assert_eq!((live(&rig, false), live(&rig, true)), (8, 0));
+        assert_eq!(host_dones.len(), 8);
+        // The native mailbox owes too: no room yet (8 live in all).
+        mb_tick(&mut rig, &mut host, 2_000);
+        let native_dones = read(&mut rig, 10, 3);
+        assert_eq!(nm_store(&rig).owed_count, 3);
+        assert!(native_dones.is_empty(), "the link's 8 are live");
+        assert_eq!((live(&rig, false), live(&rig, true)), (8, 0));
+        // Host senders' answered one by one: the native mailbox takes the
+        // room (its half), host senders' stay at theirs.
+        for done in &host_dones[..4] {
+            mb_receive(&mut rig, &nm_done_answer(done));
+        }
+        let (_, dones) = mb_out(&mut rig);
+        assert_eq!(
+            nm_positions(&nm_out_of(&(Vec::new(), dones.clone()), NM_MAILBOX).1),
+            [1, 2, 3]
+        );
+        assert!(nm_out_of(&(Vec::new(), dones), MB_MAILBOX).1.is_empty());
+        assert_eq!((live(&rig, false), live(&rig, true)), (4, 3));
+        for done in &host_dones[4..] {
+            mb_receive(&mut rig, &nm_done_answer(done));
+        }
+        let (_, dones) = mb_out(&mut rig);
+        assert_eq!(dones.len(), 2, "host senders' last two, within their half");
+        assert_eq!((live(&rig, false), live(&rig, true)), (2, 3));
+    });
+}
+
 /// designs/offline-tasks.md §2.4 with native mail alone: a native mailbox
 /// page over 256 KiB (within the mailbox calls' 512 KiB) reaches the
 /// native mailbox's client through the link's reader and commits; its

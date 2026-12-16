@@ -842,17 +842,27 @@ impl HostBridge {
     /// per link generation and at most [`MAX_LIVE_DONES`] dones, shared by
     /// the host's two mailboxes. A mailbox's sync waits, unsent, while the
     /// other's is live; when both wait, the one that didn't send the last
-    /// goes first, so neither starves. With both running each keeps at most
-    /// half the dones live.
+    /// goes first, so neither starves. While both owe dones each keeps at
+    /// most half the dones live; one owing alone may use all 8 (as on a
+    /// `[host_senders]` host whose Station has no native mailbox).
     pub(crate) fn mail_outgoing(&mut self) -> Vec<Call> {
         let mut calls: Vec<Call> = Vec::new();
         let running: Vec<MailboxKind> = KINDS
             .into_iter()
             .filter(|&kind| self.mailbox_runs(kind))
             .collect();
-        let max_dones = MAX_LIVE_DONES / running.len().max(1);
         let Some(station) = self.station.as_mut() else {
             return Vec::new();
+        };
+        // The link's dones split only while every running mailbox owes some.
+        let share = if running.len() > 1
+            && running
+                .iter()
+                .all(|&kind| station.client(kind).owes_dones())
+        {
+            MAX_LIVE_DONES / running.len()
+        } else {
+            MAX_LIVE_DONES
         };
         let mut sync_live = running.iter().any(|&kind| station.client(kind).live_sync());
         // The one that didn't send the last sync first.
@@ -861,6 +871,13 @@ impl HostBridge {
             order.sort_by_key(|&kind| kind == last);
         }
         for kind in order {
+            // Never more than the link's 8 live in all.
+            let others: usize = running
+                .iter()
+                .filter(|&&other| other != kind)
+                .map(|&other| station.client(other).live_done_count())
+                .sum();
+            let max_dones = share.min(MAX_LIVE_DONES.saturating_sub(others));
             let out = station
                 .client_mut(kind)
                 .take_outgoing_with(!sync_live, max_dones);

@@ -7630,14 +7630,20 @@ rules (above) as they are:
 - **Rule 8's limits are the link's, shared by the host's two mailboxes**
   (**Atem's reading, for Astation's agreement**; `mail_outgoing`): one
   `mailbox_sync` live on the link at a time across both, and at most 8
-  `mailbox_done` live across both (4 each while both run). A mailbox's
+  `mailbox_done` live across both (4 each while both owe dones; a mailbox
+  owing alone may use all 8, as host senders' do on a Station with no
+  native mailbox). A mailbox's
   sync waits, unsent (its 35 s count from its hand-off), while the
   other's is live; when both wait, the one that didn't send the last goes
-  first, so the two alternate and neither starves. That keeps within rule
+  first, so the two alternate and neither starves. The two pace each
+  other: a Station that leaves one mailbox's syncs unanswered delays the
+  other's reads by up to 35 s a turn (and keeps the native part closed
+  longer), a Station fault under rule 8 (every call answered within 30
+  seconds, or the link fenced). That keeps within rule
   8 whichever way a Station counts it, per link (its text) or per
   mailbox; a Station counting per mailbox loses only some speed. It also
-  makes every `mailbox_sync_refused` answer one mailbox's call (the
-  routing below). (The first build read rule 8 per mailbox, two live
+  makes every refusal of a live sync answer one mailbox's call; a late
+  refusal, with no sync live, still goes to both (the routing below). (The first build read rule 8 per mailbox, two live
   syncs and 16 dones per link; changed at the final review, I3.)
 - **Routing on the one link** (`station.rs`, `MailTo`), with both
   mailboxes running: a page goes to the client that asked its
