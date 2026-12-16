@@ -5416,6 +5416,48 @@ fn mailbox_messages_go_to_the_station_link_only_with_a_mailbox() {
     }
 }
 
+/// Unlock custody (#234, the custody plan's row 7 and its fix list): the
+/// Station's answer to a custody put (`custody_put_result`, a page that
+/// isn't strict JSON included) goes to the Station link only while
+/// custody's plumbing is on (`set_custody_feature`), with or without the
+/// control feeds or `host.delegated`; off, it is read as main reads a
+/// relay message (no Station link, as before). The host's own put never
+/// does.
+#[test]
+fn custody_answers_go_to_the_station_link_only_with_custody() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    let answers = [
+        r#"{"type":"relay","op":"custody_put_result","request_id":"r","outcome":"stored"}"#,
+        r#"{"type":"relay","op":"custody_put_result","stored":{"a":1,"a":2}}"#,
+    ];
+    let put = r#"{"type":"relay","op":"custody_put","request_id":"r","object":{}}"#;
+    for features in [(false, false), (true, false), (true, true)] {
+        rig.engine.set_delegated_features(features.1, false);
+        rig.engine.set_station_feature(features.0);
+        for text in answers.iter().chain([&put]) {
+            rig.engine.relay_message(text);
+        }
+        assert!(
+            rig.engine.take_station_messages().is_empty(),
+            "custody off: {features:?}"
+        );
+    }
+    for (station, delegated) in [(false, false), (true, false), (true, true)] {
+        rig.engine.set_custody_feature(true);
+        rig.engine.set_delegated_features(delegated, false);
+        rig.engine.set_station_feature(station);
+        for text in answers.iter().chain([&put]) {
+            rig.engine.relay_message(text);
+        }
+        assert_eq!(
+            rig.engine.take_station_messages(),
+            answers,
+            "custody on, station {station}, delegated {delegated}"
+        );
+    }
+}
+
 /// Ruling T33c, N1: with `host.delegated` off (as on main, and in every
 /// release build) relay messages are read exactly as main reads them: a
 /// whole-value parse, the last `op` winning. A `push_ack` with a duplicate

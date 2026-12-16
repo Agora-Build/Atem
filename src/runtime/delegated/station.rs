@@ -2,9 +2,15 @@
 //! host-work-v1 §11.4): the Station's messages to this host on Atem's one
 //! link, read strictly by the shared reader (`atem_client::control::relay`),
 //! and the calls the host makes. Only with the control feeds on (opted in,
-//! or controls only; step 4's Decision 11): no welcome feature gates relay
-//! messages, so the host's mode is the switch, and no call reaches the
-//! relay or Station otherwise.
+//! or controls only; step 4's Decision 11), or with unlock custody's
+//! plumbing running (#234: its gate on and a device list pinned,
+//! `HostBridge::custody_runs`; the custody plan's row 7(c) and ruling O8):
+//! no welcome feature gates relay messages, so the host's mode is the
+//! switch, and no call reaches the relay or Station otherwise. A link that
+//! runs for custody alone makes only the device list's fetch and custody's
+//! puts ([`crate::runtime::custody::puts`]): no `control_sync`, no
+//! `control_ack`, no mailbox call (those keep their own gates), and a feed
+//! message it never asked for is ignored ([`Station::set_feeds`]).
 //!
 //! The link is whichever the host has: the relay (Astation authenticating
 //! it), Astation's local `:8080` (which proxies the calls to the Station),
@@ -58,10 +64,12 @@ use super::mailbox::MailboxClient;
 use super::puts::PutClient;
 use super::start::StationFetch;
 use super::sync::{Clocks, FeedSync};
+use crate::runtime::custody::puts::{Answered, CustodyPuts};
 use crate::session_protocol::r9::route::RouteContact;
 use atem_client::SignedObject;
 use atem_client::control::{
-    Accept, ControlSync, ControlSyncResult, Heads, MembershipFetch, RefusedCall, RelayError, ToHost,
+    Accept, ControlSync, ControlSyncResult, CustodyPut, Heads, MembershipFetch, RefusedCall,
+    RelayError, ToHost,
 };
 use atem_client::host_mail::mailbox::{
     MailboxDone, MailboxPut, MailboxSync, MailboxToHost, op as mailbox_op,
@@ -135,6 +143,10 @@ pub enum Inbound {
     /// reader refused (a Station fault): for the mailbox client it is for
     /// ([`MailTo`]).
     Mailbox(MailTo, Result<MailboxToHost, RelayError>),
+    /// A `custody_put_result`, while unlock custody runs (#234): what the
+    /// custody client made of it ([`CustodyPuts::on_result`]), for the
+    /// rotation driver.
+    Custody(Answered),
 }
 
 /// Which of the host's two mailbox clients a Station's mailbox message is
@@ -418,18 +430,23 @@ pub enum Call {
     MailboxDone(MailboxDone),
     /// An object into another host's mailbox (the sending host's puts).
     MailboxPut(MailboxPut),
+    /// A custody copy into its slot (unlock custody, #234).
+    CustodyPut(CustodyPut),
 }
 
 impl Call {
-    /// The wire message (the shared builder's).
-    pub fn to_json(&self) -> Option<Value> {
-        match self {
-            Call::Fetch(fetch) => fetch.to_json().ok(),
-            Call::Sync(sync) => sync.to_json().ok(),
-            Call::MailboxSync(sync) => sync.to_json().ok(),
-            Call::MailboxDone(done) => done.to_json().ok(),
-            Call::MailboxPut(put) => put.to_json().ok(),
-        }
+    /// The wire text (the shared builder's; a custody put keeps its object
+    /// verbatim).
+    pub fn to_text(&self) -> Option<String> {
+        let json = match self {
+            Call::Fetch(fetch) => fetch.to_json(),
+            Call::Sync(sync) => sync.to_json(),
+            Call::MailboxSync(sync) => sync.to_json(),
+            Call::MailboxDone(done) => done.to_json(),
+            Call::MailboxPut(put) => put.to_json(),
+            Call::CustodyPut(put) => return put.to_text().ok(),
+        };
+        json.ok().map(|value| value.to_string())
     }
 }
 
@@ -460,6 +477,20 @@ pub struct Station {
     /// What the link told of the host's native mailbox's announcement
     /// ([`Station::native_known`]), only with `native_mail`.
     native_seen: NativeSeen,
+    /// The control feeds run on this link (`HostFeatures::controls`): its
+    /// feed's messages are read. Off (a link that runs for unlock custody
+    /// alone, #234), a page or a feed call's refusal, none of which it
+    /// asked for, is ignored (`ignored`).
+    feeds: bool,
+    /// Unlock custody runs (#234; `HostBridge::custody_runs`): its puts
+    /// go on the link and their answers reach `custody`. Off, an answer is
+    /// a message the link doesn't read.
+    custody_on: bool,
+    /// The host's custody puts (unlock custody, #234), only with
+    /// `custody_on`.
+    pub custody: CustodyPuts,
+    /// Feed messages read with the feeds off.
+    ignored: u64,
     /// The channel layer is up (the bridge's `channel_link`).
     channels_up: bool,
     /// The host's monotonic clock at the last tick (ms).
@@ -512,6 +543,10 @@ impl Default for Station {
             native: MailboxClient::native(),
             puts: PutClient::default(),
             native_seen: NativeSeen::default(),
+            feeds: true,
+            custody_on: false,
+            custody: CustodyPuts::default(),
+            ignored: 0,
             channels_up: false,
             now: 0,
             heads: 0,
@@ -543,6 +578,28 @@ impl Station {
         }
     }
 
+    /// Whether the control feeds run on this link (`HostFeatures::controls`;
+    /// the bridge says at every link sync): off, the link runs for unlock
+    /// custody alone and takes no feed message.
+    pub fn set_feeds(&mut self, feeds: bool) {
+        self.feeds = feeds;
+    }
+
+    /// Whether unlock custody runs (`HostBridge::custody_runs`; the bridge
+    /// says at every link sync): stopping it (its list unpinned) drops
+    /// every copy and retires every put.
+    pub fn set_custody(&mut self, on: bool) {
+        if self.custody_on && !on {
+            self.custody.abandon();
+        }
+        self.custody_on = on;
+    }
+
+    /// Whether unlock custody runs on this link.
+    pub fn custody_on(&self) -> bool {
+        self.custody_on
+    }
+
     /// The link as the App has it now (`link_gen`: the r9 link generation, none
     /// while it is down; `socket`: the socket it runs on): a new generation
     /// starts afresh (the fetch's pacing kept), its kind and origin taken
@@ -562,6 +619,7 @@ impl Station {
                 self.mailbox.on_link(None);
                 self.native.on_link(None);
                 self.puts.on_link(None);
+                self.custody.on_link(None);
                 self.native_seen.on_link(None);
             }
             return;
@@ -580,6 +638,7 @@ impl Station {
                 self.mailbox.on_link(self.link.as_ref());
                 self.native.on_link(self.link.as_ref());
                 self.puts.on_link(self.link.as_ref());
+                self.custody.on_link(self.link.as_ref());
                 self.native_seen.on_link(self.link.as_ref());
             }
         }
@@ -727,6 +786,8 @@ impl Station {
         deferred: Option<u64>,
     ) -> Option<MembershipFetch> {
         self.now = now_mono;
+        // Custody's puts unanswered for 35 s retired, whatever the socket.
+        self.custody.tick(now_mono);
         // Nothing on a socket of another identity's association, or one
         // the Station suspended this host's service on (III.5).
         if self.feed.socket_ended() {
@@ -802,6 +863,11 @@ impl Station {
         match ToHost::decode_mailboxes(bytes.as_bytes(), accept) {
             Ok((ToHost::Heads(heads), mailboxes)) => {
                 self.heads += 1;
+                // The Station associated the link with this host: custody's
+                // puts may go (plan ruling O20).
+                if self.custody_on {
+                    self.custody.on_heads();
+                }
                 let taken = mailboxes.mailbox.is_some();
                 if self.senders {
                     // Puts go once the Station associated the link: a
@@ -838,6 +904,21 @@ impl Station {
                 self.fetch.on_refused();
                 Inbound::Nothing
             }
+            // The feed's messages with the feeds off (a link that runs for
+            // unlock custody alone): none answers a call this host made.
+            Ok((
+                ToHost::ControlSyncRefused(_)
+                | ToHost::ControlAckRefused(_)
+                | ToHost::ControlSyncResult(_),
+                _,
+            )) if !self.feeds => {
+                self.ignored += 1;
+                Inbound::Nothing
+            }
+            Err(_) if !self.feeds && is_page(bytes) => {
+                self.ignored += 1;
+                Inbound::Nothing
+            }
             Ok((ToHost::ControlSyncRefused(_), _)) => {
                 self.refused(RefusedCall::ControlSync);
                 Inbound::Nothing
@@ -847,9 +928,12 @@ impl Station {
                 Inbound::AckRefused
             }
             Ok((ToHost::ControlSyncResult(page), _)) => Inbound::Page(Ok(page)),
-            // Unlock custody's answers (#234) have no client on this link
-            // until custody's puts run (plan row 7): one answers no put of
-            // this host's, dropped as a message this link doesn't read.
+            // Unlock custody's answers (#234), for its puts' client while
+            // custody runs; otherwise one answers no put of this host's,
+            // dropped as a message this link doesn't read.
+            Ok((ToHost::CustodyPutResult(result), _)) if self.custody_on => {
+                Inbound::Custody(self.custody.on_result(&result))
+            }
             Ok((ToHost::CustodyPutResult(_), _)) => {
                 self.unread(RelayError::WrongMessage);
                 Inbound::Nothing
@@ -967,6 +1051,7 @@ impl Station {
             self.mailbox.on_identity_moved();
             self.native.on_identity_moved();
             self.puts.on_identity_moved();
+            self.custody.on_identity_moved();
         }
     }
 
@@ -984,6 +1069,7 @@ impl Station {
         self.mailbox.on_suspended(socket_ends);
         self.native.on_suspended(socket_ends);
         self.puts.on_suspended(socket_ends);
+        self.custody.on_suspended(socket_ends);
         if socket_ends {
             // The fetch in flight is carried nowhere; its pacing kept.
             self.fetch = self.fetch.next_generation();
@@ -1014,6 +1100,9 @@ impl Station {
             "native_mailbox": self.native_mail.then(|| self.native.dump()),
             "native_known": self.native_mail.then(|| format!("{:?}", self.native_known())),
             "puts": self.senders.then(|| self.puts.dump()),
+            "feeds": self.feeds,
+            "ignored": self.ignored,
+            "custody": self.custody_on.then(|| self.custody.dump()),
         })
     }
 
@@ -1392,18 +1481,162 @@ mod tests {
         }
     }
 
-    /// Unlock custody's answer (#234) has no client on this link yet (plan
-    /// row 7): one is dropped and counted as a message the link doesn't
-    /// read, whatever the host runs; nothing else moves.
+    /// Unlock custody's answer (#234) has no client on a link where custody
+    /// doesn't run (its gate off, or no list pinned): one is dropped and
+    /// counted as a message the link doesn't read, whatever else the host
+    /// runs; nothing else moves.
     #[test]
-    fn a_custody_answer_is_dropped_until_custody_runs() {
+    fn a_custody_answer_is_dropped_unless_custody_runs() {
         let answer = r#"{"op":"custody_put_result","outcome":"head_unknown","request_id":"5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d","type":"relay"}"#;
-        for mut s in [Station::with_features(true, true), Station::new()] {
+        let mut off = Station::new();
+        off.set_custody(true);
+        off.set_custody(false);
+        for mut s in [Station::with_features(true, true), Station::new(), off] {
             up(&mut s, 1);
             assert_eq!(s.receive(answer, None, None), Inbound::Nothing);
             assert_eq!(s.dump()["unread"], 1);
             assert_eq!(s.dump()["heads"], 0);
+            assert!(s.dump()["custody"].is_null());
         }
+    }
+
+    /// The custody plan's row 7(c): with custody running, the link's puts
+    /// go once its `heads` came, and their answers reach the custody client
+    /// (`Inbound::Custody`), matched by `request_id`. The link's identity
+    /// change and the Station's suspension retire them (their late answers
+    /// drained), a new link generation starts afresh.
+    #[test]
+    fn custody_puts_ride_the_station_link_when_custody_runs() {
+        use crate::runtime::custody::puts::Answered;
+        use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
+        use atem_client::control::CustodyPutResult;
+        use atem_client::custody::Outcome;
+        let mut log = TestLog::genesis("acct-custody", &secret("station custody astation"));
+        log.add_host("host-c", 1, &secret("station custody host"));
+        let copy = log.custody_copy("host-c", 1, &secret("station custody host"), MAC, 1);
+        let mut s = Station::new();
+        s.set_custody(true);
+        up(&mut s, 1);
+        s.custody.put(&copy).unwrap();
+        assert!(s.custody.outgoing().is_empty(), "no heads yet");
+        assert!(matches!(
+            s.receive(&heads(1), Some(head(1)), None),
+            Inbound::Heads(..)
+        ));
+        let put = s.custody.outgoing().remove(0);
+        let stored = String::from_utf8(put.object_bytes().to_vec()).unwrap();
+        let result = CustodyPutResult::new(put.request_id.clone(), Outcome::Stored, Some(stored));
+        let text = result.to_text().unwrap();
+        assert_eq!(
+            s.receive(&text, None, None),
+            Inbound::Custody(Answered::Put {
+                slot: atem_client::custody::Slot {
+                    host_id: "host-c".into(),
+                    device_id: MAC.into(),
+                },
+                put: put.clone(),
+                result,
+            })
+        );
+        assert_eq!(
+            s.receive(&text, None, None),
+            Inbound::Custody(Answered::Drained)
+        );
+        assert_eq!(s.dump()["unread"], 0);
+        assert_eq!(s.dump()["custody"]["answered"], 1);
+        // A suspension on the (routed) link retires the put; nothing more on
+        // that socket, a `heads` there included.
+        s.custody.put(&copy).unwrap();
+        let put = s.custody.outgoing().remove(0);
+        assert!(s.on_suspended(TEXT));
+        s.receive(&heads(1), Some(head(1)), None);
+        assert!(s.custody.outgoing().is_empty());
+        let late = CustodyPutResult::new(
+            put.request_id.clone(),
+            Outcome::Unchanged,
+            Some(String::from_utf8(put.object_bytes().to_vec()).unwrap()),
+        );
+        // Read on the suspended socket: nothing counts there.
+        assert_eq!(
+            s.receive(&late.to_text().unwrap(), None, None),
+            Inbound::Nothing
+        );
+        // A new socket: afresh, after its `heads`.
+        s.sync_link(
+            Some(2),
+            2,
+            || LinkKind::Routed,
+            || Some("https://s.test".into()),
+        );
+        assert!(s.custody.outgoing().is_empty());
+        s.receive(&heads(1), Some(head(1)), None);
+        assert_eq!(s.custody.outgoing().len(), 1);
+        // Custody stopping (its list unpinned): the client drops everything.
+        s.set_custody(false);
+        assert!(s.custody.outgoing().is_empty());
+    }
+
+    /// Custody turned on while the link is up (a list pinned on a host whose
+    /// control feeds' link runs): its puts take that link, after its next
+    /// `heads`.
+    #[test]
+    fn custody_turned_on_takes_the_live_link() {
+        use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
+        let mut log = TestLog::genesis("acct-custody", &secret("station custody astation"));
+        log.add_host("host-c", 1, &secret("station custody host"));
+        let copy = log.custody_copy("host-c", 1, &secret("station custody host"), MAC, 1);
+        let mut s = Station::new();
+        up(&mut s, 1);
+        s.set_custody(true);
+        s.custody.put(&copy).unwrap();
+        assert!(
+            s.custody.outgoing().is_empty(),
+            "the link's next heads first"
+        );
+        s.receive(&heads(1), Some(head(1)), None);
+        assert_eq!(s.custody.outgoing().len(), 1);
+    }
+
+    /// The custody plan's row 7(c): a Station link that runs for custody
+    /// alone (the control feeds off) reads its `heads` and fetches the
+    /// device list as with them, but takes no feed message: a page, a
+    /// `control_sync_refused` or a `control_ack_refused` (none it asked for)
+    /// is ignored, counted, no gate or refusal moved, no line written.
+    #[test]
+    fn without_the_feeds_the_link_reads_no_feed_message() {
+        let mut s = Station::new();
+        s.set_feeds(false);
+        s.set_custody(true);
+        up(&mut s, 1);
+        assert_eq!(
+            fetched(s.receive(&heads(5), Some(head(3)), None)),
+            Some(MembershipFetch { after: 3 })
+        );
+        let page = r#"{"type":"relay","op":"control_sync_result","request_id":"87b0db11-7508-437c-82de-658f0edace06","origin":"https://s.test","feed_id":"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b","after":0,"head":0,"station_time":1793620940000,"records":[]}"#;
+        assert_eq!(s.receive(page, Some(head(3)), None), Inbound::Nothing);
+        assert_eq!(
+            s.receive(
+                "{\"type\":\"relay\",\"op\":\"control_sync_result\",",
+                Some(head(3)),
+                None
+            ),
+            Inbound::Nothing,
+            "nor one the reader refuses"
+        );
+        for call in [RefusedCall::ControlSync, RefusedCall::ControlAck] {
+            assert_eq!(
+                s.receive(&refused(call), Some(head(3)), None),
+                Inbound::Nothing
+            );
+        }
+        assert_eq!(s.dump()["ignored"], 4);
+        assert_eq!(s.dump()["refusals"]["control_sync"], 0);
+        assert_eq!(s.dump()["refusals"]["control_ack"], 0);
+        assert_eq!(s.dump()["unread"], 0);
+        // The device list's own refusal still counts: the fetch runs.
+        s.receive(&refused(RefusedCall::MembershipFetch), Some(head(3)), None);
+        assert_eq!(s.dump()["refusals"]["membership_fetch"], 1);
+        assert!(s.dump()["fetch"]["in_flight"].is_null());
     }
 
     const MAILBOX: &str = "9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f";

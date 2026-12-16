@@ -6,6 +6,8 @@
 // (`tests/custody_plumbing_binary.rs`).
 
 use crate::runtime::test_hooks::HostFeatures;
+use crate::session_protocol::membership::r9log::{MAC, secret};
+use crate::session_protocol::r9::route::RouteContact;
 
 /// The gate alone: no control feeds, nothing delegated.
 fn custody_alone() -> HostFeatures {
@@ -13,6 +15,35 @@ fn custody_alone() -> HostFeatures {
         custody: true,
         ..HostFeatures::default()
     }
+}
+
+/// One pass of the rig's broker.
+fn pass(rig: &mut LocalRig) {
+    for s in rig.sessions.values_mut() {
+        s.pump();
+    }
+    rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+}
+
+/// `text` from the Station on the rig's link, read by the App (as the
+/// link's reader hands it over), then a pass.
+fn from_station(rig: &mut LocalRig, text: String) {
+    let link = rig.app.astation_link_gen;
+    rig.app
+        .hosted
+        .get_or_insert_with(Default::default)
+        .relay
+        .push_back((link, text, RouteContact::default()));
+    pass(rig);
+}
+
+/// The Station calls the rig's link carried since the last look, by `op`.
+fn calls(sent: &mut crate::websocket_client::SentForTest) -> Vec<Value> {
+    sent.texts()
+        .iter()
+        .filter_map(|t| serde_json::from_str::<Value>(t).ok())
+        .filter(|v| v["type"] == "relay")
+        .collect()
 }
 
 /// The custody plan's row 7: custody runs with its gate on a host with a
@@ -81,5 +112,83 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
             )
             .unwrap();
         assert_eq!(tables, 0, "no control table: no control feeds");
+    });
+}
+
+/// The custody plan's row 7(c) and ruling O8: with custody running and
+/// the control feeds off, the bridge's Station link runs: its device-list
+/// fetch goes at a `heads` naming a newer list head, a custody copy is put
+/// once the `heads` came, and its answer reaches the custody client; no
+/// `control_sync` goes for the feed the `heads` names, a page it never
+/// asked for is ignored, and nothing reaches the start view. With the gate
+/// off there is no Station link, as on main.
+#[test]
+fn the_station_link_runs_for_custody_without_the_control_feeds() {
+    use atem_client::control::{CustodyPutResult, FeedHead, Heads};
+    use atem_client::custody::Outcome;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (mut log, _) = pin_phone_log(&mut rig, root);
+        let copy = log.custody_copy("host", 1, &secret("delegated host"), MAC, 1);
+        let mut sent = rig.app.astation_client.capture_sent_for_test();
+        rig.app.astation_routed = true;
+        rig.app.astation_link_gen = 7;
+        pass(&mut rig);
+        assert_eq!(rig.bridge.r9_link, Some(7));
+        assert!(
+            rig.bridge.station.is_none(),
+            "the gate off: no Station link"
+        );
+
+        rig.bridge.features = custody_alone();
+        rig.bridge.r9.set_custody_feature(true);
+        pass(&mut rig);
+        let station = rig.bridge.station.as_mut().expect("a Station link");
+        assert!(station.custody_on());
+        assert_eq!(station.dump()["feeds"], false);
+        station.custody.put(&copy).unwrap();
+        pass(&mut rig);
+        assert!(calls(&mut sent).is_empty(), "nothing before the heads");
+
+        // The Station's `heads`: a newer list head, and a feed.
+        log.add_native("dev-tablet", &["view"]);
+        let heads = Heads {
+            feeds: vec![FeedHead {
+                origin: "https://station.test".into(),
+                feed_id: "33333333-3333-4333-8333-333333333333".into(),
+                head: 2,
+                station_time: host_now().wall_ms,
+            }],
+            membership: log.log.head(),
+        };
+        from_station(&mut rig, heads.to_json().unwrap().to_string());
+        pass(&mut rig);
+        let out = calls(&mut sent);
+        let ops: Vec<&str> = out.iter().filter_map(|c| c["op"].as_str()).collect();
+        assert_eq!(ops, ["membership_fetch", "custody_put"], "{out:?}");
+        assert_eq!(out[0]["after"], 3);
+        assert_eq!(
+            CustodyObject::parse(out[1]["object"].to_string().as_bytes()).unwrap(),
+            copy
+        );
+
+        // Its answer reaches the custody client.
+        let request_id = out[1]["request_id"].as_str().unwrap().to_string();
+        let stored = String::from_utf8(copy.to_bytes()).unwrap();
+        let answer = CustodyPutResult::new(request_id, Outcome::Stored, Some(stored));
+        from_station(&mut rig, answer.to_text().unwrap());
+        let station = rig.bridge.station.as_ref().unwrap().dump();
+        assert_eq!(station["custody"]["answered"], 1, "{station}");
+        assert_eq!(station["custody"]["wanted"], 0);
+
+        // A page nobody asked for: ignored, nothing of the feeds moves.
+        let page = r#"{"type":"relay","op":"control_sync_result","request_id":"87b0db11-7508-437c-82de-658f0edace06","origin":"https://station.test","feed_id":"33333333-3333-4333-8333-333333333333","after":0,"head":0,"station_time":1793620940000,"records":[]}"#;
+        from_station(&mut rig, page.to_string());
+        let station = rig.bridge.station.as_ref().unwrap().dump();
+        assert_eq!(station["ignored"], 1, "{station}");
+        assert!(calls(&mut sent).iter().all(|c| c["op"] != "control_sync"));
+        assert!(rig.bridge.start_view().list.is_none(), "no start view");
+        assert_eq!(rig.bridge.feeds_status(), None, "no `Control feeds:` line");
+        assert!(!rig.bridge.membership.as_ref().unwrap().has_publisher());
     });
 }

@@ -73,6 +73,8 @@ pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 mod collab_bridge;
 #[path = "collab_launch_bridge.rs"]
 mod collab_launch_bridge;
+#[path = "custody/pass.rs"]
+mod custody_pass;
 #[path = "delegated/admit_native.rs"]
 mod delegated_admit_native;
 #[path = "delegated/admit_pass.rs"]
@@ -977,6 +979,7 @@ impl HostBridge {
         self.r9.set_senders_feature(self.features.senders);
         self.r9.set_native_mail_feature(self.features.native_mail);
         self.r9.set_station_feature(self.features.controls);
+        self.r9.set_custody_feature(self.features.custody);
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
     }
@@ -4660,6 +4663,7 @@ mod local_tests {
     /// the rig.
     mod custody_tests {
         use super::*;
+        use atem_client::custody::CustodyObject;
         include!("custody/bridge_tests.rs");
     }
     /// `host_routes` (`host.routes`), beside the rig.

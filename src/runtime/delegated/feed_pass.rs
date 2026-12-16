@@ -1077,6 +1077,11 @@ impl HostBridge {
         for line in station.feed.take_lines() {
             eprintln!("{line}");
         }
+        // A link that runs for unlock custody alone (#234) has no gate to
+        // publish: nothing reads the start view without the control feeds.
+        if !self.features.controls {
+            return;
+        }
         if let Some((own, open)) = station.feed.take_gates() {
             self.start_view().gates.set_feeds(own, open);
         }
@@ -1123,6 +1128,11 @@ impl HostBridge {
                 "the stored control state doesn't read; no delegated task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`{services}",
                 store.display()
             ));
+        }
+        // A Station link that runs for unlock custody alone (#234) has no
+        // feed: no line.
+        if !self.features.controls {
+            return None;
         }
         let station = self.station.as_ref()?;
         let view = self.start_view();

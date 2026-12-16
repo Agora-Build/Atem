@@ -443,6 +443,10 @@ pub struct R9Host {
     /// opted-out host whose store keeps a control state), whatever the
     /// welcome lists.
     station: bool,
+    /// Unlock custody's plumbing (#234, `HostFeatures::custody`): the
+    /// Station's answers to the host's custody puts go to the Station link
+    /// too ([`is_custody_message_to_host`]), feeds or not.
+    custody: bool,
     host_work_requests: VecDeque<HostWorkRequest>,
     control_records: VecDeque<ControlRecordsCall>,
     limits: Limits,
@@ -638,6 +642,14 @@ pub(crate) fn is_station_message(op: &str) -> bool {
     .contains(&op)
 }
 
+/// Unlock custody's message the Station sends a host (e2e-encryption.md
+/// "Unlock custody (#234)", "The Station"): the answer to its put, never
+/// the host's own `custody_put`. The Station link takes it only while
+/// custody's plumbing runs ([`R9Host::set_custody_feature`]).
+pub(crate) fn is_custody_message_to_host(op: &str) -> bool {
+    op == atem_client::control::relay::op::CUSTODY_PUT_RESULT
+}
+
 /// A mailbox message the Station sends a host (host-work-v1 §11.5): the
 /// answers to its puts, syncs and dones, and their refusals; never the
 /// host's own calls.
@@ -791,6 +803,14 @@ impl R9Host {
     /// has it without `delegated`.
     pub fn set_station_feature(&mut self, station: bool) {
         self.station = station;
+    }
+
+    /// The runtime's unlock custody plumbing (#234, `HostFeatures::custody`,
+    /// the debug hook's `host.unlock` until the cutover): the Station's
+    /// answers to its custody puts are taken for its Station link, which
+    /// runs for custody without the control feeds.
+    pub fn set_custody_feature(&mut self, custody: bool) {
+        self.custody = custody;
     }
 
     /// Whether this host currently offers `host.senders` in its welcome.
@@ -999,6 +1019,7 @@ impl R9Host {
             senders: false,
             native_mail: false,
             station: false,
+            custody: false,
             host_work_requests: VecDeque::new(),
             control_records: VecDeque::new(),
             limits,
@@ -3306,17 +3327,22 @@ impl R9Host {
         // m2). With them off (as on main: ruling T33c, N1) a relay message
         // is read exactly as main reads it: a whole-value parse, its last
         // `op` winning.
-        if self.delegated || self.station {
+        if self.delegated || self.station || self.custody {
             #[derive(serde::Deserialize)]
             struct Peek {
                 op: Option<String>,
             }
             // With a mailbox of the host's own too (`host.senders`, or
             // `host.native_mail`: designs/offline-tasks.md §2.4), the
-            // Station's mailbox messages to this host (host-work-v1 §11.5).
+            // Station's mailbox messages to this host (host-work-v1 §11.5);
+            // with unlock custody's plumbing, its put answers (#234).
             let mailboxes = self.senders || self.native_mail;
-            let is_station =
-                |op: &str| is_station_message(op) || (mailboxes && is_mailbox_message_to_host(op));
+            let custody = self.custody;
+            let is_station = |op: &str| {
+                is_station_message(op)
+                    || (mailboxes && is_mailbox_message_to_host(op))
+                    || (custody && is_custody_message_to_host(op))
+            };
             let station = match serde_json::from_str::<Peek>(text) {
                 Ok(Peek { op }) => op.as_deref().is_some_and(is_station),
                 Err(_) => peek::relay_op(text, is_station),

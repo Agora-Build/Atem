@@ -10,6 +10,7 @@ pub mod client;
 pub mod collab;
 pub mod collab_context;
 pub mod commands;
+pub mod custody;
 pub mod delegated;
 mod dotenv;
 mod host_attachments;
