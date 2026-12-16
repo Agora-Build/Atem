@@ -1625,7 +1625,16 @@ compared at the millisecond: exactly 300 s and exactly W still pass.
   verdict asks, given by the owner (`UnlockGrantRequest::finish` takes
   them), and carries the stale-key facts to its signer
   (`UnlockGrantRequest::stale_key`), so the second confirmation can show
-  them.
+  them. The owner's prompt runs between that build and the release, so the
+  release runs every one of those checks again after the signature, at the
+  list and clock as they are then (`finish(signature, confirmed, list,
+  now)`; the one-call `sign_unlock_grant` reads them once the provider's
+  prompt has returned): a host removed, a demotion or a freeze, the
+  request's 300 s or a copy crossing W during the prompt, and nothing is
+  released (`SignRefusal::Refused`, the `denied` code to answer with). The
+  seal the signed statement names is made at the build, before the prompt
+  (the signature covers its `sealed_hash`); it never leaves the request
+  unless the release passes.
 
 **The home Astation's branch** (the migration; **agreed with Astation, #120
 7727695614**). Until a host's first custody rotation, its home Astation

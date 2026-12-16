@@ -35,8 +35,8 @@ pub use check::{
     Verdict, check_request,
 };
 pub use grant::{
-    CheckedGrant, GrantCode, GrantRefusal, GrantWire, Judge, UnlockGrantRequest, UnlockGrantV2,
-    check_grant, sign_unlock_grant,
+    CheckedGrant, GrantCode, GrantRefusal, GrantWire, Judge, SignRefusal, UnlockGrantRequest,
+    UnlockGrantV2, check_grant, sign_unlock_grant,
 };
 pub use request::{
     MAX_BOOT_ID_BYTES, MAX_STATEMENT_BYTES, UnlockRequest, request_hash, unlock_info,

@@ -93,7 +93,7 @@ use super::check::{
 };
 use super::request::{MAX_STATEMENT_BYTES, UnlockRequest, request_hash, shown_ok, unlock_info};
 use super::window::StaleKey;
-use crate::custody::custodians::{Standing, custodian, standing};
+use crate::custody::custodians::{Custodian, Standing, custodian, standing};
 use crate::custody::object::{STORAGE_KEY_BYTES, kid_ok};
 use crate::domain::{SignLabel, SigningInput};
 use crate::encoding::{Hash32, dec};
@@ -394,7 +394,9 @@ impl<'a> Judge<'a> {
     /// Mac's device-list `auth_key`); none with neither. The host takes the
     /// home's branch only for its home, the paired Astation, on a link that
     /// Astation authenticated (plan ruling O26); the core checks the
-    /// signature.
+    /// signature. A pinned list the host can't read is no reason to pass
+    /// `None`: that fails closed (no judge, no unlock by the home's key),
+    /// never the home's branch.
     pub fn of(
         list: Option<&'a Membership>,
         home_astation_sign_pub: Option<&'a PublicKey>,
@@ -615,11 +617,84 @@ impl CheckedGrant {
 /// signer asks, and [`finish`](Self::finish) takes the ones the owner gave.
 #[derive(Debug, Clone)]
 pub struct UnlockGrantRequest {
+    checked: CheckedRequest,
     statement: UnlockGrantV2,
     bytes: Vec<u8>,
     key: PublicKey,
     sealed: Sealed,
     verdict: Verdict,
+}
+
+/// Why a signed grant isn't released ([`UnlockGrantRequest::finish`],
+/// [`sign_unlock_grant`]). Nothing leaves: the signature is dropped with the
+/// request's seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignRefusal {
+    /// The checks refuse it now, at the list and clock after the owner's
+    /// prompt: the custodian demoted, the list frozen, the host removed or
+    /// verified again, the request's time past 300 s, the copy past W (or
+    /// needing the stale-key confirmation the owner wasn't asked) while the
+    /// owner was asked. The custodian answers `denied` with it.
+    Refused(RequestRefusal),
+    /// Not the owner's confirmations the verdict asks, the provider failed,
+    /// or the signature isn't the custodian's over the held statement.
+    Signing(Error),
+}
+
+impl SignRefusal {
+    /// The `denied.code` to answer with, for a refusal of the checks.
+    pub fn denied(&self) -> Option<&RequestRefusal> {
+        match self {
+            SignRefusal::Refused(refusal) => Some(refusal),
+            SignRefusal::Signing(_) => None,
+        }
+    }
+}
+
+impl From<Error> for SignRefusal {
+    fn from(error: Error) -> Self {
+        SignRefusal::Signing(error)
+    }
+}
+
+impl std::fmt::Display for SignRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SignRefusal::Refused(refusal) => write!(f, "{refusal}"),
+            SignRefusal::Signing(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SignRefusal {}
+
+/// The checks a grant is built and released under, at `list`'s head and
+/// the custodian's clock `now_ms`: the custodian's standing (a frozen list
+/// first), the account, the held copy (step 3's), steps 6 and 7, and a
+/// verdict that asks no more than `checked`'s did. Gives the custodian and
+/// the verdict now.
+fn recheck(
+    list: &Membership,
+    checked: &CheckedRequest,
+    now_ms: u64,
+) -> std::result::Result<(Custodian, Verdict), RequestRefusal> {
+    let signer = require_custodian(list, checked.custodian())?;
+    let request = checked.request();
+    if request.account != list.account_id() {
+        return Err(RequestRefusal::new(
+            DeniedCode::BadRequest,
+            "the request's account isn't the custodian's list's",
+        ));
+    }
+    let held = require_held(list, Some(checked.held()), &request.device_id)?;
+    let verdict = release_verdict(request, held, now_ms, checked.mode())?;
+    if verdict.confirmations() != checked.verdict().confirmations() {
+        return Err(RequestRefusal::new(
+            DeniedCode::CopyTooOld,
+            "the copy crossed W while the owner was asked: only the stale-key confirmation releases it now",
+        ));
+    }
+    Ok((signer, verdict))
 }
 
 impl UnlockGrantRequest {
@@ -682,22 +757,9 @@ impl UnlockGrantRequest {
         now_ms: u64,
         seal: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<Sealed>,
     ) -> std::result::Result<UnlockGrantRequest, RequestRefusal> {
-        let signer = require_custodian(list, checked.custodian())?;
+        let (signer, verdict) = recheck(list, checked, now_ms)?;
         let request = checked.request();
-        if request.account != list.account_id() {
-            return Err(RequestRefusal::new(
-                DeniedCode::BadRequest,
-                "the request's account isn't the custodian's list's",
-            ));
-        }
-        let held = require_held(list, Some(checked.held()), &request.device_id)?;
-        let verdict = release_verdict(request, held, now_ms, checked.mode())?;
-        if verdict.confirmations() != checked.verdict().confirmations() {
-            return Err(RequestRefusal::new(
-                DeniedCode::CopyTooOld,
-                "the copy crossed W while the owner was asked: only the stale-key confirmation releases it now",
-            ));
-        }
+        let held = checked.held();
         if held.rotation.key_check(storage_key) != held.key_check {
             return Err(RequestRefusal::new(
                 DeniedCode::NoCustody,
@@ -726,6 +788,7 @@ impl UnlockGrantRequest {
             sealed_hash: sealed.hash(),
         };
         Ok(UnlockGrantRequest {
+            checked: checked.clone(),
             bytes: statement.encode(),
             statement,
             key: signer.auth_key,
@@ -784,24 +847,40 @@ impl UnlockGrantRequest {
         self.statement.signing_input()
     }
 
-    /// The grant on the wire with `signature` (64-byte `r‖s`, either S)
-    /// normalized to low S, once it verifies under the custodian's
-    /// `auth_key` over the held statement; `Error::BadSignature` otherwise
-    /// (another statement, another key). `confirmed` are the confirmations
-    /// the owner gave, in order: exactly the verdict's
-    /// ([`confirmations`](Self::confirmations)), else nothing is released
-    /// (`Error::Malformed`): the stale-key confirmation is never skipped.
-    pub fn finish(&self, signature: &[u8], confirmed: &[Confirmation]) -> Result<GrantWire> {
+    /// The grant on the wire, released only after the owner's prompt and
+    /// only if it still holds then: `signature` (64-byte `r‖s`, either S),
+    /// given after the prompt, normalized to low S, must verify under the
+    /// custodian's `auth_key` over the held statement (`Error::BadSignature`
+    /// otherwise); `confirmed`, the confirmations the owner gave in order,
+    /// must be exactly the verdict's ([`confirmations`](Self::confirmations);
+    /// `Error::Malformed` otherwise: the stale-key confirmation is never
+    /// skipped). Then, at the custodian's list (`list`) and clock (`now_ms`)
+    /// as they are after the prompt, every check the builder ran is run
+    /// again (the custodian's standing, the held copy's, steps 6 and 7, a
+    /// verdict asking no more): the owner may have taken a while, and a host
+    /// removed or a copy past W meanwhile is [`SignRefusal::Refused`] with
+    /// its `denied` code. On any refusal nothing is released: the signature
+    /// is dropped, and the seal made at [`new`](Self::new), which the signed
+    /// statement names, never leaves the request.
+    pub fn finish(
+        &self,
+        signature: &[u8],
+        confirmed: &[Confirmation],
+        list: &Membership,
+        now_ms: u64,
+    ) -> std::result::Result<GrantWire, SignRefusal> {
         if confirmed != self.confirmations() {
-            return Err(Error::Malformed(
+            return Err(SignRefusal::Signing(Error::Malformed(
                 "the owner's confirmations aren't the ones the verdict asks",
-            ));
+            )));
         }
         if signature.len() != 64 {
-            return Err(Error::BadSignature);
+            return Err(SignRefusal::Signing(Error::BadSignature));
         }
         let low = normalize_signature(self.key.alg(), signature.to_vec())?;
         self.key.verify(&self.signing_input(), &low)?;
+        // After the signature, before anything leaves: the checks again.
+        recheck(list, &self.checked, now_ms).map_err(SignRefusal::Refused)?;
         Ok(GrantWire {
             statement: self.bytes.clone(),
             signature: low,
@@ -812,22 +891,27 @@ impl UnlockGrantRequest {
 }
 
 /// Signs `request` at once with `key` through `provider` (the owner's fresh
-/// confirmation is the provider's), then [`UnlockGrantRequest::finish`]
-/// with the confirmations the owner gave (`confirmed`). Nothing is signed
-/// unless they are the verdict's.
-pub fn sign_unlock_grant(
+/// confirmation is the provider's prompt), then
+/// [`UnlockGrantRequest::finish`] with the confirmations the owner gave
+/// (`confirmed`) at the custodian's list and clock as `after` reads them
+/// once the provider has returned: a list given before the call couldn't
+/// show a host removed during the prompt. The provider isn't asked unless
+/// `confirmed` are the verdict's.
+pub fn sign_unlock_grant<L: std::borrow::Borrow<Membership>>(
     provider: &dyn KeyProvider,
     key: &KeyId,
     request: &UnlockGrantRequest,
     confirmed: &[Confirmation],
-) -> Result<GrantWire> {
+    after: impl FnOnce() -> (L, u64),
+) -> std::result::Result<GrantWire, SignRefusal> {
     if confirmed != request.confirmations() {
-        return Err(Error::Malformed(
+        return Err(SignRefusal::Signing(Error::Malformed(
             "the owner's confirmations aren't the ones the verdict asks",
-        ));
+        )));
     }
     let signature = provider.sign(key, &request.signing_input())?;
-    request.finish(&signature, confirmed)
+    let (list, now_ms) = after();
+    request.finish(&signature, confirmed, list.borrow(), now_ms)
 }
 
 #[cfg(test)]

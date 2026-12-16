@@ -32,7 +32,9 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use atem_client::custody::unlock::{Answer, Ended, RequestRefusal, UnlockRequest, UnlockRun};
+use atem_client::custody::unlock::{
+    Answer, Ended, RequestRefusal, SignRefusal, UnlockRequest, UnlockRun,
+};
 use atem_client::custody::unlock::{
     Confirmation, DeniedCode, GrantCode, GrantRefusal, GrantWire, HeldKid, Judge, Mode,
     REQUEST_WINDOW_MS, Released, UnlockGrantRequest, UnlockGrantV2, Verdict, W_MS, check_grant,
@@ -993,6 +995,7 @@ fn the_custodians_grants_are_the_builders() {
             &KeyId::new(format!("{custodian}/auth")),
             &request,
             &[Confirmation::Fresh],
+            || (&rig.lists[&7], CHECK_NOW),
         )
         .unwrap();
         assert_eq!(wire.to_json(), case["wire"], "{name}");
@@ -1374,6 +1377,7 @@ fn a_custodians_grant_is_what_the_host_accepts() {
         &KeyId::new("dev-mac/auth"),
         &request,
         &[Confirmation::Fresh],
+        || (list, CHECK_NOW),
     )
     .unwrap();
     assert_eq!(
@@ -1461,17 +1465,26 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
         .provider
         .sign(&KeyId::new("dev-mac/auth"), &request.signing_input())
         .unwrap();
-    assert!(request.finish(&by_mac, &[Confirmation::Fresh]).is_err());
+    assert!(
+        request
+            .finish(&by_mac, &[Confirmation::Fresh], &rig.lists[&7], CHECK_NOW)
+            .is_err()
+    );
     assert!(
         sign_unlock_grant(
             &rig.book.provider,
             &KeyId::new("dev-mac/auth"),
             &request,
-            &[Confirmation::Fresh]
+            &[Confirmation::Fresh],
+            || (&rig.lists[&7], CHECK_NOW)
         )
         .is_err()
     );
-    assert!(request.finish(&[0; 63], &[Confirmation::Fresh]).is_err());
+    assert!(
+        request
+            .finish(&[0; 63], &[Confirmation::Fresh], &rig.lists[&7], CHECK_NOW)
+            .is_err()
+    );
     // The owner's confirmations must be the verdict's (the stale-key one is
     // never skipped, never added).
     let own = rig
@@ -1479,10 +1492,19 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
         .provider
         .sign(&KeyId::new("dev-phone/auth"), &request.signing_input())
         .unwrap();
-    assert!(request.finish(&own, &[]).is_err());
     assert!(
         request
-            .finish(&own, &[Confirmation::Fresh, Confirmation::StaleKey])
+            .finish(&own, &[], &rig.lists[&7], CHECK_NOW)
+            .is_err()
+    );
+    assert!(
+        request
+            .finish(
+                &own,
+                &[Confirmation::Fresh, Confirmation::StaleKey],
+                &rig.lists[&7],
+                CHECK_NOW
+            )
             .is_err()
     );
     assert_eq!(request.stale_key(), None);
@@ -1495,7 +1517,7 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
     let high = {
         let low = p256::ecdsa::Signature::from_slice(
             &request
-                .finish(&own, &[Confirmation::Fresh])
+                .finish(&own, &[Confirmation::Fresh], &rig.lists[&7], CHECK_NOW)
                 .unwrap()
                 .signature,
         )
@@ -1508,11 +1530,11 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
     };
     assert_eq!(
         request
-            .finish(&high, &[Confirmation::Fresh])
+            .finish(&high, &[Confirmation::Fresh], &rig.lists[&7], CHECK_NOW)
             .unwrap()
             .signature,
         request
-            .finish(&own, &[Confirmation::Fresh])
+            .finish(&own, &[Confirmation::Fresh], &rig.lists[&7], CHECK_NOW)
             .unwrap()
             .signature
     );
@@ -1869,15 +1891,28 @@ fn the_builder_checks_the_host_and_the_clock_again() {
         signs: std::cell::Cell::new(0),
     };
     let mac = KeyId::new("dev-mac/auth");
-    assert!(sign_unlock_grant(&counting, &mac, &request, &[Confirmation::Fresh]).is_err());
-    assert!(sign_unlock_grant(&counting, &mac, &request, &[]).is_err());
+    assert!(
+        sign_unlock_grant(&counting, &mac, &request, &[Confirmation::Fresh], || (
+            list,
+            created + W_MS + 120_000
+        ))
+        .is_err()
+    );
+    assert!(
+        sign_unlock_grant(&counting, &mac, &request, &[], || (
+            list,
+            created + W_MS + 120_000
+        ))
+        .is_err()
+    );
     assert_eq!(counting.signs.get(), 0);
     assert!(
         sign_unlock_grant(
             &counting,
             &mac,
             &request,
-            &[Confirmation::Fresh, Confirmation::StaleKey]
+            &[Confirmation::Fresh, Confirmation::StaleKey],
+            || (list, created + W_MS + 120_000)
         )
         .is_ok()
     );
@@ -2072,4 +2107,166 @@ fn a_low_order_e_pub_is_refused_before_the_prompt() {
         assert_eq!(refused.code, DeniedCode::BadRequest);
         assert!(hpke::seal(&e_pub, b"", b"", &EPOCH_2_KEY).is_err());
     }
+}
+
+/// I1-r: the owner's prompt runs between the build and the release, so
+/// the release checks again after the signature, at the list and clock
+/// then: a host removed (head 10) or verified again (head 9), the custodian
+/// demoted (head 8) or its list frozen, the request's time past 300 s, or the
+/// copy past W during the prompt, and nothing is released; the same
+/// signature releases at the list and clock it was built at.
+#[test]
+fn a_grant_signed_during_a_change_is_never_released() {
+    let rig = Rig::load();
+    let list = &rig.lists[&7];
+    let (statement, signature) = rig.signed("for-epoch-2");
+    let refused =
+        |result: Result<GrantWire, SignRefusal>| result.unwrap_err().denied().map(|r| r.code);
+    // dev-phone: demoted at 8. dev-mac: still a custodian at 9 and 10.
+    for (custodian, at, code) in [
+        ("dev-mac", 10, DeniedCode::NoCustody),
+        ("dev-mac", 9, DeniedCode::NoCustody),
+        ("dev-phone", 8, DeniedCode::NotACustodian),
+    ] {
+        let held = rig.body(&format!("e2-{custodian}"));
+        let checked = check_request(
+            list,
+            custodian,
+            Some(&held),
+            &statement,
+            &signature,
+            CHECK_NOW,
+            Mode::Prompt,
+        )
+        .unwrap();
+        let request = UnlockGrantRequest::new(list, &checked, &EPOCH_2_KEY, CHECK_NOW).unwrap();
+        let key = KeyId::new(format!("{custodian}/auth"));
+        let signed = rig
+            .book
+            .provider
+            .sign(&key, &request.signing_input())
+            .unwrap();
+        assert_eq!(
+            refused(request.finish(&signed, &[Confirmation::Fresh], &rig.lists[&at], CHECK_NOW)),
+            Some(code),
+            "{custodian} at {at}"
+        );
+        // The one-call signer reads the list after the prompt: once the
+        // provider (the owner's prompt) has returned.
+        let counting = Counting {
+            keys: &rig.book.provider,
+            signs: std::cell::Cell::new(0),
+        };
+        let after = || {
+            assert_eq!(counting.signs.get(), 1, "read after the prompt");
+            (&rig.lists[&at], CHECK_NOW)
+        };
+        assert_eq!(
+            refused(sign_unlock_grant(
+                &counting,
+                &key,
+                &request,
+                &[Confirmation::Fresh],
+                after
+            )),
+            Some(code)
+        );
+        // The same signature releases where nothing changed.
+        assert!(
+            request
+                .finish(&signed, &[Confirmation::Fresh], list, CHECK_NOW)
+                .is_ok()
+        );
+    }
+    let held = rig.body("e2-dev-mac");
+    let checked = check_request(
+        list,
+        "dev-mac",
+        Some(&held),
+        &statement,
+        &signature,
+        CHECK_NOW,
+        Mode::Prompt,
+    )
+    .unwrap();
+    let request = UnlockGrantRequest::new(list, &checked, &EPOCH_2_KEY, CHECK_NOW).unwrap();
+    let signed = rig
+        .book
+        .provider
+        .sign(&KeyId::new("dev-mac/auth"), &request.signing_input())
+        .unwrap();
+    // The list frozen during the prompt.
+    assert_eq!(
+        refused(request.finish(
+            &signed,
+            &[Confirmation::Fresh],
+            &rig.frozen_at_7(),
+            CHECK_NOW
+        )),
+        Some(DeniedCode::NotACustodian)
+    );
+    // The request's time past 300 s by the end of the prompt.
+    let at = UnlockRequest::parse(&statement).unwrap().time * 1000;
+    assert!(
+        request
+            .finish(
+                &signed,
+                &[Confirmation::Fresh],
+                list,
+                at + REQUEST_WINDOW_MS
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        refused(request.finish(
+            &signed,
+            &[Confirmation::Fresh],
+            list,
+            at + REQUEST_WINDOW_MS + 1
+        )),
+        Some(DeniedCode::Time)
+    );
+    // A copy crossing W during the prompt, in each mode.
+    let created = held.rotation.created_at;
+    for mode in [Mode::Prompt, Mode::Auto, Mode::Stale] {
+        let r = UnlockRequest {
+            time: (created + W_MS) / 1000,
+            ..UnlockRequest::parse(&statement).unwrap()
+        };
+        let (at_w, at_w_signature) = rig.sign(&r, "unlock_auth");
+        let checked = check_request(
+            list,
+            "dev-mac",
+            Some(&held),
+            &at_w,
+            &at_w_signature,
+            created + W_MS,
+            mode,
+        )
+        .unwrap();
+        let request =
+            UnlockGrantRequest::new(list, &checked, &EPOCH_2_KEY, created + W_MS).unwrap();
+        let signed = rig
+            .book
+            .provider
+            .sign(&KeyId::new("dev-mac/auth"), &request.signing_input())
+            .unwrap();
+        let confirmed = request.confirmations();
+        assert_eq!(
+            refused(request.finish(&signed, confirmed, list, created + W_MS + 1)),
+            Some(DeniedCode::CopyTooOld),
+            "{mode:?}"
+        );
+        assert!(
+            request
+                .finish(&signed, confirmed, list, created + W_MS)
+                .is_ok(),
+            "{mode:?}"
+        );
+    }
+    // A wrong signature or confirmations are no `denied` answer.
+    let bad = request
+        .finish(&[0; 64], &[Confirmation::Fresh], list, CHECK_NOW)
+        .unwrap_err();
+    assert!(matches!(bad, SignRefusal::Signing(_)) && bad.denied().is_none());
 }
