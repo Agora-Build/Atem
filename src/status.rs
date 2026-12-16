@@ -631,15 +631,25 @@ pub fn device_list_line(look: &Look, hhmm: impl Fn(u64) -> String) -> Option<Lin
     Some(Line::new(text))
 }
 
-/// What a home that is no custodian at the committed head means after the
-/// custody upgrade (the host accepts `atem-unlock-grant-v2` by the
-/// signer's standing at its committed head).
+/// What a home with an Ed25519 key means after the custody upgrade (the
+/// host accepts `atem-unlock-grant-v2` by the signer's standing at its
+/// committed head): no later list changes a member's key.
 const HOME_REFUSED: &str = "its v2 grant would be refused; this host would need the reset";
+/// The same for a standing a later list can change (a home added, given
+/// `manage` again, or added again under another id): the host's committed
+/// list may be behind (the design's `signer_unknown`: "the host's list may
+/// be behind; it catches up through a device that connects or its own
+/// fetch"). A device of the account that connects to this host carries the
+/// newer list; a host opted in to delegated tasks also fetches it from its
+/// Station. Only a list that caught up makes the reset the answer.
+const HOME_MAYBE_BEHIND: &str = "its v2 grant would be refused, unless this host's list is behind: let it catch up (Atem's runtime running, a managing device connected to this host), then check again; only if this still says so would this host need the reset";
 /// What a custodian home that isn't the paired Astation adds: the home
 /// releases the key it holds today (its first v2 grant, "the home
 /// Astation's branch") only to an `unlockRequest` on the paired
 /// Astation's link (plan ruling O26); later unlocks reach every custodian
-/// through the hints.
+/// through the hints. With a list pinned this is Atem's reading, for
+/// Astation's confirmation: the design doesn't say whether a home answers
+/// a hint's `unlock_get` with the key it holds today.
 const HOME_UNPAIRED: &str = ", the first time only as the paired Astation";
 /// The same with no device list pinned, where every unlock goes through
 /// the home's branch until the first one pins a list.
@@ -661,7 +671,10 @@ const HOME_UNPAIRED_NO_LIST: &str = ", but the home answers it only as the paire
 /// host can't pin one: it froze on a list before, or its `atem_id` is
 /// outside the device list's id rule (a non-ASCII host name,
 /// designs/atem-identity.md; `atem_id` is frozen, so a reset keeps it).
-/// `None` without a home. Read only.
+/// That id check runs only with no list: a pinned list holds this host's
+/// `add_host`, whose id passed the rule, and a host with a recorded home
+/// has a stored `atem_id` (pairing connects first). `None` without a
+/// home. Read only.
 fn home_line(src: &Sources, paired: Option<&Pairing>) -> Option<Line> {
     use atem_client::custody::Standing;
     let trust = match TrustStore::load_from(&src.paths.cred.trust) {
@@ -701,7 +714,7 @@ fn home_line(src: &Sources, paired: Option<&Pairing>) -> Option<Line> {
             return line(
                 None,
                 &format!(
-                    "no device list pinned, and this host's id {id} is outside the device list's id rule (1–128 bytes of [A-Za-z0-9._:-]): it can never pin a list or join custody, and a reset keeps the same id"
+                    "no device list pinned, and this host's id {id} is outside the device list's id rule (1–128 bytes of [A-Za-z0-9._:-]), so under that rule it can't pin a list or join custody; setting the host up again keeps the same id. How to support such a host is an open question for the owner (#234)"
                 ),
             );
         }
@@ -734,7 +747,7 @@ fn home_line(src: &Sources, paired: Option<&Pairing>) -> Option<Line> {
     else {
         return line(None, "unknown (its pinned signing key doesn't read)");
     };
-    let refused = |what: &str| format!("{what}: {HOME_REFUSED}");
+    let behind = |what: &str| format!("{what}: {HOME_MAYBE_BEHIND}");
     let standing = match home_standing(&list, &key) {
         Standing::Custodian => {
             format!(
@@ -742,15 +755,15 @@ fn home_line(src: &Sources, paired: Option<&Pairing>) -> Option<Line> {
                 unpaired(HOME_UNPAIRED)
             )
         }
-        Standing::NotP256 => refused("a manager with an Ed25519 key"),
-        Standing::NotManager => refused("not a manager"),
-        Standing::Service => refused("a service, not a manager"),
+        Standing::NotP256 => format!("a manager with an Ed25519 key: {HOME_REFUSED}"),
+        Standing::NotManager => behind("not a manager"),
+        Standing::Service => behind("a service, not a manager"),
         Standing::Pending => {
-            "a recovery still pending, not yet a custodian: its v2 grant would be refused until it takes effect".into()
+            "a recovery still pending, not yet a custodian: its v2 grant would be refused until it takes effect, which Atem's runtime records; check again then".into()
         }
-        Standing::Cancelled => refused("a cancelled recovery, never a member"),
-        Standing::Removed => refused("removed"),
-        Standing::Absent => refused("not in the list"),
+        Standing::Cancelled => behind("a cancelled recovery, never a member"),
+        Standing::Removed => behind("removed"),
+        Standing::Absent => behind("not in the list"),
     };
     line(Some(list.head().seq), &standing)
 }
@@ -1083,6 +1096,8 @@ pub(crate) mod tests {
     /// The `Home Astation:` line of a profile verified with `ASTATION`, paired
     /// with it, with no device list pinned.
     const NO_LIST_HOME: &str = "Home Astation:  astation-1 (the paired Astation): no device list pinned: the unlock after the upgrade pins one";
+    /// What a standing a later list can change adds (`HOME_MAYBE_BEHIND`).
+    const BEHIND: &str = "its v2 grant would be refused, unless this host's list is behind: let it catch up (Atem's runtime running, a managing device connected to this host), then check again; only if this still says so would this host need the reset";
 
     /// A running cred agent that answers `Status` as told.
     struct StubAgent {
@@ -2382,7 +2397,12 @@ pub(crate) mod tests {
     }
 
     /// A home pinned with an Ed25519 key that is a manager in the list
-    /// is no custodian: only P-256 managers are.
+    /// is no custodian: only P-256 managers are. The pinned key is set to
+    /// an Ed25519 one here: every verification today pins a P-256 key
+    /// (`verify_astation`), so a real home's key matches only a P-256
+    /// member, and a home whose device-list key isn't its ceremony key
+    /// shows `not in the list` instead. No later list changes a key: no
+    /// "behind" hint.
     #[test]
     fn an_ed25519_home_would_need_the_reset() {
         use crate::session_protocol::membership::r9log::secret;
@@ -2419,7 +2439,9 @@ pub(crate) mod tests {
     }
 
     /// A home demoted (no `manage`) or removed at the committed head is no
-    /// custodian; nor is one whose key no member has.
+    /// custodian; nor is one whose key no member has. The committed list
+    /// may be behind: the line says to let it catch up first, and that only
+    /// a list that caught up makes the reset the answer.
     #[test]
     fn a_demoted_removed_or_absent_home_would_need_the_reset() {
         for (case, standing) in [
@@ -2450,28 +2472,28 @@ pub(crate) mod tests {
             let seq = log.log.head().seq;
             assert_eq!(
                 home_value(dir.path()),
-                format!(
-                    "astation-1 (the paired Astation; at seq {seq}): {standing}: its v2 grant would be refused; this host would need the reset"
-                ),
+                format!("astation-1 (the paired Astation; at seq {seq}): {standing}: {BEHIND}"),
                 "{case}"
             );
         }
     }
 
     /// The standings no Astation should have, named all the same: a
-    /// service, and a `recovery_add` still pending at the committed head.
+    /// service, a `recovery_add` still pending at the committed head (it
+    /// takes effect only once Atem's runtime records it), and a vetoed one.
     #[test]
-    fn a_service_or_pending_home_is_no_custodian() {
+    fn a_service_pending_or_cancelled_home_is_no_custodian() {
         let expires = (crate::credentials::now_secs() + 86_400) * 1000;
-        for (case, standing) in [
-            (
-                "service",
-                "a service, not a manager: its v2 grant would be refused; this host would need the reset",
-            ),
+        let service = format!("a service, not a manager: {BEHIND}");
+        let cancelled = format!("a cancelled recovery, never a member: {BEHIND}");
+        for (case, standing, seq) in [
+            ("service", service.as_str(), 3),
             (
                 "pending",
-                "a recovery still pending, not yet a custodian: its v2 grant would be refused until it takes effect",
+                "a recovery still pending, not yet a custodian: its v2 grant would be refused until it takes effect, which Atem's runtime records; check again then",
+                3,
             ),
+            ("cancelled", cancelled.as_str(), 4),
         ] {
             let dir = tempfile::tempdir().unwrap();
             write_paired(dir.path(), ASTATION, later());
@@ -2486,11 +2508,17 @@ pub(crate) mod tests {
                     "dev-new"
                 }
             };
-            write_home(dir.path(), ASTATION, &auth_key(&log, device));
+            let key = auth_key(&log, device);
+            if case == "cancelled" {
+                use atem_client::membership::entry::Action;
+                let target = log.entries.last().unwrap().hash();
+                log.append(MAC, Action::RecoveryVeto { target });
+            }
+            write_home(dir.path(), ASTATION, &key);
             pin_log(dir.path(), &log);
             assert_eq!(
                 home_value(dir.path()),
-                format!("astation-1 (the paired Astation; at seq 3): {standing}"),
+                format!("astation-1 (the paired Astation; at seq {seq}): {standing}"),
                 "{case}"
             );
         }
@@ -2545,7 +2573,9 @@ pub(crate) mod tests {
         pin_log(dir.path(), &log);
         assert_eq!(
             home_value(dir.path()),
-            "astation-1 (not the paired Astation, astation-2; at seq 3): not a manager: its v2 grant would be refused; this host would need the reset"
+            format!(
+                "astation-1 (not the paired Astation, astation-2; at seq 3): not a manager: {BEHIND}"
+            )
         );
         // No pairing at all (an unfinished one is none).
         let dir = tempfile::tempdir().unwrap();
@@ -2558,10 +2588,11 @@ pub(crate) mod tests {
     }
 
     /// plan-fixes, rows 6 and 10: a host whose `atem_id` is outside the
-    /// device list's id rule (a non-ASCII host name, atem-identity.md) can
-    /// never pin a list or join custody, and a reset keeps the same id
-    /// (`atem_id` is frozen in config.toml). Said, with no way out offered
-    /// yet (the owner decides it).
+    /// device list's id rule (a non-ASCII host name, atem-identity.md)
+    /// can't pin a list or join custody under that rule, and a reset keeps
+    /// the same id (`atem_id` is frozen in config.toml). Said as a fact,
+    /// with no way out offered: how to support such a host is the owner's
+    /// open question (#234).
     #[test]
     fn a_non_ascii_atem_id_can_never_pin_a_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -2571,7 +2602,7 @@ pub(crate) mod tests {
         crate::paths::write_test_file(&config, "atem_id = \"私のパソコン端末-e29b-550e8400\"\n");
         assert_eq!(
             home_value(dir.path()),
-            "astation-1 (the paired Astation): no device list pinned, and this host's id 私のパソコン端末-e29b-550e8400 is outside the device list's id rule (1–128 bytes of [A-Za-z0-9._:-]): it can never pin a list or join custody, and a reset keeps the same id"
+            "astation-1 (the paired Astation): no device list pinned, and this host's id 私のパソコン端末-e29b-550e8400 is outside the device list's id rule (1–128 bytes of [A-Za-z0-9._:-]), so under that rule it can't pin a list or join custody; setting the host up again keeps the same id. How to support such a host is an open question for the owner (#234)"
         );
         // An id inside the rule (an older id with no separator too).
         crate::paths::write_test_file(&config, "atem_id = \"Geniedc1649f-956631ec\"\n");
