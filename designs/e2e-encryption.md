@@ -1504,7 +1504,12 @@ once; the first valid grant wins.
     ruling O16: from an r9 custodian the host records a hint naming that
     device, shown in `atem status`; only the Astation-link path keeps
     today's `revoked` recording, which blocks `atem pair verify`); a
-    `denied.code` the core doesn't know is no answer, so never ends one.
+    `denied.code` the core doesn't know is no answer, so never ends one;
+    the record keeps one refusal per request and custodian, its latest, so
+    no custodian can grow it; a grant ends the unlock only once its step 5
+    is complete, the sealed file that carries its kid opened with its key
+    (a key that opens `E`'s seal but not the file is `refused`, and the
+    unlock stays open).
   - The host replies `unlock_result{unlock_id, outcome}`, where `outcome`
     is `accepted`, `recorded` (an automatic refusal), `refused` (a grant
     that didn't verify) or `ended` (another custodian's grant came first,
@@ -1584,19 +1589,43 @@ compared at the millisecond: exactly 300 s and exactly W still pass.
   refuse on a frozen list. It is recorded and never ends the unlock, so the
   owner can answer on a custodian whose list isn't frozen. Its read of a
   copy still judges at the committed head; the host still accepts grants
-  on a frozen list ("The cred agent reads the list itself"). The grant's
-  builder checks the signer's standing again at the list it signs at (a
-  demotion, or a freeze, while the owner was asked: `not_a_custodian`), and
-  the key against the held copy's `key_check` (`no_custody`).
-- **What "an `atem-unlock-request-v1`" is.** Beyond the label and the nine
-  fields: `account` 1 to 128 bytes of UTF-8, `device_id` the id rule,
-  `boot_id` UTF-8 of at most 128 bytes with no control character (a
-  custodian shows it), `ticket` empty (step 2a's rule until build step 7),
-  `e_pub` and `nonce` 32 bytes, `time` 8, `storage_kid` 8 lowercase hex.
+  on a frozen list ("The cred agent reads the list itself"). The cost, to
+  weigh: a fork across the account, every custodian's list frozen, keeps
+  every locked host locked until a manager reconciles the list.
+- **What "an `atem-unlock-request-v1`" is,** to a custodian. Beyond the
+  label and the nine fields: `account` 1 to 128 bytes of UTF-8, `device_id`
+  the id rule (a custodian serves only hosts its list holds), `boot_id` at
+  most 128 bytes with no control, format (bidi, zero-width), line or
+  paragraph separator character (a custodian shows it; the display rule of
+  the Station's service texts, blank allowed), `ticket` empty (step 2a's
+  rule until build step 7), `e_pub` 32 bytes and no low-order point (no
+  seal can be made to one: refused at step 2, before any prompt), `nonce`
+  32 bytes, `time` 8, `storage_kid` 8 lowercase hex; at most 1 KiB, checked
+  before decoding. The host reads its own request in flight, and a home's
+  branch reads requests, as step 2a does (`UnlockRequest::decode`: the
+  label, nine fields, UTF-8 texts and the fixed lengths): a host verified
+  before device lists may keep a non-ASCII `atem_id` as its device id
+  (atem-identity.md), and must still unlock (over v1 today, the home's
+  branch later).
 - **The copy held** is the body of the copy the custodian's read accepted
-  now (or a handoff's bridged copy); one of another host than the request's
-  `device_id` is `no_custody`. A request whose `e_pub` takes no seal (a
-  low-order point) is `bad_request` at the grant's sealing.
+  now (or a handoff's bridged copy). The core takes no body on trust: step
+  3 is `no_custody` unless the copy is one a read would accept at the
+  custodian's head now: its account and genesis the list's, its host
+  current there, at the copy's generation (the host's newest). So a host
+  removed, or verified again (`--again`'s new generation), since the read,
+  or another account's copy, holds nothing.
+- **At signing.** The grant's builder checks again, at the list and the
+  clock it signs by (the owner may have taken a while): the custodian's
+  standing (a demotion, or a freeze: `not_a_custodian`), the held copy's
+  (step 3's check: a removal, or a new generation, while the owner was
+  asked: `no_custody`), steps 6 and 7 (`time`, `copy_too_old`; and a copy
+  that crossed W while asked would now need the stale-key confirmation the
+  owner wasn't asked: `copy_too_old`), and the key against the held copy's
+  `key_check` (`no_custody`). It signs only with the confirmations the
+  verdict asks, given by the owner (`UnlockGrantRequest::finish` takes
+  them), and carries the stale-key facts to its signer
+  (`UnlockGrantRequest::stale_key`), so the second confirmation can show
+  them.
 
 **The home Astation's branch** (the migration; **agreed with Astation, #120
 7727695614**). Until a host's first custody rotation, its home Astation
@@ -1717,7 +1746,20 @@ Astation's agreement:**
   behind). On the home's branch, a pinned key that isn't P-256 is
   `signer_not_p256`.
 - Step 1: `account` need only be UTF-8 (step 4 judges its value); the
-  wire is exactly its fields, standard base64 with canonical padding.
+  wire is exactly its fields, standard base64 with canonical padding, each
+  at most 1 KiB, bounded before decoding. `device_id` is read as a host's
+  own id (1 to 128 bytes of UTF-8 a custodian can show), not the list's id
+  rule: a host verified before device lists may keep a non-ASCII `atem_id`,
+  and its home's grant must name it. Step 4 requires it to be the host's
+  own, so on the list's branch it is a list `host_id` all the same. This
+  departs from step 1's "an id outside the id rule" for `device_id` only
+  (`signer` keeps the id rule).
+- The home's branch only for a host with no list: `Judge::of(list, home)`
+  takes the committed list whenever one is pinned (the home is then a
+  custodian like any other, and its key decides nothing). On the home's
+  branch the grant's `signer` is the home's claim, unverified:
+  `CheckedGrant::signer` is none there, never to be recorded as a verified
+  device.
 - Step 4 also refuses a request in flight that doesn't read or names
   another account or device than the host's, and on the list's branch a
   list of another account: fail closed.
@@ -1903,7 +1945,10 @@ owner's decisions of 2026-12-12):
       automatic refusals never end an unlock); it doesn't end it.
     - Beyond the plan: the owner's denial on either request ends both, as
       a grant does; each request expires on its own, and the unlock ends
-      `expired` when none is open.
+      `expired` when none is open. The cost: after a retry one `atem cred
+      unlock` can show the owner two prompts nothing links, and denying
+      one as a duplicate fails the unlock. Row 4 may let the retry's hint
+      name the first `unlock_id`, so an app merges the two.
 
   The file states, and what an unlock does:
 
