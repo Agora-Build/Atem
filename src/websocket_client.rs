@@ -2137,6 +2137,20 @@ impl AstationClient {
             .unwrap_or_default()
     }
 
+    /// The Station retired the announcement on the link's socket (its
+    /// open-link `service_suspended` on Astation's local link, which stays:
+    /// host-work-v1 §11.5 rule 6), counted in the route's cell in the order
+    /// the App reads it with the announcements (designs/offline-tasks.md
+    /// §3.7): the host's Station link reads the live count, never an older
+    /// copy.
+    pub(crate) fn note_route_retired(&self) {
+        if let Some(route) = &self.local_route {
+            route.note_retired();
+        } else if let Some(cell) = &self.route_contact {
+            crate::session_protocol::r9::route::retired_on(cell);
+        }
+    }
+
     /// Routed for r9 only (§R9.7b): no Astation authenticated this link.
     pub fn routed(&self) -> bool {
         self.routed.is_some() && self.connected_astation_id.is_none()
@@ -3754,8 +3768,10 @@ mod tests {
                 route::RouteContact {
                     station_seen: true,
                     proofs: 1,
+                    retirements: 1,
                     announced: 0,
-                    announced_proof: 0
+                    announced_proof: 0,
+                    announced_retirements: 0
                 }
             );
             assert!(matches!(
@@ -3809,7 +3825,7 @@ mod tests {
         ));
         assert_eq!(
             client.route_contact(),
-            route::RouteContact { station_seen: true, proofs: 1, announced: 0, announced_proof: 0 }
+            route::RouteContact { station_seen: true, proofs: 1, retirements: 1, announced: 0, announced_proof: 0, announced_retirements: 0 }
         );
     }
 
@@ -3855,8 +3871,10 @@ mod tests {
             route::RouteContact {
                 station_seen: true,
                 proofs: 1,
+                retirements: 1,
                 announced: 1,
-                announced_proof: 1
+                announced_proof: 1,
+                announced_retirements: 1
             }
         );
         assert!(

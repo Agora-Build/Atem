@@ -389,6 +389,8 @@ fn station_tells_native(rig: &mut LocalRig, native: Option<(&str, u64)>) {
             proofs: 1,
             announced: 1,
             announced_proof: 1,
+            retirements: 1,
+            announced_retirements: 1,
         });
     passes(rig, 1);
     station_heads(rig, native);
@@ -754,9 +756,13 @@ fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
             proofs: 2,
             announced: 1,
             announced_proof: 1,
+            retirements: 2,
+            announced_retirements: 1,
         };
         rig.app.astation_client.route_contact_for_test(contact);
         passes(&mut rig, 1);
+        // F1: at once, before any `heads` after the proof.
+        assert_eq!(native_part(&rig), NativePart::Closed(NATIVE_RETIRED.into()));
         station_heads(&mut rig, None);
         station_heads(&mut rig, None);
         assert_eq!(native_part(&rig), NativePart::Closed(NATIVE_RETIRED.into()));
@@ -768,6 +774,7 @@ fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
         // native mailbox (read to its head already).
         contact.announced = 2;
         contact.announced_proof = 2;
+        contact.announced_retirements = 2;
         rig.app.astation_client.route_contact_for_test(contact);
         passes(&mut rig, 1);
         station_heads(&mut rig, Some((NM_MAILBOX, 0)));
@@ -889,6 +896,8 @@ fn a_fresh_local_link_with_a_station_waits_for_its_heads() {
                 proofs: 0,
                 announced: 0,
                 announced_proof: 0,
+                retirements: 0,
+                announced_retirements: 0,
             });
         passes(&mut rig, 1);
         assert_eq!(

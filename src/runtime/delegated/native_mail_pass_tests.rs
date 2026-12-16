@@ -844,6 +844,8 @@ fn the_native_part_reaches_the_start_view_as_the_link_tells_it() {
             proofs: 1,
             announced: 1,
             announced_proof: 1,
+            retirements: 1,
+            announced_retirements: 1,
         });
         nm_heads(&mut rig, None, None);
         assert_eq!(nm_part(&rig), NativePart::Closed(NATIVE_AWAITING.into()));
@@ -896,6 +898,8 @@ fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() 
             proofs: 1,
             announced: 1,
             announced_proof: 1,
+            retirements: 1,
+            announced_retirements: 1,
         });
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
         let (syncs, _) = mb_out(&mut rig);
@@ -910,6 +914,8 @@ fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() 
             proofs: 2,
             announced: 2,
             announced_proof: 2,
+            retirements: 2,
+            announced_retirements: 2,
         });
         nm_heads(&mut rig, None, None);
         nm_heads(&mut rig, None, None);
@@ -957,6 +963,8 @@ fn a_suspension_leaves_the_native_part_closed_with_why() {
             proofs: 1,
             announced: 1,
             announced_proof: 1,
+            retirements: 1,
+            announced_retirements: 1,
         });
         nm_heads(&mut rig, None, None);
         nm_heads(&mut rig, None, None);

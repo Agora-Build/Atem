@@ -7737,7 +7737,9 @@ step, mailbox step and admission.)
     network;
   - (b) the live link's `heads`, read after this host's `host_features`
     announcement on that socket, carrying no `native_mailbox`, that
-    announcement newer than every proof and retirement on the socket
+    announcement newer than every proof and retirement on the socket (and
+    the native mailbox counts as announced only from a `heads` carrying it
+    read since that announcement)
     (`Station::native_known`; the link's client keeps, per socket, the
     proofs sent and each announcement handed to the socket, never one
     whose send failed, with the proofs sent when it was: `RouteContact`).
@@ -7754,12 +7756,19 @@ step, mailbox step and admission.)
   - while a suspension holds (III.5: a relay or routed socket's until a
     new socket, Astation's local link's until its feed is read again);
   - `heads` with no announcement of this host's on the socket;
-  - a proof sent on the socket after its latest announcement (a fresh
-    challenge's, or a re-authentication's: rule 6 retires the
-    announcement, so the `heads` after it lack the native mailbox
-    whatever the Station holds), or a suspension of Astation's local
-    link since it, until this host's next announcement there; a verdict
-    that comes late or never, so no announcement follows, keeps it so;
+  - a retirement read on the socket after its latest announcement: a
+    Station challenge, answered or not (too early, ignored, another
+    room's or identity's, or one the reader refuses), a proof (a fresh
+    challenge's, or a re-authentication's), or the open-link
+    `service_suspended` of Astation's local link (which stays): rule 6
+    retires the announcement, so the `heads` after it lack the native
+    mailbox whatever the Station holds. Until this host's next
+    announcement there, nothing told before counts, a native mailbox
+    announced and read before included; a verdict that comes late or
+    never, so no announcement follows, keeps it so. Each is counted in
+    the route's cell in the order the host read it with its
+    announcements (the App counts a suspension notice as it reads it),
+    so the Station link never reads an older count;
   - the first `heads` after this host's announcement on the socket, and
     the first after one that dropped a native mailbox the `heads` carried
     (below);
