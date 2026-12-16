@@ -19,9 +19,9 @@
 //!    whose `created_at` is more than [`RELEASE_MARGIN_MS`] (10 minutes: the
 //!    300 s request window plus the 5-minute allowance) before a logged
 //!    release of a lower one raises the alarm ([`release_alarm`]): "a copy
-//!    of <host>'s disk from before <date> may be open: reset it and rotate
-//!    K". Inside the 10 minutes it raises none (two custodians may both
-//!    release; a skew under 5 minutes).
+//!    of `<host>`'s disk from before `<date>` may be open: reset it and
+//!    rotate K". Inside the 10 minutes it raises none (two custodians may
+//!    both release; a skew under 5 minutes).
 //!
 //! The dates are UTC days, `YYYY-MM-DD` ([`utc_date`]; plan ruling O23: the
 //! alarm's date is the newer copy's `created_at`, the stale-key date
@@ -88,8 +88,8 @@ impl StaleKey {
     }
 
     /// The vectors' example wording, not byte-normative: "This storage key
-    /// of <host> is <days> days old. If <host> was used after <date>, deny
-    /// and reset it." The wording is the app's.
+    /// of `<host>` is `<days>` days old. If `<host>` was used after
+    /// `<date>`, deny and reset it." The wording is the app's.
     pub fn text(&self) -> String {
         format!(
             "This storage key of {host} is {days} days old. If {host} was used after {date}, deny and reset it.",
@@ -180,8 +180,8 @@ pub struct ReleaseAlarm {
 }
 
 impl ReleaseAlarm {
-    /// The vectors' wording: "A copy of <host>'s disk from before <date>
-    /// may be open: reset <host> and rotate K."
+    /// The vectors' wording: "A copy of `<host>`'s disk from before
+    /// `<date>` may be open: reset `<host>` and rotate K."
     pub fn text(&self) -> String {
         format!(
             "A copy of {host}'s disk from before {date} may be open: reset {host} and rotate K.",
@@ -213,7 +213,7 @@ pub fn release_alarm(log: &[Released], newer: &CustodyBody) -> Option<ReleaseAla
 
 /// The date `atem status` names when a host unlocked through its home
 /// Astation's branch hasn't pinned its list yet: "run `atem pair verify`
-/// before <date>" (e2e-encryption.md "The home Astation's branch"; plan
+/// before `<date>`" (e2e-encryption.md "The home Astation's branch"; plan
 /// ruling O14). The home drops the legacy key W after its first v2 release,
 /// `legacy_release_at` (recorded at the host's first v2 grant from its
 /// home); the date shown is a day early, so the UTC day of

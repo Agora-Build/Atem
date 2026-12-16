@@ -38,9 +38,9 @@
 //!   object after the put), and which stored copies it keeps at a head
 //!   ([`keeps`]); the Station must read, judge and write a slot as one
 //!   atomic step;
-//! - [`reference`]: the Station's custody store as a pure state machine
-//!   ([`ReferenceStore`]): each put one atomic step, or judged and committed
-//!   by compare-and-swap;
+//! - [`reference`](mod@reference): the Station's custody store as a pure
+//!   state machine ([`ReferenceStore`]): each put one atomic step, or judged
+//!   and committed by compare-and-swap;
 //! - [`answers`]: the host's reading of the Station's answers through their
 //!   `stored` object ([`read_answer`]), with its write log ([`WriteLog`])
 //!   and the keys it holds ([`HeldKeys`]): `done`, the next epoch, the
