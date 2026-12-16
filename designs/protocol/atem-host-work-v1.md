@@ -4108,6 +4108,20 @@ Each is `{"type":"relay","op":…}` on Atem's one link, like `push_hint`
 | `membership_fetch` | host → Station | `after`: the head `seq` the host holds (design I.5.8, "the host fetches the device list itself"; R9.3 allows it, and it gets no more trust than any carrier) |
 | `membership_fetch_result` | Station → host | `head: {seq, hash}` and `entries`: the signed entries after `after`, an R9.3 carriage |
 | `control_sync_refused`, `membership_fetch_refused`, `control_ack_refused` | Station → host | `code`, exactly `forbidden`: the Station refused that call on this link ("Refusals" below) |
+| `custody_put` | host → Station | `request_id` (a lowercase UUID v4, fresh for every put), `object`: a host's custody copy for one custodian (unlock custody, below) |
+| `custody_put_result` | Station → host | `request_id` (the put's), `outcome` (one of the put's), `stored?`: the slot's object after the put, verbatim, absent (never `null`) when the slot is empty |
+
+`custody_put` and `custody_put_result` are unlock custody's
+(e2e-encryption.md "Unlock custody (#234)", "The Station"; agreed with
+Astation, #120 7727695614), on the same link and read as strictly as
+every message here (the paragraph below), but none of this section's
+wire rules is theirs and §11's modes don't gate them: custody's own
+rules do (its put's checks, its outcomes and which carry `stored`). Both
+keep their object as a JSON object's exact text. Types:
+`atem_client::control::relay` (`CustodyPut`, `CustodyPutResult`) and
+`atem_client::custody` (`put_check`, `keeps`, `read_answer`); vectors in
+[fixtures/r9-vectors-station-calls.json](fixtures/r9-vectors-station-calls.json)'s
+`custody`. No host makes them yet (the custody build's row 7).
 
 ```json
 {"type":"relay","op":"control_sync","request_id":"87b0db11-7508-437c-82de-658f0edace06",

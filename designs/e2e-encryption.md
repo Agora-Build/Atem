@@ -1013,8 +1013,9 @@ behind the same sealed file.
 ### Unlock custody (#234) (not implemented)
 
 **Agreed with Astation (Atem #234; #120 7727695614); not implemented,
-but for the shared core's object and reader (row 1 of the build:
-`atem_client::custody`, below).**
+but for the shared core's object and reader (row 1 of the build) and the
+Station's put rule, the relay frames and the host's reading of the answers
+(row 2): `atem_client::custody`, below.**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1045,8 +1046,10 @@ definition in the shared core, `atem_client::custody` (built in the shared
 core: the object, its strict reader, the seal's `info`, `key_check`,
 `sealed_hash` and the host's builder, the custodians at a head, a
 custodian's read in two phases with its floor and clock, and the bridge;
-its UniFFI exports, the Station's put rule and the unlock statements are
-still to be written), as credentials get `atem_client::credentials`: the host
+the Station's put rule and deletions, `custody_put` and
+`custody_put_result` in the relay frames, and the host's reading of the
+answers; its UniFFI exports and the unlock statements are still to be
+written), as credentials get `atem_client::credentials`: the host
 builds the object, the Station checks it, and the Mac and the phones read
 it through the bindings. The bindings give the checks (a read's, a put's, a
 request's and a grant's), the seal's `info` and the `key_check` check, and
@@ -1319,6 +1322,29 @@ copy's head is older than that removal, until the host rotates.
   7645289934), and when a newer `add_host` of the host commits. It can't
   open a copy, so it stores one whose seal or `key_check` is wrong; the
   custodian refuses it.
+- **Built in the shared core** (row 2): `custody::station::put_check`
+  (the checks above in their order, then the order against the slot's
+  copy, with the slot's object after the put; `slot_of` names the slot
+  before the Station looks it up), `custody::station::keeps` (the
+  deletions, judged at the Station's head), and the frames in
+  `control::relay` (`CustodyPut`, `CustodyPutResult`, `ToStation` and
+  `ToHost`): strict as every relay message (262,144 bytes before any
+  parse), `object` and `stored` JSON objects kept as their exact text, so
+  `malformed` stays an outcome the Station answers, never a frame it drops;
+  `outcome` exactly one of the put's 15; `stored` never `null` (the
+  vectors' `"stored": null` is test notation). The bindings export them
+  with the rest of custody (row 5). **Atem's readings, for Astation's
+  agreement:**
+  - A put that doesn't read (`malformed`) names no slot, and one for
+    another host (`not_this_host`) names none of the link's host: neither
+    answers with a `stored` (another host's slot is read only per
+    custodian device, by its `GET`), and the result's reader refuses one
+    that carries it. Every other refusal carries the slot's copy when the
+    slot holds one.
+  - A slot whose bytes don't read as a copy of the put's own slot (the
+    Station's store, never the wire) counts as empty: a put replaces it.
+  - No refusal frame for a put: a put on a link that proved no route gets
+    no answer, and the host puts again after its proof (plan ruling O20).
 
 **The host's reading of the answers** (**agreed with Astation, #120
 7727695614**). The Station is trusted for availability only, so its answers
@@ -1357,6 +1383,18 @@ move nothing unless they carry a copy the host can check.
   - a next epoch beyond 2^53−1.
 
   The new generation orders above any epoch a forger wrote.
+- **Built in the shared core** (row 2): `custody::answers::read_answer`
+  over an answer's outcome and `stored`, the put it answers (`PutRef`),
+  the write log (`WriteLog`, whose highest order survives the pruning to
+  the running and last complete rotations, plan ruling O1; `next_epoch`,
+  none past 2^53−1) and the keys the host holds (`HeldKeys`, wiped, never
+  shown): `done`, `next_epoch`, `alarm` (never written, a forged
+  `key_check`, an epoch overflow) or `retry`. A refusal moves nothing,
+  whatever `stored` it carries. **Atem's reading, for Astation's
+  agreement:** done is the put's own custodian's: an answer whose `stored`
+  is this rotation's copy for another custodian (only a Station answering
+  with another slot's copy, or a host matching an answer to the wrong put)
+  moves nothing.
 
 **Unlock requests: the carrier** (**agreed with Astation, #120
 7727695614**). A locked host asks every custodian at its committed head at
@@ -1830,9 +1868,15 @@ The shared core's tests replace it: `crates/atem-client/tests/custody.rs`
 reproduces the inputs' keys, the chain with its heads, custodians and
 hosts, every object with its making written down (byte for byte, the
 valid copies by the core's own builder), every read (in both of the
-bindings' phases) and every bridge. The Station's sequences, the host's
-readings of answers, the requests, grants and hints are to be run as the
-build reaches them.
+bindings' phases), every bridge, the Station's sequences (by the core's
+`put_check` and `keeps`, a slot store of the test's own), which copies the
+Station keeps at each head, and the host's readings of answers (each
+answer replayed through the core's Station but the forged one). The
+requests, grants and hints are to be run as the build reaches them. The
+frames' own vectors are `r9-vectors-station-calls.json`'s `custody`
+(goldens, texts at the bound, refused texts, correlation), run by
+atem-client's `tests/vectors.rs` and by `scripts/check-r9-vectors.py`'s
+readers.
 
 The device list is log L (E1–E6) and seven entries of the file's own, each
 signed by dev-mac:
