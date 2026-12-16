@@ -125,9 +125,20 @@
 //!   (both names in one message, each retired with it). The host's
 //!   `mailbox_sync` and `mailbox_done` naming it are served as host
 //!   senders' mailbox's are (rules 4 and 5; rule 1 extended to the host's
-//!   own two mailboxes). Objects get there only by
-//!   [`FakeStation::store_native`] (no intake check: §8 row 8 adds natives'
-//!   puts).
+//!   own two mailboxes). Objects get there by a phone's put
+//!   ([`FakeStation::put_native`], as over its HTTPS carrier, §2.2): the
+//!   shared core's `native_put_check` on the Station's own list (the
+//!   sender a current native holding `control` whose key signed it, to a
+//!   current host; the times), then idempotency on `(device_id, id)` by
+//!   `object_hash` while stored (`id_reused` for other bytes); natives'
+//!   quotas aren't modelled. [`FakeStation::store_native`] stores an object
+//!   with no intake check (a Station that skips its checks, §2.5).
+//!   [`FakeStation::reset_native_mailbox`] mints a new `mailbox_id`. A
+//!   native sync or done on a link that hasn't announced
+//!   `host.native_mail` since its latest proof verified is answered as
+//!   any (rule 1 authorizes the calls, not the announcement) and counted
+//!   ([`FakeStation::native_calls_unannounced`]): a host learns its native
+//!   mailbox only from `heads` that carry it, so it never makes one.
 //! - Puts ([`FakeStation::put`], from a sending host the test plays, as
 //!   over its own link): rule 1 (the object's sender is the calling host,
 //!   a current host of the account at that generation; its account and
@@ -543,8 +554,13 @@ pub struct FakeStation {
     mailboxes: BTreeMap<(String, u64), Mailbox>,
     mailboxes_minted: u64,
     /// Native mailboxes (designs/offline-tasks.md §2.1), by receiving
-    /// `(host_id, host_trust_gen)`.
+    /// `(host_id, host_trust_gen)`, and how many were minted (a new
+    /// `mailbox_id` each).
     native_mailboxes: BTreeMap<(String, u64), Mailbox>,
+    native_minted: u64,
+    /// Native syncs and dones on a link that hasn't announced
+    /// `host.native_mail` since its latest proof verified.
+    native_unannounced: u64,
     quota: MailboxQuota,
     refuse_quota: bool,
     /// The mailbox calls refused while on: `mailbox_sync`, `mailbox_done`.
@@ -621,6 +637,8 @@ impl FakeStation {
             mailboxes: BTreeMap::new(),
             mailboxes_minted: 0,
             native_mailboxes: BTreeMap::new(),
+            native_minted: 0,
+            native_unannounced: 0,
             quota: MailboxQuota::default(),
             refuse_quota: false,
             refusing_mailbox: [false; 2],
@@ -2165,23 +2183,30 @@ impl FakeStation {
     /// first use with an id of its own (never a host senders' mailbox's),
     /// its expired objects gone (on the Station's clock `now`).
     fn native_mailbox_of(&mut self, host_id: &str, host_trust_gen: u64, now: u64) -> &mut Mailbox {
-        let minted = self.native_mailboxes.len() as u64 + 1;
-        let (origin, account) = (self.origin.clone(), self.own.account_id.clone());
-        let mailbox = self
-            .native_mailboxes
-            .entry((host_id.to_owned(), host_trust_gen))
-            .or_insert_with(|| Mailbox {
-                mailbox_id: uuid_v4(&[
-                    "atem fake station native mailbox",
-                    &origin,
-                    &account,
-                    &minted.to_string(),
-                ]),
-                head: 0,
-                stored: BTreeMap::new(),
-            });
+        let key = (host_id.to_owned(), host_trust_gen);
+        if !self.native_mailboxes.contains_key(&key) {
+            let mailbox = self.mint_native();
+            self.native_mailboxes.insert(key.clone(), mailbox);
+        }
+        let mailbox = self.native_mailboxes.get_mut(&key).expect("minted");
         mailbox.stored.retain(|_, stored| stored.expires_at > now);
         mailbox
+    }
+
+    /// A new, empty native mailbox: a `mailbox_id` never minted here
+    /// before (never a host senders' mailbox's).
+    fn mint_native(&mut self) -> Mailbox {
+        self.native_minted += 1;
+        Mailbox {
+            mailbox_id: uuid_v4(&[
+                "atem fake station native mailbox",
+                &self.origin,
+                &self.own.account_id,
+                &self.native_minted.to_string(),
+            ]),
+            head: 0,
+            stored: BTreeMap::new(),
+        }
     }
 
     /// The receiving host's own native mailbox as `link`'s association
@@ -2218,10 +2243,157 @@ impl FakeStation {
             .collect()
     }
 
+    /// `mailbox_put` of a native's object as a phone puts it over its
+    /// HTTPS carrier (designs/offline-tasks.md §2.2), `bytes` as sent: the
+    /// shared core's `native_put_check` on the Station's own device list
+    /// and clock (`forbidden` for a host's object, a sender that isn't a
+    /// current native holding `control` or whose key didn't sign it, a
+    /// recipient that isn't a current host; `expired`), then idempotency
+    /// on `(device_id, id)` within the recipient's native mailbox while
+    /// stored: the same `object_hash` answered `mailbox_stored` and stored
+    /// once, other bytes `id_reused`. Stored at the recipient's next
+    /// position (its `heads` at once, as [`FakeStation::store_native`]).
+    /// The answer's bytes, or none for bytes the shared reader refuses
+    /// (the carrier's own refusal, counted with the dropped puts).
+    /// Natives' quotas aren't modelled.
+    pub fn put_native(&mut self, bytes: &[u8]) -> Option<String> {
+        use atem_client::host_mail::{NativePutCheck, native_put_check};
+        let now = self.now();
+        let (put, body) = match native_put_check(&self.own.membership, bytes, now) {
+            NativePutCheck::Unread(_) => {
+                self.puts_dropped += 1;
+                return None;
+            }
+            NativePutCheck::Refused { put, code } => {
+                return Some(
+                    MailboxPutRefused {
+                        request_id: put.request_id.clone(),
+                        id: put.object_id().expect("the reader read the body"),
+                        code,
+                    }
+                    .to_json()
+                    .expect("a put refusal")
+                    .to_string(),
+                );
+            }
+            NativePutCheck::Passed { put, body } => (put, body),
+        };
+        let f = &body.fields;
+        let hash = object_hash(put.object());
+        let recipient = (f.recipient.host_id.clone(), f.recipient.host_trust_gen);
+        let held = self
+            .native_mailbox_of(&recipient.0, recipient.1, now)
+            .stored
+            .values()
+            .find(|s| s.sender == f.device_id && s.id == f.id)
+            .map(|s| s.hash);
+        let answer = |refused: Option<PutRefusal>| match refused {
+            Some(code) => MailboxPutRefused {
+                request_id: put.request_id.clone(),
+                id: f.id.clone(),
+                code,
+            }
+            .to_json()
+            .expect("a put refusal")
+            .to_string(),
+            None => MailboxStored {
+                request_id: put.request_id.clone(),
+                id: f.id.clone(),
+            }
+            .to_json()
+            .expect("a stored answer")
+            .to_string(),
+        };
+        match held {
+            Some(h) if h == hash => return Some(answer(None)),
+            Some(_) => return Some(answer(Some(PutRefusal::IdReused))),
+            None => {}
+        }
+        let stored = Stored {
+            sender: f.device_id.clone(),
+            id: f.id.clone(),
+            hash,
+            expires_at: f.expires_at,
+            bytes: received_object_len(bytes).unwrap_or(bytes.len()),
+            object: put.object().clone(),
+        };
+        let mailbox = self.native_mailbox_of(&recipient.0, recipient.1, now);
+        mailbox.head += 1;
+        let position = mailbox.head;
+        mailbox.stored.insert(position, stored);
+        if recipient == (self.host_id.clone(), self.host_trust_gen) {
+            self.native_heads();
+        }
+        Some(answer(None))
+    }
+
+    /// The position of the native object `id` (its body's) in the host's
+    /// own native mailbox, while stored.
+    pub fn native_position_of(&mut self, id: &str) -> Option<u64> {
+        let now = self.now();
+        let (host_id, generation) = (self.host_id.clone(), self.host_trust_gen);
+        self.native_mailbox_of(&host_id, generation, now)
+            .stored
+            .iter()
+            .find(|(_, stored)| stored.id == id)
+            .map(|(position, _)| *position)
+    }
+
+    /// The objects the host's own native mailbox stores now, by position.
+    pub fn native_objects(&mut self) -> Vec<SignedObject> {
+        let now = self.now();
+        let (host_id, generation) = (self.host_id.clone(), self.host_trust_gen);
+        self.native_mailbox_of(&host_id, generation, now)
+            .stored
+            .values()
+            .map(|stored| stored.object.clone())
+            .collect()
+    }
+
+    /// The host's own native mailbox is reset (a Station restored or its
+    /// store lost, rule 2 as for host senders'): a new `mailbox_id`, never
+    /// used before; with `keep`, the objects it still stored are stored
+    /// again in the new one, in their order, at new positions; then
+    /// `heads` at once on a link that announced `host.native_mail`
+    /// (unless silenced).
+    pub fn reset_native_mailbox(&mut self, keep: bool) {
+        let now = self.now();
+        let key = (self.host_id.clone(), self.host_trust_gen);
+        let old = self.native_mailbox_of(&key.0, key.1, now).clone();
+        let mut new = self.mint_native();
+        if keep {
+            for stored in old.stored.into_values() {
+                new.head += 1;
+                new.stored.insert(new.head, stored);
+            }
+        }
+        self.native_mailboxes.insert(key, new);
+        self.native_heads();
+    }
+
+    /// How many native syncs and dones came on a link that hadn't
+    /// announced `host.native_mail` since its latest proof verified (the
+    /// module docs).
+    pub fn native_calls_unannounced(&self) -> u64 {
+        self.native_unannounced
+    }
+
+    /// `heads` on the served link now, when it announced `host.native_mail`
+    /// (unless silenced).
+    fn native_heads(&mut self) {
+        if let Some(link) = self.link
+            && !self.silent
+            && self.announced(link, HOST_NATIVE_MAIL)
+        {
+            self.send_heads();
+        }
+    }
+
     /// `object` (a native's `atem-native-envelope`, or any signed object a
     /// test wants there) stored at the next position of the host's own
     /// native mailbox (its current trust generation), with no intake
-    /// check (§8 row 8 adds natives' puts, `native_put_check`); `heads` at
+    /// check (a Station that skips its checks: designs/offline-tasks.md
+    /// §2.5; a phone's put is [`FakeStation::put_native`]); `heads` at
     /// once on a served link that announced `host.native_mail` (unless
     /// silenced). Its position.
     pub fn store_native(&mut self, object: &SignedObject) -> u64 {
@@ -2249,12 +2421,7 @@ impl FakeStation {
         mailbox.head += 1;
         let position = mailbox.head;
         mailbox.stored.insert(position, stored);
-        if let Some(link) = self.link
-            && !self.silent
-            && self.announced(link, HOST_NATIVE_MAIL)
-        {
-            self.send_heads();
-        }
+        self.native_heads();
         position
     }
 
@@ -2380,6 +2547,11 @@ impl FakeStation {
             }
             MailboxToStation::Put(_) => false,
         };
+        // Answered as any (rule 1), counted when the link hasn't announced
+        // `host.native_mail` (the module docs).
+        if native && !self.announced(link, HOST_NATIVE_MAIL) {
+            self.native_unannounced += 1;
+        }
         match call {
             MailboxToStation::Sync(sync) => {
                 let refusing = self.refusing_mailbox[mailbox_slot(MailboxRefusedCall::Sync)];

@@ -1,9 +1,9 @@
 //! What the delegated host-work binary tests share (`delegated_binary`,
-//! `control_feed_binary`): an encrypted r9 client of the host ([`Dev`]),
-//! its tasks and how the host's store holds them, the fake agent's turns,
-//! and the `runtime.toml` that turns agent hosting on. The host's ids are
-//! the test's ([`HostIds`]); its rig names its profile and fake agent
-//! ([`HostRig`]).
+//! `control_feed_binary`, `native_mail_binary`): an encrypted r9 client of
+//! the host ([`Dev`]), its tasks and how the host's store holds them, the
+//! fake agent's turns, and the `runtime.toml` that turns agent hosting on.
+//! The host's ids are the test's ([`HostIds`]); its rig names its profile
+//! and fake agent ([`HostRig`]).
 
 use super::r9::{Out, Router, client_ms};
 use super::r9log::{self, TestLog, auth};
