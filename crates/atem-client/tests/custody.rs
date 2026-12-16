@@ -1700,10 +1700,11 @@ fn the_station_keeps_a_copy_only_while_it_counts() {
     let cases = rig.v["station_keeps"].as_array().unwrap();
     for case in cases {
         let copy = rig.bytes(s(&case["copy"]));
+        let slot = slot_of(&copy).unwrap();
         for (head, kept) in case["kept_at"].as_object().unwrap() {
             let list = &rig.lists[&head.parse::<u64>().unwrap()];
             assert_eq!(
-                keeps(&copy, list),
+                keeps(&slot, &copy, list),
                 kept.as_bool().unwrap(),
                 "{} at head {head}",
                 s(&case["copy"])
@@ -1711,12 +1712,61 @@ fn the_station_keeps_a_copy_only_while_it_counts() {
         }
     }
     assert_eq!(cases.len(), 5);
-    // A copy that doesn't read is kept (nothing can judge it), at any head:
-    // a put replaces it, and the Station logs it.
-    for head in [6, 10] {
-        assert!(keeps(b"{}", &rig.lists[&head]));
-        assert!(keeps(&rig.bytes("unknown-field"), &rig.lists[&head]));
+}
+
+/// A copy that doesn't read as its slot's (bytes that aren't a custody
+/// object, or another slot's copy) is judged by its slot, which the Station
+/// holds without reading the bytes: deleted once the slot's custodian
+/// stopped being one or the slot's host was removed, as a readable copy is;
+/// kept (and logged) only on a live slot, whose host's next put replaces it.
+#[test]
+fn an_unreadable_copy_is_judged_by_its_slot() {
+    let rig = Rig::load();
+    let slot = |host_id: &str, device_id: &str| Slot {
+        host_id: host_id.into(),
+        device_id: device_id.into(),
+    };
+    let (mac, phone) = (slot("host-a", "dev-mac"), slot("host-a", "dev-phone"));
+    for bytes in [
+        b"{}".to_vec(),
+        b"not json".to_vec(),
+        rig.bytes("unknown-field"),
+        rig.bytes("e1-dev-phone"),
+    ] {
+        let what = String::from_utf8_lossy(&bytes[..bytes.len().min(16)]).into_owned();
+        for head in 6..=9 {
+            assert!(
+                keeps(&mac, &bytes, &rig.lists[&head]),
+                "{what}: live at {head}"
+            );
+        }
+        for head in 10..=13 {
+            assert!(
+                !keeps(&mac, &bytes, &rig.lists[&head]),
+                "{what}: host-a removed, at {head}"
+            );
+        }
+        assert!(
+            keeps(&phone, &bytes, &rig.lists[&7]),
+            "{what}: dev-phone at 7"
+        );
+        assert!(
+            !keeps(&phone, &bytes, &rig.lists[&8]),
+            "{what}: dev-phone demoted at 8"
+        );
+        assert!(
+            !keeps(&slot("host-a", "dev-desk"), &bytes, &rig.lists[&7]),
+            "{what}: dev-desk, an Ed25519 manager"
+        );
+        assert!(
+            !keeps(&slot("host-b", "dev-mac"), &bytes, &rig.lists[&11]),
+            "{what}: host-b, not added yet"
+        );
     }
+    // A readable copy of its slot is judged by its generation too.
+    let e3 = rig.bytes("e3-dev-mac");
+    assert!(keeps(&mac, &e3, &rig.lists[&8]));
+    assert!(!keeps(&mac, &e3, &rig.lists[&9]), "a newer add_host");
 }
 
 /// The design's order for a put, "in this order", pinned for every
@@ -2434,7 +2484,7 @@ fn two_puts_for_one_slot_never_leave_the_older() {
     let settle = |store: &mut ReferenceStore, judged, object: &[u8]| {
         let mut judged = judged;
         loop {
-            match store.commit(judged) {
+            match store.commit(judged, list) {
                 Ok(answer) => return answer,
                 Err(_) => judged = store.judge(object, "host-a", list),
             }
@@ -2523,14 +2573,51 @@ fn an_unreadable_slot_is_replaced_and_counted() {
     assert_eq!(again.outcome, Outcome::Unchanged);
     assert!(!again.slot_unreadable);
     assert_eq!(store.unreadable_overwrites().len(), 1);
-    // The deletions at a head: host-a's copies go when it is removed (10);
-    // bytes that don't read stay, for the Station to log.
+    // The deletions at a head judge bytes that don't read by their slot:
+    // kept on a live slot (dev-phone, a custodian at 7), deleted with the
+    // slot's custodian (demoted at 8) or host (removed at 10).
     let other = Slot {
         host_id: "host-a".into(),
         device_id: "dev-phone".into(),
     };
     store.restore(other.clone(), b"{}".to_vec());
-    assert_eq!(store.sync(&rig.lists[&10]), std::slice::from_ref(&slot));
-    assert_eq!(store.get(&slot), None);
+    assert_eq!(store.sync(&rig.lists[&7]), []);
     assert_eq!(store.get(&other), Some(&b"{}"[..]));
+    assert_eq!(store.sync(&rig.lists[&8]), std::slice::from_ref(&other));
+    assert_eq!(store.get(&other), None);
+    store.restore(other.clone(), b"{}".to_vec());
+    assert_eq!(store.sync(&rig.lists[&10]), [slot.clone(), other]);
+    assert_eq!(store.get(&slot), None);
+}
+
+/// A judgment commits only at the head it was made at: a put judged before
+/// its custodian's demotion, committed after the Station's head moved (and
+/// its deletions ran), is judged again at the new head and refused.
+#[test]
+fn a_commit_is_judged_again_when_the_head_moved() {
+    let rig = Rig::load();
+    let e2_phone = rig.bytes("e2-dev-phone");
+    let slot = slot_of(&e2_phone).unwrap();
+    let mut store = ReferenceStore::default();
+    let judged = store.judge(&e2_phone, "host-a", &rig.lists[&7]);
+    assert_eq!(judged.answer().outcome, Outcome::Stored);
+    assert_eq!(store.sync(&rig.lists[&8]), []);
+    let judged = store
+        .commit(judged, &rig.lists[&8])
+        .expect_err("judged at 7, committed at 8");
+    assert_eq!(
+        judged.answer().outcome,
+        Outcome::Stored,
+        "given back as judged"
+    );
+    let again = store.judge(&e2_phone, "host-a", &rig.lists[&8]);
+    let answer = store.commit(again, &rig.lists[&8]).unwrap();
+    assert_eq!(answer.outcome.as_str(), "not_a_custodian");
+    assert_eq!(store.get(&slot), None);
+    // At the head it was judged at, it commits.
+    let judged = store.judge(&e2_phone, "host-a", &rig.lists[&7]);
+    assert_eq!(
+        store.commit(judged, &rig.lists[&7]).unwrap().outcome,
+        Outcome::Stored
+    );
 }

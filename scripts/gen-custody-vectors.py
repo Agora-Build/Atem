@@ -1627,16 +1627,16 @@ def build():
                      written=["e1-dev-mac", "own-max-dev-mac", "honest-e4-dev-mac"], held=[STORAGE[1], HONEST4])["action"] == "alarm"
     # Answers no honest Station gives (Atem's readings, for Astation's
     # agreement; host-side, no wire change).
-    assert host_case("other-custodian", "this rotation's copy for another custodian (dev-phone's, logged) answering dev-mac's put: no answer about dev-mac's slot, nothing moves",
+    assert host_case("other-custodian", "Atem's reading, for Astation's agreement: this rotation's copy for another custodian (dev-phone's, logged) answering dev-mac's put: no answer about dev-mac's slot, nothing moves",
                      head=7, before=[], put="e2-dev-mac", written=["e1-dev-mac", "e2-dev-mac", "e2-dev-phone"],
                      held=[STORAGE[1], STORAGE[2]], answer=("unchanged", ref("e2-dev-phone")))["action"] == "retry"
-    assert host_case("refusal-with-a-forgery", "a refusal moves nothing, whatever stored it carries: here a copy the host never wrote, which under an order outcome raises the alarm",
+    assert host_case("refusal-with-a-forgery", "Atem's reading, for Astation's agreement: a refusal moves nothing, whatever stored it carries: here a copy the host never wrote, which under an order outcome raises the alarm",
                      head=8, before=[], put="honest-e4-dev-mac", written=["e1-dev-mac", "e2-dev-mac", "e3-dev-mac", "honest-e4-dev-mac"],
                      held=[STORAGE[3], HONEST4], answer=("bad_sealed", ref("forged-e4-dev-mac")))["action"] == "retry"
-    assert host_case("below-the-put", "the host's own epoch-1 copy answering its epoch-4 put, the log pruned to epochs 3 and 4 (plan ruling O1): no Station answers below the put, so nothing moves (read as before, it would be never written: a false alarm at a Station's will)",
+    assert host_case("below-the-put", "Atem's reading, for Astation's agreement: the host's own epoch-1 copy answering its epoch-4 put, the log pruned to epochs 3 and 4 (plan ruling O1): no Station answers below the put, so nothing moves (read as before, it would be never written: a false alarm at a Station's will)",
                      head=8, before=[], put="honest-e4-dev-mac", written=["e3-dev-mac", "honest-e4-dev-mac"],
                      held=[STORAGE[3], HONEST4], answer=("stored", ref("e1-dev-mac")))["action"] == "retry"
-    assert host_case("another-generations-put", "generation 1's epoch-3 put answered after generation 2 committed (head 9), with the host's own generation-2 copy: no epoch is computed across generations, nothing moves",
+    assert host_case("another-generations-put", "Atem's reading, for Astation's agreement: generation 1's epoch-3 put answered after generation 2 committed (head 9), with the host's own generation-2 copy: no epoch is computed across generations, nothing moves",
                      head=9, before=[], put="e3-dev-mac", written=["e3-dev-mac", "g2e1-dev-mac"],
                      held=[STORAGE[3], GEN2], answer=("stored", ref("g2e1-dev-mac")))["action"] == "retry"
     assert next_epoch({(1, 1, "k", "h"), (1, 3, "k3", "h3")}, 1, [1]) == 4

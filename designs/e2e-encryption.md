@@ -1343,7 +1343,8 @@ copy's head is older than that removal, until the host rotates.
     judgment and the write one atomic step per slot: a compare-and-swap
     (write only if the slot still holds exactly the bytes judged, else
     read and judge again) or the slot's row locked from read to write; so
-    are its deletions. Otherwise two puts for one slot (two relay
+    are its deletions; a commit at another head than its judgment's is
+    judged again. Otherwise two puts for one slot (two relay
     replicas, a retry racing its original) both judge the same slot and
     both answer `stored`, and the later write can leave the lower copy
     while the host read `done` for the higher: a rotation completes that
@@ -1359,9 +1360,12 @@ copy's head is older than that removal, until the host rotates.
   - (R7) A slot whose bytes don't read as a copy of the put's own slot
     (the Station's store, never the wire) counts as empty: a put replaces
     it, and the answer says so (`PutAnswer::slot_unreadable`) for the
-    Station to log. The deletions keep such a copy (`keeps`): none of
-    their conditions can be judged on it, and a rule that deleted what it
-    can't read would delete every copy an older core stored, at the next
+    Station to log. The deletions judge such bytes by their slot, which
+    the Station holds without reading them (`keeps`): deleted with the
+    slot's custodian (removed or demoted) or host (removed), as a copy is;
+    kept and logged only on a live slot, where only the generation can't
+    be judged and the host's next put replaces them. Deleting them on a
+    live slot would delete every copy an older core stored, at the next
     head, if a later core read them more strictly.
   - (R9) The frames read `object` and `stored` only as JSON objects, kept
     as their exact text; their own checks are `put_check`'s and the

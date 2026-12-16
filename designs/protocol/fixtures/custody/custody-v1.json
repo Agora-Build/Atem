@@ -4157,7 +4157,7 @@
     },
     {
       "name": "other-custodian",
-      "note": "this rotation's copy for another custodian (dev-phone's, logged) answering dev-mac's put: no answer about dev-mac's slot, nothing moves",
+      "note": "Atem's reading, for Astation's agreement: this rotation's copy for another custodian (dev-phone's, logged) answering dev-mac's put: no answer about dev-mac's slot, nothing moves",
       "head": 7,
       "station_before": [],
       "put": "e2-dev-mac",
@@ -4199,7 +4199,7 @@
     },
     {
       "name": "refusal-with-a-forgery",
-      "note": "a refusal moves nothing, whatever stored it carries: here a copy the host never wrote, which under an order outcome raises the alarm",
+      "note": "Atem's reading, for Astation's agreement: a refusal moves nothing, whatever stored it carries: here a copy the host never wrote, which under an order outcome raises the alarm",
       "head": 8,
       "station_before": [],
       "put": "honest-e4-dev-mac",
@@ -4248,7 +4248,7 @@
     },
     {
       "name": "below-the-put",
-      "note": "the host's own epoch-1 copy answering its epoch-4 put, the log pruned to epochs 3 and 4 (plan ruling O1): no Station answers below the put, so nothing moves (read as before, it would be never written: a false alarm at a Station's will)",
+      "note": "Atem's reading, for Astation's agreement: the host's own epoch-1 copy answering its epoch-4 put, the log pruned to epochs 3 and 4 (plan ruling O1): no Station answers below the put, so nothing moves (read as before, it would be never written: a false alarm at a Station's will)",
       "head": 8,
       "station_before": [],
       "put": "honest-e4-dev-mac",
@@ -4283,7 +4283,7 @@
     },
     {
       "name": "another-generations-put",
-      "note": "generation 1's epoch-3 put answered after generation 2 committed (head 9), with the host's own generation-2 copy: no epoch is computed across generations, nothing moves",
+      "note": "Atem's reading, for Astation's agreement: generation 1's epoch-3 put answered after generation 2 committed (head 9), with the host's own generation-2 copy: no epoch is computed across generations, nothing moves",
       "head": 9,
       "station_before": [],
       "put": "e3-dev-mac",

@@ -56,8 +56,9 @@
 //! read from the slot. The Station must make the read, the judgment and the
 //! write one atomic step per slot: a compare-and-swap (write only if the
 //! slot still holds exactly the bytes judged, else read and judge again),
-//! or the slot's row locked from the read to the write. So must its
-//! deletions ([`keeps`]) be against the slot they judged. Otherwise two
+//! or the slot's row locked from the read to the write, at the head it was
+//! judged at. So must its deletions ([`keeps`]) be against the slot they
+//! judged. Otherwise two
 //! puts for one slot (two Station replicas, or a retry racing its original)
 //! both judge the same slot, both answer `stored`, and the later write can
 //! leave the lower copy while the host read `done` for the higher one: it
@@ -70,9 +71,11 @@
 //! stops being a custodian (removed or demoted), when the host is removed,
 //! and when a newer `add_host` of the host commits: it is kept only while
 //! its host's newest generation at the Station's head is the copy's and its
-//! custodian is a custodian there. A copy that doesn't read is kept and
-//! logged, never deleted for that (Atem's reading, for Astation's
-//! agreement): it can't be judged.
+//! custodian is a custodian there. Bytes that don't read as the slot's copy
+//! are judged by the slot, which the Station holds without reading them:
+//! deleted with the slot's custodian or host, kept and logged only on a live
+//! slot, where only the generation can't be judged (Atem's reading, for
+//! Astation's agreement).
 use super::custodians::{Standing, standing};
 use super::object::CustodyObject;
 use super::reader::{check_signed, require_custodian, require_its_key, require_sealed};
@@ -339,26 +342,35 @@ fn same_bytes(a: &CustodyObject, b: &CustodyObject) -> bool {
     a.jcs() == b.jcs() && a.sig() == b.sig() && a.enc() == b.enc() && a.ct() == b.ct()
 }
 
-/// Whether the Station keeps a stored `copy` at its head `list`: its host's
-/// newest `add_host` there is of the copy's generation, and its custodian is
-/// a custodian there. Otherwise the Station deletes it: its custodian was
-/// removed or demoted, its host removed, or a newer `add_host` of its host
-/// committed.
+/// Whether the Station keeps the bytes `copy` it holds in `slot` at its
+/// head `list`: the slot's host has an `add_host` in effect there, the
+/// slot's custodian is a custodian there, and a copy that reads as the
+/// slot's is of its host's newest generation. Otherwise the Station deletes
+/// it: its custodian was removed or demoted, its host removed, or a newer
+/// `add_host` of its host committed.
 ///
-/// A copy that doesn't read is kept (**Atem's reading, for Astation's
-/// agreement**): none of the three conditions can be judged on it, and a
-/// rule that deleted what it can't read would delete, at the next head, every
-/// copy an older core stored if a later one read them more strictly, which
-/// a locked host could need. The Station logs it; a put for its slot
-/// replaces it (R7, [`PutAnswer::slot_unreadable`]).
-pub fn keeps(copy: &[u8], list: &Membership) -> bool {
-    let Ok(copy) = CustodyObject::parse(copy) else {
-        return true;
+/// Bytes that don't read as the slot's copy (not a custody object, or
+/// another slot's copy) are judged by the slot, which the Station holds
+/// without reading them: deleted with the slot's custodian or host as a
+/// copy is, and kept only on a live slot, where only the generation can't
+/// be judged (**Atem's reading, for Astation's agreement**). The Station
+/// logs them; the host's next put for that slot replaces them (R7,
+/// [`PutAnswer::slot_unreadable`]). Deleting them on a live slot would
+/// delete, at the next head, every copy an older core stored if a later
+/// core read them more strictly.
+pub fn keeps(slot: &Slot, copy: &[u8], list: &Membership) -> bool {
+    let Some(host) = list.host(&slot.host_id) else {
+        return false;
     };
-    let body = copy.body();
-    list.host(&body.rotation.host_id)
-        .is_some_and(|host| host.host_trust_gen == body.rotation.host_trust_gen)
-        && standing(list, &body.custodian.device_id) == Standing::Custodian
+    if standing(list, &slot.device_id) != Standing::Custodian {
+        return false;
+    }
+    match CustodyObject::parse(copy) {
+        Ok(copy) if Slot::of(&copy) == *slot => {
+            copy.body().rotation.host_trust_gen == host.host_trust_gen
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]

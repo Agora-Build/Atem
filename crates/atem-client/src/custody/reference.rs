@@ -12,19 +12,20 @@
 //! replicas over one database) runs the same in two halves:
 //! [`ReferenceStore::judge`] reads and judges, and
 //! [`ReferenceStore::commit`] applies the judgment only if the slot still
-//! holds exactly the bytes judged (a compare-and-swap), else gives it back to
-//! be judged again. An answer is given only for a judgment that committed:
+//! holds exactly the bytes judged and the Station's head is the one judged
+//! at (a compare-and-swap), else gives it back to be judged again. An answer is given only for a judgment that committed:
 //! so the slot never ends below a copy it answered `stored`, and no answer
 //! names a slot's object it no longer holds.
 //!
 //! **A slot that doesn't read** as a copy of its own slot counts as empty
 //! (R7); a put that replaces one is recorded
 //! ([`ReferenceStore::unreadable_overwrites`]), what a Station logs. The
-//! deletions keep it ([`keeps`]): they can't judge it.
+//! deletions judge it by its slot ([`keeps`]): deleted with the slot's
+//! custodian or host, kept on a live slot.
 use std::collections::BTreeMap;
 
 use super::station::{Outcome, PutAnswer, Slot, keeps, put_check, slot_of};
-use crate::membership::Membership;
+use crate::membership::{Head, Membership};
 
 /// The Station's custody slots of one account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub struct Judged {
     answer: PutAnswer,
     object: Vec<u8>,
     read: Option<Vec<u8>>,
+    head: Head,
 }
 
 impl Judged {
@@ -53,13 +55,13 @@ impl Judged {
 impl ReferenceStore {
     /// The deletions at the Station's head `list` ([`keeps`]): every stored
     /// copy whose custodian stopped being one, whose host was removed or
-    /// whose host has a newer `add_host` (a copy that doesn't read is kept).
-    /// Gives the slots deleted.
+    /// whose host has a newer `add_host`; bytes that don't read as their
+    /// slot's copy are judged by the slot. Gives the slots deleted.
     pub fn sync(&mut self, list: &Membership) -> Vec<Slot> {
         let gone: Vec<Slot> = self
             .slots
             .iter()
-            .filter(|(_, copy)| !keeps(copy, list))
+            .filter(|(slot, copy)| !keeps(slot, copy, list))
             .map(|(slot, _)| slot.clone())
             .collect();
         for slot in &gone {
@@ -77,15 +79,21 @@ impl ReferenceStore {
             answer: put_check(object, link_host, list, read.as_deref()),
             object: object.to_vec(),
             read,
+            head: list.head(),
         }
     }
 
-    /// The second half: the compare-and-swap. If the slot the put names
-    /// still holds exactly the bytes judged (or is still empty), writes a
-    /// `stored` put and gives the answer; otherwise gives the judgment back,
-    /// to be judged again ([`ReferenceStore::judge`]). A put that names no
+    /// The second half: the compare-and-swap, at the Station's head `list`
+    /// now. If that is the head the put was judged at, and the slot the put
+    /// names still holds exactly the bytes judged (or is still empty), writes
+    /// a `stored` put and gives the answer; otherwise gives the judgment
+    /// back, to be judged again ([`ReferenceStore::judge`]) at the head now,
+    /// after its deletions ([`ReferenceStore::sync`]). A put that names no
     /// slot of the link's host commits as it is.
-    pub fn commit(&mut self, judged: Judged) -> Result<PutAnswer, Box<Judged>> {
+    pub fn commit(&mut self, judged: Judged, list: &Membership) -> Result<PutAnswer, Box<Judged>> {
+        if list.head() != judged.head {
+            return Err(Box::new(judged));
+        }
         let Some(slot) = judged.answer.slot.clone() else {
             return Ok(judged.answer);
         };
@@ -106,7 +114,7 @@ impl ReferenceStore {
     pub fn put(&mut self, object: &[u8], link_host: &str, list: &Membership) -> PutAnswer {
         self.sync(list);
         let judged = self.judge(object, link_host, list);
-        self.commit(judged)
+        self.commit(judged, list)
             .expect("nothing moves between a judgment and its commit under &mut self")
     }
 
