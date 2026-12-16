@@ -1507,3 +1507,97 @@ fn a_rotation_is_sealed_to_the_custodians_of_its_list() {
     };
     assert!(refused(&rig.lists[&10], at_10));
 }
+
+/// `seal_rotation` fails closed: on a frozen list (a fork) it seals nothing
+/// until the list is reconciled, and with no custodian at the head it
+/// seals nothing rather than an empty rotation whose `.next` nobody holds.
+#[test]
+fn a_rotation_is_never_sealed_on_a_frozen_list_or_to_nobody() {
+    let rig = Rig::load();
+    let key = [0x42; 32];
+    let rotation = rotation_e2(&rig);
+    let list = &rig.lists[&7];
+    assert!(atem_client::custody::seal_rotation(list, &rotation, &key).is_ok());
+
+    // A sibling of C7 (another entry at seq 7, signed by dev-mac) carried
+    // to the list at 7: a fork, the list frozen at its committed head.
+    let sibling = {
+        let body = rig.lists[&6].draft(
+            "dev-mac",
+            LIST_NOW,
+            &Action::SetRoles {
+                device_id: "dev-phone".into(),
+                change: atem_client::membership::RolesChange::Native(
+                    [Role::Control, Role::View].into_iter().collect(),
+                ),
+            },
+        );
+        SignedObject::sign(&rig.book.provider, &KeyId::new("dev-mac/auth"), body).unwrap()
+    };
+    let frozen = list.evaluate_objects(&[sibling], &host_now(LIST_NOW)).next;
+    assert!(frozen.frozen().is_some());
+    assert_eq!(frozen.head(), list.head(), "frozen at its committed head");
+    let refused = atem_client::custody::seal_rotation(&frozen, &rotation, &key).unwrap_err();
+    assert!(refused.to_string().contains("frozen"), "{refused}");
+
+    // A list whose only manager is Ed25519 (dev-desk), with host-a paired:
+    // no custodian at its head.
+    let provider = &rig.book.provider;
+    let desk = Member {
+        device_id: "dev-desk".into(),
+        auth_key: rig.book.public("dev-desk/auth"),
+        kind: MemberKind::Native {
+            enc_key: rig.enc_pub("dev-desk"),
+            roles: [Role::Control, Role::Manage, Role::View]
+                .into_iter()
+                .collect(),
+        },
+    };
+    let genesis = atem_client::membership::sign_entry(
+        provider,
+        &KeyId::new("dev-desk/auth"),
+        atem_client::membership::draft_on(
+            "acct-test-1",
+            &Hash32([0; 32]),
+            1,
+            &Hash32([0; 32]),
+            "dev-desk",
+            LIST_NOW,
+            &Action::Genesis {
+                member: desk,
+                recovery_key: rig.book.public("recovery/sign"),
+            },
+        ),
+    )
+    .unwrap();
+    let mut no_custodian =
+        Membership::from_genesis("acct-test-1", &genesis.hash(), genesis).unwrap();
+    let add_host = atem_client::membership::sign_entry(
+        provider,
+        &KeyId::new("dev-desk/auth"),
+        no_custodian.draft(
+            "dev-desk",
+            LIST_NOW + 1,
+            &Action::AddHost {
+                host: atem_client::membership::HostRecord {
+                    host_id: "host-a".into(),
+                    host_trust_gen: 1,
+                    host_key: rig.book.public("host-a/host_key"),
+                },
+            },
+        ),
+    )
+    .unwrap();
+    let eval = no_custodian.evaluate_objects(&[add_host.object().clone()], &host_now(LIST_NOW));
+    assert_eq!(eval.stop, None);
+    no_custodian = eval.next;
+    assert!(custodians(&no_custodian).is_empty());
+    let at_its_head = Rotation {
+        genesis_hash: no_custodian.genesis_hash(),
+        signed_at_head: no_custodian.head(),
+        ..rotation
+    };
+    let refused =
+        atem_client::custody::seal_rotation(&no_custodian, &at_its_head, &key).unwrap_err();
+    assert!(refused.to_string().contains("no custodian"), "{refused}");
+}

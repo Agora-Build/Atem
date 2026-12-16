@@ -581,16 +581,27 @@ pub fn seal_body(
 
 /// One copy of a rotation per custodian at `list`'s head (the host's
 /// committed list), each sealed with a fresh ephemeral ([`seal_body`]), by
-/// device id. Refused (`Error::Malformed`) unless the rotation is the
-/// list's: its account and genesis, `signed_at_head` the list's head, and
-/// the host current there at the rotation's generation. A copy that every
-/// reader would refuse (`head_mismatch`, `not_a_custodian`, a generation
-/// not current) is never sealed. No custodian at the head: none.
+/// device id. It fails closed (`Error::Malformed`), sealing nothing:
+/// - on a frozen list: the host writes no new copies until its list is
+///   reconciled (e2e-encryption.md "The host's head");
+/// - unless the rotation is the list's: its account and genesis,
+///   `signed_at_head` the list's head, and the host current there at the
+///   rotation's generation (a copy every reader would refuse,
+///   `head_mismatch`, `not_a_custodian` or a generation not current, is
+///   never sealed);
+/// - with no custodian at the head: an unlocked host with no custodian
+///   writes nothing ("No custodian left"), so no `.next` is ever promoted
+///   that nobody holds.
 pub fn seal_rotation(
     list: &Membership,
     rotation: &Rotation,
     storage_key: &[u8; STORAGE_KEY_BYTES],
 ) -> Result<Vec<SealedCopy>> {
+    if list.frozen().is_some() {
+        return Err(Error::Malformed(
+            "the list is frozen: no new copies until it is reconciled",
+        ));
+    }
     if rotation.account_id != list.account_id() || rotation.genesis_hash != list.genesis_hash() {
         return Err(Error::Malformed("the rotation is another list's"));
     }
@@ -602,7 +613,11 @@ pub fn seal_rotation(
             "the host isn't current at the rotation's generation",
         ));
     }
-    custodians(list)
+    let custodians = custodians(list);
+    if custodians.is_empty() {
+        return Err(Error::Malformed("no custodian at the list's head"));
+    }
+    custodians
         .iter()
         .map(|custodian| seal_body(rotation, custodian, storage_key))
         .collect()

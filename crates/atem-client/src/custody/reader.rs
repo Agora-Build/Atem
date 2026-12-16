@@ -138,6 +138,13 @@ impl Floor {
     /// order the floor already kept stays (run after it, the other read would
     /// have been `conflict`). For a host with no floor yet, the read's floor
     /// is the floor. Gives whether it moved.
+    ///
+    /// Which read's key to keep: keep a read's [`Opened::storage_key`] as
+    /// the host's current key only if the floor kept afterwards equals that
+    /// read's floor (`kept == opened.floor`). `false` doesn't mean "keep":
+    /// it is the answer both for a re-read of the floor's own copy (whose
+    /// key is the one already kept) and for a lower read that finished late
+    /// (whose key is an older copy's, never the current one).
     pub fn raise(&mut self, read: &Floor) -> bool {
         if read.order() > self.order() {
             *self = read.clone();
@@ -304,6 +311,13 @@ impl CheckedCopy {
     /// (`key_check_mismatch` otherwise). On a copy whose signature verified,
     /// either means the host wrote a copy that doesn't open: the app reports
     /// it to the owner (never so for `unavailable`: see [`read_copy`]).
+    ///
+    /// `None` is only a seal that didn't open. When the app's key store
+    /// itself fails (the Secure Enclave or the Keystore errs, is locked, or
+    /// the key is gone), the app doesn't call `finish_open` at all: nothing
+    /// is decided, and it reads again later, as `read_copy`'s
+    /// `unavailable`. Passing `None` then would report the host for a bad
+    /// copy it never wrote.
     pub fn finish_open(&self, opened: Option<&[u8]>) -> CustodyResult<Opened> {
         let plaintext =
             opened.ok_or_else(|| Refusal::new(Code::OpenFailed, "the seal doesn't open"))?;
