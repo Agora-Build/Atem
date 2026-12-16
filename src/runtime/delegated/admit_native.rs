@@ -384,6 +384,14 @@ impl HostBridge {
             tx.commit()?;
             after
         };
+        // Debug builds: the runtime is killed here, the row's decision and
+        // its removal committed, nothing that follows the commit done (a
+        // stop's Esc or withdrawal, the task's bookkeeping).
+        #[cfg(not(test))]
+        crate::runtime::test_hooks::crash_point(
+            "crash_after_native_admission_commit",
+            "after a native mailbox object's admission commit, before what follows it",
+        );
         self.native_after(after, cx);
         Ok(true)
     }

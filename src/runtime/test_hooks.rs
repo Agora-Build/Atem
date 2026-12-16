@@ -182,7 +182,13 @@
 //!     record committed, before its followups (withdrawals, fences,
 //!     intents) and its acknowledgments;
 //!   - `crash_after_ack_handoff`: right after acknowledgments carrying a
-//!     result were handed to the link, before their sent marks are written.
+//!     result were handed to the link, before their sent marks are written;
+//!   - with `host.native_mail`, `crash_after_native_mailbox_commit`: right
+//!     after a native mailbox page's decisions and owed dones committed,
+//!     before its dones; and `crash_after_native_admission_commit`: right
+//!     after a native inbox row's admission and its removal committed,
+//!     before what follows the commit (a stop's Esc or withdrawal, the
+//!     task's bookkeeping).
 //!
 //!   While `<dir>/hold_crash` exists a crash point that fired waits before
 //!   the kill (the link's writer goes on), so a test can see what went out.
@@ -1260,9 +1266,10 @@ pub fn host_work_held() -> bool {
     false
 }
 
-/// Host senders' admission waits (`<pty faults>/hold_admission`): no inbox
-/// row is decided, no refusal reported and no status sealed while it
-/// exists, so a test sees the mailbox's own rows. Release builds: never.
+/// Host senders' and natives' admission waits (`<pty faults>/
+/// hold_admission`): no inbox row of either mailbox is decided, no refusal
+/// reported and no status sealed while it exists, so a test sees the
+/// mailboxes' own rows. Release builds: never.
 pub fn admission_held() -> bool {
     #[cfg(debug_assertions)]
     return imp::admission_held();
