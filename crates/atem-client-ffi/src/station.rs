@@ -51,8 +51,8 @@ use atem_client::control::{
     Accept, AckLedger, AckResult, ApplicationResult, CallRefused, ControlAck, ControlRecord,
     ControlSync, ControlSyncResult, EffectKind, EffectResult, EffectWhy, EntryRef, FeedEntry,
     FeedHead, Heads, LedgerAlert, LedgerTransition, LinkAssociation, MembershipFetch,
-    MembershipFetchResult, RefusalCode, RefusedCall, Report, ReportAnswer, ReportIntent,
-    SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost, ToStation,
+    MembershipFetchResult, RefusalCode, RefusedCall, RelayError, Report, ReportAnswer,
+    ReportIntent, SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost, ToStation,
     check_snapshot_consistency,
 };
 use atem_client::host_features::HostFeatures;
@@ -318,6 +318,11 @@ pub fn relay_decode_to_station(message: String) -> Result<RelayToStation> {
             ack: ControlAckInfo::of(&ack),
         },
         ToStation::MembershipFetch(fetch) => RelayToStation::MembershipFetch { after: fetch.after },
+        // Unlock custody's frames (#234) are exported with the rest of
+        // custody (plan row 5); until then the bindings read them as they
+        // read any other relay message, `wrong_message`, so no binding API
+        // changes before its SDK pin.
+        ToStation::CustodyPut(_) => return Err(RelayError::WrongMessage.into()),
     })
 }
 
@@ -326,7 +331,7 @@ pub fn relay_decode_to_station(message: String) -> Result<RelayToStation> {
 /// `parse_control_record`), `heads` or `membership_fetch_result`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_decode_to_host(message: String) -> Result<RelayToHost> {
-    Ok(to_host(ToHost::decode(message.as_bytes())?))
+    to_host(ToHost::decode(message.as_bytes())?)
 }
 
 /// `relay_decode_to_host` with the fields `accept` turns on: on a
@@ -356,14 +361,14 @@ pub fn relay_decode_to_host_with(
         head: m.head,
     };
     Ok(RelayToHostWithMailbox {
-        message: to_host(message),
+        message: to_host(message)?,
         mailbox: heads.mailbox.map(head),
         native_mailbox: heads.native_mailbox.map(head),
     })
 }
 
-fn to_host(message: ToHost) -> RelayToHost {
-    match message {
+fn to_host(message: ToHost) -> Result<RelayToHost> {
+    Ok(match message {
         ToHost::ControlSyncResult(page) => RelayToHost::ControlSyncResult {
             request_id: page.request_id,
             origin: page.origin,
@@ -406,7 +411,9 @@ fn to_host(message: ToHost) -> RelayToHost {
         ToHost::ControlAckRefused(code) => RelayToHost::ControlAckRefused {
             code: refusal_code(code),
         },
-    }
+        // As `relay_decode_to_station`: custody's answer is row 5's export.
+        ToHost::CustodyPutResult(_) => return Err(RelayError::WrongMessage.into()),
+    })
 }
 
 /// `control_sync{request_id, origin, feed_id?, after}` (host → Station).

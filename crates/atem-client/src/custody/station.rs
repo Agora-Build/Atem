@@ -321,18 +321,26 @@ pub fn keeps(copy: &[u8], list: &Membership) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::custody::custodians::Custodian;
     use crate::custody::object::{Rotation, seal_copy};
     use crate::encoding::{Hash32, b64u, b64u_decode};
     use crate::keys::enc_kid;
-    use crate::membership::Head;
+    use crate::membership::{Action, Head, Member, MemberKind, Role, draft_on, sign_entry};
     use crate::provider::{KeyId, KeyProvider};
     use crate::software::SoftwareKeys;
     use serde_json::Value;
 
-    fn copy() -> CustodyObject {
+    /// A copy for dev-mac of host-a's epoch 2, signed by a host key of 32 ×
+    /// 07 and sealed to an `enc_key` of 32 × 09 (the relay frames' tests
+    /// carry it too): one per process (its seal's ephemeral is fresh).
+    pub(crate) fn copy() -> CustodyObject {
+        static COPY: std::sync::OnceLock<CustodyObject> = std::sync::OnceLock::new();
+        COPY.get_or_init(sealed).clone()
+    }
+
+    fn sealed() -> CustodyObject {
         let mut keys = SoftwareKeys::new();
         keys.insert_ed25519(KeyId::new("host"), &[7; 32]);
         keys.insert_x25519(KeyId::new("enc"), &[9; 32]);
@@ -366,6 +374,40 @@ mod tests {
             &[0xee; 32],
         )
         .unwrap()
+    }
+
+    /// A list of one P-256 manager, dev-mac, whose `enc_key` is `copy`'s
+    /// custodian's (no host on it: the relay frames' tests judge a put for
+    /// another host on it).
+    pub(crate) fn list() -> Membership {
+        let mut keys = SoftwareKeys::new();
+        keys.insert_p256(KeyId::new("mac"), &[5; 32]).unwrap();
+        keys.insert_x25519(KeyId::new("enc"), &[9; 32]);
+        keys.insert_ed25519(KeyId::new("recovery"), &[6; 32]);
+        let member = Member {
+            device_id: "dev-mac".into(),
+            auth_key: keys.public_key(&KeyId::new("mac")).unwrap(),
+            kind: MemberKind::Native {
+                enc_key: keys.public_key(&KeyId::new("enc")).unwrap(),
+                roles: [Role::Control, Role::Manage, Role::View]
+                    .into_iter()
+                    .collect(),
+            },
+        };
+        let body = draft_on(
+            "acct-test-1",
+            &Hash32([0; 32]),
+            1,
+            &Hash32([0; 32]),
+            "dev-mac",
+            1_793_264_000_000,
+            &Action::Genesis {
+                member,
+                recovery_key: keys.public_key(&KeyId::new("recovery")).unwrap(),
+            },
+        );
+        let genesis = sign_entry(&keys, &KeyId::new("mac"), body).unwrap();
+        Membership::from_genesis("acct-test-1", &genesis.hash(), genesis).unwrap()
     }
 
     /// `copy` with its `field` (base64url) changed in its last byte.

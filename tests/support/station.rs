@@ -1722,7 +1722,9 @@ impl FakeStation {
                 Ok(ToStation::ControlSync(_)) => Some(RefusedCall::ControlSync),
                 Ok(ToStation::MembershipFetch(_)) => Some(RefusedCall::MembershipFetch),
                 Ok(ToStation::ControlAck(_)) => Some(RefusedCall::ControlAck),
-                Err(_) => None,
+                // Unlock custody's puts (#234): no slots here yet (plan
+                // row 7), so no answer.
+                Ok(ToStation::CustodyPut(_)) | Err(_) => None,
             };
             if let Some(refused) = refused {
                 self.out.send(link, refusal(refused).to_string());
@@ -1733,7 +1735,7 @@ impl FakeStation {
             Ok(ToStation::ControlSync(sync)) => Some(self.page(sync)),
             Ok(ToStation::MembershipFetch(fetch)) => Some(self.fetched(*fetch)),
             Ok(ToStation::ControlAck(ack)) => self.counted(link, ack),
-            Err(_) => None,
+            Ok(ToStation::CustodyPut(_)) | Err(_) => None,
         };
         if let Some(reply) = reply {
             self.out.send(link, reply.to_string());
