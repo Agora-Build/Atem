@@ -81,9 +81,11 @@ pub const MAX_ENTRIES: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefusalClass {
     /// The reader's device list is frozen (a fork, §R9.4): it verifies and
-    /// signs nothing, as every other verifier of the core refuses on a
-    /// frozen list. Exit 5, `cred_unavailable` ("Commands": a pinned list
-    /// that is held, frozen or faulted fails closed).
+    /// signs nothing, as the core's verifiers that admit or authorize refuse
+    /// on a frozen list (a custody copy's reader judges at the committed
+    /// head instead, `custody::reader`). Exit 5, `cred_unavailable`
+    /// ("Commands": a pinned list that is held, frozen or faulted fails
+    /// closed).
     ListFrozen,
     /// The parse (item 1 of "What a reader refuses"): exit 6.
     Malformed,

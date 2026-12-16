@@ -802,7 +802,8 @@ def parse_object(wire):
     keys = set(body)
     if not (BODY_KEYS - OPTIONAL) <= keys or not keys <= BODY_KEYS:
         raise Refused("malformed", "fields")
-    if body["type"] != "atem-custody" or body["v"] != 1:
+    # `v` an integer 1 (Python's `True == 1`: a boolean isn't one).
+    if body["type"] != "atem-custody" or not _u64_ok(body["v"], 1) or body["v"] != 1:
         raise Refused("malformed", "type or v")
     if not (isinstance(body["account_id"], str) and 1 <= len(body["account_id"].encode()) <= 128):
         raise Refused("malformed", "account_id")
@@ -922,7 +923,10 @@ def read_copy(state, reader, floor, wire, now_ms):
 def read_bridged(state, receiver, handing, floor, wire, key, now_ms):
     """The bridge (M6): a copy sealed to `handing`, with the key it handed
     over. Checked as a read, except the custodian named, and the key
-    against the host-signed key_check."""
+    against the host-signed key_check. `not_for_this_key` against the
+    handing manager's enc_key, as at a read's step 10, after both custodian
+    checks: Atem's reading of "as at a read" (atem_client::custody::bridge),
+    for Astation's agreement; no vector reaches it yet."""
     body, enc_key, ct = check_signed(state, wire)
     if body["custodian"]["device_id"] != handing:
         raise Refused("not_for_this_device")
@@ -930,6 +934,8 @@ def read_bridged(state, receiver, handing, floor, wire, key, now_ms):
         raise Refused("not_a_custodian", f"{handing}: {state.standing(handing)}")
     if state.standing(receiver) != "custodian":
         raise Refused("not_a_custodian", f"{receiver}: {state.standing(receiver)}")
+    if body["custodian"]["enc_kid"] != enc_kid(state.members[handing]["enc"]):
+        raise Refused("not_for_this_key")
     if sealed_hash(enc_key, ct).hex() != body["sealed_hash"]:
         raise Refused("bad_sealed")
     if body["created_at"] > now_ms + FUTURE_MS:

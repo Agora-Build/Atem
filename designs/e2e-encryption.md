@@ -1232,6 +1232,13 @@ So a clock set back doesn't reopen a window. A custodian clock once set far
 ahead keeps its mark ahead, so every unlock through it takes the stale-key
 path until real time catches up: a cost to availability only.
 
+A custodian whose device list is frozen (a fork, §R9.4) reads at its last
+committed head, as a custodian that is merely behind does: no check above
+refuses a frozen list (Atem's reading, for Astation's agreement; the core's
+verifiers that admit or authorize refuse on a frozen list). A read
+releases nothing to anyone; whether a custodian on a frozen list answers an
+unlock request is its request check's to decide.
+
 Then it raises its floor to the copy and checks the copy against its
 release log ("Old disk images: the time bound"). A custodian reads its copy of a
 host at each unlock request for that host, and never decides from a cached
@@ -1744,10 +1751,18 @@ owner's decisions of 2026-12-12):
   sealed part).
   - The receiving manager checks the object as at a read, except that
     `custodian` names the handing manager, which must be a custodian at
-    its head.
+    its head. As at a read's step 10, the object must be sealed to the
+    handing manager's `enc_key` (`not_for_this_key`, after the handing
+    manager's and the receiver's `not_a_custodian`: Atem's reading of "as
+    at a read", for Astation's agreement; built in the shared core,
+    `custody::check_bridge`).
   - It checks the key against the object's `key_check` (`key_check_mismatch`
     otherwise), takes the object's order as its floor, and answers
-    requests for that kid until a copy of its own replaces it.
+    requests for that kid until a copy of its own replaces it. That floor
+    names the handing manager's copy, so a copy of the receiver's own at the
+    same order (host and receiver may disagree for a while on a
+    kit-restored manager's standing) then reads `conflict`: harmless, the
+    same kid and key, which it answers from the bridged key.
   - The host accepts its grant as any custodian's: by its standing at the
     host's head, not by who sealed to it.
   - The handoff's format is Astation's.

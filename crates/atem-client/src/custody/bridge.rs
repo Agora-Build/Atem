@@ -15,11 +15,18 @@
 //! The order of the checks: a read's 2 to 7; `not_for_this_device` (the
 //! copy isn't sealed to the handing manager); `not_a_custodian` (the
 //! handing manager, then the receiver); `not_for_this_key` (not sealed to
-//! the handing manager's `enc_key`: Atem's reading of "as at a read", which
-//! `scripts/gen-custody-vectors.py` leaves out and no vector reaches);
+//! the handing manager's `enc_key`, as at a read's step 10: Atem's reading
+//! of "as at a read", for Astation's agreement; no vector reaches it yet);
 //! `bad_sealed`; `created_in_future`; `stale` against the receiver's floor
 //! (never `conflict`: at the same order the receiver's own copy has another
 //! body, its custodian); `key_check_mismatch`.
+//!
+//! The floor a bridge leaves names the handing manager's copy. If the
+//! receiver later reads a copy of its own at that same order (host and
+//! receiver may disagree for a while on a kit-restored manager's
+//! standing), that read is `conflict`: harmless, since it is the same kid
+//! and key, which the receiver answers from the bridged key until a copy of
+//! a higher order replaces it.
 use super::object::{CustodyObject, STORAGE_KEY_BYTES};
 use super::reader::{
     Floor, check_signed, require_custodian, require_its_key, require_not_below, require_not_future,
