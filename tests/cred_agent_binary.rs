@@ -291,3 +291,53 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
     // The agent still serves.
     assert_eq!(status_at(&socket).unwrap()["ok"], true);
 }
+
+/// Unlock custody over the real socket: the status says `"custody": 1`; a
+/// locked agent refuses a rotation with the locked code, and answers
+/// `custody_status` (an unverified profile: no list to read).
+#[test]
+fn the_real_agent_serves_custody_and_refuses_it_while_locked() {
+    use std::io::BufRead;
+    let dir = tempfile::Builder::new()
+        .prefix("atem-kb")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let (home, runtime) = (dir.path().join("home"), dir.path().join("run"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::set_permissions(
+        &runtime,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let _agent = agent_process(&home, &runtime);
+    let socket = support::profile::agent_sock(&runtime);
+    assert!(
+        within(5, || status_at(&socket).is_some()),
+        "the agent didn't start"
+    );
+    assert_eq!(status_at(&socket).unwrap()["reply"]["custody"], 1);
+    let stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut replies = std::io::BufReader::new(&stream);
+    let mut ask = |request: &str| -> serde_json::Value {
+        (&stream).write_all(request.as_bytes()).unwrap();
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let refused =
+        ask("{\"op\":\"custody_begin\",\"v\":2,\"created_at\":1,\"reason\":\"unlock\"}\n");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["code"], "cred_locked", "{refused}");
+    let refused = ask("{\"op\":\"custody_complete\",\"v\":2}\n");
+    assert_eq!(refused["code"], "cred_locked", "{refused}");
+    let status = ask("{\"op\":\"custody_status\",\"v\":2}\n");
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["reply"]["kind"], "custody_status");
+    assert_eq!(status["reply"]["unlocked"], false);
+    assert_eq!(status["reply"]["list"]["state"], "not_verified");
+    assert!(status["reply"].get("rotation").is_none(), "{status}");
+}
