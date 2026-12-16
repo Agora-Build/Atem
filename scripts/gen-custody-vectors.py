@@ -968,14 +968,18 @@ class Station:
 
     def put(self, state, link_host, wire):
         """A `custody_put` on the Station link of `link_host` (proved by its
-        route). Returns (outcome, the slot's object after)."""
+        route). Returns (outcome, the slot's object after). A put that
+        doesn't read names no slot, and one for another host names none of
+        the link's host: neither answers with a slot's object (Atem's
+        reading, atem_client::custody::station, for Astation's agreement;
+        no vector's slot is filled there)."""
         self.sync(state)
         slot = None
         try:
             body = parse_object(wire)[0]
-            slot = self.slots.get((body["host_id"], body["custodian"]["device_id"]))
             if body["host_id"] != link_host:
                 raise Refused("not_this_host")
+            slot = self.slots.get((body["host_id"], body["custodian"]["device_id"]))
             try:
                 body, enc_key, ct = check_signed(state, wire)
             except Refused as r:
@@ -1008,15 +1012,19 @@ def next_epoch(written, gen, verified_epochs=()):
     return max([e for (g, e, _, _) in written if g == gen] + list(verified_epochs) + [0]) + 1
 
 
-def host_judge(state, host, written, held_keys, rotation, outcome, stored):
+def host_judge(state, host, written, held_keys, rotation, outcome, stored, device=None):
     """The host's reading of a put's answer (I1, M2, round 3). `written`:
     its write log, {(gen, epoch, kid, sealed_hash)}; `held_keys`: the
     storage keys it holds, by kid (the current file's while unlocked, and
-    `.next`'s during a rotation); `rotation`: (gen, epoch, kid) of the put.
+    `.next`'s during a rotation); `rotation`: (gen, epoch, kid) of the put;
+    `device`: the custodian whose slot the put named.
     Only an object that verifies under the host's own newest add_host key
     moves anything, and only one that is provably its own moves the epoch:
     in the write log, or with the key_check of a key it holds. Kids are in
-    clear, so naming a held kid proves nothing."""
+    clear, so naming a held kid proves nothing. Done is for the put's own
+    custodian: this rotation's copy for another custodian moves nothing
+    (Atem's reading, atem_client::custody::answers, for Astation's
+    agreement; every vector's answer names the put's own custodian)."""
     def verified(wire):
         if wire is None:
             return None
@@ -1040,6 +1048,8 @@ def host_judge(state, host, written, held_keys, rotation, outcome, stored):
         if body is None:
             return {"action": "retry", "why": "the answer's object doesn't verify: nothing moves"}
         if order(body) == (gen, epoch) and body["storage_kid"] == kid and logged(body):
+            if device is not None and body["custodian"]["device_id"] != device:
+                return {"action": "retry", "why": "this rotation's copy for another custodian: nothing moves"}
             return {"action": "done"}
         if not (logged(body) or keyed(body)):
             if body["storage_kid"] in held_keys:
@@ -1567,7 +1577,8 @@ def build():
         log = logged(*written)
         verdict = host_judge(states[head], b["host_id"],
                              {(x["host_trust_gen"], x["epoch"], x["storage_kid"], x["sealed_hash"]) for x in log},
-                             dict(held), (b["host_trust_gen"], b["epoch"], b["storage_kid"]), outcome, stored)
+                             dict(held), (b["host_trust_gen"], b["epoch"], b["storage_kid"]), outcome, stored,
+                             b["custodian"]["device_id"])
         host_answers.append({
             "name": name, "note": note, "head": head, "station_before": list(before), "put": put,
             "answer": {"outcome": outcome, "stored": None if stored is None else name_of[id(stored)]},

@@ -1,7 +1,7 @@
 //! Unlock custody's formats, the one definition (e2e-encryption.md "Unlock
 //! custody (#234)", agreed with Astation, #120 7727695614; W = 7 days, owner
 //! decision 2026-12-14). The host builds a copy of its storage key for each
-//! custodian, the Station checks it (row 2), and the Mac and the phones read
+//! custodian, the Station checks it, and the Mac and the phones read
 //! it through the bindings, so no two of them can drift. Sans-I/O: no
 //! Station, no cred agent, no clock (a custodian's clock is its caller's,
 //! [`custodian_now`]).
@@ -30,18 +30,31 @@
 //!   clock ([`custodian_now`], the larger of the wall clock and a durable
 //!   high-water mark);
 //! - [`bridge`]: a manager handoff's copy and key, checked by the receiving
-//!   manager ([`check_bridge`]).
+//!   manager ([`check_bridge`]);
+//! - [`station`]: the Station's rule for a host's `custody_put`: the slot
+//!   it names ([`slot_of`]), its checks in the design's order and the order
+//!   against the slot's copy ([`put_check`]: `stored`, `unchanged`,
+//!   `custody_conflict`, `custody_superseded` or a refusal, with the slot's
+//!   object after the put), and which stored copies it keeps at a head
+//!   ([`keeps`]);
+//! - [`answers`]: the host's reading of the Station's answers through their
+//!   `stored` object ([`read_answer`]), with its write log ([`WriteLog`])
+//!   and the keys it holds ([`HeldKeys`]): `done`, the next epoch, the
+//!   alarm, or nothing moves.
 //!
 //! Every refusal is a [`Refusal`]: its [`Code`], the stable code the
 //! vectors use (`designs/protocol/fixtures/custody/custody-v1.json`,
 //! written by `scripts/gen-custody-vectors.py`), and the reason in words.
 //! The first check that fails decides.
 
+pub mod answers;
 pub mod bridge;
 pub mod custodians;
 pub mod object;
 pub mod reader;
+pub mod station;
 
+pub use answers::{Action, Alarm, HeldKeys, PutRef, Retry, WriteLog, Written, read_answer};
 pub use bridge::check_bridge;
 pub use custodians::{Custodian, Standing, custodian, custodians, standing};
 pub use object::{
@@ -51,6 +64,7 @@ pub use object::{
 #[cfg(feature = "test-vectors")]
 pub use object::{seal_body_with_ikm, seal_copy_with_ikm};
 pub use reader::{CheckedCopy, FUTURE_MS, Floor, Opened, check_copy, custodian_now, read_copy};
+pub use station::{Outcome, PutAnswer, Slot, keeps, put_check, slot_of};
 
 /// Why a copy is refused: the codes of a custodian's read (its checks 1 to
 /// 15, e2e-encryption.md "What a custodian checks when it reads a copy"),
@@ -98,9 +112,10 @@ pub enum Code {
     OpenFailed,
     /// 15. `key_check` isn't the opened (or handed) key's.
     KeyCheckMismatch,
-    /// The Station's put: `host_id` isn't the host the link proved (row 2).
+    /// The Station's put: `host_id` isn't the host the link proved.
     NotThisHost,
-    /// The Station's put: read step 3 at the Station's head (row 2).
+    /// The Station's put: a read's step 3 at the Station's head (signed
+    /// beyond it).
     HeadUnknown,
     /// Not a verdict on the copy: the reader's key provider failed (other
     /// than a seal that doesn't open), or its `enc_key` isn't the one its
