@@ -63,7 +63,7 @@ atem repl                               # Interactive REPL with AI command inter
 ```bash
 atem login                              # Log in with Agora Console (opens browser)
 atem logout                             # Log out from SSO
-atem status                             # Account, pairing, verification, credentials, Astation link and sessions (read-only)
+atem status                             # Account, pairing, verification, credentials, home Astation, Astation link and sessions (read-only)
 atem pair                               # Pair with Astation, then verify this device (shows the status when already paired)
 atem pair --save                        # Same, and keep credentials for offline use
 atem pair verify                        # Verify this device with the paired Astation (no re-pairing)
@@ -145,6 +145,49 @@ ignore case. Older clients/agents may report lowercase names. Reports are
 encrypted even when memory encryption is off and can remain in the picker
 after the sending command exits. You can also enter another Git remote in
 Astation's Credentials editor.
+
+#### Before the custody upgrade
+
+A coming release (unlock custody, #234) moves this device's storage key from
+its home Astation (the first one that verified it) to every manager in the
+device list with a P-256 key: its custodians. The first unlock after that
+upgrade still goes to the home, which must then be a custodian in the
+device list as this host committed it and, for that first unlock, the
+paired Astation. `atem status` checks this today on its `Home Astation:`
+line: the home, whether it is the paired Astation, the device list's `seq`
+it judged at, and the home's standing there. Before you upgrade:
+
+- `a custodian: it can unlock this host after the custody upgrade`: nothing
+  to do.
+- `no device list pinned: the unlock after the upgrade pins one`: nothing to
+  do. The first unlock after the upgrade asks the home, then verifies the
+  device again to pin a list (compare the safety code). `atem pair verify`
+  pins one now.
+- `…, the first time only as the paired Astation` or `…, but the home
+  answers it only as the paired Astation`: this host is paired with another
+  Astation, or with none. Pair with the home again before that unlock
+  (`atem unpair`, then `atem pair` with it), as `atem cred unlock` already
+  needs today.
+- `a manager with an Ed25519 key`, `not a manager`, `a service, not a
+  manager`, `removed`, `a cancelled recovery, never a member` or `not in the
+  list`, each with `its v2 grant would be refused; this host would need the
+  reset`: after the upgrade this host could not unlock. If the home was only
+  demoted, a managing device can give it `manage` again; otherwise stay on
+  your current release until you are ready to set the host up again (the
+  steps `atem status` prints for broken keys: move `~/.config/atem/cred`
+  aside, then `atem unpair` and `atem pair`).
+- `a recovery still pending, not yet a custodian`: check again once the
+  recovery takes effect (24 hours after this host first saw it).
+- `…this host froze on a device list before…`: the unlock after the upgrade
+  can't pin a list here; `atem pair verify` says what to do.
+- `…this host's id … is outside the device list's id rule…`: a host whose
+  name has non-ASCII characters can never pin a device list or join custody,
+  and setting it up again keeps the same id. No fix is offered yet; keep
+  this host on its current release until one is.
+- `unknown (…)`: the device list can't be judged now; do what the `Device
+  list:` line says, then check again.
+- `revoked this device…` or `no longer verifies this device…`: the keys
+  can't be unlocked today either; set the host up again.
 
 See [pairing, unlocking and project suggestions](docs/credentials.md) for the
 steps when Atem runs on another machine and for upgrade troubleshooting.
