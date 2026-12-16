@@ -189,13 +189,15 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // Signed bodies the host makes with its `host_key`: a host route
         // proof of either kind (the relay's, or a Station's challenge
         // through Astation's `:8080`), an envelope and a result between
-        // hosts (II.4.2, II.4.4) too.
+        // hosts (II.4.2, II.4.4) too, and a custody copy of its storage
+        // key (e2e-encryption.md "Unlock custody (#234)").
         SignLabel::PushHint
         | SignLabel::Seen
         | SignLabel::HostRoute
         | SignLabel::HostRouteProxy
         | SignLabel::Envelope
-        | SignLabel::Result => (SigningPurpose::HostSigning, body()),
+        | SignLabel::Result
+        | SignLabel::Custody => (SigningPurpose::HostSigning, body()),
         SignLabel::BrowserGrant => (SigningPurpose::BrowserGrant, body()),
         // A native member's sealed object for a host's native mailbox
         // (designs/offline-tasks.md §1.3): R9.6 rule 3's routine class, its
@@ -649,6 +651,9 @@ mod tests {
             // A host route proof of either kind: the host's own signing.
             (SignLabel::HostRoute, SigningPurpose::HostSigning),
             (SignLabel::HostRouteProxy, SigningPurpose::HostSigning),
+            // A custody copy of its storage key: the host's own signing
+            // (e2e-encryption.md "Unlock custody (#234)").
+            (SignLabel::Custody, SigningPurpose::HostSigning),
             // A control record whose body can't be read asks the owner.
             (SignLabel::HostWorkControl, SigningPurpose::ControlRecord),
         ] {

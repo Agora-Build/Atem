@@ -154,7 +154,8 @@ fn sequence_ok(items: &[&str], max: usize) -> Result<()> {
 }
 
 /// A sealed part beside the body like `sig`: a push hint's (§R9.9), an
-/// envelope's or a result's (delegated host-work II.4.2, II.4.4).
+/// envelope's or a result's (delegated host-work II.4.2, II.4.4), a custody
+/// copy's (e2e-encryption.md "Unlock custody (#234)").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedPart {
     pub enc: Vec<u8>,
@@ -231,7 +232,9 @@ impl SignedObject {
         // part. Whether a given hint must (an open one is sealed per
         // recipient, §R9.9) is the hint layer's rule: the shared vectors
         // refuse unsealed open hints for their times. A mailbox object always
-        // must, and `host_mail` refuses one without.
+        // must, and `host_mail` refuses one without; so must a custody copy
+        // (e2e-encryption.md "Unlock custody (#234)"), and `custody` refuses
+        // one without.
         if sealed.is_some()
             && !matches!(
                 label,
@@ -239,10 +242,11 @@ impl SignedObject {
                     | SignLabel::Envelope
                     | SignLabel::Result
                     | SignLabel::NativeEnvelope
+                    | SignLabel::Custody
             )
         {
             return Err(Error::Malformed(
-                "only a push hint or a mailbox object has enc and ct",
+                "only a push hint, a mailbox object or a custody copy has enc and ct",
             ));
         }
 
@@ -285,7 +289,8 @@ impl SignedObject {
         Ok(())
     }
 
-    /// Attaches a sealed part (a push hint's, an envelope's or a result's).
+    /// Attaches a sealed part (a push hint's, an envelope's, a result's or a
+    /// custody copy's).
     pub fn with_sealed(mut self, sealed: SealedPart) -> Self {
         self.sealed = Some(sealed);
         self
@@ -590,10 +595,17 @@ mod tests {
     }
 
     #[test]
-    fn only_push_hints_and_mailbox_objects_carry_enc_and_ct() {
+    fn only_push_hints_mailbox_objects_and_custody_copies_carry_enc_and_ct() {
         let with =
             |ty: &str| json!({"body": {"type": ty, "v": 1}, "sig": "AA", "enc": "AA", "ct": "AA"});
-        for ty in ["atem-push-hint", "atem-envelope", "atem-result"] {
+        for ty in [
+            "atem-push-hint",
+            "atem-envelope",
+            "atem-result",
+            "atem-native-envelope",
+            // A custody copy (e2e-encryption.md "Unlock custody (#234)").
+            "atem-custody",
+        ] {
             assert!(parse(&with(ty)).is_ok(), "{ty}");
         }
         for ty in [
