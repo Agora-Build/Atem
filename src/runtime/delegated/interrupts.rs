@@ -582,6 +582,9 @@ impl HostBridge {
                 Ok(())
             })();
             stored.map_err(crate::runtime::store_busy::store_busy("rollback task"))?;
+            // It may have taken a native's early stop: a held one gets its
+            // place on the next admission pass.
+            self.work.native_held_due = true;
             self.new_task_kept(record, a);
         }
         Ok(ResultBody::Work { work: answer })
@@ -728,7 +731,7 @@ impl HostBridge {
     /// Whether `target`'s session runs at its process generation with its
     /// launch project not read yet (after a restart, its worker record not
     /// read): a task to it can't be checked now, but will be.
-    fn project_unread(
+    pub(super) fn project_unread(
         &self,
         target: &wire::Target,
         sessions: &BTreeMap<SessionId, BrokerSession>,
@@ -765,7 +768,8 @@ impl HostBridge {
 
     /// `plan`'s durable stop intent ([`IntentReason::Stop`], when
     /// `plan.stop`: its attempt executes) and its rollback task, if any,
-    /// stored in `tx`: nothing without either. The one writer of a stop
+    /// stored in `tx` with a native's early stops kept for it taken first
+    /// (`take_native_stops`): nothing without either. The one writer of a stop
     /// intent, for a rollback (#265) and a native's plain mailbox
     /// `interrupt` of a turn not shown running yet.
     pub(super) fn store_stop(
@@ -785,7 +789,15 @@ impl HostBridge {
             store.write_intent(tx, &plan.task_id, &plan.attempt, IntentReason::Stop)?;
         }
         if let Some(record) = &plan.rollback {
-            store.enqueue(record)?;
+            // A native's early stops kept for the rollback task's id (a
+            // `cancel` of it put before the interrupt, or the interrupt
+            // retried after it): taken as any new task of theirs takes them
+            // (final review I1).
+            let mut record = record.clone();
+            if !self.take_native_stops(tx, &mut record)? {
+                anyhow::bail!("early stops kept for the rollback task can't be judged now");
+            }
+            store.enqueue(&record)?;
         }
         Ok(())
     }

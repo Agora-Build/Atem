@@ -609,6 +609,16 @@ fn waiting_native_objects_are_bounded_and_judged_again() {
         Decision::Pending
     );
     assert!(b.owed(&phone).is_empty());
+    // Waiting, it holds its native's starts as an inbox row does (final
+    // review M1: a re-judge may lag the list).
+    let undecided = |b: &Box| {
+        read_in(&b.store, NATIVE, &phone.identity())
+            .unwrap()
+            .undecided
+            .into_iter()
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(undecided(&b), ["dev-phone"]);
     let judged = rejudge_in(&b.store, NATIVE, &phone.identity(), &early).unwrap();
     assert!(judged.is_empty(), "the list didn't move");
     let judged = rejudge_in(&b.store, NATIVE, &phone.identity(), &phone.cx()).unwrap();
@@ -616,6 +626,7 @@ fn waiting_native_objects_are_bounded_and_judged_again() {
     assert_eq!(b.owed(&phone), [1]);
     assert_eq!(b.count("native_mailbox_pending"), 0);
     assert_eq!(b.count("native_mailbox_inbox"), 1);
+    assert_eq!(undecided(&b), ["dev-phone"], "now its inbox row");
 }
 
 /// §3.2, ruling R31: the inbox holds 32 per sending native and 128 in all;

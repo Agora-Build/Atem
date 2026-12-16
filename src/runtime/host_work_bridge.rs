@@ -456,6 +456,10 @@ pub(super) struct State {
     /// When held native rows were last decided (the session host's
     /// monotonic clock, ms).
     native_held_at: Option<u64>,
+    /// The mailbox whose `mailbox_sync` went last on the link: with both
+    /// waiting, the other goes first (`mail_outgoing`: rule 8's one live
+    /// sync per link, shared).
+    mail_sync_last: Option<crate::runtime::delegated::mailbox::MailboxKind>,
     /// The owed results (by task) whose sealing failed: their tries in a
     /// row so far and when the first failed (review N4). This store's.
     result_failures: HashMap<String, (u32, u64)>,
@@ -610,6 +614,7 @@ impl State {
             native_admit_failures: HashMap::new(),
             native_held_due: true,
             native_held_at: None,
+            mail_sync_last: None,
             result_failures: HashMap::new(),
             admit_due: true,
             results_due: true,

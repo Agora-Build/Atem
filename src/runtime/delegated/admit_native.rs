@@ -92,7 +92,9 @@
 //!   sender, until its object's expiry, at most 32 per sender
 //!   (a 33rd stays in the inbox, held). The task's admission takes them in
 //!   its own transaction, and so does a channel `work_enqueue` of that
-//!   `task_id` by the same native ([`HostBridge::store_enqueued_task`]):
+//!   `task_id` by the same native ([`HostBridge::store_enqueued_task`]),
+//!   and the storing of a rollback task of that id on either transport
+//!   (`store_stop`, [`HostBridge::take_native_stops`]; final review I1):
 //!   a `cancel` still in effect (its sender's standing at the head it
 //!   signed at, unexpired) cancels the task; an `interrupt` or a `complete`
 //!   finds a task just admitted neither running nor awaiting its result,
@@ -783,6 +785,17 @@ impl HostBridge {
                     anyhow::bail!("the interrupt reports can't be read");
                 }
                 self.keep_task_project(&task);
+                // Its rollback task's session's project not read yet (after a
+                // restart): it can't be checked now but will be, so the row
+                // waits, uncounted, as a task's does at step 5, never
+                // settled for it before the stop's own expiry; settled, it
+                // would lose the stop's Esc too (final review M3).
+                if rollback.is_some()
+                    && self.project_unread(&task.task.target, cx.sessions)
+                    && (at.anchored || row.expires_at > at.now_d)
+                {
+                    return Ok(Decision::Waits);
+                }
                 let host = self.work_host();
                 match self.interrupt_plan(&a, &host, task, rollback.as_ref(), at.wall, cx) {
                     Ok(Interrupt::NotRunning(_)) => Decision::Nothing,
@@ -993,62 +1006,85 @@ impl HostBridge {
         settled.is_ok()
     }
 
-    /// A channel `work_enqueue`'s new task `record` of `a` stored, its
-    /// checks passed ([`HostBridge::store_new_task`]'s), with, for a
-    /// native's delegated task while the native mailbox runs, the early
-    /// stops that native's mailbox kept for it taken first in the same
-    /// transaction (designs/offline-tasks.md §3.5; Atem's reading, agreed
-    /// with Astation, #120 7689760742, item 7): a `cancel` still in effect
-    /// cancels it (`cancelled before submission`), the others change
-    /// nothing. `busy` when such stops are kept but the committed list
-    /// can't be read to judge them.
-    pub(super) fn store_enqueued_task(
-        &mut self,
+    /// The early stops a native's mailbox kept for its new delegated task
+    /// `record`, taken in `tx` before the task is stored
+    /// (designs/offline-tasks.md §3.5; §6.2: early stops make a stop placed
+    /// before its task still apply): a `cancel` still in effect (its
+    /// sender's standing at the head it was signed at, unexpired) cancels
+    /// it (`cancelled before submission`); an `interrupt` or a `complete`
+    /// finds a task just stored neither running nor awaiting its result, so
+    /// it changes nothing. For every new task a native's own may be: a
+    /// channel `work_enqueue` ([`HostBridge::store_enqueued_task`]) and a
+    /// rollback task an `interrupt` with `rollback` queues, on either
+    /// transport (`store_stop`; final review I1). A task's admission from
+    /// the mailbox takes them itself (`native_write`). Nothing for another
+    /// task, or while the native mailbox doesn't run. `false` when stops
+    /// are kept but there is no committed list to judge them: nothing
+    /// taken, the caller stores nothing now.
+    pub(super) fn take_native_stops(
+        &self,
+        tx: &Transaction,
         record: &mut WorkRecord,
-        a: &Sender,
-    ) -> Result<(), HostWorkError> {
-        let device = match record.delegated.as_ref().map(|adm| &adm.sender) {
-            Some(DelegatedSender::Native { device_id }) => Some(device_id.clone()),
-            _ => None,
+    ) -> anyhow::Result<bool> {
+        let Some(DelegatedSender::Native { device_id }) =
+            record.delegated.as_ref().map(|adm| &adm.sender)
+        else {
+            return Ok(true);
         };
-        let Some(device) = device.filter(|_| self.mailbox_runs(MailboxKind::Native)) else {
-            return self.store_new_task(record, a);
+        let device = device_id.clone();
+        if !self.mailbox_runs(MailboxKind::Native) || !inbox::stops_made(tx)? {
+            return Ok(true);
+        }
+        let Some(list) = self.send_list() else {
+            let kept: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_stops WHERE device_id=?1 AND task_id=?2)",
+                [&device, &record.task.task_id],
+                |r| r.get(0),
+            )?;
+            return Ok(!kept);
         };
-        let list = self.send_list();
         let now_d = self.start_view().now_d_ms;
         let anchored = self
             .work
             .clock
             .as_ref()
             .is_some_and(crate::runtime::host_clock::HostClock::anchored);
-        let store = self.work.store.as_ref().ok_or("busy")?;
-        let made = inbox::stops_made(&store.db)
-            .map_err(crate::runtime::store_busy::store_busy("native stops"))?;
-        if !made {
+        take_early_stops(tx, record, &device, &list, now_d, anchored)?;
+        Ok(true)
+    }
+
+    /// A channel `work_enqueue`'s new task `record` of `a` stored, its
+    /// checks passed ([`HostBridge::store_new_task`]'s), with, for a
+    /// native's delegated task while the native mailbox runs, the early
+    /// stops that native's mailbox kept for it taken first in the same
+    /// transaction ([`HostBridge::take_native_stops`]; Atem's reading,
+    /// agreed with Astation, #120 7689760742, item 7). `busy` when such
+    /// stops are kept but the committed list can't be read to judge them.
+    pub(super) fn store_enqueued_task(
+        &mut self,
+        record: &mut WorkRecord,
+        a: &Sender,
+    ) -> Result<(), HostWorkError> {
+        let native = matches!(
+            record.delegated.as_ref().map(|adm| &adm.sender),
+            Some(DelegatedSender::Native { .. })
+        );
+        if !native || !self.mailbox_runs(MailboxKind::Native) {
             return self.store_new_task(record, a);
         }
-        let stored = (|| -> anyhow::Result<Result<(), HostWorkError>> {
+        let store = self.work.store.as_ref().ok_or("busy")?;
+        let stored = (|| -> anyhow::Result<bool> {
             let tx = store.immediate()?;
-            let Some(list) = list.as_deref() else {
-                // Stops kept, none judged: nothing stored now.
-                let kept: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM native_stops WHERE device_id=?1 AND task_id=?2)",
-                    [&device, &record.task.task_id],
-                    |r| r.get(0),
-                )?;
-                if kept {
-                    return Ok(Err("busy".into()));
-                }
-                store.enqueue(record)?;
-                tx.commit()?;
-                return Ok(Ok(()));
-            };
-            take_early_stops(&tx, record, &device, list, now_d, anchored)?;
+            if !self.take_native_stops(&tx, record)? {
+                return Ok(false);
+            }
             store.enqueue(record)?;
             tx.commit()?;
-            Ok(Ok(()))
+            Ok(true)
         })();
-        stored.map_err(crate::runtime::store_busy::store_busy("enqueue"))??;
+        if !stored.map_err(crate::runtime::store_busy::store_busy("enqueue"))? {
+            return Err("busy".into());
+        }
         // A task a held stop may name, and places its stops freed.
         self.work.native_held_due = true;
         self.new_task_kept(record, a);

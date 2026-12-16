@@ -23,7 +23,7 @@
 //! nothing and owes nothing on this link. With a mailbox's feature off
 //! nothing of it runs: no table is made, no call goes.
 use super::*;
-use crate::runtime::delegated::mailbox::{MailboxClient, MailboxKind, PageCheck};
+use crate::runtime::delegated::mailbox::{MAX_LIVE_DONES, MailboxClient, MailboxKind, PageCheck};
 use crate::runtime::delegated::mailbox_store::{self, Commit, Judge};
 use crate::runtime::delegated::native_mail_store::{self, NativeCx};
 use crate::runtime::delegated::station::{Call, MailTo, NativeKnown, Station};
@@ -835,16 +835,39 @@ impl HostBridge {
 
     /// The mailbox calls to hand the link now, both mailboxes' syncs and
     /// dones, then this host's puts.
+    ///
+    /// **Rule 8's limits are the link's**, whichever way a Station counts
+    /// them (Atem's reading, for Astation's agreement; host-work-v1 §11.5,
+    /// "The native mailbox on the receiving host"): one `mailbox_sync` live
+    /// per link generation and at most [`MAX_LIVE_DONES`] dones, shared by
+    /// the host's two mailboxes. A mailbox's sync waits, unsent, while the
+    /// other's is live; when both wait, the one that didn't send the last
+    /// goes first, so neither starves. With both running each keeps at most
+    /// half the dones live.
     pub(crate) fn mail_outgoing(&mut self) -> Vec<Call> {
         let mut calls: Vec<Call> = Vec::new();
-        for kind in KINDS {
-            if !self.mailbox_runs(kind) {
-                continue;
+        let running: Vec<MailboxKind> = KINDS
+            .into_iter()
+            .filter(|&kind| self.mailbox_runs(kind))
+            .collect();
+        let max_dones = MAX_LIVE_DONES / running.len().max(1);
+        let Some(station) = self.station.as_mut() else {
+            return Vec::new();
+        };
+        let mut sync_live = running.iter().any(|&kind| station.client(kind).live_sync());
+        // The one that didn't send the last sync first.
+        let mut order = running.clone();
+        if let Some(last) = self.work.mail_sync_last {
+            order.sort_by_key(|&kind| kind == last);
+        }
+        for kind in order {
+            let out = station
+                .client_mut(kind)
+                .take_outgoing_with(!sync_live, max_dones);
+            if !out.sync.is_empty() {
+                sync_live = true;
+                self.work.mail_sync_last = Some(kind);
             }
-            let Some(station) = self.station.as_mut() else {
-                return Vec::new();
-            };
-            let out = station.client_mut(kind).take_outgoing();
             calls.extend(out.sync.into_iter().map(Call::MailboxSync));
             calls.extend(out.dones.into_iter().map(Call::MailboxDone));
         }

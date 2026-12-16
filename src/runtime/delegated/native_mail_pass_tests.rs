@@ -476,10 +476,13 @@ fn an_identity_change_retires_the_native_mailbox_calls() {
 
 /// Both mailboxes on one link (designs/offline-tasks.md §3.2): each its
 /// own sync (its own mailbox and id), cursor and dones, its pages routed
-/// to it; neither blocks the other: a native page the host never asked
-/// for, or a native reset, closes the native mailbox's part only, while
-/// host senders' gate stays open and their sync goes on. A refusal (which
-/// names neither) is taken by both.
+/// to it, within the link's rule 8 budget, which the two share (Atem's
+/// reading, for Astation's agreement): one `mailbox_sync` live at a time,
+/// the mailbox that didn't send the last going first, so the two alternate
+/// and neither starves. Neither blocks the other otherwise: a native page
+/// the host never asked for, or a native reset, closes the native
+/// mailbox's part only, while host senders' gate stays open and their
+/// sync goes on. A refusal that answers no live call is taken by both.
 #[test]
 fn both_mailboxes_run_apart_on_one_link() {
     local_test(async |root| {
@@ -489,24 +492,36 @@ fn both_mailboxes_run_apart_on_one_link() {
         nm_heads(&mut rig, Some((MB_MAILBOX, 2)), Some((NM_MAILBOX, 2)));
         let out = mb_out(&mut rig);
         let (host_syncs, _) = nm_out_of(&out, MB_MAILBOX);
+        assert_eq!(host_syncs.len(), 1);
+        assert!(
+            nm_out_of(&out, NM_MAILBOX).0.is_empty(),
+            "the native sync waits its turn"
+        );
+        assert!(mb_out(&mut rig).0.is_empty(), "one sync live on the link");
+        // Host senders' page: the native mailbox's sync goes next, host
+        // senders' own next one waiting.
+        mb_receive(&mut rig, &mb_page(&host_syncs[0], 2, &[json!("junk")]));
+        let out = mb_out(&mut rig);
+        let (host_syncs, host_dones) = nm_out_of(&out, MB_MAILBOX);
         let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX);
-        assert_eq!((host_syncs.len(), native_syncs.len()), (1, 1));
-        assert_ne!(host_syncs[0].request_id, native_syncs[0].request_id);
+        assert_eq!((host_syncs.len(), native_syncs.len()), (0, 1));
+        assert_eq!(nm_positions(&host_dones), [1]);
+        let first_native = native_syncs[0].clone();
         // Each page to its own client and tables.
         let cancel = nm_cancel(&rig, &host);
-        mb_receive(&mut rig, &mb_page(&native_syncs[0], 2, &[cancel]));
-        mb_receive(&mut rig, &mb_page(&host_syncs[0], 2, &[json!("junk")]));
+        mb_receive(&mut rig, &mb_page(&first_native, 2, &[cancel]));
         assert_eq!(nm_store(&rig).cursor, Some((NM_MAILBOX.into(), 1)));
         assert_eq!(nm_store(&rig).inbox, 1);
         assert_eq!(mb_store(&rig).cursor, Some((MB_MAILBOX.into(), 1)));
         assert_eq!(mb_store(&rig).inbox, 0);
+        // Host senders' turn now.
         let out = mb_out(&mut rig);
-        let (host_syncs, host_dones) = nm_out_of(&out, MB_MAILBOX);
+        let (host_syncs, _) = nm_out_of(&out, MB_MAILBOX);
         let (native_syncs, native_dones) = nm_out_of(&out, NM_MAILBOX);
-        assert_eq!(nm_positions(&host_dones), [1]);
+        assert_eq!((host_syncs.len(), native_syncs.len()), (1, 0));
         assert_eq!(nm_positions(&native_dones), [1]);
         // A native page never asked for: the native part only.
-        let mut stranger = native_syncs[0].clone();
+        let mut stranger = first_native.clone();
         stranger.request_id = "b06daa5d-9f48-4512-8a98-c6d98b159d8e".into();
         mb_receive(&mut rig, &mb_page(&stranger, 2, &[]));
         assert!(nm_closed(&rig));
@@ -519,7 +534,7 @@ fn both_mailboxes_run_apart_on_one_link() {
         assert_eq!(mb_store(&rig).cursor, Some((MB_MAILBOX.into(), 2)));
         assert_eq!(mb_store(&rig).owed, [1, 2]);
         assert!(mb_gate(&rig));
-        // A refusal names neither: both take it.
+        // A refusal answering no live sync: both take it.
         let refused = atem_client::host_mail::mailbox::MailboxCallRefused {
             call: atem_client::host_mail::mailbox::MailboxRefusedCall::Sync,
             code: atem_client::control::RefusalCode::Forbidden,
@@ -539,14 +554,72 @@ fn both_mailboxes_run_apart_on_one_link() {
             status.contains("; the native mailbox not checked (Station refused mailbox access"),
             "{status}"
         );
-        // Past the backoff, each asks its own again (a page asked after the
-        // refusal reopens each part).
+        // Past the backoff each asks again, one at a time: the native
+        // mailbox first (host senders' went last), then host senders'.
         mb_tick(&mut rig, &mut host, 31_000);
         nm_heads(&mut rig, Some((MB_MAILBOX, 2)), Some((NM_MAILBOX_2, 0)));
         let out = mb_out(&mut rig);
+        assert_eq!(nm_out_of(&out, MB_MAILBOX).0.len(), 0);
+        let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX_2);
+        assert_eq!(native_syncs.len(), 1);
+        mb_receive(&mut rig, &mb_page(&native_syncs[0], 0, &[]));
+        let out = mb_out(&mut rig);
         assert_eq!(nm_out_of(&out, MB_MAILBOX).0.len(), 1);
-        assert_eq!(nm_out_of(&out, NM_MAILBOX_2).0.len(), 1);
         assert!(native_dones.iter().all(|d| d.mailbox_id == NM_MAILBOX));
+    });
+}
+
+/// Rule 8's link budget shared (Atem's reading, for Astation's agreement):
+/// a sync waiting for its turn isn't unanswered (its 35 s count from its
+/// hand-off: host senders' live one times out, the native mailbox's
+/// waiting one doesn't, and goes next); with both behind, their syncs
+/// alternate, one live at a time; while both owe dones, each keeps at most
+/// half of the link's 8 live.
+#[test]
+fn both_mailboxes_share_the_links_dones_and_its_sync() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = nm_both(&mut rig, root, &os);
+        nm_heads(&mut rig, Some((MB_MAILBOX, 6)), Some((NM_MAILBOX, 6)));
+        let (syncs, _) = mb_out(&mut rig);
+        assert_eq!(syncs.len(), 1);
+        assert_eq!(syncs[0].mailbox_id, MB_MAILBOX);
+        mb_tick(&mut rig, &mut host, 36_000);
+        let timeouts = |rig: &LocalRig, native: bool| {
+            let station = rig.bridge.station.as_ref().unwrap();
+            let client = if native {
+                &station.native
+            } else {
+                &station.mailbox
+            };
+            client.dump()["timeouts"].as_u64().unwrap()
+        };
+        assert_eq!((timeouts(&rig, false), timeouts(&rig, true)), (1, 0));
+        // Then each reads its six objects, a page at a time, alternating.
+        let mut asked = Vec::new();
+        for _ in 0..40 {
+            let (syncs, _) = mb_out(&mut rig);
+            assert!(syncs.len() <= 1, "one sync live on the link");
+            let Some(sync) = syncs.first() else {
+                break;
+            };
+            asked.push(sync.mailbox_id.clone());
+            let junk = json!(format!("junk {}", sync.after));
+            mb_receive(&mut rig, &mb_page(sync, 6, &[junk]));
+        }
+        assert_eq!(asked.len(), 12, "{asked:?}");
+        assert_eq!(asked[0], NM_MAILBOX, "the native mailbox's turn first");
+        assert!(
+            asked.windows(2).all(|w| w[0] != w[1]),
+            "alternating: {asked:?}"
+        );
+        assert_eq!(mb_store(&rig).owed.len(), 6);
+        assert_eq!(nm_store(&rig).owed.len(), 6);
+        mb_out(&mut rig);
+        let station = rig.bridge.station.as_ref().unwrap();
+        assert_eq!(station.mailbox.dump()["dones"].as_array().unwrap().len(), 4);
+        assert_eq!(station.native.dump()["dones"].as_array().unwrap().len(), 4);
     });
 }
 
@@ -681,9 +754,11 @@ fn a_new_identity_retires_the_native_mailbox_with_the_store() {
 /// A refusal on a link carrying both mailboxes holds only the client(s)
 /// whose call of its kind is live (review I1): the native mailbox's done
 /// refused while host senders' have none live holds the native dones only,
-/// host senders' go on; the native mailbox's sync refused while host
-/// senders' have none live closes the native part only, host senders' gate
-/// stays open and their sync goes on; with both syncs live, both take it.
+/// host senders' go on; the native mailbox's sync refused closes the
+/// native part only, host senders' gate stays open and their sync goes on.
+/// One sync is live on the link at a time (rule 8's budget, shared), so a
+/// sync refusal always answers one mailbox: host senders' refused while
+/// the native mailbox's sync waits its turn is theirs alone.
 #[test]
 fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
     use atem_client::host_mail::mailbox::{MailboxCallRefused, MailboxRefusedCall};
@@ -701,14 +776,13 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = nm_both(&mut rig, root, &os);
         nm_heads(&mut rig, Some((MB_MAILBOX, 1)), Some((NM_MAILBOX, 1)));
-        let out = mb_out(&mut rig);
-        let (host_syncs, _) = nm_out_of(&out, MB_MAILBOX);
-        let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX);
-        mb_receive(&mut rig, &mb_page(&native_syncs[0], 1, &[json!("junk")]));
+        let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
         mb_receive(&mut rig, &mb_page(&host_syncs[0], 1, &[json!("junk")]));
         let out = mb_out(&mut rig);
         let (_, host_dones) = nm_out_of(&out, MB_MAILBOX);
-        let (_, native_dones) = nm_out_of(&out, NM_MAILBOX);
+        let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX);
+        mb_receive(&mut rig, &mb_page(&native_syncs[0], 1, &[json!("junk")]));
+        let (_, native_dones) = nm_out_of(&mb_out(&mut rig), NM_MAILBOX);
         assert_eq!((host_dones.len(), native_dones.len()), (1, 1));
         // Host senders' done answered: only the native done is live.
         mb_receive(&mut rig, &nm_done_answer(&host_dones[0]));
@@ -749,37 +823,41 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
             nm_out_of(&out, NM_MAILBOX).0.is_empty(),
             "the native backoff"
         );
-        // Past the backoff, both syncs live: a refusal holds both. Host
-        // senders' gate is closed already (its head ahead of its cursor),
-        // so what shows the refusal reached them is their own count and
-        // closed text (re-review of row 5, Minor 1).
+        // Past the native backoff, its sync waits while host senders' is
+        // live; a sync refusal now is host senders' alone (their count and
+        // closed text: re-review of row 5, Minor 1), and the native sync
+        // goes once theirs is retired.
         mb_tick(&mut rig, &mut host, 31_000);
         nm_heads(&mut rig, Some((MB_MAILBOX, 3)), Some((NM_MAILBOX, 2)));
         let out = mb_out(&mut rig);
-        assert_eq!(nm_out_of(&out, NM_MAILBOX).0.len(), 1);
-        let host_client = |rig: &LocalRig| {
-            let station = rig.bridge.station.as_ref().unwrap();
-            (
-                station.mailbox.dump()["refusals"].as_u64().unwrap(),
-                station.mailbox.closed(),
-            )
-        };
-        let (refusals, closed) = host_client(&rig);
-        assert_ne!(
-            closed.as_deref(),
-            Some("Station refused mailbox access (forbidden); retrying")
+        assert!(
+            nm_out_of(&out, NM_MAILBOX).0.is_empty(),
+            "it waits its turn"
         );
+        let client = |rig: &LocalRig, native: bool| {
+            let station = rig.bridge.station.as_ref().unwrap();
+            let client = if native {
+                &station.native
+            } else {
+                &station.mailbox
+            };
+            (client.dump()["refusals"].as_u64().unwrap(), client.closed())
+        };
+        let (host_refusals, _) = client(&rig, false);
+        let (native_refusals, _) = client(&rig, true);
         mb_receive(&mut rig, &refusal(MailboxRefusedCall::Sync));
-        assert!(nm_closed(&rig));
         assert_eq!(
-            host_client(&rig),
+            client(&rig, false),
             (
-                refusals + 1,
+                host_refusals + 1,
                 Some("Station refused mailbox access (forbidden); retrying".into())
             ),
-            "both take it"
+            "host senders' sync refused"
         );
+        assert_eq!(client(&rig, true).0, native_refusals, "not the native's");
         assert!(!mb_gate(&rig));
+        let out = mb_out(&mut rig);
+        assert_eq!(nm_out_of(&out, NM_MAILBOX).0.len(), 1, "its turn now");
     });
 }
 

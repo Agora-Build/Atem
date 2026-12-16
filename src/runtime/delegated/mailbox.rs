@@ -80,8 +80,10 @@
 //!
 //! **The native mailbox** (designs/offline-tasks.md §3.2, `host.native_mail`):
 //! a second client on the same Station link ([`MailboxClient::native`]),
-//! with its own live sync, cursor, dones, resets, pacing, rewinds and
-//! refusals, every rule above as is. It reads the mailbox
+//! with its own sync, cursor, dones, resets, pacing, rewinds and refusals,
+//! every rule above as is, within rule 8's link budget, which the two
+//! share (the bridge's `mail_outgoing`, [`MailboxClient::take_outgoing_with`]:
+//! one sync live on the link, 4 dones each while both run). It reads the mailbox
 //! `heads.native_mailbox` announces, and its store is the native mailbox's
 //! tables (`mailbox_store`, [`MailboxKind::Native`]). Its gate part and its
 //! inbox's senders (natives' `device_id`s) are the gate's inputs for natives
@@ -133,7 +135,8 @@ pub struct Observed {
     /// them then): the rewind is due once `D` passes it, whatever the room.
     pub skip_expires: Option<u64>,
     /// The senders of those rows (host senders' `host_id`s; in the native
-    /// mailbox, natives' `device_id`s): each row holds its own sender's
+    /// mailbox, natives' `device_id`s, the claimed devices of its waiting
+    /// objects too, final review M1): each row holds its own sender's
     /// task starts only, never the gate's mailbox part (final readings item
     /// 6's proviso, #120 comment 7028723996; ruling R47 for a stop
     /// admission holds for room; designs/offline-tasks.md §3.7).
@@ -326,8 +329,8 @@ impl MailboxClient {
         }
     }
 
-    /// Which of the host's two mailboxes this client reads.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Which of the host's two mailboxes this client reads (tests).
+    #[cfg(test)]
     pub fn kind(&self) -> MailboxKind {
         if self.native {
             MailboxKind::Native
@@ -358,6 +361,12 @@ impl MailboxClient {
     /// the link may answer it.
     pub fn live_sync(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|ask| ask.sent)
+    }
+
+    /// Whether this client has a sync asked and not yet handed to the link
+    /// (waiting for the link's one live sync, `mail_outgoing`).
+    pub fn sync_waits(&self) -> bool {
+        self.in_flight.as_ref().is_some_and(|ask| !ask.sent)
     }
 
     /// Whether a done of this client is live on the link: a
@@ -446,7 +455,9 @@ impl MailboxClient {
     /// `heads` past its backoff asks then).
     pub fn tick(&mut self, now: u64) {
         self.now = now;
+        // A sync waiting for its turn on the link (unsent) isn't unanswered.
         if let Some(ask) = &self.in_flight
+            && ask.sent
             && now >= ask.sent_at.saturating_add(SYNC_TIMEOUT_MS)
         {
             self.timeouts += 1;
@@ -712,10 +723,23 @@ impl MailboxClient {
     /// and a done for each owed position not live (at most
     /// [`MAX_LIVE_DONES`] live), only in the mailbox this link generation's
     /// `heads` announced and the store has read (never to one being reset).
+    /// (Tests: the bridge shares the link's budget, `take_outgoing_with`.)
+    #[cfg(test)]
     pub fn take_outgoing(&mut self) -> Outgoing {
+        self.take_outgoing_with(true, MAX_LIVE_DONES)
+    }
+
+    /// [`MailboxClient::take_outgoing`] within a share of the link's rule 8
+    /// budget, which the host's two mailboxes share (the Station link,
+    /// `mail_outgoing`): its sync only when `sync_ok` (none of the other
+    /// mailbox is live: it waits, unsent, and its 35 s count from its
+    /// hand-off), at most `max_dones` dones live.
+    pub fn take_outgoing_with(&mut self, sync_ok: bool, max_dones: usize) -> Outgoing {
         let mut out = Outgoing::default();
-        if let Some(ask) = self.in_flight.as_mut().filter(|ask| !ask.sent) {
+        let now = self.now;
+        if let Some(ask) = self.in_flight.as_mut().filter(|ask| sync_ok && !ask.sent) {
             ask.sent = true;
+            ask.sent_at = now;
             out.sync.push(ask.call.clone());
         }
         if self.link_gen.is_none()
@@ -737,7 +761,7 @@ impl MailboxClient {
             return out;
         };
         for &position in &observed.owed {
-            if self.dones.len() >= MAX_LIVE_DONES {
+            if self.dones.len() >= max_dones.min(MAX_LIVE_DONES) {
                 break;
             }
             if self
@@ -924,6 +948,7 @@ impl MailboxClient {
             "undecided": self.observed.as_ref().map(|o| o.undecided.iter().collect::<Vec<_>>()),
             "holding": self.holding(),
             "in_flight": self.in_flight.as_ref().map(|a| json!({"request_id": a.call.request_id, "after": a.call.after})),
+            "sync_waits": self.sync_waits(),
             "open": self.open(),
             "closed": self.closed(),
             "reset": self.reset,

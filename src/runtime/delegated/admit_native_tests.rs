@@ -1791,11 +1791,13 @@ fn an_interrupt_and_complete_are_one_across_transports() {
 }
 
 /// Review M1: a fault while the rollback part is checked is no verdict. A
-/// store read that fails (the unresolved outcomes can't be counted), then
-/// the task's session whose launch project isn't read yet (as after a
-/// restart): the row stays, a failing row counted (settled only after 8
-/// tries and a minute), nothing written and no Esc. Once the fault clears,
-/// the stop and its rollback go.
+/// store read that fails (the unresolved outcomes can't be counted): the
+/// row stays, a failing row counted (settled only after 8 tries and a
+/// minute), nothing written and no Esc. The task's session whose launch
+/// project isn't read yet (as after a restart; final review M3): the row
+/// waits uncounted, as a task's does at step 5, so it is never settled for
+/// it (which would lose the stop's Esc too). Once each clears, the stop and
+/// its rollback go.
 #[test]
 fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
     local_test(async |root| {
@@ -1818,7 +1820,7 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
                 .execute_batch(sql)
                 .unwrap()
         };
-        let waits = |rig: &LocalRig, row: &AnRow, rb: &str, tries: u32| {
+        let waits = |rig: &LocalRig, row: &AnRow, rb: &str, tries: &[u32]| {
             assert_eq!(an_inbox_rows(rig), 1, "it waits");
             assert_eq!(an_refusal(rig, row), None, "no verdict");
             assert!(rollback_record(rig, rb).is_none());
@@ -1830,7 +1832,7 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
                 .values()
                 .map(|(t, _)| *t)
                 .collect();
-            assert_eq!(counts, [tries], "a failing row, counted");
+            assert_eq!(counts, tries, "failures counted");
         };
         // A store read that fails.
         db(&rig, "ALTER TABLE alerts RENAME TO an_alerts_away");
@@ -1838,14 +1840,19 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
         let row = an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
         an_admit(&mut rig);
         an_admit(&mut rig);
-        waits(&rig, &row, &rb, 2);
+        waits(&rig, &row, &rb, &[2]);
         db(&rig, "ALTER TABLE an_alerts_away RENAME TO alerts");
-        // The session's launch project not read yet.
+        // The session's launch project not read yet: uncounted, past a
+        // minute too.
         let sid = rig.sid.to_string();
         let key = rig.bridge.projects.key_of(&sid).map(String::from);
         rig.bridge.projects.forget(&sid);
+        for _ in 0..10 {
+            an_admit(&mut rig);
+        }
+        rig.bridge.clock.skip(61_000);
         an_admit(&mut rig);
-        waits(&rig, &row, &rb, 3);
+        waits(&rig, &row, &rb, &[]);
         rig.bridge.projects.session(&sid, key);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
@@ -2063,6 +2070,129 @@ fn an_a_stop_reconciles_an_outcome_unknown_task_first() {
         assert_eq!(
             (done.state, done.result),
             (WorkState::Completed, Some(ad_snapshot()))
+        );
+    });
+}
+
+/// Final review I1: a rollback task takes the early stops its native's
+/// mailbox kept for its id, as any new task of theirs does
+/// (`take_native_stops` in `store_stop`). The owner stops running task T
+/// with rollback R, then cancels R; the interrupt's row fails for a fault
+/// (a store read) while `cancel(R)`, after it, is kept as an early stop.
+/// Once the fault clears, T gets its Esc and R is stored `cancelled before
+/// submission`: it never runs.
+#[test]
+fn an_a_rollback_task_takes_a_cancel_kept_before_it() {
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_RB_CANCEL", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_RB_CANCEL").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let db = |rig: &LocalRig, sql: &str| {
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .db
+                .execute_batch(sql)
+                .unwrap()
+        };
+        db(&rig, "ALTER TABLE alerts RENAME TO an_alerts_away");
+        let rb = rollback_id();
+        an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
+        an_inbox(&rig, &an_cancel(&rb), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1, "the interrupt fails, tried again");
+        assert_eq!(
+            an_stops(&rig),
+            [(AN_PHONE.into(), rb.clone(), "cancel".into())],
+            "cancel(R) kept"
+        );
+        db(&rig, "ALTER TABLE an_alerts_away RENAME TO alerts");
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert!(an_stops(&rig).is_empty(), "taken by R");
+        assert_eq!(
+            settled(&rig, &rb),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+        assert!(
+            pending_write(&rig, &attempt).is_some(),
+            "T's Esc all the same"
+        );
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        turn_interrupted(&mut rig, &task).await;
+        passes(&mut rig, 5);
+        settle(&mut rig).await;
+        assert!(
+            !input(&rig).contains(&framing::rollback_line(&task, true)),
+            "R never runs"
+        );
+    });
+}
+
+/// Final review I1, the Station reordering the two objects: `cancel(R)`
+/// read before `interrupt(T, R)` is an early stop, and R, stored by the
+/// interrupt after it, takes it: `cancelled before submission`.
+#[test]
+fn an_a_cancel_of_a_rollback_read_first_still_cancels_it() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_RB_REORDER", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_RB_REORDER").await;
+        let rb = rollback_id();
+        an_inbox(&rig, &an_cancel(&rb), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_stops(&rig).len(), 1);
+        an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
+        an_admit(&mut rig);
+        assert!(an_stops(&rig).is_empty());
+        assert_eq!(
+            settled(&rig, &rb),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+    });
+}
+
+/// Final review I1 on the channel: the mailbox's `cancel(R)` kept as an
+/// early stop, then the phone's channel `work_interrupt` of T with
+/// rollback R (its re-send): R is stored `cancelled before submission`,
+/// T still gets its Esc.
+#[test]
+fn an_a_channel_rollback_takes_the_mailboxs_early_cancel() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_RB_CHANNEL", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_RB_CHANNEL").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let rb = rollback_id();
+        an_inbox(&rig, &an_cancel(&rb), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_stops(&rig).len(), 1);
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
+        assert!(an_stops(&rig).is_empty());
+        assert_eq!(
+            settled(&rig, &rb),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
         );
     });
 }

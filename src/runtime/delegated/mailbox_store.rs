@@ -456,10 +456,20 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
     let inbox = store
         .db
         .query_row(&t.sql("SELECT count(*) FROM {p}inbox"), [], |r| r.get(0))?;
+    // In the native mailbox, a waiting object (signed beyond this host's
+    // head, or for a key this host made) holds its claimed native's starts
+    // too: a stop of a queued task may wait there, and re-judging it may
+    // lag the list (after a failed re-judge, or with no receiver to judge
+    // with; final review M1). Only its own: a device this host's list holds
+    // had the copy verified before it waited, and a device it doesn't hold
+    // has no task here. Host senders' waiting objects wait for a newer
+    // sender generation and name no task here (ruling R39): none.
+    let undecided_sql = match kind {
+        MailboxKind::Host => "SELECT DISTINCT {s} FROM {p}inbox",
+        MailboxKind::Native => "SELECT {s} FROM {p}inbox UNION SELECT {s} FROM {p}pending",
+    };
     let undecided = {
-        let mut q = store
-            .db
-            .prepare(&t.sql("SELECT DISTINCT {s} FROM {p}inbox"))?;
+        let mut q = store.db.prepare(&t.sql(undecided_sql))?;
         q.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
