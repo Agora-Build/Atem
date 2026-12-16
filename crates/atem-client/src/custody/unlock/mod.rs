@@ -5,7 +5,27 @@
 //!
 //! - [`request`]: `atem-unlock-request-v1` (step 2a's, unchanged), its
 //!   strict reader, [`request_hash`] and the seal's [`unlock_info`]
-//!   (`atem-unlock-info-v1`).
+//!   (`atem-unlock-info-v1`);
+//! - [`check`]: a custodian's checks of a request, 1 to 7 in the design's
+//!   order ([`check_request`]), its [`DeniedCode`]s and the [`Verdict`]
+//!   with the confirmations the owner gives; a custodian on a frozen list
+//!   releases nothing;
+//! - [`window`]: old disk images' time bound: W ([`W_MS`]), the stale-key
+//!   confirmation's facts ([`StaleKey`]), the release log and its alarm
+//!   ([`Released`], [`release_alarm`]), UTC dates.
+//!
+//! Every Atem reading here, for Astation's agreement, is marked where it is
+//! made.
+pub mod check;
 pub mod request;
+pub mod window;
 
+pub use check::{
+    CheckedRequest, Confirmation, DeniedCode, HeldKid, Mode, REQUEST_WINDOW_MS, RequestRefusal,
+    Verdict, check_request,
+};
 pub use request::{MAX_BOOT_ID_BYTES, UnlockRequest, request_hash, unlock_info};
+pub use window::{
+    DAY_MS, KEEP_ALIVE_MS, RELEASE_MARGIN_MS, ReleaseAlarm, Released, StaleKey, W_MS,
+    legacy_pin_by, release_alarm, utc_date,
+};
