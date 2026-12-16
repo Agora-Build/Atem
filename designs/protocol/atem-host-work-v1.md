@@ -7922,12 +7922,16 @@ theirs:
   and while the session journal is halted a plain `interrupt` of a
   running turn waits in the inbox, uncounted (its Esc can't go, and
   nothing durable would carry it); with `rollback`, the durable stop
-  intent carries the Esc instead. Only a restart ends a halt, and it
-  decides the row as `work_interrupt` would be decided then: the Esc only
-  when the start's reconciliation rebound that turn, still running (its
-  worker adopted, session-v1 R9.14 item 6); a turn that ended, an agent
-  gone (`outcome_unknown`) or a turn still being reconciled gets nothing,
-  and the row goes. So it never outlives the restart. A stop of another
+  intent carries the Esc instead. Only a restart ends a halt. While the
+  start's reconciliation still matches a turn to its adopted worker's
+  chat (session-v1 R9.14 item 6), a plain `interrupt` of it waits too,
+  uncounted, as an interrupt intent does: a mailbox object can't be asked
+  again, unlike a channel request, which `work_interrupt` answers `not
+  running` then (row 8 review, I1; bounded by the reconciliation's own
+  deadline). Then the Esc goes when that turn was rebound, still running
+  (its worker adopted); a turn that ended or an agent gone
+  (`outcome_unknown`) gets nothing, and the row goes. So it never
+  outlives the reconciliation. A stop of another
   principal's task, or of a v1 task, changes nothing: an `interrupt` by
   mail reaches only its sender's own tasks, never another's as a native
   holding `control` may over a channel (offline-tasks.md §3.5, "Each names

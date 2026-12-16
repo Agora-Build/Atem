@@ -533,6 +533,11 @@ impl HostRig for Rig {
 }
 
 impl Drop for Rig {
+    /// The runtime stopped; then, after every scenario that passed, the
+    /// check each shares (row 8 review, I2): the host never called its
+    /// native mailbox on a link that hadn't announced `host.native_mail`
+    /// (the fake Station's count, after it read every call the runtime
+    /// sent before its link ended).
     fn drop(&mut self) {
         drop(self.pump.get_mut().unwrap().take());
         self.sandbox.track();
@@ -540,6 +545,19 @@ impl Drop for Rig {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if std::thread::panicking() {
+            return;
+        }
+        let sender = self.astation.sender();
+        let link = self.link();
+        within("the runtime's link to end", || sender.ended(link));
+        let mut station = self.station.lock().unwrap_or_else(|e| e.into_inner());
+        station.serve_latest();
+        assert_eq!(
+            station.native_calls_unannounced(),
+            0,
+            "a native mailbox call on a link that hadn't announced host.native_mail"
+        );
     }
 }
 
@@ -631,6 +649,21 @@ fn list_head(rig: &Rig) -> u64 {
     let path = rig.sandbox.config().join("pairing/membership.json");
     let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     state["head"]["seq"].as_u64().unwrap()
+}
+
+/// Astation's `auth_required` on the host's link again: it authenticates
+/// the link again, a new link generation on the same socket (its channels
+/// kept, session-v1 R9.7a item 6).
+fn reauthenticate(rig: &Rig, n: u8) {
+    let generation = rig.dump()["station"]["link"]["gen"].as_u64();
+    assert!(generation.is_some(), "a link generation to move on from");
+    let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
+        "data": {"astation_id": ASTATION, "challenge": format!("{n:x}").repeat(64),
+                 "transport": "lan", "protocol": "2"}}});
+    rig.astation.send(rig.link(), challenge.to_string());
+    rig.within("the next link generation", || {
+        rig.dump()["station"]["link"]["gen"].as_u64() > generation
+    });
 }
 
 // ── The fake Station's native mailbox ──
@@ -1201,11 +1234,16 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
 /// §3.7 (VII.A test 20, delegated-host-work.md:1116-1119; the gate's
 /// ruling): a native on Astation's local link with no Station behind it.
 /// While the host can't tell yet whether a native mailbox is announced (no
-/// sign of a Station on the link's socket, within its first 35 s) the
-/// phone's task, enqueued over its caught-up channel, waits `waiting for
-/// the Station's mailbox`; past that grace (the host's monotonic clock) no
-/// native mailbox is there to wait for, and the caught-up channel alone
-/// opens the phone's gate: it runs.
+/// sign of a Station on the link's socket, within the first 35 s of its
+/// link generation) the phone's task, enqueued over its caught-up channel,
+/// waits `waiting for the Station's mailbox`; past that grace no native
+/// mailbox is there to wait for, and the caught-up channel alone opens the
+/// phone's gate: it runs. The grace runs on the host's monotonic clock as
+/// `host_now` reads it, the real clock plus the debug hook's offset, so
+/// real time ends it too: the test starts it afresh with a fresh
+/// authentication of the link (a new link generation, the phone's channel
+/// kept) right before it enqueues, so only a channel round trip and a pass
+/// count against it, and ends it by moving the hook's clock 36 s.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1216,13 +1254,20 @@ fn a_lan_native_runs_on_its_caught_up_channel_once_no_station_shows() {
     let mut r = rig.router();
     let mut phone = Dev::new_via(&mut r, "direct", IDS, &rig.log, PHONE, false);
     let launch = phone.session(&mut r, &rig);
+    let t = task(IDS, &launch, "NATIVE_ON_A_LAN", HOUR);
+    let tid = &t["task_id"];
+    // The grace afresh: a new link generation.
+    reauthenticate(&rig, 1);
     rig.within("no sign of a Station yet", || {
         rig.native_part() == "closed: waiting for a sign of Astation's Station"
     });
-    let t = task(IDS, &launch, "NATIVE_ON_A_LAN", HOUR);
-    let tid = &t["task_id"];
     enqueue_direct(&mut phone, &mut r, &t);
     wait_stored(&rig, tid, "blocked", MAILBOX_WAIT);
+    assert_eq!(
+        rig.native_part(),
+        "closed: waiting for a sign of Astation's Station",
+        "still within the grace"
+    );
     assert!(attempts(&rig, tid).is_empty());
     rig.clock.add_mono(PAST_GRACE);
     in_turn(&rig, tid, "NATIVE_ON_A_LAN");
@@ -1350,6 +1395,50 @@ fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next(
     assert!(rig.refused().is_empty(), "{:?}", rig.refused());
 }
 
+/// Row 8 review, I1, across a restart: the phone's task runs; the runtime
+/// is killed (its worker lives on, the turn still running) and the phone's
+/// plain `interrupt` is put while it is down. Started again, the start's
+/// reconciliation matches the turn to the adopted worker's chat; the
+/// interrupt, read and admitted before or after that (it waits while the
+/// match is pending, as an intent does), writes one Esc, and the turn ends
+/// interrupted. Nothing refused, the row gone, the object done.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_plain_interrupt_put_while_the_host_is_down_stops_the_running_turn_once() {
+    let mut rig = Rig::start(Some(DELEGATED));
+    rig.online();
+    let running = {
+        let mut r = rig.router();
+        let mut phone = rig.dev(&mut r, PHONE);
+        let launch = phone.session(&mut r, &rig);
+        let running = task(IDS, &launch, "NATIVE_STOPPED_ACROSS", HOUR);
+        enqueue_direct(&mut phone, &mut r, &running);
+        running
+    };
+    let tid = &running["task_id"];
+    in_turn(&rig, tid, "NATIVE_STOPPED_ACROSS");
+    rig.kill();
+    rig.put(&Phone::new(PHONE).interrupt(&rig.log.log, HOST, tid.as_str().unwrap(), None));
+    rig.start_again();
+    within("the Esc", || escs(&rig) == 1);
+    rig.within("the row decided, the object done", || {
+        rig.inbox().is_empty() && rig.station().native_positions().is_empty()
+    });
+    std::fs::write(rig.fake.join("interrupt"), "").unwrap();
+    wait_stored(&rig, tid, "failed", "turn interrupted");
+    rig.two_passes();
+    assert_eq!(escs(&rig), 1, "once");
+    assert!(rig.refused().is_empty(), "{:?}", rig.refused());
+    assert!(
+        intents(&rig, tid).is_empty(),
+        "a plain interrupt keeps no intent"
+    );
+    assert_eq!(input(&rig).matches("NATIVE_STOPPED_ACROSS").count(), 1);
+}
+
 // ── A re-verify (§5, §6.1; row 5's owed dones at a re-verify) ──
 
 /// The P-256 generator, uncompressed: a valid Astation signing key for the
@@ -1448,9 +1537,13 @@ fn retired_stores(rig: &Rig) -> Vec<PathBuf> {
 /// (admission held), when `atem pair verify` moves the host to its next
 /// trust generation on the live link. The object is retired with the
 /// store (`host-work.sqlite` moved aside, its inbox row in it): the new
-/// identity's store has no row and no record of the task, which never
-/// runs, admission let go or not. The new link proves itself and reads the
-/// new generation's (empty) native mailbox.
+/// identity's store has no row and no record of the task. The new link
+/// proves itself and reads the new generation's native mailbox; admission
+/// let go, the same object stored there (a Station that skips its checks:
+/// the phone's resend to its host's earlier generation) is refused
+/// (`recipient_generation_not_current`, evidence only) and marked done in
+/// the new mailbox. The new link's native calls name only the new mailbox,
+/// and the task never runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1497,18 +1590,42 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
             && rig.native_part() == "open"
     });
     rig.release("hold_admission");
-    rig.two_passes();
+    let position = rig.store(&object);
+    rig.within("the copy refused and done", || {
+        rig.station().native_positions().is_empty() && rig.owed().is_empty()
+    });
+    let refused = rig.refused();
+    assert_eq!(
+        refused,
+        [("recipient_generation_not_current".to_string(), None, None)],
+        "evidence only"
+    );
+    assert_eq!(rig.count("native_mailbox_claims"), 0);
+    let mut station = rig.station();
+    station.serve(new_link);
+    let named: Vec<String> = station
+        .native_calls()
+        .into_iter()
+        .filter(|(link, _)| *link == new_link)
+        .map(|(_, call)| match call {
+            MailboxToStation::Sync(sync) => sync.mailbox_id,
+            MailboxToStation::Done(done) => done.mailbox_id,
+            MailboxToStation::Put(_) => unreachable!("a host's own put"),
+        })
+        .collect();
+    drop(station);
+    assert!(!named.is_empty());
+    assert!(
+        named.iter().all(|id| *id == new_mailbox),
+        "only the new mailbox under the new identity: {named:?}"
+    );
+    assert!(
+        rig.native_dones()
+            .contains(&(new_link, new_mailbox.clone(), position))
+    );
     assert!(!rig.has_task(tid));
     assert!(rig.inbox().is_empty());
     assert!(!input(&rig).contains("NATIVE_RETIRED"));
-    assert_eq!(
-        rig.native_dones()
-            .iter()
-            .filter(|(link, _, _)| *link == new_link)
-            .count(),
-        0,
-        "nothing of the old mailbox under the new identity"
-    );
 }
 
 // ── Crashes (§3.2, §3.3) ──
@@ -1562,11 +1679,17 @@ fn a_kill_between_a_native_pages_commit_and_its_done_sends_the_done_once() {
     rig.release("hold_admission");
     in_turn(&rig, tid, "NATIVE_CRASH_PAGE");
     complete_turn(&rig, tid);
-    // Nothing more: no page read again, no done again.
+    // Nothing more: no page read again, no done again, at later heads (the
+    // host's chance to sync or to send a done again) past a call's
+    // deadline.
     for _ in 0..2 {
+        let heads = rig.dump()["station"]["heads"].as_u64().unwrap();
         rig.clock.add_mono(35_000);
-        rig.two_passes();
+        rig.within("a later heads read", || {
+            rig.dump()["station"]["heads"].as_u64() > Some(heads + 1)
+        });
     }
+    rig.station().serve(rig.link());
     assert_eq!(rig.native_dones().len(), 1);
     assert_eq!(rig.count("native_mailbox_claims"), 1);
     assert!(rig.refused().is_empty(), "{:?}", rig.refused());
@@ -1725,6 +1848,7 @@ fn without_native_mail_or_in_controls_only_mode_the_native_mailbox_is_never_read
             rig.dump()["station"]["unread"].as_u64() > Some(unread)
         });
         rig.two_passes();
+        rig.station().serve(rig.link());
         assert!(rig.station().native_calls().is_empty(), "no native call");
         assert!(!rig.station().announced(rig.link(), HOST_NATIVE_MAIL));
         assert!(rig.station().host_features().is_empty(), "no announcement");

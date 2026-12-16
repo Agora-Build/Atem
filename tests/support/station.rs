@@ -135,10 +135,12 @@
 //!   with no intake check (a Station that skips its checks, §2.5).
 //!   [`FakeStation::reset_native_mailbox`] mints a new `mailbox_id`. A
 //!   native sync or done on a link that hasn't announced
-//!   `host.native_mail` since its latest proof verified is answered as
-//!   any (rule 1 authorizes the calls, not the announcement) and counted
-//!   ([`FakeStation::native_calls_unannounced`]): a host learns its native
-//!   mailbox only from `heads` that carry it, so it never makes one.
+//!   `host.native_mail` since its latest proof verified (judged as when
+//!   it was sent: a link that ended had its announcement until its end) is
+//!   answered as any (rule 1 authorizes the calls, not the announcement)
+//!   and counted ([`FakeStation::native_calls_unannounced`]): a host
+//!   learns its native mailbox only from `heads` that carry it, so it
+//!   never makes one.
 //! - Puts ([`FakeStation::put`], from a sending host the test plays, as
 //!   over its own link): rule 1 (the object's sender is the calling host,
 //!   a current host of the account at that generation; its account and
@@ -536,6 +538,8 @@ pub struct FakeStation {
     /// 7428460136).
     verified: HashSet<u64>,
     announced: HashMap<u64, Vec<String>>,
+    /// What each link that ended had announced until its end.
+    announced_at_end: HashMap<u64, Vec<String>>,
     features: Vec<FeaturesSeen>,
     /// When the last verdict went on each link, and the fresh challenges
     /// owed on links the Station kept through a suspension, due then (once
@@ -629,6 +633,7 @@ impl FakeStation {
             relay_nonces: astation.relay_nonces(),
             verified: HashSet::new(),
             announced: HashMap::new(),
+            announced_at_end: HashMap::new(),
             features: Vec::new(),
             verdict_at: HashMap::new(),
             reprove: HashMap::new(),
@@ -817,6 +822,19 @@ impl FakeStation {
     pub fn verified(&mut self, link: u64) -> bool {
         self.retire_if_ended(link);
         self.verified.contains(&link)
+    }
+
+    /// Whether `link` had announced `name` when a call of it now read was
+    /// sent: [`FakeStation::announced`] for a live link; for one that
+    /// ended (calls are read after they arrive, and a link's calls all
+    /// arrive before its end), what it announced until its end.
+    fn announced_when_sent(&mut self, link: u64, name: &str) -> bool {
+        self.announced(link, name)
+            || (self.out.ended(link)
+                && self
+                    .announced_at_end
+                    .get(&link)
+                    .is_some_and(|names| names.iter().any(|n| n == name)))
     }
 
     /// Whether `link` announced `name` (#120 7428460136;
@@ -1531,6 +1549,11 @@ impl FakeStation {
     /// disconnect retires it).
     fn retire_if_ended(&mut self, link: u64) {
         if self.out.ended(link) {
+            // What it announced until its end: a call read from it later
+            // was sent before the end ([`FakeStation::announced_when_sent`]).
+            if let Some(names) = self.announced.get(&link).cloned() {
+                self.announced_at_end.insert(link, names);
+            }
             self.retire(link);
             self.reprove.remove(&link);
             self.reprove_nonces.remove(&link);
@@ -2549,7 +2572,7 @@ impl FakeStation {
         };
         // Answered as any (rule 1), counted when the link hasn't announced
         // `host.native_mail` (the module docs).
-        if native && !self.announced(link, HOST_NATIVE_MAIL) {
+        if native && !self.announced_when_sent(link, HOST_NATIVE_MAIL) {
             self.native_unannounced += 1;
         }
         match call {

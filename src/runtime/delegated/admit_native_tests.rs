@@ -1859,6 +1859,91 @@ fn an_halted_interrupt(gone: bool) {
     });
 }
 
+/// Row 8 review, I1: a plain `interrupt` read while the start's
+/// reconciliation hasn't matched its turn to the adopted worker's chat yet
+/// (`AttemptNow::Reconciling`: the chat not arrived) waits, uncounted, as
+/// an interrupt intent does, never decided `Nothing` and lost (a mailbox
+/// object can't be asked again): no refusal, no Esc, the phone's row kept.
+/// Once the chat arrives and the turn is rebound, running, the row is
+/// decided: one Esc, the row gone.
+#[test]
+fn an_a_plain_interrupt_waits_while_its_turn_is_reconciled() {
+    an_reconciling_interrupt(false);
+}
+
+/// [`an_a_plain_interrupt_waits_while_its_turn_is_reconciled`], the chat
+/// never arriving: the wait is bounded by the reconciliation's own
+/// `RECONCILE_MS`, after which the turn is `outcome_unknown` (`outcome
+/// could not be established`) and the row goes with nothing written.
+#[test]
+fn an_a_plain_interrupt_waits_no_longer_than_the_reconciliation() {
+    an_reconciling_interrupt(true);
+}
+
+/// A plain `interrupt` read while its turn is reconciled after a restart;
+/// then the chat arrives (or, with `expire`, never does, past
+/// `RECONCILE_MS`).
+fn an_reconciling_interrupt(expire: bool) {
+    use crate::session_protocol::host::RECONCILE_MS;
+    local_test(async move |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_RECONCILING", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_RECONCILING").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        // A restart; the adopted worker's chat hasn't reached the new
+        // broker yet.
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_synced = false;
+        restart(&mut rig, root, &os, false, true);
+        // The new run's link sync makes the native tables its own.
+        passes(&mut rig, 2);
+        assert!(rig.bridge.host_work_reconciling(&attempt));
+        let row = an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
+        for _ in 0..10 {
+            an_admit(&mut rig);
+        }
+        assert!(rig.bridge.host_work_reconciling(&attempt));
+        assert_eq!(an_inbox_rows(&rig), 1, "it waits");
+        assert_eq!(an_refusal(&rig, &row), None);
+        assert!(
+            rig.bridge.work.native_admit_failures.is_empty(),
+            "uncounted"
+        );
+        assert_eq!(pending_write(&rig, &attempt), None);
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 0, "never a blind Esc");
+        if expire {
+            // The chat never comes: the reconciliation gives up.
+            rig.bridge.clock.skip(RECONCILE_MS + 1);
+        } else {
+            // The chat arrives: the turn is rebound.
+            rig.sessions.get_mut(&rig.sid).unwrap().chat_synced = true;
+        }
+        rig.until(|r| !r.bridge.host_work_reconciling(&attempt))
+            .await;
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0, "decided");
+        assert_eq!(an_refusal(&rig, &row), None);
+        assert!(rig.bridge.work.native_admit_failures.is_empty());
+        if expire {
+            let receipt = rig.bridge.host.attempt_receipt(&attempt, &task).unwrap();
+            assert_eq!(receipt.state, wire::ReceiptState::OutcomeUnknown);
+            passes(&mut rig, 2);
+            settle(&mut rig).await;
+            assert_eq!(escs(&rig), 0);
+        } else {
+            escs_reach(&rig, 1).await;
+            passes(&mut rig, 2);
+            settle(&mut rig).await;
+            assert_eq!(escs(&rig), 1, "once");
+        }
+    });
+}
+
 /// Review M5: a mailbox stop finds an `outcome_unknown` task as the
 /// channel's ops would, reconciled from its receipt first: a task recorded
 /// `outcome_unknown` whose turn's receipt shows it ended, its reply's

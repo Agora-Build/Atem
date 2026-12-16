@@ -68,12 +68,16 @@
 //!   commit, never twice (a second Esc could read as Claude Code's rewind);
 //!   the reports of earlier Escs are read before the row is decided, and
 //!   while the session journal is halted one of a running turn waits,
-//!   uncounted (M3). Only a restart ends a halt, and it decides the row as
-//!   the channel's `work_interrupt` would be decided then: the Esc only
-//!   when the start's reconciliation rebound that turn, still running (its
-//!   worker adopted); a turn that ended, an agent gone (`outcome_unknown`)
-//!   or a turn still being reconciled gets nothing, and the row goes, so it
-//!   never outlives the restart. A stop of another principal's task,
+//!   uncounted (M3). Only a restart ends a halt, and the start's
+//!   reconciliation then decides the row: while it still matches the turn
+//!   to its adopted worker's chat (`AttemptNow::Reconciling`) a plain
+//!   `interrupt` waits too, uncounted, as an intent does (a mailbox object
+//!   can't be asked again, unlike a channel request; bounded by the
+//!   reconciliation's own `RECONCILE_MS`); then the Esc goes when that turn
+//!   was rebound, still running (its worker adopted), and a turn that
+//!   ended or an agent gone (`outcome_unknown`) gets nothing, the row
+//!   gone, so it never outlives the reconciliation. A stop of another
+//!   principal's task,
 //!   or of a task outside the delegated lifecycle, changes nothing. A
 //!   stop's answer goes nowhere: the task's state shows it.
 //! - **Early stops:** a stop whose task isn't here yet is kept (`native_stops`:
@@ -786,6 +790,19 @@ impl HostBridge {
                         if plan.rollback.is_none()
                             && matches!(plan.now, AttemptNow::Running { .. })
                             && self.host.journal_halted() =>
+                    {
+                        Decision::Waits
+                    }
+                    // A plain interrupt of a turn the start's reconciliation
+                    // hasn't matched to its adopted worker's chat yet: it may
+                    // still run, and nothing durable would carry the Esc, so
+                    // it waits (uncounted), as an intent does
+                    // (`intents::pass`); the reconciliation ends within
+                    // `RECONCILE_MS`. A mailbox object, unlike a channel
+                    // request, can't be asked again (row 8 review, I1).
+                    Ok(Interrupt::Go(plan))
+                        if plan.rollback.is_none()
+                            && matches!(plan.now, AttemptNow::Reconciling) =>
                     {
                         Decision::Waits
                     }
