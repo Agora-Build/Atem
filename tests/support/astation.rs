@@ -81,7 +81,8 @@ pub type Suspension = Arc<Mutex<Option<String>>>;
 
 /// The host's Station calls (host-work-v1 §11.4: `control_sync`,
 /// `control_ack`, `membership_fetch`; §11.5: `mailbox_sync`,
-/// `mailbox_done`, `mailbox_put`; a `host_route` answering the Station's
+/// `mailbox_done`, `mailbox_put`; unlock custody's `custody_put`, #234;
+/// a `host_route` answering the Station's
 /// challenge; and `host_features`, the host's announcement after a
 /// verified proof, #120 7428460136) once a fake Station took them
 /// ([`FakeAstation::station_calls`]): each with its link, as the bytes Atem
@@ -398,15 +399,16 @@ fn deliver(
     use atem_client::control::relay::op;
     use atem_client::host_features::OP_HOST_FEATURES;
     use atem_client::host_mail::mailbox::op as mailbox;
-    // The host's calls to its Station: §11.4's, and host senders' mailbox
-    // calls (host-work-v1 §11.5).
-    const CALLS: [&str; 6] = [
+    // The host's calls to its Station: §11.4's, host senders' mailbox
+    // calls (host-work-v1 §11.5) and unlock custody's puts (#234).
+    const CALLS: [&str; 7] = [
         op::CONTROL_SYNC,
         op::CONTROL_ACK,
         op::MEMBERSHIP_FETCH,
         mailbox::MAILBOX_SYNC,
         mailbox::MAILBOX_DONE,
         mailbox::MAILBOX_PUT,
+        op::CUSTODY_PUT,
     ];
     let call = match &value {
         // A `host_route` past the relay's own challenge too: the proof a
