@@ -45,9 +45,10 @@ pub use record::{
     control_signing_input, control_with_signature, principal_key_of,
 };
 pub use relay::{
-    Accept, AckResult, CallRefused, ControlAck, ControlSync, ControlSyncResult, EntryRef,
-    FeedEntry, FeedHead, Heads, HeadsWithMailbox, MailboxHead, MailboxHeads, MembershipFetch,
-    MembershipFetchResult, RefusalCode, RefusedCall, RelayError, SyncMismatch, ToHost, ToStation,
+    Accept, AckResult, CallRefused, ControlAck, ControlSync, ControlSyncResult, CustodyPut,
+    CustodyPutResult, EntryRef, FeedEntry, FeedHead, Heads, HeadsWithMailbox, MailboxHead,
+    MailboxHeads, MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError,
+    SyncMismatch, ToHost, ToStation,
 };
 pub use resign::{COPY_CHECK_CODES, CopyFeed, CopyRefusal, ResignedCopy, check_resigned_copy};
 pub use snapshot::{
