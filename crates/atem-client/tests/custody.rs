@@ -623,17 +623,21 @@ fn every_read_gives_its_outcome_key_and_floor() {
                     checked.info(),
                     b"",
                 ) {
-                    Ok(plaintext) => checked.finish_open(&plaintext),
-                    Err(_) => Err(atem_client::custody::Refusal::new(
-                        Code::OpenFailed,
-                        "the app's open failed",
-                    )),
+                    Ok(plaintext) => checked.finish_open(Some(&plaintext)),
+                    // The app's open failed: the core's verdict too.
+                    Err(_) => checked.finish_open(None),
                 }
             });
         assert_eq!(outcome_of(&phased), outcome_of(&got), "two phases: {name}");
         if let (Ok(a), Ok(b)) = (&phased, &got) {
             assert_eq!(*a.storage_key, *b.storage_key);
             assert_eq!(a.floor, b.floor);
+            // The host to keep the floor under: the copy's own.
+            assert_eq!(
+                a.host_id,
+                rig.parsed(s(&case["object"])).body().rotation.host_id
+            );
+            assert_eq!(a.host_id, b.host_id);
         }
     }
     assert_eq!(reads.len(), 50);
@@ -762,22 +766,30 @@ fn the_high_water_clock() {
     assert!(check_copy(&object, list, "dev-mac", None, u64::MAX).is_ok());
 }
 
-/// The second phase on its own: a plaintext that isn't 32 bytes is
-/// `open_failed`, another key `key_check_mismatch`; the floor is the
-/// copy's.
+/// The second phase on its own: a seal the app couldn't open, or a
+/// plaintext that isn't 32 bytes, is `open_failed`, another key
+/// `key_check_mismatch`; the floor is the copy's, under its own host.
 #[test]
 fn finish_open_checks_the_length_then_the_key() {
     let rig = Rig::load();
     let object = rig.parsed("e1-dev-mac");
     let checked = check_copy(&object, &rig.lists[&6], "dev-mac", None, 1_793_264_500_000).unwrap();
+    assert_eq!(
+        checked.finish_open(None).unwrap_err().code,
+        Code::OpenFailed
+    );
     for bad in [&[0xee; 31][..], &[0xee; 33][..], &[][..]] {
-        assert_eq!(checked.finish_open(bad).unwrap_err().code, Code::OpenFailed);
+        assert_eq!(
+            checked.finish_open(Some(bad)).unwrap_err().code,
+            Code::OpenFailed
+        );
     }
     assert_eq!(
-        checked.finish_open(&[0xef; 32]).unwrap_err().code,
+        checked.finish_open(Some(&[0xef; 32])).unwrap_err().code,
         Code::KeyCheckMismatch
     );
-    let opened = checked.finish_open(&[0xee; 32]).unwrap();
+    let opened = checked.finish_open(Some(&[0xee; 32])).unwrap();
+    assert_eq!(opened.host_id, "host-a");
     assert_eq!(opened.floor, Floor::of(&object));
     assert_eq!(opened.floor.body_hash, Hash32::of(object.jcs().as_bytes()));
     assert!(!format!("{opened:?}").contains("ee, ee"), "no key in Debug");
@@ -876,7 +888,8 @@ fn the_builder_seals_a_copy_each_custodian_reads() {
         // The agent seals, the runtime reads it back and signs.
         let sealed = atem_client::custody::seal_body(&rotation, &custodian, &key).unwrap();
         let handed =
-            SealedCopy::from_parts(&sealed.body().to_json(), sealed.enc(), sealed.ct()).unwrap();
+            SealedCopy::from_parts(sealed.body_json().as_bytes(), sealed.enc(), sealed.ct())
+                .unwrap();
         assert_eq!(handed, sealed);
         let signed = handed
             .sign(&rig.book.provider, &host_key_id("host-a"))
@@ -1029,17 +1042,18 @@ fn the_builder_refuses_what_a_reader_would() {
             .is_err()
     );
 
-    // from_parts.
+    // from_parts: the body's bytes, read strictly.
     let body = sealed.body().to_json();
+    let bytes = |v: &Value| v.to_string().into_bytes();
     let other = seal_body_with_ikm(&rotation, &mac, &[1; 32], &[6; 32]).unwrap();
     assert_eq!(
-        SealedCopy::from_parts(&body, other.enc(), other.ct())
+        SealedCopy::from_parts(&bytes(&body), other.enc(), other.ct())
             .unwrap_err()
             .code,
         Code::BadSealed
     );
     assert_eq!(
-        SealedCopy::from_parts(&body, sealed.enc(), &sealed.ct()[..47])
+        SealedCopy::from_parts(&bytes(&body), sealed.enc(), &sealed.ct()[..47])
             .unwrap_err()
             .code,
         Code::Malformed
@@ -1047,7 +1061,7 @@ fn the_builder_refuses_what_a_reader_would() {
     let mut wrong_type = body.clone();
     wrong_type["type"] = json!("atem-push-hint");
     assert_eq!(
-        SealedCopy::from_parts(&wrong_type, sealed.enc(), sealed.ct())
+        SealedCopy::from_parts(&bytes(&wrong_type), sealed.enc(), sealed.ct())
             .unwrap_err()
             .code,
         Code::Malformed
@@ -1055,11 +1069,30 @@ fn the_builder_refuses_what_a_reader_would() {
     let mut extra = body.clone();
     extra["note"] = json!("x");
     assert_eq!(
-        SealedCopy::from_parts(&extra, sealed.enc(), sealed.ct())
+        SealedCopy::from_parts(&bytes(&extra), sealed.enc(), sealed.ct())
             .unwrap_err()
             .code,
         Code::Malformed
     );
+    // A duplicate key is refused, never collapsed (a plain serde_json parse
+    // would keep the last); so is a body over 16 KiB as handed over.
+    let text = sealed.body_json();
+    let duplicate = text.replacen("\"epoch\":2", "\"epoch\":9,\"epoch\":2", 1);
+    assert_ne!(duplicate, text);
+    assert_eq!(
+        SealedCopy::from_parts(duplicate.as_bytes(), sealed.enc(), sealed.ct())
+            .unwrap_err()
+            .code,
+        Code::Malformed
+    );
+    let padded = format!("{}{text}", " ".repeat(16 * 1024));
+    assert_eq!(
+        SealedCopy::from_parts(padded.as_bytes(), sealed.enc(), sealed.ct())
+            .unwrap_err()
+            .code,
+        Code::Malformed
+    );
+    assert!(SealedCopy::from_parts(text.as_bytes(), sealed.enc(), sealed.ct()).is_ok());
 }
 
 /// Orders compare the generation first.
@@ -1072,4 +1105,405 @@ fn orders_compare_the_generation_first() {
     assert!(o(2, 1) > o(1, 3));
     assert!(o(1, 3) > o(1, 2));
     assert_eq!(o(1, 1), o(1, 1));
+}
+
+// ------------------------------------------------------- the checks' order
+
+/// A copy of `base`'s rotation (an object of the file) after `edit`, for
+/// `device`, sealed to `enc_device`'s `enc_key` and signed by `host_key`
+/// (an `r9-vectors-keys` host).
+fn copy_of(
+    rig: &Rig,
+    base: &str,
+    edit: impl FnOnce(&mut Rotation),
+    device: &str,
+    enc_device: &str,
+    host_key: &str,
+) -> CustodyObject {
+    let mut rotation = rig.parsed(base).body().rotation.clone();
+    edit(&mut rotation);
+    let enc_key = rig.enc_pub(enc_device);
+    let custodian = Custodian {
+        device_id: device.into(),
+        auth_key: rig.book.public(&format!("{device}/auth")),
+        enc_kid: enc_kid(&enc_key).unwrap(),
+        enc_key,
+    };
+    seal_copy(
+        &rig.book.provider,
+        &host_key_id(host_key),
+        &rotation,
+        &custodian,
+        &[0x42; 32],
+    )
+    .unwrap()
+}
+
+/// `object` with another object's `ct` (not under the signature): its
+/// `sealed_hash` names another sealed part.
+fn with_ct_of(object: &CustodyObject, other: &CustodyObject) -> CustodyObject {
+    let mut wire = object.to_json();
+    wire["ct"] = other.to_json()["ct"].clone();
+    CustodyObject::parse(&serde_json::to_vec(&wire).unwrap()).unwrap()
+}
+
+/// A floor above epoch 1 of host-a's generation 1.
+fn floor_at_epoch_2() -> Floor {
+    Floor {
+        host_trust_gen: 1,
+        epoch: 2,
+        body_hash: Hash32([9; 32]),
+    }
+}
+
+/// The design's order, "the first check that fails decides", pinned for
+/// every adjacent pair of a read's checks 2 to 13 (and across the phases,
+/// 13 then 14): each case is a signed object that fails both checks of its
+/// pair, and must report the earlier one.
+#[test]
+fn a_read_reports_the_earlier_of_every_adjacent_pair() {
+    let rig = Rig::load();
+    let now = 1_793_264_500_000;
+    let e1_future = rig.parsed("e1-future");
+    let other_enc_kid = rig.parsed("other-enc-kid");
+    let some_ct = rig.parsed("e2-dev-mac");
+    // (pair, object, head, reader, floor, the earlier check's code)
+    type Case<'a> = (&'a str, CustodyObject, u64, &'a str, Option<Floor>, &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            "2/3: another account, signed beyond the reader's head",
+            copy_of(
+                &rig,
+                "e2-dev-mac",
+                |r| r.account_id = "acct-test-2".into(),
+                "dev-mac",
+                "dev-mac",
+                "host-a",
+            ),
+            6,
+            "dev-mac",
+            None,
+            "binding",
+        ),
+        (
+            "3/4: host-b signed at 12, read at 11 where host-b isn't current",
+            rig.parsed("hostb-e1-dev-phone"),
+            11,
+            "dev-phone",
+            None,
+            "list_behind",
+        ),
+        (
+            "4/5: host-a removed at 10 (the generation needs the host)",
+            rig.parsed("g2e1-dev-mac"),
+            10,
+            "dev-mac",
+            None,
+            "host_not_current",
+        ),
+        (
+            "5/6: generation 1 at 9, signed by generation 1's key",
+            rig.parsed("e3-dev-mac"),
+            9,
+            "dev-mac",
+            None,
+            "host_trust_gen_not_current",
+        ),
+        (
+            "6/7: host-evil's signature, a forked head",
+            copy_of(
+                &rig,
+                "e1-dev-mac",
+                |r| r.signed_at_head.hash = Hash32([0xab; 32]),
+                "dev-mac",
+                "dev-mac",
+                "host-evil",
+            ),
+            6,
+            "dev-mac",
+            None,
+            "bad_signature",
+        ),
+        (
+            "7/8: a forked head, read by another custodian",
+            rig.parsed("head-other-hash"),
+            6,
+            "dev-phone",
+            None,
+            "head_mismatch",
+        ),
+        (
+            "8/9: dev-mac's copy read by dev-phone, demoted at 8",
+            rig.parsed("e3-dev-mac"),
+            8,
+            "dev-phone",
+            None,
+            "not_for_this_device",
+        ),
+        (
+            "9/10: to dev-desk (an Ed25519 manager) sealed to dev-mac's key",
+            copy_of(&rig, "e2-dev-mac", |_| {}, "dev-desk", "dev-mac", "host-a"),
+            7,
+            "dev-desk",
+            None,
+            "not_a_custodian",
+        ),
+        (
+            "10/11: to dev-phone sealed to dev-mac's key, another ct",
+            with_ct_of(&other_enc_kid, &some_ct),
+            6,
+            "dev-phone",
+            None,
+            "not_for_this_key",
+        ),
+        (
+            "11/12: dated 5 min 1 ms ahead, another ct",
+            with_ct_of(&e1_future, &some_ct),
+            6,
+            "dev-mac",
+            None,
+            "bad_sealed",
+        ),
+        (
+            "12/13: dated 5 min 1 ms ahead, below the floor",
+            e1_future.clone(),
+            6,
+            "dev-mac",
+            Some(floor_at_epoch_2()),
+            "created_in_future",
+        ),
+        (
+            "13/14: below the floor, sealed with an AAD",
+            rig.parsed("tampered-aad"),
+            6,
+            "dev-mac",
+            Some(floor_at_epoch_2()),
+            "stale",
+        ),
+    ];
+    for (pair, object, head, reader, floor, earlier) in cases {
+        let got = read_copy(
+            &object.to_bytes(),
+            &rig.lists[&head],
+            reader,
+            floor.as_ref(),
+            now,
+            &rig.book.provider,
+            &KeyId::new(format!("{reader}/enc")),
+        );
+        assert_eq!(outcome_of(&got), earlier, "{pair}: {got:?}");
+    }
+}
+
+/// The bridge's own order, pinned the same way: a read's checks first, then
+/// the handing manager's device, the handing manager and the receiver as
+/// custodians, the handing manager's `enc_key` (R1), the seal, the clock,
+/// the floor and the handed key.
+#[test]
+fn a_bridge_reports_the_earlier_of_every_adjacent_pair() {
+    let rig = Rig::load();
+    let now = 1_793_264_500_000;
+    let e1_future = rig.parsed("e1-future");
+    let some_ct = rig.parsed("e2-dev-phone");
+    let mac_to_phone_key = copy_of(&rig, "e2-dev-mac", |_| {}, "dev-mac", "dev-phone", "host-a");
+    // (pair, object, head, handing, receiver, floor, key, code, the device the reason names)
+    type Case<'a> = (
+        &'a str,
+        CustodyObject,
+        u64,
+        &'a str,
+        &'a str,
+        Option<Floor>,
+        [u8; 32],
+        &'a str,
+        &'a str,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "7/8: a forked head, handed by another manager",
+            rig.parsed("head-other-hash"),
+            6,
+            "dev-phone",
+            "dev-mac",
+            None,
+            [0xee; 32],
+            "head_mismatch",
+            "",
+        ),
+        (
+            "8/9: dev-mac's copy handed by dev-phone, demoted at 8",
+            rig.parsed("e3-dev-mac"),
+            8,
+            "dev-phone",
+            "dev-mac",
+            None,
+            [0xf3; 32],
+            "not_for_this_device",
+            "",
+        ),
+        (
+            "9/9: the handing manager first, then the receiver",
+            rig.parsed("e2-dev-phone"),
+            8,
+            "dev-phone",
+            "dev-desk",
+            None,
+            [0xf2; 32],
+            "not_a_custodian",
+            "dev-phone",
+        ),
+        (
+            "9/10: the receiver before the handing manager's key",
+            mac_to_phone_key.clone(),
+            7,
+            "dev-mac",
+            "dev-desk",
+            None,
+            [0x42; 32],
+            "not_a_custodian",
+            "dev-desk",
+        ),
+        (
+            "10/11: not sealed to the handing manager's key, another ct",
+            with_ct_of(&mac_to_phone_key, &some_ct),
+            7,
+            "dev-mac",
+            "dev-phone",
+            None,
+            [0x42; 32],
+            "not_for_this_key",
+            "",
+        ),
+        (
+            "11/12: dated ahead, another ct",
+            with_ct_of(&e1_future, &some_ct),
+            6,
+            "dev-mac",
+            "dev-phone",
+            None,
+            [0xee; 32],
+            "bad_sealed",
+            "",
+        ),
+        (
+            "12/13: dated ahead, below the receiver's floor",
+            e1_future.clone(),
+            6,
+            "dev-mac",
+            "dev-phone",
+            Some(floor_at_epoch_2()),
+            [0xee; 32],
+            "created_in_future",
+            "",
+        ),
+        (
+            "13/15: below the floor, another key",
+            rig.parsed("e1-dev-mac"),
+            6,
+            "dev-mac",
+            "dev-phone",
+            Some(floor_at_epoch_2()),
+            [0; 32],
+            "stale",
+            "",
+        ),
+    ];
+    for (pair, object, head, handing, receiver, floor, key, earlier, names) in cases {
+        let got = check_bridge(
+            &object,
+            &rig.lists[&head],
+            handing,
+            receiver,
+            floor.as_ref(),
+            now,
+            &key,
+        );
+        let refusal = got.expect_err(pair);
+        assert_eq!(refusal.code(), earlier, "{pair}: {refusal}");
+        assert!(refusal.reason.starts_with(names), "{pair}: {refusal}");
+    }
+}
+
+/// `seal_rotation`: one copy per custodian at the host's committed head,
+/// each one its custodian reads; nothing for a rotation that isn't the
+/// list's (another head, account or genesis, a host not current at the
+/// rotation's generation).
+#[test]
+fn a_rotation_is_sealed_to_the_custodians_of_its_list() {
+    let rig = Rig::load();
+    let list = &rig.lists[&7];
+    let rotation = rotation_e2(&rig);
+    let key = [0x42; 32];
+    let copies = atem_client::custody::seal_rotation(list, &rotation, &key).unwrap();
+    let to: Vec<&str> = copies
+        .iter()
+        .map(|c| c.body().custodian.device_id.as_str())
+        .collect();
+    assert_eq!(to, ["dev-mac", "dev-phone"], "dev-desk (Ed25519) gets none");
+    for copy in &copies {
+        let device = &copy.body().custodian.device_id;
+        let object = copy
+            .sign(&rig.book.provider, &host_key_id("host-a"))
+            .unwrap();
+        let opened = read_copy(
+            &object.to_bytes(),
+            list,
+            device,
+            None,
+            1_793_264_500_000,
+            &rig.book.provider,
+            &KeyId::new(format!("{device}/enc")),
+        )
+        .unwrap();
+        assert_eq!(*opened.storage_key, key);
+    }
+    // At head 8 dev-phone is demoted: one copy, to dev-mac.
+    let at_8 = Rotation {
+        signed_at_head: rig.lists[&8].head(),
+        ..rotation.clone()
+    };
+    assert_eq!(
+        atem_client::custody::seal_rotation(&rig.lists[&8], &at_8, &key)
+            .unwrap()
+            .len(),
+        1
+    );
+    let refused = |list: &Membership, r: Rotation| {
+        atem_client::custody::seal_rotation(list, &r, &key).is_err()
+    };
+    assert!(refused(&rig.lists[&8], rotation.clone()), "another head");
+    assert!(refused(
+        list,
+        Rotation {
+            account_id: "acct-test-2".into(),
+            ..rotation.clone()
+        }
+    ));
+    assert!(refused(
+        list,
+        Rotation {
+            genesis_hash: Hash32([1; 32]),
+            ..rotation.clone()
+        }
+    ));
+    assert!(refused(
+        list,
+        Rotation {
+            host_trust_gen: 2,
+            ..rotation.clone()
+        }
+    ));
+    assert!(refused(
+        list,
+        Rotation {
+            host_id: "host-b".into(),
+            ..rotation.clone()
+        }
+    ));
+    // host-a removed at 10: no copy at all.
+    let at_10 = Rotation {
+        signed_at_head: rig.lists[&10].head(),
+        ..rotation.clone()
+    };
+    assert!(refused(&rig.lists[&10], at_10));
 }

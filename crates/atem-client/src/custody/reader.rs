@@ -23,22 +23,45 @@
 //! The app opens the seal itself (the Mac's `enc_key` is derived from a
 //! Secure Enclave key), so the read has two phases: [`check_copy`] runs 2
 //! to 13 on a parsed object and gives the `info` to open with (an empty
-//! AAD); [`CheckedCopy::finish_open`] takes the plaintext and runs 14 and
-//! 15. [`read_copy`] does all of it, opening through a [`KeyProvider`].
+//! AAD); [`CheckedCopy::finish_open`] takes what the open gave (the
+//! plaintext, or nothing when the seal didn't open) and runs 14 and 15.
+//! [`read_copy`] does all of it, opening through a [`KeyProvider`].
 //!
-//! A custodian's clock is the larger of its wall clock and a durable
-//! high-water mark it raises at every reading ([`custodian_now`]), so a
-//! clock set back doesn't reopen a window. Its floor ([`Floor`]) is per
-//! host: the floor a check takes is the reader's floor for the copy's own
-//! `host_id` (the caller reads it from the parsed body, and keeps the new
-//! one under it). After an accepted read the floor is the copy's
-//! ([`Opened::floor`]); a refused read leaves it as it was.
+//! **The clock.** A custodian's clock is the larger of its wall clock and a
+//! durable high-water mark it raises at every reading ([`custodian_now`]),
+//! so a clock set back doesn't reopen a window.
+//!
+//! **The floor** ([`Floor`]) is per host, and a floor names no host:
+//! - The floor a check takes is the reader's floor for the copy's own
+//!   `host_id` (`object.body().rotation.host_id`, read from the parsed
+//!   object), never for the slot the reader asked the Station for. A
+//!   Station may answer one host's slot with another host's validly signed
+//!   copy: keyed by the slot, that host's floor would land on the first
+//!   host's, and the first host's real copies would read `stale` until it
+//!   rotated past it. An accepted read names the host to keep its floor
+//!   under ([`Opened::host_id`]).
+//! - Raising it is a read, a check and a write: run a host's reads one at a
+//!   time, or keep the floor with [`Floor::raise`], which never lowers it.
+//!   Two reads that ran at once may finish in either order, and storing the
+//!   later-finishing lower one would pull the floor back.
+//! - After an accepted read the floor is the copy's ([`Opened::floor`]); a
+//!   refused read leaves it as it was.
+//!
+//! **A frozen list** (a fork, §R9.4): the reader judges at its list's last
+//! committed head, as a reader that is merely behind does, and as the
+//! host's own agent accepts grants on a frozen list. No refusal is
+//! `list_frozen` here, unlike the core's verifiers that admit, authorize
+//! or verify credentials, which refuse on a frozen list: Atem's reading,
+//! for Astation's agreement. A read releases nothing to anyone; whether a
+//! custodian on a frozen list answers an unlock request is the request
+//! check's to decide.
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::custodians::{Standing, custodian, standing};
 use super::object::{CustodyObject, Order, STORAGE_KEY_BYTES};
 use super::{Code, CustodyResult, Refusal};
+use crate::canonical::MAX_SAFE_INTEGER;
 use crate::encoding::Hash32;
 use crate::error::Error;
 use crate::keys::enc_kid;
@@ -94,15 +117,34 @@ impl Floor {
         })
     }
 
-    /// Exactly those three fields: both integers from 1, a hash of 64
-    /// lowercase hex.
+    /// Exactly those three fields: both integers from 1 to 2^53−1 (a
+    /// copy's bounds: no copy carries more), a hash of 64 lowercase hex.
     pub fn from_json(value: &Value) -> Option<Floor> {
         let o = value.as_object().filter(|o| o.len() == 3)?;
+        let integer = |k: &str| {
+            o.get(k)?
+                .as_u64()
+                .filter(|n| (1..=MAX_SAFE_INTEGER).contains(n))
+        };
         Some(Floor {
-            host_trust_gen: o.get("host_trust_gen")?.as_u64().filter(|n| *n >= 1)?,
-            epoch: o.get("epoch")?.as_u64().filter(|n| *n >= 1)?,
+            host_trust_gen: integer("host_trust_gen")?,
+            epoch: integer("epoch")?,
             body_hash: Hash32::from_hex(o.get("body_hash")?.as_str()?).ok()?,
         })
+    }
+
+    /// Raises this floor to an accepted read's ([`Opened::floor`]), never
+    /// lowering it: only a read of a higher order moves it. At the same
+    /// order the floor already kept stays (run after it, the other read would
+    /// have been `conflict`). For a host with no floor yet, the read's floor
+    /// is the floor. Gives whether it moved.
+    pub fn raise(&mut self, read: &Floor) -> bool {
+        if read.order() > self.order() {
+            *self = read.clone();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -255,20 +297,24 @@ impl CheckedCopy {
         self.object.ct()
     }
 
-    /// Steps 14 and 15 on what the seal opened to: exactly 32 bytes
-    /// (`open_failed` otherwise), whose `key_check` is the body's
-    /// (`key_check_mismatch` otherwise). A seal that doesn't open is
-    /// `open_failed` too, the app's own verdict. On a copy whose signature
-    /// verified, either means the host wrote a copy that doesn't open: the
-    /// app reports it to the owner.
-    pub fn finish_open(&self, plaintext: &[u8]) -> CustodyResult<Opened> {
+    /// Steps 14 and 15 on what the app's open of the seal gave: `None`
+    /// when the seal didn't open (another `info`, a non-empty AAD, other
+    /// bytes), `open_failed`; else the plaintext, which must be exactly 32
+    /// bytes (`open_failed` otherwise) whose `key_check` is the body's
+    /// (`key_check_mismatch` otherwise). On a copy whose signature verified,
+    /// either means the host wrote a copy that doesn't open: the app reports
+    /// it to the owner (never so for `unavailable`: see [`read_copy`]).
+    pub fn finish_open(&self, opened: Option<&[u8]>) -> CustodyResult<Opened> {
+        let plaintext =
+            opened.ok_or_else(|| Refusal::new(Code::OpenFailed, "the seal doesn't open"))?;
         if plaintext.len() != STORAGE_KEY_BYTES {
             return Err(Refusal::new(
                 Code::OpenFailed,
                 format!("the plaintext is {} bytes, not 32", plaintext.len()),
             ));
         }
-        // Straight into the wiped buffer: no other copy of the key.
+        // Into the wiped buffer, and hashed from there in place
+        // (`key_check`): no other copy of the key in this crate's buffers.
         let mut storage_key = Zeroizing::new([0u8; STORAGE_KEY_BYTES]);
         storage_key.copy_from_slice(plaintext);
         let body = self.object.body();
@@ -280,15 +326,19 @@ impl CheckedCopy {
         }
         Ok(Opened {
             storage_key,
+            host_id: body.rotation.host_id.clone(),
             floor: Floor::of(&self.object),
         })
     }
 }
 
-/// An accepted read: the storage key (wiped when dropped) and the reader's
-/// new floor for the host.
+/// An accepted read: the storage key (wiped when dropped), the host it is
+/// the key of, and the reader's new floor for that host (keep it under
+/// `host_id`, with [`Floor::raise`] if reads of a host may run at once).
 pub struct Opened {
     pub storage_key: Zeroizing<[u8; STORAGE_KEY_BYTES]>,
+    /// The copy's own `host_id`: the host whose floor this is.
+    pub host_id: String,
     pub floor: Floor,
 }
 
@@ -296,13 +346,15 @@ impl std::fmt::Debug for Opened {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Opened")
             .field("storage_key", &"<32 bytes>")
+            .field("host_id", &self.host_id)
             .field("floor", &self.floor)
             .finish()
     }
 }
 
 /// Checks 2 to 13 of a read by `reader` (its device id) at `list`'s head,
-/// with its `floor` for the copy's host (none before its first read of the
+/// with its `floor` for the copy's own host (`object.body().rotation
+/// .host_id`, never the slot asked for; none before its first read of that
 /// host) and its clock `now_ms` ([`custodian_now`]).
 pub fn check_copy(
     object: &CustodyObject,
@@ -344,6 +396,9 @@ pub fn check_copy(
 /// [`CheckedCopy::finish_open`]. A key provider that fails other than with
 /// a seal that doesn't open, or whose key isn't the `enc_key` `list` names
 /// for the reader, is `unavailable`: nothing is decided about the copy.
+/// The app reads again later; it never reports the host for it (only
+/// `open_failed` and `key_check_mismatch` on a signed copy say the host
+/// wrote a copy that doesn't open).
 #[allow(clippy::too_many_arguments)]
 pub fn read_copy(
     bytes: &[u8],
@@ -367,15 +422,11 @@ pub fn read_copy(
             "the provider's enc_key isn't the one the list names for the reader",
         ));
     }
-    let plaintext =
-        match provider.hpke_open(enc_key, checked.enc(), checked.ct(), checked.info(), b"") {
-            Ok(plaintext) => plaintext,
-            Err(Error::OpenFailed) => {
-                return Err(Refusal::new(Code::OpenFailed, "the seal doesn't open"));
-            }
-            Err(e) => return Err(unavailable(e)),
-        };
-    checked.finish_open(&plaintext)
+    match provider.hpke_open(enc_key, checked.enc(), checked.ct(), checked.info(), b"") {
+        Ok(plaintext) => checked.finish_open(Some(&plaintext)),
+        Err(Error::OpenFailed) => checked.finish_open(None),
+        Err(e) => Err(unavailable(e)),
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +463,35 @@ mod tests {
         ] {
             assert_eq!(Floor::from_json(&bad), None, "{bad}");
         }
+    }
+
+    /// A floor holds a copy's integers only: 2^53−1 at most.
+    #[test]
+    fn a_floor_is_bounded_as_a_copy_is() {
+        let at = |n: u64| json!({"host_trust_gen": n, "epoch": n, "body_hash": "ab".repeat(32)});
+        assert!(Floor::from_json(&at(MAX_SAFE_INTEGER)).is_some());
+        assert_eq!(Floor::from_json(&at(MAX_SAFE_INTEGER + 1)), None);
+        assert_eq!(Floor::from_json(&at(u64::MAX)), None);
+    }
+
+    /// Two reads of one host that ran at once may finish in either order:
+    /// `raise` keeps the higher, and at the same order the one it holds.
+    #[test]
+    fn raising_a_floor_never_lowers_it() {
+        let floor = |host_trust_gen, epoch, b| Floor {
+            host_trust_gen,
+            epoch,
+            body_hash: Hash32([b; 32]),
+        };
+        let mut kept = floor(1, 3, 3);
+        assert!(!kept.raise(&floor(1, 2, 2)), "a lower read finishing later");
+        assert_eq!(kept, floor(1, 3, 3));
+        assert!(!kept.raise(&floor(1, 3, 9)), "the same order, another body");
+        assert_eq!(kept, floor(1, 3, 3));
+        assert!(kept.raise(&floor(2, 1, 1)), "a newer generation");
+        assert_eq!(kept, floor(2, 1, 1));
+        assert!(kept.raise(&floor(2, 2, 7)));
+        assert_eq!(kept, floor(2, 2, 7));
     }
 
     #[test]

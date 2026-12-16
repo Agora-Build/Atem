@@ -33,16 +33,18 @@
 //! [`seal_copy`] is both. [`SealedCopy::from_parts`] reads back what the
 //! agent hands the runtime.
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
-use super::custodians::Custodian;
+use super::custodians::{Custodian, custodians};
 use super::{Code, CustodyResult, Refusal};
+use crate::canonical::{self, Numbers};
 use crate::domain::{self, SignLabel};
 use crate::encoding::{Hash32, b64u, b64u_decode, enc, hex_decode_array, u64_field};
 use crate::error::{Error, Result};
 use crate::hpke::{self, Sealed};
 use crate::keys::{Alg, PublicKey, enc_kid};
-use crate::membership::Head;
 use crate::membership::entry::id_ok;
+use crate::membership::{Head, Membership};
 use crate::provider::{KeyId, KeyProvider};
 use crate::signed::{self, SealedPart, SignedObject};
 
@@ -317,6 +319,12 @@ pub(crate) fn kid_ok(kid: &str) -> bool {
 /// lets whoever holds the key (a manager that received it another way, the
 /// bridge; the host reading the Station's answers) check it against the
 /// host's signature.
+///
+/// The key is hashed where it lies: each field goes to the hasher after its
+/// 4-byte length, as `enc` lays them out, so no buffer of this crate holds a
+/// copy of it (`enc` would, freed unwiped). The hasher's own 64-byte block,
+/// on the stack, is the one residue (sha2 0.10 doesn't wipe it), as for
+/// every hash, HMAC or HKDF of a secret in the core.
 pub fn key_check(
     account_id: &str,
     host_id: &str,
@@ -325,7 +333,8 @@ pub fn key_check(
     storage_kid: &str,
     storage_key: &[u8],
 ) -> Hash32 {
-    Hash32::of_enc(&[
+    let mut hasher = Sha256::new();
+    for field in [
         domain::CUSTODY_KEY_CHECK.as_bytes(),
         account_id.as_bytes(),
         host_id.as_bytes(),
@@ -333,7 +342,12 @@ pub fn key_check(
         &u64_field(epoch),
         storage_kid.as_bytes(),
         storage_key,
-    ])
+    ] {
+        let len = u32::try_from(field.len()).expect("a key_check field is under 4 GiB");
+        hasher.update(len.to_be_bytes());
+        hasher.update(field);
+    }
+    Hash32(hasher.finalize().into())
 }
 
 /// The seal's HPKE `info`: `enc(["atem-custody-seal-v1", account_id,
@@ -365,9 +379,9 @@ pub fn seal_info(rotation: &Rotation, custodian: &CustodianRef) -> Vec<u8> {
     ])
 }
 
-/// `sealed_hash = SHA-256(enc([enc, ct]))`.
-pub fn sealed_hash(enc_key: &[u8], ct: &[u8]) -> Hash32 {
-    Hash32::of_enc(&[enc_key, ct])
+/// `sealed_hash = SHA-256(enc([enc, ct]))`, `enc` the encapsulated key.
+pub fn sealed_hash(enc: &[u8], ct: &[u8]) -> Hash32 {
+    Hash32::of_enc(&[enc, ct])
 }
 
 /// A custody object, read strictly (step 1 of a read) or built and signed
@@ -490,17 +504,17 @@ pub struct SealedCopy {
 }
 
 impl SealedCopy {
-    /// Reads back a body and a sealed part (as the agent hands them): the
-    /// body strictly, at most 4,096 bytes of `jcs`, `enc` 32 and `ct` 48
-    /// bytes, and `sealed_hash` naming them. Refused `malformed`, or
-    /// `bad_sealed` for a `sealed_hash` that names another sealed part.
-    pub fn from_parts(body: &Value, enc_key: &[u8], ct: &[u8]) -> CustodyResult<SealedCopy> {
-        signed::check_body(body)
-            .ok()
-            .filter(|(label, _)| *label == SignLabel::Custody)
-            .ok_or_else(|| Refusal::malformed("not a custody body within its bounds"))?;
-        let body = CustodyBody::read(body)?;
-        let enc: [u8; ENC_BYTES] = enc_key
+    /// Reads back a body and a sealed part as the agent hands them: the
+    /// body's JSON bytes strictly (at most 16 KiB as received, strict I-JSON:
+    /// a duplicate key is refused, never collapsed; then the body's rules and
+    /// at most 4,096 bytes of `jcs`), `enc` 32 and `ct` 48 bytes, and
+    /// `sealed_hash` naming them. Refused `malformed`, or `bad_sealed` for a
+    /// `sealed_hash` that names another sealed part.
+    pub fn from_parts(body: &[u8], enc: &[u8], ct: &[u8]) -> CustodyResult<SealedCopy> {
+        let value = canonical::parse_strict(body, MAX_OBJECT_BYTES, Numbers::IntegersOnly)
+            .map_err(|e| Refusal::malformed(format!("the body isn't strict I-JSON: {e:?}")))?;
+        let body = check_built(&value)?;
+        let enc: [u8; ENC_BYTES] = enc
             .try_into()
             .map_err(|_| Refusal::malformed("enc isn't 32 bytes"))?;
         let ct: [u8; CT_BYTES] = ct
@@ -517,6 +531,11 @@ impl SealedCopy {
 
     pub fn body(&self) -> &CustodyBody {
         &self.body
+    }
+
+    /// The body's compact JSON, as the agent hands it to the runtime.
+    pub fn body_json(&self) -> String {
+        self.body.to_json().to_string()
     }
 
     pub fn enc(&self) -> &[u8; ENC_BYTES] {
@@ -547,8 +566,9 @@ impl SealedCopy {
 /// ephemeral (the cred agent's side): the `info` of this body, an empty
 /// AAD, the custodian's `enc_key` (X25519), then the body with its
 /// `key_check` and `sealed_hash`. The fields are checked by the body's own
-/// reader first: anything it would refuse is refused here,
-/// `Error::Malformed`.
+/// reader before anything is sealed: anything it would refuse is refused
+/// here, `Error::Malformed`. Nothing here checks the rotation against a
+/// device list: [`seal_rotation`] does, and seals to its custodians.
 pub fn seal_body(
     rotation: &Rotation,
     custodian: &Custodian,
@@ -557,6 +577,35 @@ pub fn seal_body(
     let (custodian, recipient, info) = prepare(rotation, custodian)?;
     let sealed = hpke::seal(&recipient, &info, b"", storage_key)?;
     finish_body(rotation, custodian, storage_key, sealed)
+}
+
+/// One copy of a rotation per custodian at `list`'s head (the host's
+/// committed list), each sealed with a fresh ephemeral ([`seal_body`]), by
+/// device id. Refused (`Error::Malformed`) unless the rotation is the
+/// list's: its account and genesis, `signed_at_head` the list's head, and
+/// the host current there at the rotation's generation. A copy that every
+/// reader would refuse (`head_mismatch`, `not_a_custodian`, a generation
+/// not current) is never sealed. No custodian at the head: none.
+pub fn seal_rotation(
+    list: &Membership,
+    rotation: &Rotation,
+    storage_key: &[u8; STORAGE_KEY_BYTES],
+) -> Result<Vec<SealedCopy>> {
+    if rotation.account_id != list.account_id() || rotation.genesis_hash != list.genesis_hash() {
+        return Err(Error::Malformed("the rotation is another list's"));
+    }
+    if rotation.signed_at_head != list.head() {
+        return Err(Error::Malformed("the rotation isn't at the list's head"));
+    }
+    if list.host(&rotation.host_id).map(|h| h.host_trust_gen) != Some(rotation.host_trust_gen) {
+        return Err(Error::Malformed(
+            "the host isn't current at the rotation's generation",
+        ));
+    }
+    custodians(list)
+        .iter()
+        .map(|custodian| seal_body(rotation, custodian, storage_key))
+        .collect()
 }
 
 /// `seal_body` with the HPKE ephemeral `DeriveKeyPair(ikm_e)` (known-answer
@@ -599,7 +648,21 @@ pub fn seal_copy_with_ikm(
     seal_body_with_ikm(rotation, custodian, storage_key, ikm_e)?.sign(provider, host_key)
 }
 
-/// The custodian as the body names it, its X25519 key, and the `info`.
+/// A body value by the rules of a signed body (`jcs` at most 4,096 bytes,
+/// no array, `v` 1) and then the reader's: one rule for what is built and
+/// what is read.
+fn check_built(body: &Value) -> CustodyResult<CustodyBody> {
+    signed::check_body(body)
+        .ok()
+        .filter(|(label, _)| *label == SignLabel::Custody)
+        .ok_or_else(|| Refusal::malformed("not a custody body within its bounds"))?;
+    CustodyBody::read(body)
+}
+
+/// The custodian as the body names it, its X25519 key, and the `info`,
+/// once the rotation's fields pass the reader's rules (checked on the body
+/// with placeholder hashes, which have the real ones' form): nothing is
+/// sealed for fields a reader would refuse.
 fn prepare(
     rotation: &Rotation,
     custodian: &Custodian,
@@ -612,6 +675,15 @@ fn prepare(
         device_id: custodian.device_id.clone(),
         enc_kid: enc_kid(&custodian.enc_key)?,
     };
+    let probe = CustodyBody {
+        rotation: rotation.clone(),
+        custodian: custodian.clone(),
+        key_check: Hash32([0; 32]),
+        sealed_hash: Hash32([0; 32]),
+    };
+    check_built(&probe.to_json()).map_err(|_| {
+        Error::Malformed("the rotation's fields are outside the custody body's rules")
+    })?;
     let info = seal_info(rotation, &custodian);
     Ok((custodian, recipient, info))
 }
@@ -622,15 +694,21 @@ fn finish_body(
     storage_key: &[u8; STORAGE_KEY_BYTES],
     sealed: Sealed,
 ) -> Result<SealedCopy> {
-    let body = CustodyBody {
-        rotation: rotation.clone(),
-        custodian,
-        key_check: rotation.key_check(storage_key),
-        sealed_hash: sealed.hash(),
-    };
-    // One rule for what is built and what is read.
-    SealedCopy::from_parts(&body.to_json(), &sealed.enc, &sealed.ct)
-        .map_err(|_| Error::Malformed("the rotation's fields are outside the custody body's rules"))
+    let ct: [u8; CT_BYTES] = sealed
+        .ct
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Malformed("a sealed storage key is 48 bytes"))?;
+    Ok(SealedCopy {
+        body: CustodyBody {
+            rotation: rotation.clone(),
+            custodian,
+            key_check: rotation.key_check(storage_key),
+            sealed_hash: sealed.hash(),
+        },
+        enc: sealed.enc,
+        ct,
+    })
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! Station, no cred agent, no clock (a custodian's clock is its caller's,
 //! [`custodian_now`]).
 //!
-//! - [`custodians`]: who a custodian is at a device list's head: a native
+//! - [`custodians`](mod@custodians): who a custodian is at a device list's head: a native
 //!   member in effect holding `manage` whose `auth_key` is P-256
 //!   (`Membership::current_manager_key` with a P-256 key), with its
 //!   `enc_key` and `enc_kid`; and the [`Standing`] of any device id;
@@ -17,12 +17,14 @@
 //!   builder ([`seal_body`] then [`SealedCopy::sign`], or [`seal_copy`]):
 //!   HPKE base mode with R9.9's suite and an empty AAD, the plaintext the
 //!   32-byte storage key, then Ed25519 by the host's `host_channel_key`
-//!   over `enc(["atem-custody-v1", jcs(body)])`;
+//!   over `enc(["atem-custody-v1", jcs(body)])`; [`seal_rotation`] seals
+//!   a rotation to the custodians of the list it is at, and only then;
 //! - [`reader`]: a custodian's read, checks 1 to 15 in the design's order,
 //!   in two phases because the app opens the seal itself (the Mac's
 //!   `enc_key` is derived from a Secure Enclave key): [`check_copy`] runs 2
 //!   to 13 and gives the seal's `info`; [`CheckedCopy::finish_open`] takes
-//!   the plaintext and runs 14 and 15. [`read_copy`] is both, with the
+//!   what the app's open gave (the plaintext, or nothing) and runs 14 and
+//!   15. [`read_copy`] is both, with the
 //!   open through a [`KeyProvider`](crate::KeyProvider). Its [`Floor`]
 //!   (the order and body hash of the newest copy read per host) and its
 //!   clock ([`custodian_now`], the larger of the wall clock and a durable
@@ -44,7 +46,7 @@ pub use bridge::check_bridge;
 pub use custodians::{Custodian, Standing, custodian, custodians, standing};
 pub use object::{
     CustodianRef, CustodyBody, CustodyObject, Order, Rotation, SealedCopy, key_check, seal_body,
-    seal_copy, seal_info, sealed_hash,
+    seal_copy, seal_info, seal_rotation, sealed_hash,
 };
 #[cfg(feature = "test-vectors")]
 pub use object::{seal_body_with_ikm, seal_copy_with_ikm};
@@ -102,7 +104,9 @@ pub enum Code {
     HeadUnknown,
     /// Not a verdict on the copy: the reader's key provider failed (other
     /// than a seal that doesn't open), or its `enc_key` isn't the one its
-    /// device list names. Nothing was decided; read again.
+    /// device list names. Nothing was decided: read again later. Never a
+    /// reason to report the host (as `open_failed` and `key_check_mismatch`
+    /// on a signed copy are).
     Unavailable,
 }
 
