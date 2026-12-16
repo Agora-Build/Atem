@@ -72,6 +72,12 @@ pub struct TrustStore {
     astations: HashMap<String, AstationTrust>,
     #[serde(default)]
     pending: HashMap<String, AstationTrust>,
+    /// Unlock custody's state (the cred agent's, custody.rs: the write log,
+    /// the running rotation, the last complete one, an alarm; plan ruling
+    /// O1). Kept as read here and parsed strictly by its one reader, so a
+    /// damaged object stops custody, not every other use of this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custody: Option<serde_json::Value>,
     /// Every top-level field this build doesn't know, kept as read and
     /// written back, so a later build's fields (a ticket, a list) survive a
     /// rewrite by this one. Builds released before it drop what they don't
@@ -226,6 +232,16 @@ impl TrustStore {
 
     pub fn escrowed_kid(&self) -> Option<&str> {
         self.escrowed_storage_kid.as_deref()
+    }
+
+    /// Unlock custody's state as stored (custody.rs reads it).
+    pub fn custody(&self) -> Option<&serde_json::Value> {
+        self.custody.as_ref()
+    }
+
+    /// Replaces unlock custody's state (custody.rs writes it).
+    pub fn set_custody(&mut self, custody: serde_json::Value) {
+        self.custody = Some(custody);
     }
 
     pub fn set_escrowed_kid(&mut self, storage_kid: &str) {
@@ -537,6 +553,35 @@ mod tests {
             store.extra.keys().collect::<Vec<_>>(),
             ["later_field", "later_flag"]
         );
+    }
+
+    /// Unlock custody's object is kept exactly as written (custody.rs reads
+    /// it strictly), across another writer's update, and is no extra.
+    #[test]
+    fn the_custody_object_survives_other_updates_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        let custody = serde_json::json!({"v": 1, "log": [], "anything": {"x": [1, 2]}});
+        TrustStore::update(&path, |store| {
+            assert!(store.custody().is_none());
+            store.set_custody(custody.clone());
+            Ok(())
+        })
+        .unwrap();
+        TrustStore::update(&path, |store| {
+            store.record_abandoned("0a0b0c0d");
+            Ok(())
+        })
+        .unwrap();
+        let store = TrustStore::load_from(&path).unwrap();
+        assert_eq!(store.custody(), Some(&custody));
+        assert!(store.extra.is_empty());
+        // None is never written.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"custody\""));
+        let empty = crate::paths::CredPaths::in_dir(&dir.path().join("other")).trust;
+        TrustStore::default().save_to(&empty).unwrap();
+        assert!(!std::fs::read_to_string(&empty).unwrap().contains("custody"));
     }
 
     #[cfg(unix)]
