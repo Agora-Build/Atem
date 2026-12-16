@@ -761,6 +761,14 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   one only when no sealed file (current, `.next`, `.prev`) and no rotation
   in progress carries that kid (a stale `.next` is deleted first), and
   records the kid so it is never used again.
+- **Unlock custody (#234, built in the cred agent behind the custody
+  gate).** The custodians' rotation keeps its state in `cred/state.json`'s
+  `custody` object (the write log, the running rotation, the last complete
+  one, an alarm), writes `device_keys.sealed.next` only after it, and
+  promotes it once every custodian at the committed head holds the new key
+  (the current file then `.prev`, deleted after a removal or demotion; a
+  plain `device_keys` deleted at the first completion). See "The cred agent
+  reads the list itself".
 - Until build step 2b, the agent opened `K` grants and handed `K` back to
   the caller for `data_keys.enc`; grants that arrive while it is locked are
   ignored and requested again after `atem cred unlock`.
@@ -1017,7 +1025,10 @@ but for the shared core's object and reader (row 1 of the build), the
 Station's put rule, the relay frames and the host's reading of the answers
 (row 2), and the unlock statements, a custodian's checks of a request, the
 time bound and which answers end an unlock (row 3): `atem_client::custody`,
-below.**
+below; and the cred agent's part (row 8: its own reading of the list, the
+rotation's requests, the custody state and the file rules,
+`src/memory/custody.rs`, served only by debug builds until the cutover),
+"The cred agent reads the list itself" below.**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1797,6 +1808,94 @@ them and whose grants count. Its caller, the runtime, doesn't.
 - This adds the device list's parser (JSON, signatures, the chain's rules)
   to the process that holds the keys: a larger surface there. It is the
   shared core's reader, the one hosts and apps already run.
+
+Built in the cred agent (plan row 8, `src/memory/custody.rs`; protocol
+v2, no bump; `"custody": 1` in the agent's `status` only in a build that
+serves the requests, which until the cutover is a debug build, as the
+runtime's custody gate is; a release build refuses them `custody_off`; a
+locked agent refuses all but `custody_status`, `cred_locked`):
+- **The list.** `membership::committed_head`: `membership.json`, its
+  freeze marker and fault record (never the carriage or the intent), at the
+  last committed head whatever its state, with why it isn't reconciled
+  (`frozen`, `held`). It is read with the host's own reader,
+  `Membership::from_stored`, which checks the chain from the genesis the
+  pin wrote there and keeps the runtime's recorded decisions (plan rulings
+  O3 and O4: `verify_chain` would restart a pending recovery's wait at the
+  agent's own clock), and its account must be the one this device was
+  verified in (`cred/state.json`). A stop at a deferred entry lives only
+  in the runtime, which doesn't begin a rotation then (O3).
+- **`custody_begin{created_at, reason}`.** `created_at` is a reading of
+  `D` the runtime passes in, since it is in each seal's `info` (O2); the
+  agent builds the bodies, the runtime only signs. Refused: an unreconciled
+  list (`list_not_reconciled`), this host not current there
+  (`host_not_current`), no custodian (`no_custodian`: nothing written, no
+  plain copy, O15), a rotation running (`rotation_running`), an alarm in
+  this generation (`custody_alarm`, O24), keys opened from `.prev`
+  (`via_prev`), a `.next` or rotation of the home Astation's flow
+  (`next_in_the_way`), a current file not under the key it holds
+  (`files_changed`). Then, in this order: an unfinished custody rotation's
+  `.next` (one whose key went with an earlier process, or one abandoned) is
+  kept as `.prev`, since a custodian's newest copy may name its kid (the
+  file table's "the unfinished `.next` becomes `.prev`"); the epoch (one
+  past the write log's highest for this generation, its highest order kept
+  through every pruning) and a kid never used here (not the current,
+  escrowed or abandoned kids, nor any the custody state or a sealed file
+  names) are drawn; one copy is sealed per custodian at the committed head
+  (`custody::seal_rotation`); the rotation and every copy's write-log entry
+  (generation, epoch, kid, `sealed_hash`, custodian) are written to
+  `cred/state.json`; then `.next` (with the account keys); then the copies
+  go back: `{device_id, body (no sig), enc, ct}`.
+- **`custody_seal_for{device_id}`.** A custodian at the committed head
+  now: the copy it was sealed (the same bytes; the runtime's Ed25519
+  signature is the same too, so the Station answers `unchanged`), or, for
+  one that joined, a copy of this rotation (its epoch, kid and
+  `created_at`) at the head it was judged at, logged before it is handed
+  out. One that left gets nothing, not even its earlier copy.
+- **`custody_answer{device_id, epoch, storage_kid, outcome, stored?}`.**
+  The core's `read_answer`, with the write log and the keys held (the
+  current file's, and `.next`'s): `done` (recorded in memory), `next_epoch`
+  (the epoch kept durably as the highest order, the rotation abandoned),
+  `alarm` (recorded durably, the rotation abandoned) or `retry`. An answer
+  that names another rotation than the running one is refused
+  `not_this_rotation` and moves nothing: the agent's side of retiring an
+  abandoned rotation's request ids.
+- **`custody_complete{excused}`.** Every custodian at the committed head
+  done, or refused `not_a_custodian` and named in `excused` by the runtime
+  (which fetched the list first); never with none done; refused on an
+  unreconciled list. The decision is written first (`completing`), then
+  `device_keys.sealed` becomes `.prev` and `.next` becomes
+  `device_keys.sealed`, `.prev` is deleted when the rotation followed a
+  custodian's removal or demotion (a custodian the last complete rotation
+  sealed for is none at this one's begin), a plain `device_keys` is deleted,
+  and the state records the last complete rotation and prunes the log to
+  it. A crash anywhere after the decision: the agent's next start rolls it
+  forward, each step idempotent. A step that fails in a running agent:
+  `custody_complete` again finishes it. `follow_up` when a custodian it
+  sealed for left: another rotation follows. The agent then holds the new
+  key, `escrowed` in its `status`.
+- **`custody_status`** (read only, resent on a dropped connection): the
+  list's state, head, this host's generation and the custodians; the
+  recorded rotation (live in this agent or abandoned; sealed, done,
+  refused); the last complete rotation; the highest order; an alarm; a
+  plain file.
+- **The custody state** is `cred/state.json`'s `custody` object (O1),
+  read strictly (a damaged one stops custody, `custody_state`, and nothing
+  else) and written under `state.lock`: the write log (at most 1,024
+  entries: the running rotation's and the last complete one's, this
+  generation's), the highest order, the running rotation, the last
+  complete one with the custodians it sealed for, and an alarm (a later
+  generation's first rotation drops it).
+- **Readings beyond the text (Atem's, host-side, no wire change):**
+  `prev_storage_kid` names the current file's kid when that key is held
+  outside the host (the home Astation escrowed it, or it is the last
+  complete custody rotation's), and is absent at a host's first sealing (a
+  fresh pairing, a plain file's re-seal), as the vectors' reset and host-b
+  copies are; a rotation whose key went with its process (a restart, a
+  lock) is abandoned at the next begin, as one an answer abandons; a
+  completion an earlier process decided is finished by a later request only
+  once the current file carries its key (what is left needs none), else at
+  the agent's next start; a `K` installed during a rotation is sealed into
+  `.next` too; the home Astation's abandon never names a custody kid.
 
 **The host's head** (**agreed with Astation, #120 7727695614**). Before it
 seals a rotation, the host brings its committed list to the head its Station
