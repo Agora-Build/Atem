@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::memory::crypto::EncryptionMode;
-use crate::memory::encoding::{dec, enc, read_u64, u64_field};
+#[cfg(test)]
+use crate::memory::encoding::u64_field;
+use crate::memory::encoding::{dec, enc, read_u64};
 
 /// A statement as it travels: its exact encoded bytes and a 64-byte `r ‖ s`
 /// signature, both base64.
@@ -215,77 +217,14 @@ pub fn sealed_hash(encapped: &[u8], ciphertext: &[u8]) -> [u8; 32] {
     Sha256::digest(enc(&[encapped, ciphertext])).into()
 }
 
-/// Asks the home Astation to release this device's storage key. Signed by
-/// the unlock-auth key; `e_pub` is a single-use X25519 key the release is
-/// sealed to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnlockRequest {
-    pub account: String,
-    pub device_id: String,
-    /// `/proc/sys/kernel/random/boot_id`, empty where there is none.
-    pub boot_id: String,
-    /// Empty until auto-unlock tickets (build step 7).
-    pub ticket: String,
-    pub e_pub: [u8; 32],
-    pub nonce: [u8; 32],
-    /// Unix seconds.
-    pub time: u64,
-    /// The storage key the device asks for: `device_keys.sealed`'s header.
-    pub storage_kid: String,
-}
-
-impl UnlockRequest {
-    pub const LABEL: &'static str = "atem-unlock-request-v1";
-
-    pub fn encode(&self) -> Vec<u8> {
-        enc(&[
-            Self::LABEL.as_bytes(),
-            self.account.as_bytes(),
-            self.device_id.as_bytes(),
-            self.boot_id.as_bytes(),
-            self.ticket.as_bytes(),
-            &self.e_pub,
-            &self.nonce,
-            &u64_field(self.time),
-            self.storage_kid.as_bytes(),
-        ])
-    }
-
-    pub fn parse(fields: &[Vec<u8>]) -> Result<Self> {
-        expect(fields, Self::LABEL, 9)?;
-        Ok(Self {
-            account: text(&fields[1])?,
-            device_id: text(&fields[2])?,
-            boot_id: text(&fields[3])?,
-            ticket: text(&fields[4])?,
-            e_pub: key32(&fields[5])?,
-            nonce: key32(&fields[6])?,
-            time: read_u64(&fields[7])?,
-            storage_kid: text(&fields[8])?,
-        })
-    }
-}
-
-/// SHA-256 of the exact request bytes: what the grant and the HPKE info bind to.
-pub fn unlock_request_hash(statement: &[u8]) -> [u8; 32] {
-    Sha256::digest(statement).into()
-}
-
-/// HPKE `info` for a storage key released to an unlock request's `e_pub`.
-pub fn unlock_info(
-    account: &str,
-    device_id: &str,
-    storage_kid: &str,
-    request_hash: &[u8; 32],
-) -> Vec<u8> {
-    enc(&[
-        b"atem-unlock-info-v1",
-        account.as_bytes(),
-        device_id.as_bytes(),
-        storage_kid.as_bytes(),
-        request_hash,
-    ])
-}
+// `atem-unlock-request-v1`, `SHA-256` of its exact bytes and the seal's
+// `atem-unlock-info-v1`: the shared core's one definition (plan ruling O29;
+// e2e-encryption.md "Unlock custody (#234)"), which every custodian reads.
+// Step 2a's bytes are unchanged (kat_tests.rs). The reader is strict: a
+// ticket must be empty until build step 7.
+pub use atem_client::custody::unlock::{
+    UnlockRequest, request_hash as unlock_request_hash, unlock_info,
+};
 
 /// Astation's answer to one unlock request: which storage key it released.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -674,12 +613,9 @@ mod tests {
             storage_kid: "0a1b2c3d".into(),
         };
         let bytes = request.encode();
+        assert_eq!(UnlockRequest::parse(&bytes).unwrap(), request);
         assert_eq!(
-            UnlockRequest::parse(&dec(&bytes).unwrap()).unwrap(),
-            request
-        );
-        assert_eq!(
-            unlock_request_hash(&bytes),
+            unlock_request_hash(&bytes).0,
             <[u8; 32]>::from(Sha256::digest(&bytes))
         );
         let grant = UnlockGrant {
@@ -687,7 +623,7 @@ mod tests {
             sign_gen: 1,
             device_id: "dev".into(),
             storage_kid: "0a1b2c3d".into(),
-            request_hash: unlock_request_hash(&bytes),
+            request_hash: unlock_request_hash(&bytes).0,
             sealed_hash: [3; 32],
         };
         assert_eq!(

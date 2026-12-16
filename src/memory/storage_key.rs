@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::memory::account_keys::AccountKeys;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
-use crate::memory::encoding::{dec, enc};
+use crate::memory::encoding::enc;
 use crate::memory::statements::{
     SignedWire, StorageAck, UnlockGrant, UnlockRequest, sealed_hash, unlock_request_hash,
     verify_astation,
@@ -206,7 +206,7 @@ pub fn check_unlock_grant(
     request_bytes: &[u8],
     grant: &UnlockGrantWire,
 ) -> Result<CheckedGrant> {
-    let request_hash = unlock_request_hash(request_bytes);
+    let request_hash = unlock_request_hash(request_bytes).0;
     let sign_pub = STANDARD.decode(&pins.astation_sign_pub)?;
     let granted = UnlockGrant::parse(&verify_astation(&sign_pub, &grant.grant)?)?;
     if granted.account != pins.data_account {
@@ -225,7 +225,7 @@ pub fn check_unlock_grant(
         bail!("unlock grant has an invalid storage key id");
     }
     // Astation releases the key the request names, nothing else.
-    let requested = UnlockRequest::parse(&dec(request_bytes)?)?;
+    let requested = UnlockRequest::parse(request_bytes)?;
     if granted.storage_kid != requested.storage_kid {
         bail!(
             "unlock grant releases a different storage key ({}) than the request names ({})",

@@ -58,6 +58,7 @@ pub mod object;
 pub mod reader;
 pub mod reference;
 pub mod station;
+pub mod unlock;
 
 pub use answers::{Alarm, AnswerAction, HeldKeys, PutRef, Retry, WriteLog, Written, read_answer};
 pub use bridge::check_bridge;

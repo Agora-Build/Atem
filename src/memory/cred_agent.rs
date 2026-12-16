@@ -15,7 +15,6 @@ use crate::memory::cred_keys::{
     LIST_UNAVAILABLE,
 };
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
-use crate::memory::encoding::dec;
 use crate::memory::crypto::EncryptionMode;
 use crate::memory::grant::{GrantWire, hpke_open, hpke_seal, open_grant as open_sealed_grant};
 use crate::memory::statements::{
@@ -1113,7 +1112,7 @@ impl CredAgent {
         let request_bytes = STANDARD
             .decode(request)
             .context("unlock request is not base64")?;
-        let sent = UnlockRequest::parse(&dec(&request_bytes)?)?;
+        let sent = UnlockRequest::parse(&request_bytes)?;
         if sent.e_pub != pending.e_pub || sent.nonce != pending.nonce {
             bail!("the unlock reply answers a different request");
         }
@@ -2384,7 +2383,7 @@ mod tests {
         assert_ne!(first.nonce, second.nonce);
         let (_, signed) = request(&agent, &paths, 7);
         let parsed =
-            UnlockRequest::parse(&dec(&STANDARD.decode(&signed.statement).unwrap()).unwrap())
+            UnlockRequest::parse(&STANDARD.decode(&signed.statement).unwrap())
                 .unwrap();
         assert_eq!(
             (parsed.boot_id.as_str(), parsed.ticket.as_str(), parsed.time),
@@ -2404,7 +2403,7 @@ mod tests {
         .to_bytes();
         // The relay swaps in its own e_pub: Astation's unlock-auth check fails.
         let mut swapped =
-            UnlockRequest::parse(&dec(&STANDARD.decode(&honest.statement).unwrap()).unwrap())
+            UnlockRequest::parse(&STANDARD.decode(&honest.statement).unwrap())
                 .unwrap();
         swapped.e_pub = relay_key;
         let forged = SignedWire {

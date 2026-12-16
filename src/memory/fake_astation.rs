@@ -11,7 +11,6 @@ use crate::memory::account_keys::AccountKeys;
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, build_unlock_request, test_agent};
 use crate::memory::crypto::EncryptionMode;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
-use crate::memory::encoding::dec;
 use crate::memory::grant::{GrantWire, hpke_open, hpke_seal, seal_k_grant};
 use crate::memory::statements::{
     AccountState, DeviceVerified, FakeAstation, SignedWire, StorageAbandon, StorageAck,
@@ -207,14 +206,14 @@ impl FakeKeyServer {
     /// "Touch ID approved": releases the storage key the request names.
     pub fn grant_unlock(&self, request: &SignedWire) -> Result<UnlockGrantWire> {
         let bytes = STANDARD.decode(&request.statement)?;
-        let kid = UnlockRequest::parse(&dec(&bytes)?)?.storage_kid;
+        let kid = UnlockRequest::parse(&bytes)?.storage_kid;
         self.unlock_grant(&self.astation, request, &kid)
     }
 
     /// Like `grant_unlock`, but a request naming the pending key confirms it first.
     pub fn grant_unlock_confirming(&mut self, request: &SignedWire) -> Result<UnlockGrantWire> {
         let bytes = STANDARD.decode(&request.statement)?;
-        let kid = UnlockRequest::parse(&dec(&bytes)?)?.storage_kid;
+        let kid = UnlockRequest::parse(&bytes)?.storage_kid;
         // Only a request the unlock-auth key signed may settle a rotation.
         verify_device(&self.unlock_auth_pub, request).context("unlock-auth signature")?;
         if self
@@ -235,9 +234,9 @@ impl FakeKeyServer {
         request: &SignedWire,
         kid: &str,
     ) -> Result<UnlockGrantWire> {
-        let fields =
-            verify_device(&self.unlock_auth_pub, request).context("unlock-auth signature")?;
-        let parsed = UnlockRequest::parse(&fields)?;
+        verify_device(&self.unlock_auth_pub, request).context("unlock-auth signature")?;
+        let statement = STANDARD.decode(&request.statement)?;
+        let parsed = UnlockRequest::parse(&statement)?;
         if parsed.account != ACCOUNT || parsed.device_id != DEVICE_ID {
             bail!("unlock request for another account or device");
         }
@@ -252,7 +251,7 @@ impl FakeKeyServer {
                     .map(|(_, key)| *key)
             })
             .ok_or_else(|| anyhow!("Astation holds no storage key {kid}"))?;
-        let request_hash = unlock_request_hash(&STANDARD.decode(&request.statement)?);
+        let request_hash = unlock_request_hash(&statement).0;
         let (encapped, ciphertext) = hpke_seal(
             &parsed.e_pub,
             &unlock_info(ACCOUNT, DEVICE_ID, kid, &request_hash),

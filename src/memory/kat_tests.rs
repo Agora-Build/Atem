@@ -379,7 +379,7 @@ fn unlock_vectors() {
     assert_eq!(hex(&request.e_pub), E_PUB);
     let request = request.encode();
     assert_eq!(hex(&request), UNLOCK_REQUEST);
-    let request_hash = unlock_request_hash(&request);
+    let request_hash = unlock_request_hash(&request).0;
     assert_eq!(hex(&request_hash), UNLOCK_REQUEST_HASH);
     // Ed25519 is deterministic, so the unlock-auth signature is fixed too.
     let signed = device_keys().unlock_auth_key().sign_statement(&request);
