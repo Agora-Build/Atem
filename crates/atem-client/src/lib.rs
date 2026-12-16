@@ -91,6 +91,17 @@
 //!   key rules, and the signer rule (any current P-256 manager by the
 //!   device list); a manager's builder and signer.
 //!
+//! Unlock custody (e2e-encryption.md "Unlock custody (#234)", agreed with
+//! Astation, #120 7727695614):
+//!
+//! - [`custody`]: the custody object (`atem-custody`), a host's copy of its
+//!   storage key for one custodian, signed by its `host_channel_key` and
+//!   sealed to the custodian's `enc_key`: its strict reader, the seal's
+//!   `info`, `key_check` and `sealed_hash`, the host's builder; the
+//!   custodians at a head (P-256 managers in effect); a custodian's read
+//!   (checks 1 to 15, in two phases around the app's own open) with its
+//!   floor and high-water clock; the bridge's check of a handed-over copy.
+//!
 //! Delegated host work (`designs/delegated-host-work.md`):
 //!
 //! - [`control`]: control records (`atem-host-work-control`, I.5.3), the
@@ -114,6 +125,7 @@ pub mod channel;
 pub mod connect;
 pub mod control;
 pub mod credentials;
+pub mod custody;
 pub mod domain;
 pub mod encoding;
 pub mod error;
