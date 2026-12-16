@@ -68,7 +68,12 @@
 //!   commit, never twice (a second Esc could read as Claude Code's rewind);
 //!   the reports of earlier Escs are read before the row is decided, and
 //!   while the session journal is halted one of a running turn waits,
-//!   uncounted, for the restart (M3). A stop of another principal's task,
+//!   uncounted (M3). Only a restart ends a halt, and it decides the row as
+//!   the channel's `work_interrupt` would be decided then: the Esc only
+//!   when the start's reconciliation rebound that turn, still running (its
+//!   worker adopted); a turn that ended, an agent gone (`outcome_unknown`)
+//!   or a turn still being reconciled gets nothing, and the row goes, so it
+//!   never outlives the restart. A stop of another principal's task,
 //!   or of a task outside the delegated lifecycle, changes nothing. A
 //!   stop's answer goes nowhere: the task's state shows it.
 //! - **Early stops:** a stop whose task isn't here yet is kept (`native_stops`:
@@ -763,10 +768,12 @@ impl HostBridge {
                 match self.interrupt_plan(&a, &host, task, rollback.as_ref(), at.wall, cx) {
                     Ok(Interrupt::NotRunning(_)) => Decision::Nothing,
                     // A plain interrupt of a turn that runs, while the
-                    // session journal is halted: its Esc can't go before
-                    // the restart and nothing durable would carry it, so it
-                    // waits (uncounted: a halt ends only with the restart;
-                    // M3). With `rollback`, the stop intent carries it.
+                    // session journal is halted: its Esc can't go and
+                    // nothing durable would carry it, so it waits
+                    // (uncounted: a halt ends only with a restart, which
+                    // decides it as any row, the Esc only if the turn was
+                    // rebound and still runs; M3). With `rollback`, the stop
+                    // intent carries it.
                     Ok(Interrupt::Go(plan))
                         if plan.rollback.is_none()
                             && matches!(plan.now, AttemptNow::Running { .. })

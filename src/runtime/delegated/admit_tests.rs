@@ -1997,6 +1997,88 @@ fn a_cancel_whose_attempt_started_is_answered_busy() {
     });
 }
 
+/// B's `task` of `prompt` runs: its agent replies and its turn ends, so it
+/// awaits its result (a message's task).
+async fn ad_run_awaiting(rig: &mut LocalRig, task: &str, prompt: &str) {
+    rig.until(|r| input(r).contains(prompt)).await;
+    rig.until(|r| stored_record(r, task).turn_id.is_some())
+        .await;
+    reply(rig, task, "the answer", &[]).unwrap();
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    rig.until(|r| stored_record(r, task).status.state == WorkState::AwaitingResult)
+        .await;
+}
+
+/// Row 6 re-review, Minor 3: B's `complete` and `cancel` find an
+/// `outcome_unknown` task as the channel's `work_complete` and
+/// `work_cancel` would, reconciled from its receipt first (row 6 review
+/// M5: `mailbox_reconcile`, the rule natives' admission shares). Each task
+/// ran to its turn's end, awaiting its result (a message's task), and is
+/// recorded `outcome_unknown`: the `complete`
+/// completes the first with B's result, no refusal going back; the
+/// `cancel` of the second reconciles it, saved as awaiting its result, and
+/// isn't reached (`busy` by its own id).
+#[test]
+fn a_host_senders_stop_reconciles_an_outcome_unknown_task_first() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = sp_host(&mut rig, root, &os);
+        ad_deliver(&mut rig, &mut host, &[]);
+        let unknown = |rig: &LocalRig, task: &str| {
+            let mut r = stored_record(rig, task);
+            r.status.state = WorkState::OutcomeUnknown;
+            r.status.detail = details::AGENT_EXITED.into();
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .save_work(&r)
+                .unwrap();
+        };
+        let refusals = |rig: &LocalRig, id: &str| -> Vec<String> {
+            ad_statuses(rig)
+                .into_iter()
+                .filter_map(|(_, s)| match s {
+                    ResultPlain::Refusal { object_id, refused } if object_id == id => Some(refused),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let first = host_task(&mut rig, &host.s, "AD_RECONCILE_COMPLETE", start + HOUR);
+        ad_run_awaiting(&mut rig, &first, "AD_RECONCILE_COMPLETE").await;
+        unknown(&rig, &first);
+        let complete = ad_inbox_stop(&rig, &first, true, start + HOUR);
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        let done = stored_record(&rig, &first).status;
+        assert_eq!(
+            (done.state, done.result),
+            (WorkState::Completed, Some(ad_snapshot()))
+        );
+        assert_eq!(refusals(&rig, &complete), Vec::<String>::new());
+
+        let second = host_task(&mut rig, &host.s, "AD_RECONCILE_CANCEL", start + HOUR);
+        // Host senders' gate open for the start (this rig's passes keep no
+        // Station link).
+        rig.bridge.start_view().gates.set_mailbox(true);
+        ad_run_awaiting(&mut rig, &second, "AD_RECONCILE_CANCEL").await;
+        unknown(&rig, &second);
+        let cancel = ad_inbox_stop(&rig, &second, false, start + HOUR);
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        assert_eq!(
+            stored_record(&rig, &second).status.state,
+            WorkState::AwaitingResult,
+            "reconciled, saved"
+        );
+        assert_eq!(refusals(&rig, &cancel), ["busy"]);
+    });
+}
+
 /// Ruling R45: the sender's resend of an admitted request, read while the
 /// mailbox's claim holds (a duplicate there, never reaching admission),
 /// marks the message's status owed again, so a status the Station lost

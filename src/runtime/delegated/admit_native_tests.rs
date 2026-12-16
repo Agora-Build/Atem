@@ -1776,13 +1776,30 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
 }
 
 /// Review M3: a plain `interrupt` of a running turn while the session
-/// journal is halted can't write its Esc before the restart, and nothing
-/// durable would carry it: the row waits, uncounted (a halt ends only with
-/// the restart, so counting would settle it a minute later), and is never
-/// lost to a refusal; no Esc goes.
+/// journal is halted can't write its Esc, and nothing durable would carry
+/// it: the row waits, uncounted (a halt ends only with a restart, so
+/// counting would settle it a minute later), never lost to a refusal, and
+/// no Esc goes. The restart decides it as the channel's `work_interrupt`
+/// would be decided then (row 6 re-review, Minor 1): the turn, reconciled
+/// with its adopted worker's chat, still runs, so the Esc goes once; with
+/// the worker gone the turn is `outcome_unknown`, the row goes and no Esc
+/// is written. Either way the row never outlives the restart.
 #[test]
 fn an_a_plain_interrupt_waits_while_the_journal_is_halted() {
-    local_test(async |root| {
+    an_halted_interrupt(false);
+}
+
+/// [`an_a_plain_interrupt_waits_while_the_journal_is_halted`], the
+/// worker gone at the restart: nothing to interrupt, the row goes.
+#[test]
+fn an_a_plain_interrupt_held_by_a_halt_goes_at_a_restart_that_ends_the_turn() {
+    an_halted_interrupt(true);
+}
+
+/// A plain `interrupt` read while the journal is halted, then a restart
+/// that adopts the worker (or, with `gone`, finds it gone).
+fn an_halted_interrupt(gone: bool) {
+    local_test(async move |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
@@ -1817,6 +1834,28 @@ fn an_a_plain_interrupt_waits_while_the_journal_is_halted() {
         assert_eq!(pending_write(&rig, &attempt), None);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 0);
+
+        // The restart (no clean close: the halt).
+        restart(&mut rig, root, &os, gone, true);
+        assert!(!rig.bridge.host.journal_halted());
+        // The new run's link sync makes the native tables its own.
+        passes(&mut rig, 2);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0, "decided at the restart");
+        assert_eq!(an_refusal(&rig, &row), None);
+        assert!(rig.bridge.work.native_admit_failures.is_empty());
+        if gone {
+            let receipt = rig.bridge.host.attempt_receipt(&attempt, &task).unwrap();
+            assert_eq!(receipt.state, wire::ReceiptState::OutcomeUnknown);
+            assert_eq!(pending_write(&rig, &attempt), None);
+            settle(&mut rig).await;
+            assert_eq!(escs(&rig), 0);
+        } else {
+            escs_reach(&rig, 1).await;
+            passes(&mut rig, 2);
+            settle(&mut rig).await;
+            assert_eq!(escs(&rig), 1, "once");
+        }
     });
 }
 
