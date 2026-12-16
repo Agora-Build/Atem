@@ -17,13 +17,17 @@
 //!   step 5 on what the open with `E` gave ([`CheckedGrant::finish_open`]);
 //! - [`window`]: old disk images' time bound: W ([`W_MS`]), the stale-key
 //!   confirmation's facts ([`StaleKey`]), the release log and its alarm
-//!   ([`Released`], [`release_alarm`]), UTC dates.
+//!   ([`Released`], [`release_alarm`]), UTC dates;
+//! - [`run`]: which answers end an unlock ([`UnlockRun`]: a grant, the
+//!   owner's denial or expiry; automatic refusals recorded), with the retry
+//!   for a held kid (plan rulings O10 and O11) and `revoked` (O16).
 //!
 //! Every Atem reading here, for Astation's agreement, is marked where it is
 //! made.
 pub mod check;
 pub mod grant;
 pub mod request;
+pub mod run;
 pub mod window;
 
 pub use check::{
@@ -35,6 +39,7 @@ pub use grant::{
     check_grant, sign_unlock_grant,
 };
 pub use request::{MAX_BOOT_ID_BYTES, UnlockRequest, request_hash, unlock_info};
+pub use run::{Answer, Ended, Recorded, Step, UNLOCK_TTL_MS, UnlockRun};
 pub use window::{
     DAY_MS, KEEP_ALIVE_MS, RELEASE_MARGIN_MS, ReleaseAlarm, Released, StaleKey, W_MS,
     legacy_pin_by, release_alarm, utc_date,

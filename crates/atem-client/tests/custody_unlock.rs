@@ -21,7 +21,9 @@
 //!   real custodians' grants by the core's own builder;
 //! - `grant_checks`: the host's check of each (steps 1 to 4 at its committed
 //!   head, or the home's branch with its pinned `astation_sign_pub`), then
-//!   step 5's open with `E`, to the storage key.
+//!   step 5's open with `E`, to the storage key;
+//! - `unlock_runs`: which answers end an unlock (a grant, the owner's denial
+//!   or expiry) and which are recorded.
 //!
 //! The rest of the file (rows 1 and 2) is `tests/custody.rs`'s. The file
 //! holds `epoch` 2^53 (`epoch-too-big`), beyond strict I-JSON, so it is read
@@ -30,12 +32,12 @@ mod support;
 
 use std::collections::BTreeMap;
 
+use atem_client::custody::unlock::{Answer, Ended, RequestRefusal, UnlockRequest, UnlockRun};
 use atem_client::custody::unlock::{
     Confirmation, DeniedCode, GrantCode, GrantRefusal, GrantWire, HeldKid, Judge, Mode,
     REQUEST_WINDOW_MS, Released, UnlockGrantRequest, UnlockGrantV2, Verdict, W_MS, check_grant,
     check_request, release_alarm, request_hash, sign_unlock_grant, unlock_info,
 };
-use atem_client::custody::unlock::{RequestRefusal, UnlockRequest};
 use atem_client::custody::{CustodyBody, CustodyObject, custodian_now, read_copy};
 use atem_client::domain::{SignLabel, SigningInput};
 use atem_client::encoding::{Hash32, enc, hex};
@@ -1425,4 +1427,66 @@ fn the_grant_builder_refuses_what_it_mustnt_sign() {
     // The signing input names its label.
     assert_eq!(request.signing_input().label(), SignLabel::UnlockGrantV2);
     let _ = SigningInput::fields(SignLabel::UnlockGrantV2, &[]);
+}
+
+// ----------------------------------------------------------- unlock runs
+
+/// Each run: its answers in order (expiry by the host); which ended it, by
+/// whom, and what was recorded.
+#[test]
+fn every_unlock_run_ends_only_by_a_grant_a_denial_or_expiry() {
+    let rig = Rig::load();
+    let runs = rig.cases("unlock_runs");
+    assert_eq!(runs.len(), 4);
+    for case in runs {
+        let name = s(&case["name"]);
+        let mut run = UnlockRun::new("u-1", "5c6d7e8f");
+        for answer in case["answers"].as_array().unwrap() {
+            let custodian = s(&answer["custodian"]);
+            match s(&answer["code"]) {
+                "expired" => {
+                    assert_eq!(custodian, "host");
+                    assert!(run.expire("u-1"), "{name}");
+                }
+                "granted" => {
+                    run.answer("u-1", custodian, Answer::Granted);
+                }
+                code => {
+                    let code = DeniedCode::of_str(code).unwrap();
+                    run.answer(
+                        "u-1",
+                        custodian,
+                        Answer::Denied {
+                            code,
+                            revoked: false,
+                            held: None,
+                        },
+                    );
+                }
+            }
+        }
+        let expect = &case["expect"];
+        let (ended_by, by) = match run.ended() {
+            None => (Value::Null, None),
+            Some(Ended::Expired) => (json!("expired"), Some("host")),
+            Some(Ended::Granted { custodian, .. }) => (json!("granted"), Some(custodian.as_str())),
+            Some(Ended::OwnerDenied { custodian, .. }) => {
+                (json!("owner_denied"), Some(custodian.as_str()))
+            }
+        };
+        assert_eq!(ended_by, expect["ended_by"], "{name}");
+        if let Some(by) = by {
+            assert_eq!(by, s(&expect["custodian"]), "{name}");
+            assert_eq!(run.ended().unwrap().by(), s(&expect["ended_by"]));
+        } else {
+            assert!(expect.get("custodian").is_none());
+        }
+        let recorded: Vec<Value> = run
+            .recorded()
+            .iter()
+            .map(|r| json!({"custodian": r.custodian, "code": r.code.as_str()}))
+            .collect();
+        assert_eq!(json!(recorded), expect["recorded"], "{name}");
+        assert_eq!(run.is_open("u-1"), run.ended().is_none(), "{name}");
+    }
 }
