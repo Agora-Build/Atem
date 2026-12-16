@@ -80,6 +80,12 @@ pub enum SignLabel {
     /// `atem-cred-grant-v1`: an index or scope key sealed to a host, over
     /// fields (its own statement, never `atem-grant-v1`).
     CredGrant,
+    /// `atem-custody` bodies (`custody`; e2e-encryption.md "Unlock custody
+    /// (#234)", agreed with Astation, #120 7727695614): a host's copy of its
+    /// storage key for one custodian, signed by its `host_channel_key` (its
+    /// newest `add_host`'s `host_key`), its sealed part beside it. A label
+    /// nothing else uses.
+    Custody,
 }
 
 impl SignLabel {
@@ -106,6 +112,7 @@ impl SignLabel {
             SignLabel::CredManifest => "atem-cred-manifest-v1",
             SignLabel::ScopeDirectory => "atem-scope-directory-v1",
             SignLabel::CredGrant => "atem-cred-grant-v1",
+            SignLabel::Custody => "atem-custody-v1",
         }
     }
 
@@ -144,6 +151,7 @@ impl SignLabel {
             "atem-verifier-report" => Some(SignLabel::VerifierReport),
             "atem-signer-report" => Some(SignLabel::SignerReport),
             "atem-station-binding" => Some(SignLabel::StationBinding),
+            "atem-custody" => Some(SignLabel::Custody),
             _ => None,
         }
     }
@@ -239,6 +247,17 @@ pub const CRED_GRANT_INFO: &str = "atem-cred-grant-info-v1";
 pub const IDX_NAME: &str = "atem-idx-name-v1";
 /// `I_scope`, the same under this `info`.
 pub const IDX_SCOPE: &str = "atem-idx-scope-v1";
+/// Unlock custody (`custody`; e2e-encryption.md "Unlock custody (#234)"):
+/// the HPKE `info` label of a custody copy's sealed part.
+pub const CUSTODY_SEAL: &str = "atem-custody-seal-v1";
+/// A custody copy's `key_check`: `SHA-256(enc([this, account_id, host_id,
+/// u64(host_trust_gen), u64(epoch), storage_kid, storage_key]))`.
+pub const CUSTODY_KEY_CHECK: &str = "atem-custody-key-check-v1";
+/// Reserved (session-v1 R9.1; plan ruling O17): a custodian's signature
+/// over the Station's short-lived read challenge, routine, with no owner
+/// confirmation. The challenge's format is Astation's, so nothing signs
+/// under it yet: no [`SignLabel`] until Astation gives it.
+pub const ASTATION_CUSTODY_READ: &str = "astation-custody-read-v1";
 
 #[cfg(test)]
 mod tests {
@@ -246,7 +265,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 21] = [
+    const LABELS: [SignLabel; 22] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -268,6 +287,7 @@ mod tests {
         SignLabel::ScopeDirectory,
         SignLabel::CredGrant,
         SignLabel::NativeEnvelope,
+        SignLabel::Custody,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -293,6 +313,7 @@ mod tests {
             SignLabel::ScopeDirectory => 18,
             SignLabel::CredGrant => 19,
             SignLabel::NativeEnvelope => 20,
+            SignLabel::Custody => 21,
         }
     }
 
@@ -436,6 +457,28 @@ mod tests {
         assert_eq!(IDX_SCOPE, "atem-idx-scope-v1");
     }
 
+    /// Unlock custody's copy (e2e-encryption.md "Unlock custody (#234)"):
+    /// its own body type, signing label and seal and key-check domains,
+    /// and the Station's read label reserved (no signer yet: its challenge
+    /// is Astation's), each distinct from every other domain string
+    /// (`every_domain_string_is_distinct`).
+    #[test]
+    fn the_custody_object_has_its_own_labels() {
+        assert_eq!(
+            SignLabel::of_body_type("atem-custody"),
+            Some(SignLabel::Custody)
+        );
+        assert_eq!(SignLabel::Custody.as_str(), "atem-custody-v1");
+        assert_eq!(SignLabel::Custody.body_version(), 1);
+        assert_eq!(SignLabel::of_body_type("atem-custody-v1"), None);
+        assert_eq!(CUSTODY_SEAL, "atem-custody-seal-v1");
+        assert_eq!(CUSTODY_KEY_CHECK, "atem-custody-key-check-v1");
+        assert_eq!(ASTATION_CUSTODY_READ, "astation-custody-read-v1");
+        // Reserved only: no body type and no signing label carries it.
+        assert_eq!(SignLabel::of_body_type(ASTATION_CUSTODY_READ), None);
+        assert!(LABELS.iter().all(|l| l.as_str() != ASTATION_CUSTODY_READ));
+    }
+
     #[test]
     fn every_domain_string_is_distinct() {
         let signing = LABELS.map(SignLabel::as_str);
@@ -472,6 +515,9 @@ mod tests {
             CRED_GRANT_INFO,
             IDX_NAME,
             IDX_SCOPE,
+            CUSTODY_SEAL,
+            CUSTODY_KEY_CHECK,
+            ASTATION_CUSTODY_READ,
             // The signer report's retired v1 label: never reused.
             "atem-signer-report-v1",
         ];

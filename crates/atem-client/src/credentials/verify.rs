@@ -9,9 +9,11 @@
 //!
 //! 1. the parse ([`super::statements`]): `malformed`, exit 6;
 //! 2. the signer's class at the reader's committed head: first, a frozen
-//!    list (a fork, §R9.4) verifies nothing, `list_frozen`, exit 5, as
-//!    every other verifier of the core refuses on a frozen list; absent,
-//!    `signer_unknown`, exit 1 (the list may be behind); removed, a
+//!    list (a fork, §R9.4) verifies nothing, `list_frozen`, exit 5, as the
+//!    core's verifiers that admit or authorize refuse on a frozen list (a
+//!    custody copy's reader is the exception: it judges at the committed
+//!    head, `custody::reader`, Atem's reading for Astation's agreement);
+//!    absent, `signer_unknown`, exit 1 (the list may be behind); removed, a
 //!    service, a host (current or removed), the recovery key, or no
 //!    `manage`, `signer_not_manager`, and so (Atem's reading, for
 //!    Astation's confirmation) the subject of a `recovery_add` still

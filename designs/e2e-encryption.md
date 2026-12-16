@@ -1012,7 +1012,9 @@ behind the same sealed file.
 
 ### Unlock custody (#234) (not implemented)
 
-**Agreed with Astation (Atem #234; #120 7727695614); not implemented.**
+**Agreed with Astation (Atem #234; #120 7727695614); not implemented,
+but for the shared core's object and reader (row 1 of the build:
+`atem_client::custody`, below).**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1039,8 +1041,12 @@ What it replaces ("Keys on disk (atem)", "Unlock policy"):
   (src/memory/storage_key.rs:204–266).
 
 `K` grants (`atem-grant-v1`) don't change here. The formats get one
-definition in the shared core, `atem_client::custody` (to be written, with
-UniFFI exports), as credentials get `atem_client::credentials`: the host
+definition in the shared core, `atem_client::custody` (built in the shared
+core: the object, its strict reader, the seal's `info`, `key_check`,
+`sealed_hash` and the host's builder, the custodians at a head, a
+custodian's read in two phases with its floor and clock, and the bridge;
+its UniFFI exports, the Station's put rule and the unlock statements are
+still to be written), as credentials get `atem_client::credentials`: the host
 builds the object, the Station checks it, and the Mac and the phones read
 it through the bindings. The bindings give the checks (a read's, a put's, a
 request's and a grant's), the seal's `info` and the `key_check` check, and
@@ -1225,6 +1231,13 @@ Atem's revoked-grants quarantine does (`runtime/journal/revoked_quarantine`).
 So a clock set back doesn't reopen a window. A custodian clock once set far
 ahead keeps its mark ahead, so every unlock through it takes the stale-key
 path until real time catches up: a cost to availability only.
+
+A custodian whose device list is frozen (a fork, §R9.4) reads at its last
+committed head, as a custodian that is merely behind does: no check above
+refuses a frozen list (Atem's reading, for Astation's agreement; the core's
+verifiers that admit or authorize refuse on a frozen list). A read
+releases nothing to anyone; whether a custodian on a frozen list answers an
+unlock request is its request check's to decide.
 
 Then it raises its floor to the copy and checks the copy against its
 release log ("Old disk images: the time bound"). A custodian reads its copy of a
@@ -1738,10 +1751,18 @@ owner's decisions of 2026-12-12):
   sealed part).
   - The receiving manager checks the object as at a read, except that
     `custodian` names the handing manager, which must be a custodian at
-    its head.
+    its head. As at a read's step 10, the object must be sealed to the
+    handing manager's `enc_key` (`not_for_this_key`, after the handing
+    manager's and the receiver's `not_a_custodian`: Atem's reading of "as
+    at a read", for Astation's agreement; built in the shared core,
+    `custody::check_bridge`).
   - It checks the key against the object's `key_check` (`key_check_mismatch`
     otherwise), takes the object's order as its floor, and answers
-    requests for that kid until a copy of its own replaces it.
+    requests for that kid until a copy of its own replaces it. That floor
+    names the handing manager's copy, so a copy of the receiver's own at the
+    same order (host and receiver may disagree for a while on a
+    kit-restored manager's standing) then reads `conflict`: harmless, the
+    same kid and key, which it answers from the bridged key.
   - The host accepts its grant as any custodian's: by its standing at the
     host's head, not by who sealed to it.
   - The handoff's format is Astation's.
@@ -1805,7 +1826,13 @@ own crates in a throwaway test, which isn't in the repository:
 - the `unlock_requested` hints' signatures and seals;
 - the grants' RFC 6979 bytes with the `p256` crate.
 
-The shared core's tests (to be written) replace it.
+The shared core's tests replace it: `crates/atem-client/tests/custody.rs`
+reproduces the inputs' keys, the chain with its heads, custodians and
+hosts, every object with its making written down (byte for byte, the
+valid copies by the core's own builder), every read (in both of the
+bindings' phases) and every bridge. The Station's sequences, the host's
+readings of answers, the requests, grants and hints are to be run as the
+build reaches them.
 
 The device list is log L (E1–E6) and seven entries of the file's own, each
 signed by dev-mac:
