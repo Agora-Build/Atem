@@ -252,11 +252,26 @@ pub struct HostFeatures {
     /// delegated tasks still open, with or without control tables) or
     /// can't be read at the start.
     pub controls: bool,
+    /// Unlock custody's plumbing (e2e-encryption.md "Unlock custody
+    /// (#234)"; the custody build plan's row 7), on a host with a pinned
+    /// device list (`HostBridge::custody_runs`): the local link's proxied
+    /// route proof (`app::local_route_proof_for`), the delegated clock
+    /// `D`, and the Station link's device-list part and custody puts
+    /// without the control feeds. Debug builds only, the hook's
+    /// `host.unlock` (plan ruling O27), until the cutover (row 13) turns it
+    /// on in release builds. It turns on neither the control feeds'
+    /// enforcement nor any delegated feature, and none of them turns it on.
+    pub custody: bool,
 }
 
 /// The debug hook's name that turns `host.native_mail` off
 /// ([`HostFeatures::parse`]).
 const NO_NATIVE_MAIL: &str = "-host.native_mail";
+
+/// The debug hook's name that turns unlock custody's plumbing on
+/// ([`HostFeatures::custody`]; plan ruling O27: the feature `host.unlock`
+/// a custody host lists once custody ships).
+const CUSTODY_HOOK: &str = "host.unlock";
 
 impl HostFeatures {
     /// A hook value: comma-separated feature names (spaces around them
@@ -264,8 +279,9 @@ impl HostFeatures {
     /// (designs/offline-tasks.md §3.1), which naming it says again and
     /// `-host.native_mail` turns off (both at once refuse the value).
     /// `host.alerts`, `host.senders` or either form of `host.native_mail`
-    /// without `host.delegated` is ignored; an unknown name refuses the
-    /// whole value.
+    /// without `host.delegated` is ignored; `host.unlock` turns unlock
+    /// custody's plumbing on, alone ([`HostFeatures::custody`]); an unknown
+    /// name refuses the whole value.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(value: &str) -> Result<Self, String> {
         Self::read(value).map(|(features, _)| features)
@@ -281,6 +297,7 @@ impl HostFeatures {
         let value = value.trim();
         let (mut delegated, mut alerts, mut senders) = (false, false, false);
         let (mut native_mail, mut no_native_mail) = (false, false);
+        let mut custody = false;
         if !value.is_empty() {
             for name in value.split(',').map(str::trim) {
                 match name {
@@ -289,6 +306,7 @@ impl HostFeatures {
                     n if n == SENDERS_FEATURE => senders = true,
                     n if n == NATIVE_MAIL_FEATURE => native_mail = true,
                     NO_NATIVE_MAIL => no_native_mail = true,
+                    CUSTODY_HOOK => custody = true,
                     n => return Err(format!("unknown feature {n:?}")),
                 }
             }
@@ -315,6 +333,7 @@ impl HostFeatures {
                 senders: senders && delegated,
                 native_mail: delegated && !no_native_mail,
                 controls: delegated,
+                custody,
             },
             ignored,
         ))
@@ -781,6 +800,11 @@ mod imp {
                             if features.alerts { ", host.alerts on" } else { "" },
                             if features.senders { ", host.senders on" } else { "" },
                             if features.native_mail { "" } else { ", host.native_mail off" }
+                        );
+                    }
+                    if features.custody {
+                        eprintln!(
+                            "atem runtime: ATEM_TEST_HOST_FEATURES (debug build): host.unlock on (unlock custody's plumbing, with a pinned device list)"
                         );
                     }
                     features
@@ -1358,6 +1382,7 @@ mod tests {
             senders,
             native_mail: delegated,
             controls: delegated,
+            custody: false,
         }
     }
 
@@ -1414,6 +1439,53 @@ mod tests {
         ] {
             let error = HostFeatures::parse(refused).expect_err(refused);
             assert!(!error.is_empty(), "{refused}");
+        }
+    }
+
+    /// Unlock custody's plumbing (#234, plan row 7; the hook's name is
+    /// `host.unlock`, plan ruling O27): it turns `custody` on alone, with
+    /// or without `host.delegated`, never ignored for want of it, and
+    /// nothing else with it: no control feeds, no delegated feature, no
+    /// host key, mailbox or announcement.
+    #[test]
+    fn host_unlock_turns_custodys_plumbing_on_alone() {
+        let custody = HostFeatures::parse("host.unlock").unwrap();
+        assert_eq!(
+            custody,
+            HostFeatures {
+                custody: true,
+                ..HostFeatures::default()
+            }
+        );
+        assert!(!custody.controls && !custody.delegated);
+        assert!(!custody.host_key() && !custody.mailboxes());
+        assert!(custody.announced().is_empty());
+        assert_eq!(
+            HostFeatures::read(" host.unlock "),
+            Ok((custody, Vec::new()))
+        );
+        assert_eq!(
+            HostFeatures::parse("host.delegated,host.unlock,host.senders"),
+            Ok(HostFeatures {
+                custody: true,
+                ..on(true, false, true)
+            })
+        );
+        // Every other name keeps its meaning: none turns custody on.
+        for value in [
+            "",
+            "host.delegated",
+            "host.delegated,host.alerts,host.senders",
+        ] {
+            assert!(!HostFeatures::parse(value).unwrap().custody, "{value}");
+        }
+        for refused in [
+            "host.custody",
+            "HOST.UNLOCK",
+            "-host.unlock",
+            "host.unlock,",
+        ] {
+            assert!(HostFeatures::parse(refused).is_err(), "{refused}");
         }
     }
 
@@ -1794,10 +1866,12 @@ mod tests {
         unsafe {
             std::env::set_var(
                 "ATEM_TEST_HOST_FEATURES",
-                "host.delegated,host.alerts,host.senders",
+                "host.delegated,host.alerts,host.senders,host.unlock",
             )
         };
         assert_eq!(host_features(), HostFeatures::default());
         assert!(!host_features().delegated && !host_features().alerts && !host_features().senders);
+        // Unlock custody's plumbing too, until the cutover (#234, row 13).
+        assert!(!host_features().custody);
     }
 }

@@ -932,11 +932,14 @@ impl HostBridge {
         self.work.config = config;
         // With the control feeds on, a store that exists opens whatever
         // hosting's state, so a control state it keeps loads with hosting
-        // off too (ruling T35d, A); otherwise only with hosting on, as on
-        // main.
+        // off too (ruling T35d, A); with unlock custody's plumbing running
+        // (#234), the store opens (made if need be) whatever hosting's
+        // state, for the delegated clock `D` it keeps (`ensure_clock`);
+        // otherwise only with hosting on, as on main.
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
-        let wanted = self.work.config.enabled || (self.features.controls && exists);
+        let wanted =
+            self.work.config.enabled || (self.features.controls && exists) || self.custody_runs();
         if wanted && self.work.store.is_none() && !self.work.error {
             match Store::open(&state) {
                 Ok(store) => {
@@ -1892,19 +1895,23 @@ impl HostBridge {
     /// The delegated clock, built once the store is open (host-work-v1
     /// §11.6): with the control feeds on (`host.delegated`, or an
     /// opted-out host's controls-only mode: their acknowledgments and the
-    /// Station's time run on it), or while the store holds a delegated
-    /// task whatever the opt-in says now (step 4's Decision 10,
-    /// ruling T18a: such a task still expires at its deadline on it). The
-    /// store is asked once (an open-record index read); a store that can't
-    /// answer gets one.
+    /// Station's time run on it), whenever unlock custody's plumbing runs
+    /// (#234: a copy's `created_at` and the 24 h keep-alive are readings of
+    /// `D`; e2e-encryption.md "A rotation", "Build change", the custody
+    /// plan's row 7(b)), or while the store holds a delegated task whatever
+    /// the opt-in says now (step 4's Decision 10, ruling T18a: such a task
+    /// still expires at its deadline on it). The store is asked once (an
+    /// open-record index read); a store that can't answer gets one. Once
+    /// built, it stays for the run.
     fn ensure_clock(&mut self) {
         if self.work.clock.is_some() || self.work.error {
             return;
         }
+        let custody = self.custody_runs();
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let wanted = if self.features.controls {
+        let wanted = if self.features.controls || custody {
             true
         } else if self.work.clock_checked {
             false
@@ -4648,6 +4655,12 @@ mod local_tests {
         // Results at the turn's end (designs/task-results.md §1.12), v1
         // and delegated, on the helpers above.
         include!("turn_results_tests.rs");
+    }
+    /// Unlock custody's plumbing (#234, the custody plan's row 7), beside
+    /// the rig.
+    mod custody_tests {
+        use super::*;
+        include!("custody/bridge_tests.rs");
     }
     /// `host_routes` (`host.routes`), beside the rig.
     mod host_routes_tests {

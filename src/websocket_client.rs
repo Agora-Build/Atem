@@ -1014,6 +1014,14 @@ impl AstationClient {
         self.connect_suspension.take()
     }
 
+    /// A local link (Astation's `:8080`) opened without a local route
+    /// (`with_local_host_route`): it answers no challenge Astation's proxy
+    /// forwards until a reconnect gives it one (unlock custody's plumbing
+    /// once a list is pinned, #234: `App::route_reconnect_due`).
+    pub(crate) fn local_route_missing(&self) -> bool {
+        matches!(self.via, Some(LinkVia::Local)) && self.local_route.is_none()
+    }
+
     /// The local route answers nothing more on this socket (retired, or a
     /// challenge under another identity than the socket's).
     pub(crate) fn local_route_retired(&self) -> bool {

@@ -2320,8 +2320,16 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // §11.4 "An identity change" (with the control feeds on only: the
-        // Station link is there only then): the host's identity moved while its link
+        // The local link's proxied route proof follows the list as it is
+        // pinned or unpinned (unlock custody, #234; a constant with the
+        // control feeds alone): the next connect reads it, and a local
+        // link a pin left without its route reconnects once
+        // (`App::route_reconnect_due`).
+        app.local_route_proof =
+            crate::app::local_route_proof_for(self.features, self.custody_list());
+        // §11.4 "An identity change" (with the control feeds on, or unlock
+        // custody's plumbing: the Station link is there only then): the
+        // host's identity moved while its link
         // was up (a re-verify on the live link, this pass's re-pin
         // included), or while Astation authenticated the link again (its
         // Station link down until Astation answers, on the same socket):
@@ -2632,6 +2640,24 @@ impl HostBridge {
         #[cfg(not(test))]
         let listed = self.membership.is_some();
         listed && self.membership_error.is_none()
+    }
+
+    /// A device list pinned for this host, as unlock custody counts it
+    /// (#234): opened, and not one an unpairing left behind.
+    pub(super) fn custody_list(&self) -> bool {
+        self.list_pinned() && self.membership.as_ref().is_none_or(|m| !m.unpaired())
+    }
+
+    /// Unlock custody's plumbing runs (#234, the custody plan's row 7): its
+    /// gate on (`HostFeatures::custody`, the debug hook's `host.unlock`
+    /// until the cutover) on a host with a pinned device list
+    /// ([`HostBridge::custody_list`]), opted in to delegated work or not:
+    /// the Station link's device-list part and custody puts
+    /// (`sync_station_link`), the delegated clock (`ensure_clock`) and the
+    /// local link's proxied route proof (`app::local_route_proof_for`).
+    /// None of it turns on the control feeds or a delegated feature.
+    pub(super) fn custody_runs(&self) -> bool {
+        self.features.custody && self.custody_list()
     }
 
     /// `local` still has the authority of a verified host: paired, a pinned

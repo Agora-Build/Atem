@@ -172,10 +172,14 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     app.host_features = features;
     app.host_mode = Some(mode);
     // With the control feeds on (opted in; or not, with something kept
-    // from an earlier opt-in or a store that can't be read), its local link
-    // answers the Station's challenge that Astation's proxy forwards
-    // (design I.5.8).
-    app.local_route_proof = crate::app::local_route_proof_for(app.host_features);
+    // from an earlier opt-in or a store that can't be read), or unlock
+    // custody's plumbing on a host with a pinned list (#234), its local
+    // link answers the Station's challenge that Astation's proxy forwards
+    // (design I.5.8). The broker sets it again at every pass.
+    let pinned = profile
+        .as_ref()
+        .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());
+    app.local_route_proof = crate::app::local_route_proof_for(app.host_features, pinned);
     app.spawn_astation_connect();
     let options = server::Options {
         idle: idle_timeout(),
