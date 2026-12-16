@@ -19,15 +19,16 @@ use atem_client_ffi::station::{
     AckLedgerHandle, AckTransition, check_control_snapshot_consistency, relay_control_ack,
     relay_control_ack_refused, relay_control_sync, relay_control_sync_answers,
     relay_control_sync_refused, relay_control_sync_result, relay_decode_host_features,
-    relay_decode_to_host, relay_decode_to_station, relay_heads, relay_host_features,
-    relay_membership_fetch, relay_membership_fetch_refused, relay_membership_fetch_result,
-    report_answer,
+    relay_decode_to_host, relay_decode_to_host_with, relay_decode_to_station, relay_heads,
+    relay_host_features, relay_membership_fetch, relay_membership_fetch_refused,
+    relay_membership_fetch_result, report_answer,
 };
 use atem_client_ffi::types::{
     ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind,
     ControlSnapshotConsistency, ControlSnapshotMark, LedgerAlertInfo, LinkAssociationInfo, LogHead,
-    RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayRefusalCode, RelaySyncVerdict,
-    RelayToHost, RelayToStation, ReportAnswerKind, ReportIntentInfo, StationReport,
+    RelayAccept, RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayRefusalCode,
+    RelaySyncVerdict, RelayToHost, RelayToStation, ReportAnswerKind, ReportIntentInfo,
+    StationReport,
 };
 use serde_json::{Value, json};
 use support::*;
@@ -1634,4 +1635,33 @@ fn host_features_vectors_through_the_bindings() {
             case["label"]
         );
     }
+}
+
+/// Unlock custody's frames (#234) are in the shared core's readers, but the
+/// bindings export them with the rest of custody (plan row 5): until then
+/// each decoder reads them as any other relay message it doesn't take,
+/// `wrong_message`, and no binding type changes.
+#[test]
+fn custody_frames_wait_for_their_exports() {
+    let put = r#"{"object":{},"op":"custody_put","request_id":"5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d","type":"relay"}"#;
+    let result = r#"{"op":"custody_put_result","outcome":"head_unknown","request_id":"5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d","type":"relay"}"#;
+    assert_eq!(
+        code(relay_decode_to_station(put.into()).unwrap_err()),
+        "wrong_message"
+    );
+    assert_eq!(
+        code(relay_decode_to_host(result.into()).unwrap_err()),
+        "wrong_message"
+    );
+    let accept = RelayAccept {
+        mailbox: true,
+        native_mailbox: true,
+    };
+    assert_eq!(
+        code(relay_decode_to_host_with(result.into(), accept).unwrap_err()),
+        "wrong_message"
+    );
+    // The core reads both.
+    assert!(atem_client::control::ToStation::decode(put.as_bytes()).is_ok());
+    assert!(atem_client::control::ToHost::decode(result.as_bytes()).is_ok());
 }

@@ -4270,11 +4270,49 @@ def _read_refusal(v):
         raise Refused("malformed")  # exactly `forbidden` in this version
 
 
+# Unlock custody's frames (e2e-encryption.md "Unlock custody (#234)", "The
+# Station"): a put's outcomes, the order's four, then its refusals in the
+# order of its checks.
+CUSTODY_ORDER_OUTCOMES = ["stored", "unchanged", "custody_conflict", "custody_superseded"]
+CUSTODY_PUT_REFUSALS = [
+    "malformed", "not_this_host", "binding", "head_unknown", "host_not_current",
+    "host_trust_gen_not_current", "bad_signature", "head_mismatch", "not_a_custodian",
+    "not_for_this_key", "bad_sealed",
+]
+# The refusals whose put names no slot of the link's host: no stored (Atem's
+# reading, for Astation's agreement).
+CUSTODY_NO_SLOT = ["malformed", "not_this_host"]
+
+
+def _read_custody_put(v):
+    _relay_exact(v, ["type", "op", "request_id", "object"])
+    _relay_uuid4(_relay_text(v, "request_id"))
+    # A JSON object, kept as its text: its own checks are the put's (whose
+    # malformed is an outcome the Station answers), not the frame's.
+    if not isinstance(v.get("object"), dict):
+        raise Refused("malformed")
+
+
+def _read_custody_put_result(v):
+    _relay_exact(v, ["type", "op", "request_id", "outcome", "stored"])
+    _relay_uuid4(_relay_text(v, "request_id"))
+    outcome = _relay_text(v, "outcome")
+    if outcome not in CUSTODY_ORDER_OUTCOMES + CUSTODY_PUT_REFUSALS:
+        raise Refused("malformed")
+    if "stored" in v:
+        # Absent when the slot is empty, never null (ruling O21).
+        if not isinstance(v["stored"], dict) or outcome in CUSTODY_NO_SLOT:
+            raise Refused("malformed")
+    elif outcome in CUSTODY_ORDER_OUTCOMES:
+        raise Refused("malformed")  # the slot holds a copy after the order's four
+
+
 RELAY_READERS = {
     "to_station": {
         "control_sync": _read_control_sync,
         "control_ack": _read_control_ack,
         "membership_fetch": _read_membership_fetch,
+        "custody_put": _read_custody_put,
     },
     "to_host": {
         "control_sync_result": _read_control_sync_result,
@@ -4283,6 +4321,7 @@ RELAY_READERS = {
         "control_sync_refused": _read_refusal,
         "membership_fetch_refused": _read_refusal,
         "control_ack_refused": _read_refusal,
+        "custody_put_result": _read_custody_put_result,
     },
 }
 
@@ -4383,7 +4422,7 @@ def check_station_calls(file, data, report, context):
     control = context["host_work_control"]
     with report.case(file, "bound") as case:
         case.equal(data["max_message_bytes"], RELAY_MAX_BYTES, "R9.9's 262,144 bytes for every relay message")
-        case.equal(sorted(data), ["at_the_bound", "calls", "invalid", "kind", "matching", "max_message_bytes", "name", "note", "requires", "why_codes"], "fields")
+        case.equal(sorted(data), ["at_the_bound", "calls", "custody", "invalid", "kind", "matching", "max_message_bytes", "name", "note", "requires", "why_codes"], "fields")
         codes = data["why_codes"]
         case.check(len(set(codes)) == len(codes) and set(codes) == WHY_CODES, "why_codes: the vocabulary of reasons, each code once (O5)", f"got {codes}")
         case.check(all(re.fullmatch(RELAY_WHY, c) for c in codes), "each code a reason's form")
@@ -4644,6 +4683,155 @@ def check_station_calls(file, data, report, context):
         )
         counts = {b["name"] for b in data["invalid"] if b["code"] == "too_large"}
         case.check({"control_sync_result_65_records", "heads_65_feeds", "control_ack_65_results", "membership_fetch_result_65_entries"} <= counts, "65 records, feeds, results and entries")
+    check_custody_frames(file, data["custody"], report, context, names | seen | matched)
+
+
+# Every refused form of a custody frame the file must hold.
+CUSTODY_REFUSALS = {
+    "custody_put_unknown_field", "custody_put_request_id_missing", "custody_put_request_id_upper_case",
+    "custody_put_request_id_not_uuid_v4", "custody_put_object_missing", "custody_put_object_null",
+    "custody_put_object_a_string", "custody_put_object_an_array", "custody_put_object_with_a_duplicate_key",
+    "custody_put_read_by_a_host", "custody_put_result_unknown_field", "custody_put_result_request_id_missing",
+    "custody_put_result_outcome_missing", "custody_put_result_outcome_unknown", "custody_put_result_outcome_a_reads_code",
+    "custody_put_result_outcome_list_behind", "custody_put_result_stored_null", "custody_put_result_stored_a_string",
+    "custody_put_result_stored_without_stored", "custody_put_result_unchanged_without_stored",
+    "custody_put_result_custody_conflict_without_stored", "custody_put_result_custody_superseded_without_stored",
+    "custody_put_result_malformed_with_stored", "custody_put_result_not_this_host_with_stored",
+    "custody_put_result_read_by_the_station",
+}
+
+
+def check_custody_frames(file, custody, report, context, taken):
+    """Unlock custody's `custody_put` and `custody_put_result` (e2e-encryption.md
+    "Unlock custody (#234)", "The Station"), under the file's `custody`: read
+    by this file's own readers (written here from the design: exact fields, a
+    lowercase UUID v4 request_id, an object and a stored that are JSON objects,
+    the put's 15 outcomes exactly, stored present for the order's four, absent
+    for malformed and not_this_host and never null), as the §11.4 calls are:
+    every valid text is the compact RFC 8785 text of its own parse, its fields
+    are the text's and the other side refuses it; every object a golden carries
+    is one of custody/custody-v1.json's (read as plain JSON: it holds 2^53); a
+    text of exactly the bound is read and one byte over and 300,000 bytes are
+    too_large; every invalid text is refused with its code; each matching
+    verdict is this file's own matcher's (the same request_id, or
+    request_id)."""
+    with open(context["fixtures"] / "custody" / "custody-v1.json", encoding="utf-8") as f:
+        objects = json.load(f)["objects"]
+    custody_objects = {}
+    for o in objects:
+        try:
+            custody_objects[compact_ijson(o["object"])] = o["name"]
+        except NotStrict:
+            pass  # epoch-too-big: 2^53, no I-JSON text (no golden carries it)
+    with report.case(file, "custody: fields") as case:
+        case.equal(sorted(custody), ["at_the_bound", "calls", "invalid", "matching", "note"], "fields")
+    names = set()
+    forms = set()
+    for call in custody["calls"]:
+        name, op, direction = call["name"], call["op"], call["direction"]
+        with report.case(file, f"custody call {name}") as case:
+            case.check(name not in names and name not in taken and re.fullmatch(r"[a-z0-9_]+", name) is not None, "a name of its own")
+            names.add(name)
+            wire = call["wire"]
+            case.equal(sorted(call), ["direction", "fields", "name", "note", "op", "wire"], "case fields")
+            case.equal(direction, "to_station" if op == "custody_put" else "to_host", "its direction")
+            case.check(op in ("custody_put", "custody_put_result"), "a custody frame")
+            case.check(len(wire.encode()) <= RELAY_MAX_BYTES, "within 262,144 bytes")
+            message, code = read_relay(wire, direction)
+            case.equal(code, None, "read by its side's reader")
+            if message is None:
+                continue
+            case.equal(message["op"], op, "its op")
+            case.equal(compact_ijson(message), wire, "compact RFC 8785 text of its own parse")
+            case.equal({k: v for k, v in message.items() if k not in ("type", "op")}, call["fields"], "fields are the text's")
+            other = "to_host" if direction == "to_station" else "to_station"
+            case.equal(read_relay(wire, other)[1], "wrong_message", "the other side refuses it")
+            for key in ("object", "stored"):
+                if key in message:
+                    case.check(compact_ijson(message[key]) in custody_objects, f"its {key}: an object of custody-v1.json")
+            if op == "custody_put":
+                forms.add("put")
+            else:
+                outcome = message["outcome"]
+                kind = "order" if outcome in CUSTODY_ORDER_OUTCOMES else "refusal"
+                forms.add((kind, "stored" in message))
+                if outcome in CUSTODY_NO_SLOT:
+                    forms.add(("no slot", outcome))
+    with report.case(file, "custody calls: coverage") as case:
+        case.equal(
+            forms,
+            {"put", ("order", True), ("refusal", True), ("refusal", False), ("no slot", "malformed"), ("no slot", "not_this_host")},
+            "a put; an order outcome; refusals with and without stored; malformed and not_this_host",
+        )
+        results = {c["fields"]["outcome"] for c in custody["calls"] if c["op"] == "custody_put_result"}
+        case.check(set(CUSTODY_ORDER_OUTCOMES) <= results, "each of the order's four outcomes", f"got {sorted(results)}")
+
+    seen_bound = set()
+    with report.case(file, "custody: at the bound") as case:
+        for bound in custody["at_the_bound"]:
+            name = bound["name"]
+            case.equal(sorted(bound), ["accepts", "direction", "name", "note", "op", "wire_fill"], f"{name}: case fields")
+            case.check(name not in names and name not in taken, f"{name}: a name of its own")
+            fill = bound["wire_fill"]
+            wire = fill["prefix"] + fill["fill"] * fill["count"] + fill["suffix"]
+            case.equal((len(wire.encode()), fill["bytes"]), (RELAY_MAX_BYTES, RELAY_MAX_BYTES), f"{name}: built to exactly 262,144 bytes")
+            message, code = read_relay(wire, bound["direction"])
+            case.equal(code, None, f"{name}: read")
+            if message is not None:
+                accepts = bound["accepts"]
+                if bound["op"] == "custody_put":
+                    case.equal({"object_bytes": len(compact_ijson(message["object"]).encode())}, accepts, f"{name}: the object kept")
+                else:
+                    case.equal({"outcome": message["outcome"], "stored_bytes": len(compact_ijson(message["stored"]).encode())}, accepts, f"{name}: the outcome and stored kept")
+                other = "to_host" if bound["direction"] == "to_station" else "to_station"
+                case.equal(read_relay(wire, other)[1], "wrong_message", f"{name}: the other side refuses it")
+            seen_bound.add(bound["op"])
+        case.equal(seen_bound, {"custody_put", "custody_put_result"}, "a text at the bound for each frame")
+
+    codes = set()
+    seen = set()
+    sized = set()
+    with report.case(file, "custody: invalid") as case:
+        for bad in custody["invalid"]:
+            name = bad["name"]
+            case.check(name not in seen and name not in names and name not in taken, f"{name}: a name of its own")
+            seen.add(name)
+            if "wire_fill" in bad:
+                fill = bad["wire_fill"]
+                wire = fill["prefix"] + fill["fill"] * fill["count"] + fill["suffix"]
+                case.equal(len(wire.encode()), fill["bytes"], f"{name}: built to its size")
+                sized.add((bad["op"], fill["bytes"]))
+            else:
+                wire = bad["wire"]
+            case.equal(sorted(k for k in bad if k not in ("wire", "wire_fill")), ["code", "name", "op", "reader"], f"{name}: case fields")
+            case.check(bad["op"] in ("custody_put", "custody_put_result"), f"{name}: a custody frame")
+            case.equal(read_relay(wire, bad["reader"])[1], bad["code"], f"{name}: refused {bad['code']}")
+            codes.add(bad["code"])
+    with report.case(file, "custody invalid: coverage") as case:
+        case.equal(codes, {"too_large", "not_strict", "wrong_message", "unknown_field", "malformed"}, "every refusal code")
+        case.equal(sized, {(op, n) for op in ("custody_put", "custody_put_result") for n in (RELAY_MAX_BYTES + 1, 300000)}, "the byte bound refused one byte over and at 300,000, for each frame")
+        case.check(CUSTODY_REFUSALS <= seen, "every refused form of a custody frame", f"missing {sorted(CUSTODY_REFUSALS - seen)}")
+
+    verdicts = set()
+    for m in custody["matching"]:
+        name = m["name"]
+        with report.case(file, f"custody matching {name}") as case:
+            case.equal(sorted(m), ["calls", "name", "note", "result", "verdicts"], "case fields")
+            case.check(name not in names and name not in seen and name not in taken, "a name of its own")
+            names.add(name)
+            result, code = read_relay(m["result"], "to_host")
+            case.equal((code, result and result["op"]), (None, "custody_put_result"), "the result: a custody_put_result")
+            case.equal(len(m["calls"]), len(m["verdicts"]), "a verdict for each put")
+            for i, (text, verdict) in enumerate(zip(m["calls"], m["verdicts"])):
+                put, code = read_relay(text, "to_station")
+                case.equal((code, put and put["op"]), (None, "custody_put"), f"put {i}: a custody_put")
+                if put is None or result is None:
+                    continue
+                got = "answers" if result["request_id"] == put["request_id"] else "request_id"
+                case.equal(got, verdict, f"put {i}: the verdict")
+                verdicts.add(got)
+    with report.case(file, "custody matching: coverage") as case:
+        case.equal(verdicts, {"answers", "request_id"}, "both verdicts")
 
 
 # ------------------------------------------------ r9-vectors-mailbox-calls
@@ -9116,7 +9304,7 @@ def main(argv):
         return 2
     fixtures = Path(argv[1])
     report = Report()
-    context = {}
+    context = {"fixtures": fixtures}
     # The kit tags need the log's genesis: read it first.
     log = load_strict(fixtures / "r9-vectors-membership-log.json")
     context["genesis_hash"] = unhex(log["genesis_hash"])

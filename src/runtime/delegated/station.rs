@@ -847,6 +847,13 @@ impl Station {
                 Inbound::AckRefused
             }
             Ok((ToHost::ControlSyncResult(page), _)) => Inbound::Page(Ok(page)),
+            // Unlock custody's answers (#234) have no client on this link
+            // until custody's puts run (plan row 7): one answers no put of
+            // this host's, dropped as a message this link doesn't read.
+            Ok((ToHost::CustodyPutResult(_), _)) => {
+                self.unread(RelayError::WrongMessage);
+                Inbound::Nothing
+            }
             // A page the reader refused as a whole: a Station fault, for
             // the sync to answer (§11.4).
             Err(e) if is_page(bytes) => Inbound::Page(Err(e)),
@@ -1380,6 +1387,20 @@ mod tests {
                 s.receive(&heads_with_mailboxes(5, None, native), None, None),
                 Inbound::Nothing
             );
+            assert_eq!(s.dump()["unread"], 1);
+            assert_eq!(s.dump()["heads"], 0);
+        }
+    }
+
+    /// Unlock custody's answer (#234) has no client on this link yet (plan
+    /// row 7): one is dropped and counted as a message the link doesn't
+    /// read, whatever the host runs; nothing else moves.
+    #[test]
+    fn a_custody_answer_is_dropped_until_custody_runs() {
+        let answer = r#"{"op":"custody_put_result","outcome":"head_unknown","request_id":"5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d","type":"relay"}"#;
+        for mut s in [Station::with_features(true, true), Station::new()] {
+            up(&mut s, 1);
+            assert_eq!(s.receive(answer, None, None), Inbound::Nothing);
             assert_eq!(s.dump()["unread"], 1);
             assert_eq!(s.dump()["heads"], 0);
         }

@@ -9606,6 +9606,10 @@ fn describe_to_station(message: &ToStation) -> Value {
             }).collect::<Vec<_>>(),
         }),
         ToStation::MembershipFetch(fetch) => json!({"after": fetch.after}),
+        ToStation::CustodyPut(put) => json!({
+            "request_id": put.request_id,
+            "object": serde_json::from_slice::<Value>(put.object_bytes()).unwrap(),
+        }),
     }
 }
 
@@ -9638,6 +9642,14 @@ fn describe_to_host(message: &ToHost) -> Value {
         ToHost::ControlSyncRefused(code)
         | ToHost::MembershipFetchRefused(code)
         | ToHost::ControlAckRefused(code) => json!({"code": code.code()}),
+        ToHost::CustodyPutResult(result) => {
+            let mut f =
+                json!({"request_id": result.request_id, "outcome": result.outcome.as_str()});
+            if let Some(stored) = result.stored() {
+                f["stored"] = serde_json::from_slice::<Value>(stored).unwrap();
+            }
+            f
+        }
     }
 }
 
@@ -9703,6 +9715,8 @@ const STATION_CALL_OPS: [&str; 9] = [
 #[test]
 fn station_calls_build_byte_for_byte() {
     let mut run = station_calls_file();
+    // Unlock custody's frames: `custody_frames_*`.
+    run.get("custody");
     assert_eq!(run.get("max_message_bytes"), RELAY_MAX_BYTES);
     run.get("why_codes");
     run.get("invalid");
@@ -9747,6 +9761,8 @@ fn station_calls_build_byte_for_byte() {
 #[test]
 fn station_calls_decode_to_their_fields() {
     let mut run = station_calls_file();
+    // Unlock custody's frames: `custody_frames_*`.
+    run.get("custody");
     run.get("max_message_bytes");
     run.get("why_codes");
     run.get("invalid");
@@ -9900,6 +9916,8 @@ fn station_call_reasons_are_known_or_unrecognized() {
 #[test]
 fn station_calls_refuse_the_invalid_variants() {
     let mut run = station_calls_file();
+    // Unlock custody's frames: `custody_frames_*`.
+    run.get("custody");
     run.get("max_message_bytes");
     run.get("why_codes");
     run.get("calls");
@@ -9989,6 +10007,8 @@ const CORRELATION_REFUSALS: [&str; 10] = [
 #[test]
 fn station_calls_match_results_to_their_calls() {
     let mut run = station_calls_file();
+    // Unlock custody's frames: `custody_frames_*`.
+    run.get("custody");
     run.get("max_message_bytes");
     run.get("why_codes");
     run.get("calls");
@@ -10084,7 +10104,14 @@ impl CallBook {
         let mut message = self.parsed(from);
         edit(&mut message);
         let op = message["op"].as_str().unwrap().to_owned();
-        let reader = if ["control_sync", "control_ack", "membership_fetch"].contains(&op.as_str()) {
+        let reader = if [
+            "control_sync",
+            "control_ack",
+            "membership_fetch",
+            "custody_put",
+        ]
+        .contains(&op.as_str())
+        {
             "to_station"
         } else {
             "to_host"
@@ -11564,7 +11591,725 @@ fn station_call_vectors() -> Value {
         "at_the_bound": at_bound,
         "invalid": g.invalid,
         "matching": matching,
+        "custody": custody_call_vectors(),
     })
+}
+
+// ------------------------------------- the custody frames (#234, row 2)
+//
+// `custody` in `r9-vectors-station-calls`: unlock custody's `custody_put`
+// and `custody_put_result` (e2e-encryption.md "Unlock custody (#234)", "The
+// Station"), as the shared core's builders write them, with texts at the
+// bound, refused texts and correlation. They sit under their own key, apart
+// from §11.4's calls, so that the binding suites, which learn these frames
+// with custody's exports (plan row 5), read the rest of the file as before.
+// Every custody object a golden carries is one of `custody/custody-v1.json`'s,
+// as its compact JSON (`custody_frames_carry_the_custody_vectors_objects`).
+
+use atem_client::control::{CustodyPut, CustodyPutResult};
+use atem_client::custody::{Code as CustodyCode, Outcome, ReferenceStore};
+
+/// `custody/custody-v1.json`'s objects by name, each as its compact JSON
+/// (that file holds `epoch` 2^53, beyond strict I-JSON: read as plain JSON).
+fn custody_objects() -> BTreeMap<String, String> {
+    let bytes = std::fs::read(fixtures_dir().join("custody/custody-v1.json")).unwrap();
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    file["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (s(o, "name").to_owned(), o["object"].to_string()))
+        .collect()
+}
+
+/// `custody/custody-v1.json`'s device list at each head (log L and C7 to
+/// C13), as the custody vectors' Station judged them.
+fn custody_lists() -> BTreeMap<u64, Membership> {
+    let bytes = std::fs::read(fixtures_dir().join("custody/custody-v1.json")).unwrap();
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    let entries: Vec<Entry> = file["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| Entry::from_strict(&strict(&item["entry"])).unwrap())
+        .collect();
+    let genesis = Hash32::from_hex(s(&file["inputs"], "genesis_hash")).unwrap();
+    let now = HostNow {
+        wall_ms: 1_793_264_500_000,
+        mono_ms: 1_000,
+        boot_id: "boot-1".into(),
+    };
+    (1..=entries.len())
+        .map(|head| {
+            let list = Membership::verify_chain(
+                s(&file["inputs"], "account_id"),
+                &genesis,
+                &entries[..head],
+                &now,
+            )
+            .unwrap()
+            .membership;
+            (head as u64, list)
+        })
+        .collect()
+}
+
+/// The side `direction` names reading a custody frame: the fields it
+/// decodes to.
+fn read_custody(direction: &str, bytes: &[u8]) -> Result<Value, RelayError> {
+    read_call(direction, bytes).map(|(fields, _)| fields)
+}
+
+/// A custody golden's message, as the core's builders write it from its
+/// `fields` (each object as the compact JSON of its value).
+fn build_custody(case: &Value) -> String {
+    let f = &case["fields"];
+    match s(case, "op") {
+        "custody_put" => CustodyPut::with_object_text(s(f, "request_id"), f["object"].to_string())
+            .to_text()
+            .unwrap(),
+        "custody_put_result" => CustodyPutResult::new(
+            s(f, "request_id"),
+            Outcome::of_str(s(f, "outcome")).unwrap(),
+            f.get("stored").map(Value::to_string),
+        )
+        .to_text()
+        .unwrap(),
+        op => panic!("no custody builder for {op}"),
+    }
+}
+
+/// The message's own type's reader.
+fn read_custody_typed(op: &str, bytes: &[u8]) -> Result<(), RelayError> {
+    match op {
+        "custody_put" => CustodyPut::decode(bytes).map(drop),
+        "custody_put_result" => CustodyPutResult::decode(bytes).map(drop),
+        op => panic!("no custody reader for {op}"),
+    }
+}
+
+/// `r9-vectors-station-calls`'s `custody`, as the shared core's builders
+/// make it now.
+fn custody_call_vectors() -> Value {
+    use serde_json::json;
+    let objects = custody_objects();
+    let object = |name: &str| objects[name].clone();
+    let value = |name: &str| serde_json::from_str::<Value>(&objects[name]).unwrap();
+    let request = |label: &str| mail_uuid(&format!("custody-calls {label}"), 4);
+    let r_put = request("epoch 1 to dev-mac");
+    let r_retry = request("epoch 1 to dev-mac, put again");
+    let r_unchanged = request("a retry of the same bytes");
+    let r_conflict = request("another sealing at the same order");
+    let r_superseded = request("a lower order");
+    let r_slot = request("a refusal with the slot's copy");
+    let r_empty = request("a refusal on an empty slot");
+    let r_malformed = request("an object that is no copy");
+    let r_other_host = request("a copy of host-a on host-b's link");
+    let r_bound = request("at the bound");
+    let mut g = CallBook {
+        calls: Vec::new(),
+        invalid: Vec::new(),
+        wires: BTreeMap::new(),
+    };
+    let put = |request_id: &str, object: &str| {
+        CustodyPut::with_object_text(request_id, object)
+            .to_text()
+            .unwrap()
+    };
+    let answer = |request_id: &str, outcome: Outcome, stored: Option<&str>| {
+        CustodyPutResult::new(request_id, outcome, stored.map(|n| objects[n].clone()))
+            .to_text()
+            .unwrap()
+    };
+    let valid =
+        |g: &mut CallBook, name: &str, op: &str, note: &str, fields: Value, text: String| {
+            let direction = if op == "custody_put" {
+                "to_station"
+            } else {
+                "to_host"
+            };
+            let message: Value = serde_json::from_str(&text).unwrap();
+            g.valid(name, op, direction, note, fields, message);
+            assert_eq!(g.wires[name], text, "{name}: the builder's compact text");
+        };
+
+    // -------------------------------------------------------- custody_put
+    valid(
+        &mut g,
+        "custody_put",
+        "custody_put",
+        "host-a's epoch 1 copy for dev-mac (custody-v1's e1-dev-mac) put on its Station link: request_id names this put (a fresh lowercase UUID v4 for every put), object is the copy as its exact text (the Station stores and serves those bytes)",
+        json!({"request_id": r_put, "object": value("e1-dev-mac")}),
+        put(&r_put, &object("e1-dev-mac")),
+    );
+    valid(
+        &mut g,
+        "custody_put_of_an_object_that_is_no_copy",
+        "custody_put",
+        "a put whose object isn't a custody copy (custody-v1's unknown-field: a body field no copy has) is still a custody_put: the frame reads its object only as a JSON object, and the Station answers it malformed (custody_put_result_malformed)",
+        json!({"request_id": r_malformed, "object": value("unknown-field")}),
+        put(&r_malformed, &object("unknown-field")),
+    );
+
+    // ------------------------------------------------- custody_put_result
+    // Each result is the core's reference Station's answer (its put rule,
+    // `put_check`, on custody-v1's objects at its heads), never written by
+    // hand: the puts before it, its own put, and what the golden names.
+    let lists = custody_lists();
+    let answer_of = |puts: &[(u64, &str, &str)]| {
+        let mut store = ReferenceStore::default();
+        let mut last = None;
+        for (head, name, link_host) in puts {
+            last = Some(store.put(objects[*name].as_bytes(), link_host, &lists[head]));
+        }
+        last.unwrap()
+    };
+    type Scenario<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [(u64, &'a str, &'a str)],
+        Outcome,
+        Option<&'a str>,
+    );
+    let results: [Scenario; 8] = [
+        (
+            "custody_put_result_stored",
+            "the answer to custody_put (its request_id): stored, the slot's object after the put is the put's own, verbatim (custody-v1's dev-mac-slot, step 0)",
+            &r_put,
+            &[(6, "e1-dev-mac", "host-a")],
+            Outcome::Stored,
+            Some("e1-dev-mac"),
+        ),
+        (
+            "custody_put_result_unchanged",
+            "the same copy put again (the same jcs(body), sig, enc and ct): unchanged, with the slot's copy (dev-mac-slot, step 1)",
+            &r_unchanged,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e1-dev-mac", "host-a")],
+            Outcome::Unchanged,
+            Some("e1-dev-mac"),
+        ),
+        (
+            "custody_put_result_conflict",
+            "another copy at the slot's order (e1-conflict): custody_conflict, with the slot's copy (dev-mac-slot, step 2)",
+            &r_conflict,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e1-conflict", "host-a")],
+            Outcome::CustodyConflict,
+            Some("e1-dev-mac"),
+        ),
+        (
+            "custody_put_result_superseded",
+            "a copy below the slot's (e1-dev-mac over e2-dev-mac): custody_superseded, with the slot's copy (dev-mac-slot, step 4)",
+            &r_superseded,
+            &[(7, "e2-dev-mac", "host-a"), (7, "e1-dev-mac", "host-a")],
+            Outcome::CustodySuperseded,
+            Some("e2-dev-mac"),
+        ),
+        (
+            "custody_put_result_refused_with_the_slots_copy",
+            "a refusal carries the slot's object too: e2-dev-mac, signed at seq 7, put on a Station at 6 whose slot holds e1-dev-mac: head_unknown (refusal-with-the-slots-copy, step 1)",
+            &r_slot,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e2-dev-mac", "host-a")],
+            Outcome::Refused(CustodyCode::HeadUnknown),
+            Some("e1-dev-mac"),
+        ),
+        (
+            "custody_put_result_refused_on_an_empty_slot",
+            "a refusal on an empty slot: no stored (dev-phone's copy, deleted at its demotion; dev-phone-slot, step 2)",
+            &r_empty,
+            &[(7, "e2-dev-phone", "host-a"), (8, "e2-dev-phone", "host-a")],
+            Outcome::Refused(CustodyCode::NotACustodian),
+            None,
+        ),
+        (
+            "custody_put_result_malformed",
+            "the answer to custody_put_of_an_object_that_is_no_copy: malformed; the put names no slot, so no stored",
+            &r_malformed,
+            &[(6, "unknown-field", "host-a")],
+            Outcome::Refused(CustodyCode::Malformed),
+            None,
+        ),
+        (
+            "custody_put_result_not_this_host",
+            "host-a's copy put on host-b's link while host-a's slot holds it: not_this_host; it names no slot of the link's host, so no stored (Atem's reading, for Astation's agreement; refusal-with-the-slots-copy, step 2)",
+            &r_other_host,
+            &[(6, "e1-dev-mac", "host-a"), (6, "e1-dev-mac", "host-b")],
+            Outcome::Refused(CustodyCode::NotThisHost),
+            None,
+        ),
+    ];
+    for (name, note, request_id, puts, outcome, stored) in results {
+        let given = answer_of(puts);
+        assert_eq!(
+            given.outcome, outcome,
+            "{name}: the reference Station's outcome"
+        );
+        assert_eq!(
+            given.stored.as_deref(),
+            stored.map(|n| objects[n].as_bytes()),
+            "{name}: the reference Station's stored"
+        );
+        let mut fields = json!({"request_id": request_id, "outcome": outcome.as_str()});
+        if let Some(stored) = stored {
+            fields["stored"] = value(stored);
+        }
+        let text = CustodyPutResult::of_answer(request_id, &given)
+            .unwrap()
+            .to_text()
+            .unwrap();
+        assert_eq!(text, answer(request_id, outcome, stored), "{name}");
+        valid(&mut g, name, "custody_put_result", note, fields, text);
+    }
+
+    // ------------------------------------------------------- the bound
+    // 262,144 bytes as sent, before any parse, as every relay message: a
+    // put's object and a result's stored here one long string field (read
+    // by the frame as an object; `put_check` would answer it malformed,
+    // over its 16 KiB).
+    let recipe = |prefix: &str, suffix: &str, bytes: usize| {
+        json!({"prefix": prefix, "fill": "x", "count": bytes - prefix.len() - suffix.len(),
+            "suffix": suffix, "bytes": bytes})
+    };
+    let put_prefix = r#"{"object":{"x":""#;
+    let put_suffix = format!(r#""}},"op":"custody_put","request_id":"{r_bound}","type":"relay"}}"#);
+    let result_prefix = format!(
+        r#"{{"op":"custody_put_result","outcome":"head_unknown","request_id":"{r_bound}","stored":{{"x":""#
+    );
+    let result_suffix = r#""},"type":"relay"}"#;
+    let filled = |prefix: &str, suffix: &str, bytes: usize| {
+        format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(bytes - prefix.len() - suffix.len())
+        )
+    };
+    let object_bytes = |prefix: &str, suffix: &str| {
+        let text = filled(prefix, suffix, RELAY_MAX_BYTES);
+        CustodyPut::decode(text.as_bytes())
+            .map(|p: CustodyPut| p.object_bytes().len())
+            .or_else(|_| {
+                CustodyPutResult::decode(text.as_bytes())
+                    .map(|r: CustodyPutResult| r.stored().unwrap().len())
+            })
+            .unwrap()
+    };
+    let at_bound = json!([
+        {
+            "name": "custody_put_at_262144_bytes",
+            "op": "custody_put", "direction": "to_station",
+            "note": "exactly the bound: a put whose object is one long string field (read as an object; put_check answers it malformed, over a copy's 16 KiB); the one byte longer text is custody_put_over_262144_bytes",
+            "wire_fill": recipe(put_prefix, &put_suffix, RELAY_MAX_BYTES),
+            "accepts": {"object_bytes": object_bytes(put_prefix, &put_suffix)},
+        },
+        {
+            "name": "custody_put_result_at_262144_bytes",
+            "op": "custody_put_result", "direction": "to_host",
+            "note": "exactly the bound: a refusal whose stored is one long string field (read as an object; read_answer moves nothing on it); the one byte longer text is custody_put_result_over_262144_bytes",
+            "wire_fill": recipe(&result_prefix, result_suffix, RELAY_MAX_BYTES),
+            "accepts": {"outcome": "head_unknown", "stored_bytes": object_bytes(&result_prefix, result_suffix)},
+        },
+    ]);
+    for (op, reader, prefix, suffix) in [
+        ("custody_put", "to_station", put_prefix, put_suffix.as_str()),
+        (
+            "custody_put_result",
+            "to_host",
+            result_prefix.as_str(),
+            result_suffix,
+        ),
+    ] {
+        for (what, bytes) in [
+            ("over_262144_bytes", RELAY_MAX_BYTES + 1),
+            ("300000_bytes", 300_000),
+        ] {
+            g.invalid.push(json!({
+                "name": format!("{op}_{what}"),
+                "op": op, "reader": reader, "code": "too_large",
+                "wire_fill": recipe(prefix, suffix, bytes),
+            }));
+        }
+    }
+
+    // --------------------------------------------------------- refused
+    let p = "custody_put";
+    g.bad_edit("custody_put_unknown_field", p, "unknown_field", |v| {
+        v["slot"] = json!("host-a/dev-mac")
+    });
+    g.bad_edit("custody_put_request_id_missing", p, "malformed", |v| {
+        v.as_object_mut().unwrap().remove("request_id");
+    });
+    g.bad_edit("custody_put_request_id_upper_case", p, "malformed", |v| {
+        v["request_id"] = json!(r_put.to_uppercase())
+    });
+    g.bad_edit("custody_put_request_id_not_uuid_v4", p, "malformed", |v| {
+        v["request_id"] = json!(mail_uuid("custody-calls a v5 id", 5))
+    });
+    g.bad_edit("custody_put_object_missing", p, "malformed", |v| {
+        v.as_object_mut().unwrap().remove("object");
+    });
+    g.bad_edit("custody_put_object_null", p, "malformed", |v| {
+        v["object"] = Value::Null
+    });
+    g.bad_edit("custody_put_object_a_string", p, "malformed", |v| {
+        v["object"] = json!(object("e1-dev-mac"))
+    });
+    g.bad_edit("custody_put_object_an_array", p, "malformed", |v| {
+        v["object"] = json!([value("e1-dev-mac")])
+    });
+    let golden = g.wires[p].clone();
+    g.bad(
+        "custody_put_object_with_a_duplicate_key",
+        p,
+        "to_station",
+        "not_strict",
+        golden.replacen(r#"{"body":{"#, r#"{"body":{"v":1,"#, 1),
+    );
+    g.bad(
+        "custody_put_object_with_a_fraction",
+        p,
+        "to_station",
+        "not_strict",
+        golden.replacen(r#""epoch":1,"#, r#""epoch":1.0,"#, 1),
+    );
+    g.bad(
+        "custody_put_read_by_a_host",
+        "custody_put",
+        "to_host",
+        "wrong_message",
+        golden.clone(),
+    );
+    g.bad_edit("custody_put_not_a_relay_message", p, "wrong_message", |v| {
+        v["type"] = json!("session")
+    });
+    let r = "custody_put_result_stored";
+    g.bad_edit(
+        "custody_put_result_unknown_field",
+        r,
+        "unknown_field",
+        |v| v["code"] = json!("stored"),
+    );
+    g.bad_edit(
+        "custody_put_result_request_id_missing",
+        r,
+        "malformed",
+        |v| {
+            v.as_object_mut().unwrap().remove("request_id");
+        },
+    );
+    g.bad_edit(
+        "custody_put_result_request_id_upper_case",
+        r,
+        "malformed",
+        |v| v["request_id"] = json!(r_put.to_uppercase()),
+    );
+    g.bad_edit("custody_put_result_outcome_missing", r, "malformed", |v| {
+        v.as_object_mut().unwrap().remove("outcome");
+    });
+    g.bad_edit("custody_put_result_outcome_unknown", r, "malformed", |v| {
+        v["outcome"] = json!("deleted")
+    });
+    g.bad_edit(
+        "custody_put_result_outcome_a_reads_code",
+        r,
+        "malformed",
+        |v| v["outcome"] = json!("stale"),
+    );
+    g.bad_edit(
+        "custody_put_result_outcome_list_behind",
+        r,
+        "malformed",
+        |v| v["outcome"] = json!("list_behind"),
+    );
+    g.bad_edit(
+        "custody_put_result_outcome_upper_case",
+        r,
+        "malformed",
+        |v| v["outcome"] = json!("STORED"),
+    );
+    g.bad_edit("custody_put_result_stored_null", r, "malformed", |v| {
+        v["stored"] = Value::Null
+    });
+    g.bad_edit("custody_put_result_stored_a_string", r, "malformed", |v| {
+        v["stored"] = json!(object("e1-dev-mac"))
+    });
+    g.bad_edit("custody_put_result_stored_an_array", r, "malformed", |v| {
+        v["stored"] = json!([value("e1-dev-mac")])
+    });
+    for outcome in [
+        "stored",
+        "unchanged",
+        "custody_conflict",
+        "custody_superseded",
+    ] {
+        g.bad_edit(
+            &format!("custody_put_result_{outcome}_without_stored"),
+            r,
+            "malformed",
+            |v| {
+                v["outcome"] = json!(outcome);
+                v.as_object_mut().unwrap().remove("stored");
+            },
+        );
+    }
+    for (name, from) in [
+        ("malformed", "custody_put_result_malformed"),
+        ("not_this_host", "custody_put_result_not_this_host"),
+    ] {
+        g.bad_edit(
+            &format!("custody_put_result_{name}_with_stored"),
+            from,
+            "malformed",
+            |v| v["stored"] = value("e1-dev-mac"),
+        );
+    }
+    g.bad(
+        "custody_put_result_read_by_the_station",
+        "custody_put_result",
+        "to_station",
+        "wrong_message",
+        g.wires[r].clone(),
+    );
+
+    // ----------------------------------------------------- correlation
+    // A result answers the put whose request_id it carries, and no other:
+    // `CustodyPutResult::answers`. A retry is a new put with a fresh id.
+    let retry = put(&r_retry, &object("e1-dev-mac"));
+    let stored_under = |request_id: &str| answer(request_id, Outcome::Stored, Some("e1-dev-mac"));
+    let matching = |name: &str,
+                    note: &str,
+                    calls: Vec<String>,
+                    result: String,
+                    verdicts: &[&str]| json!({"name": name, "note": note, "calls": calls, "result": result, "verdicts": verdicts});
+    let matching = vec![
+        matching(
+            "the_answer_to_its_put",
+            "custody_put_result_stored answers custody_put: the same request_id",
+            vec![g.wires["custody_put"].clone()],
+            g.wires["custody_put_result_stored"].clone(),
+            &["answers"],
+        ),
+        matching(
+            "a_retry_is_answered_under_its_own_id",
+            "the same copy put again after a lost answer is a new put with a fresh request_id: the answer under the retry's id answers the retry only",
+            vec![g.wires["custody_put"].clone(), retry.clone()],
+            stored_under(&r_retry),
+            &["request_id", "answers"],
+        ),
+        matching(
+            "a_late_answer_to_a_retired_put",
+            "the first put's answer, arriving after its retry was sent, answers no live put: the host reads nothing from it",
+            vec![retry],
+            g.wires["custody_put_result_stored"].clone(),
+            &["request_id"],
+        ),
+        matching(
+            "another_puts_answer",
+            "an answer under another put's id (custody_put_result_unchanged's) answers custody_put nothing, whatever its outcome and stored",
+            vec![g.wires["custody_put"].clone()],
+            g.wires["custody_put_result_unchanged"].clone(),
+            &["request_id"],
+        ),
+    ];
+
+    json!({
+        "note": "Unlock custody's two frames (e2e-encryption.md \"Unlock custody (#234)\", \"The Station\"; agreed with Astation, #120 7727695614), as the shared core's builders write them, under their own key so the binding suites read the rest of this file as before (their exports are plan row 5's). `custody_put{request_id, object}` (host → Station) and `custody_put_result{request_id, outcome, stored?}` (Station → host), each strict as every relay message (at most `max_message_bytes` as sent, before any parse; one strict I-JSON parse; exactly its fields; `request_id` a lowercase UUID v4). `object` and `stored` are JSON objects kept as their exact text: the frame reads them only as objects (Atem's reading, for Astation's agreement), and their own checks are the put's (`custody::put_check`, whose `malformed` is an outcome the Station answers for any strict I-JSON object; one that isn't strict I-JSON is a frame it drops) and the host's (`custody::read_answer`). Every object a golden carries is one of `custody/custody-v1.json`'s, as its compact JSON, and each result is the core's reference Station's answer (`custody::ReferenceStore`) to the puts its note names. `outcome` is exactly one of the put's (Atem's reading, for Astation's agreement: an outcome outside them is a frame the host drops, and puts again): `stored`, `unchanged`, `custody_conflict`, `custody_superseded`, or a refusal of its checks (`malformed`, `not_this_host`, `binding`, `head_unknown`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`). `stored` is the slot's object after the put, verbatim, absent when the slot is empty and never null (the custody vectors' `\"stored\": null` is test notation, plan ruling O21): present for the order's four outcomes, absent for `malformed` and `not_this_host` (the put names no slot of the link's host), either for the other refusals (Atem's readings, for Astation's agreement). `calls`, `at_the_bound` (`accepts`: the length of the object or stored text the reader keeps, and a result's outcome), `invalid` and `matching` (`calls` are put texts, `verdicts` parallel to them: `answers`, the same `request_id`, or `request_id`) have the shapes of the §11.4 sections above. No refusal frame exists for a put (plan ruling O20).",
+        "calls": g.calls,
+        "at_the_bound": at_bound,
+        "invalid": g.invalid,
+        "matching": matching,
+    })
+}
+
+/// The custody frames (`custody`): each golden built byte for byte from its
+/// fields, read back to them by its side's reader and its type's own, and
+/// refused by the other side's; each text at the bound read; each invalid
+/// text refused with its code; each matching verdict
+/// `CustodyPutResult::answers`'s; every outcome form covered.
+#[test]
+fn custody_frames_build_read_refuse_and_match() {
+    let file = load(STATION_CALLS);
+    let custody = &file["custody"];
+    let keys: BTreeSet<&str> = custody
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["at_the_bound", "calls", "invalid", "matching", "note"]
+            .into_iter()
+            .collect()
+    );
+    let mut forms = BTreeSet::new();
+    for case in custody["calls"].as_array().unwrap() {
+        let name = s(case, "name");
+        let wire = s(case, "wire");
+        let direction = s(case, "direction");
+        assert_eq!(build_custody(case), wire, "{name}: built byte for byte");
+        assert_eq!(
+            read_custody(direction, wire.as_bytes()).unwrap(),
+            case["fields"],
+            "{name}: decoded"
+        );
+        read_custody_typed(s(case, "op"), wire.as_bytes()).unwrap();
+        let parsed: Value = serde_json::from_str(wire).unwrap();
+        assert_eq!(parsed.to_string(), wire, "{name}: compact, keys in order");
+        let other = if direction == "to_station" {
+            "to_host"
+        } else {
+            "to_station"
+        };
+        assert_eq!(
+            read_custody(other, wire.as_bytes()).unwrap_err().code(),
+            "wrong_message",
+            "{name}: the other side"
+        );
+        let f = &case["fields"];
+        forms.insert(match s(case, "op") {
+            "custody_put" => "put".to_owned(),
+            _ => {
+                let outcome = Outcome::of_str(s(f, "outcome")).unwrap();
+                let kind = if outcome.carries_stored() {
+                    "order"
+                } else {
+                    "refusal"
+                };
+                format!("{kind}, stored {}", f.get("stored").is_some())
+            }
+        });
+    }
+    assert_eq!(
+        forms,
+        [
+            "put",
+            "order, stored true",
+            "refusal, stored true",
+            "refusal, stored false"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        "a put, an order outcome, and a refusal with and without stored"
+    );
+    for case in custody["at_the_bound"].as_array().unwrap() {
+        let name = s(case, "name");
+        let wire = call_wire(case);
+        assert_eq!(wire.len(), RELAY_MAX_BYTES, "{name}");
+        let accepts = &case["accepts"];
+        match s(case, "op") {
+            "custody_put" => {
+                let put = CustodyPut::decode(wire.as_bytes()).unwrap();
+                assert_eq!(
+                    put.object_bytes().len() as u64,
+                    accepts["object_bytes"].as_u64().unwrap()
+                );
+                assert_eq!(put.to_text().unwrap(), wire, "{name}: written back");
+            }
+            _ => {
+                let result = CustodyPutResult::decode(wire.as_bytes()).unwrap();
+                assert_eq!(result.outcome.as_str(), s(accepts, "outcome"));
+                assert_eq!(
+                    result.stored().unwrap().len() as u64,
+                    accepts["stored_bytes"].as_u64().unwrap()
+                );
+                assert_eq!(result.to_text().unwrap(), wire, "{name}: written back");
+            }
+        }
+        let other = if s(case, "direction") == "to_station" {
+            "to_host"
+        } else {
+            "to_station"
+        };
+        assert_eq!(
+            read_custody(other, wire.as_bytes()).unwrap_err().code(),
+            "wrong_message"
+        );
+    }
+    let mut codes = BTreeSet::new();
+    let mut sized = BTreeSet::new();
+    for case in custody["invalid"].as_array().unwrap() {
+        let name = s(case, "name");
+        let wire = call_wire(case);
+        if let Some(fill) = case.get("wire_fill") {
+            assert_eq!(wire.len() as u64, fill["bytes"].as_u64().unwrap(), "{name}");
+            sized.insert((s(case, "op").to_owned(), wire.len()));
+        }
+        assert!(
+            ["custody_put", "custody_put_result"].contains(&s(case, "op")),
+            "{name}: a custody frame's op"
+        );
+        let code = s(case, "code");
+        let error = read_custody(s(case, "reader"), wire.as_bytes()).unwrap_err();
+        assert_eq!(error.code(), code, "{name}");
+        if code != "wrong_message" {
+            let typed = read_custody_typed(s(case, "op"), wire.as_bytes()).unwrap_err();
+            assert_eq!(typed.code(), code, "{name}: the message's own reader");
+        }
+        codes.insert(code.to_owned());
+    }
+    assert_eq!(
+        sized,
+        ["custody_put", "custody_put_result"]
+            .iter()
+            .flat_map(|op| [RELAY_MAX_BYTES + 1, 300_000].map(|n| (op.to_string(), n)))
+            .collect(),
+        "the byte bound's texts"
+    );
+    assert_eq!(
+        codes,
+        [
+            "malformed",
+            "not_strict",
+            "too_large",
+            "unknown_field",
+            "wrong_message"
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect()
+    );
+    let mut verdicts = BTreeSet::new();
+    for case in custody["matching"].as_array().unwrap() {
+        let name = s(case, "name");
+        let result = CustodyPutResult::decode(s(case, "result").as_bytes()).unwrap();
+        let calls = case["calls"].as_array().unwrap();
+        let want = case["verdicts"].as_array().unwrap();
+        assert_eq!(calls.len(), want.len(), "{name}");
+        for (call, want) in calls.iter().zip(want) {
+            let put = CustodyPut::decode(call.as_str().unwrap().as_bytes()).unwrap();
+            let got = if result.answers(&put) {
+                "answers"
+            } else {
+                "request_id"
+            };
+            assert_eq!(got, want.as_str().unwrap(), "{name}");
+            verdicts.insert(got);
+        }
+    }
+    assert_eq!(verdicts, ["answers", "request_id"].into_iter().collect());
+}
+
+/// Every custody object the frames' goldens carry (a put's object, a
+/// result's stored) is one of `custody/custody-v1.json`'s, as its compact
+/// JSON, so the frames and the custody vectors name the same copies.
+#[test]
+fn custody_frames_carry_the_custody_vectors_objects() {
+    let file = load(STATION_CALLS);
+    let objects: BTreeSet<String> = custody_objects().into_values().collect();
+    let mut carried = 0;
+    for case in file["custody"]["calls"].as_array().unwrap() {
+        for key in ["object", "stored"] {
+            if let Some(object) = case["fields"].get(key) {
+                assert!(
+                    objects.contains(&object.to_string()),
+                    "{}: its {key} is a custody vector's",
+                    s(case, "name")
+                );
+                carried += 1;
+            }
+        }
+    }
+    assert!(carried >= 7, "{carried}");
 }
 
 /// Writes `r9-vectors-station-calls` from `station_call_vectors`.

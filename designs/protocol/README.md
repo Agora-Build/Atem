@@ -138,7 +138,10 @@ account Credentials vectors (e2e-encryption.md, "Test vectors (build step
 `custody/custody-v1.json` holds the unlock custody vectors
 (e2e-encryption.md, "Unlock custody (#234)"), written by
 `scripts/gen-custody-vectors.py`; atem-client's `tests/custody.rs` runs its
-keys, chain, objects, reads and bridges (the rest as the build reaches it).
+keys, chain, objects, reads, bridges, the Station's sequences and which
+copies it keeps, and the host's readings of answers (the rest as the build
+reaches it). The custody frames' vectors (`custody_put`,
+`custody_put_result`) are `r9-vectors-station-calls.json`'s `custody`.
 Atem and Astation share the fixtures, so a
 change needs both sides. When code and a fixture disagree, the fixture
 wins, unless it contradicts the contract text: then stop and report.
@@ -146,7 +149,7 @@ wins, unless it contradicts the contract text: then stop and report.
 | Runner | What it runs | Command |
 |---|---|---|
 | Core runner (`src/session_protocol/fixtures.rs`) | every base and `r8-*` scenario: host ones against `SessionHost` in a fake runtime (with the memory journal and with the `FileJournal`), each client attached through `welcome_r9` as an r9 channel is; client ones against the client machines (registry, lease, chat); reports `r9-*` and r8's four admission scenarios as not run | `cargo test --bin atem session_protocol::fixtures` |
-| atem-client (`crates/atem-client/tests/`) | the r9 vectors, client and relay scenarios (against a reference relay; the Station's acknowledgment scenarios `r9-control-ack-*` against the reference ledger; the mailbox calls' scenarios of `r9-vectors-mailbox-calls` against the reference mailbox), host scenarios against a test host, and the unlock custody vectors' objects, reads and bridges (`custody/custody-v1.json`) | `cargo test -p atem-client -p atem-client-ffi` |
+| atem-client (`crates/atem-client/tests/`) | the r9 vectors, client and relay scenarios (against a reference relay; the Station's acknowledgment scenarios `r9-control-ack-*` against the reference ledger; the mailbox calls' scenarios of `r9-vectors-mailbox-calls` against the reference mailbox), host scenarios against a test host, and the unlock custody vectors' objects, reads, bridges, Station sequences and the host's readings of answers (`custody/custody-v1.json`) | `cargo test -p atem-client -p atem-client-ffi` |
 | r9 engine (`src/session_protocol/r9/fixtures_tests.rs`) | the `r9-envelope-*` fixtures in process | `cargo test --bin atem session_protocol::r9::fixtures_tests` |
 | r9 host, in process (`src/session_protocol/membership/fixtures_tests.rs`) | every r9 host scenario but the envelope's, against the real r9 admission engine, device-list store and session host over a `FileJournal` (the fake runtime's PTY and dispatcher); in the `r9-delegated-*` ones the harness plays host-work (session-v1 R9.14) | `cargo test --bin atem session_protocol::membership::fixtures_tests -- --nocapture` (`ATEM_R9_FIXTURE=<name>`) |
 | Real runtime, r8 rules (`tests/runtime_fixtures_binary.rs`) | host scenarios against the `atem runtime` binary, real `atem worker`s running a fake Claude Code, and a fake Astation playing the client through an r9 channel | `cargo test --test runtime_fixtures_binary` (`ATEM_FIXTURE=<name>` runs one) |

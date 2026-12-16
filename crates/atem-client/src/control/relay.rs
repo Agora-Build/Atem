@@ -16,6 +16,24 @@
 //! | `membership_fetch` | host → Station | `after` |
 //! | `membership_fetch_result` | Station → host | `head`, `entries` |
 //! | `control_sync_refused`, `membership_fetch_refused`, `control_ack_refused` | Station → host | `code` (`forbidden`) |
+//! | `custody_put` | host → Station | `request_id`, `object` |
+//! | `custody_put_result` | Station → host | `request_id`, `outcome`, `stored?` |
+//!
+//! **Unlock custody's puts** (e2e-encryption.md "Unlock custody (#234)",
+//! "The Station"; agreed with Astation, #120 7727695614): a host writes its
+//! custody copies over the same link, `custody_put` ([`CustodyPut`]), its
+//! route proof the put's credential, and the Station answers
+//! `custody_put_result` ([`CustodyPutResult`]) with the put's outcome and
+//! the slot's object after it, verbatim, absent (never `null`) when the slot
+//! is empty. Both keep their object as its exact text as received, and read
+//! it only as a JSON object: its checks are the put's
+//! ([`crate::custody::put_check`]) and the host's
+//! ([`crate::custody::read_answer`]). That, `outcome` read as exactly one
+//! of the put's, and which outcomes carry `stored` are **Atem's readings,
+//! for Astation's agreement** ([`CustodyPutResult`]). A result answers its
+//! put by `request_id` ([`CustodyPutResult::answers`]); no refusal frame
+//! exists for a put (plan ruling O20: a put on a link that proved no route
+//! gets no answer, and the host puts again after its proof).
 //!
 //! A `mailbox` field joins `heads` for host senders (II.5; host-work-v1
 //! §11.5 rule 6), and a `native_mailbox` field for a host reading natives'
@@ -116,13 +134,15 @@
 //! **Clocks** (I.6.5). `station_time` is the Station's unsigned word: here
 //! it is only a safe integer. The host's cap on it and its clock floor are
 //! the host's.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::SignedObject;
 use crate::canonical::{MAX_SAFE_INTEGER, StrictError, StrictValue};
 use crate::channel::carriage::MAX_CARRIED_BYTES;
+use crate::custody::{CustodyObject, CustodyResult, Outcome, PutAnswer};
 use crate::encoding::Hash32;
 use crate::membership::entry::id_ok;
 use crate::membership::{Head, MAX_CARRIAGE_ENTRIES};
@@ -161,6 +181,9 @@ pub mod op {
     pub const CONTROL_SYNC_REFUSED: &str = "control_sync_refused";
     pub const MEMBERSHIP_FETCH_REFUSED: &str = "membership_fetch_refused";
     pub const CONTROL_ACK_REFUSED: &str = "control_ack_refused";
+    /// Unlock custody (#234): a host's copy to store, and the answer.
+    pub const CUSTODY_PUT: &str = "custody_put";
+    pub const CUSTODY_PUT_RESULT: &str = "custody_put_result";
 }
 
 /// Why a relay message is refused. `code()` is a stable name.
@@ -1430,6 +1453,313 @@ impl From<CallRefused> for ToHost {
     }
 }
 
+// --------------------------------------------------- custody_put (#234)
+
+/// The exact text of each top-level field of `bytes`, a message the strict
+/// parse has already read: a second read that only finds where each value's
+/// text starts and ends (no duplicate key is left to collapse).
+fn raw_fields(bytes: &[u8]) -> Result<BTreeMap<String, &RawValue>> {
+    serde_json::from_slice(bytes).map_err(|_| RelayError::NotStrict)
+}
+
+/// The text of a JSON object carried in a frame (a put's `object`, a
+/// result's `stored`): what the strict parse read there must be an object,
+/// and its text is kept exactly as it came.
+fn object_text(raw: Option<&&RawValue>, value: &Value, what: &'static str) -> Result<String> {
+    match raw {
+        Some(raw) if value.is_object() => Ok(raw.get().to_owned()),
+        _ => Err(RelayError::Malformed(what)),
+    }
+}
+
+/// A builder's object text: one strict I-JSON object (what the frame's
+/// strict parse will read), checked before the frame is written.
+fn check_object_text(text: &str, what: &'static str) -> Result<()> {
+    match StrictValue::parse(text.as_bytes(), MAX_RELAY_MESSAGE_BYTES) {
+        Ok(value) if value.value().is_object() => Ok(()),
+        Err(StrictError::TooLarge) => Err(RelayError::TooLarge),
+        _ => Err(RelayError::Malformed(what)),
+    }
+}
+
+/// `custody_put{request_id, object}` (host → Station; e2e-encryption.md
+/// "Unlock custody (#234)", "The Station"; agreed with Astation, #120
+/// 7727695614): store `object`, a host's custody copy for one custodian, in
+/// its slot `(host_id, custodian.device_id)`. The link's route proof is the
+/// put's credential; no field names the caller. The Station answers with
+/// [`CustodyPutResult`].
+///
+/// `object` is a JSON object kept as its exact text as received
+/// ([`CustodyPut::object_bytes`]): the Station stores those bytes and serves
+/// them verbatim. The frame reads it only as an object (**Atem's reading,
+/// for Astation's agreement**): its own checks (the custody object's grammar
+/// and its 16 KiB, the signature, the slot's order) are the put's
+/// ([`crate::custody::put_check`]), whose `malformed` is an outcome the
+/// Station answers for any strict I-JSON object. An object that isn't one
+/// (not an object, or not strict I-JSON: a duplicate key, a fraction) makes
+/// the frame one the Station drops unanswered.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustodyPut {
+    pub request_id: String,
+    object: String,
+}
+
+impl CustodyPut {
+    /// The host's put of its copy `object` (its compact JSON).
+    pub fn new(request_id: impl Into<String>, object: &CustodyObject) -> Self {
+        CustodyPut {
+            request_id: request_id.into(),
+            object: String::from_utf8(object.to_bytes()).expect("JSON is UTF-8"),
+        }
+    }
+
+    /// A put of the object text `object` exactly as given (checked when
+    /// written).
+    pub fn with_object_text(request_id: impl Into<String>, object: impl Into<String>) -> Self {
+        CustodyPut {
+            request_id: request_id.into(),
+            object: object.into(),
+        }
+    }
+
+    /// The object's exact bytes as the put carried them (the text of its
+    /// value in the message, from its first to its last byte).
+    pub fn object_bytes(&self) -> &[u8] {
+        self.object.as_bytes()
+    }
+
+    /// The object read as a custody copy (a read's step 1), or why not.
+    pub fn object(&self) -> CustodyResult<CustodyObject> {
+        CustodyObject::parse(self.object_bytes())
+    }
+
+    /// The wire text, the object verbatim, checked by the reader itself: a
+    /// lowercase UUID v4 `request_id`, an object that is one strict I-JSON
+    /// object, at most 262,144 bytes in all, read back exactly as this put
+    /// (an object text with white space around it is refused: the reader
+    /// would keep it without).
+    pub fn to_text(&self) -> Result<String> {
+        check_request_id(&self.request_id)?;
+        check_object_text(&self.object, "object")?;
+        #[derive(serde::Serialize)]
+        struct Frame<'a> {
+            object: &'a RawValue,
+            op: &'a str,
+            request_id: &'a str,
+            r#type: &'a str,
+        }
+        let object = RawValue::from_string(self.object.clone())
+            .map_err(|_| RelayError::Malformed("object"))?;
+        let text = serde_json::to_string(&Frame {
+            object: &object,
+            op: op::CUSTODY_PUT,
+            request_id: &self.request_id,
+            r#type: "relay",
+        })
+        .map_err(|_| RelayError::Malformed("object"))?;
+        if Self::decode(text.as_bytes())? != *self {
+            return Err(RelayError::Malformed("object"));
+        }
+        Ok(text)
+    }
+
+    /// Reads received bytes, strictly. The object keeps its exact text.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::read(parse(bytes)?.value(), bytes)
+    }
+
+    /// `root` is the strict parse of `bytes`.
+    fn read(root: &Value, bytes: &[u8]) -> Result<Self> {
+        let f = Fields::message(
+            root,
+            op::CUSTODY_PUT,
+            &["type", "op", "request_id", "object"],
+        )?;
+        let request_id = f.text("request_id")?.to_owned();
+        check_request_id(&request_id)?;
+        let value = f.get("object")?;
+        let raw = raw_fields(bytes)?;
+        Ok(CustodyPut {
+            request_id,
+            object: object_text(raw.get("object"), value, "object")?,
+        })
+    }
+}
+
+impl std::fmt::Debug for CustodyPut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustodyPut")
+            .field("request_id", &self.request_id)
+            .field("object", &format_args!("{} bytes", self.object.len()))
+            .finish()
+    }
+}
+
+/// `custody_put_result{request_id, outcome, stored?}` (Station → host): the
+/// Station's answer to the put `request_id` names. `outcome` is exactly one
+/// of the put's ([`Outcome`]: `stored`, `unchanged`, `custody_conflict`,
+/// `custody_superseded`, or a refusal of its checks), and any other is a
+/// frame the host drops (and puts again). `stored` is the object the slot
+/// holds after the put, verbatim (a JSON object, its exact text as
+/// received), and absent when the slot is empty: never `null` (`stored:
+/// null` in the custody vectors is test notation, plan ruling O21).
+///
+/// Which outcomes carry it, read strictly: the order's four always (the slot
+/// holds a copy after them), `malformed` and `not_this_host` never (the put
+/// names no slot of the link's host), the other refusals when the slot
+/// holds a copy.
+///
+/// The closed list of outcomes, `stored` read only as a JSON object and
+/// which outcomes carry it are **Atem's readings, for Astation's
+/// agreement** (R9, R10, R11 and R6): the Station must write them so, or
+/// the host drops its answer.
+///
+/// The host reads an answer ([`crate::custody::read_answer`]) by its
+/// outcome and its `stored`: a refusal moves nothing, whatever it carries
+/// (R12, Atem's reading), and an order outcome moves something only once
+/// its `stored` verifies.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustodyPutResult {
+    pub request_id: String,
+    pub outcome: Outcome,
+    stored: Option<String>,
+}
+
+impl CustodyPutResult {
+    /// An answer of `outcome` with the slot's object text `stored` (checked
+    /// when written).
+    pub fn new(request_id: impl Into<String>, outcome: Outcome, stored: Option<String>) -> Self {
+        CustodyPutResult {
+            request_id: request_id.into(),
+            outcome,
+            stored,
+        }
+    }
+
+    /// The Station's answer to the put `request_id` named, as
+    /// [`crate::custody::put_check`] decided it, `stored` verbatim: bytes
+    /// that aren't UTF-8 are refused (`malformed`), never changed.
+    pub fn of_answer(request_id: impl Into<String>, answer: &PutAnswer) -> Result<Self> {
+        let stored = match &answer.stored {
+            None => None,
+            Some(bytes) => Some(
+                String::from_utf8(bytes.clone()).map_err(|_| RelayError::Malformed("stored"))?,
+            ),
+        };
+        Ok(CustodyPutResult::new(request_id, answer.outcome, stored))
+    }
+
+    /// The slot's object's exact bytes, when the answer carries it.
+    pub fn stored(&self) -> Option<&[u8]> {
+        self.stored.as_deref().map(str::as_bytes)
+    }
+
+    fn check(&self) -> Result<()> {
+        check_request_id(&self.request_id)?;
+        if !self.outcome.is_valid() {
+            return Err(RelayError::Malformed("outcome"));
+        }
+        let wrong = match &self.stored {
+            None => self.outcome.carries_stored(),
+            Some(_) => self.outcome.names_no_slot(),
+        };
+        if wrong {
+            return Err(RelayError::Malformed("stored"));
+        }
+        Ok(())
+    }
+
+    /// The wire text, `stored` verbatim, checked by the reader itself and
+    /// read back exactly as this answer (a stored text with white space
+    /// around it is refused: the reader would keep it without).
+    pub fn to_text(&self) -> Result<String> {
+        self.check()?;
+        #[derive(serde::Serialize)]
+        struct Frame<'a> {
+            op: &'a str,
+            outcome: &'a str,
+            request_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stored: Option<Box<RawValue>>,
+            r#type: &'a str,
+        }
+        let stored = match &self.stored {
+            None => None,
+            Some(text) => {
+                check_object_text(text, "stored")?;
+                Some(
+                    RawValue::from_string(text.clone())
+                        .map_err(|_| RelayError::Malformed("stored"))?,
+                )
+            }
+        };
+        let text = serde_json::to_string(&Frame {
+            op: op::CUSTODY_PUT_RESULT,
+            outcome: self.outcome.as_str(),
+            request_id: &self.request_id,
+            stored,
+            r#type: "relay",
+        })
+        .map_err(|_| RelayError::Malformed("stored"))?;
+        if Self::decode(text.as_bytes())? != *self {
+            return Err(RelayError::Malformed("stored"));
+        }
+        Ok(text)
+    }
+
+    /// Reads received bytes, strictly. `stored` keeps its exact text.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::read(parse(bytes)?.value(), bytes)
+    }
+
+    /// `root` is the strict parse of `bytes`.
+    fn read(root: &Value, bytes: &[u8]) -> Result<Self> {
+        let f = Fields::message(
+            root,
+            op::CUSTODY_PUT_RESULT,
+            &["type", "op", "request_id", "outcome", "stored"],
+        )?;
+        let request_id = f.text("request_id")?.to_owned();
+        let outcome =
+            Outcome::of_str(f.text("outcome")?).ok_or(RelayError::Malformed("outcome"))?;
+        let stored = match f.0.get("stored") {
+            None => None,
+            Some(value) => Some(object_text(
+                raw_fields(bytes)?.get("stored"),
+                value,
+                "stored",
+            )?),
+        };
+        let result = CustodyPutResult {
+            request_id,
+            outcome,
+            stored,
+        };
+        result.check()?;
+        Ok(result)
+    }
+
+    /// Whether this answers `put`: the same `request_id` (a fresh lowercase
+    /// UUID v4 for every put, a retry's included). An answer that answers
+    /// no live put is drained or counted by the caller, never read.
+    pub fn answers(&self, put: &CustodyPut) -> bool {
+        self.request_id == put.request_id
+    }
+}
+
+impl std::fmt::Debug for CustodyPutResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustodyPutResult")
+            .field("request_id", &self.request_id)
+            .field("outcome", &self.outcome)
+            .field(
+                "stored",
+                &self.stored.as_ref().map(|s| format!("{} bytes", s.len())),
+            )
+            .finish()
+    }
+}
+
 // ------------------------------------------------------------- dispatch
 
 /// A message a Station reads from a host. A relay message of any other op,
@@ -1439,6 +1769,8 @@ pub enum ToStation {
     ControlSync(ControlSync),
     ControlAck(ControlAck),
     MembershipFetch(MembershipFetch),
+    /// A host's custody copy to store ([`CustodyPut`]).
+    CustodyPut(CustodyPut),
 }
 
 impl ToStation {
@@ -1453,6 +1785,7 @@ impl ToStation {
             Some(op::MEMBERSHIP_FETCH) => {
                 MembershipFetch::read(root).map(ToStation::MembershipFetch)
             }
+            Some(op::CUSTODY_PUT) => CustodyPut::read(root, bytes).map(ToStation::CustodyPut),
             _ => Err(RelayError::WrongMessage),
         }
     }
@@ -1471,19 +1804,25 @@ pub enum ToHost {
     MembershipFetchRefused(RefusalCode),
     /// The Station refused this link's `control_ack`.
     ControlAckRefused(RefusalCode),
+    /// The Station's answer to a `custody_put` ([`CustodyPutResult`]).
+    CustodyPutResult(CustodyPutResult),
 }
 
 impl ToHost {
     /// Reads received bytes, strictly: one parse, then the reader of its
     /// `op`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::read(parse(bytes)?.value())
+        Self::read(parse(bytes)?.value(), bytes)
     }
 
-    fn read(root: &Value) -> Result<Self> {
+    /// `root` is the strict parse of `bytes`.
+    fn read(root: &Value, bytes: &[u8]) -> Result<Self> {
         match op_of(root) {
             Some(op::CONTROL_SYNC_RESULT) => {
                 ControlSyncResult::read(root).map(ToHost::ControlSyncResult)
+            }
+            Some(op::CUSTODY_PUT_RESULT) => {
+                CustodyPutResult::read(root, bytes).map(ToHost::CustodyPutResult)
             }
             Some(op::HEADS) => Heads::read(root).map(ToHost::Heads),
             Some(op::MEMBERSHIP_FETCH_RESULT) => {
@@ -1528,9 +1867,13 @@ impl ToHost {
                 },
             ));
         }
-        Self::read(root).map(|message| (message, MailboxHeads::default()))
+        Self::read(root, bytes).map(|message| (message, MailboxHeads::default()))
     }
 }
+
+#[cfg(test)]
+#[path = "relay_custody_tests.rs"]
+mod custody_tests;
 
 #[cfg(test)]
 mod tests {
