@@ -303,7 +303,8 @@ impl CustodyPuts {
         self.associated = false;
     }
 
-    /// For the state dump.
+    /// For the state dump (debug builds).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn dump(&self) -> Value {
         let name = |slot: &Slot| format!("{}/{}", slot.host_id, slot.device_id);
         json!({
