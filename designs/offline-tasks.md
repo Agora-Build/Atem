@@ -67,7 +67,19 @@ the wait's detail `waiting for the Station's mailbox` (a new start-check
 event, compared with host-work-v1 §11.6's table and §7.3's below, with
 vectors in `requests-v1.json`'s `wait_details` and the independent
 checker), and `atem status`'s native part whenever it holds natives'
-tasks; the binary tests (row 8) not yet. Read on main `d5593d0c`; every
+tasks; and §8 row 8, the binary tests (`tests/native_mail_binary.rs`,
+the real runtime against the fake Station: a phone that seals with the
+shared core, `tests/support/phone.rs`, and the Station's natives' puts by
+`native_put_check`; a task put while the host is down, run at its start
+and completed with its answer; a cancel behind its task and an early
+one; a closed record; a removed and a demoted native; a replay and a
+reused id; one task across both transports; a Station mailbox refusal
+and reset holding a channel-sent task; an interrupt with rollback by
+mail; a re-verify retiring an unadmitted object; SIGKILL after a page's
+commit, after an admission's, and after a rollback's; the feature off and
+controls only; the gate on a LAN and with a native mailbox announced;
+forged, misrouted and unauthorized objects). Rows 4 to 8 are built.
+Read on main `d5593d0c`; every
 `file:line` cites that tree, except `task-results.md` (PR #242,
 `origin/docs/task-results`, `9e712ebd`), the
 withdrawn `work_delete` design (PR #246, `origin/docs/task-delete`,

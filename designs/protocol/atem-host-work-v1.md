@@ -1832,7 +1832,7 @@ listed beside `host.delegated` (`INTERRUPT_ROLLBACK_FEATURE`, and
 | `host.interrupt_rollback` | `work_interrupt`'s optional `rollback` (§11.2, "`rollback`"; **owner decision 2026-12-15, for Astation's agreement**): listed wherever `host.delegated` is |
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"; served with `host.native_mail` too); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
-| `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. Only the welcome needs hosting on: the start decides the feature, so the announcement and the key run whenever the start turned it on, paused included, as `host.senders`'s do. **Built (§8 rows 4 to 7):** the welcome, the announcement and the key; the native mailbox read on the receiving host (§11.5, "The native mailbox on the receiving host"), its admission ("Admission of natives' objects") and natives' gate ("Natives' gate"; §11.6's `waiting for the Station's mailbox`) |
+| `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. Only the welcome needs hosting on: the start decides the feature, so the announcement and the key run whenever the start turned it on, paused included, as `host.senders`'s do. **Built (§8 rows 4 to 8):** the welcome, the announcement and the key; the native mailbox read on the receiving host (§11.5, "The native mailbox on the receiving host"), its admission ("Admission of natives' objects") and natives' gate ("Natives' gate"; §11.6's `waiting for the Station's mailbox`); the binary tests (`tests/native_mail_binary.rs`) |
 
 In an ordinary build, `[host_senders].enabled = true` activates
 `host.senders` and `host.delegated` at startup, and `[delegated].enabled =
@@ -7387,8 +7387,10 @@ mail"). Built since (§8 rows 4 to 7): the host's feature, its native
 mailbox read ("The native mailbox on the receiving host" below), the
 admission of what it opens ("Admission of natives' objects" below) and
 natives' gate ("Natives' gate" below; §11.6's `waiting for the
-Station's mailbox`). Not built yet: the binary tests (offline-tasks.md
-§8 row 8).
+Station's mailbox`), and the binary tests (§8 row 8,
+`tests/native_mail_binary.rs`: the real runtime, the fake Station's
+native mailbox taking a phone's puts by `native_put_check`, and a phone
+that seals with the shared core).
 
 ```json
 {"body":{"type":"atem-native-envelope","v":1,"account_id":"acct-test-1","genesis_hash":"<hex>",
@@ -7700,7 +7702,9 @@ rules (above) as they are:
   faults' and refusals' count and the latest, as host senders'
   mailbox's. With nothing to wait for and no row, none. A debug build's crash point
   `crash_after_native_mailbox_commit` kills the runtime after a page's
-  commit, before its dones.
+  commit, before its dones, and `crash_after_native_admission_commit`
+  after an inbox row's admission and removal committed, before what
+  follows the commit (a stop's Esc or withdrawal).
 
 #### Natives' gate (offline-tasks.md §3.7; built, §8 row 7)
 
