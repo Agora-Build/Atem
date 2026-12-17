@@ -1424,6 +1424,8 @@ fn a_reply_without_an_operation_is_dropped() {
         peer.send(&AstationMessage::UnlockDenied {
             reason: "no".into(),
             revoked: true,
+            code: None,
+            held: None,
         });
         // Handled in order: once the hello after them is answered, they were.
         let mut peer = peer;

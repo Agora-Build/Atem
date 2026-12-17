@@ -285,6 +285,7 @@ pub(crate) async fn unlock_via<L: AstationLink>(
     link.send(AstationMessage::UnlockRequest {
         request: request.statement.clone(),
         signature: request.signature,
+        unlock_id: None,
     })
     .await?;
     let reply = next_reply(
@@ -332,7 +333,9 @@ pub(crate) async fn unlock_via<L: AstationLink>(
                     )
                 })
         }
-        AstationMessage::UnlockDenied { reason, revoked } => {
+        AstationMessage::UnlockDenied {
+            reason, revoked, ..
+        } => {
             if !denial_revokes(&reason, revoked) {
                 bail!("Astation denied the unlock: {}", shown(&reason));
             }
@@ -962,11 +965,15 @@ mod tests {
                 self.inbox.push_back(stale);
             }
             match message {
-                AstationMessage::UnlockRequest { request, signature } => {
+                AstationMessage::UnlockRequest {
+                    request, signature, ..
+                } => {
                     let reply = match &self.deny {
                         Some(reason) => AstationMessage::UnlockDenied {
                             reason: reason.clone(),
                             revoked: self.deny_revoked,
+                            code: None,
+                            held: None,
                         },
                         None => {
                             let request = SignedWire {
