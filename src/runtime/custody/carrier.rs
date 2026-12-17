@@ -307,9 +307,11 @@ impl Carrier {
             let unlock_id = job.answer.unlock_id.clone();
             let outcome = match judged {
                 Ok(unlocked) => {
+                    // The run names the grant's verified signer, as the
+                    // link path does ("released by").
                     let step =
                         self.unlocks
-                            .granted(&unlock_id, &job.custodian, &unlocked.storage_kid);
+                            .granted(&unlock_id, &unlocked.signer, &unlocked.storage_kid);
                     log(&format!(
                         "unlock {unlock_id}: {}'s grant (signed by {}) opened storage key {}{}",
                         job.custodian,
