@@ -24,6 +24,9 @@ use crate::websocket_client::AstationMessage;
 const KID: &str = "0a1b2c3d";
 const WAIT: Duration = Duration::from_secs(5);
 
+/// Messages a script makes from the request it answers.
+type Before = Box<dyn Fn(&FakeCustodian, &SignedWire) -> Vec<AstationMessage> + Send>;
+
 /// What the far end does with the next `unlockRequest`.
 enum Script {
     /// The custodian's own answer (its checks 3 and 5, no prompt).
@@ -35,12 +38,8 @@ enum Script {
         reason: &'static str,
         held: Option<Value>,
     },
-    /// These messages first (stale, forged), then the custodian's answer.
-    Before(Vec<AstationMessage>),
     /// Messages made from the request first, then the custodian's answer.
-    BeforeMade(Box<dyn Fn(&FakeCustodian, &SignedWire) -> Vec<AstationMessage> + Send>),
-    /// A grant made from the request (a wrong key, say).
-    Grant(Box<dyn Fn(&FakeCustodian, &SignedWire) -> UnlockGrantWire + Send>),
+    BeforeMade(Before),
     /// Nothing.
     Silent,
 }
@@ -57,6 +56,8 @@ struct CustodianLink {
     /// With nothing queued, `recv` ends (the connection closed) instead of
     /// waiting.
     closes: bool,
+    /// Run when the first request arrives (another path unlocks, say).
+    on_request: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl CustodianLink {
@@ -69,6 +70,7 @@ impl CustodianLink {
             other: Vec::new(),
             printed: Vec::new(),
             closes: false,
+            on_request: None,
         }
     }
 }
@@ -89,6 +91,9 @@ impl AstationLink for CustodianLink {
             signature,
         };
         self.requests.push((request.clone(), unlock_id));
+        if let Some(run) = self.on_request.take() {
+            run();
+        }
         // Unrelated traffic arrives before every answer, as on the socket.
         self.inbox.push_back(AstationMessage::EncryptionMode {
             account_state: None,
@@ -107,17 +112,10 @@ impl AstationLink for CustodianLink {
                 code: code.map(str::to_string),
                 held,
             }),
-            Script::Before(messages) => {
-                self.inbox.extend(messages);
-                self.inbox.push_back(answer(&self.custodian));
-            }
             Script::BeforeMade(make) => {
                 self.inbox.extend(make(&self.custodian, &request));
                 self.inbox.push_back(answer(&self.custodian));
             }
-            Script::Grant(make) => self
-                .inbox
-                .push_back(CustodianAnswer::Grant(make(&self.custodian, &request)).message()),
             Script::Silent => {}
         }
         Ok(())
@@ -183,6 +181,17 @@ impl Rig {
 
     async fn unlock(&self, link: &mut CustodianLink) -> Result<Granted> {
         unlock_via_link(link, &self.agent, &self.paths, ASTATION_ID, WAIT).await
+    }
+
+    fn device(&self) -> crate::memory::device_keys::DeviceKeys {
+        let sealed = SealedDeviceKeys::load_from(&self.paths.device_keys_sealed)
+            .unwrap()
+            .unwrap();
+        let unlock_auth =
+            crate::memory::device_keys::UnlockAuthKey::load_from(&self.paths.unlock_auth_key)
+                .unwrap()
+                .unwrap();
+        sealed.open(&self.key(), unlock_auth).unwrap()
     }
 
     fn revoked(&self) -> bool {
@@ -547,4 +556,26 @@ fn the_paired_astation_must_be_a_custodian() {
     .unwrap();
     let error = format!("{:#}", link_custodian(&rig.paths, ASTATION_ID).unwrap_err());
     assert!(error.contains("committed device list"), "{error}");
+}
+
+/// The keys unlocked meanwhile by another path (the r9 carrier, say): the
+/// grant on the link finds them unlocked, and the unlock ends with them, no
+/// signer named.
+#[tokio::test]
+async fn keys_unlocked_meanwhile_end_the_unlock() {
+    let rig = Rig::new();
+    let mut link = CustodianLink::new(rig.custodian(), [Script::Answer]);
+    let (agent, device, key) = (rig.agent.clone(), rig.device(), rig.key());
+    link.on_request = Some(Box::new(move || {
+        agent
+            .load_unlocked(crate::memory::fake_astation::DEVICE_ID, &device, KID, &key)
+            .unwrap();
+    }));
+    assert_eq!(
+        rig.unlock(&mut link).await.unwrap(),
+        Granted {
+            storage_kid: KID.into(),
+            signer: None
+        }
+    );
 }
