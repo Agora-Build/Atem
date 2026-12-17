@@ -850,3 +850,49 @@ fn after_a_suspend_displayed_times_follow_the_wall_clock() {
         "activity_since",
     );
 }
+
+/// Unlock custody's `unlock_requested` hints (R9.9's third kind; the custody
+/// plan's row 11), behind the custody gate on a host whose first rotation
+/// completed and whose agent is then locked (tests/support/custody.rs's rig,
+/// Astation's local link playing the relay): `atem cred unlock`'s hints go
+/// to the custodians at the committed head only (the Mac and a keeper,
+/// native managers with a P-256 key), never to a member with `control` and
+/// no `manage` (the phone); each is sealed to the request's hash and opens
+/// only with its own custodian's `enc_key`, its window 300 s. When the
+/// unlock ends (here the command goes away, which cancels it) its resolved
+/// hint closes every prompt.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn unlock_hints_go_to_the_custodians_and_resolve_at_the_end() {
+    use support::custodian::{Cli, Custodian, Link, locked_host};
+    const KEEPER: &str = "dev-keeper";
+    let mut rig = locked_host(vec![KEEPER], false);
+    let entry = rig.log.add_native("dev-phone", &["control", "view"]);
+    rig.carry(vec![entry]);
+    let cli = Cli::start(&rig);
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut link = Link::default();
+    let mac = link.open_for(&mut router, &rig, MAC, &[]);
+    let keeper = link.open_for(&mut router, &rig, KEEPER, &[]);
+    let unlock_id = mac.key().unlock_id.clone();
+    assert_eq!(keeper.key().unlock_id, unlock_id);
+    link.pump(&mut router, &rig, Duration::from_millis(500));
+    assert_eq!(
+        link.recipients(&unlock_id),
+        [KEEPER, MAC],
+        "never the phone"
+    );
+    assert_eq!(mac.expires_at() - mac.created_at(), 300_000);
+    let plain = Custodian::new(MAC).open(&mac, &rig.log);
+    assert_eq!(Custodian::new(KEEPER).open(&keeper, &rig.log), plain);
+    assert!(mac.open(&rig.log.keys, &enc(KEEPER), KEEPER).is_err());
+    assert!(keeper.open(&rig.log.keys, &enc(MAC), MAC).is_err());
+    drop(cli);
+    assert_eq!(
+        link.resolved(&mut router, &rig, &unlock_id),
+        push::UnlockReason::Expired
+    );
+}
