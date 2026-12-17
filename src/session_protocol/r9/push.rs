@@ -765,10 +765,6 @@ impl HostPush {
             .collect()
     }
 
-    /// The unlocks whose hints are tracked, oldest first.
-    pub fn unlock_ids(&self) -> Vec<String> {
-        self.unlock_order.iter().cloned().collect()
-    }
 
     /// The relay's `push_ack` (any other relay message is ignored): each
     /// identity it names is done; an acknowledged resolved hint ends its

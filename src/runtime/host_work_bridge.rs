@@ -80,6 +80,8 @@ mod collab_bridge;
 mod collab_launch_bridge;
 #[path = "custody/pass.rs"]
 mod custody_pass;
+#[path = "custody/unlock_pass.rs"]
+mod custody_unlock_pass;
 #[path = "delegated/admit_native.rs"]
 mod delegated_admit_native;
 #[path = "delegated/admit_pass.rs"]
@@ -4707,6 +4709,12 @@ mod local_tests {
         use super::*;
         use atem_client::custody::CustodyObject;
         include!("custody/bridge_tests.rs");
+    }
+    /// Unlock custody's r9 carrier (#234, the custody plan's row 11),
+    /// beside the rig.
+    mod custody_unlock_tests {
+        use super::*;
+        include!("custody/unlock_bridge_tests.rs");
     }
     /// `host_routes` (`host.routes`), beside the rig.
     mod host_routes_tests {
