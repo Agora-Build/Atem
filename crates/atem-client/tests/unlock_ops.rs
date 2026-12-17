@@ -9,7 +9,8 @@ mod support;
 
 use atem_client::channel::Principal;
 use atem_client::custody::unlock::{
-    Answer, DeniedCode, GrantWire, HeldKid, RequestRefusal, Step, UNLOCK_TTL_MS,
+    Answer, DeniedCode, GrantCode, GrantRefusal, GrantWire, HeldKid, RequestRefusal, Step,
+    UNLOCK_TTL_MS,
 };
 use atem_client::encoding::Hash32;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange};
@@ -17,9 +18,9 @@ use atem_client::principal::{Authority, Need};
 use atem_client::push::UnlockPlain;
 use atem_client::session::r9::Incoming;
 use atem_client::session::unlock::{
-    AnswerBody, AnswerMemo, Denied, MAX_REASON_BYTES, UNLOCK_FEATURE, UnlockAnswer, UnlockError,
-    UnlockGet, UnlockOutcome, UnlockPending, UnlockResult, may_unlock, unlock_allowed,
-    unlock_answer, unlock_get,
+    AnswerBody, AnswerMemo, Denied, Final, KEEP_AFTER_EXPIRY_MS, MAX_REASON_BYTES, UNLOCK_FEATURE,
+    UnlockAnswer, UnlockError, UnlockGet, UnlockOutcome, UnlockPending, UnlockResult, may_unlock,
+    unlock_allowed, unlock_answer, unlock_get,
 };
 use atem_client::{KeyId, SignedObject};
 use base64::Engine;
@@ -669,53 +670,248 @@ fn the_refusals() {
 
 /// The host keeps each custodian's distinct answers to an unlock with their
 /// first outcomes: a resend gets it again (so a lost `unlock_result` doesn't
-/// read as `ended`); another custodian's identical answer is its own.
+/// read as `ended`); another custodian's identical answer is its own; the
+/// first outcome stays however often the answer comes again.
 #[test]
 fn the_memo_of_first_outcomes() {
-    let answer = |unlock_id: &str, reason: &str| {
-        let message = unlock_answer(
-            &atem_client::session::new_id(),
-            unlock_id,
-            &AnswerBody::Denied(Denied::new(DeniedCode::NoCustody, reason).unwrap()),
-        );
-        UnlockAnswer::decode(&bytes(&message)).unwrap()
-    };
     let mut memo = AnswerMemo::new();
-    let a = answer(UNLOCK_ID, "no copy");
+    memo.asked(UNLOCK_ID, EXPIRES);
+    memo.asked(OTHER_UNLOCK, EXPIRES);
+    let a = denial(UNLOCK_ID, "no copy");
     assert_eq!(memo.first("dev-mac", &a), None);
-    memo.record("dev-mac", &a, UnlockOutcome::Recorded);
+    assert!(memo.record("dev-mac", &a, Final::of_step(Step::Recorded)));
     assert_eq!(
-        memo.first("dev-mac", &answer(UNLOCK_ID, "no copy")),
+        memo.first("dev-mac", &denial(UNLOCK_ID, "no copy")),
         Some(UnlockOutcome::Recorded)
     );
-    // The first outcome stays, however often the answer comes again.
     for _ in 0..10 {
-        memo.record("dev-mac", &a, UnlockOutcome::Ended);
+        assert!(!memo.record("dev-mac", &a, Final::of_step(Step::Closed)));
     }
     assert_eq!(memo.first("dev-mac", &a), Some(UnlockOutcome::Recorded));
     assert_eq!(memo.first("dev-phone", &a), None, "another custodian");
-    assert_eq!(memo.first("dev-mac", &answer(UNLOCK_ID, "none")), None);
+    assert_eq!(memo.first("dev-mac", &denial(UNLOCK_ID, "none")), None);
     assert_eq!(
-        memo.first("dev-mac", &answer(OTHER_UNLOCK, "no copy")),
+        memo.first("dev-mac", &denial(OTHER_UNLOCK, "no copy")),
         None
     );
     // At most 8 kept per custodian and unlock, the oldest dropped first.
     for n in 0..8 {
         memo.record(
             "dev-mac",
-            &answer(UNLOCK_ID, &format!("reason {n}")),
-            UnlockOutcome::Recorded,
+            &denial(UNLOCK_ID, &format!("reason {n}")),
+            Final::of_step(Step::Recorded),
         );
     }
     assert_eq!(memo.first("dev-mac", &a), None, "the oldest went");
     assert_eq!(
-        memo.first("dev-mac", &answer(UNLOCK_ID, "reason 0")),
+        memo.first("dev-mac", &denial(UNLOCK_ID, "reason 0")),
         Some(UnlockOutcome::Recorded)
     );
-    memo.record("dev-phone", &a, UnlockOutcome::Recorded);
-    memo.forget(UNLOCK_ID);
-    assert_eq!(memo.first("dev-phone", &a), None);
+    // Nothing is recorded for an unlock the host never asked about.
+    let stray = denial("0b1c2d3e-4f50-4a61-8b72-c3d4e5f60718", "no copy");
+    assert!(!memo.record("dev-mac", &stray, Final::of_step(Step::Recorded)));
+    assert_eq!(memo.first("dev-mac", &stray), None);
+}
+
+const EXPIRES: u64 = 1_793_264_450_000;
+
+fn denial(unlock_id: &str, reason: &str) -> UnlockAnswer {
+    let message = unlock_answer(
+        &atem_client::session::new_id(),
+        unlock_id,
+        &AnswerBody::Denied(Denied::new(DeniedCode::NoCustody, reason).unwrap()),
+    );
+    UnlockAnswer::decode(&bytes(&message)).unwrap()
+}
+
+fn grant_answer(unlock_id: &str) -> UnlockAnswer {
+    let message = unlock_answer(
+        &atem_client::session::new_id(),
+        unlock_id,
+        &AnswerBody::Grant(grant()),
+    );
+    UnlockAnswer::decode(&bytes(&message)).unwrap()
+}
+
+/// I1 (row 4's review): an unlock the host asked about stays known, with its
+/// memo, until its `expires_at` + 300 s, whatever ended it: a resend of the
+/// grant that ended it gets `accepted`, another custodian's late answer is
+/// judged `ended`, never `stale_target`; only then does the memo let it go.
+#[test]
+fn an_unlock_and_its_memo_outlive_the_run_until_expiry_plus_300_s() {
+    let mut memo = AnswerMemo::new();
+    assert!(!memo.knows(UNLOCK_ID, 0), "never asked: stale_target");
+    memo.asked(UNLOCK_ID, EXPIRES);
+    let granted = grant_answer(UNLOCK_ID);
+    // The grant ended the run at once; its result was lost.
+    let ended_at = EXPIRES - 290_000;
+    assert!(memo.record("dev-mac", &granted, Final::of_step(Step::Ended)));
+    memo.prune(ended_at);
+    for now in [ended_at, EXPIRES, EXPIRES + KEEP_AFTER_EXPIRY_MS - 1] {
+        memo.prune(now);
+        assert!(memo.knows(UNLOCK_ID, now), "at {now}");
+        // The resend, a fresh id: the first copy's outcome.
+        let resend = UnlockAnswer {
+            id: atem_client::session::new_id(),
+            ..granted.clone()
+        };
+        assert_eq!(
+            memo.first("dev-mac", &resend),
+            Some(UnlockOutcome::Accepted)
+        );
+        // Another custodian's late answer: known, so judged (`ended`).
+        assert_eq!(memo.first("dev-phone", &denial(UNLOCK_ID, "late")), None);
+    }
+    assert!(memo.record(
+        "dev-phone",
+        &denial(UNLOCK_ID, "late"),
+        Final::of_step(Step::Closed)
+    ));
+    assert_eq!(
+        memo.first("dev-phone", &denial(UNLOCK_ID, "late")),
+        Some(UnlockOutcome::Ended)
+    );
+    // From expires_at + 300 s: unknown, and pruned with its answers.
+    let gone = EXPIRES + KEEP_AFTER_EXPIRY_MS;
+    assert_eq!(KEEP_AFTER_EXPIRY_MS, 300_000);
+    assert!(!memo.knows(UNLOCK_ID, gone));
+    memo.prune(gone);
+    assert_eq!(memo.first("dev-mac", &granted), None);
     assert!(memo.is_empty());
+    // A later `asked` for one unlock keeps the later time.
+    memo.asked(UNLOCK_ID, EXPIRES);
+    memo.asked(UNLOCK_ID, EXPIRES - 100_000);
+    assert!(memo.knows(UNLOCK_ID, EXPIRES + KEEP_AFTER_EXPIRY_MS - 1));
+}
+
+/// Only a final judgement goes into the memo: a grant refused by its own
+/// bytes (a `GrantRefusal` is the witness) is `refused` again on its
+/// resend; a host failure, having no judgement, records nothing, so the
+/// resend is judged afresh.
+#[test]
+fn the_memo_keeps_final_judgements_only() {
+    let mut memo = AnswerMemo::new();
+    memo.asked(UNLOCK_ID, EXPIRES);
+    let bad = grant_answer(UNLOCK_ID);
+    // The cred agent was unavailable: nothing recorded, nothing kept.
+    assert_eq!(memo.first("dev-mac", &bad), None);
+    // Judged: step 1 refused it.
+    let refusal = GrantRefusal::new(GrantCode::Malformed, "not a v2 grant");
+    assert_eq!(Final::refused(&refusal).outcome(), UnlockOutcome::Refused);
+    assert!(memo.record("dev-mac", &bad, Final::refused(&refusal)));
+    assert_eq!(memo.first("dev-mac", &bad), Some(UnlockOutcome::Refused));
+    for (step, outcome) in [
+        (Step::Ended, UnlockOutcome::Accepted),
+        (Step::Recorded, UnlockOutcome::Recorded),
+        (Step::Closed, UnlockOutcome::Ended),
+    ] {
+        assert_eq!(Final::of_step(step).outcome(), outcome);
+    }
+}
+
+/// R37 as reviewed (M6): the answer that ended the unlock is never evicted,
+/// however many other answers its custodian sends after it.
+#[test]
+fn the_answer_that_ended_the_unlock_stays() {
+    let mut memo = AnswerMemo::new();
+    memo.asked(UNLOCK_ID, EXPIRES);
+    memo.record(
+        "dev-mac",
+        &denial(UNLOCK_ID, "first"),
+        Final::of_step(Step::Recorded),
+    );
+    let granted = grant_answer(UNLOCK_ID);
+    memo.record("dev-mac", &granted, Final::of_step(Step::Ended));
+    for n in 0..20 {
+        memo.record(
+            "dev-mac",
+            &denial(UNLOCK_ID, &format!("after {n}")),
+            Final::of_step(Step::Closed),
+        );
+    }
+    assert_eq!(
+        memo.first("dev-mac", &granted),
+        Some(UnlockOutcome::Accepted)
+    );
+    assert_eq!(memo.first("dev-mac", &denial(UNLOCK_ID, "first")), None);
+    assert_eq!(
+        memo.first("dev-mac", &denial(UNLOCK_ID, "after 19")),
+        Some(UnlockOutcome::Ended)
+    );
+    assert_eq!(memo.first("dev-mac", &denial(UNLOCK_ID, "after 12")), None);
+    assert_eq!(
+        memo.first("dev-mac", &denial(UNLOCK_ID, "after 13")),
+        Some(UnlockOutcome::Ended)
+    );
+}
+
+/// R39 (Atem's reading, for Astation's agreement): the same JSON content is
+/// the same answer, whatever its key order, white space or string escapes,
+/// and two answers have the same digest exactly when the host reads the
+/// same fields from them: nothing different can parse equal.
+#[test]
+fn the_same_content_is_the_same_answer_and_nothing_else_is() {
+    let g = grant().to_json();
+    let statement = g["grant"]["statement"].as_str().unwrap();
+    let escaped = statement.replace('/', "\\/").replace('A', "\\u0041");
+    let base = format!(
+        r#"{{"type":"session","data":{{"v":1,"op":"unlock_answer","id":"{ID}","unlock_id":"{UNLOCK_ID}","denied":{{"code":"no_custody","reason":"no copy/here","held":{{"storage_kid":"4e5f6a7b","epoch":1}}}}}}}}"#
+    );
+    let same = [
+        format!(
+            "{{ \"data\" : {{ \"denied\" : {{ \"held\":{{\"epoch\":1,\"storage_kid\":\"4e5f6a7b\"}}, \"reason\":\"no copy\\/here\", \"code\":\"no_custody\" }},\n \"unlock_id\":\"{UNLOCK_ID}\", \"op\":\"unlock_answer\", \"id\":\"{RE}\", \"v\":1 }}, \"type\":\"session\" }}"
+        ),
+        base.replace("no copy/here", "no \\u0063opy/here"),
+    ];
+    let differ = [
+        base.replace("no copy/here", "no copy/here."),
+        base.replace("\"epoch\":1", "\"epoch\":2"),
+        base.replace("no_custody", "time"),
+        base.replace(UNLOCK_ID, OTHER_UNLOCK),
+        base.replace("\"epoch\":1}}}}", "\"epoch\":1},\"revoked\":false}}}"),
+        base.replace("no copy/here", "no copy/here\u{e9}"),
+        base.replace("no copy/here", "no copy/here\u{65}\u{301}"),
+    ];
+    let read = |text: &str| UnlockAnswer::decode(text.as_bytes()).unwrap();
+    let first = read(&base);
+    for text in &same {
+        let other = read(text);
+        assert_eq!(other.digest(), first.digest(), "{text}");
+        assert_eq!(
+            (&other.unlock_id, &other.body),
+            (&first.unlock_id, &first.body),
+            "the host reads the same fields: {text}"
+        );
+    }
+    for text in &differ {
+        let other = read(text);
+        assert_ne!(other.digest(), first.digest(), "{text}");
+        assert_ne!(
+            (&other.unlock_id, &other.body),
+            (&first.unlock_id, &first.body)
+        );
+    }
+    // A grant with escapes in its base64 is the same grant.
+    let granted = format!(
+        r#"{{"type":"session","data":{{"v":1,"op":"unlock_answer","id":"{ID}","unlock_id":"{UNLOCK_ID}","grant":{}}}}}"#,
+        g
+    );
+    let escaped_grant = granted.replace(statement, &escaped);
+    assert_ne!(escaped_grant, granted);
+    assert_eq!(read(&escaped_grant).digest(), read(&granted).digest());
+    assert_eq!(read(&escaped_grant).body, read(&granted).body);
+    // What doesn't parse can't be the same: floats, duplicate keys, other
+    // base64 of the same bytes.
+    for text in [
+        base.replace("\"epoch\":1", "\"epoch\":1.0"),
+        base.replace("\"epoch\":1", "\"epoch\":1e0"),
+        base.replace(
+            "\"code\":\"no_custody\"",
+            "\"code\":\"no_custody\",\"code\":\"time\"",
+        ),
+    ] {
+        assert!(UnlockAnswer::decode(text.as_bytes()).is_err(), "{text}");
+    }
 }
 
 // --------------------------------------------- who may call them

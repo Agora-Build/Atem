@@ -910,6 +910,56 @@
     "signing_input_hex": "0000000c6174656d2d7365656e2d7631000001827b226163636f756e745f6964223a22616363742d746573742d31222c22617070726f76616c5f6964223a2238633365396436622d316634302d346235322d386461652d346635613662376338643965222c22637265617465645f6174223a313739333236343030353030302c226465766963655f6964223a226465762d70686f6e65222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c2270726f636573735f67656e223a2233333333333333332d333333332d343333332d383333332d333333333333333333333333222c227365656e5f6174223a313739333236343032353030302c2273657373696f6e5f6964223a227365732d616161616161616161616161222c2274797065223a226174656d2d7365656e222c2276223a317d"
   },
   "seen_signing_input_hex": "0000000c6174656d2d7365656e2d7631000001827b226163636f756e745f6964223a22616363742d746573742d31222c22617070726f76616c5f6964223a2238633365396436622d316634302d346235322d386461652d346635613662376338643965222c22637265617465645f6174223a313739333236343030353030302c226465766963655f6964223a226465762d70686f6e65222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c2270726f636573735f67656e223a2232323232323232322d323232322d343232322d383232322d323232323232323232323232222c227365656e5f6174223a313739333236343032353030302c2273657373696f6e5f6964223a227365732d616161616161616161616161222c2274797065223a226174656d2d7365656e222c2276223a317d",
+  "unlock_cross_kind": [
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 0,
+      "name": "unlock_open_to_the_approval_verifier",
+      "verifier": "approval"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 0,
+      "name": "unlock_open_to_the_alert_verifier",
+      "verifier": "alert"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 5,
+      "name": "unlock_resolved_to_the_approval_verifier",
+      "verifier": "approval"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 5,
+      "name": "unlock_resolved_to_the_alert_verifier",
+      "verifier": "alert"
+    },
+    {
+      "code": "malformed",
+      "from": "open",
+      "index": 0,
+      "name": "approval_open_to_the_unlock_verifier",
+      "verifier": "unlock"
+    },
+    {
+      "code": "malformed",
+      "from": "resolved",
+      "name": "approval_resolved_to_the_unlock_verifier",
+      "verifier": "unlock"
+    },
+    {
+      "code": "malformed",
+      "from": "outcome_unknown",
+      "index": 0,
+      "name": "alert_to_the_unlock_verifier",
+      "verifier": "unlock"
+    }
+  ],
   "unlock_errors": [
     {
       "data": {
@@ -956,7 +1006,7 @@
       "type": "session"
     }
   ],
-  "unlock_note": "Hints of kind unlock_requested (e2e-encryption.md \"Unlock custody (#234)\", agreed with Astation, #120 7727695614; the ack, the ops' wire and the resolutions of a retry agreed with Astation, #234 7777373284): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` with a `state` (open: recipient and sealed_hash; resolved: reason granted, denied or expired, and resolved_at, no recipient or seal). The sealed plaintext is jcs({\"request_hash\"}), SHA-256 of the atem-unlock-request-v1 statement (custody/custody-v1.json's requests for-epoch-2 for U and L, for-epoch-1 for R). info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"unlock_requested\", unlock_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). unlock_requested: U's opens to dev-mac and dev-phone, its retry R's (a new unlock), L's open to dev-phone signed later for a custodian promoted while L was open (its own created_at, the unlock's expires_at: a window of 150 s; Atem's reading, for Astation's agreement), then U's and R's resolved hints (the run ended by a grant: both resolved). The window is expires_at after created_at by at most 300000 ms. unlock_requested_acks are the push_ack entries, device_id on opens only. Each unlock_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps U's dev-phone envelope unless the case is about the seal. unlock_requested_sequences: the book's verdicts as the hints come. unlock_ops: each op's messages, valid or refused by its reader (unlock_pending's request is for-epoch-2's statement with its unlock-auth signature; unlock_answer's grant is custody-v1.json's by-dev-mac). unlock_errors: the host's refusals, session-v1 §7's error{re, code, detail}. unlock_same_answers: an answer's digest is SHA-256 of jcs({unlock_id, grant | denied}) (everything but the message id); a byte-identical resend gets its first copy's outcome.",
+  "unlock_note": "Hints of kind unlock_requested (e2e-encryption.md \"Unlock custody (#234)\", agreed with Astation, #120 7727695614; the ack, the ops' wire and the resolutions of a retry agreed with Astation, #234 7777373284): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` with a `state` (open: recipient and sealed_hash; resolved: reason granted, denied or expired, and resolved_at, no recipient or seal). The sealed plaintext is jcs({\"request_hash\"}), SHA-256 of the atem-unlock-request-v1 statement (custody/custody-v1.json's requests for-epoch-2 for U and L, for-epoch-1 for R). info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"unlock_requested\", unlock_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). unlock_requested: U's opens to dev-mac and dev-phone, its retry R's (a new unlock), L's open to dev-phone signed later for a custodian promoted while L was open (its own created_at, the unlock's expires_at: a window of 150 s; Atem's reading, for Astation's agreement), then U's and R's resolved hints (the run ended by a grant: both resolved). The window is expires_at after created_at by at most 300000 ms. unlock_requested_acks are the push_ack entries, device_id on opens only. Each unlock_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps U's dev-phone envelope unless the case is about the seal. unlock_requested_sequences: the book's verdicts as the hints come. unlock_ops: each op's messages, valid or refused by its reader (unlock_pending's request is for-epoch-2's statement with its unlock-auth signature; unlock_answer's grant is custody-v1.json's by-dev-mac). unlock_errors: the host's refusals, session-v1 §7's error{re, code, detail}. unlock_same_answers: an answer's digest is SHA-256 of jcs({unlock_id, grant | denied}) (everything but the message id); a byte-identical resend gets its first copy's outcome (agreed), byte-identical meaning the same JSON content whatever the key order, white space or string escapes (R39, Atem's reading, for Astation's agreement). unlock_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). unlock_requested_invalid_acks: ack entries of the kind that don't read (exactly 8 fields for an open, 7 for a resolved hint).",
   "unlock_ops": [
     {
       "message": {
@@ -3470,6 +3520,125 @@
     },
     {
       "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "V-s5tbqly7BvZRMpKWvXxCMJpjfCkPS9a12AXfKw1nTvo0lALfVGB8qhzqAhIAyOd_tqduA7pHogbPQfT3VsCg"
+      },
+      "name": "stale_bound",
+      "now": 1793264606999,
+      "reason": "at expires_at + 299999 ms: not stale yet",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264125000,
+          "expires_at": 1793264425000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "6DlQDBW9D11UNPdmSpRk_z27SEuLR6ExSdUz-_vY2aNDrq3SWa39naC-znn6r7rvzeh4jIzlZZtZwvhU9YYPDQ"
+      },
+      "name": "created_at_the_relays_bound",
+      "now": 1793264005000,
+      "reason": "created_at exactly 120000 ms after the clock: within the relay's bound",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "Wi1sCW7JaOfxgY_i7bK07kDlAqrzFkvjU8aVn8C_gRdMSubtvfztpH6VChD2fZ2nDeDNNUeWiZIpqvspVjpiAw"
+      },
+      "name": "created_behind_the_relay",
+      "now": 1793264127001,
+      "reason": "created_at 120001 ms before the relay's clock: its bound runs both ways; a client takes it",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264305000,
+          "expires_at": 1793264605000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "7vFqzbjmgIlUO-paFoJ976Mtvcr_XFmSZ1vfcLuL9Egb5Tr_ItUzaGpeTztmPycHP75kHUcOTIRZny2gKlHNCQ"
+      },
+      "name": "created_at_the_clients_bound",
+      "now": 1793264005000,
+      "reason": "created_at exactly 300000 ms after the clock: within a client's bound, beyond the relay's",
+      "relay": "skew"
+    },
+    {
+      "book": [],
       "client": "bad_sealed",
       "hint": {
         "body": {
@@ -3590,6 +3759,147 @@
       "relay": "duplicate"
     }
   ],
+  "unlock_requested_invalid_acks": [
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "resolved",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "a_device_on_a_resolved"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "an_open_without_its_device"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "extra": 1,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "an_unknown_field"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "no_state"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "seen",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "a_seens_state"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8"
+      },
+      "name": "an_unlock_id_v5"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3F2A9C4E-8B1D-4E6F-9A7B-2C5D8E1F4A6B"
+      },
+      "name": "an_unlock_id_upper_case"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 0,
+        "kind": "unlock_requested",
+        "state": "resolved",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "host_trust_gen_zero"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542F5F9F4A7CE3D08F79E267D4D80DF3F8E35AE852F47216E3CC559CD89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "resolved",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "genesis_upper_case"
+    },
+    {
+      "ack": {
+        "account_id": "",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "an_empty_account"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": 1,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "a_device_not_a_string"
+    }
+  ],
   "unlock_requested_sequences": [
     {
       "hints": [
@@ -3666,6 +3976,29 @@
       "a_digest_hex": "4c4cd354d84805e9769bfcb0a66631ab44f2bde6d378d6d5e2cb69f46998e68b",
       "b_raw": "{\"data\":{\"denied\":{\"held\":{\"epoch\":1,\"storage_kid\":\"4e5f6a7b\"},\"reason\":\"the copy dev-mac holds is of another kid\",\"code\":\"storage_kid_not_current\"},\"unlock_id\":\"3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b\",\"op\":\"unlock_answer\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000d5\",\"v\":1},\"type\":\"session\"}",
       "name": "a_resend_with_a_fresh_id_in_another_order",
+      "same": true
+    },
+    {
+      "a": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "a_digest_hex": "4c4cd354d84805e9769bfcb0a66631ab44f2bde6d378d6d5e2cb69f46998e68b",
+      "b_raw": "{ \"type\" : \"session\",\n  \"data\" : { \"v\" : 1, \"op\" : \"unlock_answer\", \"id\" : \"aaaaaaaa-0000-4000-8000-0000000000d5\", \"unlock_id\" : \"3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b\",\n    \"denied\" : { \"code\" : \"storage_kid_not_current\", \"reason\" : \"the \\u0063opy dev-mac holds is of another kid\", \"held\" : { \"storage_kid\" : \"4e5f6a7b\", \"epoch\" : 1 } } } }",
+      "name": "the_same_content_with_other_spacing_and_escapes",
       "same": true
     },
     {

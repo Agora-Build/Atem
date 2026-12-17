@@ -563,10 +563,11 @@ enum Outstanding {
 }
 
 /// An unlock op awaiting its answer (`unlock_get` its `unlock_pending`,
-/// `unlock_answer` its `unlock_result`), as sent.
+/// with the hint's plaintext its request must match; `unlock_answer` its
+/// `unlock_result`), as sent.
 #[derive(Debug, Clone)]
 enum UnlockAsked {
-    Get(crate::session::unlock::UnlockGet),
+    Get(crate::session::unlock::UnlockGet, crate::push::UnlockPlain),
     Answer(Box<crate::session::unlock::UnlockAnswer>),
 }
 
@@ -735,10 +736,15 @@ impl Attached {
     /// their request tracked until the host answers.
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
         let data = &message["data"];
-        if message["type"] == "session"
-            && matches!(data["op"].as_str(), Some("unlock_get" | "unlock_answer"))
-        {
-            return self.send_unlock_message(message, now_ms);
+        if message["type"] == "session" && data["op"] == "unlock_get" {
+            // Its answer is checked against the hint: only through the
+            // method, which takes the hint's plaintext.
+            return Err(ConnectError::Request(
+                "an unlock_get needs its hint: use send_unlock_get",
+            ));
+        }
+        if message["type"] == "session" && data["op"] == "unlock_answer" {
+            return self.send_unlock_message(message, None, now_ms);
         }
         if message["type"] == "session" && data["op"] == "control_records" {
             return self.send_control_records_message(message, now_ms);
@@ -1329,21 +1335,27 @@ impl Attached {
 
     /// `unlock_get`: a custodian fetches the request of the unlock its
     /// `unlock_requested` hint named ([`crate::session::unlock::unlock_get`];
-    /// e2e-encryption.md "Unlock custody (#234)"). Only to a host that
-    /// advertised `host.unlock` ("host feature not available" otherwise:
-    /// nothing is sealed). The answer, an `unlock_pending` echoing this
-    /// request's `id` and `unlock_id`, arrives as a `session`
+    /// e2e-encryption.md "Unlock custody (#234)"), with what it opened from
+    /// that hint (`hinted`, [`crate::push::UnlockHint::open`]). Only to a host
+    /// that advertised `host.unlock` ("host feature not available"
+    /// otherwise: nothing is sealed). The answer, an `unlock_pending`
+    /// echoing this request's `id` and `unlock_id`, arrives as a `session`
     /// [`Event::Family`] message (read it with
-    /// [`crate::session::unlock::UnlockPending::from_data`]); check its
-    /// request against the hint's `request_hash` before anything else
-    /// ([`crate::session::unlock::UnlockPending::matches`]).
+    /// [`crate::session::unlock::UnlockPending::from_data`]) only when its
+    /// request's SHA-256 is the hint's `request_hash`: the core checks it
+    /// here, so no app has to ([`crate::session::unlock::UnlockPending::matches`]);
+    /// one that isn't is a malformed host message ("not the hinted
+    /// request"), and the app shows the owner nothing. A hand-built
+    /// `unlock_get` through [`Attached::send`] is refused: it has no hint.
     pub fn send_unlock_get(
         &mut self,
         unlock_id: &str,
+        hinted: &crate::push::UnlockPlain,
         now_ms: u64,
     ) -> Result<(String, Vec<u8>), ConnectError> {
         let id = new_id();
-        let frame = self.send(&crate::session::unlock::unlock_get(&id, unlock_id), now_ms)?;
+        let message = crate::session::unlock::unlock_get(&id, unlock_id);
+        let frame = self.send_unlock_message(&message, Some(hinted), now_ms)?;
         Ok((id, frame))
     }
 
@@ -1369,13 +1381,15 @@ impl Attached {
         Ok((id, frame))
     }
 
-    /// An `unlock_get` or `unlock_answer` message, however it was built:
-    /// read as the host reads it, sent only to a host that advertised
-    /// `host.unlock` and tracked until its answer comes ([`Attached::on_frame`]
-    /// takes no answer nobody asked for). At most 64 wait at once.
+    /// An `unlock_get` (with its hint's plaintext) or `unlock_answer`
+    /// message, however it was built: read as the host reads it, sent only
+    /// to a host that advertised `host.unlock` and tracked until its answer
+    /// comes ([`Attached::on_frame`] takes no answer nobody asked for). At
+    /// most 64 wait at once.
     fn send_unlock_message(
         &mut self,
         message: &Value,
+        hinted: Option<&crate::push::UnlockPlain>,
         now_ms: u64,
     ) -> Result<Vec<u8>, ConnectError> {
         use crate::session::unlock::{UnlockAnswer, UnlockGet, unlock_allowed};
@@ -1385,7 +1399,10 @@ impl Attached {
         let plain = message.to_string();
         let (id, asked) = if message["data"]["op"] == "unlock_get" {
             let get = UnlockGet::decode(plain.as_bytes()).map_err(ConnectError::Request)?;
-            (get.id.clone(), UnlockAsked::Get(get))
+            let hinted = hinted.ok_or(ConnectError::Request(
+                "an unlock_get needs its hint: use send_unlock_get",
+            ))?;
+            (get.id.clone(), UnlockAsked::Get(get, hinted.clone()))
         } else {
             let answer = UnlockAnswer::decode(plain.as_bytes()).map_err(ConnectError::Request)?;
             (answer.id.clone(), UnlockAsked::Answer(Box::new(answer)))
@@ -1502,14 +1519,18 @@ impl Attached {
                 })]);
             }
             Incoming::UnlockPending(pending) => {
-                let bound = matches!(
-                    self.unlock.get(&pending.re),
-                    Some(UnlockAsked::Get(get)) if pending.answers(get)
-                );
-                if !bound {
-                    return Err(ConnectError::Malformed("unbound unlock answer"));
-                }
+                let hinted = match self.unlock.get(&pending.re) {
+                    Some(UnlockAsked::Get(get, hinted)) if pending.answers(get) => hinted,
+                    _ => return Err(ConnectError::Malformed("unbound unlock answer")),
+                };
+                // The request the hint announced, or nothing: a custodian
+                // never shows the owner, or grants, another (e2e-encryption.md
+                // "The fetch and the answer").
+                let matches = pending.matches(hinted);
                 self.unlock.remove(&pending.re);
+                if !matches {
+                    return Err(ConnectError::Malformed("not the hinted request"));
+                }
                 return Ok(vec![Event::Family(FamilyMessage {
                     family: "session".into(),
                     data: Some(pending.to_json()["data"].clone()),

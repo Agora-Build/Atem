@@ -1680,6 +1680,48 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         &[],
         "at expires_at + 300 s",
     );
+    case(
+        "stale_bound",
+        u_resolved.to_json(),
+        unlocks[0].expires_at + 299_999,
+        "accepted",
+        "accepted",
+        &[],
+        "at expires_at + 299999 ms: not stale yet",
+    );
+    case(
+        "created_at_the_relays_bound",
+        edit(&u_phone, &|b| {
+            b["created_at"] = json!(now + 120_000);
+            b["expires_at"] = json!(now + 120_000 + UNLOCK_TTL_MS);
+        }),
+        now,
+        "accepted",
+        "accepted",
+        &[],
+        "created_at exactly 120000 ms after the clock: within the relay's bound",
+    );
+    case(
+        "created_behind_the_relay",
+        u_phone.to_json(),
+        created + 120_001,
+        "accepted",
+        "skew",
+        &[],
+        "created_at 120001 ms before the relay's clock: its bound runs both ways; a client takes it",
+    );
+    case(
+        "created_at_the_clients_bound",
+        edit(&u_phone, &|b| {
+            b["created_at"] = json!(now + 300_000);
+            b["expires_at"] = json!(now + 300_000 + UNLOCK_TTL_MS);
+        }),
+        now,
+        "accepted",
+        "skew",
+        &[],
+        "created_at exactly 300000 ms after the clock: within a client's bound, beyond the relay's",
+    );
     let mut swapped = u_phone.to_json();
     swapped["ct"] = u_mac.to_json()["ct"].clone();
     case(
@@ -2233,6 +2275,16 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         Some(&resend),
         true,
     );
+    let respaced = format!(
+        "{{ \"type\" : \"session\",\n  \"data\" : {{ \"v\" : 1, \"op\" : \"unlock_answer\", \"id\" : \"{RESEND_ID}\", \"unlock_id\" : \"{UNLOCK_ID}\",\n    \"denied\" : {{ \"code\" : \"storage_kid_not_current\", \"reason\" : \"the \\u0063opy dev-mac holds is of another kid\", \"held\" : {{ \"storage_kid\" : \"4e5f6a7b\", \"epoch\" : 1 }} }} }} }}"
+    );
+    pair(
+        "the_same_content_with_other_spacing_and_escapes",
+        &denied_held,
+        Value::Null,
+        Some(&respaced),
+        true,
+    );
     pair(
         "a_grant_resent",
         &granted,
@@ -2266,7 +2318,45 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         false,
     );
 
+    // Each kind's verifier refuses the others (`malformed`), at
+    // `verifier_now`: an unlock hint to the approval and alert verifiers,
+    // and theirs to the unlock verifier.
+    let cross_kind = json!([
+        {"name": "unlock_open_to_the_approval_verifier", "from": "unlock_requested", "index": 0, "verifier": "approval", "code": "malformed"},
+        {"name": "unlock_open_to_the_alert_verifier", "from": "unlock_requested", "index": 0, "verifier": "alert", "code": "malformed"},
+        {"name": "unlock_resolved_to_the_approval_verifier", "from": "unlock_requested", "index": 5, "verifier": "approval", "code": "malformed"},
+        {"name": "unlock_resolved_to_the_alert_verifier", "from": "unlock_requested", "index": 5, "verifier": "alert", "code": "malformed"},
+        {"name": "approval_open_to_the_unlock_verifier", "from": "open", "index": 0, "verifier": "unlock", "code": "malformed"},
+        {"name": "approval_resolved_to_the_unlock_verifier", "from": "resolved", "verifier": "unlock", "code": "malformed"},
+        {"name": "alert_to_the_unlock_verifier", "from": "outcome_unknown", "index": 0, "verifier": "unlock", "code": "malformed"},
+    ]);
+
+    // Ack entries of the kind that don't read (R38: exactly 8 fields for an
+    // open, 7 for a resolved hint).
+    let open_ack = acks[1].clone();
+    let resolved_ack = acks[5].clone();
+    let ack_edit = |a: &Value, f: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+        let mut a = a.clone();
+        f(a.as_object_mut().unwrap());
+        a
+    };
+    let invalid_acks = json!([
+        {"name": "a_device_on_a_resolved", "ack": ack_edit(&resolved_ack, &|a| { a.insert("device_id".into(), json!("dev-phone")); })},
+        {"name": "an_open_without_its_device", "ack": ack_edit(&open_ack, &|a| { a.remove("device_id"); })},
+        {"name": "an_unknown_field", "ack": ack_edit(&open_ack, &|a| { a.insert("extra".into(), json!(1)); })},
+        {"name": "no_state", "ack": ack_edit(&resolved_ack, &|a| { a.remove("state"); })},
+        {"name": "a_seens_state", "ack": ack_edit(&open_ack, &|a| { a.insert("state".into(), json!("seen")); })},
+        {"name": "an_unlock_id_v5", "ack": ack_edit(&open_ack, &|a| { a.insert("unlock_id".into(), json!(V5)); })},
+        {"name": "an_unlock_id_upper_case", "ack": ack_edit(&open_ack, &|a| { a.insert("unlock_id".into(), json!(UNLOCK_ID.to_uppercase())); })},
+        {"name": "host_trust_gen_zero", "ack": ack_edit(&resolved_ack, &|a| { a.insert("host_trust_gen".into(), json!(0)); })},
+        {"name": "genesis_upper_case", "ack": ack_edit(&resolved_ack, &|a| { let g = a["genesis_hash"].as_str().unwrap().to_uppercase(); a.insert("genesis_hash".into(), json!(g)); })},
+        {"name": "an_empty_account", "ack": ack_edit(&open_ack, &|a| { a.insert("account_id".into(), json!("")); })},
+        {"name": "a_device_not_a_string", "ack": ack_edit(&open_ack, &|a| { a.insert("device_id".into(), json!(1)); })},
+    ]);
+
     BTreeMap::from([
+        ("unlock_cross_kind", cross_kind),
+        ("unlock_requested_invalid_acks", invalid_acks),
         ("unlock_errors", Value::Array(errors)),
         ("unlock_ops", Value::Array(ops)),
         ("unlock_requested", Value::Array(hints)),
@@ -2278,7 +2368,7 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         (
             "unlock_note",
             json!(
-                "Hints of kind unlock_requested (e2e-encryption.md \"Unlock custody (#234)\", agreed with Astation, #120 7727695614; the ack, the ops' wire and the resolutions of a retry agreed with Astation, #234 7777373284): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` with a `state` (open: recipient and sealed_hash; resolved: reason granted, denied or expired, and resolved_at, no recipient or seal). The sealed plaintext is jcs({\"request_hash\"}), SHA-256 of the atem-unlock-request-v1 statement (custody/custody-v1.json's requests for-epoch-2 for U and L, for-epoch-1 for R). info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"unlock_requested\", unlock_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). unlock_requested: U's opens to dev-mac and dev-phone, its retry R's (a new unlock), L's open to dev-phone signed later for a custodian promoted while L was open (its own created_at, the unlock's expires_at: a window of 150 s; Atem's reading, for Astation's agreement), then U's and R's resolved hints (the run ended by a grant: both resolved). The window is expires_at after created_at by at most 300000 ms. unlock_requested_acks are the push_ack entries, device_id on opens only. Each unlock_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps U's dev-phone envelope unless the case is about the seal. unlock_requested_sequences: the book's verdicts as the hints come. unlock_ops: each op's messages, valid or refused by its reader (unlock_pending's request is for-epoch-2's statement with its unlock-auth signature; unlock_answer's grant is custody-v1.json's by-dev-mac). unlock_errors: the host's refusals, session-v1 §7's error{re, code, detail}. unlock_same_answers: an answer's digest is SHA-256 of jcs({unlock_id, grant | denied}) (everything but the message id); a byte-identical resend gets its first copy's outcome."
+                "Hints of kind unlock_requested (e2e-encryption.md \"Unlock custody (#234)\", agreed with Astation, #120 7727695614; the ack, the ops' wire and the resolutions of a retry agreed with Astation, #234 7777373284): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` with a `state` (open: recipient and sealed_hash; resolved: reason granted, denied or expired, and resolved_at, no recipient or seal). The sealed plaintext is jcs({\"request_hash\"}), SHA-256 of the atem-unlock-request-v1 statement (custody/custody-v1.json's requests for-epoch-2 for U and L, for-epoch-1 for R). info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"unlock_requested\", unlock_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). unlock_requested: U's opens to dev-mac and dev-phone, its retry R's (a new unlock), L's open to dev-phone signed later for a custodian promoted while L was open (its own created_at, the unlock's expires_at: a window of 150 s; Atem's reading, for Astation's agreement), then U's and R's resolved hints (the run ended by a grant: both resolved). The window is expires_at after created_at by at most 300000 ms. unlock_requested_acks are the push_ack entries, device_id on opens only. Each unlock_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps U's dev-phone envelope unless the case is about the seal. unlock_requested_sequences: the book's verdicts as the hints come. unlock_ops: each op's messages, valid or refused by its reader (unlock_pending's request is for-epoch-2's statement with its unlock-auth signature; unlock_answer's grant is custody-v1.json's by-dev-mac). unlock_errors: the host's refusals, session-v1 §7's error{re, code, detail}. unlock_same_answers: an answer's digest is SHA-256 of jcs({unlock_id, grant | denied}) (everything but the message id); a byte-identical resend gets its first copy's outcome (agreed), byte-identical meaning the same JSON content whatever the key order, white space or string escapes (R39, Atem's reading, for Astation's agreement). unlock_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). unlock_requested_invalid_acks: ack entries of the kind that don't read (exactly 8 fields for an open, 7 for a resolved hint)."
             ),
         ),
     ])
@@ -2293,7 +2383,8 @@ fn write_unlock_vectors() {
     let path = fixtures_dir().join("r9-vectors-push-hint.json");
     let mut text = std::fs::read_to_string(&path).unwrap();
     let anchor = "  \"verifier_now\": ";
-    if let Some(start) = text.find("  \"unlock_errors\": [") {
+    // The unlock entries sort together, just before `verifier_now`.
+    if let Some(start) = text.find("\n  \"unlock_").map(|at| at + 1) {
         let end = text.find(anchor).unwrap();
         text.replace_range(start..end, "");
     }
@@ -2429,7 +2520,7 @@ fn the_push_hint_files_unlock_vectors() {
         }
         cases += 1;
     }
-    assert!(cases >= 25);
+    assert!(cases >= 34);
 
     for s in file["unlock_requested_sequences"].as_array().unwrap() {
         let mut ledger = RelayLedger::new();
@@ -2515,6 +2606,34 @@ fn the_push_hint_files_unlock_vectors() {
             .map(String::from)
         )
     );
+
+    for c in file["unlock_cross_kind"].as_array().unwrap() {
+        let source = &file[c["from"].as_str().unwrap()];
+        let wire = match c.get("index") {
+            Some(i) => &source[i.as_u64().unwrap() as usize],
+            None => source,
+        };
+        let o = object(wire);
+        let push_now = file["verifier_now"].as_u64().unwrap();
+        for verifier in [Verifier::Client, Verifier::Relay] {
+            let code = match c["verifier"].as_str().unwrap() {
+                "approval" => Hint::verify(&o, &log, push_now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                "alert" => AlertHint::verify(&o, &log, push_now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                "unlock" => UnlockHint::verify(&o, &log, push_now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                other => panic!("{other}"),
+            };
+            assert_eq!(code, c["code"].as_str(), "{}", c["name"]);
+        }
+    }
+    for c in file["unlock_requested_invalid_acks"].as_array().unwrap() {
+        assert!(Identity::from_ack(&c["ack"]).is_err(), "{}", c["name"]);
+    }
 
     for c in file["unlock_same_answers"].as_array().unwrap() {
         let a = UnlockAnswer::decode(c["a"].to_string().as_bytes()).unwrap();

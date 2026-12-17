@@ -2266,6 +2266,7 @@ fn push_hint() {
     // (`the_push_hint_files_unlock_vectors`), beside the core's tests of
     // the hint and the ops.
     for field in [
+        "unlock_cross_kind",
         "unlock_errors",
         "unlock_note",
         "unlock_ops",
@@ -2273,6 +2274,7 @@ fn push_hint() {
         "unlock_requested_acks",
         "unlock_requested_details",
         "unlock_requested_invalid",
+        "unlock_requested_invalid_acks",
         "unlock_requested_sequences",
         "unlock_same_answers",
     ] {

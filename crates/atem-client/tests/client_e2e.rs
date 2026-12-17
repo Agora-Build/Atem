@@ -2513,6 +2513,15 @@ mod unlock_ops {
     const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     const OTHER: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
     const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000fa";
+    /// The stand-in's unlock is open until then (on the host's wall clock).
+    const EXPIRES: u64 = WALL + 300_000;
+
+    /// What the custodian opened from its hint: the request's hash.
+    fn hinted() -> UnlockPlain {
+        UnlockPlain {
+            request_hash: atem_client::Hash32::of(&request()),
+        }
+    }
 
     fn request() -> Vec<u8> {
         b"an atem-unlock-request-v1 statement".to_vec()
@@ -2523,6 +2532,7 @@ mod unlock_ops {
         let mut core = world.core.lock().unwrap();
         core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
         core.unlock_listed = true;
+        core.unlock_memo.asked(UNLOCK, EXPIRES);
         core.unlocks.insert(
             UNLOCK.into(),
             StandInUnlock {
@@ -2579,12 +2589,20 @@ mod unlock_ops {
         let mut wire = world.tcp();
         let mut attached = mac.connect(&mut wire).unwrap();
         let none = Some(ConnectError::Request("host feature not available"));
-        assert_eq!(attached.send_unlock_get(UNLOCK, now()).err(), none);
+        assert_eq!(
+            attached.send_unlock_get(UNLOCK, &hinted(), now()).err(),
+            none
+        );
         assert_eq!(
             attached.send_unlock_answer(UNLOCK, &grant(), now()).err(),
             none
         );
-        assert_eq!(attached.send(&unlock_get(MINE, UNLOCK), now()).err(), none);
+        assert_eq!(
+            attached.send(&unlock_get(MINE, UNLOCK), now()).err(),
+            Some(ConnectError::Request(
+                "an unlock_get needs its hint: use send_unlock_get"
+            ))
+        );
         assert_eq!(
             attached
                 .send(&unlock_answer(MINE, UNLOCK, &grant()), now())
@@ -2621,7 +2639,7 @@ mod unlock_ops {
                 .any(|f| f == UNLOCK_FEATURE)
         );
 
-        let (id, frame) = attached.send_unlock_get(UNLOCK, now()).unwrap();
+        let (id, frame) = attached.send_unlock_get(UNLOCK, &hinted(), now()).unwrap();
         let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
             pending_of(e).is_some()
         });
@@ -2670,7 +2688,7 @@ mod unlock_ops {
             result_of(e).is_some()
         });
         assert_eq!(result_of(&events).unwrap().outcome.as_str(), "ended");
-        let (_, frame) = attached.send_unlock_get(UNLOCK, now()).unwrap();
+        let (_, frame) = attached.send_unlock_get(UNLOCK, &hinted(), now()).unwrap();
         let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
             error_code(e).is_some()
         });
@@ -2696,7 +2714,7 @@ mod unlock_ops {
         let bot = Device::service(&world, "svc-discord", log.clone());
         let mut wire = world.tcp();
         let mut attached = bot.connect(&mut wire).unwrap();
-        let (_, frame) = attached.send_unlock_get(UNLOCK, now()).unwrap();
+        let (_, frame) = attached.send_unlock_get(UNLOCK, &hinted(), now()).unwrap();
         let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
             error_code(e).is_some()
         });
@@ -2733,9 +2751,10 @@ mod unlock_ops {
         assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
     }
 
-    /// The generic `send` is checked like the methods: a hand-built request
-    /// goes and its answer is taken; its id is busy until then; a message
-    /// the host would refuse is never sealed.
+    /// The generic `send` is checked like the methods: a hand-built answer
+    /// goes and its result is taken; its id is busy until then; a message
+    /// the host would refuse is never sealed; an `unlock_get` goes only
+    /// through its method, with its hint.
     #[test]
     fn hand_built_requests_are_read_as_the_host_reads_them() {
         let world = World::new(&L);
@@ -2744,23 +2763,19 @@ mod unlock_ops {
         let mac = Device::native(&world, "dev-mac", world.log(&L));
         let mut wire = world.tcp();
         let mut attached = mac.connect(&mut wire).unwrap();
-        let message = unlock_get(MINE, UNLOCK);
+        // An unlock_get has no hint when hand-built: refused, nothing
+        // sealed (its answer must be checked against the hint).
+        assert_eq!(
+            attached.send(&unlock_get(MINE, UNLOCK), now()).err(),
+            Some(ConnectError::Request(
+                "an unlock_get needs its hint: use send_unlock_get"
+            ))
+        );
+        let message = unlock_answer(MINE, UNLOCK, &denied(DeniedCode::Time));
         let frame = attached.send(&message, now()).unwrap();
         assert_eq!(
             attached.send(&message, now()).err(),
             Some(ConnectError::Request("duplicate unlock id"))
-        );
-        assert_eq!(
-            attached
-                .send(&unlock_answer(MINE, UNLOCK, &grant()), now())
-                .err(),
-            Some(ConnectError::Request("duplicate unlock id"))
-        );
-        let mut bad = message.clone();
-        bad["data"]["request_id"] = json!(MINE);
-        assert_eq!(
-            attached.send(&bad, now()).err(),
-            Some(ConnectError::Request("not an unlock_get message"))
         );
         let mut bad = unlock_answer(MINE, UNLOCK, &grant());
         bad["data"]["denied"] = json!({"code": "no_custody", "reason": "x"});
@@ -2769,9 +2784,9 @@ mod unlock_ops {
             Some(ConnectError::Request("not an unlock_answer message"))
         );
         let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            pending_of(e).is_some()
+            result_of(e).is_some()
         });
-        assert_eq!(pending_of(&events).unwrap().re, MINE);
+        assert_eq!(result_of(&events).unwrap().re, MINE);
         assert!(
             attached.send(&message, now()).is_ok(),
             "answered: free again"
@@ -2798,7 +2813,7 @@ mod unlock_ops {
             let mac = Device::native(&world, "dev-mac", world.log(&L));
             let mut wire = world.tcp();
             let mut attached = mac.connect(&mut wire).unwrap();
-            let (_, frame) = attached.send_unlock_get(UNLOCK, now()).unwrap();
+            let (_, frame) = attached.send_unlock_get(UNLOCK, &hinted(), now()).unwrap();
             wire.send(&frame);
             let reply = wire.recv().expect("a reply");
             assert_eq!(
@@ -2836,6 +2851,70 @@ mod unlock_ops {
         }
     }
 
+    /// M2 (row 4's review): the core checks a fetched request against the
+    /// hint's `request_hash`; a request the hint didn't announce is a
+    /// malformed host message, never handed to the app.
+    #[test]
+    fn a_request_the_hint_didnt_announce_is_refused() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve_unlock(&world);
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let other = UnlockPlain {
+            request_hash: atem_client::Hash32::of(b"another request"),
+        };
+        let (_, frame) = attached.send_unlock_get(UNLOCK, &other, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("a reply");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("not the hinted request"))
+        );
+    }
+
+    /// I1 (row 4's review): after a grant ended the unlock and the host
+    /// dropped its run, the unlock stays known until its expiry + 300 s: a
+    /// resend of the grant gets `accepted`, another custodian's answer
+    /// `ended`; from then, `stale_target`.
+    #[test]
+    fn an_ended_unlock_stays_known_until_its_expiry_plus_300_s() {
+        let world = World::new(&L);
+        serve_unlock(&world);
+        let answer = |link: &mut Attached, wire: &mut Wire, body: &AnswerBody| {
+            let (_, frame) = link.send_unlock_answer(UNLOCK, body, world.mono()).unwrap();
+            let events = exchange(link, wire, &frame, world.mono(), |e| {
+                result_of(e).is_some() || error_code(e).is_some()
+            });
+            result_of(&events)
+                .map(|r| r.outcome.as_str().to_owned())
+                .or_else(|| error_code(&events))
+                .unwrap()
+        };
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut mac_link = mac.connect(&mut wire).unwrap();
+        assert_eq!(answer(&mut mac_link, &mut wire, &grant()), "accepted");
+        // The host's run ended and was dropped: only its memo knows it now.
+        world.core.lock().unwrap().unlocks.remove(UNLOCK);
+        world.advance(200_000);
+        assert_eq!(answer(&mut mac_link, &mut wire, &grant()), "accepted");
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut phone_wire = world.tcp();
+        let mut phone_link = phone.connect(&mut phone_wire).unwrap();
+        assert_eq!(
+            answer(&mut phone_link, &mut phone_wire, &denied(DeniedCode::Time)),
+            "ended"
+        );
+        // Just before expires_at + 300 s, still the first outcomes.
+        world.set_wall(EXPIRES + 299_999);
+        assert_eq!(answer(&mut mac_link, &mut wire, &grant()), "accepted");
+        // From then: unknown.
+        world.set_wall(EXPIRES + 300_000);
+        assert_eq!(answer(&mut mac_link, &mut wire, &grant()), "stale_target");
+    }
+
     /// At most 64 requests wait for their answers; an answer, or an error
     /// naming the request, frees its place.
     #[test]
@@ -2847,11 +2926,11 @@ mod unlock_ops {
         let mut wire = world.tcp();
         let mut attached = mac.connect(&mut wire).unwrap();
         for _ in 0..64 {
-            let (_, frame) = attached.send_unlock_get(UNLOCK, now()).unwrap();
+            let (_, frame) = attached.send_unlock_get(UNLOCK, &hinted(), now()).unwrap();
             wire.send(&frame);
         }
         assert_eq!(
-            attached.send_unlock_get(UNLOCK, now()).err(),
+            attached.send_unlock_get(UNLOCK, &hinted(), now()).err(),
             Some(ConnectError::Request("too many unlock requests"))
         );
         for _ in 0..64 {
@@ -2860,14 +2939,14 @@ mod unlock_ops {
         }
         // Refused (an unknown unlock): the error frees the place too.
         for _ in 0..64 {
-            let (_, frame) = attached.send_unlock_get(OTHER, now()).unwrap();
+            let (_, frame) = attached.send_unlock_get(OTHER, &hinted(), now()).unwrap();
             wire.send(&frame);
         }
         for _ in 0..64 {
             let reply = wire.recv().expect("a reply");
             attached.on_frame(&reply, now()).unwrap();
         }
-        assert!(attached.send_unlock_get(UNLOCK, now()).is_ok());
+        assert!(attached.send_unlock_get(UNLOCK, &hinted(), now()).is_ok());
     }
 }
 

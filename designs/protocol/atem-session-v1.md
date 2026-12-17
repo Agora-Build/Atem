@@ -5287,8 +5287,11 @@ HPKE inputs and ack entries, and the refused cases: an unknown field, a
 conflicting duplicate and a swapped sealed part); and the `unlock_requested`
 hints: an unlock and its retry to both custodians, a hint signed later
 for a promoted custodian, both resolved hints, their HPKE inputs and ack
-entries, 30 refused or taken cases with each verifier's code at its clock,
-the relay's verdicts over sequences, and R9.15's ops (`unlock_ops`,
+entries, 34 refused or taken cases with each verifier's code at its clock
+(the skew bounds both ways and staleness 1 ms before its bound among
+them), the relay's verdicts over sequences, each kind's verifier refusing
+the others (`unlock_cross_kind`), ack entries that don't read
+(`unlock_requested_invalid_acks`), and R9.15's ops (`unlock_ops`,
 `unlock_errors`, `unlock_same_answers`); `custody/custody-v1.json`'s
 `unlock_hints` too.
 
@@ -6270,10 +6273,14 @@ later row of the custody build.
 - **`unlock_get{id, unlock_id}` → `unlock_pending{re, unlock_id, request,
   signature}`**: the `atem-unlock-request-v1` statement's exact bytes (1
   byte to 1 KiB) and its 64-byte unlock-auth signature, each standard
-  base64 with canonical padding. The custodian checks that the request's
-  SHA-256 is its hint's sealed `request_hash`
-  (`UnlockPending::matches`), then runs its checks of the request
-  (e2e-encryption.md, "A custodian's checks of an unlock request").
+  base64 with canonical padding. The request's SHA-256 must be the hint's
+  sealed `request_hash`: the client core checks it
+  (`Attached::send_unlock_get` takes what the custodian opened from its
+  hint, and an `unlock_pending` whose request isn't that one is a
+  malformed host message, never handed to the app; a hand-built
+  `unlock_get` through `Attached::send` is refused). The custodian then
+  runs its checks of the request (e2e-encryption.md, "A custodian's checks
+  of an unlock request").
 - **`unlock_answer{id, unlock_id, grant | denied}` → `unlock_result{re,
   unlock_id, outcome}`**, exactly one of `grant` and `denied`:
   - `grant` is today's `unlockGrant` shape, `{"grant": {"statement",
@@ -6299,12 +6306,14 @@ later row of the custody build.
   unlock, ends with its first: R9.9's resolved hints).
 - **A resend** (agreed, #234 7777373284): a byte-identical resend of an
   answer gets the outcome its first copy got, so a lost `unlock_result`
-  doesn't read as `ended`. Byte-identical is everything but the message's
-  `id`: the digest `SHA-256(jcs({"unlock_id", "grant" | "denied"}))`
-  (`UnlockAnswer::digest`); the host keeps each custodian's distinct
-  answers to an unlock with their first outcomes (`AnswerMemo`, at most 8
-  per custodian and unlock, the oldest dropped first; another custodian's
-  identical answer is its own).
+  doesn't read as `ended`. What "byte-identical" means is R39 below: the
+  digest `SHA-256(jcs({"unlock_id", "grant" | "denied"}))`, everything but
+  the message's `id` (`UnlockAnswer::digest`). The host keeps each
+  custodian's distinct answers to an unlock with their first outcomes
+  (`AnswerMemo`: final judgements only, never a transient failure; at most
+  8 per custodian and unlock, the oldest that didn't end the unlock
+  dropped first; another custodian's identical answer is its own), for as
+  long as R31 says it keeps the unlock known.
 - **Who may call them** (`Need::Unlock`): a native member, the channel's
   check before any field is read (`forbidden` for a service or a browser);
   then, the host's check when it handles the request, a custodian at its
@@ -6317,13 +6326,23 @@ later row of the custody build.
 
 **Atem's readings, for Astation's agreement** (each marked in
 `session/unlock.rs`):
-- The host's order, as for `host_enc_key_get`: the channel's check,
+- R31, the host's order, as for `host_enc_key_get`: the channel's check,
   `unsupported_version`, `invalid_request`, `forbidden` for a native that
   isn't a custodian; then for `unlock_answer` a resend's first outcome,
   `stale_target` for an unknown `unlock_id`, and the answer judged
   (`ended` for one of the host's unlocks no longer open); for `unlock_get`
   `stale_target` for an unknown or ended `unlock_id`, else its
-  `unlock_pending`.
+  `unlock_pending`. **How long an unlock stays known** (row 4's review,
+  I1): the host keeps every unlock it asked about known, with its memo,
+  until at least its `expires_at` + 300 s (a hint's own staleness bound),
+  whatever ended it first. So a custodian's resend of the grant that ended
+  the unlock gets `accepted` again, another custodian's late answer
+  `ended`, and only after that time `stale_target`. The memo keeps final
+  judgements only: a `refused` that came of a transient host failure (the
+  cred agent unavailable, a file busy) is never recorded, so its resend is
+  judged afresh (the shared core's `AnswerMemo`: `asked`, `knows`,
+  `record` of a `Final` judgement, `prune`). Whether an unlock outlives a
+  runtime restart is the host's (the memo is in memory).
 - The owner's denial, which ends the unlock, is `accepted`, as a grant
   that ends it is.
 - The wire's reader takes a `grant`'s shape only; its statement, signature
@@ -6333,8 +6352,17 @@ later row of the custody build.
   `owner_denied` and `held` only beside `storage_kid_not_current`.
 - `request` is at most 1 KiB, the bound a custodian's request reader
   applies before it decodes.
+- R39, "byte-identical": two answers are the same when everything but the
+  message's `id` is the same JSON content, whatever its key order, white
+  space or string escapes (`\u0041` for `A`, `\/` for `/`), so an app that
+  re-serializes its answer (Swift's dictionaries keep no key order) still
+  gets the first outcome. Nothing different can parse equal: the reader is
+  strict (no duplicate keys, integers only, canonical base64, exact
+  fields) and lossless (`revoked` and `held` kept as sent), so the same
+  digest means the same fields the host judges.
 
 Vectors: `r9-vectors-push-hint`'s `unlock_ops` (every op's messages, read or
-refused), `unlock_errors` and `unlock_same_answers` (R9.9). Tests: the
+refused), `unlock_errors` and `unlock_same_answers` (R39's cases among them;
+R9.9). Tests: the
 core's `tests/unlock_ops.rs` and `client_e2e.rs`'s `unlock_ops` module,
 against a stand-in host that serves the ops in the order above.

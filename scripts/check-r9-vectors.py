@@ -2504,6 +2504,50 @@ def unlock_answer_digest(message):
     return sha256(jcs({"unlock_id": d["unlock_id"], field: d[field]}).encode()).hex()
 
 
+APPROVAL_HINT_KEYS = {
+    "type", "v", "state", "account_id", "genesis_hash", "host_id", "host_trust_gen",
+    "session_id", "process_gen", "approval_id", "created_at", "expires_at",
+}
+ALERT_HINT_KEYS = {
+    "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
+    "alert_id", "created_at", "expires_at", "recipient", "sealed_hash",
+}
+
+
+def approval_hint_shaped(body):
+    """An approval hint's exact fields (R9.9): no `kind`, its state's own."""
+    own = {"open": {"recipient", "sealed_hash"}, "resolved": {"reason", "resolved_at"}}.get(body.get("state"))
+    return own is not None and set(body) == APPROVAL_HINT_KEYS | own
+
+
+def alert_hint_shaped(body):
+    """An outcome_unknown hint's exact fields (R9.9)."""
+    return body.get("kind") == "outcome_unknown" and set(body) == ALERT_HINT_KEYS
+
+
+def unlock_ack_ok(a):
+    """An unlock hint's push_ack entry, exactly: `kind`, the five identity
+    fields read as a hint's, `state`, and `device_id` (a string) on an open
+    only (R38)."""
+    if not isinstance(a, dict) or a.get("kind") != UNLOCK_KIND:
+        return False
+    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", "unlock_id", "state"}
+    if a.get("state") == "open":
+        keys = keys | {"device_id"}
+    elif a.get("state") != "resolved":
+        return False
+    if set(a) != keys:
+        return False
+    return (
+        isinstance(a["account_id"], str) and a["account_id"] != ""
+        and isinstance(a["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", a["genesis_hash"]) is not None
+        and isinstance(a["host_id"], str) and a["host_id"] != ""
+        and _unlock_nat(a["host_trust_gen"]) and a["host_trust_gen"] >= 1
+        and _uuid4(a["unlock_id"])
+        and (a["state"] != "open" or isinstance(a["device_id"], str))
+    )
+
+
 def check_unlock_requested(file, data, report, context):
     """r9-vectors-push-hint's unlock entries: every hint's signing input and
     host signature, enc_kid, seal info from its fields, its sealed part
@@ -2553,6 +2597,7 @@ def check_unlock_requested(file, data, report, context):
             if body["state"] == "open":
                 want["device_id"] = body["recipient"]["device_id"]
             case.equal(ack, want, "ack entry (device_id on opens only)")
+            case.check(unlock_ack_ok(ack), "the ack reads")
             if body["state"] == "resolved":
                 case.check("enc" not in wire and "ct" not in wire, "no sealed part")
                 continue
@@ -2610,6 +2655,23 @@ def check_unlock_requested(file, data, report, context):
         case.check(set(UNLOCK_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(UNLOCK_REFUSALS) - seen)}")
         case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
         case.check(any(c["client"] == "accepted" and c["relay"] == "accepted" for c in invalid), "a resolved hint the relay's skew bound doesn't refuse")
+        by_name = {c["name"]: c for c in invalid}
+
+        def ahead(c):
+            return c["hint"]["body"]["created_at"] - c["now"]
+
+        bounds = {
+            "created_at_the_relays_bound": (120_000, "accepted", "accepted"),
+            "created_behind_the_relay": (-120_001, "accepted", "skew"),
+            "created_ahead_of_the_relay": (120_001, "accepted", "skew"),
+            "created_at_the_clients_bound": (300_000, "accepted", "skew"),
+            "created_far_ahead": (300_001, "skew", "skew"),
+        }
+        for name, (offset, client, relay) in bounds.items():
+            c = by_name.get(name)
+            case.check(c is not None and ahead(c) == offset and (c["client"], c["relay"]) == (client, relay), f"{name}: {offset} ms from the clock, {client}/{relay}")
+        stale = {name: by_name[name]["now"] - by_name[name]["hint"]["body"]["expires_at"] for name in ("stale", "stale_bound") if name in by_name}
+        case.equal(stale, {"stale": 300_000, "stale_bound": 299_999}, "staleness at expires_at + 300000 and 1 ms before")
 
     for s in data["unlock_requested_sequences"]:
         with report.case(file, f"unlock_requested_sequences {s['name']}") as case:
@@ -2639,6 +2701,33 @@ def check_unlock_requested(file, data, report, context):
         case.equal(grant, grants["by-dev-mac"]["wire"], "the grant is custody-v1.json's by-dev-mac")
         get = next(c for c in ops if c["name"] == "unlock_get")["message"]["data"]
         case.equal((pending["re"], pending["unlock_id"]), (get["id"], get["unlock_id"]), "the pending answers the get")
+
+    for c in data["unlock_cross_kind"]:
+        with report.case(file, f"unlock_cross_kind {c['name']}") as case:
+            source = data[c["from"]]
+            wire = source[c["index"]] if "index" in c else source
+            body = wire["body"]
+            own = {"unlock_requested": "unlock", "open": "approval", "resolved": "approval", "outcome_unknown": "alert"}[c["from"]]
+            case.check(own != c["verifier"], "another kind's verifier")
+            shaped = {"approval": approval_hint_shaped, "alert": alert_hint_shaped}
+            if own == "unlock":
+                case.equal(unlock_hint_verdict(wire, now, "client", log, UnlockBook()), "accepted", "its own kind's verifier takes it")
+            else:
+                case.check(shaped[own](body), "shaped as its own kind")
+            for verifier in ("client", "relay"):
+                if c["verifier"] == "unlock":
+                    got = unlock_hint_verdict(wire, now, verifier, log, UnlockBook())
+                else:
+                    got = "accepted" if shaped[c["verifier"]](body) else "malformed"
+                case.equal(got, c["code"], f"{c['verifier']} verifier ({verifier})")
+    with report.case(file, "unlock_cross_kind: coverage") as case:
+        pairs = {(c["from"] if c["from"] != "resolved" else "open", c["verifier"]) for c in data["unlock_cross_kind"]}
+        case.check({("unlock_requested", "approval"), ("unlock_requested", "alert"), ("open", "unlock"), ("outcome_unknown", "unlock")} <= pairs, "every kind to every other kind's verifier")
+
+    with report.case(file, "unlock_requested_invalid_acks") as case:
+        for c in data["unlock_requested_invalid_acks"]:
+            case.check(not unlock_ack_ok(c["ack"]), f"{c['name']}: refused")
+        case.check(len(data["unlock_requested_invalid_acks"]) >= 11, "eleven refused forms")
 
     with report.case(file, "unlock_errors") as case:
         got = []

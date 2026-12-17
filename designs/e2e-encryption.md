@@ -1520,7 +1520,16 @@ once; the first valid grant wins.
     service-text rule; agreed).
   - A byte-identical resend of an answer (a fresh `id`, the rest the same)
     gets the outcome its first copy got, so a lost `unlock_result` doesn't
-    read as `ended` (agreed).
+    read as `ended` (agreed). **Atem's readings, for Astation's agreement**
+    (session-v1 R9.15, R31 and R39): "byte-identical" is the same JSON
+    content (key order, white space and string escapes aside); and the host
+    keeps every unlock it asked about known, with the outcomes it gave,
+    until at least its `expires_at` + 300 s, whatever ended it, recording
+    final judgements only, so a resend of the grant that ended an unlock
+    gets `accepted` and a late answer `ended`, never `stale_target`.
+  - The client core checks the fetched request against the hint's
+    `request_hash` (`Attached::send_unlock_get` takes what the custodian
+    opened from the hint), so no app has to.
   - Built in the shared core (row 4): `atem_client::session::unlock` (the
     four ops' builders and readers, `may_unlock`, the answer's digest and
     the host's `AnswerMemo`, the refusals), `principal::Need::Unlock`,

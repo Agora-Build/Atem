@@ -34,8 +34,8 @@
 //! ([`crate::host_route::service_text_ok`], which also refuses a blank text,
 //! as Astation's proxy does), counted in bytes so Rust, Swift and Kotlin
 //! agree; and a byte-identical resend of an answer gets the outcome its first
-//! copy got ([`UnlockAnswer::digest`], [`AnswerMemo`]), so a lost
-//! `unlock_result` doesn't read as `ended`.
+//! copy got ([`AnswerMemo`]), so a lost `unlock_result` doesn't read as
+//! `ended` (what "byte-identical" means is Atem's reading R39, below).
 //!
 //! **Who may call them** ([`crate::principal::Need::Unlock`]): a native
 //! member (the channel's check, before any field is read), then a custodian
@@ -50,9 +50,15 @@
 //!   `forbidden` for a native that isn't a custodian at the committed head
 //!   ([`may_unlock`]); then for `unlock_answer` a resend's first outcome
 //!   ([`AnswerMemo::first`]), `stale_target` for an `unlock_id` the host
-//!   doesn't know, and the answer judged (`ended` for one of its unlocks
-//!   no longer open); for `unlock_get`, `stale_target` for an unknown or
-//!   ended `unlock_id`, else its `unlock_pending`;
+//!   doesn't know ([`AnswerMemo::knows`]), and the answer judged (`ended`
+//!   for one of its unlocks no longer open); for `unlock_get`,
+//!   `stale_target` for an unknown or ended `unlock_id`, else its
+//!   `unlock_pending`. The host keeps every unlock it asked about known,
+//!   with its memo, until at least its `expires_at` + 300 s, whatever ends
+//!   it first, so a resend of the grant that ended it gets `accepted` and a
+//!   late answer `ended`, never `stale_target`; the memo keeps final
+//!   judgements only ([`Final`]), never a transient failure ([`AnswerMemo`]
+//!   has the rule);
 //! - the owner's denial, which ends the unlock, is `accepted`, as a grant
 //!   that ends it is ([`UnlockOutcome::of_step`]);
 //! - a `grant` the wire reader takes is only its shape
@@ -66,7 +72,16 @@
 //!   `code` the core doesn't know is `invalid_request`, so it never ends an
 //!   unlock (R26);
 //! - `request` is 1 byte to 1 KiB, the bound a custodian's request reader
-//!   applies before it decodes ([`crate::custody::unlock::MAX_STATEMENT_BYTES`]).
+//!   applies before it decodes ([`crate::custody::unlock::MAX_STATEMENT_BYTES`]);
+//! - R39, "byte-identical": two answers are the same when everything but
+//!   the message's `id` is the same JSON content ([`UnlockAnswer::digest`]):
+//!   keys in another order, other white space or other string escapes
+//!   (`\u0041` for `A`, `\/` for `/`) are the same answer, so an app that
+//!   re-serializes its answer (Swift's dictionaries don't keep key order)
+//!   still gets the first outcome. Nothing else can parse equal: the reader
+//!   is strict (no duplicate keys, integers only, canonical base64, exact
+//!   fields) and lossless (`revoked` and `held` kept as sent), so the same
+//!   digest is the same answer the host judges, field for field.
 use std::collections::{BTreeMap, VecDeque};
 
 use base64::Engine;
@@ -76,7 +91,9 @@ use serde_json::{Map, Value, json};
 use crate::canonical::{StrictValue, jcs};
 use crate::channel::{MAX_PLAINTEXT, Principal};
 use crate::custody::custodians::custodian;
-use crate::custody::unlock::{Answer, GrantWire, MAX_STATEMENT_BYTES, RequestRefusal, Step};
+use crate::custody::unlock::{
+    Answer, GrantRefusal, GrantWire, MAX_STATEMENT_BYTES, RequestRefusal, Step,
+};
 use crate::encoding::Hash32;
 use crate::host_route::{MAX_SERVICE_TEXT_BYTES, service_text_ok};
 use crate::membership::Membership;
@@ -485,8 +502,11 @@ impl UnlockAnswer {
     /// The answer a resend repeats: `SHA-256` of `jcs({"unlock_id", "grant"
     /// | "denied"})`, everything but the message's own `id` (agreed with
     /// Astation, #234 7777373284: a byte-identical resend gets the outcome
-    /// its first copy got). The reader is lossless, so two answers are the
-    /// same exactly when their fields are the same JSON.
+    /// its first copy got; Atem's reading R39, for Astation's agreement:
+    /// the same JSON content is the same answer, whatever its key order,
+    /// white space or string escapes). The reader is strict and lossless, so
+    /// two answers have the same digest exactly when the host reads the
+    /// same fields from them.
     pub fn digest(&self) -> Hash32 {
         let (field, value) = self.body.field();
         let mut o = Map::new();
@@ -658,19 +678,74 @@ impl UnlockError {
 
 // -------------------------------------------------------------- the memo
 
-/// At most this many distinct answers are kept per custodian and unlock
-/// (the oldest dropped first), so no custodian grows the memo.
+/// At most this many distinct answers are kept per custodian and unlock, so
+/// no custodian grows the memo; when full, the oldest that didn't end the
+/// unlock goes first (the one that ended it stays).
 pub const MEMO_PER_CUSTODIAN: usize = 8;
 
-/// The host's memo of the outcomes it gave (agreed with Astation, #234
-/// 7777373284: a byte-identical resend of an answer gets the outcome its
-/// first copy got, so a lost `unlock_result` doesn't read as `ended`): per
-/// unlock and custodian, each distinct answer ([`UnlockAnswer::digest`])
-/// with its first outcome, at most [`MEMO_PER_CUSTODIAN`]. Another
-/// custodian's identical answer is its own. The host forgets an unlock's
-/// with the unlock ([`AnswerMemo::forget`]).
+/// How long after an unlock's `expires_at` the host keeps it known, with
+/// its answers' outcomes: a hint's own staleness bound
+/// ([`crate::push::CLIENT_SKEW_MS`], 300 s), so a custodian still showing the
+/// prompt can still get its answer's outcome.
+pub const KEEP_AFTER_EXPIRY_MS: u64 = crate::push::CLIENT_SKEW_MS;
+
+/// A final judgement of one answer: the only kind of outcome the memo keeps
+/// ([`AnswerMemo::record`]). A transient host failure (the cred agent
+/// unavailable, a file busy) is no judgement: the host answers nothing yet,
+/// or answers without recording, and a resend is judged afresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Final(UnlockOutcome);
+
+impl Final {
+    /// What the run did with a denial, or with a grant whose step 5
+    /// completed ([`crate::custody::unlock::UnlockRun::answer`]'s step):
+    /// `accepted`, `recorded`, or `ended` for an unlock no longer open.
+    pub const fn of_step(step: Step) -> Final {
+        Final(UnlockOutcome::of_step(step))
+    }
+
+    /// A grant refused by its own bytes: a refusal of
+    /// [`crate::custody::unlock::check_grant`] (steps 1 to 4), or of step 5
+    /// (`open_failed`: the open with `E`, or a key that doesn't open the
+    /// sealed file that carries its kid). The same bytes are refused again,
+    /// so a resend gets `refused` from the memo. The refusal is the witness:
+    /// a host failure has no [`GrantRefusal`], so it can't be recorded as
+    /// one.
+    pub fn refused(_refusal: &GrantRefusal) -> Final {
+        Final(UnlockOutcome::Refused)
+    }
+
+    pub const fn outcome(self) -> UnlockOutcome {
+        self.0
+    }
+}
+
+/// The host's memo of the unlocks it asked about and of the outcomes it gave
+/// (agreed with Astation, #234 7777373284: a byte-identical resend of an
+/// answer gets the outcome its first copy got, so a lost `unlock_result`
+/// doesn't read as `ended`; what "byte-identical" means is R39, at
+/// [`UnlockAnswer::digest`]).
+///
+/// **Its lifetime** (the host's obligation, kept here): every unlock the
+/// host asked about ([`AnswerMemo::asked`]) stays known, with the outcomes
+/// of its answers, until at least its `expires_at` + 300 s
+/// ([`KEEP_AFTER_EXPIRY_MS`]), whatever ends it first: a grant or the
+/// owner's denial ending the run doesn't forget it. So a custodian's resend
+/// of the grant that ended the unlock gets `accepted` again, and another
+/// custodian's late answer gets `ended`, never `stale_target`
+/// ([`AnswerMemo::knows`]: an `unlock_id` the memo doesn't know is
+/// `stale_target`). Only [`AnswerMemo::prune`] drops an unlock, once that
+/// time passed. Whether an unlock outlives a runtime restart is the host's
+/// (the memo is in memory).
+///
+/// **What it keeps**: per unlock and custodian, each distinct answer with
+/// its first outcome, a [`Final`] judgement only (never a transient
+/// failure), at most [`MEMO_PER_CUSTODIAN`] (the one that ended the unlock
+/// never evicted). Another custodian's identical answer is its own.
 #[derive(Debug, Clone, Default)]
 pub struct AnswerMemo {
+    /// Each unlock asked about, and until when it is kept.
+    unlocks: BTreeMap<String, u64>,
     first: BTreeMap<MemoKey, VecDeque<(Digest, UnlockOutcome)>>,
 }
 
@@ -684,6 +759,24 @@ impl AnswerMemo {
         Self::default()
     }
 
+    /// The host asked its custodians about `unlock_id`, open until
+    /// `expires_at`: it is known, with its answers, until `expires_at` +
+    /// 300 s (a later call for the same unlock keeps the later time).
+    pub fn asked(&mut self, unlock_id: &str, expires_at: u64) {
+        let until = expires_at.saturating_add(KEEP_AFTER_EXPIRY_MS);
+        let kept = self.unlocks.entry(unlock_id.to_owned()).or_insert(until);
+        *kept = (*kept).max(until);
+    }
+
+    /// Whether the host still knows `unlock_id` at `now`: an answer to it
+    /// gets its first copy's outcome or a judgement (`ended` once it isn't
+    /// open), never `stale_target`.
+    pub fn knows(&self, unlock_id: &str, now: u64) -> bool {
+        self.unlocks
+            .get(unlock_id)
+            .is_some_and(|until| now < *until)
+    }
+
     /// The outcome `custodian`'s first copy of this answer got, if the memo
     /// has it.
     pub fn first(&self, custodian: &str, answer: &UnlockAnswer) -> Option<UnlockOutcome> {
@@ -695,28 +788,39 @@ impl AnswerMemo {
             .map(|(_, outcome)| *outcome)
     }
 
-    /// Records the outcome `custodian`'s answer got, unless a first copy's is
-    /// kept already.
-    pub fn record(&mut self, custodian: &str, answer: &UnlockAnswer, outcome: UnlockOutcome) {
-        if self.first(custodian, answer).is_some() {
-            return;
+    /// Records the final judgement `custodian`'s answer got. Nothing is
+    /// recorded for an unlock the memo doesn't know, or when a first copy's
+    /// outcome is kept already (it stays). Gives whether it recorded.
+    pub fn record(&mut self, custodian: &str, answer: &UnlockAnswer, judged: Final) -> bool {
+        if !self.unlocks.contains_key(&answer.unlock_id) || self.first(custodian, answer).is_some()
+        {
+            return false;
         }
         let kept = self
             .first
             .entry((answer.unlock_id.clone(), custodian.to_owned()))
             .or_default();
         if kept.len() >= MEMO_PER_CUSTODIAN {
-            kept.pop_front();
+            // The oldest that didn't end the unlock (R37, as reviewed).
+            let at = kept
+                .iter()
+                .position(|(_, outcome)| *outcome != UnlockOutcome::Accepted)
+                .unwrap_or(0);
+            kept.remove(at);
         }
-        kept.push_back((answer.digest().0, outcome));
+        kept.push_back((answer.digest().0, judged.outcome()));
+        true
     }
 
-    /// Forgets every answer to `unlock_id`.
-    pub fn forget(&mut self, unlock_id: &str) {
-        self.first.retain(|(u, _), _| u != unlock_id);
+    /// Drops every unlock whose time passed at `now` (`expires_at` + 300
+    /// s), with its answers.
+    pub fn prune(&mut self, now: u64) {
+        self.unlocks.retain(|_, until| now < *until);
+        let unlocks = &self.unlocks;
+        self.first.retain(|(u, _), _| unlocks.contains_key(u));
     }
 
     pub fn is_empty(&self) -> bool {
-        self.first.is_empty()
+        self.unlocks.is_empty() && self.first.is_empty()
     }
 }

@@ -1161,10 +1161,13 @@ impl HostConn {
                     // pending request of an open unlock, and an answer's
                     // outcome (any grant ends the unlock here: checking it is
                     // the host's acceptance, not the wire's), a resend's first
-                    // outcome again.
+                    // outcome again. An unlock it asked about stays known in
+                    // its memo after it ended (`unlocks` is its run record,
+                    // which a test may drop), until expiry + 300 s.
+                    use atem_client::custody::unlock::Step;
                     use atem_client::session::unlock::{
-                        AnswerBody, UnlockAnswer, UnlockError, UnlockGet, UnlockOutcome,
-                        UnlockPending, UnlockResult, may_unlock,
+                        AnswerBody, Final, UnlockAnswer, UnlockError, UnlockGet, UnlockPending,
+                        UnlockResult, may_unlock,
                     };
                     let refuse = |e: UnlockError| vec![e.to_error(Some(&id)).to_bytes()];
                     if !core.unlock_listed {
@@ -1202,25 +1205,30 @@ impl HostConn {
                         return refuse(UnlockError::Forbidden);
                     }
                     let custodian = authority.name();
+                    let now = core.now.wall_ms;
+                    core.unlock_memo.prune(now);
                     let outcome = match core.unlock_memo.first(&custodian, &answer) {
                         Some(first) => first,
                         None => {
-                            let Some(unlock) = core.unlocks.get_mut(&answer.unlock_id) else {
+                            if !core.unlock_memo.knows(&answer.unlock_id, now) {
                                 return refuse(UnlockError::StaleTarget);
+                            }
+                            let step = match core.unlocks.get_mut(&answer.unlock_id) {
+                                Some(unlock) if unlock.open => match &answer.body {
+                                    AnswerBody::Grant(_) => Step::Ended,
+                                    AnswerBody::Denied(d) if d.code.ends_unlock() => Step::Ended,
+                                    AnswerBody::Denied(_) => Step::Recorded,
+                                },
+                                _ => Step::Closed,
                             };
-                            let outcome = match &answer.body {
-                                _ if !unlock.open => UnlockOutcome::Ended,
-                                AnswerBody::Grant(_) => UnlockOutcome::Accepted,
-                                AnswerBody::Denied(d) if d.code.ends_unlock() => {
-                                    UnlockOutcome::Accepted
-                                }
-                                AnswerBody::Denied(_) => UnlockOutcome::Recorded,
-                            };
-                            if outcome == UnlockOutcome::Accepted {
+                            if step == Step::Ended
+                                && let Some(unlock) = core.unlocks.get_mut(&answer.unlock_id)
+                            {
                                 unlock.open = false;
                             }
-                            core.unlock_memo.record(&custodian, &answer, outcome);
-                            outcome
+                            let judged = Final::of_step(step);
+                            core.unlock_memo.record(&custodian, &answer, judged);
+                            judged.outcome()
                         }
                     };
                     let mut result =

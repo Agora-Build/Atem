@@ -1805,6 +1805,13 @@ pub fn unlock_hint_with_ikm(
 /// The open hints of one unlock: one per custodian at `log`'s head
 /// ([`crate::custody::custodians()`]: native managers in effect with a P-256
 /// `auth_key`), by device id, each for exactly 300 s from `created_at`.
+///
+/// Call it once per unlock, never again: a second call signs each
+/// custodian's identity again with another ephemeral, which the relay and
+/// the clients refuse `duplicate` (the first stays), so its resends never
+/// land. A host uses [`HostUnlock::open_hints`], which signs each custodian
+/// once and the custodians promoted later on their own; this is the
+/// one-shot builder (the vectors' and the tests').
 pub fn unlock_hints(
     provider: &dyn KeyProvider,
     host_key: &KeyId,
@@ -3013,6 +3020,13 @@ impl HostUnlock {
 
     /// The open hints this call signs: one per custodian at `log`'s head not
     /// hinted yet, by device id (see the type's doc for their times).
+    ///
+    /// The first call must come, and its hints go out, within 120 s of the
+    /// `created_at` given to [`HostUnlock::new`] ([`RELAY_SKEW_MS`]): the
+    /// relay refuses an open hint first seen further from its `created_at`
+    /// (`skew`, acknowledged, never sent again), so a host starts an
+    /// unlock's hints only when its Station link can carry them at once, as
+    /// for approvals (a debug build asserts the call's time).
     pub fn open_hints(
         &mut self,
         provider: &dyn KeyProvider,
@@ -3024,6 +3038,11 @@ impl HostUnlock {
         let created_at = if self.opened {
             now.max(self.created_at)
         } else {
+            debug_assert!(
+                now.abs_diff(self.created_at) <= RELAY_SKEW_MS,
+                "an unlock's first hints signed {} ms from its created_at",
+                now.abs_diff(self.created_at)
+            );
             self.created_at
         };
         if self.closed || created_at >= self.expires_at {
