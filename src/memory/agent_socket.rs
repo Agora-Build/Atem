@@ -1704,6 +1704,9 @@ pub(crate) fn resendable(request: &Request) -> bool {
         // or the key files (a seal for a custodian that joined, an answer's
         // alarm or epoch).
         Request::CustodyBegin { .. }
+        // An unlock's requests draw an `E`, or spend it.
+        | Request::CustodyUnlockBegin { .. }
+        | Request::CustodyUnlockFinish { .. }
         | Request::CustodySealFor { .. }
         | Request::CustodyAnswer { .. }
         | Request::CustodyComplete { .. }

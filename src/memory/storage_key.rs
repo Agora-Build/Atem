@@ -118,18 +118,44 @@ impl SealedDeviceKeys {
         storage_key: &[u8; 32],
         unlock_auth: UnlockAuthKey,
     ) -> Result<(DeviceKeys, AccountKeys)> {
+        self.open_classified(storage_key, unlock_auth)
+            .map_err(|error| match error {
+                OpenError::Key => anyhow!(
+                    "the storage key doesn't open device_keys.sealed (wrong key, or the file was changed)"
+                ),
+                OpenError::File(error) => error,
+            })
+    }
+
+    /// [`open_with_accounts`](Self::open_with_accounts), saying whose fault
+    /// a failure is: the key's (the AEAD didn't open: a wrong key, or a
+    /// changed file under that kid), or the file's (a version this build
+    /// doesn't read, fields that don't decode, an authenticated plaintext
+    /// that doesn't parse).
+    pub fn open_classified(
+        &self,
+        storage_key: &[u8; 32],
+        unlock_auth: UnlockAuthKey,
+    ) -> std::result::Result<(DeviceKeys, AccountKeys), OpenError> {
         if self.version != 1 {
-            bail!("unsupported device_keys.sealed version {}", self.version);
+            return Err(OpenError::File(anyhow!(
+                "unsupported device_keys.sealed version {}",
+                self.version
+            )));
         }
         let nonce = STANDARD
             .decode(&self.nonce)
-            .context("device_keys.sealed nonce is not base64")?;
+            .context("device_keys.sealed nonce is not base64")
+            .map_err(OpenError::File)?;
         if nonce.len() != 24 {
-            bail!("device_keys.sealed nonce has the wrong length");
+            return Err(OpenError::File(anyhow!(
+                "device_keys.sealed nonce has the wrong length"
+            )));
         }
         let ciphertext = STANDARD
             .decode(&self.ciphertext)
-            .context("device_keys.sealed ciphertext is not base64")?;
+            .context("device_keys.sealed ciphertext is not base64")
+            .map_err(OpenError::File)?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(storage_key));
         let plain = Zeroizing::new(
             cipher
@@ -140,13 +166,9 @@ impl SealedDeviceKeys {
                         aad: &device_keys_aad(&self.device_id, &self.storage_kid),
                     },
                 )
-                .map_err(|_| {
-                    anyhow!(
-                        "the storage key doesn't open device_keys.sealed (wrong key, or the file was changed)"
-                    )
-                })?,
+                .map_err(|_| OpenError::Key)?,
         );
-        DeviceKeys::from_sealed_plaintext_with(&plain, unlock_auth)
+        DeviceKeys::from_sealed_plaintext_with(&plain, unlock_auth).map_err(OpenError::File)
     }
 
     pub fn load_from(path: &Path) -> Result<Option<Self>> {
@@ -163,6 +185,15 @@ impl SealedDeviceKeys {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         crate::memory::crypto::write_private(path, &serde_json::to_vec_pretty(self)?)
     }
+}
+
+/// Why a sealed file didn't open ([`SealedDeviceKeys::open_classified`]).
+#[derive(Debug)]
+pub enum OpenError {
+    /// The AEAD didn't open with the key given.
+    Key,
+    /// The file itself doesn't read, or what it authenticated doesn't parse.
+    File(anyhow::Error),
 }
 
 /// Moves `device_keys.sealed.next` over `device_keys.sealed` and syncs the

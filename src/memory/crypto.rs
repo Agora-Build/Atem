@@ -116,21 +116,32 @@ fn is_stale_temp(path: &Path, entry: &fs::DirEntry) -> bool {
 /// Deletes the temps of `path` that crashed writers left behind (they can
 /// hold secrets: a sealed file's or a plain key file's bytes). Best effort.
 pub(crate) fn sweep_stale_temps(path: &Path) {
+    for temp in stale_temps(path) {
+        let _ = fs::remove_file(temp);
+    }
+}
+
+/// The temps of `path` that crashed writers left behind (`is_stale_temp`),
+/// for a caller that settles them itself.
+pub(crate) fn stale_temps(path: &Path) -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         let dir = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        let Ok(entries) = fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            if is_stale_temp(path, &entry) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+        entries
+            .flatten()
+            .filter(|entry| is_stale_temp(path, entry))
+            .map(|entry| entry.path())
+            .collect()
     }
     #[cfg(not(unix))]
-    let _ = path;
+    {
+        let _ = path;
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

@@ -1424,6 +1424,9 @@ fn a_reply_without_an_operation_is_dropped() {
         peer.send(&AstationMessage::UnlockDenied {
             reason: "no".into(),
             revoked: true,
+            code: None,
+            held: None,
+            unlock_id: None,
         });
         // Handled in order: once the hello after them is answered, they were.
         let mut peer = peer;
@@ -1469,6 +1472,8 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
 
         let mut op = Op::start(rt.client().await, OpKind::CredUnlock, OpOptions::default()).await;
         let request = peer.next("unlockRequest").await;
+        // Unlock custody's gate off: today's v1 request, no `unlock_id`.
+        assert!(request["data"].get("unlock_id").is_none(), "{request}");
         let grant = server
             .grant_unlock_confirming(&SignedWire {
                 statement: request["data"]["request"].as_str().unwrap().into(),
@@ -1508,6 +1513,204 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
             .frames_until(&mut peer, &session.id, "UNLOCKED")
             .await;
         rt.shutdown().await;
+    });
+}
+
+/// Unlock custody's gate on (plan row 10): a verified device whose
+/// committed list makes the paired Astation a custodian (dev-mac), its cred
+/// agent locked; the runtime with its operations' custody gate on.
+struct Custody {
+    rt: Runtime,
+    peer: Peer,
+    agent: Arc<dyn CredAgentApi>,
+    device: crate::memory::device_keys::DeviceKeys,
+    /// The paired Astation's signing key, and the current file's key.
+    astation: FakeAstation,
+    key: [u8; 32],
+}
+
+impl Custody {
+    async fn start() -> Custody {
+        use crate::memory::fake_astation::{ACCOUNT, DEVICE_ID, sealed_device};
+        let dir = Rc::new(short_dir());
+        let profile = dir.path().join("profile");
+        paired(&profile);
+        let (keys, server, device) = sealed_device(&profile, "0a1b2c3d");
+        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        crate::runtime::test_r9::pin_list_by(
+            &crate::paths::ProfilePaths::in_dir(&profile),
+            ACCOUNT,
+            DEVICE_ID,
+            trust_gen(&profile),
+            &server.astation.sign_secret_bytes(),
+            |_| {},
+        );
+        let (url, peer) = Peer::listen().await;
+        let rt = Runtime::start_full(
+            dir,
+            Some(&url),
+            agent.clone(),
+            |_| {},
+            |env| env.with_custody(true),
+        )
+        .await;
+        Custody {
+            rt,
+            peer,
+            agent,
+            device,
+            key: server.storage_keys["0a1b2c3d"],
+            astation: server.astation,
+        }
+    }
+
+    /// The paired Astation as the custodian dev-mac, holding `kid`'s `key`.
+    fn custodian(&self, kid: &str, key: [u8; 32]) -> crate::memory::fake_astation::FakeCustodian {
+        crate::memory::fake_astation::FakeCustodian::new(
+            "dev-mac",
+            self.astation.clone(),
+            self.device.unlock_auth_pub(),
+        )
+        .holding(kid, key, 1)
+    }
+}
+
+/// The request the peer received, as a custodian reads it.
+fn signed_request(request: &Value) -> SignedWire {
+    SignedWire {
+        statement: request["data"]["request"].as_str().unwrap().into(),
+        signature: request["data"]["signature"].as_str().unwrap().into(),
+    }
+}
+
+/// Behind unlock custody's gate the runtime's `atem cred unlock` asks the
+/// paired Astation as a custodian (`unlockRequest` with `unlock_id`) and
+/// unlocks with its `atem-unlock-grant-v2`; no v1 rotation follows (the
+/// rotation to the custodians is the runtime's driver's).
+#[test]
+fn cred_unlock_behind_the_custody_gate_takes_a_custodians_v2_grant() {
+    local(async {
+        let mut c = Custody::start().await;
+        let custodian = c.custodian("0a1b2c3d", c.key);
+        let mut op = Op::start(
+            c.rt.client().await,
+            OpKind::CredUnlock,
+            OpOptions::default(),
+        )
+        .await;
+        let request = c.peer.next("unlockRequest").await;
+        let unlock_id = request["data"]["unlock_id"].as_str().unwrap();
+        assert_eq!(
+            uuid::Uuid::parse_str(unlock_id).unwrap().get_version_num(),
+            4
+        );
+        c.peer
+            .send(&custodian.answer(&signed_request(&request)).message());
+        op.done().await.unwrap();
+        assert!(
+            op.printed
+                .iter()
+                .any(|l| l.contains("Unlocked (storage key 0a1b2c3d, released by dev-mac)")),
+            "{:?}",
+            op.printed
+        );
+        let status = c.agent.status().unwrap();
+        assert!(status.unlocked && status.escrowed);
+        assert_eq!(
+            status.storage_kid.as_deref(),
+            Some("0a1b2c3d"),
+            "not rotated"
+        );
+        c.peer.drain(Duration::from_millis(300)).await;
+        assert!(
+            !c.peer.seen.iter().any(|m| m["type"] == "storageKeyRotate"),
+            "no v1 rotation"
+        );
+        c.rt.shutdown().await;
+    });
+}
+
+/// The owner's "Deny and revoke" on the link ends the unlock and is
+/// recorded as today (plan ruling O16).
+#[test]
+fn cred_unlock_behind_the_custody_gate_ends_at_the_owners_denial() {
+    local(async {
+        let mut c = Custody::start().await;
+        let mut op = Op::start(
+            c.rt.client().await,
+            OpKind::CredUnlock,
+            OpOptions::default(),
+        )
+        .await;
+        c.peer.next("unlockRequest").await;
+        c.peer.send(&AstationMessage::UnlockDenied {
+            reason: "no".into(),
+            revoked: true,
+            code: Some("owner_denied".into()),
+            held: None,
+            unlock_id: None,
+        });
+        let error = op.done().await.unwrap_err();
+        assert!(
+            error.contains("denied the unlock: no; this device was revoked"),
+            "{error}"
+        );
+        let trust = crate::memory::trust::TrustStore::load_from(&c.rt.keys().trust).unwrap();
+        assert_eq!(trust.revoked().unwrap().astation_id, ASTATION);
+        assert!(!c.agent.status().unwrap().unlocked);
+        c.rt.shutdown().await;
+    });
+}
+
+/// A custodian whose newest copy is of the kid `.prev` carries answers
+/// `storage_kid_not_current` (recorded, shown); the unlock asks again once
+/// for that kid with a new `unlock_id`, and that grant unlocks.
+#[test]
+fn cred_unlock_behind_the_custody_gate_retries_for_a_held_kid() {
+    use crate::memory::storage_key::SealedDeviceKeys;
+    local(async {
+        let mut c = Custody::start().await;
+        let keys = c.rt.keys();
+        SealedDeviceKeys::seal(
+            &c.device,
+            crate::memory::fake_astation::DEVICE_ID,
+            "4e5f6a7b",
+            &[0x44; 32],
+        )
+        .unwrap()
+        .save_to(&keys.device_keys_prev)
+        .unwrap();
+        let custodian = c.custodian("4e5f6a7b", [0x44; 32]);
+        let mut op = Op::start(
+            c.rt.client().await,
+            OpKind::CredUnlock,
+            OpOptions::default(),
+        )
+        .await;
+        let first = c.peer.next("unlockRequest").await;
+        c.peer
+            .send(&custodian.answer(&signed_request(&first)).message());
+        let second = c.peer.next("unlockRequest").await;
+        assert_ne!(first["data"]["unlock_id"], second["data"]["unlock_id"]);
+        c.peer
+            .send(&custodian.answer(&signed_request(&second)).message());
+        op.done().await.unwrap();
+        assert!(
+            op.printed
+                .iter()
+                .any(|l| l.contains("can't release the key: storage_kid_not_current")),
+            "{:?}",
+            op.printed
+        );
+        assert!(
+            op.printed
+                .iter()
+                .any(|l| l.contains("Unlocked (storage key 4e5f6a7b, released by dev-mac)")),
+            "{:?}",
+            op.printed
+        );
+        assert!(c.agent.status().unwrap().unlocked);
+        c.rt.shutdown().await;
     });
 }
 

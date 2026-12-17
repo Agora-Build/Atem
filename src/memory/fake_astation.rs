@@ -438,6 +438,215 @@ impl FakeKeyServer {
     }
 }
 
+/// A custodian's side of an unlock (unlock custody, #234; plan row 10): a
+/// P-256 manager of the host's device list, named by its device-list id,
+/// whose `auth_key` is `signer`'s. It answers an `unlockRequest` that
+/// carries `unlock_id` as a custodian does, v2 only (Astation's answer on
+/// #234 7777373284, items 1 and 9): the grant for the kid the request names
+/// when it holds that key, else `storage_kid_not_current` naming the copy it
+/// holds (`held`), or `no_custody`. The request is read with the shared
+/// core's one strict reader and checked with the unlock-auth key the host
+/// pinned (`unlock_auth_pub`). Grants are built directly (the statement, the
+/// seal to the request's `e_pub`, the signature), so a test can make any
+/// field wrong ([`FakeCustodian::grant_edited`]); the core's own custodian
+/// path (`check_request`, `UnlockGrantRequest`) runs in custody_grant_tests.
+pub(crate) struct FakeCustodian {
+    pub device_id: String,
+    pub signer: FakeAstation,
+    pub unlock_auth_pub: [u8; 32],
+    /// The storage keys it holds, by kid.
+    pub keys: std::collections::BTreeMap<String, [u8; 32]>,
+    /// Its newest copy's kid and epoch.
+    pub held: Option<(String, u64)>,
+}
+
+/// What a [`FakeCustodian`] answers.
+pub(crate) enum CustodianAnswer {
+    Grant(UnlockGrantWire),
+    Denied {
+        code: String,
+        reason: String,
+        held: Option<serde_json::Value>,
+    },
+}
+
+impl CustodianAnswer {
+    /// The answer on the Astation link.
+    pub fn message(self) -> crate::websocket_client::AstationMessage {
+        use crate::websocket_client::AstationMessage;
+        match self {
+            CustodianAnswer::Grant(grant) => AstationMessage::UnlockGrant {
+                grant: grant.grant,
+                encapped_key: grant.encapped_key,
+                ciphertext: grant.ciphertext,
+            },
+            CustodianAnswer::Denied { code, reason, held } => AstationMessage::UnlockDenied {
+                reason,
+                revoked: false,
+                code: Some(code.into()),
+                held,
+                unlock_id: None,
+            },
+        }
+    }
+}
+
+impl FakeCustodian {
+    pub fn new(device_id: &str, signer: FakeAstation, unlock_auth_pub: [u8; 32]) -> Self {
+        Self {
+            device_id: device_id.into(),
+            signer,
+            unlock_auth_pub,
+            keys: Default::default(),
+            held: None,
+        }
+    }
+
+    /// It holds `key` under `kid`, from a copy of epoch `epoch`, its newest.
+    pub fn holding(mut self, kid: &str, key: [u8; 32], epoch: u64) -> Self {
+        self.keys.insert(kid.into(), key);
+        self.held = Some((kid.into(), epoch));
+        self
+    }
+
+    /// The request, read and checked as a custodian does: the core's strict
+    /// reader, the unlock-auth signature.
+    fn read(&self, request: &SignedWire) -> Result<(UnlockRequest, Vec<u8>)> {
+        verify_device(&self.unlock_auth_pub, request).context("unlock-auth signature")?;
+        let statement = STANDARD.decode(&request.statement)?;
+        Ok((UnlockRequest::parse(&statement)?, statement))
+    }
+
+    /// The `atem-unlock-grant-v2` releasing `key` under `kid` for `request`.
+    pub fn grant(&self, request: &SignedWire, kid: &str, key: &[u8; 32]) -> UnlockGrantWire {
+        self.grant_edited(request, kid, key, |_| {})
+    }
+
+    /// [`grant`](Self::grant), its statement changed by `edit` after the
+    /// seal and before the signature (a forgery the signer signed).
+    pub fn grant_edited(
+        &self,
+        request: &SignedWire,
+        kid: &str,
+        key: &[u8; 32],
+        edit: impl FnOnce(&mut atem_client::custody::unlock::UnlockGrantV2),
+    ) -> UnlockGrantWire {
+        self.build(request, kid, key, None, edit)
+    }
+
+    /// A grant whose seal holds `plain` (any length), sealed to `seal_to`
+    /// instead of the request's `e_pub` when given: a seal `E` doesn't open,
+    /// or a plaintext that isn't a key, under a valid signature.
+    pub fn grant_sealed(
+        &self,
+        request: &SignedWire,
+        kid: &str,
+        plain: &[u8],
+        seal_to: Option<[u8; 32]>,
+    ) -> UnlockGrantWire {
+        self.build(request, kid, plain, seal_to, |_| {})
+    }
+
+    fn build(
+        &self,
+        request: &SignedWire,
+        kid: &str,
+        plain: &[u8],
+        seal_to: Option<[u8; 32]>,
+        edit: impl FnOnce(&mut atem_client::custody::unlock::UnlockGrantV2),
+    ) -> UnlockGrantWire {
+        use atem_client::custody::unlock::UnlockGrantV2;
+        let (parsed, statement) = self.read(request).expect("the host's request");
+        let request_hash = unlock_request_hash(&statement);
+        let (encapped, ciphertext) = hpke_seal(
+            &seal_to.unwrap_or(parsed.e_pub),
+            &unlock_info(&parsed.account, &parsed.device_id, kid, &request_hash.0),
+            plain,
+        )
+        .unwrap();
+        let mut grant = UnlockGrantV2 {
+            account: parsed.account.clone(),
+            signer: self.device_id.clone(),
+            device_id: parsed.device_id.clone(),
+            storage_kid: kid.into(),
+            request_hash,
+            sealed_hash: atem_client::encoding::Hash32(sealed_hash(&encapped, &ciphertext)),
+        };
+        edit(&mut grant);
+        UnlockGrantWire {
+            grant: self.signer.sign(&grant.encode()),
+            encapped_key: STANDARD.encode(encapped),
+            ciphertext: STANDARD.encode(ciphertext),
+        }
+    }
+
+    /// Its answer to `request`, as a custodian's checks 3 and 5 give it,
+    /// with no prompt: the grant of the kid named, if it holds that key.
+    pub fn answer(&self, request: &SignedWire) -> CustodianAnswer {
+        let (parsed, _) = match self.read(request) {
+            Ok(read) => read,
+            Err(error) => {
+                return CustodianAnswer::Denied {
+                    code: "bad_request".into(),
+                    reason: format!("{error:#}"),
+                    held: None,
+                };
+            }
+        };
+        if let Some(key) = self.keys.get(&parsed.storage_kid) {
+            return CustodianAnswer::Grant(self.grant(request, &parsed.storage_kid, key));
+        }
+        match &self.held {
+            Some((kid, epoch)) => CustodianAnswer::Denied {
+                code: "storage_kid_not_current".into(),
+                reason: format!("the copy held is {kid}"),
+                held: Some(serde_json::json!({"storage_kid": kid, "epoch": epoch})),
+            },
+            None => CustodianAnswer::Denied {
+                code: "no_custody".into(),
+                reason: "no copy for this host".into(),
+                held: None,
+            },
+        }
+    }
+}
+
+/// Writes `list` as the committed device list of `paths`' profile
+/// (`pairing/membership.json` as a pin writes it, this host `host_id` at its
+/// generation there): what the cred agent judges grants by.
+pub(crate) fn commit_list(
+    paths: &CredPaths,
+    list: &atem_client::membership::Membership,
+    host_id: &str,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
+    let mut state = list.to_stored();
+    state["v"] = serde_json::json!(1);
+    let generation = list.host(host_id).map_or(1, |h| h.host_trust_gen);
+    state["host"] = serde_json::json!({"host_id": host_id, "host_trust_gen": generation});
+    let dir = pairing.membership.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&pairing.membership, state.to_string()).unwrap();
+    std::fs::set_permissions(&pairing.membership, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A device list (account [`ACCOUNT`]) whose genesis manager, `dev-mac`
+/// (control, manage and view, P-256), has `astation`'s key, so the Astation
+/// pinned as `astation` is a custodian; this host ([`DEVICE_ID`]) added at
+/// generation 1. Committed in `paths`' profile.
+pub(crate) fn custodian_list(
+    paths: &CredPaths,
+    astation: &FakeAstation,
+) -> crate::session_protocol::membership::r9log::TestLog {
+    use crate::session_protocol::membership::r9log::{TestLog, secret};
+    let mut log = TestLog::genesis(ACCOUNT, &astation.sign_secret_bytes());
+    log.add_host(DEVICE_ID, 1, &secret("fake host"));
+    commit_list(paths, &log.log, DEVICE_ID);
+    log
+}
+
 /// A step-1 device whose agent migrated the plain file at start: plain
 /// file, sealed file, an agent holding the new storage key (not escrowed),
 /// and a server speaking for the Astation that was pinned.

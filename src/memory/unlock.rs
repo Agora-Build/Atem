@@ -81,7 +81,7 @@ pub fn boot_id() -> String {
         .unwrap_or_default()
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -114,7 +114,7 @@ pub(crate) fn shown(text: &str) -> String {
 /// atem waits for something else; dropped, the device would keep a stale
 /// mode. A grant that arrives while the keys are locked is ignored and asked
 /// for again once they are unlocked (`request_missing_key`).
-async fn apply_encryption_message<L: AstationLink>(link: &mut L, message: &AstationMessage) {
+pub(crate) async fn apply_encryption_message<L: AstationLink>(link: &mut L, message: &AstationMessage) {
     match link.apply_encryption(message).await {
         // "…locked; run `atem cred unlock`" is noise here: this is the
         // unlock, and it asks for a missing key once the keys are unlocked.
@@ -251,7 +251,7 @@ fn signed_request(
 /// flag, or, from an Astation that doesn't send it yet, a reason saying so.
 /// An Astation that no longer knows the device (it forgets a revoked one)
 /// says the request "does not belong to this verified device".
-fn denial_revokes(reason: &str, revoked: bool) -> bool {
+pub(crate) fn denial_revokes(reason: &str, revoked: bool) -> bool {
     let reason = reason.to_lowercase();
     revoked
         || reason.contains("revoked")
@@ -285,6 +285,7 @@ pub(crate) async fn unlock_via<L: AstationLink>(
     link.send(AstationMessage::UnlockRequest {
         request: request.statement.clone(),
         signature: request.signature,
+        unlock_id: None,
     })
     .await?;
     let reply = next_reply(
@@ -332,7 +333,9 @@ pub(crate) async fn unlock_via<L: AstationLink>(
                     )
                 })
         }
-        AstationMessage::UnlockDenied { reason, revoked } => {
+        AstationMessage::UnlockDenied {
+            reason, revoked, ..
+        } => {
             if !denial_revokes(&reason, revoked) {
                 bail!("Astation denied the unlock: {}", shown(&reason));
             }
@@ -807,7 +810,7 @@ const KEY_TIMEOUT: Duration = Duration::from_secs(15);
 /// ignored, or the state itself only arrived during the unlock), asks the
 /// home Astation for it with the device key it pinned and installs the
 /// grant. Nothing is asked when no signed state needs `K`.
-async fn request_missing_key<L: AstationLink>(
+pub(crate) async fn request_missing_key<L: AstationLink>(
     link: &mut L,
     agent: &Arc<dyn CredAgentApi>,
     paths: &CredPaths,
@@ -962,11 +965,16 @@ mod tests {
                 self.inbox.push_back(stale);
             }
             match message {
-                AstationMessage::UnlockRequest { request, signature } => {
+                AstationMessage::UnlockRequest {
+                    request, signature, ..
+                } => {
                     let reply = match &self.deny {
                         Some(reason) => AstationMessage::UnlockDenied {
                             reason: reason.clone(),
                             revoked: self.deny_revoked,
+                            code: None,
+                            held: None,
+                            unlock_id: None,
                         },
                         None => {
                             let request = SignedWire {

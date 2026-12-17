@@ -762,6 +762,7 @@ pub fn set_aside_revoked_keys(
         &paths.device_keys_sealed,
         &paths.device_keys_next,
         &paths.device_keys_prev,
+        &paths.device_keys_swap,
         &paths.unlock_auth_key,
         &paths.device_keys,
     ] {

@@ -17,6 +17,7 @@ use crate::memory::cred_keys::{
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
 use crate::memory::crypto::EncryptionMode;
 use crate::memory::custody;
+use crate::memory::custody_grant;
 use crate::memory::grant::{GrantWire, hpke_open, hpke_seal, open_grant as open_sealed_grant};
 use crate::memory::statements::{
     SignedWire, StorageAbandon, StorageConfirm, StorageRotate, UnlockRequest, sealed_hash,
@@ -262,6 +263,21 @@ pub enum Request {
     },
     /// Custody's state, read only.
     CustodyStatus,
+    /// Unlock custody's unlock (custody_grant.rs; plan row 10): a request's
+    /// single-use key `E` for the newest sealed file's kid, a new unlock;
+    /// with `retry_kid`, the unlock's one retry for a kid a custodian named
+    /// as held that a file carries.
+    CustodyUnlockBegin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_kid: Option<String>,
+    },
+    /// A custodian's `atem-unlock-grant-v2` for `request` (the host's own
+    /// statement, base64), judged at the committed device list and opened
+    /// with that request's `E`, kept until a grant's key opens the file.
+    CustodyUnlockFinish {
+        request: String,
+        grant: UnlockGrantWire,
+    },
     /// Wipes the keys. With `stop` (`atem cred lock`), the agent then stops
     /// listening, lets requests in flight finish (briefly) and exits; an
     /// agent from before the field ignores it and only wipes.
@@ -358,6 +374,15 @@ pub enum Reply {
     CustodyAnswered(custody::Answered),
     CustodyCompleted(custody::Completed),
     CustodyStatus(Box<custody::Status>),
+    CustodyChallenge {
+        e_pub: String,
+        nonce: String,
+        storage_kid: String,
+        device_id: String,
+        account: String,
+        file_kids: Vec<String>,
+    },
+    CustodyUnlocked(custody_grant::Unlocked),
     Done,
 }
 
@@ -457,6 +482,10 @@ pub struct CredAgent {
     /// Unlock custody's running rotation: its storage key lives only here
     /// (custody.rs), until it completes, is abandoned or a lock.
     custody: Option<custody::Live>,
+    /// Unlock custody's unlock in flight: each request's `E`
+    /// (custody_grant.rs), until a grant opens the file, a new unlock or a
+    /// lock.
+    custody_unlock: custody_grant::Unlocking,
     /// The last prune failure, so it is logged once, not at every call.
     last_prune_error: Option<String>,
     /// How often a prune failure was logged.
@@ -599,6 +628,7 @@ impl CredAgent {
             pending_rotation: None,
             creds: CredKeyring::default(),
             custody: None,
+            custody_unlock: custody_grant::Unlocking::default(),
             last_prune_error: None,
             #[cfg(test)]
             prune_failures_logged: 0,
@@ -608,6 +638,24 @@ impl CredAgent {
             #[cfg(test)]
             trust_loads: 0,
         };
+        // An unlock's swap of the current file and .prev that a crash cut
+        // short is finished or undone first (custody_grant.rs): no file is
+        // lost, and nothing reads the key files before it.
+        // Its temps too, the same way: never a key file deleted that isn't
+        // proven a copy.
+        custody_grant::sweep_swap_temps(&agent.paths);
+        match custody_grant::recover_swap(&agent.paths) {
+            Ok(custody_grant::Recovered::Nothing) => {}
+            Ok(custody_grant::Recovered::Finished) => {
+                eprintln!("cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: finished")
+            }
+            Ok(custody_grant::Recovered::Undone) => {
+                eprintln!("cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: undone")
+            }
+            // Logged where it was set aside.
+            Ok(custody_grant::Recovered::Kept(_)) => {}
+            Err(error) => eprintln!("cred agent: an unlock's swap couldn't be recovered: {error:#}"),
+        }
         // A custody completion decided before a crash is finished first: its
         // plain file, if any, goes with it (custody.rs).
         match custody::roll_forward(&agent.paths) {
@@ -846,6 +894,47 @@ impl CredAgent {
                 custody::status(&self.paths, keys, self.custody.as_ref())
                     .map(|status| Reply::CustodyStatus(Box::new(status)))
             }
+            Request::CustodyUnlockBegin { retry_kid } => {
+                let challenge = custody_grant::begin(
+                    &self.paths,
+                    &mut self.custody_unlock,
+                    self.unlocked.is_none(),
+                    retry_kid.as_deref(),
+                )?;
+                Ok(Reply::CustodyChallenge {
+                    e_pub: STANDARD.encode(challenge.e_pub),
+                    nonce: STANDARD.encode(challenge.nonce),
+                    storage_kid: challenge.storage_kid,
+                    device_id: challenge.device_id,
+                    account: challenge.account,
+                    file_kids: challenge.file_kids,
+                })
+            }
+            Request::CustodyUnlockFinish { request, grant } => {
+                let opened = custody_grant::finish(
+                    &self.paths,
+                    &mut self.custody_unlock,
+                    self.unlocked.is_none(),
+                    &request,
+                    &grant,
+                )?;
+                // A single-use key of the v1 flow has nothing left to open.
+                self.pending_unlock = None;
+                self.unlocked = Some(Unlocked {
+                    keys: opened.keys,
+                    accounts: opened.accounts,
+                    device_id: opened.device_id,
+                    storage_kid: opened.unlocked.storage_kid.clone(),
+                    storage_key: opened.storage_key,
+                    // A custodian holds the key it was opened with (R42:
+                    // "held outside the host"; no escrow field is written).
+                    escrowed: true,
+                    via_prev: opened.unlocked.via_prev,
+                    unsaved: false,
+                });
+                self.prune_retired();
+                Ok(Reply::CustodyUnlocked(opened.unlocked))
+            }
             // Always allowed: until Astation holds the storage key, the plain
             // device_keys file stays on disk and is re-sealed at the next start.
             Request::Lock { .. } => {
@@ -861,6 +950,7 @@ impl CredAgent {
         self.pending_unlock = None;
         self.pending_rotation = None;
         self.custody = None;
+        self.custody_unlock.clear();
         self.trust_cache = None;
         self.creds = CredKeyring::default();
     }
@@ -950,6 +1040,7 @@ impl CredAgent {
         );
         let storage_key = decode32(storage_key, "storage key")?;
         self.pending_unlock = None;
+        self.custody_unlock.clear();
         self.pending_rotation = None;
         self.unlocked = Some(Unlocked {
             keys,
@@ -1359,6 +1450,8 @@ impl CredAgent {
                 remove_plain_keys(&self.paths)?;
             }
         }
+        // Unlock custody's single-use keys have nothing left to open.
+        self.custody_unlock.clear();
         self.unlocked = Some(Unlocked {
             keys,
             accounts,
@@ -1732,6 +1825,26 @@ impl CredAgent {
     pub(crate) fn set_custody_live(&mut self, live: custody::Live) {
         self.custody = Some(live);
     }
+
+    /// A custody unlock request in flight with a known `E` (the custody
+    /// vectors' `grant_checks`).
+    pub(crate) fn set_custody_unlock(
+        &mut self,
+        e_secret: [u8; 32],
+        nonce: [u8; 32],
+        storage_kid: &str,
+        account: &str,
+        device_id: &str,
+    ) {
+        self.custody_unlock.clear();
+        self.custody_unlock
+            .insert_for_test(e_secret, nonce, storage_kid, account, device_id);
+    }
+
+    /// How many custody unlock requests hold an `E` (custody tests).
+    pub(crate) fn custody_unlocks(&self) -> usize {
+        self.custody_unlock.len()
+    }
 }
 
 /// How callers talk to the agent: over its socket (`CredAgentClient`), or
@@ -2063,6 +2176,53 @@ pub trait CredAgentApi: Send + Sync {
     fn custody_status(&self) -> Result<custody::Status> {
         match self.call(Request::CustodyStatus)? {
             Reply::CustodyStatus(status) => Ok(*status),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody: a request's challenge (custody_grant.rs), for a new
+    /// unlock, or with `retry_kid` its one retry; and the kids every sealed
+    /// file carries.
+    fn custody_unlock_begin(
+        &self,
+        retry_kid: Option<&str>,
+    ) -> Result<(UnlockChallenge, Vec<String>)> {
+        match self.call(Request::CustodyUnlockBegin {
+            retry_kid: retry_kid.map(str::to_string),
+        })? {
+            Reply::CustodyChallenge {
+                e_pub,
+                nonce,
+                storage_kid,
+                device_id,
+                account,
+                file_kids,
+            } => Ok((
+                UnlockChallenge {
+                    e_pub: *decode32(&e_pub, "unlock key")?,
+                    nonce: *decode32(&nonce, "unlock nonce")?,
+                    storage_kid,
+                    device_id,
+                    account,
+                },
+                file_kids,
+            )),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody: a custodian's grant for `request` (the statement
+    /// sent, base64); its refusals are coded (`cred_keys::Coded`).
+    fn custody_unlock_finish(
+        &self,
+        request: &str,
+        grant: &UnlockGrantWire,
+    ) -> Result<custody_grant::Unlocked> {
+        match self.call(Request::CustodyUnlockFinish {
+            request: request.into(),
+            grant: grant.clone(),
+        })? {
+            Reply::CustodyUnlocked(unlocked) => Ok(unlocked),
             _ => unexpected(),
         }
     }

@@ -1029,7 +1029,11 @@ time bound and which answers end an unlock (row 3): `atem_client::custody`,
 below; and the cred agent's part (row 8: its own reading of the list, the
 rotation's requests, the custody state and the file rules,
 `src/memory/custody.rs`, served only by debug builds until the cutover),
-"The cred agent reads the list itself" below.**
+"The cred agent reads the list itself" below; and the host's acceptance of
+custodians' `atem-unlock-grant-v2` and `atem cred unlock` on the Astation
+link (row 10: `src/memory/custody_grant.rs`, `src/memory/custody_unlock.rs`,
+behind the runtime's debug-only custody gate until the cutover), "The grant
+back" and "Unlock requests: the carrier" below.**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1210,9 +1214,9 @@ order. Storage kids are random, so they never order anything.
   with the same body reads again.
 - The Station puts no bound on a put's epoch. A bound tied to what it
   stored would pull a host back after the Station's own restore: the
-  custodians' floors would refuse the lower epoch (`stale`), the host would
-  open `.prev` and stop rotating (`via_prev`), and after W every unlock
-  would go through the stale-key confirmation. A forger who holds an image
+  custodians' floors would refuse the lower epoch (`stale`), the host
+  would be unlocked only through an older file (`.prev`), and after W
+  every unlock would go through the stale-key confirmation. A forger who holds an image
   of the host can write any epoch; the write log's alarm catches it, and
   `atem pair verify --again` starts a new generation, which orders above
   it.
@@ -1603,6 +1607,35 @@ once; the first valid grant wins.
     code). With no link and no hint delivered within 300 s, the command
     says so.
 
+  Built for the Astation link (plan row 10, `src/memory/custody_unlock.rs`
+  and the runtime's `cred_unlock`, behind its debug-only custody gate,
+  `host.unlock`, until the cutover; with the gate off, today's v1 unlock is
+  unchanged): `unlockRequest` carries `unlock_id` (a fresh UUID v4 per
+  request) and `unlockDenied` is read with `code` and `held` (Astation's
+  answer on #234 7777373284, item 1). The paired Astation is asked only
+  when it is a custodian at the committed head (its pinned
+  `astation_sign_pub` a custodian's `auth_key`); a host with no list, or no
+  custodian, is told the reset steps. The shared core's `UnlockRun` decides
+  what ends the unlock, told a grant only once the cred agent accepted it
+  (its key opened the sealed file: "The grant back" below). A
+  `storage_kid_not_current` whose `held` kid a file of the host carries is
+  asked again once as a new unlock (O10). Today's `revoked` on this link
+  (the flag, or a reason saying "revoked" or "does not belong to this
+  verified device") is recorded in `cred/state.json` before the run judges
+  the denial, whatever its code (O16; Astation's item 8: kept while it
+  guards something); the run keeps `revoked` only beside `owner_denied`. A
+  grant that answers no request of the run is skipped; one that isn't v2,
+  or that the agent refuses, is shown and the wait goes on. An
+  `unlockDenied` answers the request its `unlock_id` names, when Astation
+  echoes it (asked of Astation, row 10's review M4: a late denial of an
+  earlier run's request then answers nothing); without it, the oldest
+  request still waiting on the link (one waits at a time). A retry the
+  agent can't begin is shown, and the unlock goes on. No v1 rotation
+  or escrow follows the unlock: rotating to the custodians is the runtime's
+  driver's (row 9). Until the r9 carrier (row 11) the link is the only
+  path, so the unlock ends once the link answered every request, or they
+  expired.
+
 **A custodian's checks of an unlock request** (**agreed with Astation, #120
 7727695614**). `atem-unlock-request-v1` is unchanged: account, device_id,
 boot_id, ticket, e_pub, nonce, time, storage_kid, signed by the unlock-auth
@@ -1836,6 +1869,46 @@ Astation's agreement:**
   doesn't open is `refused` to its custodian and `E` is kept for the next.
 - After a custody alarm the host still accepts grants (plan ruling O24:
   the alarm stops new copies, not unlocks).
+
+Built in the cred agent (plan row 10, `src/memory/custody_grant.rs`;
+protocol v2, no bump; served only by a build that serves custody, a debug
+build until the cutover, `custody_off` otherwise; `already_unlocked` once
+unlocked: the first grant won):
+- **`custody_unlock_begin{retry_kid?}`.** A request's single-use `E` and
+  nonce for the newest sealed file's kid (`.next` first, then the current
+  file, then a lone `.prev`; a current file that doesn't read fails closed),
+  with the kids every file carries; a new unlock drops the last one's `E`s.
+  With `retry_kid`, the unlock's one retry (O10) beside the first, for a
+  kid a file carries that wasn't asked (`no_file`, `no_unlock` otherwise).
+- **`custody_unlock_finish{request, grant}`.** The host's own request is
+  read with the core's one strict reader (`UnlockRequest::parse`: the
+  host's `atem_id` is ASCII, owner decision 2026-12-16) and must be in
+  flight (`no_unlock`). Steps 1 to 4 are the core's `check_grant` at the
+  committed head whatever its state (`Judge::list`). There is no home's
+  branch: the legacy migration is dropped (owner decision 2026-12-16), so
+  only custodians' grants unlock, and a host with no list pinned has none
+  (`list_unavailable`). The grant's `GrantWire` is built from the link
+  message's own fields. Step 5 opens with that request's `E` and then the
+  sealed file carrying the released kid. `E` is kept until a grant's key
+  opens the file (O12, and row 3's review M5): a seal `E` doesn't open, a
+  plaintext that isn't 32 bytes, or a key that doesn't open the file is
+  `open_failed`, and any refusal leaves the unlock in flight. Then every
+  `E` of the unlock goes and the files move as the table under "Files
+  across a crash" says.
+- **The refusals** are coded: the grant's own by the core's codes
+  (`malformed` … `open_failed`, which a carrier answers `refused`;
+  `open_failed` is the HPKE open with `E`, a plaintext that isn't 32 bytes,
+  or a key whose AEAD doesn't open the sealed file), the host's apart
+  (`list_unavailable`, `not_verified`, `files_unreadable` for a sealed file
+  whose version or fields don't read or whose authenticated content
+  doesn't parse, `no_file`, `keys_not_pinned`: a resend is judged afresh).
+  A sealed file that doesn't read is passed over when the grant's kid is
+  sought, as the request's begin passes over a damaged `.next`.
+- A finished unlock leaves no single-use key of either path: custody's
+  drops the v1 flow's, and the v1 unlock drops custody's.
+- The verified signer goes back with the unlock (`signer`, its
+  device-list id). No escrow field is written: the agent's `escrowed`
+  means the key is held outside the host (row 8's R42).
 
 **The cred agent reads the list itself** (**agreed with Astation, #120
 7727695614**). The cred agent holds the keys, so it decides who receives
@@ -2182,15 +2255,55 @@ owner's decisions of 2026-12-12):
   |---|---|---|---|
   | current | current | current | rotate |
   | current, `.prev` | current | current | delete `.prev` (a grant for the current kid), rotate |
-  | current, `.prev` | current | `.prev` (the retry) | no rotation until an unlock opens the current file (today's `via_prev`, src/memory/cred_agent.rs:333, :1226) |
+  | current, `.prev` | current | `.prev` (the retry) | a `.prev` custody records becomes current and the current file `.prev` (one atomic exchange, below); rotate. Any other `.prev`: no rotation until an unlock opens the current file (today's `via_prev`) |
   | current, `.next` | `.next` | `.next` | `.next` becomes current, the current file `.prev`; rotate |
   | current, `.next` | `.next` | current (the retry) | the unfinished `.next` becomes `.prev`; rotate (its key isn't held: the rotation is never finished) |
   | current, `.next`, `.prev` | `.next` | `.next` or current | as the two rows above; the older `.prev` is dropped |
-  | current, `.next`, `.prev` | `.next` | `.prev` (the retry) | `via_prev`: no rotation |
+  | current, `.next`, `.prev` | `.next` | `.prev` (the retry) | as the third row, `.next` left where it is |
   | `.next`, `.prev` (a crash inside the promotion) | `.next` | `.next` | `.next` becomes current; rotate |
-  | `.next`, `.prev` | `.next` | `.prev` (the retry) | `.prev` becomes current again (as today), `via_prev`: no rotation |
-  | `.prev` alone | `.prev` | `.prev` | becomes current again, `via_prev`: no rotation |
+  | `.next`, `.prev` | `.next` | `.prev` (the retry) | `.prev` becomes current again (as today), no `via_prev`; rotate once the next unlock has opened the current file, when `.next` is one custody didn't record (its begin refuses `next_in_the_way` until then) |
+  | `.prev` alone | `.prev` | `.prev` | becomes current again (as today), no `via_prev`; rotate |
   | none | — | — | the reset |
+
+  The table is amended as built in the cred agent (plan row 10,
+  `custody_grant.rs`, and its review), with Atem's readings (no wire
+  change):
+  - A `.prev` custody records (its kid in the custody state or its floor;
+    records that don't read record nothing here) that the retry opens
+    beside the current file becomes current, and the current file `.prev`,
+    never `via_prev` (plan-fixes row 10, on row 8's review I5): a custodian
+    just released its key, and `via_prev` would block custody for good.
+  - `via_prev` applies only to a `.prev` custody doesn't record that the
+    retry opens beside the current file, which may hold keys it lacks.
+    Opened with no current file, `.prev` is simply current again, as
+    today's unlock makes it: the opened file is the current one then, and
+    the agent seals into it (so a `K` installs).
+  - **The swap** is one atomic exchange of the two names where the
+    filesystem can (Linux `renameat2` with `RENAME_EXCHANGE`, macOS
+    `renamex_np` with `RENAME_SWAP`), then a directory sync. Elsewhere it
+    takes three steps: the current file's exact bytes written to
+    `device_keys.sealed.swap` and synced, `.prev` renamed over the current
+    file, `.swap` renamed to `.prev`. A crash or a failure at any step loses
+    no file: at the agent's start, and before each unlock request, a `.swap`
+    with no `.prev` becomes `.prev` (the swap was past its second step); one
+    beside a `.prev` is removed only when its bytes are the current file's
+    (the copy the first step wrote), and any other is set aside as
+    `device_keys.sealed.swap.kept-<ms>`, never deleted; the agent's start
+    settles `.swap`'s stale temps the same way. A grant of the same unlock
+    resent after the names moved (a failure past the second step, or the
+    exchange's directory sync) finds its file current and keeps the
+    replaced one as `.prev`: the unlock remembers the kid it swapped in.
+    After the agent's restart that memory is gone, and the next unlock's
+    grant for the current kid drops `.prev`, as any such grant does.
+  - **What the swap costs.** The replaced current file may be older or newer
+    than the opened one (newer when a restored Station kept the custodians'
+    copies of an earlier rotation). It is kept as `.prev` until the
+    rotation that follows completes, which seals `.next` from the opened
+    file's account keys: a `K` only the replaced file carried is asked for
+    again (`keyRequest`), and a retired `K` only it carried goes with it at
+    that completion. Astation and the account's other devices still hold
+    such a key; the host's pulls of fields under it wait until it is
+    granted again or the migration that retired it completes.
 - **Removal or demotion.** The Station deletes the manager's copy. The
   host refuses its grants at once and leaves it out of the next rotation,
   which an unlocked host starts at once. A locked host's file stays under a
@@ -5232,6 +5345,10 @@ than comparing bytes. Everything else must match exactly.
 - `unlockRequest` gains `unlock_id`, and `unlockDenied` gains `code` and
   `held`. During the cutover Astation answers v2 to a request with
   `unlock_id` and v1 to one without.
+- Built behind the runtime's debug-only custody gate (plan row 10): the
+  fields on the wire (`src/websocket_client.rs`), and a request with
+  `unlock_id` accepting only a custodian's v2 grant. With the gate off,
+  everything below is unchanged until the cutover retires it.
 - The five `storageKey*` messages are retired.
 - Requests and grants also travel over r9 (`unlock_get`, `unlock_answer`).
 

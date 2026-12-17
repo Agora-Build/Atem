@@ -1016,7 +1016,7 @@ fn crash_point(point: &'static str) -> Result<()> {
 
 // ------------------------------------------------------------ the requests
 
-fn gate() -> Result<()> {
+pub(crate) fn gate() -> Result<()> {
     if served() {
         Ok(())
     } else {
@@ -1031,18 +1031,18 @@ fn locked<'a>(keys: Option<Keys<'a>>) -> Result<Keys<'a>> {
     keys.ok_or_else(Coded::locked)
 }
 
-fn pairing_of(paths: &CredPaths) -> PairingPaths {
+pub(crate) fn pairing_of(paths: &CredPaths) -> PairingPaths {
     crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing
 }
 
 /// The committed list as this device reads it, and its verified pins.
-struct ListRead {
-    list: Membership,
+pub(crate) struct ListRead {
+    pub(crate) list: Membership,
     /// Why it isn't reconciled (`frozen`, `held`), if it isn't.
     unreconciled: Option<(&'static str, String)>,
     /// The verified Astation entries that pinned this device in the list's
     /// account.
-    pins: Vec<AstationTrust>,
+    pub(crate) pins: Vec<AstationTrust>,
 }
 
 /// The committed device list (`membership.json`, its freeze marker and
@@ -1053,7 +1053,7 @@ struct ListRead {
 /// verified in (cred/state.json). Its genesis is the one membership.json
 /// carries, which the pin wrote and `from_stored` checks the chain from:
 /// cred/state.json keeps no genesis of its own.
-fn read_list(paths: &CredPaths, device_id: &str) -> Result<ListRead> {
+pub(crate) fn read_list(paths: &CredPaths, device_id: &str) -> Result<ListRead> {
     let (list, unreconciled) = committed_head(&pairing_of(paths))
         .map_err(|refused| Coded::error(LIST_UNAVAILABLE, refused.text))?;
     let trust = TrustStore::load_from(&paths.trust)?;
@@ -1122,7 +1122,7 @@ fn reconciled(paths: &CredPaths, device_id: &str) -> Result<ListRead> {
 /// key. Otherwise refused, naming which of the first entry's differ: no
 /// copy names an unlock-auth key no verified Astation pinned, nor does
 /// `.next` hold a device key it didn't.
-fn check_pins(pins: &[AstationTrust], keys: &Keys<'_>) -> Result<()> {
+pub(crate) fn check_pins(pins: &[AstationTrust], keys: &Keys<'_>) -> Result<()> {
     let ours = [
         ("device_pub", STANDARD.encode(keys.device.device_pub())),
         (
@@ -1271,12 +1271,12 @@ fn kid_of(path: &std::path::Path) -> Option<String> {
 }
 
 /// Renames `from` over `to` and syncs the directory.
-fn move_file(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+pub(crate) fn move_file(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
     promote_next(from, to)
 }
 
 /// Removes `path` (absent is fine) and syncs its directory.
-fn remove_synced(path: &std::path::Path) -> Result<bool> {
+pub(crate) fn remove_synced(path: &std::path::Path) -> Result<bool> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -2044,6 +2044,22 @@ pub fn names_kid(paths: &CredPaths, live: Option<&Live>, storage_kid: &str) -> b
         Ok(state) => floor_names || state.kids().contains(storage_kid),
         Err(_) => true,
     }
+}
+
+/// Whether custody's records name `storage_kid` (the state's rotation,
+/// current and kept files or log, or the floor's rotation), reading a
+/// state or floor that doesn't read as naming nothing: the opposite of
+/// [`names_kid`]'s fail direction, for a decision where "recorded" is the
+/// bolder answer (an unlock swapping a `.prev` in over the current file).
+pub fn records_kid(paths: &CredPaths, storage_kid: &str) -> bool {
+    let floor = load_floor(paths).ok().flatten();
+    let in_floor = floor
+        .and_then(|f| f.rotation)
+        .is_some_and(|r| r.storage_kid == storage_kid);
+    in_floor
+        || load_state(paths)
+            .ok()
+            .is_some_and(|state| state.kids().contains(storage_kid))
 }
 
 /// The list's state as `custody_status` shows it.

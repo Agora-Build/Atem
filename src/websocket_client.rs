@@ -539,22 +539,46 @@ pub enum AstationMessage {
     VerifyAbort { reason: String },
 
     /// Atem → Astation: an `atem-unlock-request-v1` statement (base64) and
-    /// its Ed25519 signature by this device's unlock-auth key.
+    /// its Ed25519 signature by this device's unlock-auth key. Unlock
+    /// custody (#234; Astation's answer on #234 7777373284, item 1):
+    /// `unlock_id` (a UUID v4) names the unlock, so Astation shows one
+    /// prompt for it and answers with `atem-unlock-grant-v2` as a custodian;
+    /// without it, today's v1 unlock (until the cutover retires it).
     #[serde(rename = "unlockRequest")]
-    UnlockRequest { request: String, signature: String },
+    UnlockRequest {
+        request: String,
+        signature: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlock_id: Option<String>,
+    },
 
     /// Astation → Atem: after Touch ID, the storage key sealed to the
-    /// request's `e_pub`, with a signed `atem-unlock-grant-v1`.
+    /// request's `e_pub`, with a signed `atem-unlock-grant-v1`, or, to a
+    /// request with `unlock_id`, `atem-unlock-grant-v2` (the same shape).
     #[serde(rename = "unlockGrant")]
     UnlockGrant { grant: crate::memory::statements::SignedWire, encapped_key: String, ciphertext: String },
 
     /// Astation → Atem: the unlock was denied. `revoked` is set when the
     /// user chose Deny and revoke (older Astations only say so in `reason`).
+    /// Unlock custody (#234, item 1 of Astation's answer): `code`, the
+    /// custodian's `denied.code` (only `owner_denied` ends an unlock; one the
+    /// shared core doesn't know ends nothing), and `held`, `{storage_kid,
+    /// epoch}` of the copy it holds beside `storage_kid_not_current`; and,
+    /// asked of Astation (row 10's review M4), `unlock_id`, the request it
+    /// answers. Each is kept as it came, for the readers that judge it
+    /// (`DeniedCode::of_str`, `HeldKid::from_json`), so one of another shape
+    /// never drops the denial unread.
     #[serde(rename = "unlockDenied")]
     UnlockDenied {
         reason: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         revoked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlock_id: Option<serde_json::Value>,
     },
 
     /// Atem → Astation: a storage key sealed to Astation's encryption key,
@@ -6566,16 +6590,66 @@ mod tests {
     fn unlock_denied_parses_with_and_without_revoked() {
         let old: AstationMessage =
             serde_json::from_str(r#"{"type":"unlockDenied","data":{"reason":"no"}}"#).unwrap();
-        assert!(matches!(old, AstationMessage::UnlockDenied { ref reason, revoked: false } if reason == "no"));
+        assert!(matches!(old, AstationMessage::UnlockDenied { ref reason, revoked: false, code: None, held: None, unlock_id: None } if reason == "no"));
         let new: AstationMessage = serde_json::from_str(
             r#"{"type":"unlockDenied","data":{"reason":"no","revoked":true}}"#,
         )
         .unwrap();
         assert!(matches!(new, AstationMessage::UnlockDenied { revoked: true, .. }));
         assert_eq!(
-            serde_json::to_string(&AstationMessage::UnlockDenied { reason: "no".into(), revoked: true }).unwrap(),
+            serde_json::to_string(&AstationMessage::UnlockDenied { reason: "no".into(), revoked: true, code: None, held: None, unlock_id: None }).unwrap(),
             r#"{"type":"unlockDenied","data":{"reason":"no","revoked":true}}"#
         );
+    }
+
+    /// Unlock custody (#234; Astation's answer on #234 7777373284, item 1):
+    /// on the Astation link `unlockRequest` gains `unlock_id`, and
+    /// `unlockDenied` gains `code` and `held`. Each is absent from today's
+    /// v1 messages, which read and write as before; `held` is kept as it
+    /// came, for the core's strict reader (`HeldKid::from_json`), so a
+    /// malformed one never drops the denial unread.
+    #[test]
+    fn the_custody_fields_of_the_unlock_messages_read_and_write() {
+        let request = AstationMessage::UnlockRequest {
+            request: "r".into(),
+            signature: "g".into(),
+            unlock_id: Some("6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f".into()),
+        };
+        let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"}}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        let parsed: AstationMessage = serde_json::from_str(json).unwrap();
+        assert!(matches!(parsed, AstationMessage::UnlockRequest { unlock_id: Some(ref id), .. } if id == "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"));
+        let denied = AstationMessage::UnlockDenied {
+            reason: "not current".into(),
+            revoked: false,
+            code: Some("storage_kid_not_current".into()),
+            held: Some(serde_json::json!({"storage_kid": "4e5f6a7b", "epoch": 3})),
+            unlock_id: Some("6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f".into()),
+        };
+        let json = r#"{"type":"unlockDenied","data":{"reason":"not current","code":"storage_kid_not_current","held":{"epoch":3,"storage_kid":"4e5f6a7b"},"unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"}}"#;
+        assert_eq!(serde_json::to_string(&denied).unwrap(), json);
+        let parsed: AstationMessage = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        // A malformed `held`, an unknown code, or a code or `unlock_id` of
+        // another type is still a denial, read (and the v1 path's denial with
+        // them too).
+        let odd: AstationMessage = serde_json::from_str(
+            r#"{"type":"unlockDenied","data":{"reason":"x","revoked":true,"code":"later","held":7}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            odd,
+            AstationMessage::UnlockDenied { revoked: true, code: Some(ref code), held: Some(ref held), .. }
+                if code == "later" && *held == serde_json::json!(7)
+        ));
+        let typed: AstationMessage = serde_json::from_str(
+            r#"{"type":"unlockDenied","data":{"reason":"x","code":7,"unlock_id":[1]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            typed,
+            AstationMessage::UnlockDenied { code: Some(ref code), unlock_id: Some(_), .. } if *code == serde_json::json!(7)
+        ));
     }
 
     #[test]
@@ -6584,7 +6658,7 @@ mod tests {
         let signed = SignedWire { statement: "s".into(), signature: "g".into() };
         let messages = vec![
             (
-                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into() },
+                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: None },
                 r#"{"type":"unlockRequest","data":{"request":"r","signature":"g"}}"#,
             ),
             (
@@ -6592,7 +6666,7 @@ mod tests {
                 r#"{"type":"unlockGrant","data":{"grant":{"statement":"s","signature":"g"},"encapped_key":"e","ciphertext":"c"}}"#,
             ),
             (
-                AstationMessage::UnlockDenied { reason: "no".into(), revoked: false },
+                AstationMessage::UnlockDenied { reason: "no".into(), revoked: false, code: None, held: None, unlock_id: None },
                 r#"{"type":"unlockDenied","data":{"reason":"no"}}"#,
             ),
             (

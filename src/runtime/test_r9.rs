@@ -44,7 +44,27 @@ pub(super) fn pin_list_with(
     trust_gen: u64,
     extend: impl FnOnce(&mut TestLog),
 ) -> TestLog {
-    let mut log = TestLog::genesis(account, &r9log::secret("test-r9 astation"));
+    pin_list_by(
+        profile,
+        account,
+        host_id,
+        trust_gen,
+        &r9log::secret("test-r9 astation"),
+        extend,
+    )
+}
+
+/// `pin_list_with`, the Mac's P-256 key the secret `mac_secret` (a paired
+/// Astation's own, so it is a custodian of the host: unlock custody).
+pub(super) fn pin_list_by(
+    profile: &ProfilePaths,
+    account: &str,
+    host_id: &str,
+    trust_gen: u64,
+    mac_secret: &[u8; 32],
+    extend: impl FnOnce(&mut TestLog),
+) -> TestLog {
+    let mut log = TestLog::genesis(account, mac_secret);
     extend(&mut log);
     let seed = r9log::secret("test-r9 host");
     log.add_host(host_id, trust_gen, &seed);
