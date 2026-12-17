@@ -1214,9 +1214,9 @@ order. Storage kids are random, so they never order anything.
   with the same body reads again.
 - The Station puts no bound on a put's epoch. A bound tied to what it
   stored would pull a host back after the Station's own restore: the
-  custodians' floors would refuse the lower epoch (`stale`), the host would
-  open `.prev` and stop rotating (`via_prev`), and after W every unlock
-  would go through the stale-key confirmation. A forger who holds an image
+  custodians' floors would refuse the lower epoch (`stale`), the host
+  would be unlocked only through an older file (`.prev`), and after W
+  every unlock would go through the stale-key confirmation. A forger who holds an image
   of the host can write any epoch; the write log's alarm catches it, and
   `atem pair verify --again` starts a new generation, which orders above
   it.
@@ -1625,7 +1625,12 @@ once; the first valid grant wins.
   the denial, whatever its code (O16; Astation's item 8: kept while it
   guards something); the run keeps `revoked` only beside `owner_denied`. A
   grant that answers no request of the run is skipped; one that isn't v2,
-  or that the agent refuses, is shown and the wait goes on. No v1 rotation
+  or that the agent refuses, is shown and the wait goes on. An
+  `unlockDenied` answers the request its `unlock_id` names, when Astation
+  echoes it (asked of Astation, row 10's review M4: a late denial of an
+  earlier run's request then answers nothing); without it, the oldest
+  request still waiting on the link (one waits at a time). A retry the
+  agent can't begin is shown, and the unlock goes on. No v1 rotation
   or escrow follows the unlock: rotating to the custodians is the runtime's
   driver's (row 9). Until the r9 carrier (row 11) the link is the only
   path, so the unlock ends once the link answered every request, or they
@@ -1897,9 +1902,16 @@ unlocked: the first grant won):
   `E` of the unlock goes and the files move as the table under "Files
   across a crash" says.
 - **The refusals** are coded: the grant's own by the core's codes
-  (`malformed` … `open_failed`, which a carrier answers `refused`), the
-  host's apart (`list_unavailable`, `not_verified`, `files_unreadable`,
-  `no_file`, `keys_not_pinned`: a resend is judged afresh).
+  (`malformed` … `open_failed`, which a carrier answers `refused`;
+  `open_failed` is the HPKE open with `E`, a plaintext that isn't 32 bytes,
+  or a key whose AEAD doesn't open the sealed file), the host's apart
+  (`list_unavailable`, `not_verified`, `files_unreadable` for a sealed file
+  whose version or fields don't read or whose authenticated content
+  doesn't parse, `no_file`, `keys_not_pinned`: a resend is judged afresh).
+  A sealed file that doesn't read is passed over when the grant's kid is
+  sought, as the request's begin passes over a damaged `.next`.
+- A finished unlock leaves no single-use key of either path: custody's
+  drops the v1 flow's, and the v1 unlock drops custody's.
 - The verified signer goes back with the unlock (`signer`, its
   device-list id). No escrow field is written: the agent's `escrowed`
   means the key is held outside the host (row 8's R42).
@@ -2249,28 +2261,49 @@ owner's decisions of 2026-12-12):
   |---|---|---|---|
   | current | current | current | rotate |
   | current, `.prev` | current | current | delete `.prev` (a grant for the current kid), rotate |
-  | current, `.prev` | current | `.prev` (the retry) | no rotation until an unlock opens the current file (today's `via_prev`, src/memory/cred_agent.rs:333, :1226) |
+  | current, `.prev` | current | `.prev` (the retry) | a `.prev` custody records becomes current and the current file `.prev` (one atomic exchange, below); rotate. Any other `.prev`: no rotation until an unlock opens the current file (today's `via_prev`) |
   | current, `.next` | `.next` | `.next` | `.next` becomes current, the current file `.prev`; rotate |
   | current, `.next` | `.next` | current (the retry) | the unfinished `.next` becomes `.prev`; rotate (its key isn't held: the rotation is never finished) |
   | current, `.next`, `.prev` | `.next` | `.next` or current | as the two rows above; the older `.prev` is dropped |
-  | current, `.next`, `.prev` | `.next` | `.prev` (the retry) | `via_prev`: no rotation |
+  | current, `.next`, `.prev` | `.next` | `.prev` (the retry) | as the third row, `.next` left where it is |
   | `.next`, `.prev` (a crash inside the promotion) | `.next` | `.next` | `.next` becomes current; rotate |
-  | `.next`, `.prev` | `.next` | `.prev` (the retry) | `.prev` becomes current again (as today), `via_prev`: no rotation |
-  | `.prev` alone | `.prev` | `.prev` | becomes current again, `via_prev`: no rotation |
+  | `.next`, `.prev` | `.next` | `.prev` (the retry) | `.prev` becomes current again (as today), no `via_prev`; rotate once the next unlock has opened the current file, when `.next` is one custody didn't record (its begin refuses `next_in_the_way` until then) |
+  | `.prev` alone | `.prev` | `.prev` | becomes current again (as today), no `via_prev`; rotate |
   | none | — | — | the reset |
 
-  Built in the cred agent (plan row 10, `custody_grant.rs`), with two
-  readings of Atem's (no wire change). First, a `.prev` custody records
-  (its kid in the custody state or its floor) that the retry opens becomes
-  current, and the current file `.prev`, never `via_prev` (plan-fixes row
-  10, on row 8's review I5): a custodian just released its key, and
-  `via_prev` would block custody for good. Second, `via_prev` applies only
-  to a `.prev` custody doesn't record while a newer file (current or
-  `.next`) is kept beside it, which may hold keys it lacks. A lone `.prev`
-  has nothing newer: it is simply current again, as today's unlock does
-  (the table's `via_prev` there would cost only one more unlock). A
-  `.prev` replaced in the swap is held while the opened one moves over it,
-  then written back: a crash between the two loses only that older file.
+  The table is amended as built in the cred agent (plan row 10,
+  `custody_grant.rs`, and its review), with Atem's readings (no wire
+  change):
+  - A `.prev` custody records (its kid in the custody state or its floor;
+    records that don't read record nothing here) that the retry opens
+    beside the current file becomes current, and the current file `.prev`,
+    never `via_prev` (plan-fixes row 10, on row 8's review I5): a custodian
+    just released its key, and `via_prev` would block custody for good.
+  - `via_prev` applies only to a `.prev` custody doesn't record that the
+    retry opens beside the current file, which may hold keys it lacks.
+    Opened with no current file, `.prev` is simply current again, as
+    today's unlock makes it: the opened file is the current one then, and
+    the agent seals into it (so a `K` installs).
+  - **The swap** is one atomic exchange of the two names where the
+    filesystem can (Linux `renameat2` with `RENAME_EXCHANGE`, macOS
+    `renamex_np` with `RENAME_SWAP`), then a directory sync. Elsewhere it
+    takes three steps: the current file's exact bytes written to
+    `device_keys.sealed.swap` and synced, `.prev` renamed over the current
+    file, `.swap` renamed to `.prev`. A crash or a failure at any step loses
+    no file: at the agent's start, and before each unlock request, a `.swap`
+    with no `.prev` becomes `.prev` (the swap was past its second step) and
+    one beside a `.prev` is removed (a copy of a current file that never
+    moved). A grant resent after a failure past the second step finishes
+    that swap, the replaced file kept as `.prev`.
+  - **What the swap costs.** The replaced current file may be older or newer
+    than the opened one (newer when a restored Station kept the custodians'
+    copies of an earlier rotation). It is kept as `.prev` until the
+    rotation that follows completes, which seals `.next` from the opened
+    file's account keys: a `K` only the replaced file carried is asked for
+    again (`keyRequest`), and a retired `K` only it carried goes with it at
+    that completion. Astation and the account's other devices still hold
+    such a key; the host's pulls of fields under it wait until it is
+    granted again or the migration that retired it completes.
 - **Removal or demotion.** The Station deletes the manager's copy. The
   host refuses its grants at once and leaves it out of the next rotation,
   which an unlocked host starts at once. A locked host's file stays under a
