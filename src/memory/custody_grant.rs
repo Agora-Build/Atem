@@ -72,8 +72,15 @@
 //! the current file, `.swap` renamed to `.prev`. A crash or a failure at
 //! any step loses no file: [`recover_swap`] (at the agent's start, and
 //! before each unlock request) renames a `.swap` with no `.prev` to `.prev`
-//! (the swap was past its second step) and removes one beside a `.prev` (a
-//! copy of the current file, which was never moved). Either way the file it
+//! (the swap was past its second step), removes one beside a `.prev` only
+//! when its bytes are the current file's (a copy the first step wrote), and
+//! sets any other aside (`.swap.kept-<ms>`), never deleting a key file not
+//! proven a copy; the agent's start settles `.swap`'s stale temps the same
+//! way. A grant of the same unlock resent after the names moved (a failure
+//! past the second step, or the exchange's directory sync) finds its file
+//! current and keeps the replaced one as `.prev`: the unlock remembers the
+//! kid it swapped in (after the agent's restart, the next unlock's grant
+//! for the current kid drops `.prev` as any such grant does). The file it
 //! replaces, older or newer than the opened one, is kept as `.prev`; the
 //! rotation that follows seals from the opened file's account keys, so a
 //! `K` only the replaced file carried is asked for again, and a retired `K`
@@ -138,12 +145,18 @@ struct Pending {
 #[derive(Default)]
 pub struct Unlocking {
     requests: Vec<Pending>,
+    /// The kid a swap of this unlock made current, once the names moved
+    /// (the exchange, or the three-name swap's second step), though the call
+    /// then failed: a resend of that grant finds its file current and keeps
+    /// the replaced one as `.prev`, as the swap does (re-review R1).
+    swapped: Option<String>,
 }
 
 impl Unlocking {
-    /// Drops every `E`.
+    /// Drops every `E` (and what a swap of this unlock left).
     pub fn clear(&mut self) {
         self.requests.clear();
+        self.swapped = None;
     }
 
     /// How many requests are in flight (tests).
@@ -525,26 +538,33 @@ pub fn finish(
             ),
         },
     )?;
-    let read = account_of(paths, &pending.device_id)?;
+    let device_id = pending.device_id.clone();
+    let read = account_of(paths, &device_id)?;
     custody::check_pins(
         &read.pins,
         &custody::Keys {
             device: &keys,
             accounts: &accounts,
-            device_id: &pending.device_id,
+            device_id: &device_id,
             storage_kid: &kid,
             storage_key: &key,
             via_prev: false,
         },
     )?;
-    let via_prev = if which == Which::Current && recovered == Recovered::Finished {
-        // The swap that grant began is done: the file it opened is current,
+    let finished_swap =
+        recovered == Recovered::Finished || unlocking.swapped.as_deref() == Some(kid.as_str());
+    let via_prev = if which == Which::Current && finished_swap {
+        // A swap this unlock began is done: the file it opened is current,
         // the one it replaced `.prev`, kept as the swap keeps it.
         false
     } else {
-        move_files(paths, which, &kid)?
+        let mut moved = false;
+        let result = move_files(paths, which, &kid, &mut moved);
+        if moved {
+            unlocking.swapped = Some(kid.clone());
+        }
+        result?
     };
-    let device_id = pending.device_id.clone();
     // Done: every E of this unlock goes.
     unlocking.clear();
     Ok(Opened {
@@ -566,7 +586,7 @@ pub fn finish(
 /// current file (`via_prev`). Each step is a rename (or a removal) with its
 /// directory synced, or the swap; a step that fails leaves the unlock in
 /// flight, and the next grant finds the file where it is then.
-fn move_files(paths: &CredPaths, which: Which, kid: &str) -> Result<bool> {
+fn move_files(paths: &CredPaths, which: Which, kid: &str, moved: &mut bool) -> Result<bool> {
     let (current, next, prev) = (
         &paths.device_keys_sealed,
         &paths.device_keys_next,
@@ -605,7 +625,7 @@ fn move_files(paths: &CredPaths, which: Which, kid: &str) -> Result<bool> {
             // A custodian released the key of a .prev custody records: it
             // becomes current, the current file .prev (plan-fixes row 10,
             // I5), the two names exchanged.
-            swap_files(paths)?;
+            swap_files(paths, moved)?;
             Ok(false)
         }
     }
@@ -623,8 +643,9 @@ pub(crate) enum Swapped {
 /// Exchanges `device_keys.sealed` and `device_keys.sealed.prev` (module
 /// docs, "The swap"): atomically where the filesystem can, else through
 /// `.swap` in three steps that [`recover_swap`] finishes or undoes; the
-/// directory synced after.
-pub(crate) fn swap_files(paths: &CredPaths) -> Result<Swapped> {
+/// directory synced after. `moved` is set once the names moved (the
+/// exchange, or the second step), whatever follows.
+pub(crate) fn swap_files(paths: &CredPaths, moved: &mut bool) -> Result<Swapped> {
     let (current, prev, swap) = (
         &paths.device_keys_sealed,
         &paths.device_keys_prev,
@@ -632,6 +653,7 @@ pub(crate) fn swap_files(paths: &CredPaths) -> Result<Swapped> {
     );
     match exchange(prev, current) {
         Ok(()) => {
+            *moved = true;
             sync_dir(current)?;
             return Ok(Swapped::Exchanged);
         }
@@ -644,6 +666,7 @@ pub(crate) fn swap_files(paths: &CredPaths) -> Result<Swapped> {
     // 2. .prev over the current file (the opened file is current now; the
     //    replaced one lives at .swap).
     custody::move_file(prev, current)?;
+    *moved = true;
     swap_step("swap_after_move")?;
     // 3. .swap to .prev.
     custody::move_file(swap, prev)?;
@@ -651,22 +674,31 @@ pub(crate) fn swap_files(paths: &CredPaths) -> Result<Swapped> {
 }
 
 /// What [`recover_swap`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovered {
     /// No swap was cut short.
     Nothing,
     /// One past its second step, finished: the opened file is current, the
     /// replaced one `.prev`.
     Finished,
-    /// One before its second step, undone: the files are as they were.
+    /// One before its second step, undone: `.swap` was the current file's
+    /// exact bytes, a copy, and is gone; the files are as they were.
     Undone,
+    /// A `.swap` beside a `.prev` that isn't a copy of the current file (no
+    /// swap step leaves one; another flow moved the files since): set aside
+    /// at this path, never deleted.
+    Kept(std::path::PathBuf),
 }
 
 /// A swap through `.swap` a crash or a failure cut short, finished or
-/// undone (module docs, "The swap"): a `.swap` with no `.prev` is the
-/// replaced current file, past the swap's second step, and becomes `.prev`;
-/// one beside a `.prev` is a copy of the current file, which never moved,
-/// and goes.
+/// undone (module docs, "The swap"); never a key file deleted that isn't
+/// proven a copy (re-review R2):
+/// - a `.swap` with no `.prev` is the replaced current file, past the
+///   swap's second step: it becomes `.prev` (a rename to a free name);
+/// - one beside a `.prev` whose bytes are the current file's, a copy step
+///   one wrote, goes;
+/// - any other is set aside as `device_keys.sealed.swap.kept-<ms>` (a name
+///   never overwritten), with a log line.
 pub fn recover_swap(paths: &CredPaths) -> Result<Recovered> {
     let (prev, swap) = (&paths.device_keys_prev, &paths.device_keys_swap);
     if swap.symlink_metadata().is_err() {
@@ -674,10 +706,77 @@ pub fn recover_swap(paths: &CredPaths) -> Result<Recovered> {
     }
     if prev.symlink_metadata().is_err() {
         custody::move_file(swap, prev)?;
-        Ok(Recovered::Finished)
-    } else {
-        custody::remove_synced(swap)?;
-        Ok(Recovered::Undone)
+        return Ok(Recovered::Finished);
+    }
+    settle_copy(paths, swap)
+}
+
+/// `candidate` (`.swap`, or a temp of it) removed when its bytes are the
+/// current file's, else set aside under a fresh `.swap.kept-<ms>` name.
+fn settle_copy(paths: &CredPaths, candidate: &std::path::Path) -> Result<Recovered> {
+    let copy = std::fs::read(&paths.device_keys_sealed)
+        .ok()
+        .is_some_and(|current| std::fs::read(candidate).ok().as_deref() == Some(&current[..]));
+    if copy {
+        custody::remove_synced(candidate)?;
+        return Ok(Recovered::Undone);
+    }
+    let kept = keep_aside(paths, candidate)?;
+    eprintln!(
+        "cred agent: {} isn't a copy of device_keys.sealed; set aside as {}",
+        candidate.display(),
+        kept.display()
+    );
+    Ok(Recovered::Kept(kept))
+}
+
+/// Moves `candidate` to a `device_keys.sealed.swap.kept-<ms>[-<n>]` name no
+/// file has (a hard link, which never replaces, then the old name removed;
+/// where links aren't made, a rename to a name found free), synced.
+fn keep_aside(paths: &CredPaths, candidate: &std::path::Path) -> Result<std::path::PathBuf> {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let base = paths
+        .device_keys_swap
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    for n in 0..1000 {
+        let kept = std::path::PathBuf::from(if n == 0 {
+            format!("{base}.kept-{ms}")
+        } else {
+            format!("{base}.kept-{ms}-{n}")
+        });
+        match std::fs::hard_link(candidate, &kept) {
+            Ok(()) => {
+                custody::remove_synced(candidate)?;
+                return Ok(kept);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) if kept.symlink_metadata().is_err() => {
+                custody::move_file(candidate, &kept)?;
+                return Ok(kept);
+            }
+            Err(_) => continue,
+        }
+    }
+    anyhow::bail!("no free name to set {} aside", candidate.display())
+}
+
+/// The temps a crash left inside the swap's first step (`write_private` of
+/// `.swap`), as the agent's start sweeps every key file's (they hold a
+/// sealed file's bytes): each removed when it is a copy of the current
+/// file, else set aside as [`recover_swap`] sets a `.swap` aside. Best
+/// effort, logged.
+pub fn sweep_swap_temps(paths: &CredPaths) {
+    for temp in crate::memory::crypto::stale_temps(&paths.device_keys_swap) {
+        if let Err(error) = settle_copy(paths, &temp) {
+            eprintln!(
+                "cred agent: {} couldn't be settled: {error:#}",
+                temp.display()
+            );
+        }
     }
 }
 

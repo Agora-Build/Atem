@@ -2291,10 +2291,16 @@ owner's decisions of 2026-12-12):
     `device_keys.sealed.swap` and synced, `.prev` renamed over the current
     file, `.swap` renamed to `.prev`. A crash or a failure at any step loses
     no file: at the agent's start, and before each unlock request, a `.swap`
-    with no `.prev` becomes `.prev` (the swap was past its second step) and
-    one beside a `.prev` is removed (a copy of a current file that never
-    moved). A grant resent after a failure past the second step finishes
-    that swap, the replaced file kept as `.prev`.
+    with no `.prev` becomes `.prev` (the swap was past its second step); one
+    beside a `.prev` is removed only when its bytes are the current file's
+    (the copy the first step wrote), and any other is set aside as
+    `device_keys.sealed.swap.kept-<ms>`, never deleted; the agent's start
+    settles `.swap`'s stale temps the same way. A grant of the same unlock
+    resent after the names moved (a failure past the second step, or the
+    exchange's directory sync) finds its file current and keeps the
+    replaced one as `.prev`: the unlock remembers the kid it swapped in.
+    After the agent's restart that memory is gone, and the next unlock's
+    grant for the current kid drops `.prev`, as any such grant does.
   - **What the swap costs.** The replaced current file may be older or newer
     than the opened one (newer when a restored Station kept the custodians'
     copies of an earlier rotation). It is kept as `.prev` until the

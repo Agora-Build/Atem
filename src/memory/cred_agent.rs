@@ -625,12 +625,19 @@ impl CredAgent {
         // An unlock's swap of the current file and .prev that a crash cut
         // short is finished or undone first (custody_grant.rs): no file is
         // lost, and nothing reads the key files before it.
+        // Its temps too, the same way: never a key file deleted that isn't
+        // proven a copy.
+        custody_grant::sweep_swap_temps(&agent.paths);
         match custody_grant::recover_swap(&agent.paths) {
             Ok(custody_grant::Recovered::Nothing) => {}
-            Ok(recovered) => eprintln!(
-                "cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: {}",
-                if recovered == custody_grant::Recovered::Finished { "finished" } else { "undone" }
-            ),
+            Ok(custody_grant::Recovered::Finished) => {
+                eprintln!("cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: finished")
+            }
+            Ok(custody_grant::Recovered::Undone) => {
+                eprintln!("cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: undone")
+            }
+            // Logged where it was set aside.
+            Ok(custody_grant::Recovered::Kept(_)) => {}
             Err(error) => eprintln!("cred agent: an unlock's swap couldn't be recovered: {error:#}"),
         }
         // A custody completion decided before a crash is finished first: its

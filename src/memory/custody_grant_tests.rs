@@ -1125,7 +1125,9 @@ fn the_swap_trades_the_two_files_byte_for_byte() {
     std::fs::create_dir_all(&paths.dir).unwrap();
     std::fs::write(&paths.device_keys_sealed, b"current").unwrap();
     std::fs::write(&paths.device_keys_prev, b"prev").unwrap();
-    let swapped = custody_grant::swap_files(&paths).unwrap();
+    let mut moved = false;
+    let swapped = custody_grant::swap_files(&paths, &mut moved).unwrap();
+    assert!(moved);
     eprintln!("this filesystem's swap: {swapped:?}");
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert_eq!(swapped, custody_grant::Swapped::Exchanged);
@@ -1210,4 +1212,122 @@ fn a_failed_swap_loses_no_file_and_its_resend_finishes_it() {
     assert_eq!(host.files(), (Some(first2), None, Some(second2)));
     assert_whole(&host, None);
     let _ = (first, second);
+}
+
+// ------------------------------------------------- the re-review (R1, R2, N1)
+
+/// Re-review R1 (probe P8): a failure past the swap's move, then another
+/// grant of the unlock (refused) whose recovery finishes the swap, then the
+/// resend of the grant that began it: the opened file is current and the
+/// replaced one is kept as `.prev`, as the swap keeps it (the unlock
+/// remembers the kid it swapped in), never deleted as a current grant's
+/// `.prev`.
+#[test]
+fn a_resend_after_the_files_moved_keeps_the_replaced_file() {
+    let (host, first, second, request, grant) = restored_station();
+    let [current, _, prev, _] = bytes(&host);
+    {
+        let _three = custody_grant::without_exchange();
+        let _stop = custody_grant::stop_swap_at("swap_after_move");
+        assert!(finish(&host, &request, &grant).is_err());
+    }
+    // Another finish first: a grant that doesn't read (refused), whose
+    // recovery finishes the swap.
+    let garbage = UnlockGrantWire {
+        grant: SignedWire {
+            statement: base64(b"not a grant"),
+            signature: base64(&[1; 64]),
+        },
+        ..grant.clone()
+    };
+    assert_eq!(code(finish(&host, &request, &garbage)), "malformed");
+    assert_eq!(bytes(&host), [prev.clone(), None, current.clone(), None]);
+    // The resend: the replaced (newer) file stays .prev.
+    assert_eq!(
+        finish(&host, &request, &grant).unwrap(),
+        unlocked(&first, "dev-mac", "current", false)
+    );
+    assert_eq!(bytes(&host), [prev, None, current, None]);
+    assert_eq!(host.files(), (Some(first), None, Some(second)));
+}
+
+/// Re-review R2 (probes P9, P9b): a `.swap` beside a `.prev` is removed
+/// only when its bytes are the current file's (a copy the swap's first
+/// step wrote); any other (another file, or with no current file to prove
+/// it a copy) is set aside as `.swap.kept-<ms>`, never deleted, at the
+/// agent's start and before an unlock request alike.
+#[test]
+fn a_swap_file_that_isnt_a_proven_copy_is_set_aside() {
+    let kept = |host: &Host| -> Vec<Vec<u8>> {
+        let mut found: Vec<_> = std::fs::read_dir(&host.cred.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("device_keys.sealed.swap.kept-")
+            })
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        found.sort();
+        found
+    };
+    // Another file at .swap, beside .prev and the current file.
+    let mut host = locked_host();
+    file(&host, &host.cred.device_keys_prev, "4e5f6a7b", &[0x44; 32]);
+    file(&host, &host.cred.device_keys_swap, "5c6d7e8f", &[0x55; 32]);
+    let other = std::fs::read(&host.cred.device_keys_swap).unwrap();
+    let [current, _, prev, _] = bytes(&host);
+    host.restart();
+    assert_eq!(bytes(&host), [current, None, prev, None]);
+    assert_eq!(kept(&host), [other]);
+
+    // No current file: the current file's bytes at .swap can't be proven
+    // a copy (there is nothing to compare): set aside, by the next unlock
+    // request.
+    let host = locked_host();
+    file(&host, &host.cred.device_keys_prev, "4e5f6a7b", &[0x44; 32]);
+    std::fs::rename(&host.cred.device_keys_sealed, &host.cred.device_keys_swap).unwrap();
+    let was_current = std::fs::read(&host.cred.device_keys_swap).unwrap();
+    let (challenge, _, _) = ask(&host);
+    assert_eq!(challenge.storage_kid, "4e5f6a7b");
+    assert!(!host.cred.device_keys_swap.exists());
+    assert_eq!(kept(&host), [was_current]);
+
+    // A copy of the current file: it goes.
+    let mut host = locked_host();
+    file(&host, &host.cred.device_keys_prev, "4e5f6a7b", &[0x44; 32]);
+    std::fs::copy(&host.cred.device_keys_sealed, &host.cred.device_keys_swap).unwrap();
+    host.restart();
+    assert!(!host.cred.device_keys_swap.exists());
+    assert!(kept(&host).is_empty());
+}
+
+/// Re-review N1: the agent's start settles the temps a crash left inside
+/// the swap's first step by the same rule: a copy of the current file goes,
+/// anything else is set aside.
+#[test]
+fn the_swaps_stale_temps_are_settled_at_the_start() {
+    let mut host = locked_host();
+    let temp = |n: u32| {
+        host.cred
+            .dir
+            .join(format!(".device_keys.sealed.swap.0.{n}.0badf00d.tmp"))
+    };
+    let (copy, partial) = (temp(1), temp(2));
+    std::fs::copy(&host.cred.device_keys_sealed, &copy).unwrap();
+    std::fs::write(&partial, b"{\"version\":1,\"dev").unwrap();
+    host.restart();
+    assert!(!copy.exists() && !partial.exists());
+    let kept: Vec<_> = std::fs::read_dir(&host.cred.dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("device_keys.sealed.swap.kept-")
+        })
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect();
+    assert_eq!(kept, [b"{\"version\":1,\"dev".to_vec()]);
 }
