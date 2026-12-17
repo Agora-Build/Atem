@@ -206,6 +206,22 @@ impl TestLog {
         self.append(MAC, Action::Add { member })
     }
 
+    /// A native device with these roles whose auth key is Ed25519: a
+    /// manager with it is no unlock custodian (custody needs P-256).
+    pub fn add_native_ed25519(&mut self, device: &str, roles: &[&str]) -> Value {
+        let seed = secret(&format!("{device} auth"));
+        self.keys.insert_ed25519(auth(device), &seed);
+        let member = Member {
+            device_id: device.into(),
+            auth_key: PublicKey::new(Alg::Ed25519, &ed_pub(&seed)).unwrap(),
+            kind: MemberKind::Native {
+                enc_key: enc_key(&mut self.keys, device),
+                roles: roles.iter().map(|r| Role::parse(r).unwrap()).collect(),
+            },
+        };
+        self.append(MAC, Action::Add { member })
+    }
+
     /// A scoped service (Ed25519 software key).
     pub fn add_service(
         &mut self,
@@ -384,8 +400,13 @@ impl TestLog {
     }
 
     pub fn set_native_roles(&mut self, device: &str, roles: &[&str]) -> Value {
+        self.set_native_roles_by(MAC, device, roles)
+    }
+
+    /// [`TestLog::set_native_roles`], signed by the manager `signer`.
+    pub fn set_native_roles_by(&mut self, signer: &str, device: &str, roles: &[&str]) -> Value {
         self.append(
-            MAC,
+            signer,
             Action::SetRoles {
                 device_id: device.into(),
                 change: RolesChange::Native(

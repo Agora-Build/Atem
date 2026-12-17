@@ -1,26 +1,42 @@
-//! Unlock custody's unlock on the Astation link (e2e-encryption.md "Unlock
-//! custody (#234)", "Unlock requests: the carrier", "`atem cred unlock`";
-//! agreed with Astation, #120 7727695614, and its answers on #234
-//! 7777373284; plan row 10): the runtime's side of `atem cred unlock` when
-//! its custody gate is on. The paired Astation, a custodian at the host's
-//! committed head, is sent `unlockRequest` with `unlock_id` and answers
-//! `atem-unlock-grant-v2`, or `unlockDenied` with its `code` (and `held`).
-//! The r9 carrier to every other custodian (hints, `unlock_get`,
-//! `unlock_answer`) is plan row 11's; it joins the same [`UnlockRun`].
+//! Unlock custody's `atem cred unlock` (e2e-encryption.md "Unlock custody
+//! (#234)", "Unlock requests: the carrier", "`atem cred unlock`"; agreed
+//! with Astation, #120 7727695614, and its answers on #234 7777373284;
+//! plan rows 10 and 11): the runtime's side of the command when its custody
+//! gate is on. One unlock asks every custodian at the host's committed head
+//! at once, over two paths that share one run (`runtime::custody::unlock`,
+//! [`Unlocks`]):
+//! - **the hints** (row 11): the runtime's bridge signs an
+//!   `unlock_requested` hint to each custodian and answers its
+//!   `unlock_get` and `unlock_answer` over r9 (`runtime::custody::carrier`);
+//! - **the Astation link** (row 10), when the paired Astation is a
+//!   custodian and its link is authenticated (now, or once it comes while
+//!   the unlock is open): `unlockRequest` with `unlock_id`, answered
+//!   `atem-unlock-grant-v2` or `unlockDenied` with its `code` (and `held`).
 //!
-//! What ends the unlock is the shared core's [`UnlockRun`]: only a grant
-//! the cred agent accepted (it opened `E` and its key opened the sealed
-//! file: `custody_grant`, row 3's review M5), the owner's denial
-//! (`owner_denied`) or expiry. A custodian's automatic refusals are recorded
-//! and shown as they come, and the unlock stays open; a `denied.code` the
-//! core doesn't know is no answer at all. A `storage_kid_not_current` whose
-//! `held` kid a file of the host carries is asked again once, as a new
-//! unlock beside the first (plan ruling O10, Astation's item 3: a fresh
-//! `unlock_id`, `E` and request). A grant that doesn't answer a request of
-//! the run (stale or replayed) is skipped; one the agent refuses is shown
-//! and the wait goes on, as today's unlock skips a grant that doesn't
-//! verify. With the link the only path (until row 11), the unlock ends once
-//! every request sent on it was answered, or expired.
+//! What ends the unlock is the shared core's `UnlockRun`: only a grant the
+//! cred agent accepted (it opened `E` and its key opened the sealed file:
+//! `custody_grant`, row 3's review M5), the owner's denial (`owner_denied`)
+//! or expiry. The first grant that verifies and opens the file wins (the
+//! agent unlocks once; a later grant finds it `already_unlocked`). A
+//! custodian's automatic refusals are recorded and shown as they come,
+//! from either path, and the unlock stays open; a `denied.code` the core
+//! doesn't know is no answer at all. The command waits until the unlock
+//! ends: it no longer stops when the link has nothing waiting (row 10's
+//! stand-in), it works with no Astation link at all, and when the paired
+//! Astation isn't a custodian (the hints alone). A
+//! `storage_kid_not_current` whose `held` kid a file of the host carries is
+//! asked again once, as a new unlock beside the first (plan ruling O10,
+//! Astation's item 3: a fresh `unlock_id`, `E`, request and hints; on the
+//! link too when it is up). A grant on the link that doesn't answer a
+//! request of the run (stale or replayed) is skipped; one the agent
+//! refuses is shown and the wait goes on.
+//!
+//! **How it ends** (O25): with the unlock's end. Expired, it names the
+//! refusals recorded; with none, it says whether any custodian was reached
+//! (a hint the relay acknowledged, or the link), and with no link and no
+//! hint delivered within 300 s, says so. With no custodian at the committed
+//! head (or no list) it stops at once with the reset steps ("No custodian
+//! left").
 //!
 //! **`revoked`** on the link: today's recording stays (plan ruling O16, and
 //! Astation's item 8: "If the Mac-link record still guards something now
@@ -30,16 +46,19 @@
 //! row 3's review R25), whatever its code: the run itself keeps `revoked`
 //! only beside `owner_denied`. `atem status` shows it, and `atem pair
 //! verify` refuses; `atem unpair` then `atem pair` set the host up again.
+//! An r9 custodian's "Deny and revoke" (`owner_denied` with `revoked`) is
+//! named in the command's error only: Astation commits `remove_host` right
+//! after it, and that entry is the revocation (Astation's item 8; Atem's
+//! reading of plan ruling O16, which asked for a recorded hint: the device
+//! list's entry records it).
 use anyhow::{Result, anyhow, bail};
 use atem_client::custody::custodians;
-use atem_client::custody::unlock::{
-    Answer, DeniedCode, Ended, HeldKid, Step, UnlockGrantV2, UnlockRun, request_hash,
-};
-use atem_client::encoding::Hash32;
+use atem_client::custody::unlock::{Answer, DeniedCode, HeldKid, Step, UnlockGrantV2};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
 
 use crate::memory::cred_agent::{CredAgentApi, RESET, blocking, build_unlock_request};
 use crate::memory::cred_keys::Coded;
@@ -52,26 +71,35 @@ use crate::memory::unlock::{
     AstationLink, apply_encryption_message, boot_id, denial_revokes, now_secs, shown,
 };
 use crate::paths::CredPaths;
+use crate::runtime::custody::unlock::{Event, Outcome, Request, RunId, Unlocks};
 use crate::runtime::protocol::PrintLevel;
 use crate::session_protocol::membership::committed_head;
 use crate::websocket_client::AstationMessage;
 
-/// What an unlock through the link gave.
+/// What an unlock gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Granted {
     pub storage_kid: String,
-    /// The custodian whose grant the agent accepted (its device-list id, as
-    /// the core verified it); none when the keys were unlocked otherwise
-    /// meanwhile.
+    /// The custodian whose grant the agent accepted (its device-list id);
+    /// none when the keys were unlocked otherwise meanwhile.
     pub signer: Option<String>,
 }
 
-/// The paired Astation `astation_id` as a custodian of this host: its
-/// device-list id, the custodian at the committed head whose `auth_key` is
-/// the key this device pinned for it (`astation_sign_pub`, "the Mac's
-/// device-list `auth_key`"). Refused, saying why, when there is no list, no
-/// custodian at all (the reset), or the paired Astation isn't one.
-pub(crate) fn link_custodian(paths: &CredPaths, astation_id: &str) -> Result<String> {
+/// The custodians at the host's committed head, by device id, and the
+/// paired Astation's own id there when it is one of them (its pinned
+/// `astation_sign_pub` a custodian's `auth_key`, "the Mac's device-list
+/// `auth_key`"): the link path's custodian.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Custodians {
+    pub all: Vec<String>,
+    pub link: Option<String>,
+}
+
+/// [`Custodians`] of the host whose cred files are `paths`, its pairing
+/// with `paired` (none: no link path). Refused, with the reset steps, when
+/// there is no list or no custodian at its head (the design's "No
+/// custodian left").
+pub(crate) fn custodians_of(paths: &CredPaths, paired: Option<&str>) -> Result<Custodians> {
     let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
     let (list, _) = committed_head(&pairing).map_err(|refused| {
         anyhow!(
@@ -86,32 +114,49 @@ pub(crate) fn link_custodian(paths: &CredPaths, astation_id: &str) -> Result<Str
             list.head().seq
         );
     }
-    let key = TrustStore::load_from(&paths.trust)?
-        .verified(astation_id)
-        .and_then(|pins| STANDARD.decode(&pins.astation_sign_pub).ok());
-    match at_head
+    let key = match paired {
+        Some(astation_id) => TrustStore::load_from(&paths.trust)?
+            .verified(astation_id)
+            .and_then(|pins| STANDARD.decode(&pins.astation_sign_pub).ok()),
+        None => None,
+    };
+    let link = at_head
         .iter()
         .find(|c| key.as_deref() == Some(c.auth_key.as_bytes()))
-    {
-        Some(custodian) => Ok(custodian.device_id.clone()),
-        None => bail!(
-            "Astation {astation_id} isn't a custodian at this host's committed device list (seq {}), so it can't unlock this host; its custodians are {}",
-            list.head().seq,
-            at_head
-                .iter()
-                .map(|c| c.device_id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        .map(|c| c.device_id.clone());
+    Ok(Custodians {
+        all: at_head.into_iter().map(|c| c.device_id).collect(),
+        link,
+    })
+}
+
+/// The link path: the paired Astation `astation_id`, a custodian there as
+/// `device`, and its link when it is up.
+pub(crate) enum LinkSlot<'a, L> {
+    /// No link path (the paired Astation isn't a custodian), or its link
+    /// went away.
+    None,
+    /// Asked for; the future gives it once up (none: it won't come).
+    Waiting(Pin<Box<dyn Future<Output = Option<L>> + Send + 'a>>),
+    Up(L),
+}
+
+/// The paired Astation as the link path's custodian.
+pub(crate) struct LinkPath<'a, L> {
+    pub astation_id: String,
+    pub device: String,
+    pub slot: LinkSlot<'a, L>,
+}
+
+impl<L> LinkPath<'_, L> {
+    fn who(&self) -> String {
+        format!("Astation {} ({})", self.astation_id, self.device)
     }
 }
 
-/// One request of the run sent on the link.
+/// A request of the run sent on the link.
 struct Sent {
     unlock_id: String,
-    request: SignedWire,
-    request_hash: Hash32,
-    deadline: Instant,
     /// Answered on the link (a denial), or expired: nothing more comes for
     /// it there.
     done: bool,
@@ -121,13 +166,14 @@ struct Sent {
 /// file, or the retry's `kid`), signed by the unlock-auth key, with a fresh
 /// `unlock_id`. Gives the kids the host's files carry too.
 async fn ask(
+    unlocks: &Unlocks,
     agent: &Arc<dyn CredAgentApi>,
     paths: &CredPaths,
     retry_kid: Option<&str>,
-    wait: Duration,
-) -> Result<(Sent, String, Vec<String>)> {
+    ttl: Duration,
+) -> Result<(Request, SignedWire, Vec<String>)> {
     let (agent, paths, retry_kid) = (agent.clone(), paths.clone(), retry_kid.map(str::to_string));
-    let (request, kid, kids) = blocking(move || {
+    let (wire, kid, kids) = blocking(move || {
         let (challenge, kids) = agent.custody_unlock_begin(retry_kid.as_deref())?;
         let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)?
             .ok_or_else(|| anyhow!("unlock_auth_key is missing. {RESET}"))?;
@@ -135,25 +181,26 @@ async fn ask(
         Ok((request, challenge.storage_kid, kids))
     })
     .await?;
-    let statement = STANDARD.decode(&request.statement)?;
-    Ok((
-        Sent {
-            unlock_id: uuid::Uuid::new_v4().to_string(),
-            request_hash: request_hash(&statement),
-            request,
-            deadline: Instant::now() + wait,
-            done: false,
-        },
+    let statement = STANDARD.decode(&wire.statement)?;
+    let signature: [u8; 64] = STANDARD
+        .decode(&wire.signature)?
+        .try_into()
+        .map_err(|_| anyhow!("the unlock request's signature isn't 64 bytes"))?;
+    let request = unlocks.request(
+        uuid::Uuid::new_v4().to_string(),
+        statement,
+        signature,
         kid,
-        kids,
-    ))
+        ttl.as_millis() as u64,
+    );
+    Ok((request, wire, kids))
 }
 
-async fn send<L: AstationLink>(link: &mut L, sent: &Sent) -> Result<()> {
+async fn send<L: AstationLink>(link: &mut L, unlock_id: &str, wire: &SignedWire) -> Result<()> {
     link.send(AstationMessage::UnlockRequest {
-        request: sent.request.statement.clone(),
-        signature: sent.request.signature.clone(),
-        unlock_id: Some(sent.unlock_id.clone()),
+        request: wire.statement.clone(),
+        signature: wire.signature.clone(),
+        unlock_id: Some(unlock_id.to_string()),
     })
     .await
 }
@@ -171,270 +218,575 @@ fn refusal_text(code: DeniedCode) -> &'static str {
     }
 }
 
-/// `atem cred unlock` on the link to the paired Astation `astation_id` (a
-/// custodian), each request waiting `wait` (300 s): module docs.
-pub(crate) async fn unlock_via_link<L: AstationLink>(
-    link: &mut L,
+/// Cancels the run if the command ends before it (its CLI went away, an
+/// error): its unlocks are resolved, later answers `ended`.
+struct RunGuard<'a> {
+    unlocks: &'a Unlocks,
+    run: RunId,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.unlocks.cancel(self.run);
+    }
+}
+
+/// What woke the wait.
+enum Wake<L> {
+    Link(Option<L>),
+    Message(Option<AstationMessage>),
+    Changed,
+    Tick,
+}
+
+/// How often the wait looks at expiry itself (the bridge's pass does too).
+const POLL: Duration = Duration::from_millis(250);
+
+/// One unlock (the module docs): its first request, the shared run, both
+/// paths until it ends. `say` shows a line to the user; `ttl` is each
+/// request's life (300 s). Gives the grant, or the reason the keys stay
+/// locked.
+pub(crate) async fn unlock<L: AstationLink>(
+    unlocks: &Unlocks,
     agent: &Arc<dyn CredAgentApi>,
     paths: &CredPaths,
-    astation_id: &str,
-    wait: Duration,
+    link: &mut Option<LinkPath<'_, L>>,
+    say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
+    ttl: Duration,
 ) -> Result<Granted> {
-    let device = {
-        let (paths, astation_id) = (paths.clone(), astation_id.to_string());
-        blocking(move || link_custodian(&paths, &astation_id)).await?
-    };
-    let who = format!("Astation {astation_id} ({device})");
-    let (first, kid, mut file_kids) = ask(agent, paths, None, wait).await?;
-    let mut run = UnlockRun::new(&first.unlock_id, &kid);
-    send(link, &first).await?;
-    let mut sent = vec![first];
-    let mut denial = String::new();
+    let (first, first_wire, mut file_kids) = ask(unlocks, agent, paths, None, ttl).await?;
+    let first_id = first.unlock_id.clone();
+    let run = unlocks.start(agent.clone(), first);
+    let _guard = RunGuard { unlocks, run };
+    let mut version = unlocks.subscribe();
+    // Every request of the run, its wire as the link sends it.
+    let mut wires: Vec<(String, SignedWire)> = vec![(first_id, first_wire)];
+    let mut sent: Vec<Sent> = Vec::new();
     let mut revoked = false;
     let mut said_v1 = false;
+    let mut link_used = false;
+    if let Some(path) = link.as_mut()
+        && let LinkSlot::Up(l) = &mut path.slot
+    {
+        link_used = true;
+        send_all(l, &wires, &mut sent, unlocks, run).await?;
+    }
     loop {
-        if run.ended().is_some() {
+        for event in unlocks.take_events(run) {
+            if let Some(held) = event_line(&event, link.as_ref(), say) {
+                retry(
+                    unlocks,
+                    agent,
+                    paths,
+                    run,
+                    &held,
+                    ttl,
+                    &mut file_kids,
+                    &mut wires,
+                    &mut sent,
+                    link,
+                    say,
+                )
+                .await?;
+            }
+        }
+        if unlocks.outcome(run).is_some() {
             break;
         }
-        let Some(deadline) = sent.iter().filter(|s| !s.done).map(|s| s.deadline).min() else {
-            // Every request was answered on the link; nothing else asks.
-            break;
-        };
-        let message = tokio::select! {
-            message = link.recv() => message,
-            _ = tokio::time::sleep_until(deadline) => {
-                for s in sent.iter_mut().filter(|s| !s.done && s.deadline <= Instant::now()) {
-                    s.done = true;
-                    run.expire(&s.unlock_id);
-                }
-                continue;
+        unlocks.expire_due(unlocks.now());
+        if unlocks.outcome(run).is_some() {
+            continue;
+        }
+        let wake = {
+            let (waiting, up) = match link.as_mut().map(|p| &mut p.slot) {
+                Some(LinkSlot::Waiting(f)) => (Some(f), None),
+                Some(LinkSlot::Up(l)) => (None, Some(l)),
+                _ => (None, None),
+            };
+            let (has_waiting, has_up) = (waiting.is_some(), up.is_some());
+            tokio::select! {
+                l = async { waiting.expect("checked").await }, if has_waiting => Wake::Link(l),
+                m = async { up.expect("checked").recv().await }, if has_up => Wake::Message(m),
+                _ = version.changed() => Wake::Changed,
+                _ = tokio::time::sleep(POLL) => Wake::Tick,
             }
         };
-        let Some(message) = message else {
-            bail!("Astation's connection closed before it answered");
-        };
-        match message {
-            AstationMessage::UnlockGrant {
-                grant,
-                encapped_key,
-                ciphertext,
-            } => {
-                let grant = UnlockGrantWire {
-                    grant,
-                    encapped_key,
-                    ciphertext,
-                };
-                // Which request it answers: the core's reader, and the
-                // request hash it names; anything else is skipped unspent.
-                let statement = custody_grant::grant_wire(&grant)
-                    .map_err(|refusal| refusal.to_string())
-                    .and_then(|wire| {
-                        UnlockGrantV2::parse(&wire.statement).map_err(|r| r.to_string())
-                    });
-                let statement = match statement {
-                    Ok(statement) => statement,
-                    Err(why) => {
-                        if !said_v1 {
-                            said_v1 = true;
-                            link.print(
-                                PrintLevel::Warn,
-                                &format!(
-                                    "⚠️  {who} sent a grant that isn't an atem-unlock-grant-v2 ({}); it may need an update for unlock custody. Still waiting…",
-                                    shown(&why)
-                                ),
-                            );
-                        }
-                        continue;
-                    }
-                };
-                let Some(answers) = sent.iter().find(|s| {
-                    s.request_hash == statement.request_hash && run.is_open(&s.unlock_id)
-                }) else {
-                    continue;
-                };
-                let (finisher, request) = (agent.clone(), answers.request.statement.clone());
-                let unlock_id = answers.unlock_id.clone();
-                match blocking(move || finisher.custody_unlock_finish(&request, &grant)).await {
-                    Ok(unlocked) => {
-                        run.answer(&unlock_id, &unlocked.signer, Answer::Granted);
-                        return Ok(Granted {
-                            storage_kid: unlocked.storage_kid,
-                            signer: Some(unlocked.signer),
-                        });
-                    }
-                    Err(error) => {
-                        let code = error.downcast_ref::<Coded>().map(|c| c.code.clone());
-                        if code.as_deref() == Some(ALREADY_UNLOCKED) {
-                            let agent = agent.clone();
-                            let status = blocking(move || agent.status()).await?;
-                            return Ok(Granted {
-                                storage_kid: status.storage_kid.unwrap_or_default(),
-                                signer: None,
-                            });
-                        }
-                        let error = shown(&format!("{error:#}"));
-                        let text = match code.as_deref() {
-                            Some(code) if custody_grant::refuses_the_grant(code) => format!(
-                                "⚠️  A grant naming {} was refused ({code}): {error}. Still waiting…",
-                                statement.signer
-                            ),
-                            // This host's fault: Astation sends its grant
-                            // once, so only a new unlock can use it again.
-                            _ => format!(
-                                "⚠️  A grant naming {} couldn't be taken: {error}. Astation sends a grant once: run `atem cred unlock` again once this is fixed. Still waiting…",
-                                statement.signer
-                            ),
-                        };
-                        link.print(PrintLevel::Warn, &text);
-                    }
+        match wake {
+            Wake::Changed | Wake::Tick => {}
+            Wake::Link(None) => {
+                if let Some(path) = link.as_mut() {
+                    path.slot = LinkSlot::None;
                 }
             }
-            AstationMessage::UnlockDenied {
-                reason,
-                revoked: flag,
-                code,
-                held,
-                unlock_id: named,
-            } => {
-                // Today's recording first, whatever the code.
-                if denial_revokes(&reason, flag) && !revoked {
-                    revoked = true;
-                    let (path, astation_id, at) =
-                        (paths.trust.clone(), astation_id.to_string(), now_secs());
-                    let recorded = blocking(move || {
-                        TrustStore::update(&path, |store| {
-                            store.record_revoked(&astation_id, at);
-                            Ok(())
-                        })
-                    })
-                    .await;
-                    if let Err(error) = recorded {
-                        link.print(
-                            PrintLevel::Warn,
-                            &format!("⚠️  The revocation couldn't be recorded: {error:#}"),
-                        );
-                    }
-                }
-                // The request it answers: the one it names, when Astation
-                // echoes `unlock_id` (asked of Astation, row 10's review
-                // M4), so a late denial of an earlier run's request answers
-                // nothing here; else the oldest still waiting on the link
-                // (R53: one waits at a time).
-                let named = named.as_ref().and_then(serde_json::Value::as_str);
-                let answered = match named {
-                    Some(id) => sent.iter_mut().find(|s| !s.done && s.unlock_id == id),
-                    None => sent.iter_mut().find(|s| !s.done),
-                };
-                let Some(answered) = answered else {
-                    continue;
-                };
-                answered.done = true;
-                let unlock_id = answered.unlock_id.clone();
-                denial = shown(&reason);
-                let known = code
-                    .as_ref()
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(DeniedCode::of_str);
-                let Some(code) = known else {
-                    let code = code.map_or_else(
-                        || "none".to_string(),
-                        |c| c.as_str().map_or_else(|| c.to_string(), str::to_string),
-                    );
-                    link.print(
-                        PrintLevel::Warn,
-                        &format!(
-                            "⚠️  {who} denied the unlock without a code this host knows ({}): {denial}",
-                            shown(&code)
-                        ),
-                    );
-                    continue;
-                };
-                let held = held.as_ref().and_then(HeldKid::from_json);
-                let step = run.answer(
-                    &unlock_id,
-                    &device,
-                    Answer::Denied {
-                        code,
-                        revoked: flag,
-                        held: held.clone(),
-                    },
-                );
-                if step != Step::Recorded {
-                    continue;
-                }
-                link.print(
-                    PrintLevel::Info,
+            Wake::Link(Some(mut l)) => {
+                let path = link.as_mut().expect("a link path");
+                say(PrintLevel::Info, &format!("Approve on {} too…", path.who()));
+                link_used = true;
+                send_all(&mut l, &wires, &mut sent, unlocks, run).await?;
+                path.slot = LinkSlot::Up(l);
+            }
+            Wake::Message(None) => {
+                let path = link.as_mut().expect("a link path");
+                say(
+                    PrintLevel::Warn,
                     &format!(
-                        "{who} can't release the key: {} ({}; {denial})",
-                        code.as_str(),
-                        refusal_text(code)
+                        "⚠️  {}'s connection closed; waiting for the other custodians…",
+                        path.who()
                     ),
                 );
-                let kids: Vec<&str> = file_kids.iter().map(String::as_str).collect();
-                if let Some(kid) = held.and_then(|held| run.retry_kid(&held, &kids)) {
-                    // A retry the agent can't begin (a file changed since,
-                    // say) is shown; the first request goes on waiting.
-                    let (retry, _, kids) = match ask(agent, paths, Some(&kid), wait).await {
-                        Ok(asked) => asked,
-                        Err(error) => {
-                            link.print(
-                                PrintLevel::Warn,
-                                &format!(
-                                    "⚠️  Couldn't ask again for storage key {kid}: {}",
-                                    shown(&format!("{error:#}"))
-                                ),
-                            );
-                            continue;
-                        }
-                    };
-                    file_kids = kids;
-                    run.retry(&retry.unlock_id, &kid);
-                    link.print(
-                        PrintLevel::Info,
-                        &format!("Asking again, for storage key {kid}, which it holds…"),
-                    );
-                    send(link, &retry).await?;
-                    sent.push(retry);
+                path.slot = LinkSlot::None;
+            }
+            Wake::Message(Some(message)) => {
+                let held = on_link_message(
+                    message,
+                    unlocks,
+                    agent,
+                    paths,
+                    run,
+                    &wires,
+                    &mut sent,
+                    link,
+                    say,
+                    &mut revoked,
+                    &mut said_v1,
+                )
+                .await?;
+                if let Some(held) = held {
+                    retry(
+                        unlocks,
+                        agent,
+                        paths,
+                        run,
+                        &held,
+                        ttl,
+                        &mut file_kids,
+                        &mut wires,
+                        &mut sent,
+                        link,
+                        say,
+                    )
+                    .await?;
                 }
             }
-            other => apply_encryption_message(link, &other).await,
         }
     }
+    // What came in its last pass (a recorded refusal beside the end).
+    for event in unlocks.take_events(run) {
+        event_line(&event, link.as_ref(), say);
+    }
+    let who = |custodian: &str| match link.as_ref() {
+        Some(path) if path.device == custodian => path.who(),
+        _ => custodian.to_string(),
+    };
     let revoked_note = if revoked {
         "; this device was revoked; run `atem unpair`, then `atem pair`, to set it up again"
     } else {
         ""
     };
-    match run.ended() {
-        Some(Ended::OwnerDenied { .. }) => {
-            bail!("{who} denied the unlock: {denial}{revoked_note}")
+    match unlocks.outcome(run).expect("ended") {
+        Outcome::Granted {
+            custodian,
+            storage_kid,
+            ..
+        } => Ok(Granted {
+            storage_kid,
+            signer: Some(custodian),
+        }),
+        Outcome::UnlockedMeanwhile => {
+            let agent = agent.clone();
+            let status = blocking(move || agent.status()).await?;
+            Ok(Granted {
+                storage_kid: status.storage_kid.unwrap_or_default(),
+                signer: None,
+            })
         }
-        Some(Ended::Expired) | None => {
-            let recorded: Vec<String> = run
-                .recorded()
+        Outcome::Denied {
+            custodian,
+            revoked: deny_and_revoke,
+            reason,
+            ..
+        } => {
+            let note = if deny_and_revoke && !revoked {
+                "; it also revoked this host (Deny and revoke): its device list removes this host; run `atem unpair`, then `atem pair`, to set it up again"
+            } else {
+                revoked_note
+            };
+            bail!(
+                "{} denied the unlock: {}{note}",
+                who(&custodian),
+                shown(&reason)
+            )
+        }
+        Outcome::Expired | Outcome::Cancelled => {
+            let recorded: Vec<String> = unlocks
+                .recorded(run)
                 .iter()
                 .map(|r| {
                     format!(
                         "{} answered {} ({})",
-                        r.custodian,
+                        who(&r.custodian),
                         r.code.as_str(),
                         refusal_text(r.code)
                     )
                 })
                 .collect();
-            let why = match (run.ended(), recorded.is_empty()) {
-                (_, false) => format!("no custodian released the key: {}", recorded.join("; ")),
-                (Some(_), true) => {
-                    format!("no custodian released the key within {} s", wait.as_secs())
-                }
-                // The link answered every request, with no code this host
-                // knows.
-                (None, true) => {
-                    format!("{who} denied the unlock without a code this host knows: {denial}")
-                }
+            let secs = ttl.as_secs();
+            let why = if !recorded.is_empty() {
+                format!("no custodian released the key: {}", recorded.join("; "))
+            } else if !link_used && !unlocks.delivered(run) {
+                // O25: nothing shows any custodian was told.
+                format!(
+                    "no custodian was reached within {secs} s: no notice to a custodian was delivered, and no Astation link carried the request"
+                )
+            } else {
+                format!("no custodian released the key within {secs} s")
             };
             bail!("The keys stay locked: {why}{revoked_note}")
         }
-        Some(Ended::Granted { .. }) => unreachable!("a grant returns at once"),
+    }
+}
+
+/// Sends every request of the run still open, not sent yet, on the link.
+async fn send_all<L: AstationLink>(
+    l: &mut L,
+    wires: &[(String, SignedWire)],
+    sent: &mut Vec<Sent>,
+    unlocks: &Unlocks,
+    run: RunId,
+) -> Result<()> {
+    for (unlock_id, wire) in wires {
+        if !unlocks.is_open(run, unlock_id) || sent.iter().any(|s| &s.unlock_id == unlock_id) {
+            continue;
+        }
+        send(l, unlock_id, wire).await?;
+        sent.push(Sent {
+            unlock_id: unlock_id.clone(),
+            done: false,
+        });
+    }
+    Ok(())
+}
+
+/// Shows one of the run's events; gives a recorded refusal's `held`, which
+/// may start the retry.
+fn event_line<L>(
+    event: &Event,
+    link: Option<&LinkPath<'_, L>>,
+    say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
+) -> Option<HeldKid> {
+    match event {
+        Event::Hinted { custodians, .. } => {
+            say(
+                PrintLevel::Info,
+                &format!(
+                    "Notified {}; approve on one of them…",
+                    custodians.join(", ")
+                ),
+            );
+            None
+        }
+        Event::NotHinted { why, .. } => {
+            let rest = match link {
+                Some(path) if !matches!(path.slot, LinkSlot::None) => {
+                    format!(" Waiting for {}…", path.who())
+                }
+                _ => String::new(),
+            };
+            say(
+                PrintLevel::Warn,
+                &format!(
+                    "⚠️  The custodians couldn't be notified: {}.{rest}",
+                    shown(why)
+                ),
+            );
+            None
+        }
+        Event::Recorded {
+            custodian,
+            code,
+            reason,
+            held,
+            ..
+        } => {
+            say(
+                PrintLevel::Info,
+                &format!(
+                    "{custodian} can't release the key: {} ({}; {})",
+                    code.as_str(),
+                    refusal_text(*code),
+                    shown(reason)
+                ),
+            );
+            held.clone()
+        }
+        Event::GrantRefused {
+            custodian,
+            code,
+            text,
+            host_fault,
+        } => {
+            let line = if *host_fault {
+                format!(
+                    "⚠️  A grant from {custodian} couldn't be taken: {}. It can send it again. Still waiting…",
+                    shown(text)
+                )
+            } else {
+                format!(
+                    "⚠️  A grant from {custodian} was refused ({}): {}. Still waiting…",
+                    code.as_deref().unwrap_or("refused"),
+                    shown(text)
+                )
+            };
+            say(PrintLevel::Warn, &line);
+            None
+        }
+    }
+}
+
+/// The retry for a held kid (O10): a new request for `held`'s kid when a
+/// file carries it and the run takes one; its hints are the bridge's, and
+/// it goes on the link when that is up. A retry the agent can't begin is
+/// shown, and the unlock goes on.
+#[allow(clippy::too_many_arguments)]
+async fn retry<L: AstationLink>(
+    unlocks: &Unlocks,
+    agent: &Arc<dyn CredAgentApi>,
+    paths: &CredPaths,
+    run: RunId,
+    held: &HeldKid,
+    ttl: Duration,
+    file_kids: &mut Vec<String>,
+    wires: &mut Vec<(String, SignedWire)>,
+    sent: &mut Vec<Sent>,
+    link: &mut Option<LinkPath<'_, L>>,
+    say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
+) -> Result<()> {
+    let kids: Vec<&str> = file_kids.iter().map(String::as_str).collect();
+    let Some(kid) = unlocks.retry_kid(run, held, &kids) else {
+        return Ok(());
+    };
+    let (request, wire, kids) = match ask(unlocks, agent, paths, Some(&kid), ttl).await {
+        Ok(asked) => asked,
+        Err(error) => {
+            say(
+                PrintLevel::Warn,
+                &format!(
+                    "⚠️  Couldn't ask again for storage key {kid}: {}",
+                    shown(&format!("{error:#}"))
+                ),
+            );
+            return Ok(());
+        }
+    };
+    *file_kids = kids;
+    let unlock_id = request.unlock_id.clone();
+    if !unlocks.retry(run, request) {
+        return Ok(());
+    }
+    say(
+        PrintLevel::Info,
+        &format!("Asking again, for storage key {kid}, which it holds…"),
+    );
+    wires.push((unlock_id, wire));
+    if let Some(path) = link.as_mut()
+        && let LinkSlot::Up(l) = &mut path.slot
+    {
+        send_all(l, wires, sent, unlocks, run).await?;
+    }
+    Ok(())
+}
+
+/// One message on the link: a grant (judged by the agent), a denial
+/// (recorded, or the owner's ending the run), or encryption traffic. Gives
+/// a recorded refusal's `held`.
+#[allow(clippy::too_many_arguments)]
+async fn on_link_message<L: AstationLink>(
+    message: AstationMessage,
+    unlocks: &Unlocks,
+    agent: &Arc<dyn CredAgentApi>,
+    paths: &CredPaths,
+    run: RunId,
+    wires: &[(String, SignedWire)],
+    sent: &mut [Sent],
+    link: &mut Option<LinkPath<'_, L>>,
+    say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
+    revoked: &mut bool,
+    said_v1: &mut bool,
+) -> Result<Option<HeldKid>> {
+    let path = link.as_mut().expect("a link path");
+    let (who, device, astation_id) = (path.who(), path.device.clone(), path.astation_id.clone());
+    let LinkSlot::Up(l) = &mut path.slot else {
+        return Ok(None);
+    };
+    match message {
+        AstationMessage::UnlockGrant {
+            grant,
+            encapped_key,
+            ciphertext,
+        } => {
+            let grant = UnlockGrantWire {
+                grant,
+                encapped_key,
+                ciphertext,
+            };
+            // Which request it answers: the core's reader, and the request
+            // hash it names; anything else is skipped unspent.
+            let statement = custody_grant::grant_wire(&grant)
+                .map_err(|refusal| refusal.to_string())
+                .and_then(|wire| UnlockGrantV2::parse(&wire.statement).map_err(|r| r.to_string()));
+            let statement = match statement {
+                Ok(statement) => statement,
+                Err(why) => {
+                    if !*said_v1 {
+                        *said_v1 = true;
+                        say(
+                            PrintLevel::Warn,
+                            &format!(
+                                "⚠️  {who} sent a grant that isn't an atem-unlock-grant-v2 ({}); it may need an update for unlock custody. Still waiting…",
+                                shown(&why)
+                            ),
+                        );
+                    }
+                    return Ok(None);
+                }
+            };
+            let Some((unlock_id, wire)) = wires.iter().find(|(id, wire)| {
+                unlocks.is_open(run, id)
+                    && STANDARD
+                        .decode(&wire.statement)
+                        .ok()
+                        .map(|s| atem_client::custody::unlock::request_hash(&s))
+                        == Some(statement.request_hash)
+            }) else {
+                return Ok(None);
+            };
+            let (finisher, request) = (agent.clone(), wire.statement.clone());
+            match blocking(move || finisher.custody_unlock_finish(&request, &grant)).await {
+                Ok(unlocked) => {
+                    unlocks.link_answer(
+                        run,
+                        unlock_id,
+                        &unlocked.signer,
+                        Answer::Granted,
+                        "",
+                        Some(&unlocked.storage_kid),
+                    );
+                }
+                Err(error) => {
+                    let code = error.downcast_ref::<Coded>().map(|c| c.code.clone());
+                    if code.as_deref() == Some(ALREADY_UNLOCKED) {
+                        unlocks.unlocked_meanwhile(run);
+                        return Ok(None);
+                    }
+                    let error = shown(&format!("{error:#}"));
+                    let text = match code.as_deref() {
+                        Some(code) if custody_grant::refuses_the_grant(code) => format!(
+                            "⚠️  A grant naming {} was refused ({code}): {error}. Still waiting…",
+                            statement.signer
+                        ),
+                        // This host's fault: Astation sends its grant once,
+                        // so only a new unlock can use it again.
+                        _ => format!(
+                            "⚠️  A grant naming {} couldn't be taken: {error}. Astation sends a grant once: run `atem cred unlock` again once this is fixed. Still waiting…",
+                            statement.signer
+                        ),
+                    };
+                    say(PrintLevel::Warn, &text);
+                }
+            }
+            Ok(None)
+        }
+        AstationMessage::UnlockDenied {
+            reason,
+            revoked: flag,
+            code,
+            held,
+            unlock_id: named,
+        } => {
+            // Today's recording first, whatever the code.
+            if denial_revokes(&reason, flag) && !*revoked {
+                *revoked = true;
+                let (path, at) = (paths.trust.clone(), now_secs());
+                let recorded = blocking(move || {
+                    TrustStore::update(&path, |store| {
+                        store.record_revoked(&astation_id, at);
+                        Ok(())
+                    })
+                })
+                .await;
+                if let Err(error) = recorded {
+                    say(
+                        PrintLevel::Warn,
+                        &format!("⚠️  The revocation couldn't be recorded: {error:#}"),
+                    );
+                }
+            }
+            // The request it answers: the one it names, when Astation
+            // echoes `unlock_id` (asked of Astation, row 10's review M4),
+            // so a late denial of an earlier run's request answers nothing
+            // here; else the oldest still waiting on the link (R53: one
+            // waits at a time).
+            let named = named.as_ref().and_then(serde_json::Value::as_str);
+            let answered = match named {
+                Some(id) => sent.iter_mut().find(|s| !s.done && s.unlock_id == id),
+                None => sent
+                    .iter_mut()
+                    .find(|s| !s.done && unlocks.is_open(run, &s.unlock_id)),
+            };
+            let Some(answered) = answered else {
+                return Ok(None);
+            };
+            answered.done = true;
+            let unlock_id = answered.unlock_id.clone();
+            let known = code
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .and_then(DeniedCode::of_str);
+            let Some(code) = known else {
+                let code = code.map_or_else(
+                    || "none".to_string(),
+                    |c| c.as_str().map_or_else(|| c.to_string(), str::to_string),
+                );
+                say(
+                    PrintLevel::Warn,
+                    &format!(
+                        "⚠️  {who} denied the unlock without a code this host knows ({}): {}",
+                        shown(&code),
+                        shown(&reason)
+                    ),
+                );
+                return Ok(None);
+            };
+            let held = held.as_ref().and_then(HeldKid::from_json);
+            let step = unlocks.link_answer(
+                run,
+                &unlock_id,
+                &device,
+                Answer::Denied {
+                    code,
+                    revoked: flag,
+                    held: held.clone(),
+                },
+                &reason,
+                None,
+            );
+            if step != Step::Recorded {
+                return Ok(None);
+            }
+            say(
+                PrintLevel::Info,
+                &format!(
+                    "{who} can't release the key: {} ({}; {})",
+                    code.as_str(),
+                    refusal_text(code),
+                    shown(&reason)
+                ),
+            );
+            Ok(held.filter(|_| code == DeniedCode::StorageKidNotCurrent))
+        }
+        other => {
+            apply_encryption_message(l, &other).await;
+            Ok(None)
+        }
     }
 }
