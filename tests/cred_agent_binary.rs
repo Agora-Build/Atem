@@ -355,6 +355,105 @@ fn private(path: &std::path::Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+/// This device's keys on the kb host: device, signing and unlock-auth.
+const KB_KEYS: ([u8; 32], [u8; 32], [u8; 32]) = ([0x61; 32], [0x62; 32], [0x63; 32]);
+
+/// A host `host-kb` on a temp HOME: its committed list (a test account's)
+/// holds one custodian, dev-mac (`secret("kb mac")`); its keys
+/// ([`KB_KEYS`]) pinned by a verified Astation in cred/state.json; its
+/// current sealed file's header under `0a1b2c3d` (custody reads only its
+/// kid).
+struct KbHost {
+    home: std::path::PathBuf,
+    runtime: std::path::PathBuf,
+    cred: support::profile::CredPaths,
+}
+
+impl KbHost {
+    fn new(dir: &std::path::Path) -> KbHost {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let (home, runtime) = (dir.join("home"), dir.join("run"));
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(
+            &runtime,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let profile = home.join(".config").join("atem");
+        let cred = support::profile::CredPaths::in_dir(&profile);
+        let pairing = support::profile::ProfilePaths::in_dir(&profile).pairing;
+        // The committed list: the custodian dev-mac and this host.
+        let mut log =
+            support::r9log::TestLog::genesis("acct-kb", &support::r9log::secret("kb mac"));
+        log.add_host("host-kb", 1, &[9; 32]);
+        let mut stored = log.log.to_stored();
+        stored["v"] = serde_json::json!(1);
+        stored["host"] = serde_json::json!({"host_id": "host-kb", "host_trust_gen": 1});
+        private(&pairing.membership, &stored.to_string());
+        // This device's keys, pinned by a verified Astation.
+        let (device, sign, unlock) = KB_KEYS;
+        let device_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(device)).to_bytes();
+        let ed = |seed: &[u8; 32]| {
+            ed25519_dalek::SigningKey::from_bytes(seed)
+                .verifying_key()
+                .to_bytes()
+        };
+        let trust = serde_json::json!({
+            "version": 1,
+            "home_astation": "astation-kb",
+            "astations": {"astation-kb": {
+                "device_id": "host-kb", "data_account": "acct-kb", "sign_gen": 1,
+                "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+                "device_pub": STANDARD.encode(device_pub),
+                "device_sign_pub": STANDARD.encode(ed(&sign)),
+                "unlock_auth_pub": STANDARD.encode(ed(&unlock)),
+                "safety_code": "AAAA-BBBB-CCCC", "transcript": "", "epoch_floor": 1,
+                "account_state": null, "account_epoch": 0
+            }},
+            "pending": {}
+        });
+        private(&cred.trust, &trust.to_string());
+        // The current sealed file's header (custody reads only its kid).
+        private(
+            &cred.device_keys_sealed,
+            &serde_json::json!({"version": 1, "device_id": "host-kb", "storage_kid": "0a1b2c3d",
+                "nonce": "AAAA", "ciphertext": "AAAA"})
+            .to_string(),
+        );
+        KbHost {
+            home,
+            runtime,
+            cred,
+        }
+    }
+
+    /// One connection to the started agent: each request a JSON line, its
+    /// reply.
+    fn asker(&self) -> impl FnMut(serde_json::Value) -> serde_json::Value {
+        use std::io::BufRead;
+        let socket = support::profile::agent_sock(&self.runtime);
+        assert!(
+            within(5, || status_at(&socket).is_some()),
+            "the agent didn't start"
+        );
+        let stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut replies = std::io::BufReader::new(stream.try_clone().unwrap());
+        move |request: serde_json::Value| {
+            let mut line = request.to_string();
+            line.push('\n');
+            (&stream).write_all(line.as_bytes()).unwrap();
+            let mut reply = String::new();
+            replies.read_line(&mut reply).unwrap();
+            serde_json::from_str(&reply).unwrap()
+        }
+    }
+}
+
 /// An unlocked rotation over the real socket, end to end: a host `host-kb`
 /// whose committed list (a test account's) holds one custodian, its keys
 /// pinned in cred/state.json, unlocked with `load_unlocked`; then
@@ -367,78 +466,15 @@ fn private(path: &std::path::Path, text: &str) {
 fn the_real_agent_begins_a_custody_rotation_over_its_socket() {
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use std::io::BufRead;
     let dir = tempfile::Builder::new()
         .prefix("atem-kb")
         .tempdir_in("/tmp")
         .unwrap();
-    let (home, runtime) = (dir.path().join("home"), dir.path().join("run"));
-    std::fs::create_dir_all(&runtime).unwrap();
-    std::fs::set_permissions(
-        &runtime,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .unwrap();
-    let profile = home.join(".config").join("atem");
-    let cred = support::profile::CredPaths::in_dir(&profile);
-    let pairing = support::profile::ProfilePaths::in_dir(&profile).pairing;
-    // The committed list: the custodian dev-mac and this host.
-    let mut log = support::r9log::TestLog::genesis("acct-kb", &support::r9log::secret("kb mac"));
-    log.add_host("host-kb", 1, &[9; 32]);
-    let mut stored = log.log.to_stored();
-    stored["v"] = serde_json::json!(1);
-    stored["host"] = serde_json::json!({"host_id": "host-kb", "host_trust_gen": 1});
-    private(&pairing.membership, &stored.to_string());
-    // This device's keys, pinned by a verified Astation.
-    let (device, sign, unlock) = ([0x61u8; 32], [0x62u8; 32], [0x63u8; 32]);
-    let device_pub =
-        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(device)).to_bytes();
-    let ed = |seed: &[u8; 32]| {
-        ed25519_dalek::SigningKey::from_bytes(seed)
-            .verifying_key()
-            .to_bytes()
-    };
-    let trust = serde_json::json!({
-        "version": 1,
-        "home_astation": "astation-kb",
-        "astations": {"astation-kb": {
-            "device_id": "host-kb", "data_account": "acct-kb", "sign_gen": 1,
-            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
-            "device_pub": STANDARD.encode(device_pub),
-            "device_sign_pub": STANDARD.encode(ed(&sign)),
-            "unlock_auth_pub": STANDARD.encode(ed(&unlock)),
-            "safety_code": "AAAA-BBBB-CCCC", "transcript": "", "epoch_floor": 1,
-            "account_state": null, "account_epoch": 0
-        }},
-        "pending": {}
-    });
-    private(&cred.trust, &trust.to_string());
-    // The current sealed file's header (custody reads only its kid).
-    private(
-        &cred.device_keys_sealed,
-        &serde_json::json!({"version": 1, "device_id": "host-kb", "storage_kid": "0a1b2c3d",
-            "nonce": "AAAA", "ciphertext": "AAAA"})
-        .to_string(),
-    );
-    let _agent = agent_process(&home, &runtime);
-    let socket = support::profile::agent_sock(&runtime);
-    assert!(
-        within(5, || status_at(&socket).is_some()),
-        "the agent didn't start"
-    );
-    let stream = UnixStream::connect(&socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let mut replies = std::io::BufReader::new(&stream);
-    let mut ask = |request: serde_json::Value| -> serde_json::Value {
-        let mut line = request.to_string();
-        line.push('\n');
-        (&stream).write_all(line.as_bytes()).unwrap();
-        let mut reply = String::new();
-        replies.read_line(&mut reply).unwrap();
-        serde_json::from_str(&reply).unwrap()
-    };
+    let kb = KbHost::new(dir.path());
+    let cred = &kb.cred;
+    let (device, sign, unlock) = KB_KEYS;
+    let _agent = agent_process(&kb.home, &kb.runtime);
+    let mut ask = kb.asker();
     let loaded = ask(serde_json::json!({
         "op": "load_unlocked", "v": 2, "device_id": "host-kb",
         "device": STANDARD.encode(device), "device_sign": STANDARD.encode(sign),
@@ -505,4 +541,80 @@ fn the_real_agent_begins_a_custody_rotation_over_its_socket() {
     let refused = ask(serde_json::json!({"op": "custody_complete", "v": 2}));
     assert_eq!(refused["ok"], false, "{refused}");
     assert_eq!(refused["code"], "not_done");
+}
+
+/// Unlock custody's unlock over the real socket (plan row 10): a locked
+/// agent begins one for its newest file's kid (`custody_unlock_begin`), a
+/// grant that isn't a custodian's v2 is refused by its code and leaves the
+/// unlock in flight (its `E` kept), a request not in flight is `no_unlock`,
+/// and a retry needs a file carrying its kid.
+#[test]
+// Custody is served by a debug build's agent only until the cutover
+// (`custody::served()`); a release agent answers `custody_off`.
+#[cfg_attr(not(debug_assertions), ignore)]
+fn the_real_agent_begins_a_custody_unlock_over_its_socket() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    let dir = tempfile::Builder::new()
+        .prefix("atem-kb")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let kb = KbHost::new(dir.path());
+    let _agent = agent_process(&kb.home, &kb.runtime);
+    let mut ask = kb.asker();
+    let begun = ask(serde_json::json!({"op": "custody_unlock_begin", "v": 2}));
+    assert_eq!(begun["ok"], true, "{begun}");
+    let reply = &begun["reply"];
+    assert_eq!(reply["kind"], "custody_challenge");
+    assert_eq!(reply["storage_kid"], "0a1b2c3d");
+    assert_eq!(reply["account"], "acct-kb");
+    assert_eq!(reply["device_id"], "host-kb");
+    assert_eq!(reply["file_kids"], serde_json::json!(["0a1b2c3d"]));
+    let field = |name: &str| -> [u8; 32] {
+        STANDARD
+            .decode(reply[name].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let request = |nonce: [u8; 32]| {
+        STANDARD.encode(
+            atem_client::custody::unlock::UnlockRequest {
+                account: "acct-kb".into(),
+                device_id: "host-kb".into(),
+                boot_id: "boot-1".into(),
+                ticket: String::new(),
+                e_pub: field("e_pub"),
+                nonce,
+                time: 1,
+                storage_kid: "0a1b2c3d".into(),
+            }
+            .encode(),
+        )
+    };
+    let grant = serde_json::json!({
+        "grant": {"statement": STANDARD.encode(b"not a v2 grant"), "signature": STANDARD.encode([1u8; 64])},
+        "encapped_key": STANDARD.encode([2u8; 32]),
+        "ciphertext": STANDARD.encode([3u8; 48]),
+    });
+    let finish = |ask: &mut dyn FnMut(serde_json::Value) -> serde_json::Value, request: String| {
+        ask(serde_json::json!({
+            "op": "custody_unlock_finish", "v": 2, "request": request, "grant": grant.clone()
+        }))
+    };
+    let in_flight = request(field("nonce"));
+    for _ in 0..2 {
+        let refused = finish(&mut ask, in_flight.clone());
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["code"], "malformed", "the unlock stays: {refused}");
+    }
+    let refused = finish(&mut ask, request([0xbb; 32]));
+    assert_eq!(refused["code"], "no_unlock", "{refused}");
+    let refused = ask(serde_json::json!({
+        "op": "custody_unlock_begin", "v": 2, "retry_kid": "4e5f6a7b"
+    }));
+    assert_eq!(refused["code"], "no_file", "{refused}");
+    // A dropped connection never resends it: each draws or spends an E.
+    let status = ask(serde_json::json!({"op": "status", "v": 2}));
+    assert_eq!(status["reply"]["unlocked"], false, "{status}");
 }

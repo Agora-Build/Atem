@@ -455,6 +455,15 @@ impl FakeAstation {
         }
     }
 
+    /// The P-256 key with secret scalar `secret` (a device-list manager's
+    /// `auth_key` in the tests' lists: a custodian that signs v2 grants).
+    pub fn from_secret(secret: &[u8; 32]) -> Self {
+        Self {
+            key: p256::ecdsa::SigningKey::from_bytes(secret.into()).expect("a P-256 scalar"),
+            enc: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
+        }
+    }
+
     /// Astation's X25519 encryption public key (receives storage keys).
     pub fn enc_pub(&self) -> [u8; 32] {
         x25519_dalek::PublicKey::from(&self.enc).to_bytes()

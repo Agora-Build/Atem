@@ -29,26 +29,26 @@ use crate::memory::statements::FakeAstation;
 use crate::memory::storage_key::SealedDeviceKeys;
 use crate::paths::{CredPaths, PairingPaths, ProfilePaths};
 
-const ACCOUNT: &str = "acct-test-1";
+pub(super) const ACCOUNT: &str = "acct-test-1";
 /// The verifier's clock for the chain: after every entry's `signed_at`.
 const LIST_NOW: u64 = 1_793_264_500_000;
 /// The sealed file a host starts with (its pairing's).
-const OLD_KID: &str = "0a1b2c3d";
-const OLD_KEY: [u8; 32] = [0x23; 32];
+pub(super) const OLD_KID: &str = "0a1b2c3d";
+pub(super) const OLD_KEY: [u8; 32] = [0x23; 32];
 /// `D` when a test begins a rotation.
-const T: u64 = 1_793_264_400_000;
+pub(super) const T: u64 = 1_793_264_400_000;
 
-fn vectors() -> Value {
+pub(super) fn vectors() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("designs/protocol/fixtures/custody/custody-v1.json");
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn s(v: &Value) -> &str {
+pub(super) fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
 }
 
-fn unhex32(text: &str) -> [u8; 32] {
+pub(super) fn unhex32(text: &str) -> [u8; 32] {
     (0..32)
         .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
         .collect::<Vec<_>>()
@@ -80,7 +80,7 @@ fn lists(v: &Value) -> BTreeMap<u64, Membership> {
 }
 
 /// A refusal's code (`cred_keys::Coded`).
-fn code<T>(result: anyhow::Result<T>) -> String {
+pub(super) fn code<T>(result: anyhow::Result<T>) -> String {
     match result {
         Ok(_) => panic!("expected a refusal"),
         Err(error) => error
@@ -91,7 +91,7 @@ fn code<T>(result: anyhow::Result<T>) -> String {
 }
 
 /// Writes `text` 0600 in a 0700 directory, as the pin writes the list.
-fn private(path: &std::path::Path, text: &str) {
+pub(super) fn private(path: &std::path::Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir).unwrap();
@@ -103,15 +103,15 @@ fn private(path: &std::path::Path, text: &str) {
 /// A host: a temp profile with the vectors' list pinned at a head, its
 /// keys pinned with a home Astation, its sealed file under `OLD_KID`, and
 /// an in-process agent unlocked with that file's key.
-struct Host {
+pub(super) struct Host {
     _dir: tempfile::TempDir,
     lists: BTreeMap<u64, Membership>,
-    cred: CredPaths,
-    pairing: PairingPaths,
-    host_id: String,
-    keys: DeviceKeys,
+    pub(super) cred: CredPaths,
+    pub(super) pairing: PairingPaths,
+    pub(super) host_id: String,
+    pub(super) keys: DeviceKeys,
     astation: FakeAstation,
-    agent: Mutex<CredAgent>,
+    pub(super) agent: Mutex<CredAgent>,
     head: u64,
     /// The vectors' host keys (the runtime's `host_channel_key`s) and the
     /// custodians' `enc_key` secrets.
@@ -119,12 +119,12 @@ struct Host {
 }
 
 impl Host {
-    fn new(host_id: &str, head: u64) -> Host {
+    pub(super) fn new(host_id: &str, head: u64) -> Host {
         Host::with_current(host_id, head, OLD_KID, OLD_KEY)
     }
 
     /// A host whose current sealed file is under `kid`, `key`.
-    fn with_current(host_id: &str, head: u64, kid: &str, key: [u8; 32]) -> Host {
+    pub(super) fn with_current(host_id: &str, head: u64, kid: &str, key: [u8; 32]) -> Host {
         let v = vectors();
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("atem");
@@ -173,7 +173,7 @@ impl Host {
         host
     }
 
-    fn list(&self, head: u64) -> &Membership {
+    pub(super) fn list(&self, head: u64) -> &Membership {
         &self.lists[&head]
     }
 
@@ -188,14 +188,14 @@ impl Host {
         private(&self.pairing.membership, &state.to_string());
     }
 
-    fn at(&mut self, head: u64) {
+    pub(super) fn at(&mut self, head: u64) {
         self.head = head;
         self.set_head(head);
     }
 
     /// The process dies and a new agent starts over the same files
     /// (locked, unless a plain file is there).
-    fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         self.agent = test_agent(&self.cred);
     }
 
@@ -217,7 +217,7 @@ impl Host {
 
     /// The runtime's half: the copy signed with this host's
     /// `host_channel_key` of the copy's generation.
-    fn sign(&self, copy: &CopyWire) -> Vec<u8> {
+    pub(super) fn sign(&self, copy: &CopyWire) -> Vec<u8> {
         let sealed = copy.sealed().unwrap();
         let key = match (self.host_id.as_str(), sealed.body().rotation.host_trust_gen) {
             ("host-a", 2) => "host-a-gen-2",
@@ -230,7 +230,7 @@ impl Host {
     }
 
     /// A custodian's read of `object` at `head`, with its own key.
-    fn read(&self, object: &[u8], device: &str, head: u64) -> Opened {
+    pub(super) fn read(&self, object: &[u8], device: &str, head: u64) -> Opened {
         read_copy(
             object,
             self.list(head),
@@ -279,7 +279,7 @@ impl Host {
 
     /// A whole rotation at `head` (the Station's head too): every copy put
     /// and done, then completed. The new key, from a custodian's read.
-    fn rotate(&self, store: &mut ReferenceStore, head: u64) -> (Copies, [u8; 32]) {
+    pub(super) fn rotate(&self, store: &mut ReferenceStore, head: u64) -> (Copies, [u8; 32]) {
         let copies = self.agent.custody_begin(T, Reason::Unlock).unwrap();
         for copy in &copies.copies {
             let (_, read) = self.put(store, &copies, copy, head);
@@ -290,7 +290,7 @@ impl Host {
     }
 
     /// The key a rotation sealed, as its first custodian opens it.
-    fn key_of(&self, copies: &Copies, head: u64) -> [u8; 32] {
+    pub(super) fn key_of(&self, copies: &Copies, head: u64) -> [u8; 32] {
         let copy = &copies.copies[0];
         *self
             .read(&self.sign(copy), &copy.device_id, head)
@@ -303,7 +303,7 @@ impl Host {
             .map(|s| s.storage_kid)
     }
 
-    fn files(&self) -> (Option<String>, Option<String>, Option<String>) {
+    pub(super) fn files(&self) -> (Option<String>, Option<String>, Option<String>) {
         (
             self.kid(&self.cred.device_keys_sealed),
             self.kid(&self.cred.device_keys_next),
@@ -311,7 +311,7 @@ impl Host {
         )
     }
 
-    fn state(&self) -> custody::CustodyState {
+    pub(super) fn state(&self) -> custody::CustodyState {
         custody::state_of(&self.cred)
     }
 
@@ -1657,7 +1657,7 @@ fn key_of_copies(host: &Host, copies: &Copies, head: u64) -> [u8; 32] {
 }
 
 /// Every copy of `copies` put and done at the Station's head `head`.
-fn put_all(host: &Host, store: &mut ReferenceStore, copies: &Copies, head: u64) {
+pub(super) fn put_all(host: &Host, store: &mut ReferenceStore, copies: &Copies, head: u64) {
     for copy in &copies.copies {
         assert_eq!(
             host.put(store, copies, copy, head).1.unwrap().action,
