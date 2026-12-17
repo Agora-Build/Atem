@@ -437,8 +437,10 @@ pub struct Welcome {
     pub verifier: Option<crate::membership::VerifierInventory>,
     /// What a person calls the host, any script
     /// ([`crate::identity::DisplayName`], in its canonical form on the
-    /// wire): absent from hosts that send none, never `null`. An app shows
-    /// it where it showed the host's id.
+    /// wire): absent from hosts that send none (a host sends it to native
+    /// members only), never `null`. An app shows it beside the host's id,
+    /// never in its place (names aren't unique), in a bidi isolate
+    /// (designs/atem-identity.md "Showing a name").
     pub display_name: Option<crate::identity::DisplayName>,
 }
 

@@ -15,19 +15,30 @@
 //!   sets it and every app that shows it:
 //!   1. NFC (Unicode 18.0.0, the framing module's data);
 //!   2. White_Space trimmed at both ends ([`crate::session::framing::is_white_space`]);
-//!   3. nothing left, or nothing but White_Space and the joiners below:
-//!      `blank` (no name that shows as nothing);
+//!   3. nothing left, or nothing a reader would see (every character
+//!      [`is_blank_like`]: White_Space, a format character, a variation
+//!      selector, another default-ignorable code point, U+2800 BRAILLE
+//!      PATTERN BLANK): `blank`;
 //!   4. a character of General Category Cc (`control`), Cf (`format`), Zl
 //!      or Zp (`separator`) or Co (`private_use`), the first such character
-//!      deciding; except the format characters real text needs
-//!      ([`is_joiner`]: U+200C ZERO WIDTH NON-JOINER for Persian and Indic
-//!      scripts, U+200D ZERO WIDTH JOINER for emoji sequences such as 👨‍💻,
-//!      and the tag characters U+E0020–U+E007F of subdivision flags such
-//!      as 🏴󠁧󠁢󠁳󠁣󠁴󠁿; owner's ruling, 2026-12-17). Every other Cf stays
+//!      deciding; except the format characters real text needs, each only
+//!      where it belongs (owner's rulings, 2026-12-17): U+200D ZERO WIDTH
+//!      JOINER (emoji ZWJ sequences such as 👨‍💻) and U+200C ZERO WIDTH
+//!      NON-JOINER (Persian and Indic scripts), each only between two
+//!      visible characters (never first, last, doubled or beside white
+//!      space; before it, a variation selector or combining mark counts
+//!      with its base), and the tag characters U+E0020–U+E007F only in a
+//!      flag tag sequence (U+1F3F4, then U+E0020–U+E007E, ended by U+E007F
+//!      CANCEL TAG: subdivision flags such as 🏴󠁧󠁢󠁳󠁣󠁴󠁿). Every other Cf stays
 //!      refused: the bidi controls (U+061C, U+200E, U+200F, U+202A–U+202E,
 //!      U+2066–U+2069), U+200B, U+2060, U+FEFF among them;
 //!   5. more than [`MAX_DISPLAY_NAME_CHARS`] Unicode scalar values:
 //!      `too_long`.
+//!
+//!   Combining marks aren't counted apart: within the 64 scalar values a
+//!   base may carry many (a UI clips what it shows). Names aren't unique,
+//!   and two may look alike: an app shows the `atem_id` beside the name
+//!   wherever a host is chosen (designs/atem-identity.md).
 //!
 //!   On the wire a name is always its canonical form: what
 //!   [`DisplayName::new`] gives back for it unchanged
@@ -53,23 +64,113 @@ pub fn atem_id_ok(id: &str) -> bool {
 /// and trimming).
 pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
-/// The format (Cf) characters a display name may hold, since real text
-/// needs them: U+200C ZERO WIDTH NON-JOINER (Persian, Indic scripts),
-/// U+200D ZERO WIDTH JOINER (emoji ZWJ sequences) and the tag characters
-/// U+E0020–U+E007F (subdivision flags). Owner's ruling, 2026-12-17.
+/// The format (Cf) characters a display name may hold, each only where it
+/// belongs ([`DisplayName::new`]'s step 4): U+200C ZERO WIDTH NON-JOINER
+/// (Persian, Indic scripts), U+200D ZERO WIDTH JOINER (emoji ZWJ
+/// sequences) and the tag characters U+E0020–U+E007F (subdivision flags).
+/// Owner's ruling, 2026-12-17.
 pub fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// A variation selector (U+180B–U+180D, U+180F, U+FE00–U+FE0F,
+/// U+E0100–U+E01EF).
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Other_Default_Ignorable_Code_Point (Unicode's PropList; fillers and
+/// reserved ignorables, unassigned ones included).
+fn is_other_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{34f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{2065}'
+            | '\u{3164}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'
+            | '\u{e0002}'..='\u{e001f}'
+            | '\u{e0080}'..='\u{e00ff}'
+            | '\u{e01f0}'..='\u{e0fff}'
+    )
+}
+
+/// Whether `c` shows as nothing: White_Space, a format character (Cf), a
+/// variation selector, another default-ignorable code point, or U+2800
+/// BRAILLE PATTERN BLANK. A name of nothing else is `blank`.
+pub fn is_blank_like(c: char) -> bool {
+    is_white_space(c)
+        || c.general_category() == GeneralCategory::Format
+        || is_variation_selector(c)
+        || is_other_default_ignorable(c)
+        || c == '\u{2800}'
+}
+
+/// A combining mark (Mn, Me) or a variation selector: it belongs to the
+/// character before it.
+fn is_attached(c: char) -> bool {
+    is_variation_selector(c)
+        || matches!(
+            c.general_category(),
+            GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark
+        )
+}
+
+/// A character a joiner may stand beside: one a reader sees (not blank-like,
+/// not attached to another).
+fn is_visible(c: char) -> bool {
+    !is_blank_like(c) && !is_attached(c)
+}
+
+/// Whether the joiner at `i` stands where it belongs: ZWJ and ZWNJ between
+/// two visible characters (the one before found past any marks attached to
+/// it), a tag character inside a flag tag sequence (`tags[i]`).
+fn joiner_in_place(chars: &[char], tags: &[bool], i: usize) -> bool {
+    match chars[i] {
+        '\u{200c}' | '\u{200d}' => {
+            let before = chars[..i].iter().rev().find(|c| !is_attached(**c));
+            let after = chars.get(i + 1);
+            before.is_some_and(|c| is_visible(*c)) && after.is_some_and(|c| is_visible(*c))
+        }
+        _ => tags[i],
+    }
+}
+
+/// Which positions hold a flag tag sequence's tags: U+1F3F4 WAVING BLACK
+/// FLAG, then one or more of U+E0020–U+E007E, ended by U+E007F CANCEL TAG.
+fn tag_sequences(chars: &[char]) -> Vec<bool> {
+    let mut tags = vec![false; chars.len()];
+    for (i, c) in chars.iter().enumerate() {
+        if *c != '\u{1f3f4}' {
+            continue;
+        }
+        let mut j = i + 1;
+        while chars
+            .get(j)
+            .is_some_and(|c| ('\u{e0020}'..='\u{e007e}').contains(c))
+        {
+            j += 1;
+        }
+        if j > i + 1 && chars.get(j) == Some(&'\u{e007f}') {
+            tags[i + 1..=j].fill(true);
+        }
+    }
+    tags
 }
 
 /// Why a text isn't a display name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayNameRefusal {
-    /// Empty, or nothing but White_Space and joiners ([`is_joiner`]).
+    /// Empty, or nothing a reader would see ([`is_blank_like`]).
     Blank,
     /// A control character (General Category Cc).
     Control(char),
-    /// A format character (Cf) other than a joiner ([`is_joiner`]): a
-    /// bidi control, a zero-width space, a word joiner, a byte order mark.
+    /// A format character (Cf) other than a joiner where it belongs
+    /// ([`is_joiner`]): a bidi control, a zero-width space, a word joiner,
+    /// a byte order mark, a ZWJ at an end or doubled, a stray tag.
     Format(char),
     /// A line or paragraph separator (Zl, Zp).
     Separator(char),
@@ -107,7 +208,9 @@ impl fmt::Display for DisplayNameRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at = |c: &char| format!("U+{:04X}", u32::from(*c));
         match self {
-            Self::Blank => f.write_str("it is empty or only white space"),
+            Self::Blank => f.write_str(
+                "it is empty or shows nothing (only white space or invisible characters)",
+            ),
             Self::Control(c) => write!(f, "it has a control character ({})", at(c)),
             Self::Format(c) => write!(
                 f,
@@ -135,19 +238,24 @@ impl DisplayName {
     pub fn new(input: &str) -> Result<DisplayName, DisplayNameRefusal> {
         let nfc: String = input.nfc().collect();
         let name = nfc.trim_matches(is_white_space);
-        if name.chars().all(|c| is_white_space(c) || is_joiner(c)) {
+        if name.chars().all(is_blank_like) {
             return Err(DisplayNameRefusal::Blank);
         }
-        if let Some(refusal) = name.chars().find_map(|c| match c.general_category() {
-            GeneralCategory::Control => Some(DisplayNameRefusal::Control(c)),
-            GeneralCategory::Format if is_joiner(c) => None,
-            GeneralCategory::Format => Some(DisplayNameRefusal::Format(c)),
-            GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator => {
-                Some(DisplayNameRefusal::Separator(c))
-            }
-            GeneralCategory::PrivateUse => Some(DisplayNameRefusal::PrivateUse(c)),
-            _ => None,
-        }) {
+        let chars: Vec<char> = name.chars().collect();
+        let tags = tag_sequences(&chars);
+        for (i, &c) in chars.iter().enumerate() {
+            let refusal = match c.general_category() {
+                GeneralCategory::Control => DisplayNameRefusal::Control(c),
+                GeneralCategory::Format if is_joiner(c) && joiner_in_place(&chars, &tags, i) => {
+                    continue;
+                }
+                GeneralCategory::Format => DisplayNameRefusal::Format(c),
+                GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator => {
+                    DisplayNameRefusal::Separator(c)
+                }
+                GeneralCategory::PrivateUse => DisplayNameRefusal::PrivateUse(c),
+                _ => continue,
+            };
             return Err(refusal);
         }
         if name.chars().count() > MAX_DISPLAY_NAME_CHARS {
@@ -229,7 +337,7 @@ mod tests {
             "مرحبا",
             "a b",
             "x",
-            "ㅤ", // U+3164 isn't White_Space: it reads
+            "ㅤGenie", // U+3164 (a filler) beside text reads
         ] {
             let read = DisplayName::new(name).unwrap();
             assert_eq!(read.as_str(), name);
@@ -327,10 +435,57 @@ mod tests {
         ] {
             assert_eq!(DisplayName::new(&format!("a{c}b")), Err(Format(c)), "{c:?}");
         }
-        // Joiners alone show as nothing: blank.
-        for blank in ["\u{200d}", "\u{200c} \u{200d}", "\u{e0067}\u{e007f}"] {
+        // What shows as nothing is blank: joiners, tags, fillers,
+        // variation selectors, a Braille blank, unassigned ignorables.
+        for blank in [
+            "\u{200d}",
+            "\u{200c} \u{200d}",
+            "\u{e0067}\u{e007f}",
+            "\u{3164}",
+            "\u{fe0f}",
+            "\u{34f}",
+            "\u{2800}",
+            "\u{115f}\u{1160}",
+            "\u{e0100}",
+            "\u{2065}",
+            "\u{e0080}",
+            "\u{feff}",
+        ] {
             assert_eq!(DisplayName::new(blank), Err(Blank), "{blank:?}");
         }
+        // A joiner only where it belongs: between two visible characters,
+        // tags only in a flag tag sequence.
+        for (name, c) in [
+            ("Genie\u{200d}", '\u{200d}'),
+            ("\u{200d}Genie", '\u{200d}'),
+            ("a\u{200d}\u{200d}b", '\u{200d}'),
+            ("a\u{200d} b", '\u{200d}'),
+            ("a \u{200d}b", '\u{200d}'),
+            ("a\u{200d}\u{301}b", '\u{200d}'),
+            ("a\u{200d}\u{fe0f}", '\u{200d}'),
+            ("Genie\u{200c}", '\u{200c}'),
+            ("a\u{200c}\u{200d}b", '\u{200c}'),
+            ("Genie\u{e0041}", '\u{e0041}'),
+            ("Genie\u{e007f}", '\u{e007f}'),
+            ("🏴\u{e0067}\u{e0062}", '\u{e0067}'),
+            ("🏴\u{e007f}", '\u{e007f}'),
+            ("x\u{e0067}\u{e007f}", '\u{e0067}'),
+            ("🏴\u{e0067}\u{e007f}\u{e007f}", '\u{e007f}'),
+        ] {
+            assert_eq!(DisplayName::new(name), Err(Format(c)), "{name:?}");
+        }
+        // Before a joiner, a variation selector or a mark goes with its
+        // base: 🏳️‍🌈, a skin tone, an accented letter.
+        for name in [
+            "🏳\u{fe0f}\u{200d}🌈",
+            "👩\u{1f3fd}\u{200d}💻",
+            "e\u{301}\u{200d}x",
+            "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f} Genie",
+        ] {
+            assert!(DisplayName::new(name).is_ok(), "{name:?}");
+        }
+        // Combining marks aren't bounded apart from the 64 scalar values.
+        assert!(DisplayName::new(&format!("a{}", "\u{301}".repeat(63))).is_ok());
     }
 
     #[test]
@@ -357,6 +512,9 @@ mod tests {
             "it has an invisible format character (U+202E), such as a bidi control or a zero-width space"
         );
         assert_eq!(TooLong.to_string(), "it is longer than 64 characters");
-        assert_eq!(Blank.to_string(), "it is empty or only white space");
+        assert_eq!(
+            Blank.to_string(),
+            "it is empty or shows nothing (only white space or invisible characters)"
+        );
     }
 }

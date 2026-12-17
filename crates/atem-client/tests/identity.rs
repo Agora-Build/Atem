@@ -19,7 +19,7 @@ use support::{fixtures_dir, load};
 
 const FILE: &str = "session/identity-v1";
 
-const NOTE: &str = "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left or nothing but White_Space and joiners, else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), the joiners excepted: U+200C, U+200D and the tag characters U+E0020-U+E007F are Cf a name may hold (emoji ZWJ sequences, subdivision flags, Persian and Indic text; owner's ruling 2026-12-17), every other Cf (the bidi controls, U+200B, U+2060, U+FEFF among them) refused, else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.";
+const NOTE: &str = "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left or every character shows as nothing (White_Space, Cf, a variation selector U+180B-U+180D, U+180F, U+FE00-U+FE0F, U+E0100-U+E01EF, an Other_Default_Ignorable_Code_Point U+034F, U+115F-U+1160, U+17B4-U+17B5, U+2065, U+3164, U+FFA0, U+FFF0-U+FFF8, U+E0000, U+E0002-U+E001F, U+E0080-U+E00FF, U+E01F0-U+E0FFF, or U+2800), else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), the joiners where they belong excepted (owner's rulings 2026-12-17): U+200D and U+200C only between two visible characters (not first, last, doubled, or beside White_Space, a Cf, a default-ignorable, a variation selector or a combining mark Mn/Me; before it, variation selectors and combining marks are skipped to their base), the tag characters U+E0020-U+E007F only in a flag tag sequence (U+1F3F4, one or more of U+E0020-U+E007E, then U+E007F); every other Cf (the bidi controls, U+200B, U+2060, U+FEFF among them) refused. Every character in these vectors is assigned, or reserved default-ignorable, in Unicode 15.0, so a checker on older Unicode data (Python 3.12's unicodedata is 15.0.0) agrees with the 18.0.0 rule, else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.";
 
 /// A display-name case read as `name`.
 fn reads(case: &str, input: &str, name: &str) -> Value {
@@ -86,6 +86,22 @@ fn identity_vectors() -> Value {
             "persian_zero_width_non_joiner",
             "خانه\u{200c}ی من",
             "خانه\u{200c}ی من",
+        ),
+        reads(
+            "an_emoji_zwj_sequence_with_a_skin_tone",
+            "👩\u{1f3fd}\u{200d}💻",
+            "👩\u{1f3fd}\u{200d}💻",
+        ),
+        reads(
+            "a_subdivision_flag_beside_text",
+            "Genie 🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            "Genie 🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        ),
+        reads("a_filler_beside_text", "\u{3164}Genie", "\u{3164}Genie"),
+        reads(
+            "combining_marks_within_the_bound",
+            &format!("a{}", "\u{301}".repeat(63)),
+            &format!("\u{e1}{}", "\u{301}".repeat(62)),
         ),
         reads(
             "a_name_and_an_emoji_sequence",
@@ -163,6 +179,58 @@ fn identity_vectors() -> Value {
         refused("a_word_joiner", "a\u{2060}b", "format", Some('\u{2060}')),
         refused("a_language_tag", "a\u{e0001}b", "format", Some('\u{e0001}')),
         refused("only_joiners", "\u{200d}\u{200c}", "blank", None),
+        refused("only_a_hangul_filler", "\u{3164}", "blank", None),
+        refused("only_a_variation_selector", "\u{fe0f}", "blank", None),
+        refused("only_a_grapheme_joiner", "\u{34f}", "blank", None),
+        refused("only_a_braille_blank", "\u{2800}", "blank", None),
+        refused("only_hangul_fillers", "\u{115f}\u{1160}", "blank", None),
+        refused("only_a_supplementary_selector", "\u{e0100}", "blank", None),
+        refused(
+            "only_unassigned_ignorables",
+            "\u{2065}\u{e0080}",
+            "blank",
+            None,
+        ),
+        refused("a_zwj_last", "Genie\u{200d}", "format", Some('\u{200d}')),
+        refused("a_zwj_first", "\u{200d}Genie", "format", Some('\u{200d}')),
+        refused(
+            "a_zwj_doubled",
+            "a\u{200d}\u{200d}b",
+            "format",
+            Some('\u{200d}'),
+        ),
+        refused(
+            "a_zwj_before_a_space",
+            "a\u{200d} b",
+            "format",
+            Some('\u{200d}'),
+        ),
+        refused(
+            "a_zwj_before_a_mark",
+            "a\u{200d}\u{301}b",
+            "format",
+            Some('\u{200d}'),
+        ),
+        refused("a_zwnj_last", "Genie\u{200c}", "format", Some('\u{200c}')),
+        refused("a_stray_tag", "Genie\u{e0041}", "format", Some('\u{e0041}')),
+        refused(
+            "a_stray_cancel_tag",
+            "Genie\u{e007f}",
+            "format",
+            Some('\u{e007f}'),
+        ),
+        refused(
+            "a_flag_tag_sequence_not_ended",
+            "🏴\u{e0067}\u{e0062}",
+            "format",
+            Some('\u{e0067}'),
+        ),
+        refused(
+            "tags_without_the_flag",
+            "x\u{e0067}\u{e0062}\u{e007f}",
+            "format",
+            Some('\u{e0067}'),
+        ),
         refused(
             "only_tag_characters",
             "\u{e0067}\u{e0062}\u{e007f}",

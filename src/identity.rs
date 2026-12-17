@@ -94,7 +94,7 @@ pub fn atem_id(hostname: &str) -> String {
 fn note_replaced(old: &str, new: &str) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let line = replaced_line(old, new);
+    let line = replaced_line(old, new, sealed_under(old));
     let log = crate::runtime::client::Locator::default_paths().log;
     let written = std::fs::OpenOptions::new()
         .create(true)
@@ -108,10 +108,56 @@ fn note_replaced(old: &str, new: &str) {
     }
 }
 
-/// The line itself.
-pub(crate) fn replaced_line(old: &str, new: &str) -> String {
+/// Whether this host's device keys are sealed under a (replaced) id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealedKeys {
+    /// A sealed key file names that id: pairing again needs the device-key
+    /// reset first (the unlock asks under the old id, which no reader takes).
+    Under,
+    /// No sealed key file names it.
+    None,
+    /// A sealed key file couldn't be read.
+    Unknown,
+}
+
+/// Whether a sealed key file (`device_keys.sealed`, its `.next` or `.prev`)
+/// names `device_id` (its header's plain `device_id`).
+pub(crate) fn sealed_under(device_id: &str) -> SealedKeys {
+    let paths = crate::paths::CredPaths::default_paths();
+    let mut unknown = false;
+    for path in [
+        &paths.device_keys_sealed,
+        &paths.device_keys_next,
+        &paths.device_keys_prev,
+    ] {
+        match crate::memory::storage_key::SealedDeviceKeys::load_from(path) {
+            Ok(Some(file)) if file.device_id == device_id => return SealedKeys::Under,
+            Ok(_) => {}
+            Err(_) => unknown = true,
+        }
+    }
+    if unknown {
+        SealedKeys::Unknown
+    } else {
+        SealedKeys::None
+    }
+}
+
+/// The line itself. Pairing again needs the device-key reset first when
+/// the host's keys are sealed under the old id (`cred_agent::RESET`'s
+/// steps): `atem unpair` keeps them, and their unlock asks under the old id.
+pub(crate) fn replaced_line(old: &str, new: &str, keys: SealedKeys) -> String {
+    let way_out = match keys {
+        SealedKeys::Under => {
+            "Its relay room changed, and its device keys are sealed under the old id, so pairing again needs the device-key reset: move ~/.config/atem/cred into a backup folder (don't delete it), then atem unpair, then atem pair"
+        }
+        SealedKeys::None => "Its relay room changed: pair again (atem unpair, then atem pair)",
+        SealedKeys::Unknown => {
+            "Its relay room changed: pair again (atem unpair, then atem pair); if its device keys are sealed under the old id, move ~/.config/atem/cred into a backup folder (don't delete it) first"
+        }
+    };
     format!(
-        "atem: this host's atem_id \"{}\" isn't ASCII letters, digits and - only; replaced by \"{new}\". Its relay room changed: pair again (atem unpair, then atem pair)\n",
+        "atem: this host's atem_id \"{}\" isn't ASCII letters, digits and - only; replaced by \"{new}\". {way_out}\n",
         old.escape_debug()
     )
 }
@@ -234,7 +280,7 @@ pub(crate) fn host_line_of(host: &HostName, atem_id: Option<&str>) -> String {
     }
     notes.push(match atem_id {
         Some(id) => format!("atem_id {id}"),
-        None => "no atem_id yet: made at the first connection".into(),
+        None => "no atem_id yet: made when Atem's runtime starts".into(),
     });
     format!("{} ({})", host.name, notes.join("; "))
 }
@@ -409,10 +455,54 @@ mod tests {
         }
     }
 
+    /// A host whose device keys are sealed under the old id can't just
+    /// pair again (`atem unpair` keeps the keys, whose unlock asks under
+    /// the old id): its line names the device-key reset.
+    #[test]
+    fn a_host_with_keys_sealed_under_the_old_id_is_told_the_reset() {
+        let (_dir, _scope) = crate::test_profile::temp();
+        crate::paths::write_test_file(
+            &AtemConfig::config_path(),
+            "instance_id = \"550e8400-e29b-41d4-a716-446655440000\"\n\
+             atem_id = \"私のパソコン端末-e29b-550e8400\"\n",
+        );
+        let paths = crate::paths::CredPaths::default_paths();
+        let keys = crate::memory::device_keys::DeviceKeys::generate();
+        crate::memory::storage_key::SealedDeviceKeys::seal(
+            &keys,
+            "私のパソコン端末-e29b-550e8400",
+            "0a1b2c3d",
+            &[7; 32],
+        )
+        .unwrap()
+        .save_to(&paths.device_keys_sealed)
+        .unwrap();
+        assert_eq!(
+            sealed_under("私のパソコン端末-e29b-550e8400"),
+            SealedKeys::Under
+        );
+        assert_eq!(sealed_under("e29b41d4a716-550e8400"), SealedKeys::None);
+        atem_id("私のパソコン端末");
+        let log = crate::runtime::client::Locator::default_paths().log;
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "atem: this host's atem_id \"私のパソコン端末-e29b-550e8400\" isn't ASCII letters, digits and - only; replaced by \"e29b41d4a716-550e8400\". Its relay room changed, and its device keys are sealed under the old id, so pairing again needs the device-key reset: move ~/.config/atem/cred into a backup folder (don't delete it), then atem unpair, then atem pair\n"
+        );
+        // A key file that doesn't read: the reset named as a condition.
+        std::fs::write(&paths.device_keys_sealed, "{").unwrap();
+        assert_eq!(
+            sealed_under("私のパソコン端末-e29b-550e8400"),
+            SealedKeys::Unknown
+        );
+        assert!(
+            replaced_line("o", "n", SealedKeys::Unknown).ends_with("if its device keys are sealed under the old id, move ~/.config/atem/cred into a backup folder (don't delete it) first\n")
+        );
+    }
+
     #[test]
     fn the_line_escapes_what_a_terminal_would_run() {
         assert_eq!(
-            replaced_line("a\u{1b}[31m\nb", "x"),
+            replaced_line("a\u{1b}[31m\nb", "x", SealedKeys::None),
             "atem: this host's atem_id \"a\\u{1b}[31m\\nb\" isn't ASCII letters, digits and - only; replaced by \"x\". Its relay room changed: pair again (atem unpair, then atem pair)\n"
         );
     }
@@ -542,7 +632,7 @@ mod tests {
         );
         assert_eq!(
             host_line_of(&configured, None),
-            "我的电脑 (no atem_id yet: made at the first connection)"
+            "我的电脑 (no atem_id yet: made when Atem's runtime starts)"
         );
     }
 }

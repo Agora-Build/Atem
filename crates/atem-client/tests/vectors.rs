@@ -9114,6 +9114,11 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
             json!("a\u{2028}b"),
         ),
         ("welcome_display_name_no_private_use", json!("pua\u{e000}")),
+        (
+            "welcome_display_name_no_trailing_zwj",
+            json!("Genie\u{200d}"),
+        ),
+        ("welcome_display_name_no_stray_tag", json!("Genie\u{e0041}")),
         ("welcome_display_name_at_most_64", json!("名".repeat(65))),
     ] {
         cases.push(case(name, false, named(value)));

@@ -9754,8 +9754,9 @@ DISPLAY_NAME_CODES = ("blank", "control", "format", "separator", "private_use", 
 
 
 def display_name_joiner(c):
-    """The format characters a display name may hold (the owner's ruling,
-    2026-12-17): ZWNJ, ZWJ and the tag characters U+E0020-U+E007F."""
+    """The format characters a display name may hold where they belong (the
+    owner's rulings, 2026-12-17): ZWNJ, ZWJ and the tag characters
+    U+E0020-U+E007F."""
     return c in ("\u200c", "\u200d") or "\U000e0020" <= c <= "\U000e007f"
 
 
@@ -9765,12 +9766,68 @@ def atem_id_ok(text):
     return isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9-]{1,128}", text, re.ASCII) is not None
 
 
+def in_ranges(c, ranges):
+    return any(a <= ord(c) <= b for a, b in ranges)
+
+
+# Variation selectors, and Other_Default_Ignorable_Code_Point (PropList),
+# written here as the rule lists them.
+VARIATION_SELECTORS = ((0x180B, 0x180D), (0x180F, 0x180F), (0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+OTHER_DEFAULT_IGNORABLE = (
+    (0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x2065, 0x2065), (0x3164, 0x3164),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xE0000, 0xE0000), (0xE0002, 0xE001F),
+    (0xE0080, 0xE00FF), (0xE01F0, 0xE0FFF),
+)
+
+
+def display_name_blank_like(c):
+    """Shows as nothing: White_Space, Cf, a variation selector, another
+    default-ignorable, U+2800."""
+    return (
+        c in WHITE_SPACE or unicodedata.category(c) == "Cf" or in_ranges(c, VARIATION_SELECTORS)
+        or in_ranges(c, OTHER_DEFAULT_IGNORABLE) or c == "\u2800"
+    )
+
+
+def display_name_attached(c):
+    """A combining mark (Mn, Me) or a variation selector."""
+    return in_ranges(c, VARIATION_SELECTORS) or unicodedata.category(c) in ("Mn", "Me")
+
+
+def display_name_visible(c):
+    return not display_name_blank_like(c) and not display_name_attached(c)
+
+
+def display_name_tags(name):
+    """Positions inside a flag tag sequence: U+1F3F4, one or more of
+    U+E0020-U+E007E, then U+E007F."""
+    tags = [False] * len(name)
+    for i, c in enumerate(name):
+        if c != "\U0001f3f4":
+            continue
+        j = i + 1
+        while j < len(name) and "\U000e0020" <= name[j] <= "\U000e007e":
+            j += 1
+        if j > i + 1 and j < len(name) and name[j] == "\U000e007f":
+            for k in range(i + 1, j + 1):
+                tags[k] = True
+    return tags
+
+
+def display_name_joiner_in_place(name, tags, i):
+    if name[i] in ("\u200c", "\u200d"):
+        before = next((c for c in reversed(name[:i]) if not display_name_attached(c)), None)
+        after = name[i + 1] if i + 1 < len(name) else None
+        return before is not None and display_name_visible(before) and after is not None and display_name_visible(after)
+    return tags[i]
+
+
 def display_name_new(text):
     """A display name by its rule: NFC, White_Space trimmed at both ends,
-    then blank (nothing left, or nothing but White_Space and joiners), the
-    first Cc/Cf/Zl/Zp/Co character (a joiner's Cf excepted), or more than
-    64 scalar values refused. Returns (name, None, None) or (None, code,
-    at)."""
+    then blank (nothing left, or every character blank-like), the first
+    Cc/Cf/Zl/Zp/Co character (a joiner where it belongs excepted), or more
+    than 64 scalar values refused. Returns (name, None, None) or (None,
+    code, at)."""
     name = unicodedata.normalize("NFC", text)
     start, end = 0, len(name)
     while start < end and name[start] in WHITE_SPACE:
@@ -9778,11 +9835,12 @@ def display_name_new(text):
     while end > start and name[end - 1] in WHITE_SPACE:
         end -= 1
     name = name[start:end]
-    if all(c in WHITE_SPACE or display_name_joiner(c) for c in name):
+    if all(display_name_blank_like(c) for c in name):
         return None, "blank", None
-    for c in name:
+    tags = display_name_tags(name)
+    for i, c in enumerate(name):
         code = DISPLAY_NAME_REFUSED.get(unicodedata.category(c))
-        if code == "format" and display_name_joiner(c):
+        if code == "format" and display_name_joiner(c) and display_name_joiner_in_place(name, tags, i):
             continue
         if code is not None:
             return None, code, f"U+{ord(c):04X}"
@@ -9812,8 +9870,14 @@ def check_identity(file, data, report):
             case.equal(atem_id_ok(c["id"]), c["valid"], f"{c['name']}: {'valid' if c['valid'] else 'refused'}")
         case.check(any(c["valid"] for c in data["atem_id"]) and any(not c["valid"] for c in data["atem_id"]), "valid and refused ids")
         case.check(any(not c["valid"] and not c["id"].isascii() for c in data["atem_id"]), "a non-ASCII id refused")
-    with report.case(file, "display_name") as case:
+    with report.case(file, f"display_name (this checker's Unicode data: {unicodedata.unidata_version})") as case:
         cases = data["display_name"]
+        # The vectors hold only characters this checker's (older) data
+        # assigns, or reserved default-ignorables, so its verdicts are the
+        # 18.0.0 rule's.
+        unassigned = sorted({f"U+{ord(c):04X}" for c_ in cases for c in c_["input"]
+                             if unicodedata.category(c) == "Cn" and not in_ranges(c, OTHER_DEFAULT_IGNORABLE)})
+        case.equal(unassigned, [], "every character assigned in this checker's Unicode data")
         for c in cases:
             name, code, at = display_name_new(c["input"])
             case.equal(name, c.get("display_name"), f"{c['name']}: name")
@@ -9826,6 +9890,8 @@ def check_identity(file, data, report):
         case.check(any(c["wire"] and not c["input"].isascii() for c in cases), "a name in another script, as it travels")
         for joiner, what in (("\u200d", "an emoji ZWJ sequence"), ("\u200c", "a ZWNJ"), ("\U000e007f", "a tag sequence")):
             case.check(any(c["wire"] and joiner in c["input"] for c in cases), f"{what}, as it travels")
+            case.check(any(c.get("at") == f"U+{ord(joiner):04X}" for c in cases), f"{what}: a joiner out of place refused")
+        case.check(sum(c.get("refused") == "blank" and c["input"].strip() != "" for c in cases) >= 8, "invisible-only names blank")
         for bidi in ("\u061c", "\u200e", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\u200b", "\u2060", "\ufeff"):
             case.check(any(c.get("at") == f"U+{ord(bidi):04X}" for c in cases), f"U+{ord(bidi):04X} refused")
 

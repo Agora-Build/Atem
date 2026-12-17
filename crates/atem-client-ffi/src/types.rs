@@ -1198,9 +1198,12 @@ record! {
         /// (Atem's proposal, for Astation's agreement).
         pub verifier: Option<VerifierInventory>,
         /// What a person calls the host, any script, in its canonical form
-        /// (designs/atem-identity.md), absent when the host sent none: show
-        /// it where the host's `atem_device_id` was shown (Atem's proposal,
-        /// for Astation's agreement).
+        /// (designs/atem-identity.md), absent when the host sent none (a
+        /// host sends it to native members only). Show it beside the
+        /// host's `atem_device_id`, never in its place (names aren't
+        /// unique), in a bidi isolate (Atem's proposal and asks, for
+        /// Astation's agreement: designs/atem-identity.md "Showing a
+        /// name").
         pub display_name: Option<String>,
         /// The whole welcome (canonical JSON).
         pub json: String,

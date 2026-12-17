@@ -5668,7 +5668,7 @@ mod tests {
             assert_eq!(status, "auth");
             assert!(!data["atem_id"].is_empty());
             assert!(!data["hostname"].is_empty());
-            assert!(!data["display_name"].is_empty());
+            assert_eq!(data["display_name"], "私のパソコン 🚀");
             assert_eq!(data["pairing_code"].len(), 8);
             assert!(
                 data["pairing_code"]
@@ -5691,7 +5691,7 @@ mod tests {
                 .unwrap();
         });
 
-        let (_state, mut client) = isolated_client("atem-test-denial");
+        let (_state, mut client) = named_client("atem-test-denial", "私のパソコン 🚀");
         let error = client
             .connect(&format!("ws://{address}"))
             .await
@@ -6654,23 +6654,100 @@ mod tests {
         }
     }
 
-    /// The pairing `auth` (and the relay link's `hello`) carry the host's
-    /// display name beside its hostname (designs/atem-identity.md; Atem's
-    /// proposal, for Astation's agreement): any script, as config.toml
-    /// sets it.
-    #[tokio::test]
-    async fn the_pairing_auth_carries_the_display_name() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A test client whose profile's config.toml names the host `name`.
+    fn named_client(atem_id: &str, name: &str) -> (tempfile::TempDir, AstationClient) {
+        let directory = tempfile::tempdir().unwrap();
         crate::paths::write_test_file(
-            &dir.path().join("config.toml"),
-            "display_name = \"私のパソコン 🚀\"\n",
+            &directory.path().join("config.toml"),
+            format!("display_name = {}\n", toml::Value::String(name.into())),
         );
-        let mut client = AstationClient::new().with_profile(crate::profile::Sources::in_dir(dir.path()));
-        assert_eq!(client.display_name(), "私のパソコン 🚀");
-        // Unset: the hostname's, whatever it is here.
-        let dir = tempfile::tempdir().unwrap();
-        client = AstationClient::new().with_profile(crate::profile::Sources::in_dir(dir.path()));
-        let expected = crate::identity::display_name(&Default::default()).name.into_string();
-        assert_eq!(client.display_name(), expected);
+        let client = AstationClient::new_with_test_state(atem_id, directory.path());
+        (directory, client)
+    }
+
+    /// The name the client sends: config.toml's, any script; a value that
+    /// fails the rule is never sent (the default, a display name, instead).
+    #[test]
+    fn the_client_sends_the_configured_name_or_a_valid_default() {
+        let (_dir, client) = named_client("atem-test-name", "私のパソコン 👨\u{200d}💻");
+        assert_eq!(client.display_name(), "私のパソコン 👨\u{200d}💻");
+        for bad in ["evil\u{202e}gpj", "Genie\u{200d}", "a\u{7}b", "   "] {
+            let (_dir, client) = named_client("atem-test-name", bad);
+            let sent = client.display_name();
+            assert_ne!(sent, bad);
+            assert_eq!(
+                atem_client::identity::DisplayName::read(&sent).map(|n| n.into_string()),
+                Some(sent.clone()),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The relay identity link's `hello` carries the display name beside
+    /// the hostname (designs/atem-identity.md; Atem's proposal, for
+    /// Astation's agreement).
+    #[tokio::test]
+    async fn the_relay_hello_carries_the_display_name() {
+        let (_dir, mut client) = named_client("atem-test-hello", "私のパソコン 🚀");
+        let (url, server) = recording_peer().await;
+        let base = url.replace("ws://", "http://");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.connect_relay_identity(&base, "mac-hello"),
+        )
+        .await;
+        let Some(AstationMessage::StatusUpdate { status, data }) = server.await.unwrap() else {
+            panic!("no hello reached the relay");
+        };
+        assert_eq!(status, "hello");
+        assert_eq!(data["display_name"], "私のパソコン 🚀");
+        assert!(!data["hostname"].is_empty());
+    }
+
+    /// The relay's `POST /api/pair` carries the display name beside the
+    /// hostname.
+    #[tokio::test]
+    async fn the_pair_registration_carries_the_display_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, client) = named_client("atem-test-register", "我的电脑 🚀");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..n]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some(at) = text.find("\r\n\r\n") {
+                    let length = text[..at]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if request.len() >= at + 4 + length {
+                        let body = request[at + 4..at + 4 + length].to_vec();
+                        let reply = "{\"code\":\"12345678\"}";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        return serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                    }
+                }
+                if n == 0 {
+                    panic!("the request ended early");
+                }
+            }
+        });
+        let code = client
+            .register_pair(&format!("http://{address}"))
+            .await
+            .unwrap();
+        assert_eq!(code, "12345678");
+        let body = server.await.unwrap();
+        assert_eq!(body["display_name"], "我的电脑 🚀");
+        assert!(body["hostname"].is_string());
     }
 }

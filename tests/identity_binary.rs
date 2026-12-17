@@ -53,14 +53,17 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
     );
     let (_, err, ok) = sandbox.atem(&["config", "set", "display_name", "   "]);
     assert!(!ok);
-    assert!(err.contains("it is empty or only white space"), "{err}");
+    assert!(
+        err.contains("it is empty or shows nothing (only white space or invisible characters)"),
+        "{err}"
+    );
 
     // Read only: the old id reads as none, nothing is written.
     let (out, err, ok) = sandbox.atem(&["status"]);
     assert!(ok, "{out}{err}");
     assert!(
         out.contains(
-            "Host:           私のパソコン 🚀 (no atem_id yet: made at the first connection)"
+            "Host:           私のパソコン 🚀 (no atem_id yet: made when Atem's runtime starts)"
         ),
         "{out}"
     );

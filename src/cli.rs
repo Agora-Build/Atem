@@ -948,7 +948,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                         // Any script; the shared core's rule
                         // (designs/atem-identity.md), stored canonical.
                         let name = atem_client::identity::DisplayName::new(&value).map_err(
-                            |why| anyhow::anyhow!("'{value}' isn't a display name: {why}"),
+                            |why| anyhow::anyhow!("\"{}\" isn't a display name: {why}", value.escape_debug()),
                         )?;
                         crate::config::AtemConfig::store_display_name(Some(name.as_str()))?;
                         println!("display_name = {name}");

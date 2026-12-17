@@ -1441,7 +1441,7 @@ pub(crate) mod tests {
             report
                 .host
                 .value
-                .ends_with("no atem_id yet: made at the first connection)"),
+                .ends_with("no atem_id yet: made when Atem's runtime starts)"),
             "{}",
             report.host.value
         );
@@ -1474,9 +1474,10 @@ pub(crate) mod tests {
         crate::paths::write_test_file(&config, "atem_id = \"私のパソコン端末-e29b-550e8400\"\n");
         let host = report(dir.path()).host.value;
         assert!(
-            host.ends_with("(the hostname; no atem_id yet: made at the first connection)")
-                || host
-                    .ends_with("(from the atem_id; no atem_id yet: made at the first connection)"),
+            host.ends_with("(the hostname; no atem_id yet: made when Atem's runtime starts)")
+                || host.ends_with(
+                    "(from the atem_id; no atem_id yet: made when Atem's runtime starts)"
+                ),
             "{host}"
         );
         assert_eq!(

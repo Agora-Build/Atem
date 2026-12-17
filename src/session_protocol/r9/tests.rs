@@ -773,13 +773,15 @@ fn welcome_names_the_verifier_inventory() {
     }
 }
 
-/// Every welcome names the host as a person calls it, any script, once the
-/// runtime set it (designs/atem-identity.md; Atem's proposal, for
-/// Astation's agreement): none before, the new one in the welcomes after a
-/// change, a channel already welcomed keeping what it was told. It is no
+/// A native member's welcome names the host as a person calls it, any
+/// script, once the runtime set it (designs/atem-identity.md; Atem's
+/// proposal, for Astation's agreement): none before, the new one in the
+/// welcomes after a change, a channel already welcomed keeping what it was
+/// told. Only to native members: by default the name is the machine's full
+/// hostname, so a scoped service or a browser grant gets none. It is no
 /// feature.
 #[test]
-fn welcome_names_the_display_name() {
+fn welcome_names_the_display_name_to_native_members() {
     use atem_client::identity::DisplayName;
     let mut rig = Rig::new();
     rig.link_up();
@@ -788,16 +790,45 @@ fn welcome_names_the_display_name() {
     assert_eq!(w.display_name, None);
     assert!(w.to_json()["data"].get("display_name").is_none());
     rig.engine
-        .set_display_name(Some(DisplayName::new("私のパソコン 🚀").unwrap()));
+        .set_display_name(Some(DisplayName::new("私のパソコン 👨\u{200d}💻").unwrap()));
     rig.advance(1000);
-    rig.connect("ch-bot", bot());
-    let w = welcome(&mut rig, "ch-bot");
+    rig.connect("ch-phone-2", phone());
+    let w = welcome(&mut rig, "ch-phone-2");
     assert_eq!(
         w.display_name.as_ref().map(DisplayName::as_str),
-        Some("私のパソコン 🚀")
+        Some("私のパソコン 👨\u{200d}💻")
     );
-    assert_eq!(w.to_json()["data"]["display_name"], "私のパソコン 🚀");
+    assert_eq!(
+        w.to_json()["data"]["display_name"],
+        "私のパソコン 👨\u{200d}💻"
+    );
     assert!(!w.features.iter().any(|f| f.contains("display")));
+    assert_eq!(
+        welcome(&mut rig, "ch-phone").display_name,
+        None,
+        "told before"
+    );
+    rig.advance(1000);
+    rig.connect("ch-bot", bot());
+    assert_eq!(welcome(&mut rig, "ch-bot").display_name, None, "a service");
+    let wall = rig.now.host.wall_ms;
+    let (grant, key) = rig.log.grant(
+        "dev-phone",
+        "aaaaaaaa-1111-4111-8111-000000000003",
+        HOST,
+        1,
+        Some(SID),
+        &["view"],
+        wall,
+        wall + 600_000,
+    );
+    rig.advance(1000);
+    rig.connect("ch-browser", Identity::browser(grant, key).unwrap());
+    assert_eq!(
+        welcome(&mut rig, "ch-browser").display_name,
+        None,
+        "a browser grant"
+    );
 }
 
 /// Step 3 teaches the host the new device-list entries (project grants,

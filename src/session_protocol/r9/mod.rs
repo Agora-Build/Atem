@@ -1080,9 +1080,9 @@ impl R9Host {
         host
     }
 
-    /// This host's display name for the welcomes that follow (none: the
-    /// welcome carries none). A channel already welcomed keeps what it was
-    /// told.
+    /// This host's display name for the welcomes that follow, a native
+    /// member's (none: the welcome carries none). A channel already
+    /// welcomed keeps what it was told.
     pub fn set_display_name(&mut self, name: Option<atem_client::identity::DisplayName>) {
         self.display_name = name;
     }
@@ -2023,8 +2023,13 @@ impl R9Host {
             // agreement).
             verifier: Some(atem_client::membership::VerifierInventory::ours()),
             // What a person calls this host (designs/atem-identity.md;
-            // Atem's proposal, for Astation's agreement).
-            display_name: self.display_name.clone(),
+            // Atem's proposal, for Astation's agreement), to native members
+            // only: by default it is the machine's full hostname, which
+            // often names a person; a scoped service or a browser grant
+            // has the host's id.
+            display_name: (authority.client_kind == ClientKind::Native)
+                .then(|| self.display_name.clone())
+                .flatten(),
         };
         let frame = match channel.seal(&welcome.to_bytes(), mono) {
             Ok(frame) => frame,

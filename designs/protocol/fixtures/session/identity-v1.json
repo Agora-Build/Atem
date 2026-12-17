@@ -177,6 +177,30 @@
       "wire": true
     },
     {
+      "display_name": "👩🏽‍💻",
+      "input": "👩🏽‍💻",
+      "name": "an_emoji_zwj_sequence_with_a_skin_tone",
+      "wire": true
+    },
+    {
+      "display_name": "Genie 🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "input": "Genie 🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "name": "a_subdivision_flag_beside_text",
+      "wire": true
+    },
+    {
+      "display_name": "ㅤGenie",
+      "input": "ㅤGenie",
+      "name": "a_filler_beside_text",
+      "wire": true
+    },
+    {
+      "display_name": "á́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́",
+      "input": "á́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́",
+      "name": "combining_marks_within_the_bound",
+      "wire": false
+    },
+    {
       "display_name": "Brent 👨‍💻",
       "input": "Brent 👨‍💻",
       "name": "a_name_and_an_emoji_sequence",
@@ -395,6 +419,125 @@
     },
     {
       "at": null,
+      "input": "ㅤ",
+      "name": "only_a_hangul_filler",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "️",
+      "name": "only_a_variation_selector",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "͏",
+      "name": "only_a_grapheme_joiner",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "⠀",
+      "name": "only_a_braille_blank",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "ᅟᅠ",
+      "name": "only_hangul_fillers",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "󠄀",
+      "name": "only_a_supplementary_selector",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "⁥󠂀",
+      "name": "only_unassigned_ignorables",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "Genie‍",
+      "name": "a_zwj_last",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "‍Genie",
+      "name": "a_zwj_first",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "a‍‍b",
+      "name": "a_zwj_doubled",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "a‍ b",
+      "name": "a_zwj_before_a_space",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "a‍́b",
+      "name": "a_zwj_before_a_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200C",
+      "input": "Genie‌",
+      "name": "a_zwnj_last",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0041",
+      "input": "Genie󠁁",
+      "name": "a_stray_tag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E007F",
+      "input": "Genie󠁿",
+      "name": "a_stray_cancel_tag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0067",
+      "input": "🏴󠁧󠁢",
+      "name": "a_flag_tag_sequence_not_ended",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0067",
+      "input": "x󠁧󠁢󠁿",
+      "name": "tags_without_the_flag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": null,
       "input": "󠁧󠁢󠁿",
       "name": "only_tag_characters",
       "refused": "blank",
@@ -467,7 +610,7 @@
   "kind": "vectors",
   "max_display_name_chars": 64,
   "name": "session/identity-v1",
-  "note": "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left or nothing but White_Space and joiners, else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), the joiners excepted: U+200C, U+200D and the tag characters U+E0020-U+E007F are Cf a name may hold (emoji ZWJ sequences, subdivision flags, Persian and Indic text; owner's ruling 2026-12-17), every other Cf (the bidi controls, U+200B, U+2060, U+FEFF among them) refused, else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.",
+  "note": "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left or every character shows as nothing (White_Space, Cf, a variation selector U+180B-U+180D, U+180F, U+FE00-U+FE0F, U+E0100-U+E01EF, an Other_Default_Ignorable_Code_Point U+034F, U+115F-U+1160, U+17B4-U+17B5, U+2065, U+3164, U+FFA0, U+FFF0-U+FFF8, U+E0000, U+E0002-U+E001F, U+E0080-U+E00FF, U+E01F0-U+E0FFF, or U+2800), else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), the joiners where they belong excepted (owner's rulings 2026-12-17): U+200D and U+200C only between two visible characters (not first, last, doubled, or beside White_Space, a Cf, a default-ignorable, a variation selector or a combining mark Mn/Me; before it, variation selectors and combining marks are skipped to their base), the tag characters U+E0020-U+E007F only in a flag tag sequence (U+1F3F4, one or more of U+E0020-U+E007E, then U+E007F); every other Cf (the bidi controls, U+200B, U+2060, U+FEFF among them) refused. Every character in these vectors is assigned, or reserved default-ignorable, in Unicode 15.0, so a checker on older Unicode data (Python 3.12's unicodedata is 15.0.0) agrees with the 18.0.0 rule, else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.",
   "requires": "identity",
   "unicode_version": "18.0.0"
 }
