@@ -84,6 +84,14 @@ fn a_custodians_grant_over_r9_ends_the_unlock() {
         link.requests.is_empty(),
         "no link path: Astation isn't a custodian"
     );
+    // The unlock owes a rotation (row 9's `unlock_owed`): epoch 2 follows.
+    rig.heads();
+    rig.until_complete(2);
+    assert!(
+        rig.begun().iter().any(|l| l.contains("(unlock)")),
+        "{:?}",
+        rig.begun()
+    );
 }
 
 /// `no_custody` from one custodian is recorded (`recorded`) and shown, the
