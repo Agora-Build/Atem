@@ -23,6 +23,7 @@ pub mod storage_key;
 pub mod cred_agent;
 pub mod custody;
 pub mod custody_grant;
+pub mod custody_unlock;
 pub mod cred_keys;
 pub mod account_keys;
 pub mod project_names;
@@ -47,6 +48,8 @@ mod k_agent_tests;
 mod custody_tests;
 #[cfg(test)]
 mod custody_grant_tests;
+#[cfg(test)]
+mod custody_unlock_tests;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
