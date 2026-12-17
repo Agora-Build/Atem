@@ -3754,15 +3754,17 @@ fn a_revocation_while_the_clock_is_behind_outlives_the_rollback() {
 /// Re-review N1b: a live browser admitted at a later wall time than its
 /// revocation (the clock went back in between) is kept until its expiry;
 /// the high-water mark covers that entry, so a quarantine after one damage
-/// lasts until the grant's true end.
+/// lasts until the grant's true end. A is issued 20 min after the rig's
+/// start, past the window after the high-water mark the pin seeded: that
+/// mark alone ends a quarantine before A does.
 #[test]
 fn a_live_revocation_during_a_rollback_outlives_one_damage() {
     let mut rig = Rig::new();
     rig.engine = R9Host::new(Limits::default(), Some(&rig.journal));
     rig.link_up();
     rig.connect("ph", phone());
-    rig.advance(1000);
-    let a = browser_of(&mut rig, 1); // until W + 50
+    rig.advance(20 * 60_000);
+    let a = browser_of(&mut rig, 1); // W: until W + 50; the seed + 65 is W + 45
     rig.connect("a1", a.clone());
     rig.attached("a1");
     rig.now.host.wall_ms -= 120 * 60_000;
@@ -3781,7 +3783,9 @@ fn a_live_revocation_during_a_rollback_outlives_one_damage() {
     rig.attached("ph2");
     assert_quarantined(&mut rig, "a2", a.clone());
     rig.advance(revoked::SAFE_WINDOW_MS + 2000);
-    rig.now.host.wall_ms += 60 * 60_000; // about W + 10
+    // W + 47: past the window on both clocks and past the seed's floor
+    // (W + 45); A is still valid.
+    rig.now.host.wall_ms += 102 * 60_000;
     rig.advance(1000);
     assert_quarantined(&mut rig, "a3", a);
 }
