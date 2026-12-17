@@ -376,6 +376,9 @@ pub struct Driver {
     seen_pid: Option<u32>,
     /// The reason of the begin that is out.
     begun: Option<Reason>,
+    /// An alarm an answer raised (its code and generation), until a full
+    /// look reads the agent's own record.
+    alarm: Option<(String, u64)>,
     /// `D` was ahead of the wall clock at the last begin (ruling O18).
     d_ahead: bool,
 }
@@ -701,15 +704,18 @@ impl Driver {
     /// The alarm that stops rotations in the committed generation, if any
     /// (ruling O24).
     fn alarmed(&self, facts: &Facts) -> Option<&str> {
-        let status = self.status.as_deref()?;
-        let alarm = status.alarm.as_ref()?;
+        let status = self.status.as_deref();
+        let (code, alarm_gen) = match (&self.alarm, status.and_then(|s| s.alarm.as_ref())) {
+            (Some((code, generation)), _) => (code.as_str(), *generation),
+            (None, Some(alarm)) => (alarm.code.as_str(), alarm.host_trust_gen),
+            (None, None) => return None,
+        };
         let generation = facts
             .list
             .as_ref()
             .and_then(|l| l.host_trust_gen)
-            .or(status.list.host_trust_gen);
-        (generation.is_none() || generation == Some(alarm.host_trust_gen))
-            .then_some(alarm.code.as_str())
+            .or(status.and_then(|s| s.list.host_trust_gen));
+        (generation.is_none() || generation == Some(alarm_gen)).then_some(code)
     }
 
     fn on_look(&mut self, seen: Seen, facts: &Facts, out: &mut Vec<Out>) {
@@ -767,6 +773,8 @@ impl Driver {
                     None => {}
                     Some(Ok(status)) => {
                         self.status_error = None;
+                        // The agent's own record of an alarm is the truth.
+                        self.alarm = None;
                         self.adopt(&status, facts, out);
                         self.status = Some(status);
                     }
@@ -1035,6 +1043,7 @@ impl Driver {
                     "alarm" => {
                         let code = answered.alarm.clone().unwrap_or_else(|| "?".into());
                         out.push(Out::Line(alarm_text(&code)));
+                        self.alarm = Some((code, run.host_trust_gen));
                         self.lose_run(out);
                         self.owed = None;
                         self.full_now = true;

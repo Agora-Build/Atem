@@ -144,6 +144,17 @@ impl HostClock {
         std::thread::sleep(4 * PASS);
     }
 
+    /// Moves the wall and monotonic clocks `ms` on together (time passing:
+    /// the delegated clock `D` follows), then waits for a host pass (with
+    /// slack, as `add_mono`).
+    pub fn advance(&self, ms: u64) {
+        self.apply(|o| {
+            o.wall += ms as i64;
+            o.mono += ms;
+        });
+        std::thread::sleep(4 * PASS);
+    }
+
     /// Sets the delegated clock's fields (`None`: their defaults), then
     /// waits one host pass.
     pub fn set_delegated(&self, delegated: Option<Delegated>) {

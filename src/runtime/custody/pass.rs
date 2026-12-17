@@ -141,17 +141,12 @@ impl HostBridge {
         let list = self.membership.as_ref().map(|m| {
             let membership = m.membership();
             let head = m.head();
-            let custodians = match &self.custody.custodians {
-                Some((at, devices)) if *at == head => devices.clone(),
-                _ => {
-                    let devices: Vec<String> = atem_client::custody::custodians(membership)
-                        .into_iter()
-                        .map(|c| c.device_id)
-                        .collect();
-                    self.custody.custodians = Some((head, devices.clone()));
-                    devices
-                }
-            };
+            // Computed each pass: a Recovery Kit manager's `recovery_add`
+            // takes effect on the host's clock at the same head.
+            let custodians: Vec<String> = atem_client::custody::custodians(membership)
+                .into_iter()
+                .map(|c| c.device_id)
+                .collect();
             let unreconciled = if m.is_frozen() {
                 Some("frozen")
             } else if m.held().is_some() {
@@ -189,9 +184,9 @@ impl HostBridge {
         Facts {
             mono_ms: now_mono,
             d_ms,
-            wall_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64),
+            // The host clock's wall time (the debug hook's in tests), as
+            // `D` reads it.
+            wall_ms: crate::session_protocol::membership::host_now().wall_ms,
             list,
             link: LinkFacts {
                 ready: station.is_some_and(|s| s.custody.ready()),

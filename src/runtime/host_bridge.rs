@@ -1949,7 +1949,7 @@ impl HostBridge {
         if custody_put {
             crate::runtime::test_hooks::crash_point(
                 "crash_after_custody_put",
-                "after a custody put went, before its answer",
+                "crash_after_custody_put (a custody put went, its answer not read)",
             );
         }
         #[cfg(test)]

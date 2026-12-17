@@ -38,8 +38,6 @@ pub struct Custody {
     running: bool,
     /// The facts of the last pass (for the status line).
     pub facts: Facts,
-    /// The custodians at the committed head, as last computed.
-    pub custodians: Option<(atem_client::membership::Head, Vec<String>)>,
 }
 
 impl Custody {
@@ -50,7 +48,6 @@ impl Custody {
             generation: 0,
             running: false,
             facts: Facts::default(),
-            custodians: None,
         }
     }
 
@@ -68,7 +65,6 @@ impl Custody {
             self.generation += 1;
             self.driver = Driver::new();
             self.facts = Facts::default();
-            self.custodians = None;
         }
     }
 
