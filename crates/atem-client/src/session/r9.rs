@@ -1223,6 +1223,11 @@ pub enum Incoming {
     /// A `host_enc_key` (H→C), the answer to `host_enc_key_get` or
     /// `host_enc_key_new`.
     HostEncKey(Box<HostEncKey>),
+    /// An `unlock_pending` (H→C), the answer to `unlock_get` (unlock
+    /// custody, feature `host.unlock`).
+    UnlockPending(Box<crate::session::unlock::UnlockPending>),
+    /// An `unlock_result` (H→C), the answer to `unlock_answer`.
+    UnlockResult(crate::session::unlock::UnlockResult),
     /// Any other message (r8's session ops, terminal-v1, chat-v1).
     Other,
 }
@@ -1275,6 +1280,12 @@ impl Incoming {
                 Incoming::ControlRecordsResult(ControlRecordsResult::from_data(data)?)
             }
             "host_enc_key" => Incoming::HostEncKey(Box::new(HostEncKey::from_data(data)?)),
+            "unlock_pending" => Incoming::UnlockPending(Box::new(
+                crate::session::unlock::UnlockPending::from_data(data)?,
+            )),
+            "unlock_result" => {
+                Incoming::UnlockResult(crate::session::unlock::UnlockResult::from_data(data)?)
+            }
             _ => Incoming::Other,
         })
     }

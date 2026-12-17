@@ -147,6 +147,14 @@ pub enum Need {
     /// host policy (the answer drafts a device-list entry only a manager
     /// signs).
     HostEncKey,
+    /// `unlock_get` and `unlock_answer` (unlock custody's carrier,
+    /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`): a
+    /// `native` member; the host also checks that it is a custodian at its
+    /// committed head when it handles the request
+    /// ([`crate::session::unlock::may_unlock`]: in effect, holding `manage`,
+    /// with a P-256 `auth_key`), as for the host policy. A service or a
+    /// browser never is.
+    Unlock,
 }
 
 impl Need {
@@ -183,6 +191,7 @@ impl Need {
             ("session", "control_records") => Need::ControlRecords,
             ("session", "alert_list") => Need::Alerts,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
+            ("session", "unlock_get" | "unlock_answer") => Need::Unlock,
             // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md
             // §4): listing and browsing them, and choosing or creating one
             // with `host_launch`, need what launching needs; deleting one
@@ -810,7 +819,8 @@ impl Authority {
                 Need::HostPolicy
                 | Need::ControlRecords
                 | Need::HostEncKey
-                | Need::HostSendersStatus,
+                | Need::HostSendersStatus
+                | Need::Unlock,
             ) => self.client_kind == ClientKind::Native,
             (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
             (None, Need::Seen) => control,

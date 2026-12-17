@@ -23,7 +23,11 @@
 //! - [`workspace`]: agent workspaces' wire types and validators
 //!   (designs/agent-workspaces.md §4, `host.workspaces`);
 //! - [`agent_options`]: agent sign-in modes and models' wire types and
-//!   validators (designs/agent-auth.md §3 and §4, `host.agent_options`).
+//!   validators (designs/agent-auth.md §3 and §4, `host.agent_options`);
+//! - [`unlock`]: unlock custody's ops (`unlock_get`, `unlock_pending`,
+//!   `unlock_answer`, `unlock_result`; e2e-encryption.md "Unlock custody
+//!   (#234)", `host.unlock`), who may call them, and the host's memo of the
+//!   outcomes a resend gets again.
 use rand_core::{OsRng, RngCore};
 
 pub mod agent_options;
@@ -41,6 +45,7 @@ pub mod mark;
 pub mod r9;
 pub mod revision;
 pub mod terminal;
+pub mod unlock;
 pub mod wire;
 pub mod workspace;
 
