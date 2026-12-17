@@ -40,7 +40,7 @@ the design's order, and gives every outcome:
 - a custodian's check of an unlock request, with the window W (7 days,
   owner decision 2026-12-14) and the stale-key confirmation;
 - the release log's alarm;
-- the host's check of a grant, and the home Astation's branch.
+- the host's check of a grant, at its committed head.
 
 The script refuses unless each outcome is the one its case was built for.
 
@@ -353,7 +353,7 @@ ACCOUNT = "acct-test-1"
 HOST = "host-a"
 UNLOCK_AUTH_SEED = b"\x33" * 32  # step 0-1's unlock-auth key
 RESET_UNLOCK_AUTH_SEED = b"\x34" * 32  # the same host's after a reset (fresh keys)
-AGAIN_UNLOCK_AUTH_SEED = b"\x36" * 32  # the same host's after `atem pair verify --again` (device keys kept)
+AGAIN_UNLOCK_AUTH_SEED = b"\x36" * 32  # the same host's at generation 2 (paired again; here a new unlock-auth key)
 E_SECRET = b"\xaa" * 32  # step 2a's single-use unlock key E
 
 
@@ -501,7 +501,7 @@ def chain():
          {"action": "add", "member": member_json("dev-desk", ["control", "manage", "view"])}),
         ("C8", "dev-phone demoted to control and view: no longer a custodian",
          {"action": "set_roles", "device_id": "dev-phone", "roles": ["control", "view"]}),
-        ("C9", "host-a verified again (`atem pair verify --again`): a newer add_host, generation 2",
+        ("C9", "host-a paired again (atem unpair, then atem pair): a newer add_host, generation 2",
          {"action": "add_host", "host": {"host_id": HOST, "host_key": {"alg": "ed25519", "pub": b64u(KEYS["host-a-gen-2"]["host_pub"])}, "host_trust_gen": 2}}),
         ("C10", "host-a removed",
          {"action": "remove_host", "host_id": HOST}),
@@ -1057,16 +1057,16 @@ def host_judge(state, host, written, held_keys, rotation, outcome, stored, devic
             return {"action": "retry", "why": "a copy below the put: no Station answers so"}
         # A held kid with another key_check is a forgery, logged or not.
         if body["storage_kid"] in held_keys and not keyed(body):
-            return {"action": "alarm", "why": "forgery: a copy naming a kid the host holds, with another key_check: atem pair verify --again"}
+            return {"action": "alarm", "why": "forgery: a copy naming a kid the host holds, with another key_check: let running work finish, then atem unpair, then atem pair"}
         if order(body) == (gen, epoch) and body["storage_kid"] == kid and logged(body):
             if device is not None and body["custodian"]["device_id"] != device:
                 return {"action": "retry", "why": "this rotation's copy for another custodian: nothing moves"}
             return {"action": "done"}
         if not (logged(body) or keyed(body)):
-            return {"action": "alarm", "why": "a copy the host never wrote, under its own key: atem pair verify --again"}
+            return {"action": "alarm", "why": "a copy the host never wrote, under its own key: let running work finish, then atem unpair, then atem pair"}
         nxt = next_epoch(written, gen, [body["epoch"]])
         if nxt > MAX_SAFE:
-            return {"action": "alarm", "why": "the next epoch would pass 2^53-1: atem pair verify --again"}
+            return {"action": "alarm", "why": "the next epoch would pass 2^53-1: let running work finish, then atem unpair, then atem pair"}
         return {"action": "next_epoch", "epoch": nxt, "why": "past its write log and the Station's copy, its own"}
     return {"action": "retry", "why": outcome}
 
@@ -1198,11 +1198,11 @@ def make_grant(name, *, signer, signer_secret=None, request, key, account=ACCOUN
                   "encapped_key": enc_key.hex(), "ciphertext": ct.hex(), "sealed_hash": sealed_hash(enc_key, ct).hex()}
 
 
-def accept_grant(state, request, wire, home_sign_pub=None):
+def accept_grant(state, request, wire):
     """The host's check of an unlock grant, in the design's order, at its
-    committed head (`state`), or, on a host with no list pinned, the home
-    branch (I4): the signature against the home's pinned astation_sign_pub.
-    Then the open with E. Returns the storage key."""
+    committed head (`state`); a host with no list pinned accepts none (no
+    home Astation's branch: owner decision 2026-12-16). Then the open with
+    E. Returns the storage key."""
     statement = base64.b64decode(wire["grant"]["statement"], validate=True)
     signature = base64.b64decode(wire["grant"]["signature"], validate=True)
     fields = dec(statement)
@@ -1216,21 +1216,16 @@ def accept_grant(state, request, wire, home_sign_pub=None):
         raise Refused("malformed")
     if len(fields[5]) != 32 or len(fields[6]) != 32:
         raise Refused("malformed")
-    if state is None:
-        if not p256_verify(home_sign_pub, signature, statement):
-            raise Refused("bad_signature")
-        expected_account = ACCOUNT
-    else:
-        standing = state.standing(signer)
-        if standing == "absent":
-            raise Refused("signer_unknown")
-        if standing == "not_p256":
-            raise Refused("signer_not_p256")
-        if standing != "custodian":
-            raise Refused("signer_not_custodian", standing)
-        if not p256_verify(state.members[signer]["pub"], signature, statement):
-            raise Refused("bad_signature")
-        expected_account = state.account
+    standing = state.standing(signer)
+    if standing == "absent":
+        raise Refused("signer_unknown")
+    if standing == "not_p256":
+        raise Refused("signer_not_p256")
+    if standing != "custodian":
+        raise Refused("signer_not_custodian", standing)
+    if not p256_verify(state.members[signer]["pub"], signature, statement):
+        raise Refused("bad_signature")
+    expected_account = state.account
     req = dec(request)
     if account != expected_account or device_id != HOST:
         raise Refused("mismatch", "account or device")
@@ -1290,14 +1285,14 @@ def unlock_hints(name, *, unlock_id, created_at, request_hash, recipients, resol
 
 # ------------------------------------------------------------ the vectors
 
-LEGACY_KID = "0a1b2c3d"  # the kid the home Astation held before #234 (step 2a's old kid)
+LEGACY_KID = "0a1b2c3d"  # the kid epoch 1 names as prev: an earlier sealed file's (step 2a's old kid)
 STORAGE = {
     # host-a, generation 1, by epoch; epoch 1's key is step 2a's new storage key 32 x ee
     1: ("4e5f6a7b", b"\xee" * 32),
     2: ("5c6d7e8f", b"\xf2" * 32),
     3: ("6d7e8f90", b"\xf3" * 32),
 }
-GEN2 = ("7e8f90a1", b"\xf4" * 32)  # host-a verified again: generation 2, epoch 1 (keys kept)
+GEN2 = ("7e8f90a1", b"\xf4" * 32)  # host-a paired again: generation 2, epoch 1
 RESET = ("8f90a1b2", b"\xf5" * 32)  # host-a reset instead: generation 2, epoch 1, fresh keys
 CONFLICT = ("90a1b2c3", b"\xf6" * 32)  # a second epoch-1 key (a host bug)
 RESTORED = ("a1b2c3d4", b"\xf7" * 32)  # epoch 2 again, from a cred/state.json restored from a backup
@@ -1333,12 +1328,12 @@ def build():
                     created_at=CREATED[n], storage_key=STORAGE[n][1], **kw)
 
     # Valid copies: one per step of a host's life.
-    e1_mac = obj("e1-dev-mac", "epoch 1, the first custody rotation after #234 (from the key the home Astation held, prev 0a1b2c3d), to dev-mac at head 6", head=H(6), **e(1))
+    e1_mac = obj("e1-dev-mac", "epoch 1, the first custody rotation (prev 0a1b2c3d, an earlier sealed file's kid), to dev-mac at head 6", head=H(6), **e(1))
     e1_phone = obj("e1-dev-phone", "epoch 1 to dev-phone, the other custodian at head 6", custodian="dev-phone", head=H(6), **e(1))
     e2_mac = obj("e2-dev-mac", "epoch 2, the rotation at the next unlock, at head 7 (dev-desk, an Ed25519 manager, isn't a custodian, so no copy goes to it)", head=H(7), **e(2))
     obj("e2-dev-phone", "epoch 2 to dev-phone", custodian="dev-phone", head=H(7), **e(2))
     e3_mac = obj("e3-dev-mac", "epoch 3, the rotation at once when dev-phone lost manage (head 8): dev-mac alone", head=H(8), **e(3))
-    g2_mac = obj("g2e1-dev-mac", "generation 2 (`atem pair verify --again` at head 9: a new host_channel_key and a new unlock-auth key, the device keys kept): epochs start again at 1, prev the kid of epoch 3",
+    g2_mac = obj("g2e1-dev-mac", "generation 2 (host-a paired again at head 9: a new host_channel_key and, here, a new unlock-auth key): epochs start again at 1, prev the kid of epoch 3",
                  host_key="host-a-gen-2", gen=2, epoch=1, kid=GEN2[0], prev=STORAGE[3][0], created_at=CREATED[4], head=H(9), storage_key=GEN2[1],
                  unlock_seed=AGAIN_UNLOCK_AUTH_SEED)
     obj("reset-dev-mac", "the alternative history where host-a was reset (fresh keys, a new unlock-auth key): generation 2, epoch 1, no prev",
@@ -1778,23 +1773,16 @@ def build():
         ("device-mismatch", 7, "other-device", "mismatch"),
         ("v1-grant", 7, "v1", "malformed"),
         ("extra-field", 7, "extra-field", "malformed"),
-        ("home-branch", None, "by-dev-mac", "accepted"),
-        ("home-branch-forged", None, "forged", "bad_signature"),
     ]
     grant_checks = []
     for name, head, grant_name, expected in grant_cases:
         try:
-            key = accept_grant(None if head is None else states[head], r2, grants[grant_name]["wire"],
-                               home_sign_pub=KEYS["dev-mac"]["auth_pub"])
+            key = accept_grant(states[head], r2, grants[grant_name]["wire"])
             got = {"outcome": "accepted", "storage_key": key.hex()}
         except Refused as e_:
             got = {"outcome": e_.code}
         assert got["outcome"] == expected, f"grant {name}: {got} != {expected}"
-        case = {"name": name, "host_head": head, "request": "for-epoch-2", "grant": grant_name, "expect": got}
-        if head is None:
-            case["note"] = "I4: a host with no device list pinned checks the home Astation's grant with its pinned astation_sign_pub (dev-mac's auth_key)"
-            case["home_astation_sign_pub"] = KEYS["dev-mac"]["auth_pub"].hex()
-        grant_checks.append(case)
+        grant_checks.append({"name": name, "host_head": head, "request": "for-epoch-2", "grant": grant_name, "expect": got})
 
     hints = unlock_hints("unlock-1", unlock_id="3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b", created_at=req_now * 1000,
                          request_hash=sha256(r2), recipients=states[7].custodians(),

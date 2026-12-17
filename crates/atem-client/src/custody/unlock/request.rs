@@ -16,11 +16,11 @@
 //! unlock-auth key, whose public half a custodian takes from the copy it
 //! holds (`unlock_auth_pub`), which the host's device-list key signed.
 //!
-//! One reader, [`UnlockRequest::parse`], for a custodian, a home Astation's
-//! branch and the host reading back its own request in flight alike,
-//! bounded at [`MAX_STATEMENT_BYTES`] before anything is decoded. It is
-//! strict; anything it refuses is not an `atem-unlock-request-v1` (a
-//! custodian's `bad_request`, step 2). Its rules beyond the label and the
+//! One reader, [`UnlockRequest::parse`], for a custodian and the host
+//! reading back its own request in flight alike, bounded at
+//! [`MAX_STATEMENT_BYTES`] before anything is decoded. It is strict;
+//! anything it refuses is not an `atem-unlock-request-v1` (a custodian's
+//! `bad_request`, step 2). Its rules beyond the label and the
 //! field count are Atem's reading, for Astation's agreement (the design
 //! names the fields, not their bounds): `account` 1 to 128 bytes of UTF-8
 //! (a custody copy's `account_id`); `device_id` the list's id rule (a
@@ -152,8 +152,8 @@ impl UnlockRequest {
         Ok(())
     }
 
-    /// The one reader of a statement's exact bytes (a custodian's, a home's
-    /// branch's and the host's own): at most [`MAX_STATEMENT_BYTES`],
+    /// The one reader of a statement's exact bytes (a custodian's and the
+    /// host's own): at most [`MAX_STATEMENT_BYTES`],
     /// checked before decoding; the label, exactly nine fields, each by its
     /// rule ([`check`](Self::check)). Lossless. Every refusal is
     /// `Error::Malformed`.

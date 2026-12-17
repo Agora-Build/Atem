@@ -50,7 +50,7 @@
 //!   its seal's `info`, a custodian's checks of a request
 //!   ([`unlock::check_request`]), the time bound (W, the stale-key facts,
 //!   the release log), `atem-unlock-grant-v2` (the custodian's builder and
-//!   the host's check, with the home's branch, [`unlock::check_grant`]),
+//!   the host's check at its committed head, [`unlock::check_grant`]),
 //!   and which answers end an unlock ([`unlock::UnlockRun`]). Their codes
 //!   are their own ([`unlock::DeniedCode`], [`unlock::GrantCode`]): a
 //!   custodian's `denied.code` and the host's refusal of a grant.

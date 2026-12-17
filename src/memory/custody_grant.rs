@@ -484,10 +484,7 @@ pub fn finish(
         &pending.device_id,
     )
     .map_err(refused)?;
-    let signer = checked
-        .signer()
-        .expect("the list's judge verifies its signer")
-        .to_string();
+    let signer = checked.signer().to_string();
     // Step 5: the open with E, kept until a grant's key opens the file.
     let opened = {
         let e_secret = Zeroizing::new(pending.e_secret.to_bytes());
