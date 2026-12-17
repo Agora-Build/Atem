@@ -15,11 +15,13 @@
 //! - `custody_begin{created_at, reason}`: a rotation. `created_at` is a
 //!   reading of the delegated clock `D` the runtime passes in, since it is
 //!   in the seal's `info` (plan ruling O2). Refused unless the list is
-//!   reconciled and holds a custodian, with no rotation running, no alarm in
-//!   this generation (O24) and the keys not opened from `.prev`. The epoch
-//!   and kid, the copies' write-log entries and the rotation are written to
-//!   `cred/state.json` before `device_keys.sealed.next` (O1); the copies
-//!   (bodies without `sig`, their sealed parts) come back to be signed.
+//!   reconciled and holds a custodian, the keys are this device's pinned
+//!   keys and weren't opened from `.prev`, with no rotation running and no
+//!   alarm in this generation (O24). The epoch and kid, the copies'
+//!   write-log entries and the rotation are written to `cred/state.json`
+//!   (after the floor, `cred/custody_floor`) before
+//!   `device_keys.sealed.next` (O1); the copies (bodies without `sig`,
+//!   their sealed parts) come back to be signed.
 //! - `custody_seal_for{device_id}`: the running rotation's copy for one
 //!   custodian at the committed head now: the one already sealed (the same
 //!   bytes), or a fresh one for a custodian that joined, logged first.
@@ -34,10 +36,19 @@
 //!   runtime names, doesn't hold it back), `device_keys.sealed` becomes
 //!   `.prev` and `.next` becomes `device_keys.sealed`; `.prev` is deleted
 //!   after a rotation that followed a custodian's removal or demotion, and
-//!   a plain `device_keys` at the first completion. Decided durably first,
-//!   then rolled forward (at the agent's next start too).
+//!   a plain `device_keys` at the first completion. Decided durably first
+//!   (and only once `.next` carries the rotation's key), then rolled
+//!   forward (at the agent's next start too).
 //! - `custody_status`: the state, read only (resent on a dropped
 //!   connection).
+//!
+//! **Who holds which file's key.** The state records the custodians each
+//! custody file's key was sealed for: the current file's (`last_complete`)
+//! and the `.prev` custody keeps (`kept_prev`). An unlock may promote a
+//! custody file another way (a `.next` an earlier process left, or a kept
+//! `.prev`): the next begin finds it current and takes its record for the
+//! current file's. That set decides which `.prev` goes and what the copies
+//! name as `prev_storage_kid`.
 //!
 //! **Files across a crash.** Every step is a write that the next start
 //! reads correctly: a rotation recorded but not live (its key went with the
@@ -45,7 +56,7 @@
 //! `.prev` (a custodian's newest copy may name its kid: the file table's
 //! "the unfinished `.next` becomes `.prev`"); a completion recorded
 //! (`completing`) is rolled forward by [`roll_forward`] at the agent's start,
-//! every step idempotent.
+//! every step idempotent, or abandoned when no file carries its key.
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
@@ -56,6 +67,7 @@ use atem_client::custody::{
 };
 use atem_client::encoding::{Hash32, b64u, b64u_decode};
 use atem_client::membership::Membership;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::account_keys::AccountKeys;
@@ -64,9 +76,9 @@ use crate::memory::device_keys::DeviceKeys;
 use crate::memory::storage_key::{
     SealedDeviceKeys, StorageKey, new_storage_key, new_storage_kid, promote_next,
 };
-use crate::memory::trust::TrustStore;
-use crate::paths::CredPaths;
-use crate::session_protocol::membership::{ListRefused, committed_head};
+use crate::memory::trust::{AstationTrust, TrustStore};
+use crate::paths::{CredPaths, PairingPaths};
+use crate::session_protocol::membership::committed_head;
 
 /// The custody ops this agent serves: `"custody": 1` in its `status`.
 pub const CUSTODY_VERSION: u32 = 1;
@@ -74,9 +86,37 @@ pub const CUSTODY_VERSION: u32 = 1;
 /// Whether this build serves the custody requests. Off in release builds
 /// until the cutover (plan row 13) turns custody on everywhere, as the
 /// runtime's custody gate is; on in debug builds, where the runtime asks
-/// for them only behind its debug hook.
+/// for them only behind its debug hook. Tests turn it off with
+/// [`serve_off`].
 pub fn served() -> bool {
+    #[cfg(test)]
+    if SERVE_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
     cfg!(any(test, debug_assertions))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SERVE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: this thread's agent behaves as a release build's (custody
+/// not served) until the guard is dropped.
+#[cfg(test)]
+pub(crate) fn serve_off() -> ServeOff {
+    SERVE_OFF.with(|off| off.set(true));
+    ServeOff
+}
+
+#[cfg(test)]
+pub(crate) struct ServeOff;
+
+#[cfg(test)]
+impl Drop for ServeOff {
+    fn drop(&mut self) {
+        SERVE_OFF.with(|off| off.set(false));
+    }
 }
 
 // The refusals' codes (`cred_keys::Coded`), stable for the runtime.
@@ -85,11 +125,15 @@ pub const CUSTODY_OFF: &str = "custody_off";
 /// The keys were opened from `.prev`: no rotation until an unlock opens the
 /// current file.
 pub const VIA_PREV: &str = "via_prev";
-/// The committed list is frozen or held: no new copies until it is
-/// reconciled.
+/// The committed list is frozen or held, or an unfinished device-list write
+/// waits for the runtime's replay: no new copies until it is reconciled.
 pub const LIST_NOT_RECONCILED: &str = "list_not_reconciled";
+/// The list is another account's or genesis's than the running rotation's.
+pub const LIST_CHANGED: &str = "list_changed";
 /// This device isn't verified, or its list isn't its verified account's.
 pub const NOT_VERIFIED: &str = "not_verified";
+/// The keys the agent holds aren't the ones pinned for this device.
+pub const KEYS_NOT_PINNED: &str = "keys_not_pinned";
 /// This host has no `add_host` in effect at its committed head (or not at
 /// the running rotation's generation).
 pub const HOST_NOT_CURRENT: &str = "host_not_current";
@@ -100,12 +144,14 @@ pub const ROTATION_RUNNING: &str = "rotation_running";
 /// A `.next` file no custody rotation wrote (an earlier rotation's, which
 /// its own flow settles), or a storage-key rotation of that flow pending.
 pub const NEXT_IN_THE_WAY: &str = "next_in_the_way";
-/// An alarm in this generation stops new copies until `atem pair verify
-/// --again` (plan ruling O24).
+/// An alarm in this generation stops new copies until the host is paired
+/// again (`atem unpair`, then `atem pair`: plan ruling O24, with `atem pair
+/// verify --again` dropped, owner decision 2026-12-16).
 pub const CUSTODY_ALARM: &str = "custody_alarm";
-/// The custody state in cred/state.json doesn't read.
+/// The custody state in cred/state.json, or its floor, doesn't read.
 pub const CUSTODY_STATE: &str = "custody_state";
-/// The sealed files aren't the ones this agent holds the key for.
+/// The sealed files aren't the ones this agent holds the keys for (a
+/// rotation whose `.next` is gone is abandoned with it).
 pub const FILES_CHANGED: &str = "files_changed";
 /// No rotation is running in this agent (none began, or it was abandoned,
 /// completed, or lost with an earlier process).
@@ -127,11 +173,21 @@ pub const BAD_REQUEST: &str = "bad_request";
 /// complete one's, one per custodian sealed to (a list holds at most 256
 /// members).
 pub const MAX_LOG: usize = 1024;
+/// At most this many custodians recorded for one file's key.
+pub const MAX_HOLDERS: usize = 256;
+/// A `created_at` more than this far past the agent's own wall clock is
+/// refused (a unit error in the runtime's `D` reading would date copies
+/// every custodian refuses `created_in_future`): 30 days.
+pub const MAX_AHEAD_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// A `reason` the agent doesn't know is kept as given, up to this long.
+pub const MAX_REASON_BYTES: usize = 64;
 
 /// Why a rotation starts (e2e-encryption.md "The host's lifecycle", "When it
 /// writes"): recorded with it, and shown in `custody_status`. The agent
-/// decides nothing by it (which `.prev` goes is its own reading).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// decides nothing by it (which `.prev` goes is its own reading), so a
+/// value it doesn't know (a newer runtime's) is kept as it is: 1 to 64
+/// bytes of `[a-z0-9_]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     /// Right after an unlock.
@@ -140,7 +196,7 @@ pub enum Reason {
     Custodians,
     /// The 24-hour keep-alive.
     KeepAlive,
-    /// The host's own `add_host` changed (`atem pair verify --again`).
+    /// The host's own `add_host` changed.
     AddHost,
     /// A custodian left during the rotation before.
     FollowUp,
@@ -148,6 +204,24 @@ pub enum Reason {
     NextEpoch,
     /// `atem pair`'s first rotation.
     Pairing,
+    /// One this agent doesn't know.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl Reason {
+    fn valid(&self) -> bool {
+        match self {
+            Reason::Other(text) => {
+                !text.is_empty()
+                    && text.len() <= MAX_REASON_BYTES
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            }
+            _ => true,
+        }
+    }
 }
 
 // ------------------------------------------------------- the durable state
@@ -174,6 +248,15 @@ impl OrderWire {
             epoch: self.epoch,
         }
     }
+
+    fn ok(self) -> bool {
+        order_ok(self.host_trust_gen, self.epoch)
+    }
+}
+
+/// A generation and epoch each 1 to 2^53−1.
+fn order_ok(host_trust_gen: u64, epoch: u64) -> bool {
+    (1..=MAX_SAFE_INTEGER).contains(&host_trust_gen) && (1..=MAX_SAFE_INTEGER).contains(&epoch)
 }
 
 /// One write-log entry: a copy logged before its put ([`Written`]), with
@@ -227,8 +310,8 @@ pub enum Phase {
     /// with no live rotation in this agent, it was abandoned (or lost with
     /// an earlier process).
     Running,
-    /// Every custodian done: the promotion is decided and rolled forward
-    /// ([`roll_forward`]).
+    /// Every custodian done and `.next` carrying its key: the promotion is
+    /// decided and rolled forward ([`roll_forward`]).
     Completing,
 }
 
@@ -247,9 +330,9 @@ pub struct RotationRecord {
     pub head_seq: u64,
     pub head_hash: String,
     pub phase: Phase,
-    /// At its completion `.prev` is deleted: a custodian the last complete
-    /// rotation sealed to (who may hold the current file's key) was no
-    /// custodian when this one began.
+    /// At its completion `.prev` is deleted: a custodian the current file's
+    /// key was sealed for (who may hold it) was no custodian when this
+    /// rotation began.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drop_prev: bool,
 }
@@ -263,20 +346,21 @@ impl RotationRecord {
     }
 }
 
-/// The last complete rotation: its key is the current file's.
+/// A custody file: the rotation whose key it is under, and every custodian
+/// that key was sealed for (who may hold it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CompleteRecord {
+pub struct HeldFile {
     pub host_trust_gen: u64,
     pub epoch: u64,
     pub storage_kid: String,
     pub created_at: u64,
-    /// Every custodian it sealed a copy for: who may hold its key.
     pub custodians: Vec<String>,
 }
 
 /// An alarm (e2e-encryption.md "The host's reading of the answers",
-/// "Alarm"): no copies in its generation until `atem pair verify --again`.
+/// "Alarm"): no copies in its generation until the host is paired again
+/// (`atem unpair`, then `atem pair`; owner decision 2026-12-16).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlarmRecord {
@@ -286,6 +370,8 @@ pub struct AlarmRecord {
     /// Wall-clock ms when the agent raised it.
     pub raised_at: u64,
 }
+
+const ALARM_CODES: [&str; 3] = ["never_written", "forged_key_check", "epoch_overflow"];
 
 /// cred/state.json's `custody` object (plan ruling O1), read strictly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,14 +388,42 @@ pub struct CustodyState {
     pub highest: Option<OrderWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation: Option<RotationRecord>,
+    /// The current file's: the last complete rotation, or a custody file an
+    /// unlock promoted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_complete: Option<CompleteRecord>,
+    pub last_complete: Option<HeldFile>,
+    /// The `.prev` custody keeps: the file the current one replaced, or an
+    /// unfinished rotation's `.next`, kept because a custodian's newest copy
+    /// may name its kid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_prev: Option<HeldFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alarm: Option<AlarmRecord>,
+    /// When a begin found this state lost (cred/state.json rewritten
+    /// without it) and drew past the floor: wall-clock ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_at: Option<u64>,
 }
 
 fn id_ok(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128
+}
+
+fn custody_state_error(error: impl std::fmt::Display) -> anyhow::Error {
+    Coded::error(
+        CUSTODY_STATE,
+        format!("cred/state.json's custody state doesn't read ({error})"),
+    )
+}
+
+impl HeldFile {
+    fn ok(&self) -> bool {
+        crate::memory::crypto::valid_kid(&self.storage_kid)
+            && order_ok(self.host_trust_gen, self.epoch)
+            && self.created_at <= MAX_SAFE_INTEGER
+            && self.custodians.len() <= MAX_HOLDERS
+            && self.custodians.iter().all(|d| id_ok(d))
+    }
 }
 
 impl CustodyState {
@@ -326,25 +440,14 @@ impl CustodyState {
         let Some(value) = trust.custody() else {
             return Ok(Self::new());
         };
-        let state: Self = serde_json::from_value(value.clone()).map_err(|e| {
-            Coded::error(
-                CUSTODY_STATE,
-                format!("cred/state.json's custody state doesn't read ({e})"),
-            )
-        })?;
-        state.check().map_err(|e| {
-            Coded::error(
-                CUSTODY_STATE,
-                format!("cred/state.json's custody state doesn't read ({e})"),
-            )
-        })?;
+        let state: Self = serde_json::from_value(value.clone()).map_err(custody_state_error)?;
+        state.check().map_err(custody_state_error)?;
         Ok(state)
     }
 
     /// The bounds of every field.
     fn check(&self) -> Result<()> {
         let kid = crate::memory::crypto::valid_kid;
-        let safe = |n: u64| n <= MAX_SAFE_INTEGER;
         if self.v != 1 {
             bail!("version {}", self.v);
         }
@@ -353,28 +456,40 @@ impl CustodyState {
         }
         for entry in &self.log {
             if !kid(&entry.storage_kid)
-                || !safe(entry.host_trust_gen)
-                || !safe(entry.epoch)
+                || !order_ok(entry.host_trust_gen, entry.epoch)
                 || !id_ok(&entry.device_id)
             {
                 bail!("a write-log entry");
             }
             entry.written()?;
         }
+        if self.highest.is_some_and(|h| !h.ok()) {
+            bail!("the highest order");
+        }
         if let Some(r) = &self.rotation
             && (!kid(&r.storage_kid)
+                || !order_ok(r.host_trust_gen, r.epoch)
                 || r.prev_storage_kid
                     .as_deref()
                     .is_some_and(|p| !kid(p) || p == r.storage_kid)
+                || !(1..=MAX_SAFE_INTEGER).contains(&r.head_seq)
                 || Hash32::from_hex(&r.head_hash).is_err()
-                || !safe(r.created_at))
+                || r.created_at > MAX_SAFE_INTEGER
+                || !r.reason.valid())
         {
             bail!("the rotation");
         }
-        if let Some(c) = &self.last_complete
-            && (!kid(&c.storage_kid) || c.custodians.iter().any(|d| !id_ok(d)))
-        {
+        if self.last_complete.as_ref().is_some_and(|f| !f.ok()) {
             bail!("the last complete rotation");
+        }
+        if self.kept_prev.as_ref().is_some_and(|f| !f.ok()) {
+            bail!("the kept .prev");
+        }
+        if self.alarm.as_ref().is_some_and(|a| {
+            !ALARM_CODES.contains(&a.code.as_str())
+                || !(1..=MAX_SAFE_INTEGER).contains(&a.host_trust_gen)
+        }) {
+            bail!("the alarm");
         }
         Ok(())
     }
@@ -426,6 +541,7 @@ impl CustodyState {
         let mut kids: BTreeSet<String> = self.log.iter().map(|e| e.storage_kid.clone()).collect();
         kids.extend(self.rotation.iter().map(|r| r.storage_kid.clone()));
         kids.extend(self.last_complete.iter().map(|c| c.storage_kid.clone()));
+        kids.extend(self.kept_prev.iter().map(|c| c.storage_kid.clone()));
         kids
     }
 
@@ -434,11 +550,167 @@ impl CustodyState {
             .as_ref()
             .filter(|a| a.host_trust_gen == host_trust_gen)
     }
+
+    /// `record`'s file: its rotation, and the custodians the log says it
+    /// sealed for.
+    fn file_of(&self, record: &RotationRecord) -> HeldFile {
+        let mut custodians: Vec<String> = self
+            .log
+            .iter()
+            .filter(|w| w.order() == record.order() && w.storage_kid == record.storage_kid)
+            .map(|w| w.device_id.clone())
+            .collect();
+        custodians.sort();
+        custodians.dedup();
+        HeldFile {
+            host_trust_gen: record.host_trust_gen,
+            epoch: record.epoch,
+            storage_kid: record.storage_kid.clone(),
+            created_at: record.created_at,
+            custodians,
+        }
+    }
+
+    /// The custody file under `kid`, if one is recorded.
+    fn file_under(&self, kid: Option<&str>) -> Option<HeldFile> {
+        let kid = kid?;
+        [&self.last_complete, &self.kept_prev]
+            .into_iter()
+            .flatten()
+            .find(|f| f.storage_kid == kid)
+            .cloned()
+    }
 }
 
+// ------------------------------------------------------------- the floor
+
+/// `cred/custody_floor`, beside cred/state.json's custody state and written
+/// before it, only ever raised (as `cred/trust_gen_floor` is the host trust
+/// generation's): the highest order the host wrote, its latest rotation's
+/// kid, and the alarm of its highest generation. A rewrite of
+/// cred/state.json by a build that drops the custody state (one released
+/// before it kept the fields it doesn't know) can then pull no epoch back,
+/// hide no running rotation's `.next` and lift no alarm. Builds released
+/// before it never touch this file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Floor {
+    pub v: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest: Option<OrderWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<FloorRotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<FloorAlarm>,
+}
+
+/// The latest rotation begun: its order and kid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorRotation {
+    pub host_trust_gen: u64,
+    pub epoch: u64,
+    pub storage_kid: String,
+}
+
+/// The alarm of the highest generation alarmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorAlarm {
+    pub code: String,
+    pub host_trust_gen: u64,
+}
+
+impl Floor {
+    fn check(&self) -> Result<()> {
+        if self.v != 1 {
+            bail!("version {}", self.v);
+        }
+        if self.highest.is_some_and(|h| !h.ok())
+            || self.rotation.as_ref().is_some_and(|r| {
+                !order_ok(r.host_trust_gen, r.epoch)
+                    || !crate::memory::crypto::valid_kid(&r.storage_kid)
+            })
+            || self.alarm.as_ref().is_some_and(|a| {
+                !ALARM_CODES.contains(&a.code.as_str())
+                    || !(1..=MAX_SAFE_INTEGER).contains(&a.host_trust_gen)
+            })
+        {
+            bail!("a field out of bounds");
+        }
+        Ok(())
+    }
+
+    /// Raised to what `state` holds; whether anything rose.
+    fn raise_to(&mut self, state: &CustodyState) -> bool {
+        let before = self.clone();
+        if let Some(h) = state.highest
+            && self.highest.is_none_or(|f| h.order() > f.order())
+        {
+            self.highest = Some(h);
+        }
+        if let Some(r) = &state.rotation {
+            let newer = self.rotation.as_ref().is_none_or(|f| {
+                r.order()
+                    > Order {
+                        host_trust_gen: f.host_trust_gen,
+                        epoch: f.epoch,
+                    }
+            });
+            if newer {
+                self.rotation = Some(FloorRotation {
+                    host_trust_gen: r.host_trust_gen,
+                    epoch: r.epoch,
+                    storage_kid: r.storage_kid.clone(),
+                });
+            }
+        }
+        if let Some(a) = &state.alarm
+            && self
+                .alarm
+                .as_ref()
+                .is_none_or(|f| a.host_trust_gen > f.host_trust_gen)
+        {
+            self.alarm = Some(FloorAlarm {
+                code: a.code.clone(),
+                host_trust_gen: a.host_trust_gen,
+            });
+        }
+        *self != before
+    }
+
+    fn alarm_in(&self, host_trust_gen: u64) -> Option<&FloorAlarm> {
+        self.alarm
+            .as_ref()
+            .filter(|a| a.host_trust_gen == host_trust_gen)
+    }
+}
+
+/// The floor on disk (`None`: never written); one that doesn't read is
+/// `custody_state`, and custody stops.
+fn load_floor(paths: &CredPaths) -> Result<Option<Floor>> {
+    let raw = match std::fs::read(&paths.custody_floor) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(custody_floor_error(error)),
+    };
+    let floor: Floor = serde_json::from_slice(&raw).map_err(custody_floor_error)?;
+    floor.check().map_err(custody_floor_error)?;
+    Ok(Some(floor))
+}
+
+fn custody_floor_error(error: impl std::fmt::Display) -> anyhow::Error {
+    Coded::error(
+        CUSTODY_STATE,
+        format!("cred/custody_floor doesn't read ({error})"),
+    )
+}
+
+// --------------------------------------------------- reading and writing
+
 /// Reads, changes and writes the custody state under `state.lock` (the
-/// rest of cred/state.json as another writer left it). Nothing is written
-/// when `change` fails.
+/// rest of cred/state.json as another writer left it), raising the floor
+/// first, durably. Nothing is written when `change` fails.
 fn update_state<T>(
     paths: &CredPaths,
     change: impl FnOnce(&mut CustodyState) -> Result<T>,
@@ -447,6 +719,16 @@ fn update_state<T>(
         let mut state = CustodyState::of(store)?;
         let out = change(&mut state)?;
         state.check()?;
+        let mut floor = load_floor(paths)?.unwrap_or(Floor {
+            v: 1,
+            ..Floor::default()
+        });
+        if floor.raise_to(&state) {
+            crate::memory::crypto::write_private(
+                &paths.custody_floor,
+                &serde_json::to_vec(&floor)?,
+            )?;
+        }
         store.set_custody(state.to_value());
         Ok(out)
     })
@@ -502,8 +784,6 @@ pub struct Keys<'a> {
     pub device_id: &'a str,
     pub storage_kid: &'a str,
     pub storage_key: &'a [u8; 32],
-    /// The current key is held outside this host (a custodian or the home).
-    pub escrowed: bool,
     pub via_prev: bool,
 }
 
@@ -569,7 +849,8 @@ pub struct Answered {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alarm: Option<String>,
     pub why: String,
-    /// Every custodian at the committed head is done: `custody_complete`.
+    /// Every custodian at the committed head (one at least) is done:
+    /// `custody_complete`.
     pub complete: bool,
 }
 
@@ -592,7 +873,9 @@ pub struct Completed {
 /// The committed list as custody reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListStatus {
-    /// `open`, `frozen`, `held`, `not_pinned`, `failed` or `not_verified`.
+    /// `open`, `frozen`, `held`, `replay` (an unfinished device-list write
+    /// waits for the runtime's replay), `not_pinned`, `failed` or
+    /// `not_verified`.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_seq: Option<u64>,
@@ -622,19 +905,34 @@ pub struct Status {
     pub unlocked: bool,
     pub via_prev: bool,
     pub list: ListStatus,
-    /// Why the custody state doesn't read (custody is stopped).
+    /// Why the custody state or its floor doesn't read (custody is stopped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation: Option<RotationStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_complete: Option<CompleteRecord>,
+    pub last_complete: Option<HeldFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_prev: Option<HeldFile>,
+    /// The highest order: the state's, or the floor's when higher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highest: Option<OrderWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alarm: Option<AlarmRecord>,
+    /// The custody state is gone from cred/state.json while its floor
+    /// remains (a rewrite by a build that dropped it), or a begin found it
+    /// so (`lost_at`).
+    pub log_lost: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_at: Option<u64>,
     /// A plain `device_keys` file is on disk (deleted at the first completion).
     pub plain_keys: bool,
+    /// Custody pending (Astation's answer on #234, 7777373284 item 7):
+    /// this host's current key is no custody rotation's yet, or the plain
+    /// `device_keys` is still on disk, so a copy of this disk opens without
+    /// any custodian. True from `atem pair` until its first rotation
+    /// completes; `atem status` says so (the runtime's line, plan row 9).
+    pub pending: bool,
 }
 
 // ------------------------------------------------------------ crash points
@@ -703,30 +1001,48 @@ fn locked<'a>(keys: Option<Keys<'a>>) -> Result<Keys<'a>> {
     keys.ok_or_else(Coded::locked)
 }
 
+fn pairing_of(paths: &CredPaths) -> PairingPaths {
+    crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing
+}
+
+/// The committed list as this device reads it, and its verified pins.
+struct ListRead {
+    list: Membership,
+    /// Why it isn't reconciled (`frozen`, `held`), if it isn't.
+    unreconciled: Option<(&'static str, String)>,
+    /// The verified Astation entries that pinned this device in the list's
+    /// account.
+    pins: Vec<AstationTrust>,
+}
+
 /// The committed device list (`membership.json`, its freeze marker and
 /// fault record; never the carriage or the intent: plan ruling O3), read
 /// with the host's own reader (`Membership::from_stored`, the runtime's
 /// decisions: O4), at its last committed head whatever its state, and why
 /// it isn't reconciled; checked against the account this device was
-/// verified in (cred/state.json). Its genesis is the one the verification
-/// pinned in `membership.json`, which `from_stored` checks the chain from.
-fn read_list(paths: &CredPaths, device_id: &str) -> Result<(Membership, Option<ListRefused>)> {
-    let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
-    let (list, unreconciled) =
-        committed_head(&pairing).map_err(|refused| Coded::error(LIST_UNAVAILABLE, refused.text))?;
+/// verified in (cred/state.json). Its genesis is the one membership.json
+/// carries, which the pin wrote and `from_stored` checks the chain from:
+/// cred/state.json keeps no genesis of its own.
+fn read_list(paths: &CredPaths, device_id: &str) -> Result<ListRead> {
+    let (list, unreconciled) = committed_head(&pairing_of(paths))
+        .map_err(|refused| Coded::error(LIST_UNAVAILABLE, refused.text))?;
     let trust = TrustStore::load_from(&paths.trust)?;
-    let accounts: BTreeSet<&str> = trust
+    let mine: Vec<&AstationTrust> = trust
         .verified_entries()
         .filter(|entry| entry.device_id == device_id)
-        .map(|entry| entry.data_account.as_str())
         .collect();
-    if accounts.is_empty() {
+    if mine.is_empty() {
         return Err(Coded::error(
             NOT_VERIFIED,
             format!("this device ({device_id}) isn't verified"),
         ));
     }
-    if !accounts.contains(list.account_id()) {
+    let pins: Vec<AstationTrust> = mine
+        .into_iter()
+        .filter(|entry| entry.data_account == list.account_id())
+        .cloned()
+        .collect();
+    if pins.is_empty() {
         return Err(Coded::error(
             NOT_VERIFIED,
             format!(
@@ -735,19 +1051,90 @@ fn read_list(paths: &CredPaths, device_id: &str) -> Result<(Membership, Option<L
             ),
         ));
     }
-    Ok((list, unreconciled))
+    Ok(ListRead {
+        list,
+        unreconciled: unreconciled.map(|r| (r.state, r.text)),
+        pins,
+    })
 }
 
-/// The list, reconciled: a frozen or held one seals nothing.
-fn reconciled(paths: &CredPaths, device_id: &str) -> Result<Membership> {
-    let (list, unreconciled) = read_list(paths, device_id)?;
-    match unreconciled {
-        Some(why) => Err(Coded::error(
+/// An unfinished device-list write (a carriage or an intent) is on disk:
+/// the runtime replays it at its next start, and may hold the list in
+/// memory meanwhile (review M9). Only its presence is looked at.
+fn write_pending(paths: &CredPaths) -> bool {
+    let pairing = pairing_of(paths);
+    [&pairing.carriage, &pairing.intent]
+        .into_iter()
+        .any(|path| path.symlink_metadata().is_ok())
+}
+
+/// The list, reconciled: a frozen or held one, or one with a write pending,
+/// seals nothing.
+fn reconciled(paths: &CredPaths, device_id: &str) -> Result<ListRead> {
+    let read = read_list(paths, device_id)?;
+    if let Some((_, text)) = &read.unreconciled {
+        return Err(Coded::error(
             LIST_NOT_RECONCILED,
-            format!("{}: no new custody copies until it is reconciled", why.text),
-        )),
-        None => Ok(list),
+            format!("{text}: no new custody copies until it is reconciled"),
+        ));
     }
+    if write_pending(paths) {
+        return Err(Coded::error(
+            LIST_NOT_RECONCILED,
+            "an unfinished device-list write waits for the runtime's replay: no new custody copies until then",
+        ));
+    }
+    Ok(read)
+}
+
+/// The keys the agent holds are this device's pinned keys: one verified
+/// entry names the same device key, device signing key and unlock-auth
+/// key. Otherwise refused, naming which of the first entry's differ: no
+/// copy names an unlock-auth key no verified Astation pinned, nor does
+/// `.next` hold a device key it didn't.
+fn check_pins(pins: &[AstationTrust], keys: &Keys<'_>) -> Result<()> {
+    let ours = [
+        ("device_pub", STANDARD.encode(keys.device.device_pub())),
+        (
+            "device_sign_pub",
+            STANDARD.encode(keys.device.device_sign_pub()),
+        ),
+        (
+            "unlock_auth_pub",
+            STANDARD.encode(keys.device.unlock_auth_pub()),
+        ),
+    ];
+    let pinned = |entry: &AstationTrust| {
+        [
+            entry.device_pub.clone(),
+            entry.device_sign_pub.clone(),
+            entry.unlock_auth_pub.clone(),
+        ]
+    };
+    if pins
+        .iter()
+        .any(|entry| pinned(entry).iter().zip(&ours).all(|(p, (_, o))| p == o))
+    {
+        return Ok(());
+    }
+    let differ: Vec<&str> = pins
+        .first()
+        .map(|entry| {
+            pinned(entry)
+                .iter()
+                .zip(&ours)
+                .filter(|(p, (_, o))| *p != o)
+                .map(|(_, (name, _))| *name)
+                .collect()
+        })
+        .unwrap_or_default();
+    Err(Coded::error(
+        KEYS_NOT_PINNED,
+        format!(
+            "the keys this agent holds aren't this device's pinned keys ({} differ); run `atem cred lock`, then `atem cred unlock`",
+            differ.join(", ")
+        ),
+    ))
 }
 
 /// This host's generation at `list`'s head.
@@ -762,18 +1149,35 @@ fn generation(list: &Membership, device_id: &str) -> Result<u64> {
         })
 }
 
-/// A completion recorded and unfinished: refused while this agent's live
-/// rotation is the one completing (`custody_complete` finishes it). With
-/// none live (an earlier agent decided it, or this one was locked), it is
-/// finished here when the current file already carries its key (what is
-/// left needs no key), else refused: the agent's next start rolls it
-/// forward (`atem cred lock`, then `atem cred unlock`).
-fn settle_completion(
-    paths: &CredPaths,
-    state: &CustodyState,
-    live: Option<&Live>,
-    held_kid: &str,
-) -> Result<()> {
+/// Which file carries a completion's key.
+#[derive(Debug, PartialEq, Eq)]
+enum Carried {
+    /// `.next`: the promotion is still to do.
+    Next,
+    /// The current file: promoted.
+    Current,
+    /// Neither (deleted, unreadable, or set aside): it can't finish.
+    Neither,
+}
+
+fn carried(paths: &CredPaths, kid: &str) -> Carried {
+    if kid_of(&paths.device_keys_next).as_deref() == Some(kid) {
+        Carried::Next
+    } else if kid_of(&paths.device_keys_sealed).as_deref() == Some(kid) {
+        Carried::Current
+    } else {
+        Carried::Neither
+    }
+}
+
+/// A completion recorded and unfinished, before a request that would write
+/// or judge: refused while this agent's live rotation is the one completing
+/// (`custody_complete` finishes it). With none live (an earlier agent
+/// decided it, or this one was locked): finished here when the current file
+/// already carries its key (what is left needs no key); abandoned when no
+/// file carries it; else refused, and the agent's next start finishes it.
+fn settle_completion(paths: &CredPaths, live: Option<&Live>) -> Result<()> {
+    let state = load_state(paths)?;
     let Some(record) = state
         .rotation
         .as_ref()
@@ -781,23 +1185,25 @@ fn settle_completion(
     else {
         return Ok(());
     };
-    let refused = |text: String| Err(Coded::error(ROTATION_RUNNING, text));
     if live.is_some_and(|l| l.storage_kid() == record.storage_kid) {
-        return refused(format!(
-            "the completion of custody epoch {} is unfinished; custody_complete finishes it",
-            record.epoch
+        return Err(Coded::error(
+            ROTATION_RUNNING,
+            format!(
+                "the completion of custody epoch {} is unfinished; custody_complete finishes it",
+                record.epoch
+            ),
         ));
     }
-    if held_kid == record.storage_kid
-        && kid_of(&paths.device_keys_sealed).as_deref() == Some(held_kid)
-    {
-        finish(paths, record)?;
-        return Ok(());
+    match carried(paths, &record.storage_kid) {
+        Carried::Current | Carried::Neither => finish(paths, record).map(|_| ()),
+        Carried::Next => Err(Coded::error(
+            ROTATION_RUNNING,
+            format!(
+                "the completion of custody epoch {} is unfinished; the cred agent's next start finishes it (`atem cred lock`, then `atem cred unlock`)",
+                record.epoch
+            ),
+        )),
     }
-    refused(format!(
-        "the completion of custody epoch {} is unfinished; the cred agent's next start finishes it (`atem cred lock`, then `atem cred unlock`)",
-        record.epoch
-    ))
 }
 
 fn now_ms() -> u64 {
@@ -850,12 +1256,23 @@ pub fn begin(
             "the keys were opened from device_keys.sealed.prev: no rotation until an unlock opens the current file",
         ));
     }
-    if created_at > MAX_SAFE_INTEGER {
-        return Err(Coded::error(BAD_REQUEST, "created_at is beyond 2^53-1"));
+    if !reason.valid() {
+        return Err(Coded::error(
+            BAD_REQUEST,
+            "reason must be 1 to 64 bytes of [a-z0-9_]",
+        ));
     }
-    let list = reconciled(paths, keys.device_id)?;
-    let generation = generation(&list, keys.device_id)?;
-    if custodians(&list).is_empty() {
+    if created_at > MAX_SAFE_INTEGER || created_at > now_ms().saturating_add(MAX_AHEAD_MS) {
+        return Err(Coded::error(
+            BAD_REQUEST,
+            "created_at is beyond 2^53-1, or more than 30 days past this host's clock",
+        ));
+    }
+    let read = reconciled(paths, keys.device_id)?;
+    let list = &read.list;
+    let generation = generation(list, keys.device_id)?;
+    check_pins(&read.pins, &keys)?;
+    if custodians(list).is_empty() {
         return Err(Coded::error(
             NO_CUSTODIAN,
             "no custodian at the committed head: nothing is written",
@@ -878,14 +1295,30 @@ pub fn begin(
             "a storage-key rotation with the home Astation is pending",
         ));
     }
-    settle_completion(paths, &load_state(paths)?, live.as_ref(), keys.storage_kid)?;
-    let state = load_state(paths)?;
-    if let Some(alarm) = state.alarm_in(generation) {
+    let floor = load_floor(paths)?;
+    settle_completion(paths, live.as_ref())?;
+    let trust = TrustStore::load_from(&paths.trust)?;
+    let lost = trust.custody().is_none() && floor.as_ref().is_some_and(|f| f.highest.is_some());
+    if lost {
+        eprintln!(
+            "cred agent: the custody log was lost (cred/state.json was rewritten without it); the next rotation draws past its floor"
+        );
+    }
+    let state = CustodyState::of(&trust)?;
+    let alarm = state
+        .alarm_in(generation)
+        .map(|a| a.code.clone())
+        .or_else(|| {
+            floor
+                .as_ref()
+                .and_then(|f| f.alarm_in(generation))
+                .map(|a| a.code.clone())
+        });
+    if let Some(code) = alarm {
         return Err(Coded::error(
             CUSTODY_ALARM,
             format!(
-                "custody alarm ({}) in generation {generation}: no new copies until `atem pair verify --again`",
-                alarm.code
+                "custody alarm ({code}) in generation {generation}: no new copies; let running work finish, then `atem unpair` and `atem pair`"
             ),
         ));
     }
@@ -900,49 +1333,102 @@ pub fn begin(
             ),
         ));
     }
+    // Who holds which file's key now. Each file's record is the recorded
+    // one under its kid: the last complete rotation, the kept `.prev`, or a
+    // rotation recorded and not live (abandoned, or lost with its process),
+    // which an unlock may have promoted to the current file or which was
+    // moved to `.prev` below or before a crash.
+    let record_file = state
+        .rotation
+        .as_ref()
+        .filter(|r| r.phase == Phase::Running)
+        .map(|r| state.file_of(r));
+    let recorded: Vec<HeldFile> = [
+        record_file.clone(),
+        state.last_complete.clone(),
+        state.kept_prev.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let under = |kid: Option<&str>| {
+        recorded
+            .iter()
+            .find(|f| Some(f.storage_kid.as_str()) == kid)
+            .cloned()
+    };
+    let floor_kid = floor
+        .as_ref()
+        .and_then(|f| f.rotation.as_ref())
+        .map(|r| r.storage_kid.clone());
+    let current_file = under(Some(keys.storage_kid));
     // An unfinished rotation's .next: some custodian's newest copy may name
     // its kid, so it is kept, as .prev (the older .prev goes).
-    if let Some(next) = SealedDeviceKeys::load_from(&paths.device_keys_next)? {
-        let unfinished = state
-            .rotation
-            .as_ref()
-            .is_some_and(|r| r.phase == Phase::Running && r.storage_kid == next.storage_kid);
-        if !unfinished || next.device_id != keys.device_id {
-            return Err(Coded::error(
-                NEXT_IN_THE_WAY,
-                format!(
-                    "device_keys.sealed.next (storage key {}) is left from a rotation custody didn't write; `atem cred unlock` settles it",
-                    next.storage_kid
-                ),
-            ));
+    let next = SealedDeviceKeys::load_from(&paths.device_keys_next)?;
+    let kept_prev = match next {
+        Some(next) => {
+            let recorded_next = record_file
+                .clone()
+                .filter(|f| f.storage_kid == next.storage_kid);
+            let floored = floor_kid.as_deref() == Some(next.storage_kid.as_str());
+            if (recorded_next.is_none() && !floored) || next.device_id != keys.device_id {
+                return Err(Coded::error(
+                    NEXT_IN_THE_WAY,
+                    format!(
+                        "device_keys.sealed.next (storage key {}) is left from a rotation custody didn't write: the home Astation's flow settles it",
+                        next.storage_kid
+                    ),
+                ));
+            }
+            let kept = recorded_next.unwrap_or_else(|| {
+                // The state is lost: only the floor names it, and who holds
+                // its key isn't known any more.
+                let f = floor
+                    .as_ref()
+                    .and_then(|f| f.rotation.as_ref())
+                    .expect("floored above");
+                HeldFile {
+                    host_trust_gen: f.host_trust_gen,
+                    epoch: f.epoch,
+                    storage_kid: f.storage_kid.clone(),
+                    created_at: 0,
+                    custodians: vec![],
+                }
+            });
+            move_file(&paths.device_keys_next, &paths.device_keys_prev)?;
+            crash_point("begin_after_move")?;
+            Some(kept)
         }
-        move_file(&paths.device_keys_next, &paths.device_keys_prev)?;
-        crash_point("begin_after_move")?;
-    }
+        None => under(kid_of(&paths.device_keys_prev).as_deref())
+            .filter(|f| f.storage_kid != keys.storage_kid),
+    };
     let mut log = state.write_log()?;
-    // Only this generation's last complete rotation stays in the log.
-    let kept = state
-        .last_complete
-        .as_ref()
+    if let Some(highest) = floor.as_ref().and_then(|f| f.highest) {
+        log.raise_highest(highest.order());
+    }
+    // Only this generation's current file's entries stay in the log.
+    let kept = current_file
+        .clone()
         .filter(|c| c.host_trust_gen == generation);
-    log.retain(|w| {
-        kept.is_some_and(|c| {
+    let keep = |w: &atem_client::custody::Written| {
+        kept.as_ref().is_some_and(|c| {
             w.host_trust_gen == c.host_trust_gen
                 && w.epoch == c.epoch
                 && w.storage_kid == c.storage_kid
         })
-    });
+    };
+    log.retain(keep);
     let Some(epoch) = log.next_epoch(generation, None) else {
         raise_alarm(paths, Alarm::EpochOverflow, generation)?;
         return Err(Coded::error(CUSTODY_ALARM, Alarm::EpochOverflow.why()));
     };
     let mut used = state.kids();
+    used.extend(floor_kid.clone());
     used.extend(
         [&paths.device_keys_prev, &paths.device_keys_next]
             .into_iter()
             .filter_map(|p| kid_of(p)),
     );
-    let trust = TrustStore::load_from(&paths.trust)?;
     let storage_kid = trust.pick_storage_kid(keys.storage_kid, || {
         loop {
             let kid = new_storage_kid();
@@ -952,13 +1438,12 @@ pub fn begin(
         }
     });
     let key = new_storage_key();
-    // The current key was held outside this host (a custodian or the home):
-    // the copies name it; a host's first sealing names none.
-    let held_outside = keys.escrowed
-        || state
-            .last_complete
-            .as_ref()
-            .is_some_and(|c| c.storage_kid == keys.storage_kid);
+    // The copies name the current file's kid only when it is a recorded
+    // custody file (its custodians may hold its key); a host's first sealing,
+    // after a fresh pairing, names none (owner decision 2026-12-16: custody
+    // always starts from a fresh pairing's first rotation, so there is no
+    // home-held legacy key to name).
+    let held_outside = current_file.is_some();
     let rotation = Rotation {
         account_id: list.account_id().to_string(),
         genesis_hash: list.genesis_hash(),
@@ -971,14 +1456,13 @@ pub fn begin(
         created_at,
         signed_at_head: list.head(),
     };
-    let sealed = seal_rotation(&list, &rotation, &key)
+    let sealed = seal_rotation(list, &rotation, &key)
         .map_err(|e| anyhow!("custody copies couldn't be sealed: {e}"))?;
     // Who may hold the current file's key is no custodian now: its .prev goes
     // once this rotation is complete.
-    let drop_prev = state
-        .last_complete
+    let drop_prev = current_file
         .as_ref()
-        .is_some_and(|c| c.custodians.iter().any(|d| custodian(&list, d).is_none()));
+        .is_some_and(|c| c.custodians.iter().any(|d| custodian(list, d).is_none()));
     let record = RotationRecord {
         host_trust_gen: generation,
         epoch,
@@ -991,24 +1475,32 @@ pub fn begin(
         phase: Phase::Running,
         drop_prev,
     };
-    // The epoch, the kid and every copy's entry, durably, before .next and
-    // before any put.
+    // The floor, then the epoch, the kid and every copy's entry, durably,
+    // before .next and before any put.
     update_state(paths, |state| {
         state.log.retain(|w| {
-            kept.is_some_and(|c| {
+            kept.as_ref().is_some_and(|c| {
                 w.host_trust_gen == c.host_trust_gen
                     && w.epoch == c.epoch
                     && w.storage_kid == c.storage_kid
             })
         });
+        if let Some(highest) = floor.as_ref().and_then(|f| f.highest) {
+            state.raise(Some(highest.order()));
+        }
         state.log(sealed.iter().map(LogEntry::of))?;
         state.rotation = Some(record);
+        state.last_complete = current_file;
+        state.kept_prev = kept_prev;
         if state
             .alarm
             .as_ref()
             .is_some_and(|a| a.host_trust_gen < generation)
         {
             state.alarm = None;
+        }
+        if lost {
+            state.lost_at = Some(now_ms());
         }
         Ok(())
     })?;
@@ -1041,7 +1533,7 @@ pub fn begin(
     Ok(copies)
 }
 
-/// Records an alarm in `generation`, durably.
+/// Records an alarm in `generation`, durably (the floor too).
 fn raise_alarm(paths: &CredPaths, alarm: Alarm, generation: u64) -> Result<()> {
     update_state(paths, |state| {
         state.alarm = Some(AlarmRecord {
@@ -1071,20 +1563,25 @@ pub fn seal_for(
     gate()?;
     let keys = locked(keys)?;
     let running = running(live)?;
-    let list = reconciled(paths, keys.device_id)?;
-    if generation(&list, keys.device_id)? != running.base.host_trust_gen {
+    let read = reconciled(paths, keys.device_id)?;
+    let list = &read.list;
+    if list.account_id() != running.base.account_id
+        || list.genesis_hash() != running.base.genesis_hash
+    {
+        return Err(Coded::error(
+            LIST_CHANGED,
+            "the device list is another account's or genesis's than the running rotation's",
+        ));
+    }
+    if generation(list, keys.device_id)? != running.base.host_trust_gen {
         return Err(Coded::error(
             HOST_NOT_CURRENT,
             "this host's generation moved since the rotation began",
         ));
     }
-    settle_completion(
-        paths,
-        &load_state(paths)?,
-        Some(&*running),
-        keys.storage_kid,
-    )?;
-    let custodian = custodian(&list, device_id).ok_or_else(|| {
+    check_pins(&read.pins, &keys)?;
+    settle_completion(paths, Some(&*running))?;
+    let custodian = custodian(list, device_id).ok_or_else(|| {
         Coded::error(
             NOT_A_CUSTODIAN,
             format!("{device_id} isn't a custodian at the committed head"),
@@ -1166,13 +1663,9 @@ pub fn answer(
         )
     })?;
     // Judged at the last committed head whatever the list's state.
-    let (list, unreconciled) = read_list(paths, keys.device_id)?;
-    settle_completion(
-        paths,
-        &load_state(paths)?,
-        Some(&*running),
-        keys.storage_kid,
-    )?;
+    let read = read_list(paths, keys.device_id)?;
+    let list = &read.list;
+    settle_completion(paths, Some(&*running))?;
     let log = load_state(paths)?.write_log()?;
     let mut held = atem_client::custody::HeldKeys::default();
     if !keys.via_prev {
@@ -1185,7 +1678,7 @@ pub fn answer(
         storage_kid: running.base.storage_kid.clone(),
         device_id: device_id.to_string(),
     };
-    let action = read_answer(outcome, stored.map(str::as_bytes), &put, &log, &held, &list);
+    let action = read_answer(outcome, stored.map(str::as_bytes), &put, &log, &held, list);
     let generation = running.base.host_trust_gen;
     let mut reply = Answered {
         action: action.code().to_string(),
@@ -1197,9 +1690,11 @@ pub fn answer(
     match action {
         AnswerAction::Done => {
             running.answers.insert(device_id.to_string(), Last::Done);
-            reply.complete = unreconciled.is_none()
+            let at_head = custodians(list);
+            reply.complete = read.unreconciled.is_none()
                 && list.host(keys.device_id).map(|h| h.host_trust_gen) == Some(generation)
-                && custodians(&list).iter().all(|c| running.done(&c.device_id));
+                && !at_head.is_empty()
+                && at_head.iter().all(|c| running.done(&c.device_id));
         }
         AnswerAction::NextEpoch(next) => {
             // The epoch it saw, durably, so the next begin draws past it;
@@ -1256,8 +1751,9 @@ pub fn complete(
                 "cred/state.json doesn't record the running rotation",
             )
         })?;
-    let (list, unreconciled) = read_list(paths, keys.device_id)?;
-    let at_head: Vec<String> = custodians(&list).into_iter().map(|c| c.device_id).collect();
+    let read = read_list(paths, keys.device_id)?;
+    let list = &read.list;
+    let at_head: Vec<String> = custodians(list).into_iter().map(|c| c.device_id).collect();
     let not_a_custodian =
         Last::Refused(Outcome::Refused(atem_client::custody::Code::NotACustodian));
     let excused_now: Vec<String> = at_head
@@ -1269,18 +1765,18 @@ pub fn complete(
     let left: Vec<String> = running
         .copies
         .keys()
-        .filter(|d| custodian(&list, d).is_none())
+        .filter(|d| custodian(list, d).is_none())
         .cloned()
         .collect();
     // The decision, once: a retry after a failed step only finishes it.
     if record.phase == Phase::Running {
-        if let Some(why) = unreconciled {
+        if let Some((_, text)) = &read.unreconciled {
             return Err(Coded::error(
                 LIST_NOT_RECONCILED,
-                format!("{}: the rotation completes once it is reconciled", why.text),
+                format!("{text}: the rotation completes once it is reconciled"),
             ));
         }
-        if generation(&list, keys.device_id)? != record.host_trust_gen {
+        if generation(list, keys.device_id)? != record.host_trust_gen {
             return Err(Coded::error(
                 HOST_NOT_CURRENT,
                 "this host's generation moved since the rotation began",
@@ -1304,6 +1800,23 @@ pub fn complete(
                 "no custodian at the committed head holds this rotation's key",
             ));
         }
+        // Never a decision no file can carry out: a .next gone (deleted,
+        // unreadable, set aside) abandons the rotation instead.
+        let next = SealedDeviceKeys::load_from(&paths.device_keys_next)
+            .ok()
+            .flatten();
+        if !next
+            .is_some_and(|n| n.storage_kid == record.storage_kid && n.device_id == keys.device_id)
+        {
+            *live = None;
+            return Err(Coded::error(
+                FILES_CHANGED,
+                format!(
+                    "device_keys.sealed.next doesn't carry custody epoch {}'s key ({}): the rotation is abandoned; begin another",
+                    record.epoch, record.storage_kid
+                ),
+            ));
+        }
         update_state(paths, |state| {
             if let Some(r) = state
                 .rotation
@@ -1318,7 +1831,16 @@ pub fn complete(
     crash_point("complete_after_decision")?;
     // A step that fails keeps the rotation live: custody_complete again (or
     // the agent's next start) finishes it.
-    let finished = finish(paths, &record)?;
+    let Some(finished) = finish(paths, &record)? else {
+        *live = None;
+        return Err(Coded::error(
+            FILES_CHANGED,
+            format!(
+                "no file carries custody epoch {}'s key ({}): the rotation is abandoned; begin another",
+                record.epoch, record.storage_kid
+            ),
+        ));
+    };
     let running = live.take().expect("running above");
     Ok((
         Completed {
@@ -1346,19 +1868,37 @@ struct Finished {
 /// A decided completion rolled forward, each step idempotent: `.next` over
 /// `device_keys.sealed` (the current file kept as `.prev`), the `.prev` a
 /// removed or demoted custodian may hold, the plain file, then the state
-/// (the last complete rotation, the log pruned to it).
-fn finish(paths: &CredPaths, record: &RotationRecord) -> Result<Finished> {
+/// (the last complete rotation, the `.prev` kept and who holds it, the log
+/// pruned). `None` when no file carries its key: the rotation is abandoned
+/// (back to `running`, with a log line), never retried for good.
+fn finish(paths: &CredPaths, record: &RotationRecord) -> Result<Option<Finished>> {
     let kid = record.storage_kid.as_str();
-    if kid_of(&paths.device_keys_next).as_deref() == Some(kid) {
-        if paths.device_keys_sealed.exists() {
-            move_file(&paths.device_keys_sealed, &paths.device_keys_prev)?;
+    match carried(paths, kid) {
+        Carried::Next => {
+            if paths.device_keys_sealed.exists() {
+                move_file(&paths.device_keys_sealed, &paths.device_keys_prev)?;
+            }
+            crash_point("complete_after_prev_rename")?;
+            move_file(&paths.device_keys_next, &paths.device_keys_sealed)?;
         }
-        crash_point("complete_after_prev_rename")?;
-        move_file(&paths.device_keys_next, &paths.device_keys_sealed)?;
-    } else if kid_of(&paths.device_keys_sealed).as_deref() != Some(kid) {
-        bail!(
-            "neither device_keys.sealed nor its .next carries storage key {kid}; the custody completion can't finish"
-        );
+        Carried::Current => {}
+        Carried::Neither => {
+            eprintln!(
+                "cred agent: no file carries custody epoch {}'s key ({kid}); its completion is abandoned",
+                record.epoch
+            );
+            update_state(paths, |state| {
+                if let Some(r) = state
+                    .rotation
+                    .as_mut()
+                    .filter(|r| r.storage_kid == record.storage_kid)
+                {
+                    r.phase = Phase::Running;
+                }
+                Ok(())
+            })?;
+            return Ok(None);
+        }
     }
     crash_point("complete_after_promote")?;
     let mut finished = Finished::default();
@@ -1367,41 +1907,32 @@ fn finish(paths: &CredPaths, record: &RotationRecord) -> Result<Finished> {
     }
     finished.plain_deleted = remove_synced(&paths.device_keys)?;
     crash_point("complete_after_files")?;
+    let prev_kid = kid_of(&paths.device_keys_prev);
     update_state(paths, |state| {
-        if state
+        let ours = state
             .rotation
             .as_ref()
-            .is_some_and(|r| r.storage_kid == record.storage_kid && r.phase == Phase::Completing)
-        {
-            let order = record.order();
-            let mut sealed: Vec<String> = state
-                .log
-                .iter()
-                .filter(|w| w.order() == order && w.storage_kid == record.storage_kid)
-                .map(|w| w.device_id.clone())
-                .collect();
-            sealed.sort();
-            sealed.dedup();
-            state.last_complete = Some(CompleteRecord {
-                host_trust_gen: record.host_trust_gen,
-                epoch: record.epoch,
-                storage_kid: record.storage_kid.clone(),
-                created_at: record.created_at,
-                custodians: sealed,
-            });
+            .is_some_and(|r| r.storage_kid == record.storage_kid && r.phase == Phase::Completing);
+        if ours {
+            let file = state.file_of(record);
+            // The current file it replaced is `.prev` now, unless it went:
+            // who holds its key, as recorded.
+            let kept = state.file_under(prev_kid.as_deref());
+            state.last_complete = Some(file);
+            state.kept_prev = kept;
             state.rotation = None;
             state
                 .log
-                .retain(|w| w.order() == order && w.storage_kid == record.storage_kid);
+                .retain(|w| w.order() == record.order() && w.storage_kid == record.storage_kid);
         }
         Ok(())
     })?;
-    Ok(finished)
+    Ok(Some(finished))
 }
 
 /// At the agent's start, before anything else reads the key files: a
-/// completion decided and not finished (a crash) is rolled forward. `true`
-/// when there was one.
+/// completion decided and not finished (a crash) is rolled forward, or
+/// abandoned when no file carries its key. `true` when there was one.
 pub fn roll_forward(paths: &CredPaths) -> Result<bool> {
     let state = match TrustStore::load_from(&paths.trust) {
         Ok(trust) if trust.custody().is_none() => return Ok(false),
@@ -1417,16 +1948,78 @@ pub fn roll_forward(paths: &CredPaths) -> Result<bool> {
     }
 }
 
+/// Whether a completion is recorded and unfinished (the agent's start then
+/// leaves the plain-file migration alone: it would re-seal over the
+/// custodians' file).
+pub fn completion_pending(paths: &CredPaths) -> bool {
+    load_state(paths)
+        .is_ok_and(|state| state.rotation.is_some_and(|r| r.phase == Phase::Completing))
+}
+
 /// Whether custody names `storage_kid` (the live rotation, or the state's
-/// rotation, last complete one or log): another flow must never abandon or
-/// delete its file. A state that doesn't read names every kid.
+/// rotation, current and kept files or log, or the floor's rotation):
+/// another flow must never abandon or delete its file. A state that doesn't
+/// read names every kid.
 pub fn names_kid(paths: &CredPaths, live: Option<&Live>, storage_kid: &str) -> bool {
     if live.is_some_and(|l| l.storage_kid() == storage_kid) {
         return true;
     }
-    match load_state(paths) {
-        Ok(state) => state.kids().contains(storage_kid),
+    let floor_names = match load_floor(paths) {
+        Ok(floor) => floor
+            .and_then(|f| f.rotation)
+            .is_some_and(|r| r.storage_kid == storage_kid),
         Err(_) => true,
+    };
+    match load_state(paths) {
+        Ok(state) => floor_names || state.kids().contains(storage_kid),
+        Err(_) => true,
+    }
+}
+
+/// The list's state as `custody_status` shows it.
+fn list_status(paths: &CredPaths, device_id: Option<&str>) -> ListStatus {
+    let empty = |state: &str, text: String| ListStatus {
+        state: state.into(),
+        head_seq: None,
+        host_trust_gen: None,
+        custodians: vec![],
+        text: Some(text),
+    };
+    let Some(device_id) = device_id else {
+        return empty("not_verified", "this device isn't verified".into());
+    };
+    if let Err(refused) = committed_head(&pairing_of(paths)) {
+        return empty(refused.state, refused.text);
+    }
+    match read_list(paths, device_id) {
+        Ok(read) => {
+            let pending = write_pending(paths);
+            let (state, text) = match (&read.unreconciled, pending) {
+                (Some((state, text)), _) => (*state, Some(text.clone())),
+                (None, true) => (
+                    "replay",
+                    Some("an unfinished device-list write waits for the runtime's replay".into()),
+                ),
+                (None, false) => ("open", None),
+            };
+            ListStatus {
+                state: state.into(),
+                head_seq: Some(read.list.head().seq),
+                host_trust_gen: read.list.host(device_id).map(|h| h.host_trust_gen),
+                custodians: custodians(&read.list)
+                    .into_iter()
+                    .map(|c| c.device_id)
+                    .collect(),
+                text,
+            }
+        }
+        Err(error) => {
+            let state = match error.downcast_ref::<Coded>() {
+                Some(c) if c.code == NOT_VERIFIED => "not_verified",
+                _ => "failed",
+            };
+            empty(state, format!("{error:#}"))
+        }
     }
 }
 
@@ -1439,43 +2032,21 @@ pub fn status(paths: &CredPaths, keys: Option<Keys<'_>>, live: Option<&Live>) ->
         .as_ref()
         .map(|k| k.device_id.to_string())
         .or_else(|| trust.verified_entries().map(|e| e.device_id.clone()).next());
-    let list = match device_id.as_deref() {
-        None => ListStatus {
-            state: "not_verified".into(),
-            head_seq: None,
-            host_trust_gen: None,
-            custodians: vec![],
-            text: Some("this device isn't verified".into()),
-        },
-        Some(device_id) => match read_list(paths, device_id) {
-            Ok((list, unreconciled)) => ListStatus {
-                state: unreconciled.as_ref().map_or("open", |w| w.state).into(),
-                head_seq: Some(list.head().seq),
-                host_trust_gen: list.host(device_id).map(|h| h.host_trust_gen),
-                custodians: custodians(&list).into_iter().map(|c| c.device_id).collect(),
-                text: unreconciled.map(|w| w.text),
-            },
-            Err(error) => ListStatus {
-                state: error
-                    .downcast_ref::<Coded>()
-                    .map_or("failed", |c| {
-                        if c.code == NOT_VERIFIED {
-                            "not_verified"
-                        } else {
-                            "unavailable"
-                        }
-                    })
-                    .into(),
-                head_seq: None,
-                host_trust_gen: None,
-                custodians: vec![],
-                text: Some(format!("{error:#}")),
-            },
-        },
+    let list = list_status(paths, device_id.as_deref());
+    let (floor, floor_error) = match load_floor(paths) {
+        Ok(floor) => (floor, None),
+        Err(error) => (None, Some(format!("{error:#}"))),
     };
     let (state, state_error) = match CustodyState::of(&trust) {
-        Ok(state) => (state, None),
+        Ok(state) => (state, floor_error),
         Err(error) => (CustodyState::new(), Some(format!("{error:#}"))),
+    };
+    let log_lost = (trust.custody().is_none()
+        && floor.as_ref().is_some_and(|f| f.highest.is_some()))
+        || state.lost_at.is_some();
+    let highest = match (state.highest, floor.as_ref().and_then(|f| f.highest)) {
+        (Some(s), Some(f)) => Some(if f.order() > s.order() { f } else { s }),
+        (s, f) => s.or(f),
     };
     let rotation = state.rotation.clone().map(|record| {
         let live =
@@ -1483,16 +2054,7 @@ pub fn status(paths: &CredPaths, keys: Option<Keys<'_>>, live: Option<&Live>) ->
         RotationStatus {
             live: live.is_some(),
             sealed: live.map_or_else(
-                || {
-                    state
-                        .log
-                        .iter()
-                        .filter(|w| {
-                            w.order() == record.order() && w.storage_kid == record.storage_kid
-                        })
-                        .map(|w| w.device_id.clone())
-                        .collect()
-                },
+                || state.file_of(&record).custodians,
                 |l| l.copies.keys().cloned().collect(),
             ),
             done: live.map_or_else(Vec::new, |l| {
@@ -1514,6 +2076,26 @@ pub fn status(paths: &CredPaths, keys: Option<Keys<'_>>, live: Option<&Live>) ->
             record,
         }
     });
+    // The current file: the key the agent holds, else the file's header.
+    let current = keys
+        .as_ref()
+        .map(|k| k.storage_kid.to_string())
+        .or_else(|| kid_of(&paths.device_keys_sealed));
+    let custody_kids: BTreeSet<String> = state
+        .last_complete
+        .iter()
+        .chain(state.kept_prev.iter())
+        .map(|f| f.storage_kid.clone())
+        .chain(state.rotation.iter().map(|r| r.storage_kid.clone()))
+        .chain(
+            floor
+                .as_ref()
+                .and_then(|f| f.rotation.as_ref())
+                .map(|r| r.storage_kid.clone()),
+        )
+        .collect();
+    let plain_keys = paths.device_keys.exists();
+    let pending = plain_keys || !current.is_some_and(|kid| custody_kids.contains(&kid));
     Ok(Status {
         unlocked: keys.is_some(),
         via_prev: keys.as_ref().is_some_and(|k| k.via_prev),
@@ -1521,9 +2103,13 @@ pub fn status(paths: &CredPaths, keys: Option<Keys<'_>>, live: Option<&Live>) ->
         state_error,
         rotation,
         last_complete: state.last_complete,
-        highest: state.highest,
+        kept_prev: state.kept_prev,
+        highest,
         alarm: state.alarm,
-        plain_keys: paths.device_keys.exists(),
+        log_lost,
+        lost_at: state.lost_at,
+        plain_keys,
+        pending,
     })
 }
 
@@ -1578,4 +2164,10 @@ pub(crate) fn head_of(record: &RotationRecord) -> atem_client::membership::Head 
 #[cfg(test)]
 pub(crate) fn state_of(paths: &CredPaths) -> CustodyState {
     load_state(paths).unwrap()
+}
+
+/// The floor on disk (tests).
+#[cfg(test)]
+pub(crate) fn floor_of(paths: &CredPaths) -> Option<Floor> {
+    load_floor(paths).unwrap()
 }

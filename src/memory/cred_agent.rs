@@ -595,13 +595,19 @@ impl CredAgent {
         // A custody completion decided before a crash is finished first: its
         // plain file, if any, goes with it (custody.rs).
         match custody::roll_forward(&agent.paths) {
-            Ok(true) => eprintln!("cred agent: finished an unlock custody completion"),
+            Ok(true) => eprintln!("cred agent: settled an unlock custody completion"),
             Ok(false) => {}
             Err(error) => {
                 eprintln!("cred agent: an unlock custody completion couldn't finish: {error:#}")
             }
         }
-        if let Err(error) = agent.migrate_plain_keys() {
+        // One still unfinished keeps the plain-file migration away: it
+        // would re-seal device_keys.sealed over the custodians' file.
+        if custody::completion_pending(&agent.paths) {
+            eprintln!(
+                "cred agent: an unlock custody completion is unfinished; device_keys left as it is"
+            );
+        } else if let Err(error) = agent.migrate_plain_keys() {
             eprintln!("cred agent: {error:#}");
             agent.wipe();
         }
@@ -1697,7 +1703,6 @@ fn custody_keys(unlocked: &Unlocked) -> custody::Keys<'_> {
         device_id: &unlocked.device_id,
         storage_kid: &unlocked.storage_kid,
         storage_key: &unlocked.storage_key,
-        escrowed: unlocked.escrowed,
         via_prev: unlocked.via_prev,
     }
 }

@@ -2,7 +2,7 @@
 //! custody (#234)", plan row 8), in process, over the custody vectors'
 //! device list (`designs/protocol/fixtures/custody/custody-v1.json`: host-a
 //! at heads 6 to 9, its custodians dev-mac and dev-phone, dev-phone demoted
-//! at 8, host-a verified again at 9 and removed at 10; host-b at 12 and 13,
+//! at 8, host-a's newer `add_host` at 9 and its removal at 10; host-b at 12 and 13,
 //! where dev-newmac joins), pinned in a temp profile as a host commits it.
 //! The runtime's half (signing each body with `host_channel_key`) is done
 //! here with the vectors' host keys, the Station's with the shared core's
@@ -314,6 +314,15 @@ impl Host {
     fn state(&self) -> custody::CustodyState {
         custody::state_of(&self.cred)
     }
+
+    /// cred/state.json rewritten by a build released before it kept the
+    /// fields it doesn't know: the custody state is gone.
+    fn drop_custody_state(&self) {
+        let mut raw: Value =
+            serde_json::from_slice(&std::fs::read(&self.cred.trust).unwrap()).unwrap();
+        assert!(raw.as_object_mut().unwrap().remove("custody").is_some());
+        private(&self.cred.trust, &raw.to_string());
+    }
 }
 
 // ------------------------------------------------------------- the reader
@@ -412,7 +421,7 @@ fn a_rotation_seals_each_custodian_a_copy_logged_before_its_put() {
         (1, 1, copies.storage_kid.as_str())
     );
     assert_eq!(
-        (record.created_at, record.reason, record.phase),
+        (record.created_at, record.reason.clone(), record.phase),
         (T, Reason::Unlock, Phase::Running)
     );
     assert_eq!(custody::head_of(&record), host.list(7).head());
@@ -475,8 +484,11 @@ fn a_rotation_completes_once_every_custodian_is_done() {
     let host = Host::new("host-a", 7);
     // A fresh host's plain file stays until its first rotation completes.
     private(&host.cred.device_keys, "{}");
+    // Custody pending (Astation's item 7): no custodian holds this key yet.
+    assert!(host.agent.custody_status().unwrap().pending);
     let mut store = ReferenceStore::default();
     let copies = host.agent.custody_begin(T, Reason::Pairing).unwrap();
+    assert!(host.agent.custody_status().unwrap().pending);
     let (answer, read) = host.put(&mut store, &copies, &copies.copies[0], 7);
     assert_eq!(answer.outcome, Outcome::Stored);
     let read = read.unwrap();
@@ -500,6 +512,7 @@ fn a_rotation_completes_once_every_custodian_is_done() {
         (Some(copies.storage_kid.clone()), None, Some(OLD_KID.into()))
     );
     assert!(!host.cred.device_keys.exists());
+    assert!(!host.agent.custody_status().unwrap().pending);
     let status = host.agent.status().unwrap();
     assert!(status.unlocked && status.escrowed);
     assert_eq!(
@@ -554,17 +567,40 @@ fn a_rotation_is_refused_unless_it_may_write() {
         code(host.agent.custody_begin(1 << 53, Reason::Unlock)),
         custody::BAD_REQUEST
     );
+    // A `D` reading more than 30 days past this host's clock (a unit error).
+    let ahead = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + custody::MAX_AHEAD_MS
+        + 60_000;
+    assert_eq!(
+        code(host.agent.custody_begin(ahead, Reason::Unlock)),
+        custody::BAD_REQUEST
+    );
+    // An unfinished device-list write waits for the runtime's replay.
+    for pending in [&host.pairing.carriage, &host.pairing.intent] {
+        private(pending, "{}");
+        assert_eq!(
+            code(host.agent.custody_begin(T, Reason::Unlock)),
+            custody::LIST_NOT_RECONCILED
+        );
+        assert_eq!(host.agent.custody_status().unwrap().list.state, "replay");
+        std::fs::remove_file(pending).unwrap();
+    }
     private(&host.pairing.freeze, "{}");
     assert_eq!(
         code(host.agent.custody_begin(T, Reason::Unlock)),
         custody::LIST_NOT_RECONCILED
     );
+    assert_eq!(host.agent.custody_status().unwrap().list.state, "frozen");
     std::fs::remove_file(&host.pairing.freeze).unwrap();
     private(&host.pairing.fault, "{}");
     assert_eq!(
         code(host.agent.custody_begin(T, Reason::Unlock)),
         custody::LIST_NOT_RECONCILED
     );
+    assert_eq!(host.agent.custody_status().unwrap().list.state, "held");
     std::fs::remove_file(&host.pairing.fault).unwrap();
     // Removed at head 10: this host is current nowhere.
     host.set_head(10);
@@ -572,10 +608,20 @@ fn a_rotation_is_refused_unless_it_may_write() {
         code(host.agent.custody_begin(T, Reason::Unlock)),
         custody::HOST_NOT_CURRENT
     );
+    private(&host.pairing.membership, "{\"v\":1}");
+    assert_eq!(
+        code(host.agent.custody_begin(T, Reason::Unlock)),
+        "list_unavailable"
+    );
+    assert_eq!(host.agent.custody_status().unwrap().list.state, "failed");
     std::fs::remove_file(&host.pairing.membership).unwrap();
     assert_eq!(
         code(host.agent.custody_begin(T, Reason::Unlock)),
         "list_unavailable"
+    );
+    assert_eq!(
+        host.agent.custody_status().unwrap().list.state,
+        "not_pinned"
     );
     unchanged(&host);
     host.set_head(7);
@@ -944,10 +990,11 @@ fn a_next_epoch_abandons_the_rotation_and_the_next_begins_past_it() {
 
 /// A copy the host never wrote, under its own key (an image's
 /// `host_channel_key`): the alarm, durably, across a restart; no copies in
-/// that generation until the host is verified again, whose first rotation
+/// that generation until the host is paired again (a newer `add_host`),
+/// whose first rotation
 /// drops the old generation's alarm.
 #[test]
-fn an_alarm_stops_copies_until_the_host_is_verified_again() {
+fn an_alarm_stops_copies_until_the_host_is_paired_again() {
     let mut host = Host::new("host-a", 8);
     let mut store = ReferenceStore::default();
     let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
@@ -1004,7 +1051,15 @@ fn an_alarm_stops_copies_until_the_host_is_verified_again() {
         code(host.agent.custody_begin(T + 1, Reason::Unlock)),
         custody::CUSTODY_ALARM
     );
-    // `atem pair verify --again`: generation 2 at head 9.
+    // A build that drops the custody state rewrites cred/state.json: the
+    // floor keeps the alarm.
+    host.drop_custody_state();
+    assert!(host.agent.custody_status().unwrap().log_lost);
+    assert_eq!(
+        code(host.agent.custody_begin(T + 1, Reason::Unlock)),
+        custody::CUSTODY_ALARM
+    );
+    // Paired again (`atem unpair`, `atem pair`): generation 2 at head 9.
     host.at(9);
     let again = host.agent.custody_begin(T + 2, Reason::AddHost).unwrap();
     assert_eq!((again.host_trust_gen, again.epoch), (2, 1));
@@ -1098,6 +1153,10 @@ fn a_custodian_who_leaves_gets_no_more_and_its_key_file_goes() {
     );
     let completed = host.agent.custody_complete(vec![]).unwrap();
     assert!(completed.follow_up && !completed.prev_deleted);
+    // The current file it replaced is kept as `.prev`, with who holds it.
+    let kept = host.state().kept_prev.unwrap();
+    assert_eq!(kept.storage_kid, first.storage_kid);
+    assert_eq!(kept.custodians, ["dev-mac", "dev-phone"]);
     assert_eq!(completed.left, ["dev-phone"]);
     assert_eq!(
         host.files(),
@@ -1121,6 +1180,7 @@ fn a_custodian_who_leaves_gets_no_more_and_its_key_file_goes() {
     let completed = host.agent.custody_complete(vec![]).unwrap();
     assert!(completed.prev_deleted && !completed.follow_up);
     assert_eq!(host.files(), (Some(third.storage_kid), None, None));
+    assert!(host.state().kept_prev.is_none());
 }
 
 /// A custodian the Station refuses `not_a_custodian` (its head or clock
@@ -1443,12 +1503,14 @@ fn crash_and_retry(point: &'static str) {
 /// A completion an earlier agent decided, and the files already promoted:
 /// a later begin (the agent locked and unlocked meanwhile, no restart)
 /// finishes what is left, which needs no key; before the promotion it is
-/// refused, the agent's next start finishing it.
+/// refused, the agent's next start finishing it; with no file carrying its
+/// key any more (`.next` gone), it is abandoned and the begin goes on.
 #[test]
 fn an_unfinished_completion_is_settled_only_once_promoted() {
-    for (point, settles) in [
-        ("complete_after_decision", false),
-        ("complete_after_promote", true),
+    for (point, gone, settles) in [
+        ("complete_after_decision", false, false),
+        ("complete_after_promote", false, true),
+        ("complete_after_decision", true, true),
     ] {
         let host = Host::new("host-a", 7);
         let mut store = ReferenceStore::default();
@@ -1459,6 +1521,9 @@ fn an_unfinished_completion_is_settled_only_once_promoted() {
         let key = host.key_of(&copies, 7);
         crashing(point, || host.agent.custody_complete(vec![]));
         host.agent.lock_keys().unwrap();
+        if gone {
+            std::fs::remove_file(&host.cred.device_keys_next).unwrap();
+        }
         let current = host.files().0.unwrap();
         let held = if current == copies.storage_kid {
             key
@@ -1467,7 +1532,11 @@ fn an_unfinished_completion_is_settled_only_once_promoted() {
         };
         host.unlock(&current, &held);
         let begun = host.agent.custody_begin(T + 1, Reason::Unlock);
-        if settles {
+        if settles && gone {
+            assert_eq!(begun.unwrap().epoch, 2, "{point}");
+            assert!(host.state().last_complete.is_none());
+            assert_eq!(host.files().0.as_deref(), Some(OLD_KID));
+        } else if settles {
             assert_eq!(begun.unwrap().epoch, 2, "{point}");
             assert_eq!(
                 host.state().last_complete.unwrap().storage_kid,
@@ -1525,8 +1594,37 @@ fn the_requests_and_replies_read_back_on_the_wire() {
     assert!(
         matches!(decode_request(line).unwrap(), Request::CustodyComplete { excused } if excused.is_empty())
     );
-    let line = r#"{"v":2,"op":"custody_begin","created_at":1,"reason":"bogus"}"#;
-    assert!(decode_request(line).is_err());
+    // A reason a newer runtime sends is kept as it is (the agent decides
+    // nothing by it); one outside its bound is refused at the begin.
+    let line = r#"{"v":2,"op":"custody_begin","created_at":1,"reason":"rebalance"}"#;
+    assert!(matches!(
+        decode_request(line).unwrap(),
+        Request::CustodyBegin { reason: Reason::Other(text), .. } if text == "rebalance"
+    ));
+    assert_eq!(
+        serde_json::to_value(Reason::Other("rebalance".into())).unwrap(),
+        "rebalance"
+    );
+    assert_eq!(
+        serde_json::to_value(Reason::KeepAlive).unwrap(),
+        "keep_alive"
+    );
+    let refused = Host::new("host-a", 7);
+    for bad in ["", "Not OK", &"x".repeat(65)] {
+        assert_eq!(
+            code(refused.agent.custody_begin(T, Reason::Other(bad.into()))),
+            custody::BAD_REQUEST
+        );
+    }
+    let begun = refused
+        .agent
+        .custody_begin(T, Reason::Other("rebalance".into()))
+        .unwrap();
+    assert_eq!(begun.epoch, 1);
+    assert_eq!(
+        refused.state().rotation.unwrap().reason,
+        Reason::Other("rebalance".into())
+    );
     // A host's replies, through the wire.
     let host = Host::new("host-a", 7);
     let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
@@ -1548,4 +1646,502 @@ fn the_requests_and_replies_read_back_on_the_wire() {
         custody::CUSTODY_ALARM
     );
     assert_eq!(code(decode_response(&line)), custody::CUSTODY_ALARM);
+}
+
+// ------------------------------------------- the review's reproductions
+
+/// A custodian's copy and the current file: the vectors' dev-mac read of
+/// copy 0, its key.
+fn key_of_copies(host: &Host, copies: &Copies, head: u64) -> [u8; 32] {
+    host.key_of(copies, head)
+}
+
+/// Every copy of `copies` put and done at the Station's head `head`.
+fn put_all(host: &Host, store: &mut ReferenceStore, copies: &Copies, head: u64) {
+    for copy in &copies.copies {
+        assert_eq!(
+            host.put(store, copies, copy, head).1.unwrap().action,
+            "done"
+        );
+    }
+}
+
+/// Review I1 (probe P4): an unlock promoted a rotation's `.next` its process
+/// left (the file table's row "`.next` becomes current"). The next begin
+/// takes that rotation's record for the current file's: its copies name it
+/// as `prev_storage_kid`, and a custodian demoted since is one that may hold
+/// its key, so the rotation that follows deletes that file.
+#[test]
+fn an_unlock_that_promotes_a_custody_next_keeps_who_holds_its_key() {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let first = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    put_all(&host, &mut store, &first, 7);
+    let key = key_of_copies(&host, &first, 7);
+    host.restart();
+    // The unlock (row 10) promotes `.next`: the current file goes `.prev`.
+    std::fs::rename(&host.cred.device_keys_sealed, &host.cred.device_keys_prev).unwrap();
+    std::fs::rename(&host.cred.device_keys_next, &host.cred.device_keys_sealed).unwrap();
+    host.unlock(&first.storage_kid, &key);
+    host.at(8);
+    let second = host.agent.custody_begin(T + 1, Reason::Custodians).unwrap();
+    let body = second.copies[0].sealed().unwrap().body().clone();
+    assert_eq!(
+        body.rotation.prev_storage_kid.as_deref(),
+        Some(first.storage_kid.as_str())
+    );
+    let state = host.state();
+    assert!(state.rotation.unwrap().drop_prev);
+    let current = state.last_complete.unwrap();
+    assert_eq!(current.storage_kid, first.storage_kid);
+    assert_eq!(current.custodians, ["dev-mac", "dev-phone"]);
+    put_all(&host, &mut store, &second, 8);
+    let completed = host.agent.custody_complete(vec![]).unwrap();
+    assert!(completed.prev_deleted);
+    assert_eq!(host.files(), (Some(second.storage_kid), None, None));
+}
+
+/// Review I5: after a second abandoned rotation the custodians' key is in
+/// `.prev`, and the state says so (`kept_prev`, with who holds it). An unlock
+/// that opens that custody-recorded `.prev` makes it current (row 10's
+/// ruling): the next begin takes its record, names its kid, and keeps the
+/// newer unfinished `.next` as `.prev` in turn.
+#[test]
+fn a_second_abandoned_rotation_keeps_who_holds_the_prev() {
+    let host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let first = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    put_all(&host, &mut store, &first, 7);
+    let key1 = key_of_copies(&host, &first, 7);
+    // Locked before the completion; an unlock opens the current file.
+    host.agent.lock_keys().unwrap();
+    host.unlock(OLD_KID, &OLD_KEY);
+    let second = host.agent.custody_begin(T + 1, Reason::Unlock).unwrap();
+    let kept = host.state().kept_prev.unwrap();
+    assert_eq!(kept.storage_kid, first.storage_kid);
+    assert_eq!(kept.custodians, ["dev-mac", "dev-phone"]);
+    assert_eq!(
+        host.files(),
+        (
+            Some(OLD_KID.into()),
+            Some(second.storage_kid.clone()),
+            Some(first.storage_kid.clone())
+        )
+    );
+    // Locked again before any put; the custodians hold the first key. The
+    // unlock's retry opens `.prev`: it becomes current.
+    host.agent.lock_keys().unwrap();
+    let aside = host.cred.dir.join("aside");
+    std::fs::rename(&host.cred.device_keys_sealed, &aside).unwrap();
+    std::fs::rename(&host.cred.device_keys_prev, &host.cred.device_keys_sealed).unwrap();
+    std::fs::rename(&aside, &host.cred.device_keys_prev).unwrap();
+    host.unlock(&first.storage_kid, &key1);
+    let third = host.agent.custody_begin(T + 2, Reason::Unlock).unwrap();
+    let body = third.copies[0].sealed().unwrap().body().clone();
+    assert_eq!(
+        body.rotation.prev_storage_kid.as_deref(),
+        Some(first.storage_kid.as_str())
+    );
+    let state = host.state();
+    assert_eq!(state.last_complete.unwrap().storage_kid, first.storage_kid);
+    let kept = state.kept_prev.unwrap();
+    assert_eq!(kept.storage_kid, second.storage_kid);
+    assert_eq!(kept.custodians, ["dev-mac", "dev-phone"]);
+    assert_eq!(
+        host.files(),
+        (
+            Some(first.storage_kid),
+            Some(third.storage_kid),
+            Some(second.storage_kid)
+        )
+    );
+}
+
+/// Review I2 (probe P1): every custodian done, then `.next` gone. The
+/// completion is never decided: the rotation is abandoned, and the next one
+/// begins (across restarts too), nothing wedged.
+#[test]
+fn a_completion_whose_next_is_gone_is_abandoned_not_decided() {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    put_all(&host, &mut store, &copies, 7);
+    std::fs::remove_file(&host.cred.device_keys_next).unwrap();
+    {
+        // Refused before any decision: a crash right after one would
+        // leave it recorded.
+        let _crash = custody::crash_at("complete_after_decision");
+        assert_eq!(
+            code(host.agent.custody_complete(vec![])),
+            custody::FILES_CHANGED
+        );
+    }
+    assert_eq!(host.state().rotation.unwrap().phase, Phase::Running);
+    assert_eq!(
+        code(host.agent.custody_complete(vec![])),
+        custody::NO_ROTATION
+    );
+    // An unreadable `.next` too.
+    let again = host.agent.custody_begin(T + 1, Reason::Unlock).unwrap();
+    assert_eq!(again.epoch, 2);
+    put_all(&host, &mut store, &again, 7);
+    private(&host.cred.device_keys_next, "not a sealed file");
+    assert_eq!(
+        code(host.agent.custody_complete(vec![])),
+        custody::FILES_CHANGED
+    );
+    assert_eq!(host.state().rotation.unwrap().phase, Phase::Running);
+    std::fs::remove_file(&host.cred.device_keys_next).unwrap();
+    host.restart();
+    host.restart();
+    host.unlock(OLD_KID, &OLD_KEY);
+    assert_eq!(
+        host.agent
+            .custody_begin(T + 2, Reason::Unlock)
+            .unwrap()
+            .epoch,
+        3
+    );
+}
+
+/// Review I2's path: a crash right after the completion was decided, then
+/// `atem unpair` (the revoked keys set aside, `.next` with them) and a new
+/// pairing, then two starts. The stale `completing` record is abandoned at
+/// the first start (no file carries its key), and the new pairing rotates.
+#[test]
+fn a_completion_cut_short_by_an_unpair_never_wedges_a_new_pairing() {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    put_all(&host, &mut store, &copies, 7);
+    crashing("complete_after_decision", || {
+        host.agent.custody_complete(vec![])
+    });
+    assert_eq!(host.state().rotation.unwrap().phase, Phase::Completing);
+    // `atem unpair` before any agent starts: the revoked keys go aside.
+    crate::memory::trust::TrustStore::update(&host.cred.trust, |trust| {
+        trust.record_revoked(ASTATION_ID, 1);
+        Ok(())
+    })
+    .unwrap();
+    crate::memory::verification::set_aside_revoked_keys(&host.cred, None).unwrap();
+    assert!(!host.cred.device_keys_next.exists() && !host.cred.device_keys_sealed.exists());
+    // A new pairing: new keys pinned, a new sealed file, a newer add_host
+    // for host-a (head 9, generation 2).
+    let keys = DeviceKeys::from_secrets([0x41; 32], [0x42; 32], [0x43; 32]);
+    pin_device(
+        &host.cred,
+        ASTATION_ID,
+        &host.astation,
+        &keys,
+        true,
+        ACCOUNT,
+        "host-a",
+    );
+    SealedDeviceKeys::seal(&keys, "host-a", "1b2c3d4e", &[0x44; 32])
+        .unwrap()
+        .save_to(&host.cred.device_keys_sealed)
+        .unwrap();
+    keys.unlock_auth_key()
+        .save_to(&host.cred.unlock_auth_key)
+        .unwrap();
+    host.keys = keys;
+    host.at(9);
+    host.restart();
+    let record = host.state().rotation.unwrap();
+    assert_eq!(record.phase, Phase::Running);
+    assert!(!host.agent.custody_status().unwrap().rotation.unwrap().live);
+    host.restart();
+    host.unlock("1b2c3d4e", &[0x44; 32]);
+    let next = host.agent.custody_begin(T + 1, Reason::Pairing).unwrap();
+    assert_eq!((next.host_trust_gen, next.epoch), (2, 1));
+}
+
+/// Review I3 (probe P2): keys that aren't this device's pinned ones (a
+/// same-user process's, or any key no verification pinned) are never
+/// sealed: refused, naming which differ.
+#[test]
+fn a_rotation_seals_only_this_devices_pinned_keys() {
+    let host = Host::new("host-a", 7);
+    for (keys, differ) in [
+        (
+            DeviceKeys::from_secrets([0x55; 32], [0x56; 32], [0x77; 32]),
+            "device_pub, device_sign_pub, unlock_auth_pub",
+        ),
+        (
+            DeviceKeys::from_secrets([0x11; 32], [0x12; 32], [0x77; 32]),
+            "unlock_auth_pub",
+        ),
+    ] {
+        host.agent.lock_keys().unwrap();
+        host.agent
+            .load_unlocked("host-a", &keys, OLD_KID, &OLD_KEY)
+            .unwrap();
+        let refused = host.agent.custody_begin(T, Reason::Unlock);
+        let text = crate::memory::cred_agent::error_of(host.agent.custody_begin(T, Reason::Unlock));
+        assert_eq!(code(refused), custody::KEYS_NOT_PINNED);
+        assert!(text.contains(&format!("({differ} differ)")), "{text}");
+        assert!(host.state().rotation.is_none());
+        assert_eq!(host.files(), (Some(OLD_KID.into()), None, None));
+    }
+    // A seal for a joiner checks them too.
+    host.agent.lock_keys().unwrap();
+    host.agent
+        .load_unlocked("host-a", &host.keys, OLD_KID, &OLD_KEY)
+        .unwrap();
+    host.agent.custody_begin(T, Reason::Unlock).unwrap();
+}
+
+/// Review I4 (probe P5): a build that drops the custody state rewrites
+/// cred/state.json while a rotation's copies are stored. The floor keeps
+/// the order and names the running rotation: the next one begins past it
+/// (not at epoch 1, which the Station's copy would supersede and the host
+/// read as never written), keeps its `.next`, and its put is done.
+#[test]
+fn a_lost_custody_state_never_pulls_the_epoch_back() {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let (first, key1) = host.rotate(&mut store, 7);
+    let second = host.agent.custody_begin(T + 1, Reason::KeepAlive).unwrap();
+    put_all(&host, &mut store, &second, 7);
+    let floor = custody::floor_of(&host.cred).unwrap();
+    assert_eq!(floor.highest.unwrap().epoch, 2);
+    assert_eq!(floor.rotation.unwrap().storage_kid, second.storage_kid);
+    host.restart();
+    host.unlock(&first.storage_kid, &key1);
+    host.drop_custody_state();
+    let status = host.agent.custody_status().unwrap();
+    assert!(status.log_lost);
+    assert_eq!(status.highest.unwrap().epoch, 2);
+    let third = host.agent.custody_begin(T + 2, Reason::Unlock).unwrap();
+    assert_eq!(third.epoch, 3);
+    assert_eq!(
+        host.files(),
+        (
+            Some(first.storage_kid),
+            Some(third.storage_kid.clone()),
+            Some(second.storage_kid.clone())
+        )
+    );
+    let state = host.state();
+    assert!(state.lost_at.is_some());
+    assert_eq!(state.kept_prev.unwrap().storage_kid, second.storage_kid);
+    let (answer, read) = host.put(&mut store, &third, &third.copies[0], 7);
+    assert_eq!(answer.outcome, Outcome::Stored);
+    assert_eq!(read.unwrap().action, "done");
+    // The floor only rises, and is written before the state it guards.
+    assert_eq!(
+        custody::floor_of(&host.cred)
+            .unwrap()
+            .highest
+            .unwrap()
+            .epoch,
+        3
+    );
+}
+
+/// Review M1: a build that doesn't serve custody (a release build until the
+/// cutover) refuses every custody request `custody_off`, and its status
+/// says no `"custody"`.
+#[test]
+fn a_build_that_doesnt_serve_custody_refuses_it() {
+    let host = Host::new("host-a", 7);
+    let _off = custody::serve_off();
+    assert!(!custody::served());
+    assert!(!host.agent.status().unwrap().custody);
+    assert_eq!(
+        code(host.agent.custody_begin(T, Reason::Unlock)),
+        custody::CUSTODY_OFF
+    );
+    assert_eq!(
+        code(host.agent.custody_seal_for("dev-mac")),
+        custody::CUSTODY_OFF
+    );
+    assert_eq!(
+        code(
+            host.agent
+                .custody_answer("dev-mac", 1, OLD_KID, "stored", None)
+        ),
+        custody::CUSTODY_OFF
+    );
+    assert_eq!(
+        code(host.agent.custody_complete(vec![])),
+        custody::CUSTODY_OFF
+    );
+    assert_eq!(code(host.agent.custody_status()), custody::CUSTODY_OFF);
+    assert!(host.state().rotation.is_none());
+}
+
+/// Review M3: every field of the custody state is read within its bound;
+/// anything else stops custody (`custody_state`), and the status says why.
+#[test]
+fn the_custody_state_is_read_within_its_bounds() {
+    let host = Host::new("host-a", 7);
+    host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    let good = serde_json::to_value(host.state()).unwrap();
+    let max = 9_007_199_254_740_992u64;
+    for (field, bad) in [
+        ("/rotation/epoch", json!(0)),
+        ("/rotation/host_trust_gen", json!(max)),
+        ("/rotation/head_seq", json!(0)),
+        ("/rotation/reason", json!("Not OK")),
+        ("/highest/epoch", json!(max)),
+        ("/highest/host_trust_gen", json!(0)),
+    ] {
+        let mut value = good.clone();
+        *value.pointer_mut(field).unwrap() = bad;
+        crate::memory::trust::TrustStore::update(&host.cred.trust, |trust| {
+            trust.set_custody(value);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            host.agent.custody_status().unwrap().state_error.is_some(),
+            "{field}"
+        );
+        assert_eq!(
+            code(host.agent.custody_complete(vec![])),
+            custody::CUSTODY_STATE,
+            "{field}"
+        );
+    }
+    for (field, bad) in [
+        (
+            "alarm",
+            json!({"code": "bogus", "host_trust_gen": 1, "raised_at": 1}),
+        ),
+        (
+            "alarm",
+            json!({"code": "never_written", "host_trust_gen": 0, "raised_at": 1}),
+        ),
+        (
+            "last_complete",
+            json!({"host_trust_gen": 1, "epoch": max, "storage_kid": "0a1b2c3d", "created_at": 1, "custodians": []}),
+        ),
+        (
+            "kept_prev",
+            json!({"host_trust_gen": 1, "epoch": 1, "storage_kid": "0a1b2c3d", "created_at": max, "custodians": []}),
+        ),
+    ] {
+        let mut value = good.clone();
+        value[field] = bad;
+        crate::memory::trust::TrustStore::update(&host.cred.trust, |trust| {
+            trust.set_custody(value);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            host.agent.custody_status().unwrap().state_error.is_some(),
+            "{field}"
+        );
+    }
+}
+
+/// Review M5: `complete` is never said with no custodian at the head to
+/// complete with.
+#[test]
+fn complete_is_never_said_with_no_custodian_at_the_head() {
+    use crate::session_protocol::membership::r9log::{TestLog, auth, enc, secret};
+    use atem_client::KeyProvider;
+    use atem_client::membership::entry::{Action, Member, MemberKind, Role};
+    let host = Host::new("host-a", 7);
+    let mut log = TestLog::genesis(ACCOUNT, &secret("mac"));
+    log.keys.insert_ed25519(auth("dev-ed"), &secret("dev-ed"));
+    log.keys.insert_x25519(enc("dev-ed"), &secret("dev-ed enc"));
+    let member = Member {
+        device_id: "dev-ed".into(),
+        auth_key: log.keys.public_key(&auth("dev-ed")).unwrap(),
+        kind: MemberKind::Native {
+            enc_key: log.keys.public_key(&enc("dev-ed")).unwrap(),
+            roles: [Role::Control, Role::Manage, Role::View].into(),
+        },
+    };
+    log.append("dev-mac", Action::Add { member });
+    log.add_host("host-a", 1, &[9; 32]);
+    let pin = |list: &Membership| {
+        let mut state = list.to_stored();
+        state["v"] = json!(1);
+        state["host"] = json!({"host_id": "host-a", "host_trust_gen": 1});
+        private(&host.pairing.membership, &state.to_string());
+    };
+    pin(&log.log);
+    let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    let mut soft = SoftwareKeys::new();
+    soft.insert_ed25519(KeyId::new("host-a"), &[9; 32]);
+    let object = copies.copies[0]
+        .sealed()
+        .unwrap()
+        .sign(&soft, &KeyId::new("host-a"))
+        .unwrap()
+        .to_bytes();
+    // The only custodian removed: none at the head.
+    log.append(
+        "dev-ed",
+        Action::Remove {
+            device_id: "dev-mac".into(),
+        },
+    );
+    pin(&log.log);
+    let read = host
+        .agent
+        .custody_answer(
+            "dev-mac",
+            1,
+            &copies.storage_kid,
+            "stored",
+            Some(std::str::from_utf8(&object).unwrap()),
+        )
+        .unwrap();
+    assert_eq!((read.action.as_str(), read.complete), ("done", false));
+}
+
+/// Review M8: a joiner's copy is sealed only on the running rotation's own
+/// list (its account and genesis).
+#[test]
+fn a_joiners_copy_needs_the_rotations_own_list() {
+    use crate::session_protocol::membership::r9log::{TestLog, secret};
+    let host = Host::new("host-a", 7);
+    host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    let mut log = TestLog::genesis(ACCOUNT, &secret("mac"));
+    log.add_host("host-a", 1, &[9; 32]);
+    let mut state = log.log.to_stored();
+    state["v"] = json!(1);
+    state["host"] = json!({"host_id": "host-a", "host_trust_gen": 1});
+    private(&host.pairing.membership, &state.to_string());
+    assert_eq!(
+        code(host.agent.custody_seal_for("dev-mac")),
+        custody::LIST_CHANGED
+    );
+}
+
+/// Review M12: a completion the agent's start can't roll forward (here its
+/// rename fails) keeps the plain-file migration away, which would re-seal
+/// `device_keys.sealed` over the custodians' file; the next start that can
+/// finishes it.
+#[test]
+fn an_unfinished_completion_keeps_the_plain_file_migration_away() {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    host.keys.save_to(&host.cred.device_keys).unwrap();
+    let copies = host.agent.custody_begin(T, Reason::Pairing).unwrap();
+    put_all(&host, &mut store, &copies, 7);
+    crashing("complete_after_decision", || {
+        host.agent.custody_complete(vec![])
+    });
+    // `.prev` can't be replaced: the start's roll-forward fails.
+    std::fs::create_dir_all(host.cred.device_keys_prev.join("in-the-way")).unwrap();
+    host.restart();
+    let status = host.agent.status().unwrap();
+    assert!(!status.unlocked, "the migration didn't run");
+    assert_eq!(status.storage_kid.as_deref(), Some(OLD_KID));
+    assert!(host.cred.device_keys.exists());
+    assert_eq!(host.state().rotation.unwrap().phase, Phase::Completing);
+    std::fs::remove_dir_all(&host.cred.device_keys_prev).unwrap();
+    host.restart();
+    assert_eq!(
+        host.files(),
+        (Some(copies.storage_kid.clone()), None, Some(OLD_KID.into()))
+    );
+    assert!(!host.cred.device_keys.exists());
+    assert!(host.state().rotation.is_none());
 }
