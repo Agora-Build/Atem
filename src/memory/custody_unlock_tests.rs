@@ -237,15 +237,20 @@ impl Rig {
         let printed = Mutex::new(Vec::new());
         let say = |_: PrintLevel, text: &str| printed.lock().unwrap().push(text.to_string());
         let mut path = path;
-        let result = unlock(
-            &self.unlocks,
-            &self.agent,
-            &self.paths,
-            &mut path,
-            &say,
-            ttl,
+        // A wait that never ends fails the test rather than hanging it.
+        let result = tokio::time::timeout(
+            ttl + Duration::from_secs(30),
+            unlock(
+                &self.unlocks,
+                &self.agent,
+                &self.paths,
+                &mut path,
+                &say,
+                ttl,
+            ),
         )
-        .await;
+        .await
+        .expect("the unlock ended");
         let link = path.and_then(|p| match p.slot {
             LinkSlot::Up(link) => Some(link),
             _ => None,
