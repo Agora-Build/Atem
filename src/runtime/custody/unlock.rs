@@ -454,10 +454,17 @@ impl Unlocks {
         reason: &str,
         storage_kid: Option<&str>,
     ) -> Step {
-        if run.outcome.is_some() {
+        let granted = matches!(answer, Answer::Granted);
+        // A grant the agent accepted after another path found the keys
+        // unlocked (`already_unlocked`, judged first by a race between the
+        // two): this grant is what unlocked them, and the run names it.
+        let meanwhile = matches!(run.outcome, Some(Outcome::UnlockedMeanwhile));
+        if run.outcome.is_some() && !(granted && meanwhile) {
             return Step::Closed;
         }
-        let granted = matches!(answer, Answer::Granted);
+        if meanwhile {
+            run.outcome = None;
+        }
         let step = run.run.answer(unlock_id, custodian, answer);
         if step == Step::Ended {
             if granted {

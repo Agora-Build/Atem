@@ -471,3 +471,43 @@ fn keys_unlocked_meanwhile_end_the_run() {
         }]
     );
 }
+
+/// A grant the agent accepted after another path's `already_unlocked` was
+/// told first (their answers raced): that grant is what unlocked the keys,
+/// so the run names it (`accepted` for its custodian); a denial after it
+/// changes nothing.
+#[test]
+fn a_grant_after_unlocked_meanwhile_names_the_run() {
+    let rig = Rig::new();
+    let id = rig.start();
+    rig.unlocks.unlocked_by_another(U1);
+    assert_eq!(rig.unlocks.outcome(id), Some(Outcome::UnlockedMeanwhile));
+    let late = denied(U1, DeniedCode::OwnerDenied);
+    let AnswerBody::Denied(d) = &late.body else {
+        unreachable!()
+    };
+    assert_eq!(
+        rig.unlocks.judge_denied("dev-phone", &late, d),
+        UnlockOutcome::Ended
+    );
+    assert_eq!(rig.unlocks.granted(U1, "dev-mac", "5c6d7e8f"), Step::Ended);
+    assert_eq!(
+        rig.unlocks.outcome(id),
+        Some(Outcome::Granted {
+            unlock_id: U1.into(),
+            custodian: "dev-mac".into(),
+            storage_kid: "5c6d7e8f".into(),
+        })
+    );
+    assert_eq!(
+        rig.unlocks.granted(U1, "dev-phone", "5c6d7e8f"),
+        Step::Closed
+    );
+    // Resolved once, `granted`.
+    let orders = rig.unlocks.take_orders();
+    let closes: Vec<_> = orders
+        .iter()
+        .filter(|o| matches!(o, Order::Close { .. }))
+        .collect();
+    assert_eq!(closes.len(), 1, "{orders:?}");
+}

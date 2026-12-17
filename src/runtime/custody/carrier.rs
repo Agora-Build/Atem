@@ -29,8 +29,6 @@
 //!   custodian's resend is judged afresh). The same answer from the same
 //!   custodian while its first copy is with the agent waits for that copy's
 //!   result, never a second judgement. Only final judgements enter the memo.
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::sync::mpsc;
 
 use atem_client::custody::unlock::{GrantCode, GrantRefusal, Step};
@@ -100,6 +98,9 @@ pub struct Carrier {
     pub unlocks: Unlocks,
     waiting: Vec<Waiting>,
     jobs: Vec<GrantJob>,
+    /// Grants the agent answered `already_unlocked`, waiting for the ones
+    /// still with it ([`Carrier::poll`]).
+    deferred: Vec<(GrantJob, Judged)>,
     next_job: u64,
     done_tx: mpsc::Sender<(u64, Judged)>,
     done_rx: mpsc::Receiver<(u64, Judged)>,
@@ -112,6 +113,7 @@ impl Carrier {
             unlocks,
             waiting: Vec::new(),
             jobs: Vec::new(),
+            deferred: Vec::new(),
             next_job: 0,
             done_tx,
             done_rx,
@@ -127,7 +129,10 @@ impl Carrier {
     /// Nothing to do this pass but take calls: no run, order, memo, waiting
     /// hint or grant with the agent.
     pub fn idle(&self) -> bool {
-        self.waiting.is_empty() && self.jobs.is_empty() && self.unlocks.idle()
+        self.waiting.is_empty()
+            && self.jobs.is_empty()
+            && self.deferred.is_empty()
+            && self.unlocks.idle()
     }
 
     /// The pass's hints, at `now` (host clock): expiry first (each request
@@ -299,11 +304,26 @@ impl Carrier {
     /// judgement, recorded when final, its result to every copy waiting.
     pub fn poll(&mut self) -> Vec<Reply> {
         let mut replies = Vec::new();
+        let mut judged_now = Vec::new();
         while let Ok((id, judged)) = self.done_rx.try_recv() {
             let Some(at) = self.jobs.iter().position(|j| j.id == id) else {
                 continue;
             };
-            let job = self.jobs.remove(at);
+            judged_now.push((self.jobs.remove(at), judged));
+        }
+        // An `already_unlocked` waits for the grants still with the agent:
+        // the one that unlocked the keys may be among them (the agent takes
+        // one request at a time, but their answers come back in any order),
+        // and it is the one the run names.
+        let (unlocked, others): (Vec<_>, Vec<_>) = judged_now
+            .into_iter()
+            .partition(|(_, j)| matches!(j, Err((Some(code), _)) if code == ALREADY_UNLOCKED));
+        self.deferred.extend(unlocked);
+        let mut ready = others;
+        if self.jobs.is_empty() {
+            ready.append(&mut self.deferred);
+        }
+        for (job, judged) in ready {
             let unlock_id = job.answer.unlock_id.clone();
             let outcome = match judged {
                 Ok(unlocked) => {
@@ -383,9 +403,9 @@ impl Carrier {
         replies
     }
 
-    /// The custodians a grant of whose is with the agent (tests).
+    /// The custodian of each grant with the agent, in order (tests).
     #[cfg(test)]
-    pub fn judging(&self) -> BTreeSet<String> {
+    pub fn judging(&self) -> Vec<String> {
         self.jobs.iter().map(|j| j.custodian.clone()).collect()
     }
 }

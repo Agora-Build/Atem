@@ -349,8 +349,7 @@ fn a_host_fault_records_nothing() {
 }
 
 /// The same answer again while its first copy is with the agent waits for
-/// that copy's result (one judgement, both answered); another custodian's
-/// grant judged after the first unlocked gets `ended` (`already_unlocked`).
+/// that copy's result: one judgement, both copies answered with it.
 #[test]
 fn a_resend_while_its_first_copy_is_judged_waits_for_it() {
     let mut rig = Rig::new();
@@ -370,30 +369,44 @@ fn a_resend_while_its_first_copy_is_judged_waits_for_it() {
         rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(resend.clone())))
             .is_none()
     );
-    // A second custodian's grant (its own bytes), with the agent too.
-    let other = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
-    assert!(
-        rig.call("dev-keeper", UnlockOp::Answer(Box::new(other.clone())))
-            .is_none()
-    );
-    assert_eq!(
-        rig.carrier.judging(),
-        BTreeSet::from([CUSTODIAN.to_string(), "dev-keeper".to_string()])
-    );
+    assert_eq!(rig.carrier.judging(), [CUSTODIAN], "one judgement");
     rig.gate.hold.store(false, Ordering::SeqCst);
     let replies = rig.settle();
     let by_re: std::collections::BTreeMap<String, String> = replies
         .iter()
         .map(|r| (data(r)["re"].as_str().unwrap().to_string(), outcome(r)))
         .collect();
-    assert_eq!(by_re.len(), 3);
-    // One of the two grants unlocked; the other (`already_unlocked`, or the
-    // run ended) got `ended`; the resend its first copy's outcome.
-    assert_eq!(by_re[&grant.id], by_re[&resend.id]);
-    let mut outcomes: Vec<&str> = [&by_re[&grant.id], &by_re[&other.id]]
-        .iter()
-        .map(|s| s.as_str())
-        .collect();
+    assert_eq!(by_re.len(), 2);
+    assert_eq!(by_re[&grant.id], "accepted");
+    assert_eq!(by_re[&resend.id], "accepted");
+    assert!(matches!(
+        rig.carrier.unlocks.outcome(id),
+        Some(Outcome::Granted { .. })
+    ));
+}
+
+/// Two custodians' grants with the agent at once: the first the agent
+/// takes unlocks (`accepted`); the other finds the keys unlocked
+/// (`already_unlocked`), `ended`.
+#[test]
+fn of_two_grants_judged_at_once_the_first_wins() {
+    let mut rig = Rig::new();
+    let (id, wire) = rig.start(U1);
+    rig.gate.hold.store(true, Ordering::SeqCst);
+    let key = rig.server.storage_keys[KID];
+    let grant = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
+    let other = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
+    assert!(
+        rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(grant.clone())))
+            .is_none()
+    );
+    assert!(
+        rig.call("dev-keeper", UnlockOp::Answer(Box::new(other.clone())))
+            .is_none()
+    );
+    assert_eq!(rig.carrier.judging(), [CUSTODIAN, "dev-keeper"]);
+    rig.gate.hold.store(false, Ordering::SeqCst);
+    let mut outcomes: Vec<String> = rig.settle().iter().map(outcome).collect();
     outcomes.sort();
     assert_eq!(outcomes, ["accepted", "ended"]);
     assert!(matches!(
