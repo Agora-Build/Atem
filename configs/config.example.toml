@@ -16,7 +16,8 @@
 # sso_url = "https://sso2.agora.io"
 
 # ── Identity (auto-generated — do not edit) ──────────────────────────
-# Written automatically on first relay connect. instance_id is a stable
+# Written when Atem's runtime first starts (or a command first needs it,
+# such as atem memory). instance_id is a stable
 # per-install UUID (the canonical atem identity); atem_id is the derived
 # relay id "<host:12>-<instance suffix:8>", ASCII letters, digits and "-"
 # only (one with other characters is replaced at the next start). See
