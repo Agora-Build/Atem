@@ -4144,10 +4144,13 @@ only once the Station's `heads` came on the link generation (the Station
 associated the link), so a put on a link that proved no route gets no
 answer and goes again after the proof (plan ruling O20); one unanswered
 for 35 s (judged after the pass's messages, as every Station call here)
-is retired and goes again at the next `heads`; a new link
-generation, an identity change and a suspension retire them (**Atem's
-readings**: the design names the route proof as the put's credential,
-not when a host puts).
+is retired, and its slot's next put waits for the next `heads`; a new
+link generation, an identity change and a suspension retire them
+(**Atem's readings**: the design names the route proof as the put's
+credential, not when a host puts). A retired put is never sent again as
+it was: the rotation driver (row 9) takes the copy's bytes from the cred
+agent again (`custody_seal_for`) before every put and every retry, so
+the agent's own reading of the list gates each one.
 
 ```json
 {"type":"relay","op":"control_sync","request_id":"87b0db11-7508-437c-82de-658f0edace06",

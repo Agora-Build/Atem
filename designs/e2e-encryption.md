@@ -1029,11 +1029,15 @@ time bound and which answers end an unlock (row 3): `atem_client::custody`,
 below; and the cred agent's part (row 8: its own reading of the list, the
 rotation's requests, the custody state and the file rules,
 `src/memory/custody.rs`, served only by debug builds until the cutover),
-"The cred agent reads the list itself" below; and the host's acceptance of
+"The cred agent reads the list itself" below; the host's acceptance of
 custodians' `atem-unlock-grant-v2` and `atem cred unlock` on the Astation
 link (row 10: `src/memory/custody_grant.rs`, `src/memory/custody_unlock.rs`,
 behind the runtime's debug-only custody gate until the cutover), "The grant
-back" and "Unlock requests: the carrier" below.**
+back" and "Unlock requests: the carrier" below; and the runtime's rotation
+driver (row 9: when a rotation begins, its puts and answers, completion,
+the alarm and `atem status`'s `Custody:` line, `src/runtime/custody/`,
+behind the runtime's debug-only custody gate until the cutover), "Built in
+the runtime" under "The host's lifecycle" below.**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -2351,6 +2355,61 @@ owner's decisions of 2026-12-12):
   device_pub)` once it has read that copy. `home_astation`,
   `escrowed_storage_kid`, `abandoned_kids` and `escrow_unanswered` leave
   `cred/state.json` then.
+
+**Built in the runtime** (plan row 9; `src/runtime/custody/driver.rs`,
+`jobs.rs`, `pass.rs`; behind the debug-only custody gate `host.unlock`
+until the cutover, on a host with a pinned list). The rotation driver runs
+in the bridge's Station step each pass and never waits there: its cred
+agent requests (`custody_status`, `custody_begin`, `custody_seal_for`,
+`custody_answer`, `custody_complete`) run one at a time on a thread of
+their own, to the running agent only (never started for this). It keeps
+nothing durable: the agent's state is the truth, and after a runtime
+restart its first full look takes the agent's live rotation up.
+- **When it writes**, as above: an unlock, custody pending (the first
+  rotation, `pairing`), the host's own `add_host` generation at the
+  committed head, the committed custodian set other than the one the
+  current key was sealed for, 24 hours of `D` after the last complete
+  rotation's `created_at` (ruling O24), and again after a `next_epoch`, a
+  follow-up, or a rotation the agent recorded and lost.
+- **Before a begin**: the agent unlocked, serving custody, not opened from
+  `.prev`, no alarm in this generation; the committed list reconciled (not
+  frozen, held or faulted, no stop at a deferred entry: ruling O3) with a
+  custodian, brought to the head the Station last announced on a link it
+  associated with this host ("The host's head": so the first rotation of
+  `atem pair` waits for the link's route proof, ruling O7); a reading of
+  `D`, which is `created_at` (rulings O2, O18; `D` more than 5 minutes
+  ahead of the host clock's wall time is warned about, and rotates).
+- **Each put and each retry** takes its bytes from `custody_seal_for` just
+  before it (the agent's reading of the list gates it), signed with
+  `host_channel_key`; the Station link's puts never put a copy again by
+  themselves: one retired unanswered lapses to the driver.
+- **Each answer** goes to the agent with its put's epoch and kid: `done`;
+  `retry` (put again at the next of: a head move, a new association of the
+  link (a new proof), 10 minutes: ruling O19); `next_epoch` and `alarm`
+  abandon the rotation, its puts' request ids retired (row 2's I1); a
+  `not_a_custodian` is put again only after a fresh fetch, and refused
+  again then, excused at the completion.
+- **The alarm** (ruling O24, the owner's decisions of 2026-12-16): a
+  runtime.log line and `atem status`'s `Custody:` line, `alarm (<code>):
+  …; no custody copy is written in this generation: let running work
+  finish, then atem unpair, then atem pair`; no rotation begins in that
+  generation (the agent refuses it too).
+- **`atem status`**: `Custody:` from the running runtime while custody
+  runs: `pending: no custodian holds this host's storage key yet, so a
+  copy of this disk opens without one` from `atem pair` until its first
+  rotation completes (the agent's `custody_status.pending`, Astation's
+  item 7, #234 7777373284); `held by N custodians (epoch E, generation
+  G)`; a rotation under way or what one waits for; no custodian ("the next
+  restart needs the reset"); an agent of another build ("run atem cred
+  lock, then atem cred unlock"); the alarm.
+- **Atem's readings** (Atem-only, no wire change): an unlock is the agent
+  seen unlocked after anything else, its first look at the runtime's start
+  included, or a new agent process unlocked (so a runtime restart while
+  unlocked rotates once); a rotation never begins without the Station
+  link's association, so no `.next` is written while no put can go; a
+  rotation whose puts go unanswered is never abandoned for the keep-alive
+  (the agent refuses a begin while one runs); refused begins and
+  completions are tried again at a head move or after 10 minutes.
 
 **What remains.**
 - **Old disk images.** An image no older than W, a custodian the Station
