@@ -271,6 +271,17 @@ impl Rig {
         self.link = self.next_link(self.link);
     }
 
+    /// Kills the runtime (SIGKILL) and starts it again (the cred agent, another
+    /// process, goes on), then waits for its new link.
+    pub fn restart_runtime(&mut self) {
+        if let Some(mut child) = self.runtime.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.runtime = Some(self.spawn());
+        self.link = self.next_link(self.link);
+    }
+
     /// The runtime's next link after `after` (a connection number): the
     /// one Astation authenticated, or the one the relay routed.
     pub fn next_link(&self, after: u64) -> u64 {

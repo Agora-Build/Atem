@@ -918,3 +918,79 @@ fn a_completion_waits_or_follows_up() {
     );
     assert_eq!(d.owed, Some(Reason::FollowUp));
 }
+
+/// Never a completion no custodian holds: with every custodian at the head
+/// excused (refused `not_a_custodian` after a fresh fetch) and none done,
+/// the driver doesn't ask for one (the agent would refuse it too).
+#[test]
+fn no_completion_with_every_custodian_excused_and_none_done() {
+    let f = facts(0, 5, &[MAC]);
+    let mut d = looked(status(5, &[MAC], None), &f);
+    begin(&mut d, &f, 1, KID, &[MAC]);
+    let refuse = |d: &mut Driver| {
+        d.on_answer(answer(MAC, 1, KID, "not_a_custodian"));
+        let Some(Job::Answer(asked)) = job(&d.step(&f, &Slots::default())) else {
+            panic!("the answer: {}", d.dump());
+        };
+        d.on_done(
+            Done::Answer(vec![(asked[0].clone(), Ok(answered("retry", false)))]),
+            &f,
+        );
+    };
+    refuse(&mut d);
+    // A fresh fetch, then sealed and put again, and refused again.
+    d.on_heads();
+    assert_eq!(
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::SealFor(vec![MAC.into()]))
+    );
+    d.on_done(
+        Done::SealFor(vec![(MAC.into(), Ok(copies(1, KID, &[MAC])))]),
+        &f,
+    );
+    refuse(&mut d);
+    assert!(
+        d.dump()["run"]["custodians"][MAC]
+            .as_str()
+            .unwrap()
+            .contains("excused: true"),
+        "{}",
+        d.dump()
+    );
+    let g = facts(1_000, 5, &[MAC]);
+    let asked = job(&d.step(&g, &Slots::default()));
+    assert!(
+        !matches!(asked, Some(Job::Complete { .. })),
+        "{asked:?}: {}",
+        d.dump()
+    );
+}
+
+/// Only an answer to a copy the driver put goes to the agent: one for a
+/// custodian done already, left, or not put since its slot lapsed, or of
+/// another rotation, is dropped (the puts drain a retired put's answer
+/// already; this is the driver's own guard).
+#[test]
+fn only_an_answer_to_a_live_put_goes_to_the_agent() {
+    let f = facts(0, 5, &[MAC, PHONE]);
+    let mut d = looked(status(5, &[MAC, PHONE], None), &f);
+    begin(&mut d, &f, 1, KID, &[MAC, PHONE]);
+    d.on_answer(answer(MAC, 1, KID, "stored"));
+    let Some(Job::Answer(asked)) = job(&d.step(&f, &Slots::default())) else {
+        panic!("the answer");
+    };
+    d.on_done(
+        Done::Answer(vec![(asked[0].clone(), Ok(answered("done", false)))]),
+        &f,
+    );
+    // The Mac done: another answer for it is dropped; the phone's slot
+    // lapsed: its late answer is dropped too.
+    d.on_lapsed(&[PHONE.into()]);
+    d.on_answer(answer(MAC, 1, KID, "unchanged"));
+    d.on_answer(answer(PHONE, 1, KID, "stored"));
+    assert_eq!(d.dump()["answers"], 0);
+    assert_eq!(
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::SealFor(vec![PHONE.into()]))
+    );
+}

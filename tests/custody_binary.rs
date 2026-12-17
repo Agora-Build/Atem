@@ -276,7 +276,7 @@ fn a_restored_state_is_superseded_and_goes_on_past_the_stations_epoch() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_forged_copy_raises_the_alarm_and_stops_the_copies() {
-    let rig = Rig::start(Setup::custody(Via::Routed));
+    let mut rig = Rig::start(Setup::custody(Via::Routed));
     first_rotation(&rig);
     let forged = rig
         .log
@@ -301,6 +301,57 @@ fn a_forged_copy_raises_the_alarm_and_stops_the_copies() {
     rig.serve_for(1_500);
     assert_eq!(rig.puts(), puts, "no copy after the alarm");
     assert_eq!(rig.custody_status()["last_complete"]["epoch"], 1);
+    // Durable: the agent keeps it, so a restarted runtime says it too.
+    rig.restart_runtime();
+    rig.heads();
+    rig.serve_until("the alarm after a restart", |rig| {
+        rig.status_custody()
+            .is_some_and(|line| line.starts_with(alarm))
+    });
+    rig.serve_for(1_000);
+    assert_eq!(rig.puts(), puts, "still no copy");
+}
+
+/// The cred agent restarted in the middle of a rotation (its key, and so
+/// the rotation, went with it; the Mac's copy was stored, its answer lost):
+/// the agent comes back locked, nothing is put; after the unlock the driver
+/// begins a rotation (the agent abandons the lost one), puts it past the
+/// lost epoch (the Station's copy is below it: `stored`) and completes it;
+/// the file the host started with is `.prev`.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn an_agent_restarted_mid_rotation_rotates_again_after_the_unlock() {
+    let mut rig = Rig::start(Setup::custody(Via::Routed));
+    rig.station().lose_custody_results(1);
+    rig.heads();
+    rig.serve_until("the copy stored, its answer lost", |rig| {
+        rig.outcomes().len() == 1
+    });
+    let lost = rig.slot(MAC).unwrap().body().rotation.clone();
+    rig.stop_agent();
+    rig.start_agent();
+    rig.serve_until("atem status: locked", |rig| {
+        rig.status_custody()
+            .is_some_and(|line| line.contains("locked: rotations wait for `atem cred unlock`"))
+    });
+    rig.serve_for(500);
+    assert_eq!(rig.puts(), 1, "nothing put while locked");
+    rig.unlock();
+    rig.until_complete(2);
+    let copy = rig.slot(MAC).unwrap();
+    assert_eq!(copy.body().rotation.epoch, lost.epoch + 1);
+    assert_eq!(rig.outcomes(), ["stored", "stored"]);
+    assert_eq!(
+        rig.kid_of("device_keys.sealed.prev").as_deref(),
+        Some(OLD_KID)
+    );
+    assert_eq!(
+        rig.kid_of("device_keys.sealed"),
+        Some(copy.body().rotation.storage_kid.clone())
+    );
 }
 
 /// A custodian demoted, then another removed ("The host's lifecycle",
