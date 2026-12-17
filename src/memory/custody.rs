@@ -24,7 +24,11 @@
 //!   their sealed parts) come back to be signed. With `supersede` (the
 //!   runtime's driver, for a rotation that can't complete: plan row 9's
 //!   R53 ruling) a running rotation of this generation is abandoned first,
-//!   as one of an older generation always is.
+//!   as one of an older generation always is; never one whose completion is
+//!   decided (`rotation_running`), and never while the `.prev` it would drop
+//!   is an abandoned rotation's whose key a custodian at the head may hold
+//!   and that custodian isn't done in the running one (`prev_held`: two
+//!   supersessions in a row never delete the only file custodians hold).
 //! - `custody_seal_for{device_id}`: the running rotation's copy for one
 //!   custodian at the committed head now: the one already sealed (the same
 //!   bytes), or a fresh one for a custodian that joined, logged first.
@@ -146,6 +150,10 @@ pub const HOST_NOT_CURRENT: &str = "host_not_current";
 pub const NO_CUSTODIAN: &str = "no_custodian";
 /// A rotation is running (or its completion is unfinished).
 pub const ROTATION_RUNNING: &str = "rotation_running";
+/// A superseding begin would drop the `.prev` an abandoned rotation left,
+/// whose key a custodian at the committed head may hold and isn't done in
+/// the running rotation (row 9's re-review, N1).
+pub const PREV_HELD: &str = "prev_held";
 /// A `.next` file no custody rotation wrote (an earlier rotation's, which
 /// its own flow settles), or a storage-key rotation of that flow pending.
 pub const NEXT_IN_THE_WAY: &str = "next_in_the_way";
@@ -1339,11 +1347,14 @@ pub fn begin(
         ));
     }
     if let Some(running) = live.as_ref() {
-        if running.base.host_trust_gen == generation && !supersede {
-            return Err(Coded::error(
-                ROTATION_RUNNING,
-                format!("custody epoch {} is running", running.base.epoch),
-            ));
+        if running.base.host_trust_gen == generation {
+            if !supersede {
+                return Err(Coded::error(
+                    ROTATION_RUNNING,
+                    format!("custody epoch {} is running", running.base.epoch),
+                ));
+            }
+            supersedable(paths, list, running)?;
         }
         // Its generation is no longer this host's, or the runtime asked to
         // supersede it (one that can't complete: plan row 9's R53 ruling):
@@ -1606,6 +1617,63 @@ pub fn begin(
 }
 
 /// Records an alarm in `generation`, durably (the floor too).
+/// Whether this generation's running rotation may be superseded (row 9's
+/// re-review), refused otherwise, its live rotation kept:
+/// - its completion decided (`completing`): it finishes, never superseded
+///   (`rotation_running`; N3);
+/// - the `.prev` it would drop is an abandoned rotation's, newer than the
+///   last complete one, and a custodian that rotation was sealed for, still
+///   at the committed head, isn't done in the running rotation: that
+///   custodian's newest copy may be the only one it holds, and `.prev` its
+///   only file (`prev_held`; N1). The first supersession after a
+///   completion goes: its `.prev` is older than the current file.
+fn supersedable(paths: &CredPaths, list: &Membership, running: &Live) -> Result<()> {
+    let state = load_state(paths)?;
+    if state
+        .rotation
+        .as_ref()
+        .is_some_and(|r| r.storage_kid == running.base.storage_kid && r.phase == Phase::Completing)
+    {
+        return Err(Coded::error(
+            ROTATION_RUNNING,
+            format!(
+                "custody epoch {}'s completion is decided: it finishes, never superseded",
+                running.base.epoch
+            ),
+        ));
+    }
+    let Some(prev) = &state.kept_prev else {
+        return Ok(());
+    };
+    let order = |h: u64, e: u64| Order {
+        host_trust_gen: h,
+        epoch: e,
+    };
+    let abandoned = state
+        .last_complete
+        .as_ref()
+        .is_none_or(|c| order(prev.host_trust_gen, prev.epoch) > order(c.host_trust_gen, c.epoch));
+    let waiting: Vec<&str> = prev
+        .custodians
+        .iter()
+        .filter(|d| custodian(list, d).is_some() && !running.done(d))
+        .map(String::as_str)
+        .collect();
+    if abandoned && !waiting.is_empty() {
+        return Err(Coded::error(
+            PREV_HELD,
+            format!(
+                "superseding custody epoch {} would delete device_keys.sealed.prev (epoch {}), whose key {} may hold: it waits until they are done in epoch {}",
+                running.base.epoch,
+                prev.epoch,
+                waiting.join(", "),
+                running.base.epoch
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn raise_alarm(paths: &CredPaths, alarm: Alarm, generation: u64) -> Result<()> {
     update_state(paths, |state| {
         state.alarm = Some(AlarmRecord {

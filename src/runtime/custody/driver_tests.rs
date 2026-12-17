@@ -1511,3 +1511,102 @@ fn custody_holds_an_idle_runtime_only_with_work_to_do() {
     d.on_done(look_of(Seen::Absent), &f);
     assert!(!d.wants_runtime(&f), "locked: nothing can go on");
 }
+
+/// Row 9's re-review, N2: a rotation taken up after a runtime restart with
+/// no custodian done keeps its 24-hour clock from its own `created_at` (a
+/// `D` reading), so restarts don't hold back its supersession; one with a
+/// custodian done counts from now.
+#[test]
+fn a_taken_up_rotation_keeps_its_supersession_clock() {
+    let mut f = facts(0, 5, &[MAC, PHONE]);
+    f.d_ms = Some(D0 + KEEP_ALIVE_MS);
+    let mut d = Driver::new();
+    d.step(&f, &Slots::default());
+    // Its record's `created_at` is D0 (the `live` helper's).
+    d.on_done(
+        seen(live(
+            status(5, &[MAC, PHONE], None),
+            1,
+            KID,
+            &[MAC, PHONE],
+            &[],
+        )),
+        &f,
+    );
+    assert!(
+        matches!(
+            job(&d.step(&f, &Slots::default())),
+            Some(Job::Begin {
+                supersede: true,
+                reason: Reason::KeepAlive,
+                ..
+            })
+        ),
+        "{}",
+        d.dump()
+    );
+    // One done already: progress counts from the restart.
+    let mut d = Driver::new();
+    d.step(&f, &Slots::default());
+    d.on_done(
+        seen(live(
+            status(5, &[MAC, PHONE], None),
+            1,
+            KID,
+            &[MAC, PHONE],
+            &[MAC],
+        )),
+        &f,
+    );
+    assert!(!matches!(
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::Begin { .. })
+    ));
+}
+
+/// Row 9's re-review, N1 on the driver's side: a supersession the agent
+/// refuses (`prev_held`: it would delete the `.prev` a custodian may hold)
+/// keeps the rotation, and the `Custody:` line says why it waits; asked
+/// again after 10 minutes.
+#[test]
+fn a_refused_supersession_says_why_it_waits() {
+    let mut f = facts(0, 5, &[MAC]);
+    f.d_ms = Some(D0 + KEEP_ALIVE_MS);
+    let mut d = Driver::new();
+    d.step(&f, &Slots::default());
+    d.on_done(seen(live(status(5, &[MAC], None), 1, KID, &[MAC], &[])), &f);
+    let Some(Job::Begin {
+        supersede: true, ..
+    }) = job(&d.step(&f, &Slots::default()))
+    else {
+        panic!("the supersession: {}", d.dump());
+    };
+    d.on_done(Done::Begin(Err(refused("prev_held"))), &f);
+    assert_eq!(d.dump()["run"]["epoch"], 1, "kept");
+    let line = d.status_line(&f);
+    assert!(
+        line.contains(
+            "not superseded yet (no custodian newly done in 24 hours): refused prev_held"
+        ),
+        "{line}"
+    );
+    let mut soon = f.clone();
+    soon.mono_ms += 1_000;
+    let mut asked = job(&d.step(&soon, &Slots::default()));
+    while let Some(Job::Look { .. } | Job::SealFor(_)) = &asked {
+        if let Some(Job::SealFor(devices)) = &asked {
+            let sealed = devices
+                .iter()
+                .map(|dev| (dev.clone(), Ok(copies(1, KID, &[dev]))))
+                .collect();
+            d.on_done(Done::SealFor(sealed), &soon);
+        } else {
+            d.on_done(
+                seen(live(status(5, &[MAC], None), 1, KID, &[MAC], &[])),
+                &soon,
+            );
+        }
+        asked = job(&d.step(&soon, &Slots::default()));
+    }
+    assert!(!matches!(asked, Some(Job::Begin { .. })), "{asked:?}");
+}

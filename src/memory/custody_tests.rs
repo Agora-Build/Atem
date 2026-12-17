@@ -2383,3 +2383,112 @@ fn a_superseding_begin_abandons_the_running_rotation() {
     let completed = host.agent.custody_complete(vec![]).unwrap();
     assert_eq!(completed.epoch, second.epoch);
 }
+
+/// Every key a custodian at `head` holds (its slot's copy at the Station)
+/// is carried by one of the host's sealed files.
+fn assert_held_keys_have_files(host: &Host, store: &ReferenceStore, head: u64) {
+    let (current, next, prev) = host.files();
+    let files = [current.clone(), next.clone(), prev.clone()];
+    for device in custodian_ids(host.list(head)) {
+        let slot = Slot {
+            host_id: host.host_id.clone(),
+            device_id: device.clone(),
+        };
+        let Some(bytes) = store.get(&slot) else {
+            continue;
+        };
+        let copy = CustodyObject::parse(bytes).unwrap();
+        let kid = copy.body().rotation.storage_kid.clone();
+        assert!(
+            files.iter().any(|f| f.as_deref() == Some(kid.as_str())),
+            "no file carries {device}'s key {kid} (epoch {}): current {current:?}, next {next:?}, prev {prev:?}",
+            copy.body().rotation.epoch
+        );
+    }
+}
+
+fn custodian_ids(list: &Membership) -> Vec<String> {
+    atem_client::custody::custodians(list)
+        .into_iter()
+        .map(|c| c.device_id)
+        .collect()
+}
+
+/// Row 9's re-review, N1: two supersessions in a row never delete the only
+/// file whose key the custodians hold. Rotation 2's copies reach every
+/// slot (read done, or their answers lost) and it never completes; the
+/// first supersession keeps its `.next` as `.prev`; rotation 3's copies are
+/// never stored, so a second supersession, which would drop that `.prev`,
+/// is refused `prev_held` while a custodian it was sealed for, still at the
+/// head, isn't done in the running rotation. Once every one is, it goes.
+#[test]
+fn two_supersessions_never_drop_the_only_file_custodians_hold() {
+    for answers_lost in [false, true] {
+        let host = Host::new("host-a", 7);
+        let mut store = ReferenceStore::default();
+        host.rotate(&mut store, 7);
+        let second = host.agent.custody_begin(T + 1, Reason::KeepAlive).unwrap();
+        for copy in &second.copies {
+            if answers_lost {
+                store.put(&host.sign(copy), &host.host_id, host.list(7));
+            } else {
+                let (_, read) = host.put(&mut store, &second, copy, 7);
+                assert_eq!(read.unwrap().action, "done");
+            }
+        }
+        assert_held_keys_have_files(&host, &store, 7);
+        let third = host
+            .agent
+            .custody_supersede(T + 2, Reason::KeepAlive)
+            .unwrap();
+        assert_held_keys_have_files(&host, &store, 7);
+        assert_eq!(
+            code(host.agent.custody_supersede(T + 3, Reason::KeepAlive)),
+            custody::PREV_HELD,
+            "answers lost: {answers_lost}"
+        );
+        assert_held_keys_have_files(&host, &store, 7);
+        assert_eq!(
+            host.files().1,
+            Some(third.storage_kid.clone()),
+            "the running rotation kept"
+        );
+        // Every custodian done in the third: a supersession may go.
+        for copy in &third.copies {
+            let (_, read) = host.put(&mut store, &third, copy, 7);
+            assert_eq!(read.unwrap().action, "done");
+        }
+        let fourth = host
+            .agent
+            .custody_supersede(T + 4, Reason::KeepAlive)
+            .unwrap();
+        assert_eq!(fourth.epoch, third.epoch + 1);
+        assert_held_keys_have_files(&host, &store, 7);
+    }
+}
+
+/// Row 9's re-review, N3: a rotation whose completion is decided (phase
+/// `completing`, a step of it failed) is never superseded: refused
+/// `rotation_running`, its live rotation kept, so `custody_complete` again
+/// finishes it.
+#[test]
+fn a_decided_completion_is_never_superseded() {
+    let host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let copies = host.agent.custody_begin(T, Reason::Pairing).unwrap();
+    for copy in &copies.copies {
+        let (_, read) = host.put(&mut store, &copies, copy, 7);
+        assert_eq!(read.unwrap().action, "done");
+    }
+    {
+        let _crash = custody::crash_at("complete_after_decision");
+        assert!(host.agent.custody_complete(vec![]).is_err());
+    }
+    assert_eq!(host.state().rotation.unwrap().phase, Phase::Completing);
+    assert_eq!(
+        code(host.agent.custody_supersede(T + 1, Reason::KeepAlive)),
+        custody::ROTATION_RUNNING
+    );
+    let completed = host.agent.custody_complete(vec![]).unwrap();
+    assert_eq!(completed.epoch, copies.epoch);
+}

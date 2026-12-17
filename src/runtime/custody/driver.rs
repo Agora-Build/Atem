@@ -443,8 +443,10 @@ pub struct Driver {
     /// The begin that is out: its reason, and whether it supersedes the
     /// running rotation (and why, for the line).
     begun: Option<(Reason, Option<String>)>,
-    /// A superseding begin refused: not asked again before this.
+    /// A superseding begin refused: not asked again before this, and why
+    /// (for the line: `prev_held` keeps a rotation that can't complete).
     supersede_after: u64,
+    supersede_refused: Option<String>,
     /// A live rotation the driver doesn't take up (row 9's review, I1).
     foreign: Option<Foreign>,
     /// The origin of the completion that is out.
@@ -1054,10 +1056,18 @@ impl Driver {
             began_for: rotation.sealed.iter().cloned().collect(),
             complete_wait: None,
             complete_said: false,
-            progress_d: facts.d_ms,
+            // With no custodian done its last progress is its begin (its
+            // `created_at`, a `D` reading): a runtime restart doesn't hold
+            // its supersession back (row 9's re-review, N2).
+            progress_d: if done.is_empty() {
+                Some(record.created_at)
+            } else {
+                facts.d_ms
+            },
             progress_mono: facts.mono_ms,
             differs_since: None,
         });
+        self.supersede_refused = None;
         self.owed = None;
     }
 
@@ -1081,6 +1091,7 @@ impl Driver {
             out.push(Out::Abandon);
         }
         self.answers.clear();
+        self.supersede_refused = None;
     }
 
     /// The running rotation isn't this host's any more (`host_not_current`,
@@ -1108,6 +1119,7 @@ impl Driver {
                 self.owed = None;
                 self.begin_wait = None;
                 self.foreign = None;
+                self.supersede_refused = None;
                 self.said.remove("begin");
                 self.said.remove("foreign");
                 if let Some(why) = &superseding
@@ -1157,8 +1169,11 @@ impl Driver {
                 out.push(Out::Crash("crash_after_custody_begin"));
             }
             Err(refused) if superseding.is_some() => {
-                // The running rotation stays; asked again later.
+                // The running rotation stays; asked again later (`prev_held`:
+                // superseding it would delete the `.prev` a custodian may
+                // hold, row 9's re-review N1).
                 self.supersede_after = facts.mono_ms + RETRY_EVERY_MS;
+                self.supersede_refused = Some(refused.text.clone());
                 self.full_now = true;
                 self.say(
                     out,
@@ -1555,7 +1570,12 @@ impl Driver {
         if let Some(why) = facts.list.as_ref().and_then(|l| l.unreconciled.as_deref()) {
             return Some(format!("it waits: the device list is {why}"));
         }
-        let stuck = Self::stuck(run, facts).map(|(_, why)| why);
+        // Stuck: superseded next, or why it isn't yet (the agent refused,
+        // e.g. `prev_held`).
+        let stuck = Self::stuck(run, facts).map(|(_, why)| match &self.supersede_refused {
+            Some(refused) => format!("not superseded yet ({why}): {refused}"),
+            None => format!("superseded next ({why})"),
+        });
         let what = if !facts.link.ready {
             Some("it waits for the Station link (its route proof and heads)".to_string())
         } else {
@@ -1567,10 +1587,8 @@ impl Driver {
             })
         };
         match (what, stuck) {
-            (Some(what), Some(stuck)) => Some(format!("{what}; superseded next ({stuck})")),
-            (Some(what), None) => Some(what),
-            (None, Some(stuck)) => Some(format!("superseded next ({stuck})")),
-            (None, None) => None,
+            (Some(what), Some(stuck)) => Some(format!("{what}; {stuck}")),
+            (what, stuck) => what.or(stuck),
         }
     }
 

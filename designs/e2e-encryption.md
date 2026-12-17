@@ -2057,7 +2057,10 @@ locked agent refuses all but `custody_status`, `cred_locked`):
   `unlock` rotation exactly while it is set. `custody_begin{supersede:
   true}` (the runtime's driver, for a rotation that can't complete)
   abandons this generation's running rotation first, as a begin always
-  abandons an older generation's.
+  abandons an older generation's; refused `prev_held` while that would
+  delete an abandoned rotation's `.prev` a custodian at the head may hold
+  (one not done in the running rotation), and `rotation_running` once its
+  completion is decided.
 - **The custody state** is `cred/state.json`'s `custody` object (O1),
   read strictly within every field's bound (a damaged one stops custody,
   `custody_state`, and nothing else) and written under `state.lock`: the
@@ -2415,7 +2418,15 @@ is never taken up: the next begin abandons it.
   its `.next` kept as `.prev`, and begins the next epoch) after 24 hours of
   `D` with no custodian newly done, or once the committed custodians
   differ from the ones it began for, after 10 minutes with no custodian
-  newly done. Meanwhile `atem status` says what it waits for.
+  newly done. Meanwhile `atem status` says what it waits for. The agent
+  refuses a supersession that could delete the only file custodians hold
+  (`prev_held`: the `.prev` it would drop is an abandoned rotation's, newer
+  than the last complete one, and a custodian it was sealed for, still at
+  the committed head, isn't done in the running rotation), and one of a
+  rotation whose completion is decided (`rotation_running`); the driver
+  asks again after 10 minutes, and the line says why it waits. A rotation
+  taken up after a runtime restart with no custodian done keeps its
+  24-hour clock from its own `created_at`.
 - **The alarm** (ruling O24, the owner's decisions of 2026-12-16): a
   runtime.log line and `atem status`'s `Custody:` line, `alarm (<code>):
   …; no custody copy is written in this generation: let running work
