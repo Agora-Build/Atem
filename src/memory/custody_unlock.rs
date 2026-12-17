@@ -269,7 +269,9 @@ pub(crate) async fn unlock<L: AstationLink>(
         && let LinkSlot::Up(l) = &mut path.slot
     {
         link_used = true;
-        send_all(l, &wires, &mut sent, unlocks, run).await?;
+        if let Err(error) = send_all(l, &wires, &mut sent, unlocks, run).await {
+            link_failed(path, &error, say);
+        }
     }
     loop {
         for event in unlocks.take_events(run) {
@@ -322,8 +324,10 @@ pub(crate) async fn unlock<L: AstationLink>(
                 let path = link.as_mut().expect("a link path");
                 say(PrintLevel::Info, &format!("Approve on {} too…", path.who()));
                 link_used = true;
-                send_all(&mut l, &wires, &mut sent, unlocks, run).await?;
-                path.slot = LinkSlot::Up(l);
+                match send_all(&mut l, &wires, &mut sent, unlocks, run).await {
+                    Ok(()) => path.slot = LinkSlot::Up(l),
+                    Err(error) => link_failed(path, &error, say),
+                }
             }
             Wake::Message(None) => {
                 let path = link.as_mut().expect("a link path");
@@ -444,6 +448,24 @@ pub(crate) async fn unlock<L: AstationLink>(
             bail!("The keys stay locked: {why}{revoked_note}")
         }
     }
+}
+
+/// The link path ends: a request couldn't be sent on it (its connection
+/// went away); the other custodians are still waited for.
+fn link_failed<L>(
+    path: &mut LinkPath<'_, L>,
+    error: &anyhow::Error,
+    say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
+) {
+    say(
+        PrintLevel::Warn,
+        &format!(
+            "⚠️  The request couldn't go on {}'s link ({}); waiting for the other custodians…",
+            path.who(),
+            shown(&format!("{error:#}"))
+        ),
+    );
+    path.slot = LinkSlot::None;
 }
 
 /// Sends every request of the run still open, not sent yet, on the link.
@@ -590,8 +612,9 @@ async fn retry<L: AstationLink>(
     wires.push((unlock_id, wire));
     if let Some(path) = link.as_mut()
         && let LinkSlot::Up(l) = &mut path.slot
+        && let Err(error) = send_all(l, wires, sent, unlocks, run).await
     {
-        send_all(l, wires, sent, unlocks, run).await?;
+        link_failed(path, &error, say);
     }
     Ok(())
 }

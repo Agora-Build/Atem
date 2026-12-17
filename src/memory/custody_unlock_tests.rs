@@ -71,6 +71,8 @@ struct CustodianLink {
     closes: bool,
     /// Run when the first request arrives (another path unlocks, say).
     on_request: Option<Box<dyn FnOnce() + Send>>,
+    /// Every send fails (the connection went away under it).
+    refuses_sends: bool,
 }
 
 impl CustodianLink {
@@ -84,12 +86,16 @@ impl CustodianLink {
             printed: Vec::new(),
             closes: false,
             on_request: None,
+            refuses_sends: false,
         }
     }
 }
 
 impl AstationLink for CustodianLink {
     async fn send(&mut self, message: AstationMessage) -> Result<()> {
+        if self.refuses_sends {
+            anyhow::bail!("the connection is closed");
+        }
         let AstationMessage::UnlockRequest {
             request,
             signature,
@@ -618,6 +624,30 @@ async fn an_unanswered_unlock_expires_and_a_closed_link_ends_only_its_path() {
     assert!(out.link.is_none(), "the path ended");
     assert!(
         out.printed[0].contains("connection closed; waiting for the other custodians"),
+        "{:?}",
+        out.printed
+    );
+    assert!(
+        out.error()
+            .contains("no custodian released the key within 0 s"),
+        "{}",
+        out.error()
+    );
+}
+
+/// A request that can't go on the link (its connection went away under the
+/// send) ends the link's path only: shown, and the unlock waits for the
+/// other custodians until it expires.
+#[tokio::test]
+async fn a_failed_send_ends_only_the_links_path() {
+    let rig = Rig::new();
+    let mut link = CustodianLink::new(rig.custodian(), [Script::Answer]);
+    link.refuses_sends = true;
+    let out = rig.unlock_for(link, SHORT).await;
+    assert!(out.link.is_none(), "the path ended");
+    assert!(
+        out.printed[0].contains("The request couldn't go on Astation")
+            && out.printed[0].contains("waiting for the other custodians"),
         "{:?}",
         out.printed
     );
