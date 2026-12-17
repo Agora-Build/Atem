@@ -508,10 +508,15 @@ impl HostBridge {
         // None on a link whose association is another identity's (§11.4
         // "An identity change"), or whose socket the Station suspended
         // this host's service on (III.5): its acks wait for the next link.
+        // Nor before the Station's `heads` on the link generation, as every
+        // other call waits for them (§11.4 "Only after the link's
+        // `heads`"): the Station refuses a link's calls until it associated
+        // the link (through Astation's `:8080`, until the host's route
+        // proof verified), and a refused ack holds the connection's acks.
         if self
             .station
             .as_ref()
-            .is_some_and(|station| station.feed.socket_ended())
+            .is_some_and(|station| station.feed.socket_ended() || !station.feed.heads_read())
         {
             return Vec::new();
         }
