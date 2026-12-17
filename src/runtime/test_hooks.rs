@@ -68,23 +68,17 @@
 //!   API has no agreed HTTP wire yet (`creds::station::API_PENDING`); the
 //!   binary tests run the vectors' reads through it.
 //!
-//! For unlock custody's plumbing (#234, the custody plan's row 7;
-//! `tests/custody_plumbing_binary.rs`), until its rotation driver (row 9)
-//! hands the puts their copies:
-//! - `ATEM_TEST_CUSTODY_PUTS=<dir>`, read once by the runtime: while custody
-//!   runs (`HostBridge::custody_runs`), each pass takes `<dir>/put-<n>.json`
-//!   in name order, each removed as it is taken, and hands its bytes, a
-//!   custody copy, to the Station link's custody puts
-//!   (`custody::puts::CustodyPuts::put`). One line per answer the puts'
-//!   client matched goes to `<dir>/done`: `{host_id, device_id,
-//!   request_id, outcome, stored?}` (`stored` the slot's object's exact
-//!   text); one per file that isn't a copy, `{file, error}`. A writer
-//!   writes each file to a temporary name and renames it into place (any
-//!   name other than `put-<n>.json` is never read). A row 7 stand-in only:
-//!   the rotation driver (row 9) drops it, or keeps it only on a test path
-//!   that also writes the cred agent's write log, since beside the driver a
-//!   hook copy the Station stores would read as a copy the host never wrote
-//!   (`custody::read_answer`'s alarm, and `atem pair verify --again`).
+//! For unlock custody's rotation driver (#234, the custody plan's row 9;
+//! `tests/custody_binary.rs`), with `<ATEM_TEST_PTY_FAULTS dir>` markers
+//! used once as the other crash points (`crash_point`: a runtime.log line
+//! naming it, then SIGKILL; the cred agent, another process, goes on):
+//! `crash_after_custody_begin` (the agent began a rotation: its state and
+//! `.next` written, its copies sealed, none put), `crash_after_custody_put`
+//! (a custody put handed to the link, its answer not read) and
+//! `crash_before_custody_complete` (every custodian at the committed head
+//! done or excused by the agent's reading, the completion not asked). Row
+//! 7's stand-in `ATEM_TEST_CUSTODY_PUTS` is gone: a copy the agent never
+//! wrote, stored at the Station, would read as one the host never wrote.
 //!
 //! For chat force send's capture with the real agents
 //! (`tests/force_send_capture.rs`):
@@ -587,41 +581,6 @@ fn take_chat_pastes_in(dir: &std::path::Path) -> Vec<ChatPaste> {
     pastes
 }
 
-/// Whether a file named `name` is the custody puts hook's (`put-<n>.json`);
-/// no other file there is read.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-pub fn custody_put_name(name: &str) -> bool {
-    name.strip_prefix("put-")
-        .and_then(|r| r.strip_suffix(".json"))
-        .is_some_and(|n| !n.is_empty() && !n.contains('.'))
-}
-
-/// The custody puts hook's files in `dir` (`ATEM_TEST_CUSTODY_PUTS`), in
-/// name order, each with its bytes, removed as it is taken (one that can't
-/// be read or removed is left for the next pass).
-#[cfg(any(debug_assertions, test))]
-fn take_custody_puts_in(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| custody_put_name(n))
-        .collect();
-    names.sort();
-    let mut puts = Vec::new();
-    for name in names {
-        let path = dir.join(&name);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        if std::fs::remove_file(&path).is_ok() {
-            puts.push((name, bytes));
-        }
-    }
-    puts
-}
-
 /// The line `ATEM_TEST_HOOK_EVENTS` keeps for one hook event file read at
 /// `read_ms` (unix ms): its sequence and event name, and the file's text
 /// and time (`None`: too big to read).
@@ -950,24 +909,6 @@ mod imp {
         append_line(&dir.join("done"), &line.to_string());
     }
 
-    fn custody_puts_dir() -> Option<&'static PathBuf> {
-        static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
-        env_path("ATEM_TEST_CUSTODY_PUTS", &CELL)
-    }
-
-    pub fn custody_puts() -> Vec<(String, Vec<u8>)> {
-        custody_puts_dir()
-            .map(|dir| super::take_custody_puts_in(dir))
-            .unwrap_or_default()
-    }
-
-    pub fn custody_put_done(line: &serde_json::Value) {
-        let Some(dir) = custody_puts_dir() else {
-            return;
-        };
-        append_line(&dir.join("done"), &line.to_string());
-    }
-
     fn hook_events_dir() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_HOOK_EVENTS", &CELL)
@@ -1062,24 +1003,6 @@ pub fn chat_pastes() -> Vec<ChatPaste> {
 pub fn chat_pasted(_line: &serde_json::Value) {
     #[cfg(debug_assertions)]
     imp::chat_pasted(_line);
-}
-
-/// The custody puts hook's files (`ATEM_TEST_CUSTODY_PUTS`), taken in name
-/// order (each removed), each with its bytes. Release builds: none, and
-/// nothing is read.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-pub fn custody_puts() -> Vec<(String, Vec<u8>)> {
-    #[cfg(debug_assertions)]
-    return imp::custody_puts();
-    #[cfg(not(debug_assertions))]
-    Vec::new()
-}
-
-/// Appends a custody puts hook's line to `<dir>/done`.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-pub fn custody_put_done(_line: &serde_json::Value) {
-    #[cfg(debug_assertions)]
-    imp::custody_put_done(_line);
 }
 
 /// Keeps a copy of the hook event file `seq` (`event`) of the chat
@@ -1830,40 +1753,6 @@ mod tests {
             parse_chat_paste("paste-9.json", "{"),
             Some(ChatPaste { what: Err(_), .. })
         ));
-    }
-
-    /// The custody puts hook's files (`ATEM_TEST_CUSTODY_PUTS`, #234 row
-    /// 7): taken by name in name order with their exact bytes and removed,
-    /// anything else left alone; without its variable nothing is taken.
-    #[test]
-    fn custody_puts_are_taken_by_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-        write("put-2.json", "{ \"b\": 2 }");
-        write("put-1.json", "not json");
-        write("put-3.json.tmp", "{}");
-        write("done", "{}\n");
-        assert_eq!(
-            take_custody_puts_in(dir.path()),
-            [
-                ("put-1.json".to_string(), b"not json".to_vec()),
-                ("put-2.json".to_string(), b"{ \"b\": 2 }".to_vec()),
-            ]
-        );
-        assert!(!dir.path().join("put-2.json").exists());
-        assert!(dir.path().join("put-3.json.tmp").exists());
-        assert!(take_custody_puts_in(dir.path()).is_empty());
-        for name in ["put-.json", "put-1.txt", "puts-1.json", "put-1.json.tmp"] {
-            assert!(!custody_put_name(name), "{name}");
-        }
-        #[cfg(debug_assertions)]
-        {
-            assert!(
-                std::env::var_os("ATEM_TEST_CUSTODY_PUTS").is_none(),
-                "run the unit tests without ATEM_TEST_CUSTODY_PUTS"
-            );
-            assert!(custody_puts().is_empty());
-        }
     }
 
     /// Without its variable the chat-paste hook is off: no file is taken,

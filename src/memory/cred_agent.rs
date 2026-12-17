@@ -238,6 +238,10 @@ pub enum Request {
     CustodyBegin {
         created_at: u64,
         reason: custody::Reason,
+        /// Abandon this generation's running rotation first (the runtime's
+        /// driver, for one that can't complete: plan row 9's R53 ruling).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supersede: bool,
     },
     /// The running rotation's copy for one custodian at the committed head:
     /// the one sealed already, or one for a custodian that joined.
@@ -486,6 +490,11 @@ pub struct CredAgent {
     /// (custody_grant.rs), until a grant opens the file, a new unlock or a
     /// lock.
     custody_unlock: custody_grant::Unlocking,
+    /// Unlock custody: an unlock since the last complete rotation (set at
+    /// every unlock, cleared at a completion and a lock; in memory, as a
+    /// rotation can't outlive this process): the runtime's driver owes a
+    /// rotation exactly while it is set (`custody_status.unlock_owed`).
+    unlock_owed: bool,
     /// The last prune failure, so it is logged once, not at every call.
     last_prune_error: Option<String>,
     /// How often a prune failure was logged.
@@ -629,6 +638,7 @@ impl CredAgent {
             creds: CredKeyring::default(),
             custody: None,
             custody_unlock: custody_grant::Unlocking::default(),
+            unlock_owed: false,
             last_prune_error: None,
             #[cfg(test)]
             prune_failures_logged: 0,
@@ -678,6 +688,9 @@ impl CredAgent {
         if agent.unlocked.is_some() {
             agent.prune_retired();
         }
+        // Unlocked at its start (a plain file's keys): an unlock custody owes
+        // a rotation for.
+        agent.unlock_owed = agent.unlocked.is_some();
         Ok(agent)
     }
 
@@ -736,7 +749,27 @@ impl CredAgent {
         Ok(view)
     }
 
+    /// A request, with unlock custody's `unlock_owed` kept around it: set
+    /// when a request unlocked the agent, cleared at a custody completion
+    /// or a lock, reported in `custody_status`.
     pub fn handle(&mut self, request: Request) -> Result<Reply> {
+        let was_locked = self.unlocked.is_none();
+        let completion = matches!(request, Request::CustodyComplete { .. });
+        let mut reply = self.handle_request(request);
+        if self.unlocked.is_none() {
+            self.unlock_owed = false;
+        } else if was_locked {
+            self.unlock_owed = true;
+        }
+        match &mut reply {
+            Ok(Reply::CustodyCompleted(_)) if completion => self.unlock_owed = false,
+            Ok(Reply::CustodyStatus(status)) => status.unlock_owed = self.unlock_owed,
+            _ => {}
+        }
+        reply
+    }
+
+    fn handle_request(&mut self, request: Request) -> Result<Reply> {
         match request {
             Request::Status => Ok(self.status()),
             Request::CredentialProjects { astation_id, current_project } => {
@@ -833,7 +866,11 @@ impl CredAgent {
                 let names = self.creds.open_names(&holder, &grant, &rows)?;
                 Ok(Reply::CredNames { names })
             }
-            Request::CustodyBegin { created_at, reason } => {
+            Request::CustodyBegin {
+                created_at,
+                reason,
+                supersede,
+            } => {
                 let keys = self.unlocked.as_ref().map(custody_keys);
                 let v1_pending = self.pending_rotation.is_some();
                 custody::begin(
@@ -843,6 +880,7 @@ impl CredAgent {
                     v1_pending,
                     created_at,
                     reason,
+                    supersede,
                 )
                 .map(Reply::CustodyCopies)
             }
@@ -2110,7 +2148,28 @@ pub trait CredAgentApi: Send + Sync {
         allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
     )]
     fn custody_begin(&self, created_at: u64, reason: custody::Reason) -> Result<custody::Copies> {
-        match self.call(Request::CustodyBegin { created_at, reason })? {
+        match self.call(Request::CustodyBegin {
+            created_at,
+            reason,
+            supersede: false,
+        })? {
+            Reply::CustodyCopies(copies) => Ok(copies),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody: a rotation that abandons this generation's running
+    /// one first (one that can't complete).
+    fn custody_supersede(
+        &self,
+        created_at: u64,
+        reason: custody::Reason,
+    ) -> Result<custody::Copies> {
+        match self.call(Request::CustodyBegin {
+            created_at,
+            reason,
+            supersede: true,
+        })? {
             Reply::CustodyCopies(copies) => Ok(copies),
             _ => unexpected(),
         }

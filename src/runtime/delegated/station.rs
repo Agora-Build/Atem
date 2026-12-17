@@ -1559,13 +1559,17 @@ mod tests {
             s.receive(&late.to_text().unwrap(), None, None),
             Inbound::Nothing
         );
-        // A new socket: afresh, after its `heads`.
+        // A new socket: afresh, after its `heads`; the retired put lapsed
+        // to the driver, which seals it again (R32) and hands it in.
         s.sync_link(
             Some(2),
             2,
             || LinkKind::Routed,
             || Some("https://s.test".into()),
         );
+        assert!(s.custody.outgoing().is_empty());
+        assert_eq!(s.custody.take_lapsed().len(), 1);
+        s.custody.put(&copy).unwrap();
         assert!(s.custody.outgoing().is_empty());
         s.receive(&heads(1), Some(head(1)), None);
         assert_eq!(s.custody.outgoing().len(), 1);

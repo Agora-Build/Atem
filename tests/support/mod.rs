@@ -5,6 +5,7 @@
 
 pub mod astation;
 pub mod cred_station;
+pub mod custody;
 pub mod delegated;
 pub mod host_clock;
 pub mod phone;
