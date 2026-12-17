@@ -610,7 +610,7 @@ fn a_device_removed_mid_approval_gets_no_more_hints() {
 
 /// Carries `entry` (a signed membership entry, as JSON) on `handle`'s
 /// channel.
-fn carry(rig: &mut Rig, handle: &str, entry: &Value) {
+pub(super) fn carry(rig: &mut Rig, handle: &str, entry: &Value) {
     let mono = rig.now.host.mono_ms;
     let entry = SignedObject::parse(entry.to_string().as_bytes()).unwrap();
     let (_, frame) = rig

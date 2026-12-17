@@ -11,7 +11,12 @@
 //! `unsupported_version`; with it listed, `control_records` is handed to the
 //! runtime ([`ControlRecordsCall`]) and the two key ops served. The two key
 //! ops are served with `host.native_mail` listed too (designs/offline-tasks.md
-//! §3.1: it brings the host encryption key).
+//! §3.1: it brings the host encryption key). With `host.unlock` listed (unlock
+//! custody's carrier, session-v1 R9.15: the runtime's custody on a host with
+//! a pinned list), `unlock_get` and `unlock_answer` of a custodian at the
+//! committed head are handed to the runtime ([`UnlockCall`]), which holds
+//! the unlock and answers them, and the unlock's hints are signed here
+//! ([`R9Host::unlock_opened`], [`R9Host::unlock_closed`]).
 //!
 //! Sans-I/O. The transport seam is the channel envelope ([`envelope`]):
 //! [`R9Host::link_up`]/[`R9Host::link_down`] for Atem's link, every
@@ -61,6 +66,8 @@ mod revoked;
 pub mod route;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unlock_tests;
 
 use super::host::{Attach, Effect, SessionHost};
 use super::journal::Journal;
@@ -435,6 +442,29 @@ pub struct ControlRecordsCall {
 /// `busy`.
 const MAX_CONTROL_RECORDS_CALLS: usize = 16;
 
+/// An unlock op of a custodian at the host's committed head (session-v1
+/// R9.15, `host.unlock`), read strictly and checked here in
+/// `host_enc_key_get`'s order (`unsupported_version`, `invalid_request`,
+/// `forbidden`), waiting for the runtime, which holds the unlock and
+/// answers it ([`R9Host::unlock_reply`]): `stale_target`, `unlock_pending`
+/// or, once judged, `unlock_result`.
+pub struct UnlockCall {
+    pub attachment: String,
+    /// The caller's device id: a custodian when it called.
+    pub custodian: String,
+    pub op: UnlockOp,
+}
+
+/// [`UnlockCall`]'s op.
+pub enum UnlockOp {
+    Get(atem_client::session::unlock::UnlockGet),
+    Answer(Box<atem_client::session::unlock::UnlockAnswer>),
+}
+
+/// The most unlock calls waiting for the runtime (it takes them every
+/// pass); one more is `busy`.
+const MAX_UNLOCK_CALLS: usize = 64;
+
 pub struct R9Host {
     host_work_enabled: bool,
     /// While host work is off (hosting paused), `work_interrupt` is still
@@ -458,6 +488,15 @@ pub struct R9Host {
     /// Station's answers to the host's custody puts go to the Station link
     /// too ([`is_custody_message_to_host`]), feeds or not.
     custody: bool,
+    /// Unlock custody's carrier (`host.unlock`, session-v1 R9.15): custody
+    /// runs on this host (its gate, a pinned list), as the runtime says
+    /// each pass ([`R9Host::set_unlock_feature`]).
+    unlock: bool,
+    /// The unlock ops waiting for the runtime, oldest first.
+    unlock_calls: VecDeque<UnlockCall>,
+    /// Hints signed by the pass for custodians promoted while an unlock is
+    /// open, per unlock, not taken by the runtime yet.
+    unlock_hinted: Vec<(String, Vec<String>)>,
     host_work_requests: VecDeque<HostWorkRequest>,
     control_records: VecDeque<ControlRecordsCall>,
     limits: Limits,
@@ -710,12 +749,16 @@ fn close_reason(e: &ChannelError) -> &'static str {
 /// `host_enc_key_get` and `host_enc_key_new` are `host.senders`'s and
 /// `host.native_mail`'s (the host encryption key's machinery runs with
 /// either, designs/offline-tasks.md §3.1); `work_interrupt` and
-/// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s.
+/// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s;
+/// and, not delegated work's but refused the same way, `unlock_get` and
+/// `unlock_answer` are `host.unlock`'s (unlock custody, session-v1 R9.15).
 fn delegated_features_of(op: &str) -> Option<&'static [&'static str]> {
     use atem_client::session::host_work::{
         ALERTS_FEATURE, DELEGATED_FEATURE, NATIVE_MAIL_FEATURE, SENDERS_FEATURE,
     };
+    use atem_client::session::unlock::UNLOCK_FEATURE;
     match op {
+        "unlock_get" | "unlock_answer" => Some(&[UNLOCK_FEATURE]),
         "control_records" => Some(&[SENDERS_FEATURE]),
         "host_enc_key_get" | "host_enc_key_new" => Some(&[SENDERS_FEATURE, NATIVE_MAIL_FEATURE]),
         "work_interrupt" | "work_resolve" => Some(&[DELEGATED_FEATURE]),
@@ -828,6 +871,19 @@ impl R9Host {
         self.custody = custody;
     }
 
+    /// Whether the welcome lists `host.unlock` and the unlock ops are
+    /// served (session-v1 R9.15): unlock custody runs here (its gate on a
+    /// host with a pinned list, `HostBridge::custody_runs`), set by the
+    /// runtime each pass. Off, calls still waiting for the runtime are
+    /// dropped (their unlock went with it).
+    pub fn set_unlock_feature(&mut self, unlock: bool) {
+        if !unlock {
+            self.unlock_calls.clear();
+            self.unlock_hinted.clear();
+        }
+        self.unlock = unlock;
+    }
+
     /// Whether this host currently offers `host.senders` in its welcome.
     fn senders_advertised(&self) -> bool {
         self.host_work_enabled && self.delegated && self.senders
@@ -902,6 +958,11 @@ impl R9Host {
             if self.senders_advertised() {
                 features.push(atem_client::session::host_work::SENDERS_FEATURE.to_owned());
             }
+        }
+        // Unlock custody's carrier (session-v1 R9.15), hosting on or off:
+        // a custodian unlocks this host's keys, not its agents.
+        if self.unlock {
+            features.push(atem_client::session::unlock::UNLOCK_FEATURE.to_owned());
         }
         features
     }
@@ -1035,6 +1096,9 @@ impl R9Host {
             native_mail: false,
             station: false,
             custody: false,
+            unlock: false,
+            unlock_calls: VecDeque::new(),
+            unlock_hinted: Vec::new(),
             host_work_requests: VecDeque::new(),
             control_records: VecDeque::new(),
             limits,
@@ -2603,6 +2667,12 @@ impl R9Host {
                     self.host_enc_key_new_op(att, authority, plain, re.as_deref(), parts);
                     return Vec::new();
                 }
+                // Only with `host.unlock` listed (refused above otherwise).
+                Some(op @ ("unlock_get" | "unlock_answer")) => {
+                    let get = op == "unlock_get";
+                    self.unlock_op(att, authority, plain, get, re.as_deref(), parts);
+                    return Vec::new();
+                }
                 _ => {}
             }
         }
@@ -2765,6 +2835,72 @@ impl R9Host {
             enc_sig,
         };
         self.seal_to(att, answer.to_json().to_string().as_bytes(), mono);
+    }
+
+    /// `unlock_get` or `unlock_answer` (session-v1 R9.15; only with
+    /// `host.unlock` listed, else `unsupported_version` above): read
+    /// strictly (`invalid_request`, with the reader's reason), then the
+    /// caller a custodian at the committed head (`may_unlock`: a native
+    /// member in effect holding `manage` with a P-256 `auth_key`, and the key
+    /// it was admitted with; `forbidden` otherwise, on a frozen list too),
+    /// as `host_enc_key_get` checks `manage` on every request. Then handed
+    /// to the runtime, which holds the unlock ([`UnlockCall`]).
+    fn unlock_op<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        plain: &[u8],
+        get: bool,
+        re: Option<&str>,
+        parts: &mut Parts<'_, J>,
+    ) {
+        use atem_client::session::unlock::{UnlockAnswer, UnlockError, UnlockGet, may_unlock};
+        let mono = parts.now.host.mono_ms;
+        let refuse = |me: &mut Self, refusal: UnlockError| {
+            me.seal_to(att, &refusal.to_error(re).to_bytes(), mono);
+        };
+        let op = if get {
+            UnlockGet::decode(plain).map(UnlockOp::Get)
+        } else {
+            UnlockAnswer::decode(plain).map(|a| UnlockOp::Answer(Box::new(a)))
+        };
+        let op = match op {
+            Ok(op) => op,
+            Err(why) => return refuse(self, UnlockError::InvalidRequest(why)),
+        };
+        let custodian = match (&parts.list, &authority.principal) {
+            (DeviceList::Open { m, .. }, Principal::Native { device_id })
+                if may_unlock(m.membership(), &authority.principal)
+                    && atem_client::custody::custodian(m.membership(), device_id)
+                        .is_some_and(|c| c.auth_key == authority.key) =>
+            {
+                device_id.clone()
+            }
+            _ => return refuse(self, UnlockError::Forbidden),
+        };
+        if self.unlock_calls.len() >= MAX_UNLOCK_CALLS {
+            self.input_log.log(mono, || {
+                "an unlock op refused busy (too many waiting)".into()
+            });
+            return self.seal_to(att, &error(code::BUSY, re, None).to_bytes(), mono);
+        }
+        self.unlock_calls.push_back(UnlockCall {
+            attachment: att.to_owned(),
+            custodian,
+            op,
+        });
+    }
+
+    /// The unlock ops waiting for the runtime, oldest first.
+    pub fn take_unlock_calls(&mut self) -> Vec<UnlockCall> {
+        self.unlock_calls.drain(..).collect()
+    }
+
+    /// The runtime's answer to an unlock op that came on `attachment`
+    /// (`unlock_pending`, `unlock_result`, or a session `error`). Nothing
+    /// when the attachment is gone.
+    pub fn unlock_reply(&mut self, attachment: &str, bytes: &[u8], now_mono: u64) {
+        self.seal_to(attachment, bytes, now_mono);
     }
 
     /// `host_policy_set`/`host_policy_get` → `host_policy_result{re}`
@@ -3340,6 +3476,59 @@ impl R9Host {
         self.push.alert_ids()
     }
 
+    /// An unlock asked (R9.9's `unlock_requested`, unlock custody): its
+    /// hints, one per custodian at the committed head, the request's hash
+    /// (`request_hash`) sealed to each. `created_at` is the request's, on
+    /// the host clock; the runtime hands an unlock over only while the link
+    /// can carry its hints, within 120 s of it. Gives the custodians
+    /// hinted, or why no hint goes (suppressed, no list, ...).
+    pub fn unlock_opened<J: Journal>(
+        &mut self,
+        unlock_id: &str,
+        created_at: u64,
+        request_hash: atem_client::encoding::Hash32,
+        parts: &mut Parts<'_, J>,
+    ) -> Result<Vec<String>, String> {
+        self.push.suppress(push_suppressed(parts));
+        let wall = parts.now.host.wall_ms;
+        let Some(key) = unlock_push_key(&parts.list, unlock_id) else {
+            return Err(push::NO_LIST.to_string());
+        };
+        let plain = atem_client::push::UnlockPlain { request_hash };
+        self.push
+            .unlock_opened(key, created_at, &plain, signer_of(&parts.list), wall)
+    }
+
+    /// These unlocks ended (`reason`): each one's resolved hint, once.
+    pub fn unlock_closed<J: Journal>(
+        &mut self,
+        unlock_ids: &[String],
+        reason: atem_client::push::UnlockReason,
+        parts: &mut Parts<'_, J>,
+    ) {
+        self.push.suppress(push_suppressed(parts));
+        let wall = parts.now.host.wall_ms;
+        self.push
+            .unlock_closed(unlock_ids, reason, signer_of(&parts.list), wall);
+    }
+
+    /// The unlocks one of whose open hints the relay acknowledged.
+    pub fn unlock_delivered(&self) -> Vec<String> {
+        self.push.unlock_delivered()
+    }
+
+    /// Hints the pass signed for custodians promoted while their unlock is
+    /// open, per unlock.
+    pub fn take_unlock_hinted(&mut self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.unlock_hinted)
+    }
+
+    /// Whether Atem's link carries relay messages now (an unlock's first
+    /// hints are handed over only then).
+    pub fn relay_up(&self) -> bool {
+        self.link.is_some()
+    }
+
     /// A relay message on Atem's link (`{"type":"relay",…}`): a `push_ack`
     /// ends the resends of what it names; a Station's message to this host
     /// (host-work-v1 §11.4) goes to the Station link, as received
@@ -3756,6 +3945,11 @@ impl R9Host {
         }
         self.push_recipients(parts);
         self.push.tick(push_suppressed(parts), wall);
+        // A custodian promoted while an unlock is open gets its hint
+        // (unlock custody: "the host resends the hints when its custodian
+        // set changes").
+        let hinted = self.push.unlock_custodians(signer_of(&parts.list), wall);
+        self.unlock_hinted.extend(hinted);
         effects
     }
 
@@ -4110,6 +4304,22 @@ fn alert_push_key(list: &DeviceList<'_>, alert_id: &str) -> Option<atem_client::
         &pin.host_id,
         pin.host_trust_gen,
         alert_id,
+    ))
+}
+
+/// An unlock's push identity on this host (R9.9, `unlock_requested`): the
+/// pinned list's account and genesis, this host and its trust generation,
+/// the `unlock_id`.
+fn unlock_push_key(list: &DeviceList<'_>, unlock_id: &str) -> Option<atem_client::push::UnlockKey> {
+    let DeviceList::Open { m, .. } = list else {
+        return None;
+    };
+    let pin = m.pin_of();
+    Some(atem_client::push::UnlockKey::new(
+        m.membership(),
+        &pin.host_id,
+        pin.host_trust_gen,
+        unlock_id,
     ))
 }
 
