@@ -100,7 +100,12 @@
 //!   `info`, `key_check` and `sealed_hash`, the host's builder; the
 //!   custodians at a head (P-256 managers in effect); a custodian's read
 //!   (checks 1 to 15, in two phases around the app's own open) with its
-//!   floor and high-water clock; the bridge's check of a handed-over copy.
+//!   floor and high-water clock; the bridge's check of a handed-over copy;
+//!   unlock requests, a custodian's checks and the v2 grant
+//!   (`custody::unlock`);
+//! - the carrier: [`push`]'s `unlock_requested` hint (open and resolved, to
+//!   every custodian) and [`session::unlock`]'s `host.unlock` ops
+//!   (`unlock_get`, `unlock_answer`).
 //!
 //! Delegated host work (`designs/delegated-host-work.md`):
 //!

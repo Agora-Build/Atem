@@ -1803,7 +1803,7 @@ pub fn unlock_hint_with_ikm(
 }
 
 /// The open hints of one unlock: one per custodian at `log`'s head
-/// ([`crate::custody::custodians`]: native managers in effect with a P-256
+/// ([`crate::custody::custodians()`]: native managers in effect with a P-256
 /// `auth_key`), by device id, each for exactly 300 s from `created_at`.
 pub fn unlock_hints(
     provider: &dyn KeyProvider,

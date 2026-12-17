@@ -2227,7 +2227,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)") |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9, no host sends it yet) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | `atem-host-route-proxy` (agreed with Astation 2026-11-16, #174 comment 6919776085) | `atem-host-route-proxy-v1` | the host's `host_channel_key` (R9.7b, "Through Astation's `:8080` proxy": the host route proof's fields, its own kind, never a relay route) |
@@ -3601,7 +3601,7 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the host policy, R9.8a, the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders`: the release opt-in `[host_senders] enabled = true`, or the debug hook) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the host policy, R9.8a, the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders`: the release opt-in `[host_senders] enabled = true`, or the debug hook; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
 | `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work (step 3's shared core; a host uses it only with `host.senders`, the release opt-in or the debug hook): `host:<host_id>`, a sender in envelopes and route principals only | — |
@@ -4692,6 +4692,10 @@ and key). The relay replies and the notices are checked by
 | `host_enc_key` | H→C | `re`, `host_id`, `host_trust_gen`, `enc_key{alg:"x25519",pub}`, `enc_sig`: the host's encryption key and its binding, what a manager drafts the `host_enc_key` entry from (R9.14) |
 | `host_senders_status` | C→H | `id` → `host_senders_status_result{re}` (feature `host.senders.status`, listed in every r9 welcome, hosting on or off; strict JSON of at most 512 bytes; native members holding `manage` at the head, checked by the host as in R9.8a, any other caller `forbidden`; a held list `busy`; host-work-v1 §11.5 "Host sender status") |
 | `host_senders_status_result` | H→C | `re`, `state`: `disabled` (not opted in), `paused` (opted in, but the host can't offer host work now: hosting off) or `enabled` (host-work-v1 §11.5) |
+| `unlock_get` | C→H | `id`, `unlock_id` → `unlock_pending{re}` (feature `host.unlock`; an unlock custodian at the host's committed head; R9.15) |
+| `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64 (R9.15) |
+| `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
+| `unlock_result` | H→C | `re`, `unlock_id`, `outcome`: `accepted`, `recorded`, `refused` or `ended` (R9.15) |
 | `host_routes` | C→H | `id`, `host`, `session_id` and `process_gen` (both or neither), `include_workspace?` (`true` or absent: `true` gets `{kind: "workspace_routes"}`, each session `{session_id, process_gen, workspace_id}`, asked only of a host listing `host.routes` and `host.workspaces`; Astation's choice, #120 comment 7476817767) → `host_work_result{re}`, `result` `{kind: "routes", routes: [{id, revision, profile_id, label, sessions: [{session_id, process_gen}]}]}`: the task routes a `work_enqueue` from the caller could name now, at most 64, sorted by `id`, never a route's `principals` (feature `host.routes`, listed with hosting on, in release builds too; the `notify` op: a native member holding `control`, a service or browser grant with `notify`; the host refuses a named session it doesn't have, ended, of another process generation or out of scope `forbidden`; a read; host-work-v1 §4 "Routes for a task composer"; **agreed with Astation, #120 comment 7370905131**) |
 | `workspace_list` | C→H | `id`, `host`, `root?`, `project?` (exact filters, both together when both are named) → `host_work_result{re}`, `result` `{kind: "workspaces", roots, repos: [{repo, refs}], workspaces: [{id, root, path, kind, project, state, ref?, branch?, sessions, last_used, dirty, unpushed, reason?}], more}`: the host's bounds and the workspaces it knows that the caller may use, at most 256 (the most recently used), sorted by `id`, `more` only with a full list (feature `host.workspaces`, listed with hosting on; the `launch` op, and a profile the caller may launch; a scoped caller sees only its projects; `busy` "reading the workspaces' projects" while the host reads its directories; host-work-v1 §3 "Workspaces"; the op and its result's form **agreed with Astation, #120 comment 7476817767**, the details marked there, the `busy` reads and what is left out among them, Atem's readings, host-work-v1 §3's "Atem's readings, for Astation") |
 | `workspace_browse` | C→H | `id`, `host`, `root`, `path` (`""`: the root) → `host_work_result{re}`, `result` `{kind: "browse", root, path, entries: [{name, git, project?, workspace_id?, in_use}], more}`: one directory's subdirectories under a root, at most 256, the first by name, no cursor (feature `host.workspaces`; the `launch` op, and a profile the caller may launch; a path outside the roots or no directory `forbidden`; `busy` "reading the directory" while the host reads it; host-work-v1 §3 "Workspaces"; the op and its result's form **agreed with Astation, #120 comment 7476817767**, the details marked there, the `busy` read and what is left out among them, Atem's readings, host-work-v1 §3's "Atem's readings, for Astation") |
@@ -4723,7 +4727,9 @@ and key). The relay replies and the notices are checked by
   and `host_enc_key_get` and `host_enc_key_new` on one that lists neither
   `host.senders` nor `host.native_mail` (which `[delegated] enabled = true`
   brings too, designs/offline-tasks.md §3.1)
-  (detail `host.senders is not advertised`). The host-work ops of a feature it doesn't list are
+  (detail `host.senders is not advertised`), and `unlock_get` and
+  `unlock_answer` on one that doesn't list `host.unlock` (detail
+  `host.unlock is not advertised`; R9.15). The host-work ops of a feature it doesn't list are
   host-work-v1's (`busy`, detail naming the feature, host-work-v1 §11.2
   and §11.3; `busy` also while hosting is off, §1).
 - One principal may have several attachments (a phone and its widget);
@@ -5055,6 +5061,78 @@ it has neither `state` nor `session_id`, `process_gen` or `approval_id`:
   (`RelayLedger`). **Atem's choice, agreed with Astation (2026-11-11, #120
   comment 6810116314).**
 
+**`unlock_requested` hint** (unlock custody, e2e-encryption.md "Unlock
+custody (#234)", "Unlock requests: the carrier"; **agreed with Astation,
+#120 7727695614**, its ack and a retry's resolutions **agreed with
+Astation, #234 7777373284**; built in the shared core, `atem_client::push`,
+row 4 of the custody build; no host sends it yet, R9.15). A locked host
+asks every unlock custodian at its committed head (a native member in
+effect holding `manage` with a P-256 `auth_key`) to answer one unlock
+request. A third body of the same `type` and label, told apart by `kind`,
+with a `state`:
+
+```json
+{"body":{"type":"atem-push-hint","v":1,"kind":"unlock_requested","state":"open",
+         "account_id":"…","genesis_hash":"…","host_id":"host-a","host_trust_gen":1,
+         "unlock_id":"<uuid v4>","created_at":1793264007000,"expires_at":1793264307000,
+         "recipient":{"device_id":"dev-phone","enc_kid":"<16 hex>"},"sealed_hash":"<hex>"},
+ "sig":"…","enc":"<b64u>","ct":"<b64u>"}
+```
+
+- Sealed part: the same suite, `enc_kid` and `sealed_hash` rules, empty
+  AAD, to the custodian's `enc_key`, `info = enc(["atem-push-seal-v1",
+  account_id, genesis_hash, host_id, u64(host_trust_gen),
+  "unlock_requested", unlock_id, u64(created_at), u64(expires_at),
+  device_id, enc_kid])` (an alert's 11 fields with this kind and the
+  `unlock_id`, so no kind's sealed part opens as another's), plaintext
+  exactly `jcs({"request_hash": "<64 lowercase hex>"})`: the SHA-256 of the
+  `atem-unlock-request-v1` statement `unlock_get` returns (R9.15), which the
+  custodian checks before anything else.
+- Resolved hint: the unlock's identity and window, `state: "resolved"`,
+  `reason` (`granted`, `denied` or `expired`) and `resolved_at`, no
+  recipient and no sealed part. It dominates the unlock's opens, as an
+  approval's does, and closes every custodian's prompt. A retry is a new
+  unlock with its own `unlock_id` and hints; when the run ends, by a grant
+  or the owner's denial on either, the host signs a resolved hint for each
+  of its unlocks not yet resolved (**agreed with Astation, #234
+  7777373284** item 3: "sign a resolved hint for both `unlock_id`s when
+  either ends"); an unlock that expired on its own was resolved
+  `expired` then (`HostUnlock`, `close_unlocks`).
+- The window: `expires_at` after `created_at` by at most 300 000 ms (an
+  unlock lasts 300 s; else `invalid_times`, for opens and resolved hints
+  alike). The host's first hints of an unlock carry exactly 300 000. A hint
+  signed later, for a custodian promoted while the unlock is open, carries
+  its own `created_at` and the unlock's `expires_at`, so the relay's skew
+  bound at first receipt takes it and its schedule runs from when it was
+  signed (**Atem's reading, for Astation's agreement**). The host signs
+  each custodian one hint per unlock, never two (`HostUnlock::open_hints`).
+- Identity: `(account_id, genesis_hash, host_id, host_trust_gen,
+  unlock_id)`, plus `state` and, for an open hint, `recipient.device_id`.
+  A `push_ack` entry is `{"kind":"unlock_requested", "account_id",
+  "genesis_hash", "host_id", "host_trust_gen", "unlock_id", "state",
+  "device_id"}`, `device_id` on opens only (eight fields, or seven;
+  **agreed with Astation, #234 7777373284**; the Station sends the core's
+  `Identity::to_ack` verbatim). An acknowledged resolved hint ends its
+  unlock's resends.
+- Verification is an open hint's, in the same order and with the same
+  clock rules: exact fields (an unknown field, another `kind` or `state`,
+  an approval's or an alert's ids, the request's hash in the clear, a
+  `reason` no unlock ends with, an `unlock_id` that isn't a lowercase UUID
+  v4: `malformed`), signature by the host's newest key, binding, the
+  window, skew (a client's for every hint, the relay's 120 000 ms for an
+  open only), staleness; duplicates as for opens; then the sealed part (an
+  open without the one `sealed_hash` names, or a resolved hint carrying
+  one: `bad_sealed`). The approval and alert verifiers refuse it
+  `malformed`, and its verifier refuses theirs.
+- Delivery and schedule are an open hint's: resent until acknowledged, its
+  unlock's resolved hint is acknowledged, or `expires_at + 300 000`; each
+  custodian's stages from its hint's signed `created_at`, guarded by its
+  `expires_at`; notifications collapse on the `unlock_id` (collapse id /
+  FCM tag); the resolved hint cancels what is left and replaces what went
+  (`RelayLedger`). Under the owner's desktop-first rule the Station may
+  hold a phone's push up to 60 s while a desktop custodian is active, the
+  mobile stage's own 60 s. No seen.
+
 **Verification** (relay and clients; `now` is the verifier's clock):
 signature by the newest `add_host` key of `host_id` in its verified log;
 account/genesis/host binding; `expires_at > created_at`; `expires_at −
@@ -5206,7 +5284,13 @@ hints: one alert for two recipients and another at the bounds, with their
 HPKE inputs and ack entries, and the refused cases: an unknown field, a
 `state` beside the kind, an unknown kind, an approval's id, an upper-case
 `enc_kid`, binding, `expires_at` ≤ `created_at`, too long, skew, a
-conflicting duplicate and a swapped sealed part).
+conflicting duplicate and a swapped sealed part); and the `unlock_requested`
+hints: an unlock and its retry to both custodians, a hint signed later
+for a promoted custodian, both resolved hints, their HPKE inputs and ack
+entries, 30 refused or taken cases with each verifier's code at its clock,
+the relay's verdicts over sequences, and R9.15's ops (`unlock_ops`,
+`unlock_errors`, `unlock_same_answers`); `custody/custody-v1.json`'s
+`unlock_hints` too.
 
 ### R9.10 Several devices at once
 
@@ -6161,3 +6245,96 @@ ops, one that lists neither it nor `host.native_mail`).
   them: their host-work steps are host-internal, and what a client
   observes is in their `expect` steps. Atem's unit tests pin what the
   fixtures can't show (the turn check coming first, the 60 s bound).
+
+### R9.15 Unlock custody's carrier (`host.unlock`; built in the shared core, no host lists it yet)
+
+A locked host asks every unlock custodian at its committed head to release
+its storage key (e2e-encryption.md "Unlock custody (#234)", "Unlock
+requests: the carrier"; **agreed with Astation, #120 7727695614**). Each
+custodian learns of the unlock from its `unlock_requested` hint (R9.9),
+opens a channel to the host, fetches the request and answers it. The wire
+below is **agreed with Astation, #234 7777373284** (item 1): it follows
+`host_enc_key_get` exactly. Each request has a fresh `id`, each answer
+carries `re` (and an `id` of its own, as every session message), and a
+refusal is §7's `error{re, code, detail?}`. There is no `request_id`: the
+`unlock_id` is the idempotency key. The shared core has it all
+(`atem_client::session::unlock`, `connect::Attached::send_unlock_get` and
+`send_unlock_answer`, `principal::Need::Unlock`); the host's side is a
+later row of the custody build.
+
+- **The feature** is `host.unlock`, listed in every welcome on a host with
+  a pinned list once the host serves it (behind a debug-only hook until
+  the custody cutover). A host that doesn't list it refuses both ops
+  `unsupported_version` (detail `host.unlock is not advertised`), and the
+  client core sends neither to it ("host feature not available").
+- **`unlock_get{id, unlock_id}` → `unlock_pending{re, unlock_id, request,
+  signature}`**: the `atem-unlock-request-v1` statement's exact bytes (1
+  byte to 1 KiB) and its 64-byte unlock-auth signature, each standard
+  base64 with canonical padding. The custodian checks that the request's
+  SHA-256 is its hint's sealed `request_hash`
+  (`UnlockPending::matches`), then runs its checks of the request
+  (e2e-encryption.md, "A custodian's checks of an unlock request").
+- **`unlock_answer{id, unlock_id, grant | denied}` → `unlock_result{re,
+  unlock_id, outcome}`**, exactly one of `grant` and `denied`:
+  - `grant` is today's `unlockGrant` shape, `{"grant": {"statement",
+    "signature"}, "encapped_key", "ciphertext"}`, each standard base64 of
+    at most 1 KiB;
+  - `denied` is `{code, reason, revoked?, held?}`: `code` one of
+    `not_a_custodian`, `bad_request`, `no_custody`,
+    `storage_kid_not_current`, `time`, `copy_too_old`, `owner_denied`
+    (a code the core doesn't know is refused, so it never ends an
+    unlock); `reason` 1 to 256 bytes of UTF-8, not blank, with no control,
+    format, line or paragraph separator character, the service-text rule
+    of R9.7b (`service_text_ok`; agreed, counted in bytes so Rust, Swift
+    and Kotlin agree); `revoked` a boolean; `held` exactly `{storage_kid,
+    epoch}` (agreed);
+  - `outcome` is `accepted` (the answer ended the unlock: a grant whose
+    key opened the host's file, or the owner's denial), `recorded` (an
+    automatic refusal; the unlock stays open), `refused` (a grant that
+    didn't verify or open; the unlock stays open) or `ended` (the unlock
+    had ended: another custodian's grant, the owner's denial elsewhere,
+    expiry).
+- **What ends an unlock**: only a grant, the owner's denial
+  (`owner_denied`) or expiry (`custody::unlock::UnlockRun`; a retry, a new
+  unlock, ends with its first: R9.9's resolved hints).
+- **A resend** (agreed, #234 7777373284): a byte-identical resend of an
+  answer gets the outcome its first copy got, so a lost `unlock_result`
+  doesn't read as `ended`. Byte-identical is everything but the message's
+  `id`: the digest `SHA-256(jcs({"unlock_id", "grant" | "denied"}))`
+  (`UnlockAnswer::digest`); the host keeps each custodian's distinct
+  answers to an unlock with their first outcomes (`AnswerMemo`, at most 8
+  per custodian and unlock, the oldest dropped first; another custodian's
+  identical answer is its own).
+- **Who may call them** (`Need::Unlock`): a native member, the channel's
+  check before any field is read (`forbidden` for a service or a browser);
+  then, the host's check when it handles the request, a custodian at its
+  committed head: in effect, holding `manage`, with a P-256 `auth_key`
+  (`session::unlock::may_unlock`; nobody on a frozen list, where the host
+  fences remote channels anyway). Everyone else gets `forbidden`.
+- **Refusals**: `forbidden`, `stale_target` (an `unlock_id` the host
+  doesn't know, or, for `unlock_get`, one that ended), `invalid_request`
+  (the readers), `unsupported_version` (agreed).
+
+**Atem's readings, for Astation's agreement** (each marked in
+`session/unlock.rs`):
+- The host's order, as for `host_enc_key_get`: the channel's check,
+  `unsupported_version`, `invalid_request`, `forbidden` for a native that
+  isn't a custodian; then for `unlock_answer` a resend's first outcome,
+  `stale_target` for an unknown `unlock_id`, and the answer judged
+  (`ended` for one of the host's unlocks no longer open); for `unlock_get`
+  `stale_target` for an unknown or ended `unlock_id`, else its
+  `unlock_pending`.
+- The owner's denial, which ends the unlock, is `accepted`, as a grant
+  that ends it is.
+- The wire's reader takes a `grant`'s shape only; its statement, signature
+  and seal are the host's acceptance (`refused`), never `invalid_request`.
+- `revoked` and `held` are read beside any code and kept as sent (a resend
+  repeats its bytes); the host's run counts `revoked` only beside
+  `owner_denied` and `held` only beside `storage_kid_not_current`.
+- `request` is at most 1 KiB, the bound a custodian's request reader
+  applies before it decodes.
+
+Vectors: `r9-vectors-push-hint`'s `unlock_ops` (every op's messages, read or
+refused), `unlock_errors` and `unlock_same_answers` (R9.9). Tests: the
+core's `tests/unlock_ops.rs` and `client_e2e.rs`'s `unlock_ops` module,
+against a stand-in host that serves the ops in the order above.

@@ -671,8 +671,13 @@ pub const MEMO_PER_CUSTODIAN: usize = 8;
 /// with the unlock ([`AnswerMemo::forget`]).
 #[derive(Debug, Clone, Default)]
 pub struct AnswerMemo {
-    first: BTreeMap<(String, String), VecDeque<([u8; 32], UnlockOutcome)>>,
+    first: BTreeMap<MemoKey, VecDeque<(Digest, UnlockOutcome)>>,
 }
+
+/// An unlock and a custodian: `(unlock_id, custodian)`.
+type MemoKey = (String, String);
+/// An answer's digest's bytes ([`UnlockAnswer::digest`]).
+type Digest = [u8; 32];
 
 impl AnswerMemo {
     pub fn new() -> Self {

@@ -1478,21 +1478,58 @@ once; the first valid grant wins.
   - Once the unlock ends (`granted`, `denied` or `expired`) the host signs
     one resolved hint, with `state: "resolved"`, `reason` and
     `resolved_at` and no recipient or seal. It closes every other
-    custodian's prompt.
-  - Identity, acknowledgment and resending are an open hint's.
+    custodian's prompt. A retry is a new unlock; when the run ends, the
+    host signs a resolved hint for both `unlock_id`s, so every prompt
+    closes (**agreed with Astation, #234 7777373284** item 3; no field
+    links the two).
+  - Identity, acknowledgment and resending are an open hint's. The ack
+    entry is `{"kind":"unlock_requested", account_id, genesis_hash,
+    host_id, host_trust_gen, unlock_id, state, device_id?}`, `device_id`
+    on opens only; notifications collapse on `unlock_id` (**agreed with
+    Astation, #234 7777373284**).
+  - Built in the shared core (row 4): `atem_client::push`'s
+    `unlock_hints`, `unlock_resolved_hint`, `UnlockHint` (its verifier and
+    opener, in an open approval hint's order), `UnlockPlain`,
+    `Identity::UnlockOpen`/`UnlockResolved`, the book, the outbox and the
+    relay ledger, `HostUnlock` (each custodian hinted once, its resolved
+    hint once) and `close_unlocks` (a run's end resolves each of its
+    unlocks); session-v1 R9.9. **Atem's reading, for Astation's
+    agreement:** a hint signed later for a custodian promoted while the
+    unlock is open carries its own `created_at` and the unlock's
+    `expires_at`, so a verifier takes any window after `created_at` of at
+    most 300 s (the first hints' is exactly 300 s); the relay's 120 s skew
+    bound at first receipt then takes it.
   - **Desktop first.** Under the owner's rule (Astation #327), the Station
     may hold a hint's delivery to a phone for up to 60 s while a desktop
     custodian is active. That leaves 240 s of the 300 s, which is fine.
-- **The fetch and the answer.** The custodian opens a channel to the host
-  and sends `unlock_get{request_id, unlock_id}`.
-  - The answer is `unlock_pending{unlock_id, request, signature}`: the
+- **The fetch and the answer** (the wire **agreed with Astation, #234
+  7777373284** item 1: as `host_enc_key_get`, a fresh `id` per request,
+  `re` on each answer, errors session-v1 §7's `error{re, code, detail?}`,
+  no `request_id`: the `unlock_id` is the idempotency key). The custodian
+  opens a channel to the host and sends `unlock_get{id, unlock_id}`.
+  - The answer is `unlock_pending{re, unlock_id, request, signature}`: the
     `atem-unlock-request-v1` bytes and the unlock-auth signature, standard
     base64. The custodian checks that the request bytes' SHA-256 is the
     hint's `request_hash`.
-  - It answers with `unlock_answer{request_id, unlock_id, grant?,
-    denied?}`, which carries today's `unlockGrant` shape (`grant`,
+  - It answers with `unlock_answer{id, unlock_id, grant | denied}`,
+    exactly one of the two: today's `unlockGrant` shape (`grant`,
     `encapped_key`, `ciphertext`) or today's `unlockDenied` shape with a
-    code: `denied{code, reason, revoked?, held?}`.
+    code, `denied{code, reason, revoked?, held?}`; `held` is
+    `{storage_kid, epoch}`, and `reason` 1 to 256 bytes of UTF-8 with no
+    control, format, line or paragraph separator character (the
+    service-text rule; agreed).
+  - A byte-identical resend of an answer (a fresh `id`, the rest the same)
+    gets the outcome its first copy got, so a lost `unlock_result` doesn't
+    read as `ended` (agreed).
+  - Built in the shared core (row 4): `atem_client::session::unlock` (the
+    four ops' builders and readers, `may_unlock`, the answer's digest and
+    the host's `AnswerMemo`, the refusals), `principal::Need::Unlock`,
+    `connect::Attached::send_unlock_get`/`send_unlock_answer`; session-v1
+    R9.15, with Atem's readings there (the host's order of refusals, the
+    owner's denial `accepted`, a grant's shape alone being the wire's,
+    `revoked` and `held` kept as sent). Vectors in
+    `r9-vectors-push-hint.json` (`unlock_*`), checked independently by
+    `scripts/check-r9-vectors.py`.
   - **What ends an unlock.** Only a grant, the owner's denial
     (`code: "owner_denied"`) or expiry ends an unlock: the owner's one
     authenticated decision (Astation #327). A custodian's automatic
@@ -1514,7 +1551,7 @@ once; the first valid grant wins.
     is complete, the sealed file that carries its kid opened with its key
     (a key that opens `E`'s seal but not the file is `refused`, and the
     unlock stays open).
-  - The host replies `unlock_result{unlock_id, outcome}`, where `outcome`
+  - The host replies `unlock_result{re, unlock_id, outcome}`, where `outcome`
     is `accepted`, `recorded` (an automatic refusal), `refused` (a grant
     that didn't verify) or `ended` (another custodian's grant came first,
     the owner denied it elsewhere, or the unlock expired).
@@ -1776,7 +1813,10 @@ Astation's agreement:**
 - Step 4 also refuses a request in flight that doesn't read or names
   another account or device than the host's, and on the list's branch a
   list of another account: fail closed.
-- Step 5 (plan ruling O12, posted to Astation on #234 7761400937): `E` is
+- Step 5 (plan ruling O12, posted to Astation on #234 7761400937; **agreed
+  with Astation, #234 7777373284** item 4: its release log records the
+  release whatever `unlock_result` says, and on `refused` the app tells the
+  owner the host couldn't open the key it sent): `E` is
   used once, by the open that succeeds. A grant that passes 1 to 4 but
   doesn't open is `refused` to its custodian and `E` is kept for the next.
 - After a custody alarm the host still accepts grants (plan ruling O24:
@@ -1948,8 +1988,8 @@ owner's decisions of 2026-12-12):
     asked again once, with that kid; one naming any other kid ends the
     unlock. On the Astation link that refusal is unsigned, so a forged one
     costs one request at most.
-  - **Atem's readings, for Astation's agreement** (plan rulings O10 and
-    O11, posted to Astation on #234 7761400937), as the shared core
+  - **Agreed with Astation, #234 7777373284** items 2 and 3 (plan rulings
+    O10 and O11, posted on #234 7761400937), as the shared core
     builds them (`custody::unlock::UnlockRun::retry_kid` and `retry`):
     - (O10) The retry is a new unlock: a fresh `unlock_id`, `E`, request
       and hints to every custodian (a new request has a new hash, and the
@@ -1958,12 +1998,17 @@ owner's decisions of 2026-12-12):
     - (O11) One naming any other kid is recorded, and the unlock stays
       open, as every automatic refusal ("What ends an unlock" above, where
       automatic refusals never end an unlock); it doesn't end it.
-    - Beyond the plan: the owner's denial on either request ends both, as
-      a grant does; each request expires on its own, and the unlock ends
-      `expired` when none is open. The cost: after a retry one `atem cred
+    - Beyond the plan (Atem's readings, for Astation's agreement): the
+      owner's denial on either request ends both, as a grant does; each
+      request expires on its own, and the unlock ends `expired` when none
+      is open. The cost: after a retry one `atem cred
       unlock` can show the owner two prompts nothing links, and denying
-      one as a duplicate fails the unlock. Row 4 may let the retry's hint
-      name the first `unlock_id`, so an app merges the two.
+      one as a duplicate fails the unlock. Astation's answer (#234
+      7777373284 item 3, agreed): the retry is a new unlock and no field
+      links the two; a custodian runs check 5 before any prompt and holds
+      one kid per host, so on any one device only one of the two requests
+      reaches a prompt; the host signs a resolved hint for both
+      `unlock_id`s when either ends (row 4: `push::close_unlocks`).
 
   The file states, and what an unlock does:
 

@@ -78,7 +78,8 @@
 //! - the home's branch verifies the home's key, not its `signer`: there
 //!   [`CheckedGrant::signer`] is none, and the grant's `signer` is only the
 //!   home's claim, never a verified device;
-//! - step 5 (plan ruling O12, posted to Astation on #234 7761400937): `E` is
+//! - step 5 (plan ruling O12, posted to Astation on #234 7761400937; agreed
+//!   with Astation, #234 7777373284 item 4): `E` is
 //!   used once, by the open that succeeds. A grant that passes 1 to 4 but
 //!   doesn't open is refused to its custodian (`unlock_result` `refused`)
 //!   and `E` is kept for the next grant.
