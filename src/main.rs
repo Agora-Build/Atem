@@ -16,6 +16,7 @@ mod convo_config;
 mod convo_test_server;
 mod convo_wizard;
 mod credentials;
+mod identity;
 mod creds;
 mod repl;
 mod time_sync;

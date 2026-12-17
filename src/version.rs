@@ -1,4 +1,5 @@
-//! `atem --version` (`-V`): this atem's version, build and protocols, then
+//! `atem --version` (`-V`): this atem's version, build and protocols, this
+//! host's display name and `atem_id` (designs/atem-identity.md), then
 //! each separately running part — the runtime, the cred agent and the
 //! sessions' workers — with its build, only while it runs. They are found by
 //! the same passive looks `atem status` uses (`runtime::client::look`,
@@ -31,9 +32,24 @@ fn component(label: &str, build: &str, pid: Option<u32>, tag: &str) -> String {
     )
 }
 
-/// The whole text, from what the looks found (`own`: this build).
+/// The whole text, from what the looks found (`own`: this build), without
+/// the host line.
+#[cfg(test)]
 pub fn render(own: &str, runtime: &Look, agent: &AgentLook) -> String {
+    render_with_host(own, None, runtime, agent)
+}
+
+/// The whole text, `host` (`identity::host_line`) on the second line.
+pub fn render_with_host(
+    own: &str,
+    host: Option<&str>,
+    runtime: &Look,
+    agent: &AgentLook,
+) -> String {
     let mut out = format!("{}\n", first_line(own));
+    if let Some(host) = host {
+        out.push_str(&format!("{:<10} {host}\n", "host"));
+    }
     let runtime_differs = matches!(runtime, Look::Running { welcome, .. } if welcome.build != own);
     match runtime {
         Look::NotRunning => {}
@@ -108,7 +124,10 @@ pub fn text() -> String {
     let runtime = look(&Locator::default_paths(), LOOK_TIMEOUT);
     let paths = crate::paths::CredPaths::default_paths();
     let agent = crate::memory::cred_agent::look(&paths, LOOK_TIMEOUT);
-    render(own, &runtime, &agent)
+    // Read only: a config.toml that doesn't read shows the defaults.
+    let config = crate::config::AtemConfig::load().unwrap_or_default();
+    let host = crate::identity::host_line(&config);
+    render_with_host(own, Some(&host), &runtime, &agent)
 }
 
 #[cfg(test)]
@@ -178,6 +197,23 @@ mod tests {
         assert_eq!(
             render(OWN, &Look::NotRunning, &None),
             "atem 0.7.2 (build 0.7.2+100.000000000-5) \u{b7} protocol r9 \u{b7} device-list verifier v2 (16 actions)\n"
+        );
+    }
+
+    /// The second line is this host's display name and `atem_id`
+    /// (designs/atem-identity.md), any script.
+    #[test]
+    fn the_host_line_follows_the_first() {
+        let host = "私のパソコン 🚀 (atem_id Genie-dc1649f-956631ec)";
+        let text = render_with_host(OWN, Some(host), &running(OWN, Vec::new()), &None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], format!("host       {host}"), "{text}");
+        assert!(lines[2].starts_with("runtime    "), "{text}");
+        assert_eq!(
+            render_with_host(OWN, Some(host), &Look::NotRunning, &None)
+                .lines()
+                .count(),
+            2
         );
     }
 

@@ -751,6 +751,13 @@ struct Cx<'a> {
 }
 
 impl HostBridge {
+    /// This host's display name from `config` (a `reload` after `atem
+    /// config set display_name`): the welcomes that follow name it.
+    pub(super) fn set_display_name(&mut self, config: &crate::config::AtemConfig) {
+        self.r9
+            .set_display_name(Some(crate::identity::display_name(config).name));
+    }
+
     /// Opens the journal in `dir` (one broker per config dir: another
     /// process holding it is an error), takes the next runtime epoch and
     /// builds the host under `profile`'s current identity.
@@ -988,6 +995,10 @@ impl HostBridge {
                     // §R9.8a: a pending policy write is rolled forward first.
                     r9.set_policy_paths(pairing.clone(), dir.to_path_buf());
                 }
+                // Every welcome names the host (designs/atem-identity.md).
+                r9.set_display_name(
+                    profile.map(|p| crate::identity::display_name(&p.config).name),
+                );
                 r9
             },
             r9_link: None,

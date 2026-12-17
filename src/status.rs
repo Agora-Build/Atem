@@ -88,6 +88,9 @@ impl Line {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
+    /// This host (`Host:`, designs/atem-identity.md): its display name,
+    /// where that came from, and its `atem_id` (read only: none is made).
+    pub host: Line,
     pub account: Line,
     pub pairing: Line,
     pub verification: Line,
@@ -481,6 +484,7 @@ pub fn gather_full(
         }
     }
     StatusReport {
+        host: Line::new(crate::identity::host_line(&src.config)),
         account: account_line(src, crate::credentials::now_secs()),
         pairing: pairing_line,
         verification: verification_line,
@@ -979,6 +983,7 @@ fn local_agents(sessions: &[crate::runtime::protocol::SessionSummary], adopting:
 /// The aligned block `atem status` prints.
 pub fn render(report: &StatusReport) -> String {
     let rows = [
+        ("Host:", &report.host),
         ("Account:", &report.account),
         ("Pairing:", &report.pairing),
         ("Verification:", &report.verification),
@@ -1236,6 +1241,7 @@ pub(crate) mod tests {
             "held (a device-list write fault was recorded); remote access waits; recovery pending: dev-new (recovery_add) takes effect at @7 unless a managing device vetoes it"
         );
         let mut report = StatusReport {
+            host: Line::new("h"),
             account: Line::new("a"),
             pairing: Line::new("p"),
             verification: Line::new("v"),
@@ -1391,6 +1397,7 @@ pub(crate) mod tests {
     #[test]
     fn render_aligns_every_label() {
         let report = StatusReport {
+            host: Line::new("Genie (the hostname; atem_id Genie-dc1649f-956631ec)"),
             account: Line::new("signed in"),
             pairing: Line::new("paired (astation-1)"),
             verification: Line::new("verified (safety code MN3H-A74N-FJE4)"),
@@ -1413,7 +1420,8 @@ pub(crate) mod tests {
         };
         assert_eq!(
             render(&report),
-            "Account:        signed in\n\
+            "Host:           Genie (the hostname; atem_id Genie-dc1649f-956631ec)\n\
+             Account:        signed in\n\
              Pairing:        paired (astation-1)\n\
              Verification:   verified (safety code MN3H-A74N-FJE4)\n\
              Credentials:    locked\n\
@@ -1429,6 +1437,14 @@ pub(crate) mod tests {
         let report = report(dir.path());
         assert_eq!(report.account.value, "signed out");
         assert_eq!(report.pairing.value, "not paired");
+        assert!(
+            report
+                .host
+                .value
+                .ends_with("no atem_id yet: made at the first connection)"),
+            "{}",
+            report.host.value
+        );
         assert_eq!(report.verification.value, "—");
         assert_eq!(report.credentials.value, "not set up");
         // No runtime runs.
@@ -1436,6 +1452,38 @@ pub(crate) mod tests {
         assert_eq!(report.relay, Line::new(NO_RUNTIME));
         assert_eq!(report.local_agents, Line::new(NO_RUNTIME));
         assert_eq!(pairing(&Sources::in_dir(dir.path())), None);
+    }
+
+    /// `Host:` (designs/atem-identity.md): the display name, any script,
+    /// and the `atem_id`; read only (status makes no id).
+    #[test]
+    fn the_host_line_names_the_display_name_and_the_atem_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ProfilePaths::in_dir(dir.path()).config;
+        crate::paths::write_test_file(
+            &config,
+            "atem_id = \"Genie-dc1649f-956631ec\"\ndisplay_name = \"私のパソコン 🚀\"\n",
+        );
+        assert_eq!(
+            report(dir.path()).host.value,
+            "私のパソコン 🚀 (atem_id Genie-dc1649f-956631ec)"
+        );
+        assert!(render(&report(dir.path())).starts_with("Host:           私のパソコン 🚀 ("));
+        // A stored id outside the rule (a non-ASCII one an older build
+        // made) reads as none: the next load replaces it.
+        crate::paths::write_test_file(&config, "atem_id = \"私のパソコン端末-e29b-550e8400\"\n");
+        let host = report(dir.path()).host.value;
+        assert!(
+            host.ends_with("(the hostname; no atem_id yet: made at the first connection)")
+                || host
+                    .ends_with("(from the atem_id; no atem_id yet: made at the first connection)"),
+            "{host}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "atem_id = \"私のパソコン端末-e29b-550e8400\"\n",
+            "status writes nothing"
+        );
     }
 
     #[test]

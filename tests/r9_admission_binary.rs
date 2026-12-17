@@ -168,6 +168,11 @@ fn clients_share_the_link_and_are_fenced_one_by_one() {
             wall + 3_600_000,
         );
     });
+    // The host's display name, any script (designs/atem-identity.md),
+    // named by every welcome.
+    let config = rig.sandbox.config().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(&config, format!("display_name = \"私のパソコン 🚀\"\n{text}")).unwrap();
     rig.start();
     let sid = rig.session();
     let wall = r9log::host_now().wall_ms;
@@ -191,6 +196,10 @@ fn clients_share_the_link_and_are_fenced_one_by_one() {
     assert_eq!(ph.welcome().principal, "member:dev-phone");
     assert_eq!(ph.welcome().head, log.log.head());
     assert!(ph.welcome().pending_recovery.is_empty());
+    assert_eq!(
+        ph.welcome().display_name.as_ref().map(|n| n.as_str()),
+        Some("私のパソコン 🚀")
+    );
     next_init();
     let mut bt = router.connect("bot", log, HOST, &bot()).expect("the bot");
     assert_eq!(bt.welcome().principal, "service:svc-bot");

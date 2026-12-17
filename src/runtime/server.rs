@@ -1788,6 +1788,11 @@ impl Server {
             }
             ClientMsg::Reload => {
                 if let Ok(config) = crate::config::AtemConfig::load() {
+                    // `atem config set display_name`: the next welcomes
+                    // name the host anew (designs/atem-identity.md).
+                    if let Some(bridge) = self.bridge.as_mut() {
+                        bridge.set_display_name(&config);
+                    }
                     self.app.config = config;
                 }
                 // `atem unpair` (or a re-pair) replaced the pairing this link

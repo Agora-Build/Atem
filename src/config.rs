@@ -20,9 +20,18 @@ pub struct AtemConfig {
     pub instance_id: Option<String>,
 
     /// The relay `atem_id`, generated once from hostname + `instance_id` and
-    /// frozen here so it survives hostname changes. Charset is `[A-Za-z-]` only.
+    /// frozen here so it survives hostname changes: 1-128 bytes of
+    /// `[A-Za-z0-9-]`, ASCII only (`atem_client::identity::atem_id_ok`;
+    /// designs/atem-identity.md). [`AtemConfig::load`] reads a stored value
+    /// outside that rule as none; `identity::atem_id` replaces it.
     #[serde(default)]
     pub atem_id: Option<String>,
+
+    /// What a person calls this host, any script (designs/atem-identity.md):
+    /// `atem config set display_name`. Unset, the hostname
+    /// (`identity::display_name`).
+    #[serde(default)]
+    pub display_name: Option<String>,
 
     /// Extra hostnames the machine is reachable on, beyond loopback + LAN IP.
     /// Each entry is baked into the self-signed cert's SAN list so browsers
@@ -61,6 +70,16 @@ impl AtemConfig {
         } else {
             AtemConfig::default()
         };
+
+        // An `atem_id` outside the rule is no id (a non-ASCII one an older
+        // build made): `identity::atem_id` replaces it at its next load.
+        if config
+            .atem_id
+            .as_deref()
+            .is_some_and(|id| !atem_client::identity::atem_id_ok(id))
+        {
+            config.atem_id = None;
+        }
 
         if let Ok(val) = std::env::var("ATEM_RTM_CHANNEL") {
             config.rtm_channel = Some(val);
@@ -155,15 +174,63 @@ impl AtemConfig {
         id
     }
 
-    /// The relay `atem_id` if one has already been generated and stored.
+    /// The relay `atem_id` if one has already been generated and stored, and
+    /// it is one (`atem_client::identity::atem_id_ok`); a stored value
+    /// outside the rule reads as none.
     pub fn stored_atem_id() -> Option<String> {
-        Self::read_config_string("atem_id")
+        Self::read_config_string("atem_id").filter(|id| atem_client::identity::atem_id_ok(id))
     }
 
-    /// Persist the relay `atem_id` so it keeps across restarts and hostname
-    /// changes (generated once, then frozen).
-    pub fn store_atem_id(id: &str) {
-        Self::write_config_string("atem_id", id);
+    /// Persist `built` as the relay `atem_id` (generated once, then frozen)
+    /// unless `config.toml` holds a valid one by now (another process
+    /// stored it), under the config lock. Returns the id in force and the
+    /// stored value it replaced, if one was there and wasn't an `atem_id`.
+    /// Best-effort: when the file can't be written, `built` and nothing
+    /// replaced.
+    pub fn store_atem_id_unless_valid(built: &str) -> (String, Option<String>) {
+        let mut outcome = (built.to_owned(), None);
+        let written = edit_config_file(&Self::config_path(), |text| {
+            let mut value = toml::from_str::<toml::Value>(text)?;
+            let table = value
+                .as_table_mut()
+                .ok_or_else(|| anyhow::anyhow!("not a TOML table"))?;
+            match table.get("atem_id").and_then(toml::Value::as_str) {
+                Some(id) if atem_client::identity::atem_id_ok(id) => {
+                    outcome = (id.to_owned(), None);
+                    return Ok(text.to_owned());
+                }
+                Some(old) if !old.is_empty() => outcome.1 = Some(old.to_owned()),
+                _ => {}
+            }
+            table.insert("atem_id".into(), toml::Value::String(built.to_owned()));
+            Ok(toml::to_string_pretty(&value)?)
+        });
+        if written.is_err() {
+            return (built.to_owned(), None);
+        }
+        outcome
+    }
+
+    /// Set (`Some`) or remove (`None`) `config.toml`'s `display_name`,
+    /// keeping every other key. The caller checked the name.
+    pub fn store_display_name(name: Option<&str>) -> Result<()> {
+        let path = Self::config_path();
+        edit_config_file(&path, |text| {
+            let mut value = toml::from_str::<toml::Value>(text)?;
+            let table = value
+                .as_table_mut()
+                .ok_or_else(|| anyhow::anyhow!("not a TOML table"))?;
+            match name {
+                Some(name) => {
+                    table.insert("display_name".into(), toml::Value::String(name.to_owned()));
+                }
+                None => {
+                    table.remove("display_name");
+                }
+            }
+            Ok(toml::to_string_pretty(&value)?)
+        })
+        .with_context(|| format!("Failed to write config file: {}", path.display()))
     }
 
     /// The port `atem serv files` bound last time, if recorded. Reused as the
@@ -293,6 +360,10 @@ impl AtemConfig {
         lines.push(format!(
             "atem_id: {}",
             self.atem_id.as_deref().unwrap_or("(not set)")
+        ));
+        lines.push(format!(
+            "display_name: {}",
+            crate::identity::host_line(self)
         ));
 
         // The user's own login and the pairing

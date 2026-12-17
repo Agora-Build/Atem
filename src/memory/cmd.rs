@@ -113,7 +113,7 @@ fn build_ctx(allow_tracked: bool) -> Result<Ctx> {
     Ok(Ctx {
         home,
         repo: detect_repo(&cwd),
-        atem_id: crate::websocket_client::resolved_atem_id(&crate::auth::get_hostname()),
+        atem_id: crate::identity::atem_id(&crate::auth::get_hostname()),
         allow_tracked,
     })
 }
