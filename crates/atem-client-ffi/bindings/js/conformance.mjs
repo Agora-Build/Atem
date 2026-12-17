@@ -2737,12 +2737,13 @@ check("session descriptors: each read as the vectors say", () => {
 // designs/protocol/fixtures/session/identity-v1.json (designs/atem-identity.md,
 // owner decision 2026-12-16): each atem_id's verdict (ASCII only) and each
 // display name's check (any script; NFC, trimmed, 1-64 scalar values, no
-// control, format, separator or private-use character).
+// control, format, separator or private-use character, but ZWJ, ZWNJ and the
+// tag characters).
 const identity = JSON.parse(readFileSync(join(fixturesDir, "session", "identity-v1.json"), "utf8"));
 check("identity: atem_id and display_name as the vectors say", () => {
   eq(identity.atem_id.length, 18);
   for (const c of identity.atem_id) eq(m.atemIdOk(c.id), c.valid, c.name);
-  eq(identity.display_name.length, 44);
+  eq(identity.display_name.length, 57);
   for (const c of identity.display_name) {
     const r = m.displayNameCheck(c.input);
     eq(r.displayName ?? null, c.display_name ?? null, `${c.name}: name`);

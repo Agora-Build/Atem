@@ -110,11 +110,18 @@ vectors `designs/protocol/fixtures/session/identity-v1.json`):
 
 1. NFC (Unicode 18.0.0, the version the framing module pins);
 2. White_Space trimmed at both ends;
-3. nothing left: `blank`;
-4. a character of General Category Cc (`control`), Cf (`format`: bidi
-   overrides, zero-width characters, the zero-width joiner of emoji
-   sequences), Zl or Zp (`separator`) or Co (`private_use`): refused, the
-   first such character deciding;
+3. nothing left, or nothing but White_Space and the joiners of step 4:
+   `blank` (no name that shows as nothing);
+4. a character of General Category Cc (`control`), Cf (`format`), Zl or
+   Zp (`separator`) or Co (`private_use`): refused, the first such
+   character deciding. Except the format characters real text needs
+   (`identity::is_joiner`; owner's ruling, 2026-12-17): U+200D ZERO WIDTH
+   JOINER (emoji ZWJ sequences: 👨‍💻, 🏳️‍🌈), U+200C ZERO WIDTH
+   NON-JOINER (Persian, Indic scripts) and the tag characters
+   U+E0020–U+E007F (subdivision flags: 🏴󠁧󠁢󠁳󠁣󠁴󠁿). Every other Cf stays
+   refused: the bidi controls (U+061C, U+200E, U+200F, U+202A–U+202E,
+   U+2066–U+2069), U+200B ZERO WIDTH SPACE, U+2060 WORD JOINER and U+FEFF
+   among them;
 5. more than 64 Unicode scalar values: `too_long`.
 
 A name travels only in its canonical form: what the rule gives back for it
@@ -128,11 +135,15 @@ unchanged (`DisplayName::read`).
   (`reload`), whose next welcomes name it;
 - unset, the machine's hostname exactly as the OS gives it, when that is a
   display name;
-- else the `atem_id`'s host part (the id without its `-<suffix>`), else
-  `atem`.
+- else (a hostname too long, or with a control or format character) the
+  `atem_id`'s host part (the id without its `-<suffix>`), else `atem`.
 
-A configured value that isn't a display name (edited by hand) is ignored,
-and `atem status` says why.
+A configured value that isn't a display name (edited by hand) is ignored
+and the host goes by its default; the runtime writes one runtime.log line
+per such value (`atem runtime: display_name in config.toml ignored ("<value>":
+<why>); this host goes by "<name>" …`, not again at a `reload` with the
+same value), and `atem status` says why. So the host never sends an
+invalid name: what it sends is a `DisplayName`, built only by the rule.
 
 **Shown** in `atem status` (`Host:`, the first line: the name, where it came
 from when not configured, and the `atem_id`), `atem --version` (its second
@@ -215,8 +226,3 @@ welcome's `display_name`.
    Fine: one `atem runtime` per config dir owns the Astation link and every
    other `atem` is its client ([agent-runtime.md](agent-runtime.md)); a second
    config dir is a second install with its own id.
-2. **Emoji sequences.** The rule refuses every Cf character, the zero-width
-   joiner of emoji sequences (👨‍💻) and the tag characters of subdivision
-   flags among them; single emoji, skin tones, variation selectors and
-   regional-indicator flags read. Allowing U+200D inside an emoji sequence
-   would need the emoji data in the core and the checker.

@@ -15,10 +15,17 @@
 //!   sets it and every app that shows it:
 //!   1. NFC (Unicode 18.0.0, the framing module's data);
 //!   2. White_Space trimmed at both ends ([`crate::session::framing::is_white_space`]);
-//!   3. nothing left: `blank`;
-//!   4. a character of General Category Cc (`control`), Cf (`format`: bidi
-//!      overrides, zero-width characters), Zl or Zp (`separator`) or Co
-//!      (`private_use`), the first such character deciding;
+//!   3. nothing left, or nothing but White_Space and the joiners below:
+//!      `blank` (no name that shows as nothing);
+//!   4. a character of General Category Cc (`control`), Cf (`format`), Zl
+//!      or Zp (`separator`) or Co (`private_use`), the first such character
+//!      deciding; except the format characters real text needs
+//!      ([`is_joiner`]: U+200C ZERO WIDTH NON-JOINER for Persian and Indic
+//!      scripts, U+200D ZERO WIDTH JOINER for emoji sequences such as 👨‍💻,
+//!      and the tag characters U+E0020–U+E007F of subdivision flags such
+//!      as 🏴󠁧󠁢󠁳󠁣󠁴󠁿; owner's ruling, 2026-12-17). Every other Cf stays
+//!      refused: the bidi controls (U+061C, U+200E, U+200F, U+202A–U+202E,
+//!      U+2066–U+2069), U+200B, U+2060, U+FEFF among them;
 //!   5. more than [`MAX_DISPLAY_NAME_CHARS`] Unicode scalar values:
 //!      `too_long`.
 //!
@@ -46,14 +53,23 @@ pub fn atem_id_ok(id: &str) -> bool {
 /// and trimming).
 pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
+/// The format (Cf) characters a display name may hold, since real text
+/// needs them: U+200C ZERO WIDTH NON-JOINER (Persian, Indic scripts),
+/// U+200D ZERO WIDTH JOINER (emoji ZWJ sequences) and the tag characters
+/// U+E0020–U+E007F (subdivision flags). Owner's ruling, 2026-12-17.
+pub fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}')
+}
+
 /// Why a text isn't a display name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayNameRefusal {
-    /// Empty, or nothing but White_Space.
+    /// Empty, or nothing but White_Space and joiners ([`is_joiner`]).
     Blank,
     /// A control character (General Category Cc).
     Control(char),
-    /// A format character (Cf): a bidi override, a zero-width character.
+    /// A format character (Cf) other than a joiner ([`is_joiner`]): a
+    /// bidi control, a zero-width space, a word joiner, a byte order mark.
     Format(char),
     /// A line or paragraph separator (Zl, Zp).
     Separator(char),
@@ -95,7 +111,7 @@ impl fmt::Display for DisplayNameRefusal {
             Self::Control(c) => write!(f, "it has a control character ({})", at(c)),
             Self::Format(c) => write!(
                 f,
-                "it has an invisible format character ({}), such as a bidi override or a zero-width character",
+                "it has an invisible format character ({}), such as a bidi control or a zero-width space",
                 at(c)
             ),
             Self::Separator(c) => {
@@ -119,11 +135,12 @@ impl DisplayName {
     pub fn new(input: &str) -> Result<DisplayName, DisplayNameRefusal> {
         let nfc: String = input.nfc().collect();
         let name = nfc.trim_matches(is_white_space);
-        if name.is_empty() {
+        if name.chars().all(|c| is_white_space(c) || is_joiner(c)) {
             return Err(DisplayNameRefusal::Blank);
         }
         if let Some(refusal) = name.chars().find_map(|c| match c.general_category() {
             GeneralCategory::Control => Some(DisplayNameRefusal::Control(c)),
+            GeneralCategory::Format if is_joiner(c) => None,
             GeneralCategory::Format => Some(DisplayNameRefusal::Format(c)),
             GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator => {
                 Some(DisplayNameRefusal::Separator(c))
@@ -273,12 +290,46 @@ mod tests {
         assert!(DisplayName::new(&format!(" {} ", "名".repeat(64))).is_ok());
         // Counted in scalar values after NFC: 64 decomposed é are 64.
         assert!(DisplayName::new(&"e\u{301}".repeat(64)).is_ok());
-        // An emoji ZWJ sequence: ZWJ is Cf, so the rule refuses it, as it
-        // does every zero-width character. A single emoji, with its
-        // variation selector (Mn) or skin tone (Sk), reads.
-        assert_eq!(DisplayName::new("👨\u{200d}💻"), Err(Format('\u{200d}')));
-        for emoji in ["🚀", "❤\u{fe0f}", "👍\u{1f3fd}", "🇯🇵"] {
-            assert!(DisplayName::read(emoji).is_some(), "{emoji}");
+        // Emoji, with a variation selector (Mn), a skin tone (Sk), ZWJ
+        // sequences and tag sequences (the owner's ruling, 2026-12-17), and
+        // ZWNJ in Persian, read as they are.
+        for name in [
+            "🚀",
+            "❤\u{fe0f}",
+            "👍\u{1f3fd}",
+            "🇯🇵",
+            "👨\u{200d}💻",
+            "🏳\u{fe0f}\u{200d}🌈",
+            "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            "خانه\u{200c}ی من",
+        ] {
+            assert!(DisplayName::read(name).is_some(), "{name}");
+        }
+        // Every other format character stays refused.
+        for c in [
+            '\u{61c}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202b}',
+            '\u{202c}',
+            '\u{202d}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            '\u{200b}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{e0001}',
+        ] {
+            assert_eq!(DisplayName::new(&format!("a{c}b")), Err(Format(c)), "{c:?}");
+        }
+        // Joiners alone show as nothing: blank.
+        for blank in ["\u{200d}", "\u{200c} \u{200d}", "\u{e0067}\u{e007f}"] {
+            assert_eq!(DisplayName::new(blank), Err(Blank), "{blank:?}");
         }
     }
 
@@ -303,7 +354,7 @@ mod tests {
         );
         assert_eq!(
             Format('\u{202e}').to_string(),
-            "it has an invisible format character (U+202E), such as a bidi override or a zero-width character"
+            "it has an invisible format character (U+202E), such as a bidi control or a zero-width space"
         );
         assert_eq!(TooLong.to_string(), "it is longer than 64 characters");
         assert_eq!(Blank.to_string(), "it is empty or only white space");

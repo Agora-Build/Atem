@@ -1087,6 +1087,12 @@ impl R9Host {
         self.display_name = name;
     }
 
+    /// The display name the next welcomes carry.
+    #[cfg(test)]
+    pub(crate) fn display_name(&self) -> Option<&atem_client::identity::DisplayName> {
+        self.display_name.as_ref()
+    }
+
     /// Where the host policy is stored (§R9.8a); a pending write is rolled
     /// forward now, before any link is allowed.
     pub fn set_policy_paths(&mut self, pairing: PairingPaths, journal_dir: PathBuf) {

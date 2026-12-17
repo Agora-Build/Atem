@@ -200,6 +200,16 @@ pub(crate) fn default_display_name(
     }
 }
 
+/// The runtime.log line for a `config.toml` `display_name` that isn't one
+/// (edited by hand): ignored, and the name the host goes by instead (never
+/// an invalid one on the wire).
+pub(crate) fn ignored_line(value: &str, why: &DisplayNameRefusal, name: &DisplayName) -> String {
+    format!(
+        "atem runtime: display_name in config.toml ignored (\"{}\": {why}); this host goes by \"{name}\" (atem config set display_name to name it)",
+        value.escape_debug()
+    )
+}
+
 /// `atem status`'s `Host:` line and `atem --version`'s `host` line: the
 /// display name, where it came from when not configured, a configured
 /// value that was ignored and why, and the `atem_id` (read only: none is
@@ -472,7 +482,43 @@ mod tests {
         );
         assert_eq!(
             host_line_of(&host, Some("Genie-dc1649f-956631ec")),
-            "genie (display_name in config.toml ignored: it has an invisible format character (U+202E), such as a bidi override or a zero-width character; the hostname; atem_id Genie-dc1649f-956631ec)"
+            "genie (display_name in config.toml ignored: it has an invisible format character (U+202E), such as a bidi control or a zero-width space; the hostname; atem_id Genie-dc1649f-956631ec)"
+        );
+    }
+
+    /// The host's own name never fails the rule: a hostname that does
+    /// (too long, a control or format character) falls back to the
+    /// atem_id's host part, and so does a configured value that does,
+    /// whose runtime.log line names it, escaped.
+    #[test]
+    fn the_host_never_goes_by_an_invalid_name() {
+        let id = Some("Genie-dc1649f-956631ec");
+        for hostname in [
+            "h".repeat(65),
+            "a\u{1b}[31mb".into(),
+            "evil\u{202e}gpj".into(),
+            "a\u{2028}b".into(),
+            "\u{200d}".into(),
+        ] {
+            for configured in [None, Some("bad\u{7}name"), Some(&*"名".repeat(65))] {
+                let host = display_name_from(&config(configured, id), Some(&hostname));
+                assert_eq!(
+                    host.name.as_str(),
+                    "Genie-dc1649f",
+                    "{hostname:?} {configured:?}"
+                );
+                assert_eq!(
+                    DisplayName::read(host.name.as_str()),
+                    Some(host.name.clone())
+                );
+                assert_eq!(host.ignored.is_some(), configured.is_some());
+            }
+        }
+        let host = display_name_from(&config(Some("bad\u{7}name"), id), Some("genie"));
+        let (value, why) = host.ignored.as_ref().unwrap();
+        assert_eq!(
+            ignored_line(value, why, &host.name),
+            "atem runtime: display_name in config.toml ignored (\"bad\\u{7}name\": it has a control character (U+0007)); this host goes by \"genie\" (atem config set display_name to name it)"
         );
     }
 

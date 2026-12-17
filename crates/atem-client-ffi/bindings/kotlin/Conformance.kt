@@ -3200,14 +3200,14 @@ fun main(args: Array<String>) {
     // (designs/atem-identity.md, owner decision 2026-12-16): each atem_id's
     // verdict (ASCII only) and each display name's check (any script; NFC,
     // trimmed, 1-64 scalar values, no control, format, separator or
-    // private-use character).
+    // private-use character, but ZWJ, ZWNJ and the tag characters).
     val identity = Json.parse(File(File(dir, "session"), "identity-v1.json").readText())
     check("identity: atem_id and display_name as the vectors say") {
         val ids = identity["atem_id"].arr()
         eq(ids.size, 18)
         for (c in ids) eq(atemIdOk(c["id"].s()), c["valid"] == true, c["name"].s())
         val names = identity["display_name"].arr()
-        eq(names.size, 44)
+        eq(names.size, 57)
         for (c in names) {
             val name = c["name"].s()
             val input = c["input"].s()

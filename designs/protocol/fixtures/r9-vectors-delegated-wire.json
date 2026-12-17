@@ -3472,6 +3472,79 @@
           "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
           "client_kind": "native",
           "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "Genie 👨‍💻",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_emoji_zwj_sequence",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
           "display_name": null,
           "features": [
             "chat.history_end",

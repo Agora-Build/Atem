@@ -90,7 +90,8 @@ mode a host takes (the reserved `queue` and any other value refused), never
 in the payload digest, refused beside a kind other than `prompt`. And
 session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
 the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
-1-64 scalar values, no Cc, Cf, Zl, Zp or Co), each case's verdict derived
+1-64 scalar values, no Cc, Cf (but ZWNJ, ZWJ and tag characters), Zl, Zp
+or Co), each case's verdict derived
 here, and the r9 welcome's optional `display_name` read by that rule
 (`r9-vectors-delegated-wire`).
 
@@ -9752,6 +9753,12 @@ DISPLAY_NAME_REFUSED = {"Cc": "control", "Cf": "format", "Zl": "separator", "Zp"
 DISPLAY_NAME_CODES = ("blank", "control", "format", "separator", "private_use", "too_long")
 
 
+def display_name_joiner(c):
+    """The format characters a display name may hold (the owner's ruling,
+    2026-12-17): ZWNJ, ZWJ and the tag characters U+E0020-U+E007F."""
+    return c in ("\u200c", "\u200d") or "\U000e0020" <= c <= "\U000e007f"
+
+
 def atem_id_ok(text):
     """An atem_id (designs/atem-identity.md): 1-128 bytes of [A-Za-z0-9-],
     the device list's id rule in the relay room's charset, ASCII only."""
@@ -9760,8 +9767,10 @@ def atem_id_ok(text):
 
 def display_name_new(text):
     """A display name by its rule: NFC, White_Space trimmed at both ends,
-    then blank, the first Cc/Cf/Zl/Zp/Co character, or more than 64 scalar
-    values refused. Returns (name, None, None) or (None, code, at)."""
+    then blank (nothing left, or nothing but White_Space and joiners), the
+    first Cc/Cf/Zl/Zp/Co character (a joiner's Cf excepted), or more than
+    64 scalar values refused. Returns (name, None, None) or (None, code,
+    at)."""
     name = unicodedata.normalize("NFC", text)
     start, end = 0, len(name)
     while start < end and name[start] in WHITE_SPACE:
@@ -9769,10 +9778,12 @@ def display_name_new(text):
     while end > start and name[end - 1] in WHITE_SPACE:
         end -= 1
     name = name[start:end]
-    if not name:
+    if all(c in WHITE_SPACE or display_name_joiner(c) for c in name):
         return None, "blank", None
     for c in name:
         code = DISPLAY_NAME_REFUSED.get(unicodedata.category(c))
+        if code == "format" and display_name_joiner(c):
+            continue
         if code is not None:
             return None, code, f"U+{ord(c):04X}"
     if len(name) > MAX_DISPLAY_NAME_CHARS:
@@ -9813,6 +9824,10 @@ def check_identity(file, data, report):
             case.check(any(c.get("refused") == code for c in cases), f"a {code} refusal")
         case.check(any("display_name" in c and not c["wire"] for c in cases), "a name read after NFC or trimming")
         case.check(any(c["wire"] and not c["input"].isascii() for c in cases), "a name in another script, as it travels")
+        for joiner, what in (("\u200d", "an emoji ZWJ sequence"), ("\u200c", "a ZWNJ"), ("\U000e007f", "a tag sequence")):
+            case.check(any(c["wire"] and joiner in c["input"] for c in cases), f"{what}, as it travels")
+        for bidi in ("\u061c", "\u200e", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\u200b", "\u2060", "\ufeff"):
+            case.check(any(c.get("at") == f"U+{ord(bidi):04X}" for c in cases), f"U+{ord(bidi):04X} refused")
 
 
 # ---------------------------------------------------------------------- main

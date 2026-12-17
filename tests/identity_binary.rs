@@ -3,7 +3,8 @@
 //! display_name` (any script, refused naming why), `atem status`'s `Host:`
 //! and `atem --version`'s `host` lines, and a non-ASCII `atem_id` an older
 //! build made, replaced by a fresh ASCII one at the runtime's start with
-//! one runtime.log line (no migration). Temp profile only.
+//! one runtime.log line (no migration); a hand-edited display_name that
+//! fails the rule, ignored with one runtime.log line. Temp profile only.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -118,5 +119,39 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
             || out.contains(&format!("(from the atem_id; atem_id {id})")),
         "{out}"
     );
-    assert_eq!(stored_atem_id(&sandbox), Some(id), "the id stays frozen");
+    assert_eq!(
+        stored_atem_id(&sandbox).as_deref(),
+        Some(id.as_str()),
+        "the id stays frozen"
+    );
+
+    // A hand-edited value that fails the rule is ignored, never sent: one
+    // runtime.log line for it, not again at a reload with the same value.
+    std::fs::write(
+        &path,
+        format!(
+            "display_name = \"evil\\u202Egpj\"\n{}",
+            config_text(&sandbox)
+        ),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let (out, err, ok) = sandbox.atem(&["logout"]);
+        assert!(ok, "{out}{err}");
+    }
+    let ignored = "atem runtime: display_name in config.toml ignored (\"evil\\u{202e}gpj\": it has an invisible format character (U+202E)";
+    within("the ignored line", || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(ignored)
+    });
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(logged.matches(ignored).count(), 1, "{logged}");
+    let (out, _, _) = sandbox.atem(&["status"]);
+    assert!(
+        out.contains(
+            "(display_name in config.toml ignored: it has an invisible format character (U+202E)"
+        ),
+        "{out}"
+    );
 }

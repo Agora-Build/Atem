@@ -19,7 +19,7 @@ use support::{fixtures_dir, load};
 
 const FILE: &str = "session/identity-v1";
 
-const NOTE: &str = "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left, else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.";
+const NOTE: &str = "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left or nothing but White_Space and joiners, else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), the joiners excepted: U+200C, U+200D and the tag characters U+E0020-U+E007F are Cf a name may hold (emoji ZWJ sequences, subdivision flags, Persian and Indic text; owner's ruling 2026-12-17), every other Cf (the bidi controls, U+200B, U+2060, U+FEFF among them) refused, else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.";
 
 /// A display-name case read as `name`.
 fn reads(case: &str, input: &str, name: &str) -> Value {
@@ -71,6 +71,27 @@ fn identity_vectors() -> Value {
         reads("emoji_variation_selector", "❤\u{fe0f}", "❤\u{fe0f}"),
         reads("emoji_skin_tone", "👍\u{1f3fd}", "👍\u{1f3fd}"),
         reads("flag", "🇯🇵", "🇯🇵"),
+        reads("emoji_zwj_sequence", "👨\u{200d}💻", "👨\u{200d}💻"),
+        reads(
+            "emoji_zwj_rainbow_flag",
+            "🏳\u{fe0f}\u{200d}🌈",
+            "🏳\u{fe0f}\u{200d}🌈",
+        ),
+        reads(
+            "subdivision_flag_tag_sequence",
+            "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        ),
+        reads(
+            "persian_zero_width_non_joiner",
+            "خانه\u{200c}ی من",
+            "خانه\u{200c}ی من",
+        ),
+        reads(
+            "a_name_and_an_emoji_sequence",
+            "Brent 👨\u{200d}💻",
+            "Brent 👨\u{200d}💻",
+        ),
         reads("inner_spaces_kept", "a  b", "a  b"),
         reads("inner_ideographic_space_kept", "a\u{3000}b", "a\u{3000}b"),
         reads("one_character", "x", "x"),
@@ -115,10 +136,38 @@ fn identity_vectors() -> Value {
             Some('\u{200b}'),
         ),
         refused(
-            "a_zero_width_joiner",
-            "👨\u{200d}💻",
+            "a_left_to_right_mark",
+            "a\u{200e}b",
             "format",
-            Some('\u{200d}'),
+            Some('\u{200e}'),
+        ),
+        refused(
+            "a_right_to_left_mark",
+            "a\u{200f}b",
+            "format",
+            Some('\u{200f}'),
+        ),
+        refused(
+            "an_arabic_letter_mark",
+            "a\u{61c}b",
+            "format",
+            Some('\u{61c}'),
+        ),
+        refused("a_bidi_embedding", "a\u{202a}b", "format", Some('\u{202a}')),
+        refused(
+            "a_pop_directional_isolate",
+            "a\u{2069}b",
+            "format",
+            Some('\u{2069}'),
+        ),
+        refused("a_word_joiner", "a\u{2060}b", "format", Some('\u{2060}')),
+        refused("a_language_tag", "a\u{e0001}b", "format", Some('\u{e0001}')),
+        refused("only_joiners", "\u{200d}\u{200c}", "blank", None),
+        refused(
+            "only_tag_characters",
+            "\u{e0067}\u{e0062}\u{e007f}",
+            "blank",
+            None,
         ),
         refused(
             "a_byte_order_mark",

@@ -742,6 +742,9 @@ pub struct HostBridge {
     projects: ProjectScopes,
     /// Sessions whose worker record (and launch project) wasn't read yet.
     project_unread: HashMap<String, Instant>,
+    /// The `config.toml` `display_name` last logged as ignored (one
+    /// runtime.log line per value, not one per reload).
+    display_name_ignored: Option<String>,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -751,11 +754,32 @@ struct Cx<'a> {
 }
 
 impl HostBridge {
-    /// This host's display name from `config` (a `reload` after `atem
-    /// config set display_name`): the welcomes that follow name it.
+    /// This host's display name from `config` (at the bridge's open, and a
+    /// `reload` after `atem config set display_name`): the welcomes that
+    /// follow name it. Never an invalid one: a configured value that fails
+    /// the rule (edited by hand) is ignored, with one runtime.log line per
+    /// value, and the host goes by its default (the hostname, else the
+    /// atem_id's host part).
     pub(super) fn set_display_name(&mut self, config: &crate::config::AtemConfig) {
-        self.r9
-            .set_display_name(Some(crate::identity::display_name(config).name));
+        let host = crate::identity::display_name(config);
+        if let Some(line) = self.display_name_line(&host) {
+            eprintln!("{line}");
+        }
+        self.r9.set_display_name(Some(host.name));
+    }
+
+    /// The runtime.log line `host` calls for: one for a newly ignored
+    /// configured value, none again for the same value.
+    fn display_name_line(&mut self, host: &crate::identity::HostName) -> Option<String> {
+        let Some((value, why)) = &host.ignored else {
+            self.display_name_ignored = None;
+            return None;
+        };
+        if self.display_name_ignored.as_deref() == Some(value.as_str()) {
+            return None;
+        }
+        self.display_name_ignored = Some(value.clone());
+        Some(crate::identity::ignored_line(value, why, &host.name))
     }
 
     /// Opens the journal in `dir` (one broker per config dir: another
@@ -970,7 +994,7 @@ impl HostBridge {
             Some(src) => Arc::new(AgentHasher { src: src.clone() }),
             None => Arc::new(NoHasher),
         };
-        Ok(Self {
+        let mut bridge = Self {
             local: None,
             features,
             start_mode: None,
@@ -979,6 +1003,7 @@ impl HostBridge {
             work: host_work_bridge::State::open(dir, profile.is_some()),
             projects: ProjectScopes::new(hasher),
             project_unread: HashMap::new(),
+            display_name_ignored: None,
             r9: {
                 let mut r9 = R9Host::with_pairing(r9host::Limits::default(), Some(dir), vouch);
                 r9.set_delegated_features(features.delegated, features.alerts);
@@ -995,10 +1020,6 @@ impl HostBridge {
                     // §R9.8a: a pending policy write is rolled forward first.
                     r9.set_policy_paths(pairing.clone(), dir.to_path_buf());
                 }
-                // Every welcome names the host (designs/atem-identity.md).
-                r9.set_display_name(
-                    profile.map(|p| crate::identity::display_name(&p.config).name),
-                );
                 r9
             },
             r9_link: None,
@@ -1061,7 +1082,12 @@ impl HostBridge {
             #[cfg(test)]
             list_pinned_in_test: false,
             membership_effects,
-        })
+        };
+        // Every welcome names the host (designs/atem-identity.md).
+        if let Some(profile) = profile {
+            bridge.set_display_name(&profile.config);
+        }
+        Ok(bridge)
     }
 
     /// A session-journal write failed: nothing is admitted until a restart

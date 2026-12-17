@@ -3804,7 +3804,8 @@ final class ConformanceTests: XCTestCase {
         // identity-v1.json (designs/atem-identity.md, owner decision
         // 2026-12-16): each atem_id's verdict (ASCII only) and each display
         // name's check (any script; NFC, trimmed, 1-64 scalar values, no
-        // control, format, separator or private-use character).
+        // control, format, separator or private-use character, but ZWJ,
+        // ZWNJ and the tag characters).
         let identity = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("identity-v1.json"))))
         check("identity: atem_id and display_name as the vectors say") {
             let ids = a(identity["atem_id"]).map(o)
@@ -3813,7 +3814,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(atemIdOk(id: s(c["id"])), c["valid"] as? Bool == true, s(c["name"]))
             }
             let names = a(identity["display_name"]).map(o)
-            try eq(names.count, 44)
+            try eq(names.count, 57)
             // Compared scalar by scalar: Swift's String == is canonical
             // equivalence, which would hide the NFC step.
             func scalars(_ t: String?) -> [UInt32]? { t.map { $0.unicodeScalars.map { $0.value } } }

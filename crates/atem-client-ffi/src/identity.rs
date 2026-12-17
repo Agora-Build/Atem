@@ -1,7 +1,8 @@
 //! A host's identity (designs/atem-identity.md; owner decision 2026-12-16)
 //! over `atem_client::identity`: the one `atem_id` rule (ASCII only) and the
 //! one `display_name` rule (any script; NFC, trimmed, 1-64 scalar values, no
-//! control, format, separator or private-use character), so an app shows
+//! control, format, separator or private-use character, but the joiners
+//! emoji sequences, subdivision flags and Persian need), so an app shows
 //! and checks a host's name exactly as the host does. A welcome's
 //! `display_name` is read by the core (`WelcomeInfo::display_name`); these
 //! are for an app that checks one itself. Vectors:

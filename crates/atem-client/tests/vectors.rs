@@ -9066,7 +9066,12 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
         m["data"]["display_name"] = name;
         m
     };
-    for name in ["Genie", "私のパソコン端末", "我的电脑 🚀"] {
+    for name in [
+        "Genie",
+        "私のパソコン端末",
+        "我的电脑 🚀",
+        "Genie 👨\u{200d}💻",
+    ] {
         let w = atem_client::identity::DisplayName::read(name).expect("canonical");
         let mut welcome = base.clone();
         welcome.verifier = Some(ours.clone());
@@ -9087,6 +9092,11 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
         "welcome_display_name_emoji",
         true,
         named(json!("我的电脑 🚀")),
+    ));
+    cases.push(case(
+        "welcome_display_name_emoji_zwj_sequence",
+        true,
+        named(json!("Genie 👨\u{200d}💻")),
     ));
     for (name, value) in [
         ("welcome_display_name_not_null", Value::Null),

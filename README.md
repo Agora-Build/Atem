@@ -824,10 +824,13 @@ atem config set display_name "私のパソコン 🚀"
 atem config unset display_name   # back to the hostname
 ```
 
-A name with a control character, an invisible formatting character (a
-bidi override, a zero-width character, including the joiner inside emoji
-like 👨‍💻), a line separator or a private-use character is refused, with the
-reason. Leading and trailing spaces are dropped. `atem status` shows both
+Emoji sequences (👨‍💻, 🏳️‍🌈, 🏴󠁧󠁢󠁳󠁣󠁴󠁿) and text that needs a zero-width
+non-joiner (Persian, Indic scripts) work. A name with a control character,
+another invisible formatting character (a bidi control, a zero-width
+space), a line separator or a private-use character is refused, with the
+reason. Leading and trailing spaces are dropped. A name edited by hand into
+`config.toml` that breaks these rules is ignored (the host goes by its
+hostname), with a line in `runtime.log`. `atem status` shows both
 on its `Host:` line, and `atem --version` on its second line.
 
 ### Login

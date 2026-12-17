@@ -153,6 +153,36 @@
       "wire": true
     },
     {
+      "display_name": "👨‍💻",
+      "input": "👨‍💻",
+      "name": "emoji_zwj_sequence",
+      "wire": true
+    },
+    {
+      "display_name": "🏳️‍🌈",
+      "input": "🏳️‍🌈",
+      "name": "emoji_zwj_rainbow_flag",
+      "wire": true
+    },
+    {
+      "display_name": "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "input": "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "name": "subdivision_flag_tag_sequence",
+      "wire": true
+    },
+    {
+      "display_name": "خانه‌ی من",
+      "input": "خانه‌ی من",
+      "name": "persian_zero_width_non_joiner",
+      "wire": true
+    },
+    {
+      "display_name": "Brent 👨‍💻",
+      "input": "Brent 👨‍💻",
+      "name": "a_name_and_an_emoji_sequence",
+      "wire": true
+    },
+    {
       "display_name": "a  b",
       "input": "a  b",
       "name": "inner_spaces_kept",
@@ -308,10 +338,66 @@
       "wire": false
     },
     {
-      "at": "U+200D",
-      "input": "👨‍💻",
-      "name": "a_zero_width_joiner",
+      "at": "U+200E",
+      "input": "a‎b",
+      "name": "a_left_to_right_mark",
       "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200F",
+      "input": "a‏b",
+      "name": "a_right_to_left_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+061C",
+      "input": "a؜b",
+      "name": "an_arabic_letter_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+202A",
+      "input": "a‪b",
+      "name": "a_bidi_embedding",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+2069",
+      "input": "a⁩b",
+      "name": "a_pop_directional_isolate",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+2060",
+      "input": "a⁠b",
+      "name": "a_word_joiner",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0001",
+      "input": "a󠀁b",
+      "name": "a_language_tag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "‍‌",
+      "name": "only_joiners",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "󠁧󠁢󠁿",
+      "name": "only_tag_characters",
+      "refused": "blank",
       "wire": false
     },
     {
@@ -381,7 +467,7 @@
   "kind": "vectors",
   "max_display_name_chars": 64,
   "name": "session/identity-v1",
-  "note": "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left, else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.",
+  "note": "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left or nothing but White_Space and joiners, else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), the joiners excepted: U+200C, U+200D and the tag characters U+E0020-U+E007F are Cf a name may hold (emoji ZWJ sequences, subdivision flags, Persian and Indic text; owner's ruling 2026-12-17), every other Cf (the bidi controls, U+200B, U+2060, U+FEFF among them) refused, else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.",
   "requires": "identity",
   "unicode_version": "18.0.0"
 }
