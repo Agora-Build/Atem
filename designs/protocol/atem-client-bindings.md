@@ -174,6 +174,12 @@ Every production SDK artifact includes
 7668763574: a new file in the manifest),
 `atem-client-<version>-session-submit-v1.json` (amended for
 `chat.force_send`: a new file in the manifest),
+`atem-client-<version>-session-identity-v1.json` (amended for a host's
+identity, designs/atem-identity.md, owner decision 2026-12-16: the
+`atem_id` rule, ASCII only, and the `display_name` rule, any script, which
+`atem_id_ok` and `display_name_check` export and the welcome's optional
+`display_name` is read by, `WelcomeInfo.display_name`; **Atem's proposal,
+for Astation's agreement**: a new file in the manifest),
 `atem-client-<version>-host-work-prompt-framing-v1.json`,
 `atem-client-<version>-host-work-framing-size-v1.json`,
 `atem-client-<version>-host-work-framing-host-result-v1.json` (amended

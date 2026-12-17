@@ -155,6 +155,11 @@ agent at most once; the sending agent never receives its own message.
 | `atem:<atem_id>` | every agent on that instance |
 | `atem:<atem_id>/<route_id>` | the agents of one route on that instance |
 
+An `atem_id` in a selector is the instance's own: 1–128 bytes of
+`[A-Za-z0-9-]`, ASCII only (`atem_client::identity::atem_id_ok`; owner
+decision 2026-12-16, [atem-identity.md](atem-identity.md)); any other is
+no selector.
+
 **Resolution: planned by the sender, expanded once by each host, then fixed.**
 
 1. The sender plans the hosts. Each instance publishes a directory record

@@ -18,10 +18,18 @@
 # ── Identity (auto-generated — do not edit) ──────────────────────────
 # Written automatically on first relay connect. instance_id is a stable
 # per-install UUID (the canonical atem identity); atem_id is the derived
-# relay id "<host:12>-<instance suffix:8>". See designs/atem-identity.md.
+# relay id "<host:12>-<instance suffix:8>", ASCII letters, digits and "-"
+# only (one with other characters is replaced at the next start). See
+# designs/atem-identity.md.
 #
 # instance_id = "550e8400-e29b-41d4-a716-446655440000"
 # atem_id     = "MacBook-Prol-550e8400"
+
+# ── Display name (optional) ──────────────────────────────────────────
+# What this host is called in Astation's apps, any script, 1-64
+# characters: atem config set display_name "..." (unset: the hostname).
+#
+# display_name = "私のパソコン 🚀"
 
 # ── serv files state (auto-generated — do not edit) ──────────────────
 # The port `atem serv files` bound last time. Reused on the next run;
