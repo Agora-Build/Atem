@@ -1616,7 +1616,6 @@ pub fn begin(
     Ok(copies)
 }
 
-/// Records an alarm in `generation`, durably (the floor too).
 /// Whether this generation's running rotation may be superseded (row 9's
 /// re-review), refused otherwise, its live rotation kept:
 /// - its completion decided (`completing`): it finishes, never superseded
@@ -1674,6 +1673,7 @@ fn supersedable(paths: &CredPaths, list: &Membership, running: &Live) -> Result<
     Ok(())
 }
 
+/// Records an alarm in `generation`, durably (the floor too).
 fn raise_alarm(paths: &CredPaths, alarm: Alarm, generation: u64) -> Result<()> {
     update_state(paths, |state| {
         state.alarm = Some(AlarmRecord {
