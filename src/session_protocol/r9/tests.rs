@@ -119,7 +119,11 @@ impl Rig {
     }
 
     /// A rig whose device list is `log`, pinned for `host_id` at
-    /// `host_trust_gen` with `host_seed`, and these sessions.
+    /// `host_trust_gen` with `host_seed`, and these sessions. Its clock
+    /// starts at the real wall time read after the pin: the pin seeds the
+    /// revoked grants' high-water mark from the real wall clock (§R9.6),
+    /// and an engine over the journal reads a rig clock below it as a host
+    /// clock that went back (browsers refused until the rig catches up).
     pub fn build(
         dir: tempfile::TempDir,
         log: TestLog,
@@ -128,17 +132,20 @@ impl Rig {
         host_seed: [u8; 32],
         sessions: Value,
     ) -> Rig {
-        Self::build_at(
+        Self::build_with(
             dir,
             log,
             host_id,
             host_trust_gen,
             host_seed,
             sessions,
-            now_at(r9log::host_now().wall_ms, 1_000),
+            || now_at(r9log::host_now().wall_ms, 1_000),
         )
     }
 
+    /// [`Rig::build`] with its clock at `now` (a `now` before the pin's
+    /// real wall time leaves the seeded high-water mark ahead of the rig:
+    /// an engine over the journal would refuse browsers).
     pub fn build_at(
         dir: tempfile::TempDir,
         log: TestLog,
@@ -148,6 +155,28 @@ impl Rig {
         sessions: Value,
         now: Now,
     ) -> Rig {
+        Self::build_with(
+            dir,
+            log,
+            host_id,
+            host_trust_gen,
+            host_seed,
+            sessions,
+            move || now,
+        )
+    }
+
+    /// [`Rig::build`] with its clock from `now`, read once the list is
+    /// pinned.
+    fn build_with(
+        dir: tempfile::TempDir,
+        log: TestLog,
+        host_id: &str,
+        host_trust_gen: u64,
+        host_seed: [u8; 32],
+        sessions: Value,
+        now: impl FnOnce() -> Now,
+    ) -> Rig {
         let profile = crate::paths::ProfilePaths::in_dir(dir.path());
         let journal = dir.path().join("runtime").join("journal");
         store::private_dir(&journal).unwrap();
@@ -156,6 +185,7 @@ impl Rig {
             host_trust_gen,
         };
         MembershipHost::pin(&profile.pairing, &journal, &pin, &log.log, &host_seed).unwrap();
+        let now = now();
         let setup = json!({
             "host": {"account_id": log.account, "atem_device_id": host_id,
                      "host_trust_gen": host_trust_gen,
@@ -2995,6 +3025,28 @@ fn an_issuers_demotion_carried_in_a_hello_fences_its_browser() {
     });
 }
 
+/// The rig's clock starts no earlier than the revoked grants' high-water
+/// mark its pin seeded from the real wall clock (§R9.6): an engine over
+/// the journal reads a rig clock below it as a host clock that went back
+/// and refuses browsers until the rig catches up, which failed the
+/// revoked-grants tests whenever the pin's writes took over a second (a
+/// loaded machine).
+#[test]
+fn the_rigs_clock_starts_at_or_after_the_pins_seed() {
+    let mut rig = Rig::new();
+    let seeded = bound_in(&rig.journal.join(revoked::SIDECAR_FILE));
+    assert!(
+        seeded.high_water <= rig.now.host.wall_ms,
+        "seeded {seeded:?}, the rig's wall clock {}",
+        rig.now.host.wall_ms
+    );
+    rig.engine = R9Host::new(Limits::default(), Some(&rig.journal));
+    rig.link_up();
+    let b = browser_of(&mut rig, 1);
+    rig.connect("b1", b);
+    rig.attached("b1");
+}
+
 /// A damaged `revoked_grants` file fails closed: a revocation it held
 /// can't be told from none, so every browser grant is refused (`busy`)
 /// until any grant it could name has expired (grant lifetime + issue
@@ -3702,15 +3754,17 @@ fn a_revocation_while_the_clock_is_behind_outlives_the_rollback() {
 /// Re-review N1b: a live browser admitted at a later wall time than its
 /// revocation (the clock went back in between) is kept until its expiry;
 /// the high-water mark covers that entry, so a quarantine after one damage
-/// lasts until the grant's true end.
+/// lasts until the grant's true end. A is issued 20 min after the rig's
+/// start, past the window after the high-water mark the pin seeded: that
+/// mark alone ends a quarantine before A does.
 #[test]
 fn a_live_revocation_during_a_rollback_outlives_one_damage() {
     let mut rig = Rig::new();
     rig.engine = R9Host::new(Limits::default(), Some(&rig.journal));
     rig.link_up();
     rig.connect("ph", phone());
-    rig.advance(1000);
-    let a = browser_of(&mut rig, 1); // until W + 50
+    rig.advance(20 * 60_000);
+    let a = browser_of(&mut rig, 1); // W: until W + 50; the seed + 65 is W + 45
     rig.connect("a1", a.clone());
     rig.attached("a1");
     rig.now.host.wall_ms -= 120 * 60_000;
@@ -3729,7 +3783,9 @@ fn a_live_revocation_during_a_rollback_outlives_one_damage() {
     rig.attached("ph2");
     assert_quarantined(&mut rig, "a2", a.clone());
     rig.advance(revoked::SAFE_WINDOW_MS + 2000);
-    rig.now.host.wall_ms += 60 * 60_000; // about W + 10
+    // W + 47: past the window on both clocks and past the seed's floor
+    // (W + 45); A is still valid.
+    rig.now.host.wall_ms += 102 * 60_000;
     rig.advance(1000);
     assert_quarantined(&mut rig, "a3", a);
 }
