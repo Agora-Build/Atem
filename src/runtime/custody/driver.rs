@@ -467,7 +467,8 @@ fn reason_word(reason: &Reason) -> String {
 }
 
 /// An alarm code in words, with the remedy (owner decisions of
-/// 2026-12-16: no `--again`; the host is paired again).
+/// 2026-12-16): let running work finish, then `atem unpair`, then `atem
+/// pair`.
 pub fn alarm_text(code: &str) -> String {
     let why = match code {
         "never_written" => {

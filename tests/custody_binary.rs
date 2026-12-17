@@ -52,13 +52,9 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
         rig.status_custody()
             .is_some_and(|line| line.starts_with("pending: no custodian holds"))
     });
-    assert!(
-        rig.status_custody()
-            .unwrap()
-            .contains("waits for the Station link"),
-        "{:?}",
-        rig.status_custody()
-    );
+    rig.custody_line("waiting for the Station link", |l| {
+        l.contains("waits for the Station link")
+    });
     rig.prove_local(&[]);
     assert_eq!(rig.puts(), 0, "nothing before the Station's heads");
     let before = std::time::SystemTime::now()
@@ -290,8 +286,7 @@ fn a_forged_copy_raises_the_alarm_and_stops_the_copies() {
     rig.serve_until("the alarm's line", |rig| {
         rig.custody_lines().iter().any(|l| l.starts_with(alarm))
     });
-    let line = rig.status_custody().expect("the Custody: line");
-    assert!(line.starts_with(alarm), "{line}");
+    let line = rig.custody_line("the alarm", |l| l.starts_with(alarm));
     assert!(
         line.ends_with("let running work finish, then `atem unpair`, then `atem pair`"),
         "{line}"
@@ -516,8 +511,9 @@ fn a_frozen_list_writes_no_copies() {
     rig.serve_for(1_500);
     assert_eq!(rig.puts(), 1, "no copy on a frozen list");
     assert_eq!(rig.custody_status()["list"]["state"], "frozen");
-    let line = rig.status_custody().expect("the Custody: line");
-    assert!(line.contains("the device list is frozen"), "{line}");
+    rig.custody_line("the list frozen", |l| {
+        l.contains("the device list is frozen")
+    });
 }
 
 /// Row 9's review, I1: `atem unpair` and `atem pair` while the agent stays
@@ -682,13 +678,9 @@ fn a_rotation_that_cant_complete_is_superseded_after_a_day() {
     rig.clock.add_mono(PUT_DEADLINE);
     rig.heads();
     rig.serve_until("put again", |rig| rig.outcomes().len() == 2);
-    assert!(
-        rig.status_custody()
-            .unwrap()
-            .contains("rotating: epoch 1 (pairing), 0 of 1 custodian done"),
-        "{:?}",
-        rig.status_custody()
-    );
+    rig.custody_line("rotating, none done", |l| {
+        l.contains("rotating: epoch 1 (pairing), 0 of 1 custodian done")
+    });
     rig.station().lose_custody_results(0);
     rig.a_day_later();
     rig.heads();

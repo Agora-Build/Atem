@@ -606,6 +606,18 @@ impl Rig {
             .map(|l| l.trim().to_string())
     }
 
+    /// `atem status`'s `Custody:` line once it satisfies `want`, waited
+    /// for (a passive look at a busy runtime may miss its 500 ms).
+    #[track_caller]
+    pub fn custody_line(&self, what: &str, want: impl Fn(&str) -> bool) -> String {
+        let mut line = None;
+        self.serve_until(&format!("atem status: {what}"), |rig| {
+            line = rig.status_custody().filter(|l| want(l));
+            line.is_some()
+        });
+        line.unwrap()
+    }
+
     /// Moves the host's clocks (wall, monotonic and so `D`) a day on.
     pub fn a_day_later(&self) {
         self.clock.advance(DAY);
