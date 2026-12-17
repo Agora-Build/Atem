@@ -1781,11 +1781,14 @@ fn a_completion_whose_next_is_gone_is_abandoned_not_decided() {
         code(host.agent.custody_complete(vec![])),
         custody::NO_ROTATION
     );
-    // An unreadable `.next` too.
+    // A `.next` carrying another kid too.
     let again = host.agent.custody_begin(T + 1, Reason::Unlock).unwrap();
     assert_eq!(again.epoch, 2);
     put_all(&host, &mut store, &again, 7);
-    private(&host.cred.device_keys_next, "not a sealed file");
+    SealedDeviceKeys::seal(&host.keys, "host-a", "99999999", &[7; 32])
+        .unwrap()
+        .save_to(&host.cred.device_keys_next)
+        .unwrap();
     assert_eq!(
         code(host.agent.custody_complete(vec![])),
         custody::FILES_CHANGED
@@ -1938,6 +1941,13 @@ fn a_lost_custody_state_never_pulls_the_epoch_back() {
             .epoch,
         3
     );
+    // The report lasts until the next complete rotation.
+    assert!(host.agent.custody_status().unwrap().log_lost);
+    let (_, read) = host.put(&mut store, &third, &third.copies[1], 7);
+    assert_eq!(read.unwrap().action, "done");
+    host.agent.custody_complete(vec![]).unwrap();
+    let status = host.agent.custody_status().unwrap();
+    assert!(!status.log_lost && status.lost_at.is_none());
 }
 
 /// Review M1: a build that doesn't serve custody (a release build until the
@@ -2144,4 +2154,153 @@ fn an_unfinished_completion_keeps_the_plain_file_migration_away() {
     );
     assert!(!host.cred.device_keys.exists());
     assert!(host.state().rotation.is_none());
+}
+
+/// Re-review N2: a `.next` that doesn't read (an I/O error) is never taken
+/// for an absent one. A completion every custodian holds is refused while
+/// it doesn't read (the rotation kept, in a live agent) and never abandoned
+/// at a start (the decision kept); once it reads, it finishes.
+#[test]
+fn an_unreadable_next_waits_and_never_undoes_a_completion() {
+    let unreadable = |host: &Host| {
+        std::fs::rename(&host.cred.device_keys_next, host.cred.dir.join("next.real")).unwrap();
+        std::fs::create_dir(&host.cred.device_keys_next).unwrap();
+    };
+    let readable = |host: &Host| {
+        std::fs::remove_dir(&host.cred.device_keys_next).unwrap();
+        std::fs::rename(host.cred.dir.join("next.real"), &host.cred.device_keys_next).unwrap();
+    };
+    // In a live agent, before the decision.
+    let host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    put_all(&host, &mut store, &copies, 7);
+    unreadable(&host);
+    assert_eq!(
+        code(host.agent.custody_complete(vec![])),
+        custody::FILES_UNREADABLE
+    );
+    assert_eq!(host.state().rotation.unwrap().phase, Phase::Running);
+    assert!(host.agent.custody_status().unwrap().rotation.unwrap().live);
+    readable(&host);
+    let completed = host.agent.custody_complete(vec![]).unwrap();
+    assert_eq!(completed.storage_kid, copies.storage_kid);
+    // At a start, after the decision.
+    let mut host = Host::new("host-a", 7);
+    let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    let mut store = ReferenceStore::default();
+    put_all(&host, &mut store, &copies, 7);
+    crashing("complete_after_decision", || {
+        host.agent.custody_complete(vec![])
+    });
+    unreadable(&host);
+    host.restart();
+    host.restart();
+    assert_eq!(host.state().rotation.unwrap().phase, Phase::Completing);
+    assert_eq!(
+        host.kid(&host.cred.device_keys_sealed).as_deref(),
+        Some(OLD_KID)
+    );
+    readable(&host);
+    host.restart();
+    assert!(host.state().rotation.is_none());
+    assert_eq!(
+        host.files(),
+        (Some(copies.storage_kid), None, Some(OLD_KID.into()))
+    );
+}
+
+/// Re-review N1: the design's reset (cred/state.json and the key files
+/// moved aside, the floor left behind) and a new pairing in a newer
+/// generation: no loss is reported, the old floor raises nothing, and the
+/// fresh pairing rotates from epoch 1.
+#[test]
+fn a_reset_that_leaves_the_floor_behind_reports_no_loss() {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    host.rotate(&mut store, 7);
+    let second = host.agent.custody_begin(T + 1, Reason::KeepAlive).unwrap();
+    assert_eq!(second.epoch, 2);
+    assert!(host.cred.custody_floor.exists());
+    // The reset: everything but the floor moved aside.
+    let aside = host.cred.dir.join("backup");
+    std::fs::create_dir(&aside).unwrap();
+    for path in [
+        &host.cred.trust,
+        &host.cred.device_keys_sealed,
+        &host.cred.device_keys_next,
+        &host.cred.device_keys_prev,
+        &host.cred.unlock_auth_key,
+    ] {
+        if path.exists() {
+            std::fs::rename(path, aside.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    // The new pairing: new keys pinned, a new sealed file, a newer add_host.
+    let keys = DeviceKeys::from_secrets([0x41; 32], [0x42; 32], [0x43; 32]);
+    pin_device(
+        &host.cred,
+        ASTATION_ID,
+        &host.astation,
+        &keys,
+        true,
+        ACCOUNT,
+        "host-a",
+    );
+    SealedDeviceKeys::seal(&keys, "host-a", "1b2c3d4e", &[0x44; 32])
+        .unwrap()
+        .save_to(&host.cred.device_keys_sealed)
+        .unwrap();
+    keys.unlock_auth_key()
+        .save_to(&host.cred.unlock_auth_key)
+        .unwrap();
+    host.keys = keys;
+    host.at(9);
+    host.restart();
+    host.unlock("1b2c3d4e", &[0x44; 32]);
+    let status = host.agent.custody_status().unwrap();
+    assert!(!status.log_lost);
+    assert_eq!(status.highest, None);
+    assert!(status.pending);
+    let first = host.agent.custody_begin(T + 2, Reason::Pairing).unwrap();
+    assert_eq!((first.host_trust_gen, first.epoch), (2, 1));
+    assert!(host.state().lost_at.is_none());
+    put_all(&host, &mut store, &first, 9);
+    host.agent.custody_complete(vec![]).unwrap();
+    let status = host.agent.custody_status().unwrap();
+    assert!(!status.log_lost && !status.pending);
+    assert_eq!(
+        status.highest.unwrap(),
+        custody::OrderWire {
+            host_trust_gen: 2,
+            epoch: 1
+        }
+    );
+}
+
+/// Re-review N3: the custody state lost while the latest rotation begun
+/// was abandoned: the floor names the current file's rotation too, so
+/// custody isn't reported pending while custodians hold the current key.
+#[test]
+fn a_lost_state_after_an_abandoned_rotation_isnt_pending() {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let (first, key1) = host.rotate(&mut store, 7);
+    assert!(!host.agent.custody_status().unwrap().pending);
+    host.agent.custody_begin(T + 1, Reason::KeepAlive).unwrap();
+    host.restart();
+    host.unlock(&first.storage_kid, &key1);
+    assert!(!host.agent.custody_status().unwrap().pending);
+    host.drop_custody_state();
+    let status = host.agent.custody_status().unwrap();
+    assert!(status.log_lost);
+    assert!(!status.pending);
+    assert_eq!(
+        custody::floor_of(&host.cred)
+            .unwrap()
+            .current
+            .unwrap()
+            .storage_kid,
+        first.storage_kid
+    );
 }

@@ -1946,8 +1946,12 @@ locked agent refuses all but `custody_status`, `cred_locked`):
   file; the floor, which no such build touches, keeps a rotation from
   starting below the host's own copies (the next put would read the
   Station's copy as never written: a false alarm), keeps that rotation's
-  `.next` as custody's, and keeps an alarm. The loss is reported
-  (`custody_status`, the agent's log), and no alarm is suppressed for it.
+  `.next` as custody's, keeps an alarm, and names the current file's
+  rotation (so custody isn't reported pending when custodians hold the
+  current key). The loss is reported (`custody_status`, the agent's log)
+  until the next complete rotation, and no alarm is suppressed for it. The
+  floor counts only in the host's current generation: one a reset left
+  behind reports no loss and raises no epoch.
 - **Readings beyond the text (Atem's, host-side, no wire change):** a
   rotation whose key went with its process (a restart, a lock) is
   abandoned at the next begin, as one an answer abandons; a completion an
@@ -5372,10 +5376,16 @@ If this device's keys can't be unlocked (the sealed file or
 
 > To set this device up again: move ~/.config/atem/cred/device_keys,
 > device_keys.sealed, device_keys.sealed.next, device_keys.sealed.prev,
-> unlock_auth_key and cred/state.json into a backup folder (don't delete them:
+> unlock_auth_key, custody_floor and cred/state.json into a backup folder
+> (don't delete them:
 > device_keys.sealed holds the memory encryption key and its older keys, which
 > older data may need), then run `atem unpair` and `atem pair`. Astation grants
 > the current memory key again; older keys come back only from that backup.
+
+(The agent's own text, `cred_agent::RESET`, moves the whole of
+`~/.config/atem/cred`, the custody floor with it. A `custody_floor` left
+behind is harmless: it counts only in its own generation, and the reset's
+pairing starts a newer one.)
 
 Key files are never deleted as routine recovery: setting a device up again
 moves them aside, and `atem unpair` / `atem pair` establish the new trust
