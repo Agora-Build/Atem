@@ -1,8 +1,7 @@
 //! The grant back: `atem-unlock-grant-v2` (e2e-encryption.md "Unlock
-//! custody (#234)", "The grant back: `atem-unlock-grant-v2`" and "The home
-//! Astation's branch"; agreed with Astation, #120 7727695614). The grant
-//! names its signer instead of a `sign_gen`, as the credential statements
-//! do:
+//! custody (#234)", "The grant back: `atem-unlock-grant-v2`"; agreed with
+//! Astation, #120 7727695614). The grant names its signer instead of a
+//! `sign_gen`, as the credential statements do:
 //!
 //! ```text
 //! atem-unlock-grant-v2 = enc(label, account, signer, device_id, storage_kid,
@@ -34,13 +33,12 @@
 //! 2. the signer's class at the host's committed head ([`Judge::list`]):
 //!    absent, `signer_unknown` (the host's list may be behind); an Ed25519
 //!    manager, `signer_not_p256`; removed, demoted or a service,
-//!    `signer_not_custodian`. With no list pinned, the home's branch instead
-//!    ([`Judge::of`] with no list): the home Astation's `astation_sign_pub`
-//!    the host pinned in `cred/state.json`, the Mac's device-list
-//!    `auth_key`. With a list pinned the home is a custodian like any other:
-//!    no [`Judge`] takes the home's branch then;
+//!    `signer_not_custodian`. A host with no list pinned has no judge, so
+//!    it accepts no grant: there is no home Astation's branch (owner
+//!    decision 2026-12-16: no legacy migration; every existing host pairs
+//!    again at the switch-over);
 //! 3. `bad_signature`: not 64 bytes, a high S, or not verifying with the
-//!    signer's `auth_key` (or the home's key);
+//!    signer's `auth_key`;
 //! 4. `mismatch`: another `account` or `device_id` than the host's own, a
 //!    request hash other than the request in flight's, a `storage_kid` other
 //!    than the request's, a `sealed_hash` other than the seal's;
@@ -59,19 +57,14 @@
 //!   `signer_not_manager`; the subject of a `recovery_add` still pending or
 //!   cancelled on the host is `signer_not_custodian` (the list isn't
 //!   behind);
-//! - step 2 (the home's): a pinned home key that isn't P-256 is
-//!   `signer_not_p256`;
 //! - step 1: `account` needs only to be UTF-8 (the design's list names no
 //!   bound; its value is step 4's); the wire is exactly its three fields
 //!   and the grant's two, each standard base64 with canonical padding, each
 //!   at most 1 KiB decoded, checked before decoding;
 //! - step 4 also refuses a request in flight that doesn't read (the one
 //!   reader, [`UnlockRequest::parse`]) or names another account or device
-//!   than the host's, and on the list's branch a list of another account
-//!   than the host's: fail closed;
-//! - the home's branch verifies the home's key, not its `signer`: there
-//!   [`CheckedGrant::signer`] is none, and the grant's `signer` is only the
-//!   home's claim, never a verified device;
+//!   than the host's, and a list of another account than the host's: fail
+//!   closed;
 //! - step 5 (plan ruling O12, posted to Astation on #234 7761400937; agreed
 //!   with Astation, #234 7777373284 item 4): `E` is
 //!   used once, by the open that succeeds. A grant that passes 1 to 4 but
@@ -94,7 +87,7 @@ use crate::domain::{SignLabel, SigningInput};
 use crate::encoding::{Hash32, dec};
 use crate::error::{Error, Result};
 use crate::hpke::{self, Sealed};
-use crate::keys::{Alg, PublicKey, normalize_signature};
+use crate::keys::{PublicKey, normalize_signature};
 use crate::membership::entry::id_ok;
 use crate::membership::{Membership, RECOVERY_SIGNER};
 use crate::provider::{KeyId, KeyProvider};
@@ -348,56 +341,22 @@ impl std::fmt::Display for GrantRefusal {
 
 impl std::error::Error for GrantRefusal {}
 
-/// Who judges a grant's signer (step 2): the host's committed device list
-/// when one is pinned, else the home Astation's branch. Only [`Judge::of`]
-/// gives the home's branch, and only with no list: with a list pinned the
-/// home is a custodian like any other (e2e-encryption.md "The home
-/// Astation's branch"), so a caller can't take the home's branch for a host
-/// that has a list.
+/// Who judges a grant's signer (step 2): the host's committed device list.
+/// A host with no list pinned has no judge and accepts no grant (owner
+/// decision 2026-12-16: no home Astation's branch).
 #[derive(Debug, Clone, Copy)]
-pub struct Judge<'a>(By<'a>);
-
-#[derive(Debug, Clone, Copy)]
-enum By<'a> {
-    List(&'a Membership),
-    Home(&'a PublicKey),
-}
+pub struct Judge<'a>(&'a Membership);
 
 impl<'a> Judge<'a> {
     /// The host's committed device list: a custodian at its head (its last
     /// committed head on a frozen list).
     pub fn list(list: &'a Membership) -> Judge<'a> {
-        Judge(By::List(list))
-    }
-
-    /// The host's judge: its committed `list` when one is pinned (the home's
-    /// key then decides nothing), else the home's branch with the
-    /// `astation_sign_pub` the host pinned for its home (P-256 SEC1, the
-    /// Mac's device-list `auth_key`); none with neither. The host takes the
-    /// home's branch only for its home, the paired Astation, on a link that
-    /// Astation authenticated (plan ruling O26); the core checks the
-    /// signature. A pinned list the host can't read is no reason to pass
-    /// `None`: that fails closed (no judge, no unlock by the home's key),
-    /// never the home's branch.
-    pub fn of(
-        list: Option<&'a Membership>,
-        home_astation_sign_pub: Option<&'a PublicKey>,
-    ) -> Option<Judge<'a>> {
-        match (list, home_astation_sign_pub) {
-            (Some(list), _) => Some(Judge::list(list)),
-            (None, Some(home)) => Some(Judge(By::Home(home))),
-            (None, None) => None,
-        }
-    }
-
-    /// Whether this is the home's branch.
-    pub fn is_home(&self) -> bool {
-        matches!(self.0, By::Home(_))
+        Judge(list)
     }
 }
 
-/// Step 2 on the list's branch: the signer's `auth_key` if it is a
-/// custodian at the list's head.
+/// Step 2: the signer's `auth_key` if it is a custodian at the list's
+/// head.
 fn signer_key(list: &Membership, signer: &str) -> std::result::Result<PublicKey, GrantRefusal> {
     match standing(list, signer) {
         Standing::Custodian => custodian(list, signer).map(|c| c.auth_key).ok_or_else(|| {
@@ -444,18 +403,8 @@ pub fn check_grant(
     // 1.
     let statement = UnlockGrantV2::parse(&grant.statement)?;
     // 2.
-    let key = match judge.0 {
-        By::List(list) => signer_key(list, &statement.signer)?,
-        By::Home(astation_sign_pub) => {
-            if astation_sign_pub.alg() != Alg::P256 {
-                return Err(GrantRefusal::new(
-                    GrantCode::SignerNotP256,
-                    "the home Astation's pinned key isn't P-256",
-                ));
-            }
-            astation_sign_pub.clone()
-        }
-    };
+    let list = judge.0;
+    let key = signer_key(list, &statement.signer)?;
     // 3.
     if grant.signature.len() != 64
         || key
@@ -468,9 +417,7 @@ pub fn check_grant(
         ));
     }
     // 4.
-    if let By::List(list) = judge.0
-        && list.account_id() != account_id
-    {
+    if list.account_id() != account_id {
         return Err(GrantRefusal::mismatch(
             "the list is another account's than the host's",
         ));
@@ -510,7 +457,6 @@ pub fn check_grant(
         encapped_key: grant.encapped_key.clone(),
         ciphertext: grant.ciphertext.clone(),
         info,
-        by_home: judge.is_home(),
     })
 }
 
@@ -523,7 +469,6 @@ pub struct CheckedGrant {
     encapped_key: Vec<u8>,
     ciphertext: Vec<u8>,
     info: Vec<u8>,
-    by_home: bool,
 }
 
 impl CheckedGrant {
@@ -532,17 +477,10 @@ impl CheckedGrant {
     }
 
     /// Who granted it, verified: the custodian whose standing at the host's
-    /// committed head the check found. None on the home's branch, which
-    /// verifies the home's pinned key, not its `signer`: the grant's
-    /// `signer` there ([`grant`](Self::grant)) is only the home's claim,
-    /// never to be recorded as a verified device.
-    pub fn signer(&self) -> Option<&str> {
-        (!self.by_home).then_some(self.grant.signer.as_str())
-    }
-
-    /// Whether the home's branch accepted it.
-    pub fn by_home(&self) -> bool {
-        self.by_home
+    /// committed head the check found, and whose `auth_key` the signature
+    /// verified under.
+    pub fn signer(&self) -> &str {
+        &self.grant.signer
     }
 
     /// The kid of the key released: the sealed file to open with it.

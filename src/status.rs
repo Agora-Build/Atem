@@ -100,11 +100,6 @@ pub struct StatusReport {
     pub local_agents: Line,
     /// The runtime's r9 device list, when it has one (`Device list:`).
     pub device_list: Option<Line>,
-    /// This device's home Astation (`Home Astation:`, e2e-encryption.md
-    /// "Unlock custody (#234)", "The cutover"): whether it is the paired
-    /// Astation and its standing at the committed head, the check before
-    /// the custody upgrade. Only while a home is recorded.
-    pub home: Option<Line>,
     /// The runtime's delegated clock (`Clock:`, host-work-v1 §11.6): while
     /// it holds deadlines back, while its record is damaged, and for a day
     /// after a repair or a lowering.
@@ -508,7 +503,6 @@ pub fn gather_full(
         relay,
         local_agents,
         device_list,
-        home: home_line(src, paired.as_ref()),
         clock,
         feeds,
         delegated,
@@ -649,181 +643,6 @@ pub fn device_list_line(look: &Look, hhmm: impl Fn(u64) -> String) -> Option<Lin
         ));
     }
     Some(Line::new(text))
-}
-
-/// What a home with an Ed25519 key means after the custody upgrade (the
-/// host accepts `atem-unlock-grant-v2` by the signer's standing at its
-/// committed head): no later list changes a member's key.
-const HOME_REFUSED: &str = "its v2 grant would be refused; this host would need the reset";
-/// The same for a standing a later list can change (a home added, given
-/// `manage` again, or added again under another id): the host's committed
-/// list may be behind (the design's `signer_unknown`: "the host's list may
-/// be behind; it catches up through a device that connects or its own
-/// fetch"). A device of the account that connects to this host carries the
-/// newer list; a host opted in to delegated tasks also fetches it from its
-/// Station. Only a list that caught up makes the reset the answer.
-const HOME_MAYBE_BEHIND: &str = "its v2 grant would be refused, unless this host's list is behind: let it catch up (Atem's runtime running, a managing device connected to this host), then check again; only if this still says so would this host need the reset";
-/// What a custodian home that isn't the paired Astation adds: the home
-/// releases the key it holds today (its first v2 grant, "the home
-/// Astation's branch") only to an `unlockRequest` on the paired
-/// Astation's link (plan ruling O26); later unlocks reach every custodian
-/// through the hints. With a list pinned this is Atem's reading, for
-/// Astation's confirmation: the design doesn't say whether a home answers
-/// a hint's `unlock_get` with the key it holds today.
-const HOME_UNPAIRED: &str = ", the first time only as the paired Astation";
-/// The same with no device list pinned, where every unlock goes through
-/// the home's branch until the first one pins a list.
-const HOME_UNPAIRED_NO_LIST: &str = ", but the home answers it only as the paired Astation";
-
-/// `Home Astation:` (e2e-encryption.md "Unlock custody (#234)", "The
-/// cutover": "Before the upgrade, `atem status` names the host's home
-/// Astation and whether it is a custodian at the host's committed head. A
-/// home that isn't a P-256 custodian there would have its v2 grant
-/// refused, and the host would need the reset"): the home as recorded
-/// (`TrustStore::recorded_home`), whether it is `paired`, the Astation
-/// this profile is paired with (bound: an unfinished pairing is none),
-/// and its standing at the committed head (`membership.json`, read as
-/// `committed_list` reads it). The home's member is the one whose
-/// `auth_key` has the bytes of the home's pinned `astation_sign_pub`
-/// ("the Mac's device-list `auth_key`"), judged by
-/// `atem_client::custody::standing`. With no list pinned, the unlock after
-/// the upgrade goes through the home's branch, then pins one, unless the
-/// host can't pin one: it froze on a list before, or its `atem_id` is
-/// outside the device list's id rule (a non-ASCII host name,
-/// designs/atem-identity.md; `atem_id` is frozen, so a reset keeps it).
-/// That id check runs only with no list: a pinned list holds this host's
-/// `add_host`, whose id passed the rule, and a host with a recorded home
-/// has a stored `atem_id` (pairing connects first). `None` without a
-/// home. Read only.
-fn home_line(src: &Sources, paired: Option<&Pairing>) -> Option<Line> {
-    use atem_client::custody::Standing;
-    let trust = match TrustStore::load_from(&src.paths.cred.trust) {
-        Ok(trust) => trust,
-        Err(error) => return Some(Line::new(format!("unknown ({error:#})"))),
-    };
-    let home = trust.recorded_home()?;
-    let paired = paired
-        .map(|pairing| pairing.astation_id.as_str())
-        .filter(|id| bound(src, id));
-    let is_paired = paired == Some(home);
-    let relation = match paired {
-        Some(_) if is_paired => "the paired Astation".to_string(),
-        Some(id) => format!("not the paired Astation, {id}"),
-        None => "no Astation paired".to_string(),
-    };
-    let unpaired = |suffix| if is_paired { "" } else { suffix };
-    let line = |seq: Option<u64>, standing: &str| {
-        let at = seq.map(|seq| format!("; at seq {seq}")).unwrap_or_default();
-        Some(Line::new(format!("{home} ({relation}{at}): {standing}")))
-    };
-    if trust
-        .revoked()
-        .is_some_and(|revoked| revoked.astation_id == home)
-    {
-        return line(None, "revoked this device, so its keys can't be unlocked");
-    }
-    let Some(pinned) = trust.verified(home) else {
-        return line(
-            None,
-            "no longer verifies this device, so its keys can't be unlocked",
-        );
-    };
-    if !has_device_list(src) {
-        let atem_id = src.config.atem_id.as_deref();
-        if let Some(id) = atem_id.filter(|id| !atem_client::membership::entry::id_ok(id)) {
-            return line(
-                None,
-                &format!(
-                    "no device list pinned, and this host's id {id} is outside the device list's id rule (1–128 bytes of [A-Za-z0-9._:-]), so under that rule it can't pin a list or join custody; setting the host up again keeps the same id. How to support such a host is an open question for the owner (#234)"
-                ),
-            );
-        }
-        if frozen_genesis_present(src) {
-            return line(
-                None,
-                "no device list pinned, and this host froze on a device list before, so the unlock after the upgrade can't pin one here (atem pair verify says what to do)",
-            );
-        }
-        return line(
-            None,
-            &format!(
-                "no device list pinned: the unlock after the upgrade pins one{}",
-                unpaired(HOME_UNPAIRED_NO_LIST)
-            ),
-        );
-    }
-    let list = match crate::session_protocol::membership::committed_list(&src.paths.pairing) {
-        Ok(list) => list,
-        Err(refused) if refused.state == "not_pinned" => {
-            return line(
-                None,
-                "unknown (device-list files without the list; re-pair this host: atem unpair, then atem pair)",
-            );
-        }
-        Err(refused) => return line(None, &format!("unknown ({})", refused.text)),
-    };
-    use base64::Engine as _;
-    let Ok(key) = base64::engine::general_purpose::STANDARD.decode(&pinned.astation_sign_pub)
-    else {
-        return line(None, "unknown (its pinned signing key doesn't read)");
-    };
-    let behind = |what: &str| format!("{what}: {HOME_MAYBE_BEHIND}");
-    let standing = match home_standing(&list, &key) {
-        Standing::Custodian => {
-            format!(
-                "a custodian: it can unlock this host after the custody upgrade{}",
-                unpaired(HOME_UNPAIRED)
-            )
-        }
-        Standing::NotP256 => format!("a manager with an Ed25519 key: {HOME_REFUSED}"),
-        Standing::NotManager => behind("not a manager"),
-        Standing::Service => behind("a service, not a manager"),
-        Standing::Pending => {
-            "a recovery still pending, not yet a custodian: its v2 grant would be refused until it takes effect, which Atem's runtime records; check again then".into()
-        }
-        Standing::Cancelled => behind("a cancelled recovery, never a member"),
-        Standing::Removed => behind("removed"),
-        Standing::Absent => behind("not in the list"),
-    };
-    line(Some(list.head().seq), &standing)
-}
-
-/// The standing at `list`'s head of the member whose `auth_key` has the
-/// bytes `key` (from its `genesis`, `add` or `recovery_add`, whatever
-/// happened since; keys are compared as bytes, so a key of another
-/// algorithm matches nothing). Ids are never reused and no entry changes a
-/// member's key, but two ids may carry the same key: the best standing
-/// counts. [`Standing::Absent`] when no member has it.
-fn home_standing(
-    list: &atem_client::membership::Membership,
-    key: &[u8],
-) -> atem_client::custody::Standing {
-    use atem_client::custody::{Standing, standing};
-    use atem_client::membership::entry::Action;
-    let rank = |s: &Standing| match s {
-        Standing::Custodian => 0,
-        Standing::NotP256 => 1,
-        Standing::NotManager => 2,
-        Standing::Service => 3,
-        Standing::Pending => 4,
-        Standing::Removed => 5,
-        Standing::Cancelled => 6,
-        Standing::Absent => 7,
-    };
-    list.entries()
-        .iter()
-        .filter_map(|entry| match &entry.action {
-            Action::Genesis { member, .. }
-            | Action::Add { member }
-            | Action::RecoveryAdd { member }
-                if member.auth_key.as_bytes() == key =>
-            {
-                Some(standing(list, &member.device_id))
-            }
-            _ => None,
-        })
-        .min_by_key(rank)
-        .unwrap_or(Standing::Absent)
 }
 
 /// The status from `src`, asking an already running cred agent when
@@ -1015,9 +834,6 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.device_list {
         out.push_str(&format!("{:<16}{}\n", "Device list:", line.value));
     }
-    if let Some(line) = &report.home {
-        out.push_str(&format!("{:<16}{}\n", "Home Astation:", line.value));
-    }
     if let Some(line) = &report.custody {
         out.push_str(&format!("{:<16}{}\n", "Custody:", line.value));
     }
@@ -1117,11 +933,6 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     const ASTATION: &str = "astation-1";
-    /// The `Home Astation:` line of a profile verified with `ASTATION`, paired
-    /// with it, with no device list pinned.
-    const NO_LIST_HOME: &str = "Home Astation:  astation-1 (the paired Astation): no device list pinned: the unlock after the upgrade pins one";
-    /// What a standing a later list can change adds (`HOME_MAYBE_BEHIND`).
-    const BEHIND: &str = "its v2 grant would be refused, unless this host's list is behind: let it catch up (Atem's runtime running, a managing device connected to this host), then check again; only if this still says so would this host need the reset";
 
     /// A running cred agent that answers `Status` as told.
     struct StubAgent {
@@ -1269,7 +1080,6 @@ pub(crate) mod tests {
             relay: Line::new("r"),
             local_agents: Line::new("l"),
             device_list: Some(line),
-            home: None,
             clock: None,
             feeds: None,
             delegated: None,
@@ -1428,7 +1238,6 @@ pub(crate) mod tests {
             relay: Line::new("connected locally"),
             local_agents: Line::new("2 running (claude ready, codex ready)"),
             device_list: None,
-            home: None,
             clock: None,
             feeds: None,
             delegated: None,
@@ -1575,8 +1384,8 @@ pub(crate) mod tests {
 
     /// Unlock custody's line (the custody plan's row 9), when the runtime
     /// reports one (custody runs there): `Custody:`, custody pending until
-    /// the first rotation completes (Astation's item 7), after the home's
-    /// line and before the clock's. None without it, and none without a
+    /// the first rotation completes (Astation's item 7), after the device
+    /// list's line and before the clock's. None without it, and none without a
     /// runtime (the gate is the runtime's).
     #[test]
     fn the_custody_line_shows_what_the_runtime_reports() {
@@ -2041,7 +1850,18 @@ pub(crate) mod tests {
     /// A device list pinned for this host (`membership.json`, the host
     /// channel key and the applied head), as a verification leaves it.
     pub(crate) fn pin_list(dir: &Path) {
-        pin_log(dir, &home_log());
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::membership::{HostPin, MembershipHost};
+        let mut log = TestLog::genesis("acct-s", &secret("s astation"));
+        log.add_host("host-s", 1, &secret("s host"));
+        let journal = crate::runtime::state_dir(dir).join("journal");
+        crate::session_protocol::membership::store::private_dir(&journal).unwrap();
+        let pin = HostPin {
+            host_id: "host-s".into(),
+            host_trust_gen: 1,
+        };
+        let pairing = ProfilePaths::in_dir(dir).pairing;
+        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("s host")).unwrap();
     }
 
     #[test]
@@ -2272,7 +2092,7 @@ pub(crate) mod tests {
         let text = render(&report);
         assert!(
             text.ends_with(&format!(
-                "Local agents:   no runtime running\n{NO_LIST_HOME}\n{}\n",
+                "Local agents:   no runtime running\n{}\n",
                 crate::memory::cred_agent::RESET
             )),
             "{text}"
@@ -2308,7 +2128,7 @@ pub(crate) mod tests {
         let text = render(&shown);
         assert!(
             text.ends_with(&format!(
-                "Local agents:   no runtime running\n{NO_LIST_HOME}\n{PIN_LIST_HINT}\n"
+                "Local agents:   no runtime running\n{PIN_LIST_HINT}\n"
             )),
             "{text}"
         );
@@ -2409,392 +2229,6 @@ pub(crate) mod tests {
                 .notes
                 .is_empty()
         );
-    }
-
-    // ── The home Astation before the custody upgrade ──
-
-    use crate::session_protocol::membership::r9log::{MAC, TestLog};
-
-    /// `cred/state.json` verified with `home`, this device's home Astation,
-    /// pinned with `sign_pub` (its `astation_sign_pub`).
-    fn write_home(dir: &Path, home: &str, sign_pub: &[u8]) {
-        use base64::Engine as _;
-        let pinned = AstationTrust {
-            astation_sign_pub: base64::engine::general_purpose::STANDARD.encode(sign_pub),
-            ..pin("MN3H-A74N-FJE4")
-        };
-        let store = serde_json::json!({
-            "version": 1,
-            "home_astation": home,
-            "astations": {home: pinned},
-        });
-        crate::paths::write_test_file(&CredPaths::in_dir(dir).trust, store.to_string());
-    }
-
-    /// A list whose genesis is the Mac (P-256), with this host's
-    /// `add_host` (`host-s`, generation 1): seq 2.
-    fn home_log() -> TestLog {
-        use crate::session_protocol::membership::r9log::secret;
-        let mut log = TestLog::genesis("acct-s", &secret("s astation"));
-        log.add_host("host-s", 1, &secret("s host"));
-        log
-    }
-
-    /// `log` pinned for this host, as a verification leaves it.
-    fn pin_log(dir: &Path, log: &TestLog) {
-        use crate::session_protocol::membership::r9log::secret;
-        use crate::session_protocol::membership::{HostPin, MembershipHost};
-        let journal = crate::runtime::state_dir(dir).join("journal");
-        crate::session_protocol::membership::store::private_dir(&journal).unwrap();
-        let pin = HostPin {
-            host_id: "host-s".into(),
-            host_trust_gen: 1,
-        };
-        let pairing = ProfilePaths::in_dir(dir).pairing;
-        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("s host")).unwrap();
-    }
-
-    /// `device`'s `auth_key` in `log`, its bytes.
-    fn auth_key(log: &TestLog, device: &str) -> Vec<u8> {
-        log.log
-            .member(device)
-            .unwrap()
-            .member
-            .auth_key
-            .as_bytes()
-            .to_vec()
-    }
-
-    fn home_value(dir: &Path) -> String {
-        report(dir).home.expect("a Home Astation line").value
-    }
-
-    /// e2e-encryption.md "Unlock custody (#234)", "The cutover": before the
-    /// upgrade `atem status` names the host's home Astation, whether it is
-    /// the paired one, and its standing at the committed head. A P-256
-    /// custodian there can unlock the host after the upgrade. The line
-    /// comes after `Device list:`.
-    #[test]
-    fn the_home_line_names_a_p256_custodian_home() {
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        let log = home_log();
-        write_home(dir.path(), ASTATION, &auth_key(&log, MAC));
-        pin_log(dir.path(), &log);
-        let report = report(dir.path());
-        let line = "astation-1 (the paired Astation; at seq 2): a custodian: it can unlock this host after the custody upgrade";
-        assert_eq!(report.home.as_ref().unwrap().value, line);
-        let text = render(&report);
-        let device_list = text.find("\nDevice list:    pinned at seq 2").unwrap();
-        let home = text.find(&format!("\nHome Astation:  {line}\n")).unwrap();
-        assert!(device_list < home, "{text}");
-        // The home need not be the list's genesis: any P-256 manager in
-        // effect is a custodian.
-        let mut log = home_log();
-        log.add_native("dev-phone", &["control", "manage", "view"]);
-        write_home(dir.path(), ASTATION, &auth_key(&log, "dev-phone"));
-        pin_log(dir.path(), &log);
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation; at seq 3): a custodian: it can unlock this host after the custody upgrade"
-        );
-    }
-
-    /// A home pinned with an Ed25519 key that is a manager in the list
-    /// is no custodian: only P-256 managers are. The pinned key is set to
-    /// an Ed25519 one here: every verification today pins a P-256 key
-    /// (`verify_astation`), so a real home's key matches only a P-256
-    /// member, and a home whose device-list key isn't its ceremony key
-    /// shows `not in the list` instead. No later list changes a key: no
-    /// "behind" hint.
-    #[test]
-    fn an_ed25519_home_would_need_the_reset() {
-        use crate::session_protocol::membership::r9log::secret;
-        use atem_client::membership::entry::{Action, Member, MemberKind, Role};
-        use atem_client::{Alg, KeyId, KeyProvider, PublicKey};
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        let mut log = home_log();
-        let desk = ed25519_dalek::SigningKey::from_bytes(&secret("desk auth"))
-            .verifying_key()
-            .to_bytes();
-        log.keys
-            .insert_x25519(KeyId::new("desk enc"), &secret("desk enc"));
-        let enc_key = log.keys.public_key(&KeyId::new("desk enc")).unwrap();
-        log.append(
-            MAC,
-            Action::Add {
-                member: Member {
-                    device_id: "dev-desk".into(),
-                    auth_key: PublicKey::new(Alg::Ed25519, &desk).unwrap(),
-                    kind: MemberKind::Native {
-                        enc_key,
-                        roles: [Role::Control, Role::Manage, Role::View].into(),
-                    },
-                },
-            },
-        );
-        write_home(dir.path(), ASTATION, &desk);
-        pin_log(dir.path(), &log);
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation; at seq 3): a manager with an Ed25519 key: its v2 grant would be refused; this host would need the reset"
-        );
-    }
-
-    /// A home demoted (no `manage`) or removed at the committed head is no
-    /// custodian; nor is one whose key no member has. The committed list
-    /// may be behind: the line says to let it catch up first, and that only
-    /// a list that caught up makes the reset the answer.
-    #[test]
-    fn a_demoted_removed_or_absent_home_would_need_the_reset() {
-        for (case, standing) in [
-            ("demoted", "not a manager"),
-            ("removed", "removed"),
-            ("absent", "not in the list"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            write_paired(dir.path(), ASTATION, later());
-            let mut log = home_log();
-            log.add_native("dev-phone", &["control", "manage", "view"]);
-            let mut home = auth_key(&log, "dev-phone");
-            match case {
-                "demoted" => {
-                    log.set_native_roles("dev-phone", &["control", "view"]);
-                }
-                "removed" => {
-                    log.remove("dev-phone");
-                }
-                _ => {
-                    use crate::session_protocol::membership::r9log::secret;
-                    let elsewhere = TestLog::genesis("acct-x", &secret("elsewhere"));
-                    home = auth_key(&elsewhere, MAC);
-                }
-            }
-            write_home(dir.path(), ASTATION, &home);
-            pin_log(dir.path(), &log);
-            let seq = log.log.head().seq;
-            assert_eq!(
-                home_value(dir.path()),
-                format!("astation-1 (the paired Astation; at seq {seq}): {standing}: {BEHIND}"),
-                "{case}"
-            );
-        }
-    }
-
-    /// The standings no Astation should have, named all the same: a
-    /// service, a `recovery_add` still pending at the committed head (it
-    /// takes effect only once Atem's runtime records it), and a vetoed one.
-    #[test]
-    fn a_service_pending_or_cancelled_home_is_no_custodian() {
-        let expires = (crate::credentials::now_secs() + 86_400) * 1000;
-        let service = format!("a service, not a manager: {BEHIND}");
-        let cancelled = format!("a cancelled recovery, never a member: {BEHIND}");
-        for (case, standing, seq) in [
-            ("service", service.as_str(), 3),
-            (
-                "pending",
-                "a recovery still pending, not yet a custodian: its v2 grant would be refused until it takes effect, which Atem's runtime records; check again then",
-                3,
-            ),
-            ("cancelled", cancelled.as_str(), 4),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            write_paired(dir.path(), ASTATION, later());
-            let mut log = home_log();
-            let device = match case {
-                "service" => {
-                    log.add_service("svc-1", &["host-s"], None, &["view"], expires);
-                    "svc-1"
-                }
-                _ => {
-                    log.recovery_add("dev-new");
-                    "dev-new"
-                }
-            };
-            let key = auth_key(&log, device);
-            if case == "cancelled" {
-                use atem_client::membership::entry::Action;
-                let target = log.entries.last().unwrap().hash();
-                log.append(MAC, Action::RecoveryVeto { target });
-            }
-            write_home(dir.path(), ASTATION, &key);
-            pin_log(dir.path(), &log);
-            assert_eq!(
-                home_value(dir.path()),
-                format!("astation-1 (the paired Astation; at seq {seq}): {standing}"),
-                "{case}"
-            );
-        }
-    }
-
-    /// No device list pinned: the unlock after the upgrade goes through
-    /// the home's branch, then pins one; on a host that froze on a list
-    /// before, that pin is refused.
-    #[test]
-    fn a_home_with_no_device_list_pinned() {
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        write_home(dir.path(), ASTATION, &auth_key(&home_log(), MAC));
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): no device list pinned: the unlock after the upgrade pins one"
-        );
-        let pairing = ProfilePaths::in_dir(dir.path()).pairing;
-        std::fs::write(
-            &pairing.frozen_genesis,
-            format!(r#"{{"genesis":["{}"]}}"#, "ab".repeat(32)),
-        )
-        .unwrap();
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): no device list pinned, and this host froze on a device list before, so the unlock after the upgrade can't pin one here (atem pair verify says what to do)"
-        );
-    }
-
-    /// The home's first unlock after the upgrade goes on the paired
-    /// Astation's link (the home's branch): a home that isn't the paired
-    /// Astation is named so.
-    #[test]
-    fn a_home_that_isnt_the_paired_astation_is_named_so() {
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), "astation-2", later());
-        let log = home_log();
-        write_home(dir.path(), ASTATION, &auth_key(&log, MAC));
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (not the paired Astation, astation-2): no device list pinned: the unlock after the upgrade pins one, but the home answers it only as the paired Astation"
-        );
-        pin_log(dir.path(), &log);
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (not the paired Astation, astation-2; at seq 2): a custodian: it can unlock this host after the custody upgrade, the first time only as the paired Astation"
-        );
-        // Not a custodian: nothing more to say.
-        let mut log = home_log();
-        log.add_native("dev-phone", &["view"]);
-        write_home(dir.path(), ASTATION, &auth_key(&log, "dev-phone"));
-        pin_log(dir.path(), &log);
-        assert_eq!(
-            home_value(dir.path()),
-            format!(
-                "astation-1 (not the paired Astation, astation-2; at seq 3): not a manager: {BEHIND}"
-            )
-        );
-        // No pairing at all (an unfinished one is none).
-        let dir = tempfile::tempdir().unwrap();
-        crate::pairing::tests::set_session(dir.path(), ASTATION, "s", "t");
-        write_home(dir.path(), ASTATION, &auth_key(&home_log(), MAC));
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (no Astation paired): no device list pinned: the unlock after the upgrade pins one, but the home answers it only as the paired Astation"
-        );
-    }
-
-    /// plan-fixes, rows 6 and 10: a host whose `atem_id` is outside the
-    /// device list's id rule (a non-ASCII host name, atem-identity.md)
-    /// can't pin a list or join custody under that rule, and a reset keeps
-    /// the same id (`atem_id` is frozen in config.toml). Said as a fact,
-    /// with no way out offered: how to support such a host is the owner's
-    /// open question (#234).
-    #[test]
-    fn a_non_ascii_atem_id_can_never_pin_a_list() {
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        write_home(dir.path(), ASTATION, &auth_key(&home_log(), MAC));
-        let config = ProfilePaths::in_dir(dir.path()).config;
-        crate::paths::write_test_file(&config, "atem_id = \"私のパソコン端末-e29b-550e8400\"\n");
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): no device list pinned, and this host's id 私のパソコン端末-e29b-550e8400 is outside the device list's id rule (1–128 bytes of [A-Za-z0-9._:-]), so under that rule it can't pin a list or join custody; setting the host up again keeps the same id. How to support such a host is an open question for the owner (#234)"
-        );
-        // An id inside the rule (an older id with no separator too).
-        crate::paths::write_test_file(&config, "atem_id = \"Geniedc1649f-956631ec\"\n");
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): no device list pinned: the unlock after the upgrade pins one"
-        );
-    }
-
-    /// No home recorded (unverified): no line. A list that can't judge (held,
-    /// frozen, damaged, or files without the list) leaves the standing
-    /// unknown, saying why; a home that revoked this device, or no longer
-    /// verifies it, unlocks nothing. Read only.
-    #[test]
-    fn the_home_line_needs_a_home_and_a_list_that_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        assert_eq!(report(dir.path()).home, None);
-        write_trust(dir.path(), None, None);
-        assert_eq!(report(dir.path()).home, None);
-        assert!(!render(&report(dir.path())).contains("Home Astation"));
-
-        let log = home_log();
-        write_home(dir.path(), ASTATION, &auth_key(&log, MAC));
-        pin_log(dir.path(), &log);
-        let pairing = ProfilePaths::in_dir(dir.path()).pairing;
-        std::fs::write(&pairing.fault, b"{}").unwrap();
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): unknown (the device list is held (a device-list write fault is recorded); a managing device reconciles it when it connects)"
-        );
-        std::fs::remove_file(&pairing.fault).unwrap();
-        std::fs::write(&pairing.freeze, b"{}").unwrap();
-        let value = home_value(dir.path());
-        assert!(
-            value.starts_with(
-                "astation-1 (the paired Astation): unknown (the device list is frozen"
-            ),
-            "{value}"
-        );
-        std::fs::remove_file(&pairing.freeze).unwrap();
-        std::fs::remove_file(&pairing.membership).unwrap();
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): unknown (device-list files without the list; re-pair this host: atem unpair, then atem pair)"
-        );
-        crate::paths::write_test_file(&pairing.membership, b"{not json");
-        let value = home_value(dir.path());
-        assert!(
-            value.starts_with(
-                "astation-1 (the paired Astation): unknown (the device list failed to open ("
-            ),
-            "{value}"
-        );
-
-        // A pinned key that doesn't read.
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        write_trust(dir.path(), Some(ASTATION), None);
-        pin_log(dir.path(), &log);
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): unknown (its pinned signing key doesn't read)"
-        );
-
-        // Revoked by the home; a home no longer verified.
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        write_trust(dir.path(), Some(ASTATION), Some(ASTATION));
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): revoked this device, so its keys can't be unlocked"
-        );
-        let state = serde_json::json!({"version": 1, "home_astation": ASTATION});
-        crate::paths::write_test_file(&CredPaths::in_dir(dir.path()).trust, state.to_string());
-        assert_eq!(
-            home_value(dir.path()),
-            "astation-1 (the paired Astation): no longer verifies this device, so its keys can't be unlocked"
-        );
-
-        // Read only.
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
-        write_home(dir.path(), ASTATION, &auth_key(&log, MAC));
-        pin_log(dir.path(), &log);
-        let before = snapshot(dir.path());
-        assert!(text(&Sources::in_dir(dir.path())).contains("Home Astation:  astation-1 ("));
-        assert_eq!(snapshot(dir.path()), before);
     }
 
     /// Every file under `dir` with its contents (to prove nothing changed).

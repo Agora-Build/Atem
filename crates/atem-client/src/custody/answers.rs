@@ -37,13 +37,15 @@
 //!   after `cred/state.json` came back from a backup, or a
 //!   `custody_conflict` naming another kid of its own at this epoch.
 //! - **Alarm** ([`AnswerAction::Alarm`]; runtime.log, `atem status`; the
-//!   remedy is `atem pair verify --again`): a verified copy it never wrote
-//!   (its `host_channel_key` leaked); a copy naming a kid it holds with any
-//!   other `key_check` (a forgery, such as the current kid at epoch 2^53−1
-//!   with a garbage key), logged or not: a copy the log holds (its
-//!   generation, epoch, kid and `sealed_hash`) re-signed under another
-//!   `key_check` is the host's own sealed part under a key check that opens
-//!   nothing; a next epoch beyond 2^53−1.
+//!   remedy: let running work finish, then `atem unpair`, then `atem pair`,
+//!   whose new generation orders above any epoch a forger wrote; owner
+//!   decision 2026-12-16, `atem pair verify --again` dropped): a verified
+//!   copy it never wrote (its `host_channel_key` leaked); a copy naming a
+//!   kid it holds with any other `key_check` (a forgery, such as the current
+//!   kid at epoch 2^53−1 with a garbage key), logged or not: a copy the log
+//!   holds (its generation, epoch, kid and `sealed_hash`) re-signed under
+//!   another `key_check` is the host's own sealed part under a key check
+//!   that opens nothing; a next epoch beyond 2^53−1.
 //!
 //! **What no honest Station answers** moves nothing (**Atem's readings, for
 //! Astation's agreement**; host-side, no wire change):
@@ -244,7 +246,8 @@ impl PutRef {
     }
 }
 
-/// Why the host raises the alarm: each needs `atem pair verify --again`.
+/// Why the host raises the alarm: each needs the host paired again (let
+/// running work finish, then `atem unpair`, then `atem pair`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alarm {
     /// A verified copy the host never wrote: its `host_channel_key` leaked.
@@ -270,12 +273,14 @@ impl Alarm {
     pub const fn why(self) -> &'static str {
         match self {
             Alarm::NeverWritten => {
-                "a copy the host never wrote, under its own key: atem pair verify --again"
+                "a copy the host never wrote, under its own key: let running work finish, then atem unpair, then atem pair"
             }
             Alarm::ForgedKeyCheck => {
-                "forgery: a copy naming a kid the host holds, with another key_check: atem pair verify --again"
+                "forgery: a copy naming a kid the host holds, with another key_check: let running work finish, then atem unpair, then atem pair"
             }
-            Alarm::EpochOverflow => "the next epoch would pass 2^53-1: atem pair verify --again",
+            Alarm::EpochOverflow => {
+                "the next epoch would pass 2^53-1: let running work finish, then atem unpair, then atem pair"
+            }
         }
     }
 }
@@ -306,8 +311,8 @@ pub enum AnswerAction {
     Done,
     /// Start the rotation again at this epoch.
     NextEpoch(u64),
-    /// Raise the alarm (runtime.log, `atem status`); the host needs `atem
-    /// pair verify --again`.
+    /// Raise the alarm (runtime.log, `atem status`); the host needs pairing
+    /// again (`atem unpair`, then `atem pair`).
     Alarm(Alarm),
     /// Nothing moves: put again later.
     Retry(Retry),

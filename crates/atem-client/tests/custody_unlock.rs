@@ -1,8 +1,8 @@
 //! `designs/protocol/fixtures/custody/custody-v1.json`'s unlock parts (row 3
 //! of the custody build; e2e-encryption.md "Unlock custody (#234)": "Unlock
 //! requests: the carrier", "A custodian's checks of an unlock request", "The
-//! home Astation's branch", "The grant back: `atem-unlock-grant-v2`", "Old
-//! disk images: the time bound"), reproduced by `atem_client::custody::unlock`:
+//! grant back: `atem-unlock-grant-v2`", "Old disk images: the time bound"),
+//! reproduced by `atem_client::custody::unlock`:
 //!
 //! - `requests`: each `atem-unlock-request-v1` read strictly and written back
 //!   byte for byte, its unlock-auth signature (Ed25519, deterministic) and its
@@ -20,8 +20,7 @@
 //!   seal's `info`, the seal from `ikm_e` to `E` and `sealed_hash`; the two
 //!   real custodians' grants by the core's own builder;
 //! - `grant_checks`: the host's check of each (steps 1 to 4 at its committed
-//!   head, or the home's branch with its pinned `astation_sign_pub`), then
-//!   step 5's open with `E`, to the storage key;
+//!   head), then step 5's open with `E`, to the storage key;
 //! - `unlock_runs`: which answers end an unlock (a grant, the owner's denial
 //!   or expiry) and which are recorded.
 //!
@@ -46,7 +45,6 @@ use atem_client::custody::{
 use atem_client::domain::{SignLabel, SigningInput};
 use atem_client::encoding::{Hash32, enc, hex};
 use atem_client::hpke;
-use atem_client::keys::Alg;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange};
 use atem_client::{KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 use serde_json::{Value, json};
@@ -703,8 +701,8 @@ fn the_request_window_and_w_at_their_bounds() {
 }
 
 /// Plan ruling O5's consequence: a request signed by an unlock-auth key no
-/// copy names (`--again`'s staged key before the new generation's first
-/// rotation, or a reset's) is `bad_request`.
+/// copy names (a new generation's key before its first rotation, or a
+/// reset's) is `bad_request`.
 #[test]
 fn a_request_signed_by_a_key_no_copy_names_is_a_bad_request() {
     let rig = Rig::load();
@@ -1032,24 +1030,17 @@ fn accept(
         .map(|key| *key)
 }
 
-/// Every grant check: at the host's committed head, or with no list the
-/// home's branch, then the open with `E`.
+/// Every grant check: at the host's committed head, then the open with `E`.
 #[test]
 fn every_grant_check_gives_its_outcome() {
     let rig = Rig::load();
     let cases = rig.cases("grant_checks");
-    assert_eq!(cases.len(), 18);
+    assert_eq!(cases.len(), 16);
     for case in cases {
         let name = s(&case["name"]);
         let (request, _) = rig.signed(s(&case["request"]));
         let wire = wire_of(&rig, s(&case["grant"]));
-        let home;
-        let judge = if case["host_head"].is_null() {
-            home = PublicKey::new(Alg::P256, &unhex(s(&case["home_astation_sign_pub"]))).unwrap();
-            Judge::of(None, Some(&home)).unwrap()
-        } else {
-            Judge::list(rig.list(&case["host_head"]))
-        };
+        let judge = Judge::list(rig.list(&case["host_head"]));
         let got = accept(&rig, &wire, &request, judge);
         let expect = &case["expect"];
         assert_eq!(
@@ -1133,40 +1124,6 @@ fn a_grant_check_reports_the_earlier_of_every_adjacent_pair() {
         Err(GrantCode::Mismatch)
     );
     assert_eq!(code(&make(&|_| {}, &mac), at(7)), Ok(()));
-    // The home's branch: 1 before 2, 2 (a home key that isn't P-256) before
-    // 3, 3 before 4.
-    let home = rig.book.public("dev-mac/auth");
-    let desk = rig.book.public("dev-desk/auth");
-    fn home_judge(key: &PublicKey) -> Judge<'_> {
-        Judge::of(None, Some(key)).unwrap()
-    }
-    assert_eq!(code(&eight, home_judge(&home)), Err(GrantCode::Malformed));
-    assert_eq!(
-        code(&make(&|_| {}, &evil), home_judge(&desk)),
-        Err(GrantCode::SignerNotP256)
-    );
-    assert_eq!(
-        code(
-            &make(&|g| g.account = "acct-test-2".into(), &evil),
-            home_judge(&home)
-        ),
-        Err(GrantCode::BadSignature)
-    );
-    assert_eq!(
-        code(
-            &make(&|g| g.account = "acct-test-2".into(), &mac),
-            home_judge(&home)
-        ),
-        Err(GrantCode::Mismatch)
-    );
-    // With no list the signer isn't judged: the home's key decides.
-    assert_eq!(
-        code(
-            &make(&|g| g.signer = "dev-newphone".into(), &mac),
-            home_judge(&home)
-        ),
-        Ok(())
-    );
 }
 
 /// A signer the list holds but never as a member (a host, current or
@@ -1333,7 +1290,7 @@ fn a_grant_that_doesnt_open_leaves_e_for_the_next() {
         *checked.finish_open(Some(&EPOCH_2_KEY)).unwrap(),
         EPOCH_2_KEY
     );
-    assert_eq!(checked.signer(), Some("dev-mac"));
+    assert_eq!(checked.signer(), "dev-mac");
     assert_eq!(checked.storage_kid(), "5c6d7e8f");
 }
 
@@ -1382,18 +1339,6 @@ fn a_custodians_grant_is_what_the_host_accepts() {
     .unwrap();
     assert_eq!(
         accept(&rig, &wire, &statement, Judge::list(list)).unwrap(),
-        EPOCH_2_KEY
-    );
-    // And through the home's branch, when dev-mac is the home.
-    let home = rig.book.public("dev-mac/auth");
-    assert_eq!(
-        accept(
-            &rig,
-            &wire,
-            &statement,
-            Judge::of(None, Some(&home)).unwrap()
-        )
-        .unwrap(),
         EPOCH_2_KEY
     );
     // The wire reads back.
@@ -1917,80 +1862,6 @@ fn the_builder_checks_the_host_and_the_clock_again() {
         .is_ok()
     );
     assert_eq!(counting.signs.get(), 1);
-}
-
-/// M3: with a list pinned the home is a custodian like any other: the
-/// home's key decides nothing, and the home's branch is only for a host
-/// with no list. On that branch the grant's `signer` is the home's own
-/// claim, never a verified device.
-#[test]
-fn the_homes_branch_is_only_for_a_host_with_no_list() {
-    let rig = Rig::load();
-    let (r2, _) = rig.signed("for-epoch-2");
-    let by_mac = wire_of(&rig, "by-dev-mac");
-    let mac = unhex32(s(&rig.v["inputs"]["keys"]["dev-mac"]["auth_secret"]));
-    let home = rig.book.public("dev-mac/auth");
-    assert!(Judge::of(None, None).is_none());
-    assert!(Judge::of(None, Some(&home)).unwrap().is_home());
-    assert!(
-        !Judge::of(Some(&rig.lists[&7]), Some(&home))
-            .unwrap()
-            .is_home()
-    );
-    assert!(!Judge::list(&rig.lists[&7]).is_home());
-    // A grant the home signed naming a signer the list doesn't hold.
-    let statement = UnlockGrantV2 {
-        signer: "dev-newphone".into(),
-        ..UnlockGrantV2::parse(&by_mac.statement).unwrap()
-    }
-    .encode();
-    let wire = GrantWire {
-        signature: p256_sign(&mac, &statement),
-        statement,
-        ..by_mac.clone()
-    };
-    let with_list = Judge::of(Some(&rig.lists[&7]), Some(&home)).unwrap();
-    assert_eq!(
-        check_grant(&wire, &r2, with_list, ACCOUNT, HOST)
-            .unwrap_err()
-            .code,
-        GrantCode::SignerUnknown
-    );
-    let checked = check_grant(
-        &wire,
-        &r2,
-        Judge::of(None, Some(&home)).unwrap(),
-        ACCOUNT,
-        HOST,
-    )
-    .unwrap();
-    assert_eq!(checked.signer(), None);
-    assert_eq!(checked.grant().signer, "dev-newphone");
-    // A home demoted at 8 (dev-phone): with the list, its grant is refused.
-    let phone = rig.book.public("dev-phone/auth");
-    let by_phone = wire_of(&rig, "by-dev-phone");
-    assert_eq!(
-        check_grant(
-            &by_phone,
-            &r2,
-            Judge::of(Some(&rig.lists[&8]), Some(&phone)).unwrap(),
-            ACCOUNT,
-            HOST
-        )
-        .unwrap_err()
-        .code,
-        GrantCode::SignerNotCustodian
-    );
-    assert!(
-        check_grant(
-            &by_phone,
-            &r2,
-            Judge::of(None, Some(&phone)).unwrap(),
-            ACCOUNT,
-            HOST
-        )
-        .is_ok()
-    );
 }
 
 /// M7: a request whose `e_pub` is a low-order point (no seal can be made

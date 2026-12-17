@@ -55,10 +55,10 @@
 //! ([`crate::custody::check_bridge`]); none when it has neither. The core
 //! takes no body on trust: step 3 checks again what a read now would (the
 //! copy's account and genesis are the list's, its host is current at the
-//! list's head, at the copy's generation), so a host removed, or verified
-//! again (`--again`: a new generation), since the read, or another
-//! account's copy, is `no_custody`; and the grant's builder checks it again
-//! at the list it signs at.
+//! list's head, at the copy's generation), so a host removed, or paired
+//! again (a new generation), since the read, or another account's copy, is
+//! `no_custody`; and the grant's builder checks it again at the list it
+//! signs at.
 //!
 //! **At signing** ([`super::UnlockGrantRequest::new`]) the custodian's
 //! standing, the held copy's (step 3's check) and steps 6 and 7 are checked

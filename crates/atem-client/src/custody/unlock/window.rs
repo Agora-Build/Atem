@@ -211,21 +211,6 @@ pub fn release_alarm(log: &[Released], newer: &CustodyBody) -> Option<ReleaseAla
         })
 }
 
-/// The date `atem status` names when a host unlocked through its home
-/// Astation's branch hasn't pinned its list yet: "run `atem pair verify`
-/// before `<date>`" (e2e-encryption.md "The home Astation's branch"; plan
-/// ruling O14). The home drops the legacy key W after its first v2 release,
-/// `legacy_release_at` (recorded at the host's first v2 grant from its
-/// home); the date shown is a day early, so the UTC day of
-/// `legacy_release_at` + W − 24 hours.
-pub fn legacy_pin_by(legacy_release_at: u64) -> String {
-    utc_date(
-        legacy_release_at
-            .saturating_add(W_MS)
-            .saturating_sub(KEEP_ALIVE_MS),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,18 +266,5 @@ mod tests {
         ] {
             assert_eq!(Released::from_json(&bad), None, "{bad}");
         }
-    }
-
-    /// O14: the home drops a legacy key W after its first v2 release; the
-    /// date is shown a day early.
-    #[test]
-    fn the_legacy_pin_date_is_a_day_early() {
-        // 2026-10-29 00:00 UTC.
-        let release = 1_793_232_000_000;
-        assert_eq!(utc_date(release), "2026-10-29");
-        assert_eq!(utc_date(release + W_MS), "2026-11-05");
-        assert_eq!(legacy_pin_by(release), "2026-11-04");
-        assert_eq!(legacy_pin_by(release + DAY_MS - 1), "2026-11-04");
-        assert_eq!(legacy_pin_by(u64::MAX), utc_date(u64::MAX - DAY_MS));
     }
 }

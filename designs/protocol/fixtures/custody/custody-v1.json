@@ -420,7 +420,7 @@
     },
     {
       "label": "C9",
-      "note": "host-a verified again (`atem pair verify --again`): a newer add_host, generation 2",
+      "note": "host-a paired again (atem unpair, then atem pair): a newer add_host, generation 2",
       "entry": {
         "body": {
           "account_id": "acct-test-1",
@@ -695,7 +695,7 @@
   "objects": [
     {
       "name": "e1-dev-mac",
-      "note": "epoch 1, the first custody rotation after #234 (from the key the home Astation held, prev 0a1b2c3d), to dev-mac at head 6",
+      "note": "epoch 1, the first custody rotation (prev 0a1b2c3d, an earlier sealed file's kid), to dev-mac at head 6",
       "object": {
         "body": {
           "type": "atem-custody",
@@ -895,7 +895,7 @@
     },
     {
       "name": "g2e1-dev-mac",
-      "note": "generation 2 (`atem pair verify --again` at head 9: a new host_channel_key and a new unlock-auth key, the device keys kept): epochs start again at 1, prev the kid of epoch 3",
+      "note": "generation 2 (host-a paired again at head 9: a new host_channel_key and, here, a new unlock-auth key): epochs start again at 1, prev the kid of epoch 3",
       "object": {
         "body": {
           "type": "atem-custody",
@@ -3976,7 +3976,7 @@
       },
       "expect": {
         "action": "alarm",
-        "why": "a copy the host never wrote, under its own key: atem pair verify --again"
+        "why": "a copy the host never wrote, under its own key: let running work finish, then atem unpair, then atem pair"
       }
     },
     {
@@ -4107,7 +4107,7 @@
       },
       "expect": {
         "action": "alarm",
-        "why": "forgery: a copy naming a kid the host holds, with another key_check: atem pair verify --again"
+        "why": "forgery: a copy naming a kid the host holds, with another key_check: let running work finish, then atem unpair, then atem pair"
       }
     },
     {
@@ -4152,7 +4152,7 @@
       },
       "expect": {
         "action": "alarm",
-        "why": "the next epoch would pass 2^53-1: atem pair verify --again"
+        "why": "the next epoch would pass 2^53-1: let running work finish, then atem unpair, then atem pair"
       }
     },
     {
@@ -5349,29 +5349,6 @@
       "expect": {
         "outcome": "malformed"
       }
-    },
-    {
-      "name": "home-branch",
-      "host_head": null,
-      "request": "for-epoch-2",
-      "grant": "by-dev-mac",
-      "expect": {
-        "outcome": "accepted",
-        "storage_key": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2"
-      },
-      "note": "I4: a host with no device list pinned checks the home Astation's grant with its pinned astation_sign_pub (dev-mac's auth_key)",
-      "home_astation_sign_pub": "0468feca590458f6fa22130bfbfdd415d641acac2f7450e5cfe41a980bb0cf6c483a35d7da6c80c2db82c5f1aef23996493cfeb401bd0a454d482891859fb4d1b1"
-    },
-    {
-      "name": "home-branch-forged",
-      "host_head": null,
-      "request": "for-epoch-2",
-      "grant": "forged",
-      "expect": {
-        "outcome": "bad_signature"
-      },
-      "note": "I4: a host with no device list pinned checks the home Astation's grant with its pinned astation_sign_pub (dev-mac's auth_key)",
-      "home_astation_sign_pub": "0468feca590458f6fa22130bfbfdd415d641acac2f7450e5cfe41a980bb0cf6c483a35d7da6c80c2db82c5f1aef23996493cfeb401bd0a454d482891859fb4d1b1"
     }
   ]
 }

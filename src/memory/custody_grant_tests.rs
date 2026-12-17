@@ -258,8 +258,10 @@ fn e_is_kept_until_a_grants_key_opens_the_file() {
 /// The custody vectors' `grant_checks` through the agent, with the vectors'
 /// `E` (32 × aa) in flight for their request and host-a's sealed file under
 /// epoch 2's kid: each outcome is the core's, and an accepted grant unlocks
-/// with the vectors' key. The home's branch is gone (owner decision
-/// 2026-12-16): with no list pinned, nothing unlocks (`list_unavailable`).
+/// with the vectors' key. Every case is judged at a committed head: the
+/// home's branch and its cases are gone (owner decision 2026-12-16; no list
+/// pinned is `list_unavailable`,
+/// `grants_are_judged_at_the_committed_head_and_need_one`).
 #[test]
 fn the_vectors_grant_checks_through_the_agent() {
     let v = vectors();
@@ -274,14 +276,11 @@ fn the_vectors_grant_checks_through_the_agent() {
     let parsed = atem_client::custody::unlock::UnlockRequest::parse(&statement).unwrap();
     let grants = v["grants"].as_array().unwrap();
     let cases = v["grant_checks"].as_array().unwrap();
-    assert_eq!(cases.len(), 18);
+    assert_eq!(cases.len(), 16);
     for case in cases {
         let name = s(&case["name"]);
-        let head = case["host_head"].as_u64().unwrap_or(7);
+        let head = case["host_head"].as_u64().unwrap();
         let mut host = Host::new("host-a", head);
-        if case["host_head"].is_null() {
-            std::fs::remove_file(&host.pairing.membership).unwrap();
-        }
         file(
             &host,
             &host.cred.device_keys_sealed,
@@ -301,10 +300,7 @@ fn the_vectors_grant_checks_through_the_agent() {
         let result = host
             .agent
             .custody_unlock_finish(&base64(&statement), &grant);
-        let expected = match s(&case["expect"]["outcome"]) {
-            _ if case["host_head"].is_null() => "list_unavailable",
-            outcome => outcome,
-        };
+        let expected = s(&case["expect"]["outcome"]);
         if expected == "accepted" {
             let done = result.unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(done.storage_kid, parsed.storage_kid, "{name}");

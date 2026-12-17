@@ -13,8 +13,9 @@
 //! - [`grant`]: `atem-unlock-grant-v2` ([`UnlockGrantV2`]), its wire
 //!   ([`GrantWire`]), the custodian's builder ([`UnlockGrantRequest`],
 //!   [`sign_unlock_grant`]) and the host's acceptance, steps 1 to 4 at its
-//!   committed head or the home's branch ([`check_grant`], [`Judge`]), then
-//!   step 5 on what the open with `E` gave ([`CheckedGrant::finish_open`]);
+//!   committed head ([`check_grant`], [`Judge`]), then step 5 on what the
+//!   open with `E` gave ([`CheckedGrant::finish_open`]); a host with no list
+//!   pinned accepts no grant;
 //! - [`window`]: old disk images' time bound: W ([`W_MS`]), the stale-key
 //!   confirmation's facts ([`StaleKey`]), the release log and its alarm
 //!   ([`Released`], [`release_alarm`]), UTC dates;
@@ -44,5 +45,5 @@ pub use request::{
 pub use run::{Answer, Ended, Recorded, Step, UNLOCK_TTL_MS, UnlockRun};
 pub use window::{
     DAY_MS, KEEP_ALIVE_MS, RELEASE_MARGIN_MS, ReleaseAlarm, Released, StaleKey, W_MS,
-    legacy_pin_by, release_alarm, utc_date,
+    release_alarm, utc_date,
 };
