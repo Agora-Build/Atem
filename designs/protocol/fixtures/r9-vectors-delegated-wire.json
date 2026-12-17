@@ -4129,7 +4129,7 @@
           "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
           "client_kind": "native",
           "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
-          "display_name": "pua",
+          "display_name": "pua",
           "features": [
             "chat.history_end",
             "chat.history",

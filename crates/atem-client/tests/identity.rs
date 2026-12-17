@@ -375,3 +375,27 @@ fn display_names_read_as_the_vectors_say() {
             .any(|c| c.get("display_name").is_some() && c["wire"] == false)
     );
 }
+
+/// No shared vector file holds U+E000: the Swift conformance suite uses it
+/// as its stand-in for U+FEFF (NSString drops a leading byte order mark)
+/// and refuses a file that holds it, so a case that needs a private-use
+/// character takes another one (U+E001). Caught here, not only on macOS.
+#[test]
+fn no_vector_file_holds_the_swift_stand_in() {
+    fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|e| e == "json") {
+                let bytes = std::fs::read(&path).unwrap();
+                if bytes.windows(3).any(|w| w == [0xEE, 0x80, 0x80]) {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&support::fixtures_dir(), &mut found);
+    assert!(found.is_empty(), "U+E000 in {found:?}");
+}

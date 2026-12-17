@@ -9113,7 +9113,7 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
             "welcome_display_name_no_line_separator",
             json!("a\u{2028}b"),
         ),
-        ("welcome_display_name_no_private_use", json!("pua\u{e000}")),
+        ("welcome_display_name_no_private_use", json!("pua\u{e001}")),
         (
             "welcome_display_name_no_trailing_zwj",
             json!("Genie\u{200d}"),
