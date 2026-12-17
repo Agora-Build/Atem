@@ -21,7 +21,10 @@
 //!   write-log entries and the rotation are written to `cred/state.json`
 //!   (after the floor, `cred/custody_floor`) before
 //!   `device_keys.sealed.next` (O1); the copies (bodies without `sig`,
-//!   their sealed parts) come back to be signed.
+//!   their sealed parts) come back to be signed. With `supersede` (the
+//!   runtime's driver, for a rotation that can't complete: plan row 9's
+//!   R53 ruling) a running rotation of this generation is abandoned first,
+//!   as one of an older generation always is.
 //! - `custody_seal_for{device_id}`: the running rotation's copy for one
 //!   custodian at the committed head now: the one already sealed (the same
 //!   bytes), or a fresh one for a custodian that joined, logged first.
@@ -40,7 +43,9 @@
 //!   (and only once `.next` carries the rotation's key), then rolled
 //!   forward (at the agent's next start too).
 //! - `custody_status`: the state, read only (resent on a dropped
-//!   connection).
+//!   connection), with `unlock_owed`: an unlock in this agent process since
+//!   its last complete rotation (set by the agent at every unlock, cleared
+//!   at a completion and a lock; the runtime owes a rotation exactly then).
 //!
 //! **Who holds which file's key.** The state records the custodians each
 //! custody file's key was sealed for: the current file's (`last_complete`)
@@ -956,6 +961,11 @@ pub struct Status {
     pub lost_at: Option<u64>,
     /// A plain `device_keys` file is on disk (deleted at the first completion).
     pub plain_keys: bool,
+    /// An unlock since the last complete rotation, in this agent process
+    /// (the agent's `handle` fills it in): the runtime's driver owes a
+    /// rotation exactly while it is set (plan row 9's review, R48).
+    #[serde(default)]
+    pub unlock_owed: bool,
     /// Custody pending (Astation's answer on #234, 7777373284 item 7):
     /// this host's current key is no custody rotation's yet, or the plain
     /// `device_keys` is still on disk, so a copy of this disk opens without
@@ -1296,6 +1306,7 @@ pub fn begin(
     v1_pending: bool,
     created_at: u64,
     reason: Reason,
+    supersede: bool,
 ) -> Result<Copies> {
     gate()?;
     let keys = locked(keys)?;
@@ -1328,14 +1339,15 @@ pub fn begin(
         ));
     }
     if let Some(running) = live.as_ref() {
-        if running.base.host_trust_gen == generation {
+        if running.base.host_trust_gen == generation && !supersede {
             return Err(Coded::error(
                 ROTATION_RUNNING,
                 format!("custody epoch {} is running", running.base.epoch),
             ));
         }
-        // Its generation is no longer this host's: abandoned (its .next is
-        // kept below, as any unfinished rotation's).
+        // Its generation is no longer this host's, or the runtime asked to
+        // supersede it (one that can't complete: plan row 9's R53 ruling):
+        // abandoned (its .next is kept below, as any unfinished rotation's).
         *live = None;
     }
     if v1_pending {
@@ -2199,6 +2211,7 @@ pub fn status(paths: &CredPaths, keys: Option<Keys<'_>>, live: Option<&Live>) ->
         lost_at: state.lost_at,
         plain_keys,
         pending,
+        unlock_owed: false,
     })
 }
 

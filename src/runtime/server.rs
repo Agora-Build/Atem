@@ -29,6 +29,10 @@ use tokio::sync::{Notify, mpsc};
 pub const BACKLOG_LIMIT: usize = 256 * 1024;
 /// Without sessions or clients for this long, the runtime exits.
 pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+/// With unlock custody's rotation running or due, an idle runtime stays at
+/// least this long (row 9's review, M1/M2): bounded, so a rotation that
+/// can't go on (its Station unreachable) never keeps it up for good.
+pub const CUSTODY_IDLE_HOLD: Duration = Duration::from_secs(30 * 60);
 const TICK: Duration = Duration::from_millis(16);
 /// Messages one client may queue before its reader waits.
 const CLIENT_QUEUE: usize = 8;
@@ -907,7 +911,19 @@ impl Server {
             return false;
         }
         let since = *self.idle_since.get_or_insert_with(Instant::now);
-        since.elapsed() >= self.options.idle
+        // Unlock custody with a rotation running or due (row 9's review,
+        // M1/M2): held for a bounded time, so the first rotation after
+        // `atem pair` or a keep-alive isn't cut short by the idle exit.
+        let limit = if self
+            .bridge
+            .as_ref()
+            .is_some_and(HostBridge::custody_holds_runtime)
+        {
+            self.options.idle.max(CUSTODY_IDLE_HOLD)
+        } else {
+            self.options.idle
+        };
+        since.elapsed() >= limit
     }
 
     fn insert_session(&mut self, session: BrokerSession) {

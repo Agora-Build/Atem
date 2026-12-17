@@ -45,7 +45,15 @@
 //!   hands it in, so the agent's own reading of the list gates every put
 //!   and retry (a custodian that left gets none). Only a put the link
 //!   didn't take ([`CustodyPuts::unsent`]) goes again as it is: it was never
-//!   sent.
+//!   sent. On a list that isn't reconciled the driver takes back the copies
+//!   not sent ([`CustodyPuts::unsend`]: ruling O3).
+//! - **The Station's repeated `heads`.** A slot whose put went unanswered
+//!   waits for the link's next `heads`, and a retry after a
+//!   `not_a_custodian` for a fresh one: both rely on the Station sending
+//!   `heads` after the route proof and every 30 s, on the relay and through
+//!   Astation's proxy (Astation's item 5, #234 7777373284). A Station that
+//!   stops repeating them stalls these retries; check a change there
+//!   against this.
 use crate::runtime::delegated::station::StationLink;
 use crate::runtime::delegated::sync::{RETIRED_KEPT, SYNC_TIMEOUT_MS};
 use atem_client::control::{CustodyPut, CustodyPutResult, RelayError};
@@ -347,6 +355,16 @@ impl CustodyPuts {
         self.wanted.remove(slot);
         self.retire_slot(slot);
         self.lapsed.remove(slot);
+    }
+
+    /// The driver's: the committed list isn't reconciled (ruling O3; row
+    /// 9's review, M6): copies handed in and not sent are taken back, their
+    /// slots lapsed (sealed again once it is); live puts stay.
+    pub fn unsend(&mut self) {
+        let unsent: Vec<Slot> = std::mem::take(&mut self.wanted).into_keys().collect();
+        for slot in unsent {
+            self.lapse(&slot);
+        }
     }
 
     /// The driver's: a rotation abandoned (or ended): every copy dropped,

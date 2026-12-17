@@ -1006,6 +1006,13 @@ impl HostBridge {
                 lock: profile
                     .map(|p| p.paths.cred.agent_lock.clone())
                     .unwrap_or_default(),
+                plain: profile
+                    .map(|p| p.paths.cred.device_keys.clone())
+                    .unwrap_or_default(),
+                origin: dir
+                    .parent()
+                    .unwrap_or(dir)
+                    .join(crate::runtime::custody::ORIGIN_FILE),
             });
         #[cfg(test)]
         let custody_agent: Arc<dyn crate::runtime::custody::jobs::AgentSource> =

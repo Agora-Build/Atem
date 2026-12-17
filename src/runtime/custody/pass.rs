@@ -96,6 +96,11 @@ impl HostBridge {
                         });
                     }
                 }
+                Out::Unsend => {
+                    if let Some(station) = self.station.as_mut() {
+                        station.custody.unsend();
+                    }
+                }
                 Out::Abandon => {
                     if let Some(station) = self.station.as_mut() {
                         station.custody.abandon();
@@ -191,6 +196,9 @@ impl HostBridge {
             link: LinkFacts {
                 ready: station.is_some_and(|s| s.custody.ready()),
                 at_station_head,
+                origin: station
+                    .and_then(|s| s.link())
+                    .and_then(|l| l.origin.clone()),
             },
         }
     }
@@ -204,6 +212,16 @@ impl HostBridge {
             return;
         };
         let Ok(object) = put.object() else {
+            // Never for the host's own bytes; were it ever, the copy is put
+            // again at the next trigger rather than awaited for good (row
+            // 9's review, M8).
+            let facts = self.custody.facts.clone();
+            let outs = self.custody.driver.on_put_failed(
+                &slot.device_id,
+                "its put didn't read back",
+                &facts,
+            );
+            self.custody_apply(outs, &facts);
             return;
         };
         let rotation = &object.body().rotation;
@@ -217,6 +235,13 @@ impl HostBridge {
                 .stored()
                 .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()),
         });
+    }
+
+    /// Whether custody has a rotation running or due that the runtime's
+    /// idle exit would cut short (row 9's review, M1/M2): the server then
+    /// holds the exit, for a bounded time.
+    pub fn custody_holds_runtime(&self) -> bool {
+        self.custody_runs() && self.custody.driver.wants_runtime(&self.custody.facts)
     }
 
     /// `atem status`'s `Custody:` line, while custody runs.

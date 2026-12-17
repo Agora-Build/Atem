@@ -23,6 +23,12 @@ pub mod driver;
 pub mod jobs;
 pub mod puts;
 
+/// The Station origin the last complete rotation's copies went to, in the
+/// runtime's state dir (`<config>/runtime/custody_station`): the driver's
+/// one hint, for the `station` trigger (row 9's review: a new Station holds
+/// no copy). Lost, it costs at most the keep-alive's day.
+pub const ORIGIN_FILE: &str = "custody_station";
+
 use driver::{Done, Driver, Facts, Job};
 use jobs::{AgentSource, Jobs};
 use std::sync::Arc;

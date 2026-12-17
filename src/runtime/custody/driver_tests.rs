@@ -45,6 +45,7 @@ fn facts(mono: u64, head: u64, custodians: &[&str]) -> Facts {
         link: LinkFacts {
             ready: true,
             at_station_head: true,
+            origin: None,
         },
     }
 }
@@ -72,6 +73,7 @@ fn status(head: u64, custodians: &[&str], last: Option<HeldFile>) -> Box<Status>
         log_lost: false,
         lost_at: None,
         plain_keys: false,
+        unlock_owed: false,
     })
 }
 
@@ -113,10 +115,19 @@ fn live(mut st: Box<Status>, epoch: u64, kid: &str, sealed: &[&str], done: &[&st
 
 /// A full look's reply: unlocked (pid 7), with `status`.
 fn seen(status: Box<Status>) -> Done {
-    Done::Look(Seen::Status {
+    look_of(Seen::Status {
         unlocked: true,
         pid: Some(7),
         custody: Some(Ok(status)),
+    })
+}
+
+/// A look's reply: `seen`, no plain file, no recorded origin.
+fn look_of(seen: Seen) -> Done {
+    Done::Look(Look {
+        seen,
+        plain_keys: false,
+        origin: None,
     })
 }
 
@@ -245,17 +256,22 @@ fn the_first_rotation_seals_puts_reads_and_completes() {
         LinkFacts {
             ready: false,
             at_station_head: true,
+            origin: None,
         },
         LinkFacts {
             ready: true,
             at_station_head: false,
+            origin: None,
         },
     ] {
         let mut g = f.clone();
         g.link = link;
         assert_eq!(job(&d.step(&g, &Slots::default())), None);
     }
-    let Some(Job::Begin { created_at, reason }) = job(&d.step(&f, &Slots::default())) else {
+    let Some(Job::Begin {
+        created_at, reason, ..
+    }) = job(&d.step(&f, &Slots::default()))
+    else {
         panic!("no begin");
     };
     assert_eq!((created_at, reason.clone()), (D0, Reason::Pairing));
@@ -309,7 +325,10 @@ fn the_first_rotation_seals_puts_reads_and_completes() {
     assert!(outs.contains(&Out::Crash("crash_before_custody_complete")));
     assert_eq!(
         job(&d.step(&f, &Slots::default())),
-        Some(Job::Complete { excused: vec![] })
+        Some(Job::Complete {
+            excused: vec![],
+            origin: None
+        })
     );
     let outs = d.on_done(
         Done::Complete(Ok(Completed {
@@ -345,7 +364,7 @@ fn the_first_rotation_seals_puts_reads_and_completes() {
     assert_eq!(job(&d.step(&f, &Slots::default())), None);
     assert_eq!(
         d.status_line(&f),
-        "held by 2 custodians (epoch 1, generation 1)"
+        "sealed for 2 custodians (epoch 1, generation 1)"
     );
 }
 
@@ -357,17 +376,11 @@ fn the_first_rotation_seals_puts_reads_and_completes() {
 #[test]
 fn a_rotation_is_due_at_the_keep_alive_a_custodian_change_and_an_add_host() {
     let f = facts(0, 5, &[MAC]);
+    // Unlocked, no unlock owed (a runtime's start): nothing within the day.
     let mut d = looked(status(5, &[MAC], Some(held(3, KID, D0, &[MAC]))), &f);
-    // The first look found it unlocked: an unlock's rotation is owed.
-    let Some(Job::Begin { reason, .. }) = job(&d.step(&f, &Slots::default())) else {
-        panic!("the unlock's rotation");
-    };
-    assert_eq!(reason, Reason::Unlock);
-    d.on_done(Done::Begin(Err(refused("next_in_the_way"))), &f);
+    assert_eq!(job(&d.step(&f, &Slots::default())), None);
     let quiet = |g: &Facts| {
         let mut d = Driver::new();
-        d.seen_unlocked = Some(true);
-        d.seen_pid = Some(7);
         d.step(g, &Slots::default());
         d
     };
@@ -411,7 +424,6 @@ fn a_rotation_is_due_at_the_keep_alive_a_custodian_change_and_an_add_host() {
     ];
     for (what, g, st, want) in cases {
         let mut d = quiet(&g);
-        // The look (the same process, unlocked again: no unlock).
         d.on_done(seen(st), &g);
         let got = match job(&d.step(&g, &Slots::default())) {
             Some(Job::Begin { reason, .. }) => Some(reason),
@@ -422,54 +434,54 @@ fn a_rotation_is_due_at_the_keep_alive_a_custodian_change_and_an_add_host() {
     }
 }
 
-/// An unlock begins a rotation: the agent seen unlocked after locked or
-/// absent, or a new agent process unlocked (a lock and an unlock between
-/// two looks); the same process seen unlocked again doesn't.
+/// Row 9's review (R48): an unlock owes a rotation exactly while the agent
+/// says so (`custody_status.unlock_owed`, set at every unlock, cleared at a
+/// completion): the agent seen unlocked at a runtime's first look, or again
+/// after a failed look, owes none by itself; a new agent process is read
+/// fully at once.
 #[test]
-fn an_unlock_is_seen_by_the_agents_state_or_a_new_process() {
+fn an_unlock_owes_a_rotation_while_the_agent_says_so() {
     let f = facts(0, 5, &[MAC]);
     let fresh = status(5, &[MAC], Some(held(3, KID, D0, &[MAC])));
-    let mut d = looked(fresh.clone(), &f);
-    d.owed = None;
-    let look = |d: &mut Driver, unlocked: bool, pid: Option<u32>| {
-        d.on_done(
-            Done::Look(Seen::Status {
-                unlocked,
-                pid,
-                custody: Some(Ok(fresh.clone())),
-            }),
-            &f,
-        );
-        d.owed.clone()
+    let mut owed = fresh.clone();
+    owed.unlock_owed = true;
+    let begins = |d: &mut Driver| {
+        matches!(
+            job(&d.step(&f, &Slots::default())),
+            Some(Job::Begin {
+                reason: Reason::Unlock,
+                ..
+            })
+        )
     };
-    assert_eq!(look(&mut d, true, Some(7)), None, "the same process");
-    assert_eq!(
-        look(&mut d, true, Some(8)),
-        Some(Reason::Unlock),
-        "a new one"
+    let mut d = looked(fresh.clone(), &f);
+    assert!(
+        !begins(&mut d),
+        "a runtime's start while unlocked owes none"
     );
-    d.owed = None;
-    assert_eq!(look(&mut d, false, Some(8)), None, "locked");
-    assert_eq!(
-        look(&mut d, true, Some(8)),
-        Some(Reason::Unlock),
-        "unlocked"
+    let mut d = looked(owed.clone(), &f);
+    assert!(begins(&mut d), "owed");
+    // A failed look, then unlocked again: still the agent's word.
+    let mut d = looked(fresh.clone(), &f);
+    d.on_done(look_of(Seen::Failed("timed out".into())), &f);
+    d.on_done(seen(fresh.clone()), &f);
+    assert!(!begins(&mut d));
+    // A new agent process, seen by a status look alone: read fully at once.
+    let mut d = looked(fresh.clone(), &f);
+    d.on_done(
+        look_of(Seen::Status {
+            unlocked: true,
+            pid: Some(8),
+            custody: None,
+        }),
+        &f,
     );
-    d.owed = None;
-    d.on_done(Done::Look(Seen::Absent), &f);
     assert_eq!(
-        d.status_line(&f),
-        "the cred agent isn't running (locked): rotations wait for `atem cred unlock`"
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::Look { full: true })
     );
-    assert_eq!(
-        look(&mut d, true, None),
-        Some(Reason::Unlock),
-        "after absent"
-    );
-    // A look that failed between two unlocked ones is no unlock.
-    d.owed = None;
-    d.on_done(Done::Look(Seen::Failed("timed out".into())), &f);
-    assert_eq!(look(&mut d, true, None), None);
+    d.on_done(seen(owed), &f);
+    assert!(begins(&mut d));
 }
 
 /// Ruling O19: a put the Station refused (or whose answer moved nothing) is
@@ -576,7 +588,8 @@ fn not_a_custodian_after_a_fresh_fetch_is_excused() {
     assert_eq!(
         job(&d.step(&later, &Slots::default())),
         Some(Job::Complete {
-            excused: vec![PHONE.into()]
+            excused: vec![PHONE.into()],
+            origin: None
         })
     );
 }
@@ -770,7 +783,7 @@ fn a_rotation_waits_for_what_it_needs() {
     let mut d = Driver::new();
     d.step(&f, &Slots::default());
     d.on_done(
-        Done::Look(Seen::Status {
+        look_of(Seen::Status {
             unlocked: false,
             pid: Some(7),
             custody: Some(Ok(locked)),
@@ -851,10 +864,10 @@ fn an_agent_without_custody_is_told_to_lock_and_unlock() {
     let f = facts(0, 5, &[MAC]);
     let mut d = Driver::new();
     d.step(&f, &Slots::default());
-    let outs = d.on_done(Done::Look(Seen::NoCustody), &f);
+    let outs = d.on_done(look_of(Seen::NoCustody), &f);
     assert_eq!(lines(&outs), [NO_CUSTODY_AGENT]);
     assert_eq!(d.status_line(&f), NO_CUSTODY_AGENT);
-    let outs = d.on_done(Done::Look(Seen::NoCustody), &f);
+    let outs = d.on_done(look_of(Seen::NoCustody), &f);
     assert!(lines(&outs).is_empty(), "said once");
     // Asked again, as any agent, for when it is replaced.
     assert!(matches!(
@@ -993,4 +1006,508 @@ fn only_an_answer_to_a_live_put_goes_to_the_agent() {
         job(&d.step(&f, &Slots::default())),
         Some(Job::SealFor(vec![PHONE.into()]))
     );
+}
+
+/// `f` with the committed list at generation `generation`.
+fn at_generation(mut f: Facts, generation: u64) -> Facts {
+    f.list.as_mut().unwrap().host_trust_gen = Some(generation);
+    f
+}
+
+/// Row 9's review, I1: after `atem unpair` and `atem pair` while the agent
+/// stayed unlocked mid-rotation, the agent still holds generation 1's live
+/// rotation and the committed list is at generation 2. The driver never
+/// takes it up: the new pairing's first rotation (`pairing`) begins at
+/// once, superseding it (the agent abandons it). A rotation the driver ran
+/// whose seal comes back `host_not_current` or `list_changed` is dropped the
+/// same way, never retried for good.
+#[test]
+fn a_live_rotation_of_another_generation_is_never_taken_up() {
+    let f = at_generation(facts(0, 6, &[MAC]), 2);
+    let mut old = live(status(6, &[MAC], None), 3, KID, &[MAC], &[]);
+    old.rotation.as_mut().unwrap().record.host_trust_gen = 1;
+    old.list.host_trust_gen = Some(2);
+    let mut d = Driver::new();
+    d.step(&f, &Slots::default());
+    let outs = d.on_done(seen(old.clone()), &f);
+    assert!(
+        lines(&outs)[0].contains("custody epoch 3 of generation 1"),
+        "{outs:?}"
+    );
+    assert!(d.dump()["run"].is_null(), "not taken up");
+    assert_eq!(
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::Begin {
+            created_at: D0,
+            reason: Reason::Pairing,
+            supersede: true,
+        })
+    );
+    d.on_done(Done::Begin(Ok(copies(1, KID2, &[MAC]))), &f);
+    assert_eq!(d.dump()["run"]["epoch"], 1);
+    assert!(d.dump()["foreign"].is_null());
+
+    // The review's probe: a rotation the driver took up in generation 1,
+    // the list moving to generation 2 under it.
+    let f1 = facts(0, 5, &[MAC]);
+    let mut d = Driver::new();
+    d.step(&f1, &Slots::default());
+    d.on_done(
+        seen(live(status(5, &[MAC], None), 3, KID, &[MAC], &[])),
+        &f1,
+    );
+    assert_eq!(d.dump()["run"]["epoch"], 3);
+    let f2 = at_generation(facts(1_000, 6, &[MAC]), 2);
+    // The head moved: a full look first; the agent still holds epoch 3.
+    assert_eq!(
+        job(&d.step(&f2, &Slots::default())),
+        Some(Job::Look { full: true })
+    );
+    let mut still = live(status(6, &[MAC], None), 3, KID, &[MAC], &[]);
+    still.list.host_trust_gen = Some(2);
+    d.on_done(seen(still.clone()), &f2);
+    assert!(d.dump()["run"].is_null(), "not this generation's");
+    assert!(matches!(
+        job(&d.step(&f2, &Slots::default())),
+        Some(Job::Begin {
+            supersede: true,
+            ..
+        })
+    ));
+    // The seal's own refusal drops it too.
+    let mut d = Driver::new();
+    d.step(&f1, &Slots::default());
+    d.on_done(
+        seen(live(status(5, &[MAC], None), 3, KID, &[MAC], &[])),
+        &f1,
+    );
+    assert_eq!(
+        job(&d.step(&f1, &Slots::default())),
+        Some(Job::SealFor(vec![MAC.into()]))
+    );
+    let outs = d.on_done(
+        Done::SealFor(vec![(MAC.into(), Err(refused("host_not_current")))]),
+        &f1,
+    );
+    assert!(outs.contains(&Out::Abandon));
+    assert_eq!(
+        job(&d.step(&f1, &Slots::default())),
+        Some(Job::Look { full: true })
+    );
+    d.on_done(
+        seen(live(status(5, &[MAC], None), 3, KID, &[MAC], &[])),
+        &f1,
+    );
+    assert!(d.dump()["run"].is_null(), "refused: not taken up again");
+    assert!(matches!(
+        job(&d.step(&f1, &Slots::default())),
+        Some(Job::Begin {
+            supersede: true,
+            ..
+        })
+    ));
+}
+
+/// Row 9's review, I2: custody pending stays in the line when the agent
+/// doesn't run, doesn't serve custody or didn't answer (the last full
+/// look's `pending`), and whenever the plain `device_keys` file is on disk,
+/// whatever the agent says or whether it was ever asked.
+#[test]
+fn custody_pending_shows_whatever_the_agent() {
+    let f = facts(0, 5, &[MAC]);
+    let mut d = looked(status(5, &[MAC], None), &f);
+    for seen in [
+        Seen::Absent,
+        Seen::NoCustody,
+        Seen::Failed("timed out".into()),
+    ] {
+        d.on_done(look_of(seen.clone()), &f);
+        let line = d.status_line(&f);
+        assert!(line.starts_with(PENDING), "{seen:?}: {line}");
+    }
+    d.on_done(look_of(Seen::Absent), &f);
+    assert_eq!(d.status_line(&f), format!("{PENDING}; {NO_AGENT}"));
+    // Never asked, the plain file seen: pending.
+    let mut d = Driver::new();
+    d.step(&f, &Slots::default());
+    d.on_done(
+        Done::Look(Look {
+            seen: Seen::Absent,
+            plain_keys: true,
+            origin: None,
+        }),
+        &f,
+    );
+    assert_eq!(d.status_line(&f), format!("{PENDING}; {NO_AGENT}"));
+    // The agent says complete, but the plain file is on disk: pending.
+    let mut d = Driver::new();
+    d.step(&f, &Slots::default());
+    d.on_done(
+        Done::Look(Look {
+            seen: Seen::Status {
+                unlocked: true,
+                pid: None,
+                custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
+            },
+            plain_keys: true,
+            origin: None,
+        }),
+        &f,
+    );
+    assert!(d.status_line(&f).starts_with(PENDING));
+}
+
+/// The coordinator's ruling on R53: a rotation that can't complete blocks
+/// no later one. With no custodian newly done for 24 hours of `D` it is
+/// superseded (`keep_alive`, `custody_begin{supersede}`); once the committed
+/// custodians differ from the ones it began for, after 10 minutes with no
+/// custodian newly done (`custodians`). Meanwhile the line says what it
+/// waits for. A superseding begin refused keeps the rotation, asked again
+/// after 10 minutes.
+#[test]
+fn a_rotation_that_cant_complete_is_superseded() {
+    // No progress for 24 hours of `D`.
+    let f = facts(0, 5, &[MAC, PHONE]);
+    let mut d = looked(status(5, &[MAC, PHONE], None), &f);
+    begin(&mut d, &f, 1, KID, &[MAC, PHONE]);
+    d.on_answer(answer(MAC, 1, KID, "stored"));
+    d.on_answer(answer(PHONE, 1, KID, "head_unknown"));
+    let Some(Job::Answer(asked)) = job(&d.step(&f, &Slots::default())) else {
+        panic!("the answers");
+    };
+    let progress = facts(1_000, 5, &[MAC, PHONE]);
+    d.on_done(
+        Done::Answer(vec![
+            (asked[0].clone(), Ok(answered("done", false))),
+            (asked[1].clone(), Ok(answered("retry", false))),
+        ]),
+        &progress,
+    );
+    assert!(
+        d.status_line(&progress)
+            .contains("it waits for dev-phone (why retry)"),
+        "{}",
+        d.status_line(&progress)
+    );
+    // Its retries go on, refused again each time (sealed, put, refused).
+    let mut later = facts(1_000 + KEEP_ALIVE_MS - 1, 5, &[MAC, PHONE]);
+    later.d_ms = Some(D0 + 1_000 + KEEP_ALIVE_MS - 1);
+    let step = |d: &mut Driver, g: &Facts| {
+        let mut asked = job(&d.step(g, &Slots::default()));
+        if let Some(Job::Look { .. }) = asked {
+            d.on_done(
+                seen(live(
+                    status(5, &[MAC, PHONE], None),
+                    1,
+                    KID,
+                    &[MAC, PHONE],
+                    &[MAC],
+                )),
+                g,
+            );
+            asked = job(&d.step(g, &Slots::default()));
+        }
+        asked
+    };
+    assert_eq!(
+        step(&mut d, &later),
+        Some(Job::SealFor(vec![PHONE.into()])),
+        "within the day: retried"
+    );
+    d.on_done(
+        Done::SealFor(vec![(PHONE.into(), Ok(copies(1, KID, &[PHONE])))]),
+        &later,
+    );
+    d.on_answer(answer(PHONE, 1, KID, "head_unknown"));
+    let Some(Job::Answer(asked)) = job(&d.step(&later, &Slots::default())) else {
+        panic!("the answer");
+    };
+    d.on_done(
+        Done::Answer(vec![(asked[0].clone(), Ok(answered("retry", false)))]),
+        &later,
+    );
+    let mut day = later.clone();
+    day.mono_ms += 2;
+    day.d_ms = Some(D0 + 1_000 + KEEP_ALIVE_MS);
+    assert!(
+        d.status_line(&day)
+            .contains("superseded next (no custodian newly done in 24 hours)"),
+        "{}",
+        d.status_line(&day)
+    );
+    assert_eq!(
+        step(&mut d, &day),
+        Some(Job::Begin {
+            created_at: D0 + 1_000 + KEEP_ALIVE_MS,
+            reason: Reason::KeepAlive,
+            supersede: true,
+        })
+    );
+    // Refused: kept, asked again only after 10 minutes.
+    d.on_done(Done::Begin(Err(refused("next_in_the_way"))), &day);
+    assert_eq!(d.dump()["run"]["epoch"], 1);
+    let mut soon = day.clone();
+    soon.mono_ms += 1_000;
+    assert!(!matches!(step(&mut d, &soon), Some(Job::Begin { .. })));
+    let mut retry = day.clone();
+    retry.mono_ms += RETRY_EVERY_MS;
+    let mut asked = step(&mut d, &retry);
+    while matches!(asked, Some(Job::SealFor(_))) {
+        // A retry of the phone in between.
+        d.on_done(
+            Done::SealFor(vec![(PHONE.into(), Ok(copies(1, KID, &[PHONE])))]),
+            &retry,
+        );
+        asked = step(&mut d, &retry);
+    }
+    assert!(
+        matches!(
+            asked,
+            Some(Job::Begin {
+                supersede: true,
+                ..
+            })
+        ),
+        "{asked:?}"
+    );
+    let outs = d.on_done(Done::Begin(Ok(copies(2, KID2, &[MAC, PHONE]))), &retry);
+    assert!(outs.contains(&Out::Abandon), "the old puts retired");
+    assert!(
+        lines(&outs)[0]
+            .starts_with("custody epoch 1 abandoned (no custodian newly done in 24 hours)"),
+        "{outs:?}"
+    );
+    assert_eq!(d.dump()["run"]["epoch"], 2);
+
+    // The committed custodians changed (the pad joined, refused for good):
+    // superseded after 10 minutes with no custodian newly done.
+    let f = facts(0, 5, &[MAC]);
+    let mut d = looked(status(5, &[MAC], None), &f);
+    begin(&mut d, &f, 1, KID, &[MAC]);
+    let g = facts(1_000, 6, &["dev-pad", MAC]);
+    let mut asked = job(&d.step(&g, &Slots::default()));
+    if let Some(Job::Look { .. }) = asked {
+        d.on_done(
+            seen(live(
+                status(6, &["dev-pad", MAC], None),
+                1,
+                KID,
+                &[MAC],
+                &[],
+            )),
+            &g,
+        );
+        asked = job(&d.step(&g, &Slots::default()));
+    }
+    assert_eq!(
+        asked,
+        Some(Job::SealFor(vec!["dev-pad".into()])),
+        "the joiner sealed"
+    );
+    d.on_done(
+        Done::SealFor(vec![("dev-pad".into(), Err(refused("not_verified")))]),
+        &g,
+    );
+    let mut nine = g.clone();
+    nine.mono_ms = 1_000 + RETRY_EVERY_MS - 1;
+    let mut asked = job(&d.step(&nine, &Slots::default()));
+    if let Some(Job::Look { .. }) = asked {
+        d.on_done(
+            seen(live(
+                status(6, &["dev-pad", MAC], None),
+                1,
+                KID,
+                &[MAC],
+                &[],
+            )),
+            &nine,
+        );
+        asked = job(&d.step(&nine, &Slots::default()));
+    }
+    assert!(!matches!(asked, Some(Job::Begin { .. })), "{asked:?}");
+    let mut ten = g.clone();
+    ten.mono_ms = 1_000 + RETRY_EVERY_MS;
+    let mut asked = job(&d.step(&ten, &Slots::default()));
+    while let Some(Job::Look { .. } | Job::SealFor(_)) = &asked {
+        if let Some(Job::SealFor(devices)) = &asked {
+            let sealed = devices
+                .iter()
+                .map(|dev| (dev.clone(), Err(refused("not_verified"))))
+                .collect();
+            d.on_done(Done::SealFor(sealed), &ten);
+        } else {
+            d.on_done(
+                seen(live(
+                    status(6, &["dev-pad", MAC], None),
+                    1,
+                    KID,
+                    &[MAC],
+                    &[],
+                )),
+                &ten,
+            );
+        }
+        asked = job(&d.step(&ten, &Slots::default()));
+    }
+    assert!(
+        matches!(
+            asked,
+            Some(Job::Begin {
+                reason: Reason::Custodians,
+                supersede: true,
+                ..
+            })
+        ),
+        "{asked:?}"
+    );
+}
+
+/// Row 9's review (R48's Station switch): a rotation begins when the link's
+/// Station origin isn't the one the last complete rotation's copies went to
+/// (`station`); none with the same origin or none recorded. The completion
+/// carries the link's origin, recorded once it completes.
+#[test]
+fn a_new_station_origin_begins_a_rotation() {
+    let mut f = facts(0, 5, &[MAC]);
+    f.link.origin = Some("https://station-b.test".into());
+    let file = Some(held(1, KID, D0, &[MAC]));
+    let look = |origin: Option<&str>| {
+        Done::Look(Look {
+            seen: Seen::Status {
+                unlocked: true,
+                pid: None,
+                custody: Some(Ok(status(5, &[MAC], file.clone()))),
+            },
+            plain_keys: false,
+            origin: origin.map(str::to_string),
+        })
+    };
+    for (recorded, want) in [
+        (Some("https://station-b.test"), None),
+        (None, None),
+        (
+            Some("https://station-a.test"),
+            Some(Reason::Other(STATION.into())),
+        ),
+    ] {
+        let mut d = Driver::new();
+        d.step(&f, &Slots::default());
+        d.on_done(look(recorded), &f);
+        let got = match job(&d.step(&f, &Slots::default())) {
+            Some(Job::Begin { reason, .. }) => Some(reason),
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got, want, "{recorded:?}");
+    }
+    // The completion carries the origin, recorded once complete.
+    let mut d = Driver::new();
+    d.step(&f, &Slots::default());
+    d.on_done(look(Some("https://station-a.test")), &f);
+    begin(&mut d, &f, 2, KID2, &[MAC]);
+    d.on_answer(answer(MAC, 2, KID2, "stored"));
+    let Some(Job::Answer(asked)) = job(&d.step(&f, &Slots::default())) else {
+        panic!("the answer");
+    };
+    d.on_done(
+        Done::Answer(vec![(asked[0].clone(), Ok(answered("done", true)))]),
+        &f,
+    );
+    assert_eq!(
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::Complete {
+            excused: vec![],
+            origin: Some("https://station-b.test".into())
+        })
+    );
+    d.on_done(
+        Done::Complete(Ok(Completed {
+            host_trust_gen: 1,
+            epoch: 2,
+            storage_kid: KID2.into(),
+            follow_up: false,
+            left: vec![],
+            excused: vec![],
+            prev_deleted: false,
+            plain_deleted: false,
+        })),
+        &f,
+    );
+    assert_eq!(d.dump()["recorded_origin"], "https://station-b.test");
+}
+
+/// Row 9's review, M5, M6, M7: a custodian the agent called
+/// `not_a_custodian` at the same head is sealed again after 10 minutes;
+/// on a list that stops being reconciled, copies not sent are taken back
+/// (`Unsend`) and none sealed meanwhile is handed in; a re-pair's first
+/// rotation is `pairing` though an older generation's completion is
+/// recorded.
+#[test]
+fn gone_is_retried_unsent_copies_are_taken_back_and_a_repair_is_pairing() {
+    let f = facts(0, 5, &[MAC, PHONE]);
+    let mut d = looked(status(5, &[MAC, PHONE], None), &f);
+    begin(&mut d, &f, 1, KID, &[MAC, PHONE]);
+    d.on_lapsed(&[PHONE.into()]);
+    assert_eq!(
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::SealFor(vec![PHONE.into()]))
+    );
+    d.on_done(
+        Done::SealFor(vec![(PHONE.into(), Err(refused("not_a_custodian")))]),
+        &f,
+    );
+    let mut later = facts(RETRY_EVERY_MS, 5, &[MAC, PHONE]);
+    let mut asked = job(&d.step(&later, &Slots::default()));
+    if let Some(Job::Look { .. }) = asked {
+        d.on_done(
+            seen(live(
+                status(5, &[MAC, PHONE], None),
+                1,
+                KID,
+                &[MAC, PHONE],
+                &[],
+            )),
+            &later,
+        );
+        asked = job(&d.step(&later, &Slots::default()));
+    }
+    assert_eq!(asked, Some(Job::SealFor(vec![PHONE.into()])), "M5");
+    // M6: the list froze while that seal was out.
+    later.list.as_mut().unwrap().unreconciled = Some("frozen".into());
+    let outs = d.on_done(
+        Done::SealFor(vec![(PHONE.into(), Ok(copies(1, KID, &[PHONE])))]),
+        &later,
+    );
+    assert!(puts(&outs).is_empty(), "none handed in on a frozen list");
+    let outs = d.step(&later, &Slots::default());
+    assert!(outs.contains(&Out::Unsend), "{outs:?}");
+    // M7: generation 1 completed, the re-pair's generation 2 pending.
+    let g = at_generation(facts(0, 7, &[MAC]), 2);
+    let mut st = status(7, &[MAC], Some(held(4, KID, D0, &[MAC])));
+    st.pending = true;
+    st.list.host_trust_gen = Some(2);
+    let mut d = looked(st, &g);
+    assert!(matches!(
+        job(&d.step(&g, &Slots::default())),
+        Some(Job::Begin {
+            reason: Reason::Pairing,
+            ..
+        })
+    ));
+}
+
+/// Row 9's review, M1/M2: custody holds the runtime's idle exit (for a
+/// bounded time, the server's) only with the agent unlocked and a rotation
+/// running or due.
+#[test]
+fn custody_holds_an_idle_runtime_only_with_work_to_do() {
+    let f = facts(0, 5, &[MAC]);
+    let d = looked(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))), &f);
+    assert!(!d.wants_runtime(&f), "nothing due");
+    let mut d = looked(status(5, &[MAC], None), &f);
+    assert!(d.wants_runtime(&f), "the first rotation due");
+    begin(&mut d, &f, 1, KID, &[MAC]);
+    assert!(d.wants_runtime(&f), "running");
+    d.on_done(look_of(Seen::Absent), &f);
+    assert!(!d.wants_runtime(&f), "locked: nothing can go on");
 }

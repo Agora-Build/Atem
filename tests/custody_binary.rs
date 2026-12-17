@@ -88,8 +88,8 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
     assert_eq!(rig.kid_of("device_keys.sealed.next"), None);
     // The Mac's copy opens: the key the agent holds now.
     rig.open(MAC);
-    rig.serve_until("atem status: held by the Mac", |rig| {
-        rig.status_custody().as_deref() == Some("held by 1 custodian (epoch 1, generation 1)")
+    rig.serve_until("atem status: sealed for the Mac", |rig| {
+        rig.status_custody().as_deref() == Some("sealed for 1 custodian (epoch 1, generation 1)")
     });
     let lines = rig.custody_lines();
     assert!(
@@ -518,4 +518,192 @@ fn a_frozen_list_writes_no_copies() {
     assert_eq!(rig.custody_status()["list"]["state"], "frozen");
     let line = rig.status_custody().expect("the Custody: line");
     assert!(line.contains("the device list is frozen"), "{line}");
+}
+
+/// Row 9's review, I1: `atem unpair` and `atem pair` while the agent stays
+/// unlocked mid-rotation (the Station stored the generation-1 copy, its
+/// answer lost). The new pairing pins the list at generation 2 (a new
+/// `add_host`, a new `host_channel_key`) with the same device keys, and
+/// leaves a plain `device_keys` file. The driver never takes the agent's
+/// generation-1 rotation up: the new pairing's first rotation (`pairing`)
+/// begins, superseding it, is stored and completes, and the plain file
+/// goes.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_repair_mid_rotation_completes_the_new_pairings_first_rotation() {
+    let mut rig = Rig::start(Setup::custody(Via::Routed));
+    rig.station().lose_custody_results(1);
+    rig.heads();
+    rig.serve_until("generation 1's copy stored, its answer lost", |rig| {
+        rig.outcomes().len() == 1
+    });
+    assert_eq!(rig.custody_status()["rotation"]["live"], true);
+    // The re-pair: generation 2 pinned, a plain file beside the sealed one.
+    let seed2 = support::r9log::secret("custody host, the second pairing");
+    rig.log.add_host(HOST, 2, &seed2);
+    rig.station().set_log(&rig.log);
+    rig.write_plain_keys();
+    let before = rig.link;
+    support::r9::write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed2);
+    rig.link = rig.next_link(before);
+    rig.heads();
+    rig.serve_until("the new pairing's first rotation complete", |rig| {
+        let status = rig.custody_status();
+        status["last_complete"]["host_trust_gen"] == 2 && status["pending"] == false
+    });
+    let copy = rig.slot(MAC).unwrap();
+    assert_eq!(
+        (
+            copy.body().rotation.host_trust_gen,
+            copy.body().rotation.epoch
+        ),
+        (2, 1)
+    );
+    assert!(!rig.plain_keys(), "the plain file goes");
+    let begun = rig.begun();
+    assert!(
+        begun
+            .last()
+            .unwrap()
+            .starts_with("custody epoch 1 (generation 2) begun (pairing)"),
+        "{begun:?}"
+    );
+    assert!(
+        rig.custody_lines()
+            .iter()
+            .any(|l| l
+                .starts_with("custody epoch 1 of generation 1 (the cred agent still holds it)")),
+        "{:?}",
+        rig.custody_lines()
+    );
+}
+
+/// Row 9's review, I2: on a fresh pairing (a plain `device_keys` file on
+/// disk, no custody rotation yet), `atem status` says custody pending
+/// whether the cred agent isn't running or runs locked.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn custody_pending_shows_with_the_agent_stopped_or_locked() {
+    let mut setup = Setup::custody(Via::Routed);
+    setup.agent = false;
+    let mut rig = Rig::start(setup);
+    rig.write_plain_keys();
+    let pending = "pending: no custodian holds this host's storage key yet";
+    rig.serve_until("pending, no agent", |rig| {
+        rig.status_custody().is_some_and(|line| {
+            line.starts_with(pending) && line.contains("the cred agent isn't running")
+        })
+    });
+    // A locked agent (the plain file doesn't open: its start leaves it
+    // locked).
+    rig.start_agent();
+    rig.serve_until("pending, the agent locked", |rig| {
+        rig.status_custody().is_some_and(|line| {
+            line.starts_with(pending) && line.contains("locked: rotations wait")
+        })
+    });
+    assert_eq!(rig.custody_status()["unlocked"], false);
+    rig.stop_agent();
+    rig.serve_until("pending, the agent stopped again", |rig| {
+        rig.status_custody().is_some_and(|line| {
+            line.starts_with(pending) && line.contains("the cred agent isn't running")
+        })
+    });
+    assert_eq!(rig.puts(), 0);
+}
+
+/// Row 9's review, R48: whether an unlock owes a rotation is the agent's
+/// own `unlock_owed` (set at an unlock, cleared at a completion). A runtime
+/// restart while unlocked with none owed starts none; an unlock while the
+/// runtime is down, then its start, rotates exactly once (`unlock`), and a
+/// restart after that rotates no more.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_runtime_restart_rotates_only_when_an_unlock_is_owed() {
+    let mut rig = Rig::start(Setup::custody(Via::Routed));
+    first_rotation(&rig);
+    assert_eq!(rig.custody_status()["unlock_owed"], false);
+    rig.restart_runtime();
+    rig.heads();
+    rig.serve_for(2_000);
+    assert_eq!(rig.begun().len(), 1, "none owed: {:?}", rig.begun());
+    assert_eq!(rig.puts(), 1);
+    // The runtime down; the agent locked and unlocked meanwhile.
+    rig.stop_runtime();
+    let key = rig.open(MAC);
+    let kid = rig.kid_of("device_keys.sealed").unwrap();
+    rig.stop_agent();
+    rig.start_agent();
+    rig.unlock_with(&kid, &key);
+    assert_eq!(rig.custody_status()["unlock_owed"], true);
+    rig.start_runtime();
+    rig.heads();
+    rig.until_complete(2);
+    let begun = rig.begun();
+    assert_eq!(begun.len(), 2, "{begun:?}");
+    assert!(
+        begun[1].starts_with("custody epoch 2 (generation 1) begun (unlock)"),
+        "{begun:?}"
+    );
+    assert_eq!(rig.custody_status()["unlock_owed"], false);
+    rig.restart_runtime();
+    rig.heads();
+    rig.serve_for(2_000);
+    assert_eq!(rig.begun().len(), 2, "owed no more");
+}
+
+/// The coordinator's ruling on R53: a rotation no custodian moves on (its
+/// answers lost, for a day) blocks no later one: after 24 hours of `D`
+/// with no custodian newly done it is superseded (`keep_alive`): the agent
+/// abandons it, the next epoch begins, is stored and completes. Meanwhile
+/// `atem status` says what it waits for.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_rotation_that_cant_complete_is_superseded_after_a_day() {
+    let rig = Rig::start(Setup::custody(Via::Routed));
+    rig.station().lose_custody_results(u64::MAX);
+    rig.heads();
+    rig.serve_until("the copy stored, its answers lost", |rig| {
+        rig.outcomes().len() == 1
+    });
+    // Retired after 35 s, put again at the next heads: lost again.
+    rig.clock.add_mono(PUT_DEADLINE);
+    rig.heads();
+    rig.serve_until("put again", |rig| rig.outcomes().len() == 2);
+    assert!(
+        rig.status_custody()
+            .unwrap()
+            .contains("rotating: epoch 1 (pairing), 0 of 1 custodian done"),
+        "{:?}",
+        rig.status_custody()
+    );
+    rig.station().lose_custody_results(0);
+    rig.a_day_later();
+    rig.heads();
+    rig.until_complete(2);
+    assert!(
+        rig.custody_lines()
+            .iter()
+            .any(|l| l
+                .starts_with("custody epoch 1 abandoned (no custodian newly done in 24 hours)")),
+        "{:?}",
+        rig.custody_lines()
+    );
+    let begun = rig.begun();
+    assert!(
+        begun[1].starts_with("custody epoch 2 (generation 1) begun (keep_alive)"),
+        "{begun:?}"
+    );
 }

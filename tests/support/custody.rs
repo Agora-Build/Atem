@@ -274,12 +274,46 @@ impl Rig {
     /// Kills the runtime (SIGKILL) and starts it again (the cred agent, another
     /// process, goes on), then waits for its new link.
     pub fn restart_runtime(&mut self) {
+        self.stop_runtime();
+        self.start_runtime();
+    }
+
+    /// Kills the runtime (SIGKILL); the cred agent goes on.
+    pub fn stop_runtime(&mut self) {
         if let Some(mut child) = self.runtime.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    /// Starts the runtime (after `stop_runtime`) and waits for its link.
+    pub fn start_runtime(&mut self) {
         self.runtime = Some(self.spawn());
         self.link = self.next_link(self.link);
+    }
+
+    /// Writes a plain `device_keys` file (a fresh pairing's, before its
+    /// first custody rotation): its content isn't read by custody.
+    pub fn write_plain_keys(&self) {
+        private(
+            &super::profile::CredPaths::in_dir(&self.sandbox.config()).device_keys,
+            "{}",
+        );
+    }
+
+    /// Whether the plain `device_keys` file is on disk.
+    pub fn plain_keys(&self) -> bool {
+        super::profile::CredPaths::in_dir(&self.sandbox.config())
+            .device_keys
+            .exists()
+    }
+
+    /// The rotations begun so far, by runtime.log (`(epoch, reason)` text).
+    pub fn begun(&self) -> Vec<String> {
+        self.custody_lines()
+            .into_iter()
+            .filter(|l| l.contains(") begun ("))
+            .collect()
     }
 
     /// The runtime's next link after `after` (a connection number): the

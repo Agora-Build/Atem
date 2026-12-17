@@ -1,23 +1,27 @@
 //! Unlock custody's rotation driver (e2e-encryption.md "Unlock custody
 //! (#234)": "The host's head", "Order", "The host's reading of the
 //! answers", "The host's lifecycle", "Old disk images: the time bound";
-//! the custody plan's row 9, rulings O1, O2, O7, O18, O19, O24, O25 and
-//! the plan's fixes). Pure: the bridge's pass ([`super::pass`]) hands it
-//! what the host knows now ([`Facts`]), the cred agent's replies
-//! ([`Done`], from jobs run off the pass: [`super::jobs`]) and the
-//! Station's answers; it says what to do ([`Out`]): the next agent
+//! the custody plan's row 9, rulings O1, O2, O7, O18, O19, O24, O25, the
+//! plan's fixes and row 9's review). Pure: the bridge's pass
+//! ([`super::pass`]) hands it what the host knows now ([`Facts`]), the cred
+//! agent's replies ([`Done`], from jobs run off the pass: [`super::jobs`])
+//! and the Station's answers; it says what to do ([`Out`]): the next agent
 //! request, the copies to sign and put, the slots to drop, a rotation's
 //! puts to abandon, runtime.log lines; and it gives `atem status`'s
 //! `Custody:` line ([`Driver::status_line`]).
 //!
-//! **The agent's state is the truth.** The driver keeps nothing durable:
-//! the rotation, its write log, which custodians are done, the alarm and
-//! the files live in the cred agent (row 8). After a runtime restart the
-//! driver asks the agent (`custody_status`) and goes on with the rotation
-//! the agent still holds (`rotation.live`: its sealed custodians put again,
-//! each from `custody_seal_for`, the same bytes, so the Station answers
-//! `unchanged`), or begins one when a trigger says so. A rotation the agent
-//! lost (locked, restarted) is begun again after the next unlock.
+//! **The agent's state is the truth.** The driver keeps nothing durable but
+//! one hint (the Station origin the last complete rotation's copies went
+//! to, `runtime/custody_station`, written by the completion's job): the
+//! rotation, its write log, which custodians are done, whether an unlock
+//! owes a rotation, the alarm and the files live in the cred agent (row 8).
+//! After a runtime restart the driver asks the agent (`custody_status`) and
+//! goes on with the rotation the agent still holds in the committed
+//! generation (`rotation.live`: its sealed custodians put again, each from
+//! `custody_seal_for`, the same bytes, so the Station answers `unchanged`),
+//! or begins one when a trigger says so. A live rotation of another
+//! generation (an `atem unpair` and `atem pair` while the agent stayed
+//! unlocked) is never taken up: a begin abandons it (row 9's review, I1).
 //!
 //! **One agent request at a time** ([`Job`]): the agent serializes them
 //! anyway, and the driver decides the next one from the reply of the last.
@@ -25,18 +29,20 @@
 //!
 //! **When it writes** ("The host's lifecycle", ruling O24): a rotation
 //! begins
-//! - right after an unlock (the agent seen unlocked after locked or absent,
-//!   at the runtime's start included, or a new agent process unlocked:
-//!   `unlock`);
+//! - while custody is pending and nothing is complete in the committed
+//!   generation (`pairing`: the first rotation after `atem pair`,
+//!   Astation's item 7);
+//! - after an unlock: the agent's own `custody_status.unlock_owed`, set at
+//!   every unlock and cleared at a completion (`unlock`; row 9's review,
+//!   R48: a runtime start while unlocked owes nothing);
 //! - when the host's own `add_host` generation at the committed head isn't
 //!   the last complete rotation's (`add_host`);
 //! - when the committed custodian set isn't the one the current key was
-//!   sealed for (`custodians`);
+//!   sealed for, or the current key is no custody rotation's (`custodians`);
 //! - 24 hours of `D` after the last complete rotation's `created_at` (the
 //!   keep-alive, `keep_alive`);
-//! - while custody is pending (no custodian holds the current key, or the
-//!   plain `device_keys` file remains: `pairing`, the first rotation after
-//!   `atem pair`, Astation's item 7);
+//! - when the link's Station origin isn't the one the last complete
+//!   rotation's copies went to (`station`: a new Station holds no copy);
 //! - again after an answer's `next_epoch` (`next_epoch`), after a
 //!   completion whose custodian left meanwhile (`follow_up`), and for a
 //!   rotation the agent recorded but no longer holds (its own reason).
@@ -57,7 +63,8 @@
 //! every retry (the plan's fix R32): the agent's own reading of the list
 //! gates it (a custodian that left gets none), and after a restart it gives
 //! the same bytes. Only when the Station link may take the copy at once
-//! ([`Puts::may_put`]).
+//! ([`Puts::may_put`]); on a list that isn't reconciled none is sealed, and
+//! copies handed in and not sent are taken back ([`Out::Unsend`]).
 //!
 //! **Each answer** goes to the agent (`custody_answer`, with its put's
 //! epoch and kid), which reads it with its write log and held keys
@@ -69,25 +76,38 @@
 //! A `not_a_custodian` refusal is put again only after a fresh fetch (a
 //! `heads` read after it, the list at its head); refused again then, the
 //! custodian is excused: it no longer holds the completion back, though it
-//! is still put again while the rotation runs.
+//! is still put again while the rotation runs. The waits for a `heads` (a
+//! retired put's slot, a fresh fetch) rely on the Station repeating its
+//! `heads`: after the route proof and every 30 s, on the relay and through
+//! Astation's proxy (Astation's item 5, #234 7777373284).
 //!
 //! **Completion**: once every custodian at the committed head is done or
 //! excused (one done at least), `custody_complete`; a `follow_up` begins
 //! another rotation.
+//!
+//! **A rotation that can't complete** (the coordinator's ruling on row 9's
+//! R53) blocks no later one until a lock: it is superseded (a begin that
+//! abandons it in the agent, `custody_begin{supersede}`) after 24 hours of
+//! `D` with no custodian newly done (`keep_alive`), or, once the committed
+//! custodians differ from the ones it began for, after 10 minutes with no
+//! custodian newly done (`custodians`). Meanwhile the `Custody:` line says
+//! what it waits for.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::memory::custody::{Answered, Completed, Copies, CopyWire, Reason, Status};
 
-/// The agent is asked how it stands this often (its `status`: an unlock,
-/// a new agent process).
+/// The agent is asked how it stands this often (its `status`: a lock, an
+/// unlock, a new agent process).
 pub const LOOK_EVERY_MS: u64 = 5_000;
 /// Its custody state (`custody_status`, which reads the device list) at
 /// least this often, and at every change the driver sees.
 pub const FULL_LOOK_EVERY_MS: u64 = 60_000;
 /// A refused put, begin or completion is tried again at least this often
-/// (ruling O19).
+/// (ruling O19); a rotation whose custodians changed and that moved for
+/// this long is superseded.
 pub const RETRY_EVERY_MS: u64 = 600_000;
-/// The keep-alive: an unlocked host rotates at least this often on `D`.
+/// The keep-alive: an unlocked host rotates at least this often on `D`; a
+/// rotation that moved for this long on `D` is superseded.
 pub const KEEP_ALIVE_MS: u64 = atem_client::custody::unlock::KEEP_ALIVE_MS;
 /// `D` this far ahead of the wall clock is warned about (ruling O18): a
 /// custodian refuses a copy dated more than 5 minutes ahead of its clock.
@@ -100,7 +120,7 @@ pub struct Facts {
     pub mono_ms: u64,
     /// The delegated clock `D` now (none: no reading).
     pub d_ms: Option<u64>,
-    /// The wall clock now (ms), for the warning about `D` ahead.
+    /// The host clock's wall time now (ms), for the warning about `D` ahead.
     pub wall_ms: u64,
     /// The committed device list as the runtime holds it (none: none open).
     pub list: Option<ListFacts>,
@@ -131,6 +151,8 @@ pub struct LinkFacts {
     /// link generation, with no stop at a deferred entry ("The host's
     /// head").
     pub at_station_head: bool,
+    /// The selected Station's origin (normalized), when known.
+    pub origin: Option<String>,
 }
 
 /// What the Station link's puts can take now (`CustodyPuts`).
@@ -142,21 +164,26 @@ pub trait Puts {
 /// A cred agent request to make, off the pass ([`super::jobs`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
-    /// The agent's `status`, its process (its lock's pid), and with `full`
+    /// The agent's `status`, its process (its lock's pid), the plain
+    /// `device_keys` file and the recorded Station origin, and with `full`
     /// its `custody_status`.
-    Look {
-        full: bool,
-    },
+    Look { full: bool },
+    /// `custody_begin`; with `supersede`, this generation's running
+    /// rotation abandoned first.
     Begin {
         created_at: u64,
         reason: Reason,
+        supersede: bool,
     },
     /// `custody_seal_for`, for each device in turn.
     SealFor(Vec<String>),
     /// `custody_answer`, for each answer in turn.
     Answer(Vec<AnswerJob>),
+    /// `custody_complete`; once it completes, `origin` (the link's Station
+    /// then) is recorded as where the current key's copies went.
     Complete {
         excused: Vec<String>,
+        origin: Option<String>,
     },
 }
 
@@ -186,6 +213,18 @@ impl Refused {
 
 /// What a [`Job::Look`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    pub seen: Seen,
+    /// The plain `device_keys` file is on disk (custody pending, whatever
+    /// the agent says or whether it runs: row 9's review, I2).
+    pub plain_keys: bool,
+    /// The Station origin the last complete rotation's copies went to, as
+    /// recorded (none: never recorded).
+    pub origin: Option<String>,
+}
+
+/// The agent, as a look found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Seen {
     /// No agent runs: the host is locked (its keys went with the agent).
     Absent,
@@ -197,8 +236,8 @@ pub enum Seen {
     /// Its status; with a full look, its custody status (or why not).
     Status {
         unlocked: bool,
-        /// Its process (its lock's pid), when known: a new one unlocked is
-        /// an unlock.
+        /// Its process (its lock's pid), when known: a new one is read
+        /// fully at once.
         pid: Option<u32>,
         custody: Option<Result<Box<Status>, Refused>>,
     },
@@ -207,7 +246,7 @@ pub enum Seen {
 /// A job's reply.
 #[derive(Debug, Clone)]
 pub enum Done {
-    Look(Seen),
+    Look(Look),
     Begin(Result<Copies, Refused>),
     SealFor(Vec<(String, Result<Copies, Refused>)>),
     Answer(Vec<(AnswerJob, Result<Answered, Refused>)>),
@@ -224,6 +263,9 @@ pub enum Out {
     Put(Vec<CopyWire>),
     /// Nothing more for this custodian's slot (it left).
     DropSlot(String),
+    /// Copies handed in and not sent are taken back (their slots lapse):
+    /// the list isn't reconciled (ruling O3).
+    Unsend,
     /// The rotation ended (abandoned, or complete): every copy dropped, its
     /// puts' request ids retired (row 2's review I1).
     Abandon,
@@ -260,9 +302,11 @@ enum Cust {
     /// the next trigger (ruling O19).
     Retry(Wait),
     /// Not a custodian by the agent's reading (or the runtime's): no puts;
-    /// taken up again if the runtime counts it a custodian at a later head.
+    /// taken up again, while the runtime counts it a custodian, at a later
+    /// head or after [`RETRY_EVERY_MS`] (row 9's review, M5).
     Gone {
         head_seq: u64,
+        at_mono: u64,
     },
 }
 
@@ -308,12 +352,21 @@ struct Run {
     created_at: u64,
     reason: Reason,
     custodians: BTreeMap<String, Cust>,
+    /// The custodians it began for (the begin's copies, or what the agent
+    /// sealed when it was taken up).
+    began_for: BTreeSet<String>,
     /// A completion asked for and refused (not done, a list not
     /// reconciled): asked again at the next answer, head move or after
     /// [`RETRY_EVERY_MS`]; with when and at which head.
     complete_wait: Option<(u64, u64)>,
     /// The agent said every custodian at its head is done.
     complete_said: bool,
+    /// Its last progress (begun, taken up, or a custodian newly done), on
+    /// `D` (when read) and the monotonic clock.
+    progress_d: Option<u64>,
+    progress_mono: u64,
+    /// Since when the committed custodians differ from [`Run::began_for`].
+    differs_since: Option<u64>,
 }
 
 /// What the agent was last seen as.
@@ -339,14 +392,30 @@ struct BeginWait {
     head_seq: Option<u64>,
 }
 
+/// A live rotation of the agent's the driver doesn't take up: another
+/// generation's, or one refused `host_not_current` or `list_changed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Foreign {
+    host_trust_gen: u64,
+    epoch: u64,
+    storage_kid: String,
+}
+
 /// The rotation driver (the module docs).
 #[derive(Debug, Default)]
 pub struct Driver {
     agent: Agent,
-    /// The agent's custody status at the last full look.
+    /// The agent's custody status at the last full look (kept while the
+    /// agent is absent or doesn't answer).
     status: Option<Box<Status>>,
     /// Why the last full look got no custody status.
     status_error: Option<Refused>,
+    /// The plain `device_keys` file was on disk at the last look.
+    plain_keys: bool,
+    /// The Station origin the last complete rotation's copies went to, as
+    /// recorded, and whether a look read the record yet.
+    recorded_origin: Option<String>,
+    origin_read: bool,
     /// When to look next, and whether fully.
     look_due: u64,
     full_due: u64,
@@ -356,8 +425,8 @@ pub struct Driver {
     run: Option<Run>,
     /// Station answers waiting for the agent.
     answers: VecDeque<AnswerJob>,
-    /// A rotation owed whatever the status says (an unlock, a next epoch,
-    /// a follow-up).
+    /// A rotation owed whatever the status says (a next epoch, a follow-up,
+    /// a rotation the agent abandoned at its completion).
     owed: Option<Reason>,
     begin_wait: Option<BeginWait>,
     /// `heads` read on the Station link, and the times the link became
@@ -369,13 +438,17 @@ pub struct Driver {
     head_seq: Option<u64>,
     /// The last line said per kind (lines are said at changes only).
     said: BTreeMap<&'static str, String>,
-    /// Whether the agent was last seen unlocked, and its process: an
-    /// unlock is seen unlocked after anything else, or a new process
-    /// unlocked.
-    seen_unlocked: Option<bool>,
+    /// The agent's process at the last look.
     seen_pid: Option<u32>,
-    /// The reason of the begin that is out.
-    begun: Option<Reason>,
+    /// The begin that is out: its reason, and whether it supersedes the
+    /// running rotation (and why, for the line).
+    begun: Option<(Reason, Option<String>)>,
+    /// A superseding begin refused: not asked again before this.
+    supersede_after: u64,
+    /// A live rotation the driver doesn't take up (row 9's review, I1).
+    foreign: Option<Foreign>,
+    /// The origin of the completion that is out.
+    completing_origin: Option<String>,
     /// An alarm an answer raised (its code and generation), until a full
     /// look reads the agent's own record.
     alarm: Option<(String, u64)>,
@@ -413,8 +486,13 @@ pub fn alarm_text(code: &str) -> String {
 pub const NO_CUSTODIAN: &str = "no custodian at the committed head: nothing is sealed, so the next restart needs the reset (atem unpair, then atem pair)";
 /// … for an agent that doesn't serve custody.
 pub const NO_CUSTODY_AGENT: &str = "the cred agent doesn't serve custody (another atem build started it): run `atem cred lock`, then `atem cred unlock`";
+/// … for an agent that doesn't run.
+pub const NO_AGENT: &str =
+    "the cred agent isn't running (locked): rotations wait for `atem cred unlock`";
 /// … for custody pending (Astation's item 7, #234 7777373284).
 pub const PENDING: &str = "pending: no custodian holds this host's storage key yet, so a copy of this disk opens without one";
+/// The reason of a rotation for a new Station origin.
+pub const STATION: &str = "station";
 
 impl Driver {
     pub fn new() -> Driver {
@@ -461,8 +539,9 @@ impl Driver {
         }
     }
 
-    /// The copy sealed for `device_id` couldn't be signed or put (`why`):
-    /// put again at the next trigger (ruling O19), never at once.
+    /// The copy sealed for `device_id` couldn't be signed or put, or its
+    /// answer's put didn't read back (`why`): put again at the next trigger
+    /// (ruling O19), never at once.
     pub fn on_put_failed(&mut self, device_id: &str, why: &str, facts: &Facts) -> Vec<Out> {
         let mut out = Vec::new();
         let wait = self.wait_now(facts, why);
@@ -489,7 +568,7 @@ impl Driver {
         self.busy = false;
         let mut out = Vec::new();
         match done {
-            Done::Look(seen) => self.on_look(seen, facts, &mut out),
+            Done::Look(look) => self.on_look(look, facts, &mut out),
             Done::Begin(result) => self.on_begin(result, facts, &mut out),
             Done::SealFor(results) => self.on_sealed(results, facts, &mut out),
             Done::Answer(results) => self.on_answered(results, facts, &mut out),
@@ -511,7 +590,12 @@ impl Driver {
                 self.full_now = true;
             }
             self.head_seq = Some(list.head_seq);
-            self.follow_list(list, &mut out);
+            if list.unreconciled.is_some() && self.run.is_some() {
+                // No copy goes on a list that isn't reconciled (ruling O3;
+                // row 9's review, M6): one not sent is taken back.
+                out.push(Out::Unsend);
+            }
+            self.follow_list(list, facts, &mut out);
         }
         if self.busy {
             return out;
@@ -524,8 +608,9 @@ impl Driver {
     }
 
     /// Custodians that joined or left the committed list while a rotation
-    /// runs (the runtime's own reading; the agent checks again).
-    fn follow_list(&mut self, list: &ListFacts, out: &mut Vec<Out>) {
+    /// runs (the runtime's own reading; the agent checks again), and since
+    /// when the set differs from the one the rotation began for.
+    fn follow_list(&mut self, list: &ListFacts, facts: &Facts, out: &mut Vec<Out>) {
         let Some(run) = self.run.as_mut() else {
             return;
         };
@@ -534,24 +619,30 @@ impl Driver {
             if !now.contains(device) && !matches!(cust, Cust::Gone { .. } | Cust::Done) {
                 *cust = Cust::Gone {
                     head_seq: list.head_seq,
+                    at_mono: facts.mono_ms,
                 };
                 out.push(Out::DropSlot(device.clone()));
             }
         }
-        for device in now {
-            match run.custodians.get(device) {
-                None => {
-                    run.custodians
-                        .insert(device.clone(), Cust::Due(Flags::default()));
-                    run.complete_said = false;
+        for device in &now {
+            let rejoin = match run.custodians.get(*device) {
+                None => true,
+                Some(Cust::Gone { head_seq, at_mono }) => {
+                    *head_seq != list.head_seq || facts.mono_ms >= at_mono + RETRY_EVERY_MS
                 }
-                Some(Cust::Gone { head_seq }) if *head_seq != list.head_seq => {
-                    run.custodians
-                        .insert(device.clone(), Cust::Due(Flags::default()));
-                    run.complete_said = false;
-                }
-                _ => {}
+                _ => false,
+            };
+            if rejoin {
+                run.custodians
+                    .insert((*device).clone(), Cust::Due(Flags::default()));
+                run.complete_said = false;
             }
+        }
+        let began: BTreeSet<&String> = run.began_for.iter().collect();
+        if began == now {
+            run.differs_since = None;
+        } else if run.differs_since.is_none() {
+            run.differs_since = Some(facts.mono_ms);
         }
     }
 
@@ -574,17 +665,21 @@ impl Driver {
             return None;
         }
         if self.run.is_some() {
-            return self.run_job(facts, puts);
+            return self.run_job(facts, puts, out);
         }
         self.begin_job(facts, out)
     }
 
-    /// The running rotation's next request: its completion, or copies to
-    /// seal for the slots that may take them.
-    fn run_job(&mut self, facts: &Facts, puts: &dyn Puts) -> Option<Job> {
+    /// The running rotation's next request: its supersession when it can't
+    /// complete, its completion, or copies to seal for the slots that may
+    /// take them.
+    fn run_job(&mut self, facts: &Facts, puts: &dyn Puts, out: &mut Vec<Out>) -> Option<Job> {
         let list = facts.list.as_ref()?;
         let (heads, associations) = (self.heads, self.associations);
         let run = self.run.as_mut()?;
+        if run.progress_d.is_none() {
+            run.progress_d = facts.d_ms;
+        }
         // Due again: the waits whose trigger came.
         for cust in run.custodians.values_mut() {
             if let Cust::Retry(wait) = cust {
@@ -617,11 +712,19 @@ impl Driver {
                 .filter(|(_, c)| **c != Cust::Done && c.flags().excused)
                 .map(|(d, _)| d.clone())
                 .collect();
-            return Some(Job::Complete { excused });
+            self.completing_origin = facts.link.origin.clone();
+            return Some(Job::Complete {
+                excused,
+                origin: facts.link.origin.clone(),
+            });
+        }
+        if let Some(job) = self.supersede_job(facts, out) {
+            return Some(job);
         }
         if !facts.link.ready {
             return None;
         }
+        let run = self.run.as_mut()?;
         let mut seal = Vec::new();
         for (device, cust) in run.custodians.iter_mut() {
             if let Cust::Due(flags) = *cust
@@ -632,6 +735,49 @@ impl Driver {
             }
         }
         (!seal.is_empty()).then_some(Job::SealFor(seal))
+    }
+
+    /// Why the running rotation can't complete and is to be superseded
+    /// (the coordinator's ruling on R53), if it is: 24 hours of `D` with no
+    /// custodian newly done; or the committed custodians differing from the
+    /// ones it began for, with no custodian newly done for 10 minutes since
+    /// the later of the two.
+    fn stuck(run: &Run, facts: &Facts) -> Option<(Reason, String)> {
+        if let (Some(d), Some(since)) = (facts.d_ms, run.progress_d)
+            && d >= since.saturating_add(KEEP_ALIVE_MS)
+        {
+            return Some((
+                Reason::KeepAlive,
+                "no custodian newly done in 24 hours".into(),
+            ));
+        }
+        if let Some(differs) = run.differs_since
+            && facts.mono_ms >= differs.max(run.progress_mono) + RETRY_EVERY_MS
+        {
+            return Some((
+                Reason::Custodians,
+                "the committed custodians changed and no custodian was newly done for 10 minutes"
+                    .into(),
+            ));
+        }
+        None
+    }
+
+    /// A begin that supersedes the running rotation, when it is stuck and a
+    /// begin may go now.
+    fn supersede_job(&mut self, facts: &Facts, out: &mut Vec<Out>) -> Option<Job> {
+        let run = self.run.as_ref()?;
+        let (reason, why) = Self::stuck(run, facts)?;
+        if facts.mono_ms < self.supersede_after || !self.may_begin(facts) {
+            return None;
+        }
+        let d = self.d_reading(facts, out)?;
+        self.begun = Some((reason.clone(), Some(why)));
+        Some(Job::Begin {
+            created_at: d,
+            reason,
+            supersede: true,
+        })
     }
 
     /// Whether to ask for the running rotation's completion now: every
@@ -657,32 +803,26 @@ impl Driver {
             && at_head.iter().all(|c| c.settled())
     }
 
-    /// A rotation to begin, if one is due and may begin now.
-    fn begin_job(&mut self, facts: &Facts, out: &mut Vec<Out>) -> Option<Job> {
-        let status = self.status.as_deref()?;
-        if status.via_prev || self.alarmed(facts).is_some() {
-            return None;
-        }
-        // The first rotation is `pairing`'s, whatever else asked for it.
-        let reason = match (due_reason(status, facts), self.owed.clone()) {
-            (Some(Reason::Pairing), _) => Reason::Pairing,
-            (due, owed) => owed.or(due)?,
+    /// Whether a begin may go now ("Before it begins"), whatever its reason.
+    fn may_begin(&self, facts: &Facts) -> bool {
+        let Some(status) = self.status.as_deref() else {
+            return false;
         };
-        let list = facts.list.as_ref()?;
-        if list.unreconciled.is_some()
-            || list.custodians.is_empty()
-            || status.list.state != "open"
-            || !facts.link.ready
-            || !facts.link.at_station_head
-        {
-            return None;
-        }
-        if let Some(wait) = &self.begin_wait
-            && wait.head_seq == Some(list.head_seq)
-            && facts.mono_ms < wait.at_mono + RETRY_EVERY_MS
-        {
-            return None;
-        }
+        let Some(list) = facts.list.as_ref() else {
+            return false;
+        };
+        !status.via_prev
+            && self.alarmed(facts).is_none()
+            && list.unreconciled.is_none()
+            && !list.custodians.is_empty()
+            && status.list.state == "open"
+            && facts.link.ready
+            && facts.link.at_station_head
+            && facts.d_ms.is_some()
+    }
+
+    /// `D`, with the warning when it reads ahead of the wall clock.
+    fn d_reading(&mut self, facts: &Facts, out: &mut Vec<Out>) -> Option<u64> {
         let d = facts.d_ms?;
         let ahead = d > facts.wall_ms.saturating_add(D_AHEAD_MS);
         if ahead != self.d_ahead {
@@ -694,10 +834,52 @@ impl Driver {
                 )));
             }
         }
-        self.begun = Some(reason.clone());
+        Some(d)
+    }
+
+    /// Why a rotation is due now, if one is: owed, the agent's status, a new
+    /// Station origin. The first rotation is `pairing`'s, whatever else
+    /// asked for it.
+    fn due(&self, facts: &Facts) -> Option<Reason> {
+        let status = self.status.as_deref()?;
+        match (due_reason(status, facts), self.owed.clone()) {
+            (Some(Reason::Pairing), _) => Some(Reason::Pairing),
+            (due, owed) => owed.or(due).or_else(|| self.origin_reason(status, facts)),
+        }
+    }
+
+    /// `station` when the link's Station origin isn't the one the last
+    /// complete rotation (in the committed generation) put its copies to.
+    fn origin_reason(&self, status: &Status, facts: &Facts) -> Option<Reason> {
+        let now = facts.link.origin.as_ref()?;
+        let recorded = self.recorded_origin.as_ref()?;
+        complete_in(status, facts)?;
+        (facts.link.ready && recorded != now).then(|| Reason::Other(STATION.into()))
+    }
+
+    /// A rotation to begin, if one is due and may begin now.
+    fn begin_job(&mut self, facts: &Facts, out: &mut Vec<Out>) -> Option<Job> {
+        let reason = self.due(facts)?;
+        if !self.may_begin(facts) {
+            return None;
+        }
+        let list = facts.list.as_ref()?;
+        if let Some(wait) = &self.begin_wait
+            && wait.head_seq == Some(list.head_seq)
+            && facts.mono_ms < wait.at_mono + RETRY_EVERY_MS
+        {
+            return None;
+        }
+        let d = self.d_reading(facts, out)?;
+        // A live rotation the driver didn't take up (another generation's,
+        // which the agent abandons anyway, or one refused as not this
+        // host's): this begin abandons it.
+        let supersede = self.foreign.is_some();
+        self.begun = Some((reason.clone(), None));
         Some(Job::Begin {
             created_at: d,
             reason,
+            supersede,
         })
     }
 
@@ -718,11 +900,13 @@ impl Driver {
         (generation.is_none() || generation == Some(alarm_gen)).then_some(code)
     }
 
-    fn on_look(&mut self, seen: Seen, facts: &Facts, out: &mut Vec<Out>) {
-        match seen {
+    fn on_look(&mut self, look: Look, facts: &Facts, out: &mut Vec<Out>) {
+        self.plain_keys = look.plain_keys;
+        self.recorded_origin = look.origin;
+        self.origin_read = true;
+        match look.seen {
             Seen::Absent => {
                 self.agent = Agent::Absent;
-                self.seen_unlocked = Some(false);
                 self.lose_run(out);
             }
             Seen::Failed(why) => {
@@ -738,7 +922,6 @@ impl Driver {
                     out.push(Out::Line(NO_CUSTODY_AGENT.into()));
                 }
                 self.agent = Agent::NoCustody;
-                self.seen_unlocked = Some(false);
                 self.lose_run(out);
             }
             Seen::Status {
@@ -746,28 +929,24 @@ impl Driver {
                 pid,
                 custody,
             } => {
-                // An unlock: unlocked after anything else (its first look at
-                // the runtime's start included: an `atem cred unlock` may have
-                // started the runtime), or a new agent process unlocked. Its
-                // rotation, if it held one, is the full look's to judge.
+                // Anything about the agent changed (locked, unlocked, a new
+                // process): its custody state is read at once, if this look
+                // didn't. Whether an unlock owes a rotation is the agent's
+                // own `unlock_owed` (row 9's review, R48).
                 let new_process = self.seen_pid.is_some() && pid.is_some() && self.seen_pid != pid;
-                let unlock = unlocked && (self.seen_unlocked != Some(true) || new_process);
-                if self.agent != (Agent::Seen { unlocked, pid }) && custody.is_none() {
-                    // Anything about the agent changed: its custody state
-                    // is read (this look didn't).
+                let changed = self.agent != (Agent::Seen { unlocked, pid }) || new_process;
+                if changed && custody.is_none() {
                     self.full_now = true;
                 }
+                if changed {
+                    self.begin_wait = None;
+                }
                 self.agent = Agent::Seen { unlocked, pid };
-                self.seen_unlocked = Some(unlocked);
                 if pid.is_some() {
                     self.seen_pid = pid;
                 }
                 if !unlocked {
                     self.lose_run(out);
-                }
-                if unlock {
-                    self.owed = Some(Reason::Unlock);
-                    self.begin_wait = None;
                 }
                 match custody {
                     None => {}
@@ -791,18 +970,48 @@ impl Driver {
         }
     }
 
-    /// The agent's custody status at a full look: its live rotation taken
-    /// up (after a runtime restart, or one the driver lost track of), or
-    /// the driver's dropped when the agent holds none.
+    /// The agent's custody status at a full look: its live rotation in the
+    /// committed generation taken up (after a runtime restart, or one the
+    /// driver lost track of), the driver's dropped when the agent holds
+    /// none. A live rotation of another generation (a re-pair while the
+    /// agent stayed unlocked), or one refused as not this host's, is never
+    /// taken up: the next begin abandons it (row 9's review, I1).
     fn adopt(&mut self, status: &Status, facts: &Facts, out: &mut Vec<Out>) {
         let live = status.rotation.as_ref().filter(|r| r.live);
         let Some(rotation) = live else {
+            self.foreign = None;
             if self.run.is_some() {
                 self.lose_run(out);
             }
             return;
         };
         let record = &rotation.record;
+        let committed = facts.list.as_ref().and_then(|l| l.host_trust_gen);
+        let refused = self.foreign.as_ref().is_some_and(|f| {
+            f.epoch == record.epoch
+                && f.storage_kid == record.storage_kid
+                && f.host_trust_gen == record.host_trust_gen
+        });
+        if committed != Some(record.host_trust_gen) || refused {
+            if self.run.is_some() {
+                self.lose_run(out);
+            }
+            self.say(
+                out,
+                "foreign",
+                format!(
+                    "custody epoch {} of generation {} (the cred agent still holds it) isn't this host's committed generation's: the next rotation abandons it",
+                    record.epoch, record.host_trust_gen
+                ),
+            );
+            self.foreign = Some(Foreign {
+                host_trust_gen: record.host_trust_gen,
+                epoch: record.epoch,
+                storage_kid: record.storage_kid.clone(),
+            });
+            return;
+        }
+        self.foreign = None;
         if let Some(run) = &self.run
             && run.epoch == record.epoch
             && run.storage_kid == record.storage_kid
@@ -842,8 +1051,12 @@ impl Driver {
             created_at: record.created_at,
             reason: record.reason.clone(),
             custodians,
+            began_for: rotation.sealed.iter().cloned().collect(),
             complete_wait: None,
             complete_said: false,
+            progress_d: facts.d_ms,
+            progress_mono: facts.mono_ms,
+            differs_since: None,
         });
         self.owed = None;
     }
@@ -870,13 +1083,45 @@ impl Driver {
         self.answers.clear();
     }
 
+    /// The running rotation isn't this host's any more (`host_not_current`,
+    /// `list_changed`: a re-pair, a removal): dropped, never taken up again;
+    /// the next begin abandons it in the agent (row 9's review, I1).
+    fn not_this_hosts(&mut self, out: &mut Vec<Out>) {
+        if let Some(run) = &self.run {
+            self.foreign = Some(Foreign {
+                host_trust_gen: run.host_trust_gen,
+                epoch: run.epoch,
+                storage_kid: run.storage_kid.clone(),
+            });
+        }
+        self.lose_run(out);
+        self.full_now = true;
+    }
+
     fn on_begin(&mut self, result: Result<Copies, Refused>, facts: &Facts, out: &mut Vec<Out>) {
+        let (reason, superseding) = self
+            .begun
+            .take()
+            .unwrap_or((Reason::Other("unknown".into()), None));
         match result {
             Ok(copies) => {
                 self.owed = None;
                 self.begin_wait = None;
+                self.foreign = None;
                 self.said.remove("begin");
-                let reason = self.begun.take().unwrap_or(Reason::Other("unknown".into()));
+                self.said.remove("foreign");
+                if let Some(why) = &superseding
+                    && let Some(old) = &self.run
+                {
+                    out.push(Out::Line(format!(
+                        "custody epoch {} abandoned ({why}): a new rotation supersedes it",
+                        old.epoch
+                    )));
+                }
+                // The superseded rotation's puts, if any: retired.
+                if self.run.is_some() {
+                    out.push(Out::Abandon);
+                }
                 out.push(Out::Line(format!(
                     "custody epoch {} (generation {}) begun ({}): copies sealed for {}",
                     copies.epoch,
@@ -889,6 +1134,8 @@ impl Driver {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )));
+                let began_for: BTreeSet<String> =
+                    copies.copies.iter().map(|c| c.device_id.clone()).collect();
                 self.run = Some(Run {
                     host_trust_gen: copies.host_trust_gen,
                     epoch: copies.epoch,
@@ -896,30 +1143,47 @@ impl Driver {
                     created_at: copies.created_at,
                     reason,
                     // Each put takes its bytes from `custody_seal_for` (R32).
-                    custodians: copies
-                        .copies
+                    custodians: began_for
                         .iter()
-                        .map(|c| (c.device_id.clone(), Cust::Due(Flags::default())))
+                        .map(|d| (d.clone(), Cust::Due(Flags::default())))
                         .collect(),
+                    began_for,
                     complete_wait: None,
                     complete_said: false,
+                    progress_d: facts.d_ms,
+                    progress_mono: facts.mono_ms,
+                    differs_since: None,
                 });
                 out.push(Out::Crash("crash_after_custody_begin"));
             }
-            Err(refused) if refused.is("rotation_running") => {
-                // A live rotation the driver didn't know: taken up at the
-                // full look.
+            Err(refused) if superseding.is_some() => {
+                // The running rotation stays; asked again later.
+                self.supersede_after = facts.mono_ms + RETRY_EVERY_MS;
                 self.full_now = true;
+                self.say(
+                    out,
+                    "begin",
+                    format!(
+                        "the stuck custody rotation isn't superseded yet: {}",
+                        refused.text
+                    ),
+                );
             }
             Err(refused) if refused.is("cred_locked") => {
                 self.agent = Agent::Seen {
                     unlocked: false,
-                    pid: None,
+                    pid: self.seen_pid,
                 };
             }
             Err(refused) => {
+                // `rotation_running` too: a live rotation the driver didn't
+                // know, taken up at the full look (or abandoned by the next
+                // begin, when it isn't this generation's).
                 self.full_now = true;
-                if !refused.is("no_custodian") && !refused.is("custody_alarm") {
+                if !refused.is("no_custodian")
+                    && !refused.is("custody_alarm")
+                    && !refused.is("rotation_running")
+                {
                     self.say(
                         out,
                         "begin",
@@ -943,6 +1207,12 @@ impl Driver {
     ) {
         let mut copies = Vec::new();
         let mut lost = false;
+        let mut not_this_hosts = false;
+        // A list that stopped being reconciled meanwhile: none goes now.
+        let hold = facts
+            .list
+            .as_ref()
+            .is_some_and(|l| l.unreconciled.is_some());
         for (device, result) in results {
             let wait = self.wait_now(facts, "");
             let Some(run) = self.run.as_mut() else {
@@ -961,11 +1231,11 @@ impl Driver {
                         && sealed.host_trust_gen == run.host_trust_gen =>
                 {
                     match sealed.copies.into_iter().find(|c| c.device_id == device) {
-                        Some(copy) => {
+                        Some(copy) if !hold => {
                             *cust = Cust::Put(flags);
                             copies.push(copy);
                         }
-                        None => *cust = Cust::Due(flags),
+                        _ => *cust = Cust::Due(flags),
                     }
                 }
                 // Another rotation's: the agent's isn't the driver's.
@@ -973,8 +1243,12 @@ impl Driver {
                 Err(refused) if refused.is("not_a_custodian") => {
                     *cust = Cust::Gone {
                         head_seq: wait.head_seq,
+                        at_mono: facts.mono_ms,
                     };
                     out.push(Out::DropSlot(device.clone()));
+                }
+                Err(refused) if refused.is("host_not_current") || refused.is("list_changed") => {
+                    not_this_hosts = true;
                 }
                 Err(refused) if refused.is("no_rotation") || refused.is("cred_locked") => {
                     lost = true;
@@ -992,6 +1266,10 @@ impl Driver {
                     );
                 }
             }
+        }
+        if not_this_hosts {
+            self.not_this_hosts(out);
+            return;
         }
         if lost {
             self.lose_run(out);
@@ -1024,6 +1302,10 @@ impl Driver {
             match result {
                 Ok(answered) => match answered.action.as_str() {
                     "done" => {
+                        if *cust != Cust::Done {
+                            run.progress_d = facts.d_ms.or(run.progress_d);
+                            run.progress_mono = facts.mono_ms;
+                        }
                         *cust = Cust::Done;
                         run.complete_wait = None;
                         if answered.complete {
@@ -1064,6 +1346,10 @@ impl Driver {
                         });
                     }
                 },
+                Err(refused) if refused.is("host_not_current") || refused.is("list_changed") => {
+                    self.not_this_hosts(out);
+                    return;
+                }
                 Err(refused)
                     if refused.is("no_rotation")
                         || refused.is("not_this_rotation")
@@ -1103,6 +1389,7 @@ impl Driver {
         out: &mut Vec<Out>,
     ) {
         self.full_now = true;
+        let origin = self.completing_origin.take();
         match result {
             Ok(completed) => {
                 let mut what = vec![format!(
@@ -1117,6 +1404,7 @@ impl Driver {
                 }
                 if completed.plain_deleted {
                     what.push("the plain device_keys file deleted".into());
+                    self.plain_keys = false;
                 }
                 if completed.follow_up {
                     what.push(format!(
@@ -1128,10 +1416,16 @@ impl Driver {
                 // Its puts' late answers drain (row 2's review I1).
                 self.lose_run(out);
                 self.owed = completed.follow_up.then_some(Reason::FollowUp);
+                if origin.is_some() {
+                    self.recorded_origin = origin;
+                }
                 self.said.clear();
             }
             Err(refused) if refused.is("no_rotation") || refused.is("cred_locked") => {
                 self.lose_run(out);
+            }
+            Err(refused) if refused.is("host_not_current") || refused.is("list_changed") => {
+                self.not_this_hosts(out);
             }
             Err(refused) if refused.is("files_changed") => {
                 // Abandoned by the agent: begun again.
@@ -1165,37 +1459,51 @@ impl Driver {
         }
     }
 
+    /// Custody pending, as the driver knows it: the plain `device_keys` file
+    /// on disk at the last look, or the agent's last custody status said so
+    /// (kept while the agent is absent or doesn't answer: row 9's review,
+    /// I2).
+    fn pending(&self) -> bool {
+        self.plain_keys || self.status.as_ref().is_some_and(|s| s.pending)
+    }
+
     /// `atem status`'s `Custody:` line (the module docs).
     pub fn status_line(&self, facts: &Facts) -> String {
+        let pending = |text: String| {
+            if self.pending() {
+                format!("{PENDING}; {text}")
+            } else {
+                text
+            }
+        };
         if let Some(code) = self.alarmed(facts) {
             return alarm_text(code);
         }
         match &self.agent {
-            Agent::Unknown => return "asking the cred agent".into(),
-            Agent::Absent => {
-                return "the cred agent isn't running (locked): rotations wait for `atem cred unlock`"
-                    .into();
-            }
-            Agent::Failed(why) => return format!("the cred agent didn't answer ({why})"),
-            Agent::NoCustody => return NO_CUSTODY_AGENT.into(),
+            Agent::Unknown => return pending("asking the cred agent".into()),
+            Agent::Absent => return pending(NO_AGENT.into()),
+            Agent::Failed(why) => return pending(format!("the cred agent didn't answer ({why})")),
+            Agent::NoCustody => return pending(NO_CUSTODY_AGENT.into()),
             Agent::Seen { .. } => {}
         }
         let Some(status) = self.status.as_deref() else {
-            return match &self.status_error {
+            return pending(match &self.status_error {
                 Some(refused) => format!("the cred agent's custody state: {}", refused.text),
                 None => "asking the cred agent".into(),
-            };
+            });
         };
         let mut parts: Vec<String> = Vec::new();
         let custodians = facts
             .list
             .as_ref()
             .map_or(status.list.custodians.len(), |l| l.custodians.len());
-        if status.pending {
+        if self.pending() {
             parts.push(PENDING.into());
         } else if let Some(file) = &status.last_complete {
+            // Every custodian it was sealed for (row 9's review, M4: some
+            // may have been excused, or left since).
             parts.push(format!(
-                "held by {} custodian{} (epoch {}, generation {})",
+                "sealed for {} custodian{} (epoch {}, generation {})",
                 file.custodians.len(),
                 if file.custodians.len() == 1 { "" } else { "s" },
                 file.epoch,
@@ -1229,6 +1537,9 @@ impl Driver {
                 reason_word(&run.reason),
                 if at_head == 1 { "" } else { "s" }
             ));
+            if let Some(waits) = self.run_waits(run, facts) {
+                parts.push(waits);
+            }
         } else if let Some(waiting) = self.waiting_for(status, facts) {
             parts.push(waiting);
         }
@@ -1236,6 +1547,31 @@ impl Driver {
             parts.push("the delegated clock reads ahead of the wall clock".into());
         }
         parts.join("; ")
+    }
+
+    /// What the running rotation waits for, in words (none: nothing but its
+    /// puts' answers).
+    fn run_waits(&self, run: &Run, facts: &Facts) -> Option<String> {
+        if let Some(why) = facts.list.as_ref().and_then(|l| l.unreconciled.as_deref()) {
+            return Some(format!("it waits: the device list is {why}"));
+        }
+        let stuck = Self::stuck(run, facts).map(|(_, why)| why);
+        let what = if !facts.link.ready {
+            Some("it waits for the Station link (its route proof and heads)".to_string())
+        } else {
+            run.custodians.iter().find_map(|(device, cust)| match cust {
+                Cust::Retry(wait) if !wait.excused => {
+                    Some(format!("it waits for {device} ({})", wait.why))
+                }
+                _ => None,
+            })
+        };
+        match (what, stuck) {
+            (Some(what), Some(stuck)) => Some(format!("{what}; superseded next ({stuck})")),
+            (Some(what), None) => Some(what),
+            (None, Some(stuck)) => Some(format!("superseded next ({stuck})")),
+            (None, None) => None,
+        }
     }
 
     /// What a rotation that is due waits for, in words (none: none due, or
@@ -1251,7 +1587,7 @@ impl Driver {
                     .into(),
             );
         }
-        self.owed.clone().or_else(|| due_reason(status, facts))?;
+        self.due(facts)?;
         let list = facts.list.as_ref();
         if let Some(why) = list.and_then(|l| l.unreconciled.as_deref()) {
             return Some(format!("a rotation waits: the device list is {why}"));
@@ -1279,6 +1615,15 @@ impl Driver {
         Some("a rotation is due".into())
     }
 
+    /// Whether custody has something to do that an idle runtime's exit
+    /// would cut short (row 9's review, M1/M2): the agent unlocked, no alarm,
+    /// and a rotation running or due now.
+    pub fn wants_runtime(&self, facts: &Facts) -> bool {
+        matches!(self.agent, Agent::Seen { unlocked: true, .. })
+            && self.alarmed(facts).is_none()
+            && (self.run.is_some() || self.due(facts).is_some())
+    }
+
     /// For the state dump (debug builds).
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn dump(&self) -> serde_json::Value {
@@ -1301,7 +1646,11 @@ impl Driver {
             "answers": self.answers.len(),
             "heads": self.heads,
             "associations": self.associations,
-            "pending": self.status.as_ref().map(|s| s.pending),
+            "pending": self.pending(),
+            "plain_keys": self.plain_keys,
+            "unlock_owed": self.status.as_ref().map(|s| s.unlock_owed),
+            "recorded_origin": self.recorded_origin,
+            "foreign": self.foreign.as_ref().map(|f| json!({"host_trust_gen": f.host_trust_gen, "epoch": f.epoch})),
             "last_complete": self.status.as_ref().and_then(|s| s.last_complete.as_ref()).map(|f| json!({"epoch": f.epoch, "storage_kid": f.storage_kid, "custodians": f.custodians})),
             "alarm": self.status.as_ref().and_then(|s| s.alarm.as_ref()).map(|a| a.code.clone()),
             "begin_refused": self.begin_wait.as_ref().map(|w| w.refused.text.clone()),
@@ -1309,27 +1658,50 @@ impl Driver {
     }
 }
 
-/// Why a rotation is due by the agent's custody status and the host's
-/// facts, if one is ("When it writes").
-fn due_reason(status: &Status, facts: &Facts) -> Option<Reason> {
-    // A rotation the agent recorded and no longer holds (its key went
-    // with a lock or a restart, or it was abandoned): begun again.
-    if let Some(rotation) = status.rotation.as_ref().filter(|r| !r.live) {
-        return Some(rotation.record.reason.clone());
-    }
-    let Some(file) = &status.last_complete else {
-        return Some(Reason::Pairing);
-    };
-    if status.pending {
-        return Some(Reason::Custodians);
-    }
+/// The last complete rotation, if it is the committed generation's.
+fn complete_in<'a>(
+    status: &'a Status,
+    facts: &Facts,
+) -> Option<&'a crate::memory::custody::HeldFile> {
     let generation = facts
         .list
         .as_ref()
         .and_then(|l| l.host_trust_gen)
         .or(status.list.host_trust_gen);
-    if generation.is_some_and(|g| g != file.host_trust_gen) {
-        return Some(Reason::AddHost);
+    status
+        .last_complete
+        .as_ref()
+        .filter(|f| generation.is_none_or(|g| g == f.host_trust_gen))
+}
+
+/// Why a rotation is due by the agent's custody status and the host's
+/// facts, if one is ("When it writes").
+fn due_reason(status: &Status, facts: &Facts) -> Option<Reason> {
+    // Custody pending with nothing complete in this generation: the first
+    // rotation (a re-pair included, whose older generation's completion the
+    // state still names: row 9's review, M7).
+    let file = complete_in(status, facts);
+    if file.is_none() && status.pending {
+        return Some(Reason::Pairing);
+    }
+    // A rotation the agent recorded and no longer holds (its key went
+    // with a lock or a restart, or it was abandoned): begun again.
+    if let Some(rotation) = status.rotation.as_ref().filter(|r| !r.live) {
+        return Some(rotation.record.reason.clone());
+    }
+    if status.unlock_owed {
+        return Some(Reason::Unlock);
+    }
+    let Some(file) = file else {
+        // Complete only in another generation: this one's first.
+        return Some(if status.last_complete.is_some() {
+            Reason::AddHost
+        } else {
+            Reason::Pairing
+        });
+    };
+    if status.pending {
+        return Some(Reason::Custodians);
     }
     let held: BTreeSet<&String> = file.custodians.iter().collect();
     let now: BTreeSet<&String> = match &facts.list {

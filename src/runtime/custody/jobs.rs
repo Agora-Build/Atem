@@ -6,27 +6,45 @@
 //!
 //! The agent is the running one ([`RunningAgent`]: `running_agent()`,
 //! never started for this, as project scopes' hashes ask it): with none
-//! running the host is locked, and a look says so ([`Seen::Absent`]).
-use super::driver::{AnswerJob, Done, Job, Refused, Seen};
+//! running the host is locked, and a look says so ([`Seen::Absent`]). A
+//! look also stats the plain `device_keys` file (custody pending whatever
+//! the agent says, row 9's review I2) and reads the Station origin the last
+//! complete rotation's copies went to, which the completion's job records
+//! (`runtime/custody_station`, [`super::ORIGIN_FILE`]).
+use super::driver::{AnswerJob, Done, Job, Look, Refused, Seen};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::Coded;
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-/// Where the agent is found.
+/// Where the agent and the files beside it are found.
 pub trait AgentSource: Send + Sync {
     /// The running cred agent (never started for this): `None` when none
     /// runs.
     fn agent(&self) -> Option<Box<dyn CredAgentApi>>;
-    /// Its process, by its lock's pid, when known: a new process unlocked
-    /// is an unlock.
+    /// Its process, by its lock's pid, when known: a new process is read
+    /// fully at once.
     fn pid(&self) -> Option<u32>;
+    /// Whether the plain `device_keys` file is on disk.
+    fn plain_keys(&self) -> bool {
+        false
+    }
+    /// Where the Station origin of the last complete rotation's copies is
+    /// recorded (none: not recorded).
+    fn origin_file(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// This user's running agent (the runtime's; unit tests give their own).
 #[cfg_attr(test, allow(dead_code))]
 pub struct RunningAgent {
     /// `cred/agent.lock`.
-    pub lock: std::path::PathBuf,
+    pub lock: PathBuf,
+    /// `cred/device_keys`, the plain file.
+    pub plain: PathBuf,
+    /// `runtime/custody_station`.
+    pub origin: PathBuf,
 }
 
 impl AgentSource for RunningAgent {
@@ -38,6 +56,14 @@ impl AgentSource for RunningAgent {
         (crate::daemon::lock_is_held(&self.lock) == Some(true))
             .then(|| crate::daemon::read_lock_pid(&self.lock))
             .flatten()
+    }
+
+    fn plain_keys(&self) -> bool {
+        self.plain.symlink_metadata().is_ok()
+    }
+
+    fn origin_file(&self) -> Option<PathBuf> {
+        Some(self.origin.clone())
     }
 }
 
@@ -56,9 +82,10 @@ impl AgentSource for NoAgent {
     }
 }
 
-/// A given agent (tests: an in-process `CredAgent`).
+/// A given agent (tests: an in-process `CredAgent`), with the plain file
+/// and the origin record of a profile when given.
 #[cfg(test)]
-pub struct Given(pub Arc<dyn CredAgentApi>);
+pub struct Given(pub Arc<dyn CredAgentApi>, pub Option<(PathBuf, PathBuf)>);
 
 #[cfg(test)]
 impl AgentSource for Given {
@@ -68,6 +95,16 @@ impl AgentSource for Given {
 
     fn pid(&self) -> Option<u32> {
         None
+    }
+
+    fn plain_keys(&self) -> bool {
+        self.1
+            .as_ref()
+            .is_some_and(|(plain, _)| plain.symlink_metadata().is_ok())
+    }
+
+    fn origin_file(&self) -> Option<PathBuf> {
+        self.1.as_ref().map(|(_, origin)| origin.clone())
     }
 }
 
@@ -124,47 +161,107 @@ fn refused(error: anyhow::Error) -> Refused {
     }
 }
 
-/// `job` failed as a whole (no agent, a panic): each part refused so.
+/// `job` failed as a whole: each part refused with `refusal`.
+fn all_refused(job: &Job, seen: Seen, refusal: impl Fn() -> Refused) -> Done {
+    match job {
+        Job::Look { .. } => Done::Look(Look {
+            seen,
+            plain_keys: false,
+            origin: None,
+        }),
+        Job::Begin { .. } => Done::Begin(Err(refusal())),
+        Job::SealFor(devices) => Done::SealFor(
+            devices
+                .iter()
+                .map(|d| (d.clone(), Err(refusal())))
+                .collect(),
+        ),
+        Job::Answer(answers) => Done::Answer(
+            answers
+                .iter()
+                .map(|a| (a.clone(), Err(refusal())))
+                .collect(),
+        ),
+        Job::Complete { .. } => Done::Complete(Err(refusal())),
+    }
+}
+
+/// `job` failed as a whole (a panic): each part refused so.
 fn failed(job: &Job, why: &str) -> Done {
-    let no = || Refused {
+    all_refused(job, Seen::Failed(why.to_string()), || Refused {
         code: None,
         text: why.to_string(),
+    })
+}
+
+/// The recorded Station origin (the origin's text, at most 1 KiB); none
+/// when absent or unreadable.
+fn read_origin(source: &dyn AgentSource) -> Option<String> {
+    let bytes = std::fs::read(source.origin_file()?).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let text = text.trim();
+    (!text.is_empty() && text.len() <= 1024).then(|| text.to_string())
+}
+
+/// Records `origin` as the Station the current key's copies went to.
+fn write_origin(source: &dyn AgentSource, origin: &str) {
+    let Some(path) = source.origin_file() else {
+        return;
     };
-    match job {
-        Job::Look { .. } => Done::Look(Seen::Failed(why.to_string())),
-        Job::Begin { .. } => Done::Begin(Err(no())),
-        Job::SealFor(devices) => {
-            Done::SealFor(devices.iter().map(|d| (d.clone(), Err(no()))).collect())
-        }
-        Job::Answer(answers) => {
-            Done::Answer(answers.iter().map(|a| (a.clone(), Err(no()))).collect())
-        }
-        Job::Complete { .. } => Done::Complete(Err(no())),
+    if let Err(error) = crate::daemon::write_private(&path, origin.as_bytes()) {
+        eprintln!(
+            "atem runtime: unlock custody: {} not written ({error})",
+            path.display()
+        );
     }
+}
+
+/// A look's agent part, with the files beside it.
+fn look(source: &dyn AgentSource, seen: Seen) -> Done {
+    Done::Look(Look {
+        seen,
+        plain_keys: source.plain_keys(),
+        origin: read_origin(source),
+    })
 }
 
 /// `job` against the agent `source` finds.
 pub fn run(source: &dyn AgentSource, job: Job) -> Done {
     let Some(agent) = source.agent() else {
         return match job {
-            Job::Look { .. } => Done::Look(Seen::Absent),
+            Job::Look { .. } => look(source, Seen::Absent),
             // A locked host: its rotation went with the agent.
-            other => failed_locked(&other),
+            other => all_refused(&other, Seen::Absent, || Refused {
+                code: Some(crate::memory::cred_keys::CRED_LOCKED.into()),
+                text: "the cred agent isn't running (locked)".into(),
+            }),
         };
     };
     match job {
-        Job::Look { full } => match agent.status() {
-            Err(error) => Done::Look(Seen::Failed(format!("{error:#}"))),
-            Ok(status) if !status.custody => Done::Look(Seen::NoCustody),
-            Ok(status) => Done::Look(Seen::Status {
-                unlocked: status.unlocked,
-                pid: source.pid(),
-                custody: full.then(|| agent.custody_status().map(Box::new).map_err(refused)),
-            }),
-        },
-        Job::Begin { created_at, reason } => {
-            Done::Begin(agent.custody_begin(created_at, reason).map_err(refused))
+        Job::Look { full } => {
+            let seen = match agent.status() {
+                Err(error) => Seen::Failed(format!("{error:#}")),
+                Ok(status) if !status.custody => Seen::NoCustody,
+                Ok(status) => Seen::Status {
+                    unlocked: status.unlocked,
+                    pid: source.pid(),
+                    custody: full.then(|| agent.custody_status().map(Box::new).map_err(refused)),
+                },
+            };
+            look(source, seen)
         }
+        Job::Begin {
+            created_at,
+            reason,
+            supersede,
+        } => Done::Begin(
+            if supersede {
+                agent.custody_supersede(created_at, reason)
+            } else {
+                agent.custody_begin(created_at, reason)
+            }
+            .map_err(refused),
+        ),
         Job::SealFor(devices) => Done::SealFor(
             devices
                 .into_iter()
@@ -191,27 +288,14 @@ pub fn run(source: &dyn AgentSource, job: Job) -> Done {
                 })
                 .collect(),
         ),
-        Job::Complete { excused } => {
-            Done::Complete(agent.custody_complete(excused).map_err(refused))
+        Job::Complete { excused, origin } => {
+            let completed = agent.custody_complete(excused).map_err(refused);
+            if completed.is_ok()
+                && let Some(origin) = origin
+            {
+                write_origin(source, &origin);
+            }
+            Done::Complete(completed)
         }
-    }
-}
-
-/// A request with no agent running: refused as a locked agent refuses.
-fn failed_locked(job: &Job) -> Done {
-    let locked = || Refused {
-        code: Some(crate::memory::cred_keys::CRED_LOCKED.into()),
-        text: "the cred agent isn't running (locked)".into(),
-    };
-    match job {
-        Job::Look { .. } => Done::Look(Seen::Absent),
-        Job::Begin { .. } => Done::Begin(Err(locked())),
-        Job::SealFor(devices) => {
-            Done::SealFor(devices.iter().map(|d| (d.clone(), Err(locked()))).collect())
-        }
-        Job::Answer(answers) => {
-            Done::Answer(answers.iter().map(|a| (a.clone(), Err(locked()))).collect())
-        }
-        Job::Complete { .. } => Done::Complete(Err(locked())),
     }
 }

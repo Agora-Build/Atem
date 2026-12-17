@@ -347,6 +347,11 @@ fn custody_agent(
         .custody
         .set_source(Arc::new(crate::runtime::custody::jobs::Given(
             agent.clone(),
+            Some((
+                cred.device_keys.clone(),
+                root.join("runtime")
+                    .join(crate::runtime::custody::ORIGIN_FILE),
+            )),
         )));
     // Inside `atem runtime` (the hosted App's Station step runs each pass).
     rig.app.hosted.get_or_insert_with(Default::default);
@@ -453,7 +458,7 @@ fn the_driver_rotates_through_the_agent_and_the_station() {
         );
         pass_until(&mut rig, "the key held by the Mac", |rig| {
             rig.bridge.custody_status().as_deref()
-                == Some("held by 1 custodian (epoch 1, generation 1)")
+                == Some("sealed for 1 custodian (epoch 1, generation 1)")
         });
         // Nothing more is due: no begin, no put.
         for _ in 0..20 {
@@ -511,7 +516,7 @@ fn a_fresh_driver_takes_up_the_agents_live_rotation() {
         // The runtime restarts: a fresh driver (the puts' client starts
         // afresh with a new link generation too).
         rig.bridge.custody = crate::runtime::custody::Custody::new(Arc::new(
-            crate::runtime::custody::jobs::Given(agent.clone()),
+            crate::runtime::custody::jobs::Given(agent.clone(), None),
         ));
         rig.app.astation_link_gen = 8;
         pass(&mut rig);
