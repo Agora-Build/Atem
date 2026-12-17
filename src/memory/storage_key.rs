@@ -225,9 +225,7 @@ pub fn check_unlock_grant(
         bail!("unlock grant has an invalid storage key id");
     }
     // Astation releases the key the request names, nothing else.
-    // The host's own request: step 2a's decode, not a custodian's reader
-    // (its device id is its `atem_id`, which may be outside the id rule).
-    let requested = UnlockRequest::decode(request_bytes)?;
+    let requested = UnlockRequest::parse(request_bytes)?;
     if granted.storage_kid != requested.storage_kid {
         bail!(
             "unlock grant releases a different storage key ({}) than the request names ({})",

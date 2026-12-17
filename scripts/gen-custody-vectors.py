@@ -60,7 +60,6 @@ import json
 import os
 import re
 import sys
-import unicodedata
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -657,13 +656,6 @@ BODY_KEYS = {
 }
 OPTIONAL = {"prev_storage_kid"}
 ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-
-
-def own_id_ok(text):
-    """A host's own id: 1 to 128 bytes of UTF-8 with no control, format,
-    line or paragraph separator character."""
-    return 1 <= len(text.encode()) <= 128 and not any(
-        unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in text)
 KID_RE = re.compile(r"[0-9a-f]{8}")
 HEX16_RE = re.compile(r"[0-9a-f]{16}")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
@@ -1220,10 +1212,7 @@ def accept_grant(state, request, wire, home_sign_pub=None):
         account, signer, device_id, kid = (f.decode("utf-8") for f in fields[1:5])
     except UnicodeDecodeError:
         raise Refused("malformed")
-    # `device_id` is a host's own id (Atem's reading, for Astation's
-    # agreement: row 3's review, I2): a host verified before device lists may
-    # keep a non-ASCII atem_id; step 4 requires it to be the host's own.
-    if not ID_RE.fullmatch(signer) or not own_id_ok(device_id) or not KID_RE.fullmatch(kid):
+    if not ID_RE.fullmatch(signer) or not ID_RE.fullmatch(device_id) or not KID_RE.fullmatch(kid):
         raise Refused("malformed")
     if len(fields[5]) != 32 or len(fields[6]) != 32:
         raise Refused("malformed")

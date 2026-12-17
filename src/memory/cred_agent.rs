@@ -1259,10 +1259,7 @@ impl CredAgent {
         let request_bytes = STANDARD
             .decode(request)
             .context("unlock request is not base64")?;
-        // This host's own request: step 2a's decode, not a custodian's
-        // reader (its device id is its `atem_id`, which may keep a non-ASCII
-        // host name: atem-identity.md).
-        let sent = UnlockRequest::decode(&request_bytes)?;
+        let sent = UnlockRequest::parse(&request_bytes)?;
         if sent.e_pub != pending.e_pub || sent.nonce != pending.nonce {
             bail!("the unlock reply answers a different request");
         }
@@ -2619,43 +2616,6 @@ mod tests {
             (keys.device_pub(), keys.device_sign_pub())
         );
         assert!(error_of(agent.begin_unlock(ASTATION_ID)).contains("already unlocked"));
-    }
-
-    /// A host verified before device lists may keep a non-ASCII `atem_id`
-    /// as its device id (designs/atem-identity.md). Its own request is read
-    /// back as step 2a wrote it, not by a custodian's id rule, so it still
-    /// unlocks: the challenge, the request, the home's grant and the open.
-    #[test]
-    fn a_host_with_a_non_ascii_atem_id_unlocks() {
-        let atem_id = "私のパソコン端末-e29b-550e8400";
-        assert!(
-            UnlockRequest::parse(
-                &UnlockRequest {
-                    account: ACCOUNT.into(),
-                    device_id: atem_id.into(),
-                    boot_id: "boot-1".into(),
-                    ticket: String::new(),
-                    e_pub: [7; 32],
-                    nonce: [1; 32],
-                    time: 1,
-                    storage_kid: "0a1b2c3d".into(),
-                }
-                .encode()
-            )
-            .is_err(),
-            "a custodian's reader refuses it"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) =
-            crate::memory::fake_astation::sealed_device_as(dir.path(), "0a1b2c3d", atem_id);
-        let agent = agent(&paths);
-        assert_eq!(agent.begin_unlock(ASTATION_ID).unwrap().device_id, atem_id);
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), "0a1b2c3d");
-        assert!(agent.status().unwrap().unlocked);
-        assert_eq!(
-            agent.public_keys().unwrap(),
-            (keys.device_pub(), keys.device_sign_pub())
-        );
     }
 
     #[test]
