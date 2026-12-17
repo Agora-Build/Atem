@@ -87,7 +87,12 @@ optional fields as a client reads them (`model`, `models`, `sign_in`, and
 know read as absent. And session/submit-v1 (session-v1 §6, feature
 `chat.force_send`): a submit's `deliver`, a string, `force_send` the only
 mode a host takes (the reserved `queue` and any other value refused), never
-in the payload digest, refused beside a kind other than `prompt`.
+in the payload digest, refused beside a kind other than `prompt`. And
+session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
+the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
+1-64 scalar values, no Cc, Cf, Zl, Zp or Co), each case's verdict derived
+here, and the r9 welcome's optional `display_name` read by that rule
+(`r9-vectors-delegated-wire`).
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -2922,6 +2927,8 @@ def check_delegated_wire(file, data, report, context):
             or not isinstance(head["hash"], str) or re.fullmatch(r"[0-9a-f]{64}", head["hash"]) is None
         ):
             return False
+        if "display_name" in data_ and display_name_read(data_["display_name"]) is None:
+            return False
         return "verifier" not in data_ or verifier_ok(data_["verifier"])
 
     with report.case(file, "verifier") as case:
@@ -2939,6 +2946,10 @@ def check_delegated_wire(file, data, report, context):
             any(set(c["message"]["data"].get("verifier", {}).get("actions", [])) - set(R9_2_ACTIONS) for c in valid),
             "a welcome naming an action this release doesn't know, read",
         )
+    with report.case(file, "welcome display_name") as case:
+        named = [c for c in data["welcome"] if "message" in c and "display_name" in c["message"]["data"]]
+        case.check(any(c["valid"] and not c["message"]["data"]["display_name"].isascii() for c in named), "a welcome with a display name in another script, read")
+        case.check(any(not c["valid"] for c in named), "a welcome with a malformed display name, refused")
 
     for section, rule, rules in (
         ("host_enc_key_get", get_ok, "R9.14's"),
@@ -9733,6 +9744,77 @@ def check_session_submit(file, data, report):
         case.check({c.get("host") for c in data["cases"]} >= {"accepted", "invalid_request", "stale_lease"}, "every host verdict")
 
 
+# ---------------------------------------------------- session/identity-v1
+
+MAX_DISPLAY_NAME_CHARS = 64
+# A refused character's code by its General Category.
+DISPLAY_NAME_REFUSED = {"Cc": "control", "Cf": "format", "Zl": "separator", "Zp": "separator", "Co": "private_use"}
+DISPLAY_NAME_CODES = ("blank", "control", "format", "separator", "private_use", "too_long")
+
+
+def atem_id_ok(text):
+    """An atem_id (designs/atem-identity.md): 1-128 bytes of [A-Za-z0-9-],
+    the device list's id rule in the relay room's charset, ASCII only."""
+    return isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9-]{1,128}", text, re.ASCII) is not None
+
+
+def display_name_new(text):
+    """A display name by its rule: NFC, White_Space trimmed at both ends,
+    then blank, the first Cc/Cf/Zl/Zp/Co character, or more than 64 scalar
+    values refused. Returns (name, None, None) or (None, code, at)."""
+    name = unicodedata.normalize("NFC", text)
+    start, end = 0, len(name)
+    while start < end and name[start] in WHITE_SPACE:
+        start += 1
+    while end > start and name[end - 1] in WHITE_SPACE:
+        end -= 1
+    name = name[start:end]
+    if not name:
+        return None, "blank", None
+    for c in name:
+        code = DISPLAY_NAME_REFUSED.get(unicodedata.category(c))
+        if code is not None:
+            return None, code, f"U+{ord(c):04X}"
+    if len(name) > MAX_DISPLAY_NAME_CHARS:
+        return None, "too_long", None
+    return name, None, None
+
+
+def display_name_read(value):
+    """A display name as it travels: a string that is exactly its own
+    display name; else None."""
+    if not isinstance(value, str) or has_lone_surrogate(value):
+        return None
+    name, _, _ = display_name_new(value)
+    return value if name == value else None
+
+
+def check_identity(file, data, report):
+    """session/identity-v1: each atem_id's verdict and each display name's
+    reading (the name, or the refusal's code and character, and whether the
+    input travels as it is), derived here, and what the cases cover."""
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "identity"), "name, kind, requires")
+        case.equal((data.get("unicode_version"), data.get("max_display_name_chars")), ("18.0.0", MAX_DISPLAY_NAME_CHARS), "Unicode version, bound")
+    with report.case(file, "atem_id") as case:
+        for c in data["atem_id"]:
+            case.equal(atem_id_ok(c["id"]), c["valid"], f"{c['name']}: {'valid' if c['valid'] else 'refused'}")
+        case.check(any(c["valid"] for c in data["atem_id"]) and any(not c["valid"] for c in data["atem_id"]), "valid and refused ids")
+        case.check(any(not c["valid"] and not c["id"].isascii() for c in data["atem_id"]), "a non-ASCII id refused")
+    with report.case(file, "display_name") as case:
+        cases = data["display_name"]
+        for c in cases:
+            name, code, at = display_name_new(c["input"])
+            case.equal(name, c.get("display_name"), f"{c['name']}: name")
+            case.equal(code, c.get("refused"), f"{c['name']}: refusal")
+            case.equal(at, c.get("at"), f"{c['name']}: character")
+            case.equal(display_name_read(c["input"]) is not None, c["wire"], f"{c['name']}: as it travels")
+        for code in DISPLAY_NAME_CODES:
+            case.check(any(c.get("refused") == code for c in cases), f"a {code} refusal")
+        case.check(any("display_name" in c and not c["wire"] for c in cases), "a name read after NFC or trimming")
+        case.check(any(c["wire"] and not c["input"].isascii() for c in cases), "a name in another script, as it travels")
+
+
 # ---------------------------------------------------------------------- main
 
 # In order: a checker may use what an earlier one recorded in `context`.
@@ -9793,6 +9875,8 @@ def main(argv):
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     submits = "session/submit-v1"
     check_session_submit(submits, load_strict(fixtures / f"{submits}.json"), report)
+    identity = "session/identity-v1"
+    check_identity(identity, load_strict(fixtures / f"{identity}.json"), report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

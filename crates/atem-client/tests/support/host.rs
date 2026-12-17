@@ -706,6 +706,7 @@ impl HostConn {
                 .collect(),
             channel_id: channel.channel_id().to_owned(),
             verifier: None,
+            display_name: None,
         };
         let mut welcome = welcome;
         if let Some(rewrite) = core.welcome_override {

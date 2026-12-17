@@ -6,17 +6,12 @@ use super::wire::is_opaque_id;
 pub const MAX_SELECTORS: usize = 16;
 pub const MAX_AGENTS: u32 = 32;
 pub const NAME_PROBLEM: &str = "names are 1-32 of a-z, 0-9 and -";
-pub const MAX_ATEM_ID_CHARS: usize = 64;
 
-/// An instance's `atem_id`: 1-64 characters, no whitespace or control
-/// characters, and none of the selector's own `:`, `/` and `+`. Relay
-/// identities keep non-ASCII letters (CJK host names), so this is not the
-/// ASCII-only opaque id; it accepts every id the relay identity builds.
+/// An instance's `atem_id`: the one rule, [`crate::identity::atem_id_ok`]
+/// (1 to 128 bytes of `[A-Za-z0-9-]`, ASCII only: owner decision
+/// 2026-12-16), so none of the selector's own `:`, `/` and `+`.
 pub fn is_atem_id(id: &str) -> bool {
-    (1..=MAX_ATEM_ID_CHARS).contains(&id.chars().count())
-        && !id
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '/' | '+'))
+    crate::identity::atem_id_ok(id)
 }
 
 /// Each variant retains the canonical, prefixed label for lossless display.
@@ -85,9 +80,7 @@ impl FromStr for Selector {
                 None => (instance, None),
             };
             if !is_atem_id(atem_id) {
-                return Err(
-                    "atem ids are 1-64 characters without spaces, controls, `:`, `/` or `+`",
-                );
+                return Err("atem ids are letters, digits and `-` (at most 128 bytes)");
             }
             if route_id.is_some_and(|r| !is_opaque_id(r)) {
                 return Err(

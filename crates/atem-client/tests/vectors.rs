@@ -8685,7 +8685,7 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         "name": "r9-vectors-delegated-wire",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Delegated host work's session-v1 shapes (R9.14; listed by a host that opted in, [host_senders] enabled = true): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
+        "note": "Delegated host work's session-v1 shapes (R9.14; listed by a host that opted in, [host_senders] enabled = true): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions); and the welcome's optional display_name (designs/atem-identity.md; Atem's proposal, for Astation's agreement): absent, or a string exactly in its canonical form (session/identity-v1's rule: NFC, trimmed, 1-64 scalar values, no Cc, Cf, Zl, Zp or Co character), else the welcome is refused. Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
         "host_senders_status": status_requests,
         "host_senders_status_result": status_results,
         "host_enc_key_binding": {
@@ -8917,6 +8917,7 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
         pending_recovery: Vec::<PendingRecovery>::new(),
         channel_id: s(&load("r9-vectors-channel-handshake"), "channel_id").into(),
         verifier: None,
+        display_name: None,
     };
     let with = |verifier: Option<VerifierInventory>| {
         let mut w = base.clone();
@@ -9055,6 +9056,57 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
         ),
     ] {
         cases.push(case(name, false, m));
+    }
+    // The welcome's optional `display_name` (designs/atem-identity.md;
+    // Atem's proposal, for Astation's agreement): any script, in its
+    // canonical form (`identity::DisplayName::read`); anything else refuses
+    // the welcome, as a malformed `verifier` does.
+    let named = |name: Value| {
+        let mut m = with(Some(ours.clone()));
+        m["data"]["display_name"] = name;
+        m
+    };
+    for name in ["Genie", "私のパソコン端末", "我的电脑 🚀"] {
+        let w = atem_client::identity::DisplayName::read(name).expect("canonical");
+        let mut welcome = base.clone();
+        welcome.verifier = Some(ours.clone());
+        welcome.display_name = Some(w);
+        assert_eq!(welcome.to_json(), named(json!(name)));
+    }
+    cases.push(case(
+        "welcome_with_display_name",
+        true,
+        named(json!("Genie")),
+    ));
+    cases.push(case(
+        "welcome_display_name_any_script",
+        true,
+        named(json!("私のパソコン端末")),
+    ));
+    cases.push(case(
+        "welcome_display_name_emoji",
+        true,
+        named(json!("我的电脑 🚀")),
+    ));
+    for (name, value) in [
+        ("welcome_display_name_not_null", Value::Null),
+        ("welcome_display_name_is_a_string", json!(7)),
+        ("welcome_display_name_not_blank", json!("   ")),
+        ("welcome_display_name_trimmed", json!(" Genie")),
+        ("welcome_display_name_nfc", json!("e\u{301}cole")),
+        ("welcome_display_name_no_control", json!("a\u{7}b")),
+        (
+            "welcome_display_name_no_bidi_override",
+            json!("evil\u{202e}gpj"),
+        ),
+        (
+            "welcome_display_name_no_line_separator",
+            json!("a\u{2028}b"),
+        ),
+        ("welcome_display_name_no_private_use", json!("pua\u{e000}")),
+        ("welcome_display_name_at_most_64", json!("名".repeat(65))),
+    ] {
+        cases.push(case(name, false, named(value)));
     }
     // Text the vectors' integer-only JSON can't hold, or a parser would
     // fold: a fraction, a duplicate key.
@@ -9351,6 +9403,14 @@ fn delegated_wire() {
             assert_eq!(
                 welcome.verifier().map(|v| v.to_json()),
                 case["message"]["data"].get("verifier").cloned(),
+                "{name}"
+            );
+            assert_eq!(
+                welcome
+                    .display_name
+                    .as_ref()
+                    .map(|n| serde_json::json!(n.as_str())),
+                case["message"]["data"].get("display_name").cloned(),
                 "{name}"
             );
         }

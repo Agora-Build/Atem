@@ -1530,6 +1530,21 @@ pub fn host_work_request_available(message_json: String, features: Vec<String>) 
     crate::host_work::host_work_request_available(message_json, features)
 }
 
+// ------------------------------------------------------------ identity
+
+/// [`crate::identity::atem_id_ok`].
+#[wasm_bindgen(js_name = atemIdOk)]
+pub fn atem_id_ok(id: String) -> bool {
+    crate::identity::atem_id_ok(id)
+}
+
+/// [`crate::identity::display_name_check`]: `{displayName?, refused?, at?,
+/// reason?}`.
+#[wasm_bindgen(js_name = displayNameCheck)]
+pub fn display_name_check(input: String) -> JsResult<JsValue> {
+    to_js(&crate::identity::display_name_check(input))
+}
+
 // ------------------------------------------------------------ framing
 
 #[wasm_bindgen(js_name = framingUnicodeVersion)]

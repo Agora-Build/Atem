@@ -3,7 +3,8 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
-// (fixtures/session/descriptors-v1.json) and the account Credentials vectors
+// (fixtures/session/descriptors-v1.json), the identity vectors
+// (fixtures/session/identity-v1.json) and the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json) run through the WASM binding
 // under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
@@ -2729,6 +2730,26 @@ check("session descriptors: each read as the vectors say", () => {
       preview: info.lastMessage.preview,
     };
     same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last }, c.read, c.name);
+  }
+});
+
+// --------------------------------------------------------------- identity
+// designs/protocol/fixtures/session/identity-v1.json (designs/atem-identity.md,
+// owner decision 2026-12-16): each atem_id's verdict (ASCII only) and each
+// display name's check (any script; NFC, trimmed, 1-64 scalar values, no
+// control, format, separator or private-use character).
+const identity = JSON.parse(readFileSync(join(fixturesDir, "session", "identity-v1.json"), "utf8"));
+check("identity: atem_id and display_name as the vectors say", () => {
+  eq(identity.atem_id.length, 18);
+  for (const c of identity.atem_id) eq(m.atemIdOk(c.id), c.valid, c.name);
+  eq(identity.display_name.length, 44);
+  for (const c of identity.display_name) {
+    const r = m.displayNameCheck(c.input);
+    eq(r.displayName ?? null, c.display_name ?? null, `${c.name}: name`);
+    eq(r.refused ?? null, c.refused ?? null, `${c.name}: refusal`);
+    eq(r.at ?? null, c.at ?? null, `${c.name}: character`);
+    eq((r.reason ?? null) !== null, (r.refused ?? null) !== null, `${c.name}: reason`);
+    eq(r.displayName === c.input, c.wire, `${c.name}: as it travels`);
   }
 });
 

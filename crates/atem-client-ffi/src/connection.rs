@@ -98,6 +98,7 @@ fn welcome_info(w: &Welcome) -> WelcomeInfo {
         channel_id: w.channel_id.clone(),
         scope_json: w.scope.as_ref().map(|s| canonical_lossy(&s.to_json())),
         verifier: w.verifier().map(Into::into),
+        display_name: w.display_name.as_ref().map(|n| n.as_str().to_owned()),
         json: canonical_lossy(&w.to_json()),
     }
 }

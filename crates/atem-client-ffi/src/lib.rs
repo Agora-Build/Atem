@@ -70,7 +70,10 @@
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
 //!   (III.2; the host renders every prompt, a client never does, so
-//!   rendering is exported only for the vectors, feature `test-vectors`).
+//!   rendering is exported only for the vectors, feature `test-vectors`);
+//! - [`identity`]: a host's identity (designs/atem-identity.md): the
+//!   `atem_id` rule (ASCII only) and the `display_name` rule (any script),
+//!   the ones a welcome's `display_name` is read by.
 //!
 //! Contract for Astation: `designs/protocol/atem-client-bindings.md`.
 // The provider-taking `*_with` helpers are called by the UniFFI and WASM
@@ -96,6 +99,7 @@ pub mod host_actions;
 #[cfg(feature = "host")]
 pub mod host_mail;
 pub mod host_work;
+pub mod identity;
 pub mod kit;
 pub mod log;
 pub mod mailbox;

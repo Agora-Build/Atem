@@ -86,6 +86,8 @@ DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"
 cp designs/protocol/fixtures/session/descriptors-v1.json "$OUT/$DESCRIPTOR_VECTOR"
 SUBMIT_VECTOR="atem-client-${VERSION}-session-submit-v1.json"
 cp designs/protocol/fixtures/session/submit-v1.json "$OUT/$SUBMIT_VECTOR"
+IDENTITY_VECTOR="atem-client-${VERSION}-session-identity-v1.json"
+cp designs/protocol/fixtures/session/identity-v1.json "$OUT/$IDENTITY_VECTOR"
 FRAMING_VECTOR="atem-client-${VERSION}-host-work-prompt-framing-v1.json"
 cp designs/protocol/fixtures/host-work/prompt-framing-v1.json "$OUT/$FRAMING_VECTOR"
 FRAMING_SIZE_VECTOR="atem-client-${VERSION}-host-work-framing-size-v1.json"
@@ -127,6 +129,6 @@ cp designs/protocol/fixtures/credentials/device-list-v1.json "$OUT/$CRED_LIST_VE
 ./scripts/atem-client-source-pin.sh "$OUT/$PIN" apple-swiftpm "default (uniffi)" \
   "xcodebuild=$(xcodebuild -version | tr '\n' ' ' | sed 's/ *$//')" \
   "swift=$(swift --version 2>&1 | sed -n 1p)"
-(cd "$OUT" && shasum -a 256 "$ZIP" "atem-client-${VERSION}-atem_client_ffiFFI.h" "$PIN" "$VECTOR" "$WORK_VECTOR" "$DESCRIPTOR_VECTOR" "$SUBMIT_VECTOR" "$FRAMING_VECTOR" "$FRAMING_SIZE_VECTOR" "$FRAMING_HOST_VECTOR" "$CONTROL_VECTOR" "$PUSH_VECTOR" "$WIRE_VECTOR" "$MAIL_VECTOR" "$NATIVE_VECTOR" "$STATION_VECTOR" "$REQUIRED_VECTOR" "$REPORT_VECTOR" "$SIGNER_VECTOR" "$BINDING_VECTOR" "$COPY_VECTOR" "$CRED_VECTOR" "$CRED_LIST_VECTOR" "${ACK_FIXTURES[@]}" > "atem-client-${VERSION}-SHA256SUMS.txt")
+(cd "$OUT" && shasum -a 256 "$ZIP" "atem-client-${VERSION}-atem_client_ffiFFI.h" "$PIN" "$VECTOR" "$WORK_VECTOR" "$DESCRIPTOR_VECTOR" "$SUBMIT_VECTOR" "$IDENTITY_VECTOR" "$FRAMING_VECTOR" "$FRAMING_SIZE_VECTOR" "$FRAMING_HOST_VECTOR" "$CONTROL_VECTOR" "$PUSH_VECTOR" "$WIRE_VECTOR" "$MAIL_VECTOR" "$NATIVE_VECTOR" "$STATION_VECTOR" "$REQUIRED_VECTOR" "$REPORT_VECTOR" "$SIGNER_VECTOR" "$BINDING_VECTOR" "$COPY_VECTOR" "$CRED_VECTOR" "$CRED_LIST_VECTOR" "${ACK_FIXTURES[@]}" > "atem-client-${VERSION}-SHA256SUMS.txt")
 echo "Packaged into $OUT:"
 ls -l "$OUT"

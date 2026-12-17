@@ -1197,6 +1197,11 @@ record! {
         /// The host verifier's report, absent when the host sent none
         /// (Atem's proposal, for Astation's agreement).
         pub verifier: Option<VerifierInventory>,
+        /// What a person calls the host, any script, in its canonical form
+        /// (designs/atem-identity.md), absent when the host sent none: show
+        /// it where the host's `atem_device_id` was shown (Atem's proposal,
+        /// for Astation's agreement).
+        pub display_name: Option<String>,
         /// The whole welcome (canonical JSON).
         pub json: String,
     }

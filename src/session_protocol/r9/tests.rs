@@ -773,6 +773,33 @@ fn welcome_names_the_verifier_inventory() {
     }
 }
 
+/// Every welcome names the host as a person calls it, any script, once the
+/// runtime set it (designs/atem-identity.md; Atem's proposal, for
+/// Astation's agreement): none before, the new one in the welcomes after a
+/// change, a channel already welcomed keeping what it was told. It is no
+/// feature.
+#[test]
+fn welcome_names_the_display_name() {
+    use atem_client::identity::DisplayName;
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("ch-phone", phone());
+    let w = welcome(&mut rig, "ch-phone");
+    assert_eq!(w.display_name, None);
+    assert!(w.to_json()["data"].get("display_name").is_none());
+    rig.engine
+        .set_display_name(Some(DisplayName::new("私のパソコン 🚀").unwrap()));
+    rig.advance(1000);
+    rig.connect("ch-bot", bot());
+    let w = welcome(&mut rig, "ch-bot");
+    assert_eq!(
+        w.display_name.as_ref().map(DisplayName::as_str),
+        Some("私のパソコン 🚀")
+    );
+    assert_eq!(w.to_json()["data"]["display_name"], "私のパソコン 🚀");
+    assert!(!w.features.iter().any(|f| f.contains("display")));
+}
+
 /// Step 3 teaches the host the new device-list entries (project grants,
 /// host-sender revocation, host encryption keys) and advertises nothing: a
 /// welcome after the host carried them lists the features it listed before,
