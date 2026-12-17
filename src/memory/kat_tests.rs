@@ -275,6 +275,15 @@ fn atem_opens_the_fixed_grant() {
 // 32 × bb, boot_id "boot-1", ticket "", time 1760000000, old storage_kid
 // "0a1b2c3d", new storage_kid "4e5f6a7b", unlock-grant sealed_hash = 32 × cc,
 // rotation sealed_hash = 32 × dd, storage key = 32 × ee.
+//
+// Unlock custody (#234; plan row 10): the request's vectors stay (unlock
+// custody keeps `atem-unlock-request-v1` and `atem-unlock-info-v1`). The
+// grant's (`atem-unlock-grant-v1`: UNLOCK_GRANT, SEALED_UNLOCK_GRANT and
+// their test) and the storage-key statements' are the home Astation's v1
+// flow, retired with it at the cutover (plan row 13): behind the custody
+// gate the host accepts only custodians' `atem-unlock-grant-v2`, whose
+// known answers are the custody vectors' `grants` and `grant_checks`
+// (custody_grant_tests.rs runs them through the cred agent).
 const OLD_STORAGE_KID: &str = "0a1b2c3d";
 const NEW_STORAGE_KID: &str = "4e5f6a7b";
 const E_SECRET: [u8; 32] = [0xaa; 32];
@@ -395,6 +404,17 @@ fn unlock_vectors() {
         UNLOCK_INFO
     );
     assert_eq!(hex(&unlock_grant([0xcc; 32]).encode()), UNLOCK_GRANT);
+}
+
+/// The request vector is the host's own request as unlock custody reads it
+/// back in flight: the shared core's one strict reader
+/// (`UnlockRequest::parse`; the host's `atem_id` is ASCII, owner decision
+/// 2026-12-16), byte for byte.
+#[test]
+fn the_request_vector_reads_with_the_one_strict_reader() {
+    let request = UnlockRequest::parse(&unhex(UNLOCK_REQUEST)).unwrap();
+    assert_eq!(request, unlock_request());
+    assert_eq!(hex(&request.encode()), UNLOCK_REQUEST);
 }
 
 #[test]
