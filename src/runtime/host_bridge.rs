@@ -745,6 +745,10 @@ pub struct HostBridge {
     /// The `config.toml` `display_name` last logged as ignored (one
     /// runtime.log line per value, not one per reload).
     display_name_ignored: Option<String>,
+    /// Unlock custody's rotation driver (#234, the custody plan's row 9):
+    /// it runs while custody runs (`custody_runs`), its agent requests off
+    /// the pass (`custody/pass.rs`).
+    pub(super) custody: crate::runtime::custody::Custody,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -994,7 +998,20 @@ impl HostBridge {
             Some(src) => Arc::new(AgentHasher { src: src.clone() }),
             None => Arc::new(NoHasher),
         };
+        // The rotation driver's agent: the running one (never started for
+        // it); none in unit tests unless one gives its own.
+        #[cfg(not(test))]
+        let custody_agent: Arc<dyn crate::runtime::custody::jobs::AgentSource> =
+            Arc::new(crate::runtime::custody::jobs::RunningAgent {
+                lock: profile
+                    .map(|p| p.paths.cred.agent_lock.clone())
+                    .unwrap_or_default(),
+            });
+        #[cfg(test)]
+        let custody_agent: Arc<dyn crate::runtime::custody::jobs::AgentSource> =
+            Arc::new(crate::runtime::custody::jobs::NoAgent);
         let mut bridge = Self {
+            custody: crate::runtime::custody::Custody::new(custody_agent),
             local: None,
             features,
             start_mode: None,
@@ -1620,6 +1637,10 @@ impl HostBridge {
     /// afresh, its kind and the selected Station's origin taken then.
     fn sync_station_link(&mut self, app: &App) {
         let custody = self.custody_runs();
+        if !custody {
+            // The rotation driver starts afresh when custody runs again.
+            self.custody.stop();
+        }
         if !(self.features.controls || custody) {
             self.station = None;
             self.suspension = None;
@@ -1774,6 +1795,9 @@ impl HostBridge {
                 // The fetch took the announced list head; the feed sync
                 // takes its feeds (§11.4), with the control feeds on.
                 StationInbound::Heads(heads, fetch) => {
+                    // A fresh fetch's start, for custody (its retries after a
+                    // `not_a_custodian`).
+                    self.custody.driver.on_heads();
                     calls.extend(fetch.map(StationCall::Fetch));
                     if self.features.controls {
                         calls.extend(self.feed_heads(&heads));
@@ -1855,12 +1879,12 @@ impl HostBridge {
         // Unlock custody's puts unanswered for 35 s retired, after the
         // pass's messages, so an answer read in its put's deadline pass
         // answers it (ruling C1b-a, as the feed sync and the mailboxes);
-        // then the copies handed in this pass (the debug hook's, until the
-        // rotation driver's, row 9), and its puts due.
+        // then the rotation driver's pass (its copies handed in), and its
+        // puts due.
         if let Some(station) = self.station.as_mut() {
             station.custody.tick(now.mono_ms);
         }
-        self.custody_wanted();
+        self.custody_drive(now.mono_ms);
         let Some(station) = self.station.as_mut() else {
             return;
         };
@@ -1894,11 +1918,13 @@ impl HostBridge {
                     .map(StationCall::CustodyPut),
             );
         }
+        let mut custody_put = false;
         for call in calls {
             let sent = self.r9_link.is_some()
                 && call
                     .to_text()
                     .is_some_and(|text| cx.client.try_send_wire(text, false).is_ok());
+            custody_put |= sent && matches!(call, StationCall::CustodyPut(_));
             if !sent {
                 match call {
                     StationCall::Fetch(_) => station.fetch.unsent(),
@@ -1917,6 +1943,17 @@ impl HostBridge {
                 }
             }
         }
+        // Debug builds: the runtime is killed here, a custody put handed to
+        // the link and its answer not read (tests/custody_binary.rs).
+        #[cfg(not(test))]
+        if custody_put {
+            crate::runtime::test_hooks::crash_point(
+                "crash_after_custody_put",
+                "after a custody put went, before its answer",
+            );
+        }
+        #[cfg(test)]
+        let _ = custody_put;
         // The acks the link took are marked sent; one it didn't take, or
         // the shared builder refuses (logged: the first, then at powers of
         // two), stays due.
@@ -2506,6 +2543,7 @@ impl HostBridge {
             "receipts": receipts,
             "receipts_visible": visible,
             "membership_error": self.membership_error,
+            "custody": self.custody.dump(),
             "station": self.station.as_ref().map(|station| {
                 let mut dump = station.dump();
                 // The gates' device-list part now (design I.5.8).

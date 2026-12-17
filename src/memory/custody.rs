@@ -841,8 +841,7 @@ impl CopyWire {
     }
 
     /// The runtime's read-back (`SealedCopy::from_parts`), which it signs
-    /// (the rotation driver, plan row 9, calls it).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// (the rotation driver, plan row 9).
     pub fn sealed(&self) -> Result<SealedCopy> {
         let decode = |text: &str| {
             b64u_decode(text).map_err(|_| anyhow!("a copy's sealed part isn't base64url"))

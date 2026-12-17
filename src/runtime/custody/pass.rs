@@ -1,56 +1,232 @@
-//! Unlock custody's plumbing in the bridge (#234, the custody plan's row
-//! 7(c)): the copies handed to the Station link's custody puts each pass
-//! and the answers they matched. The rotation driver (row 9) takes both
-//! over; until then a debug build's `ATEM_TEST_CUSTODY_PUTS` hook hands
-//! the copies and is told the answers (`test_hooks::custody_puts`), and a
-//! release build has neither: nothing is put. Row 9 drops the hook, or
-//! keeps it only on a test path that also writes the cred agent's write
-//! log: beside the driver, a hook copy the Station stores would read as a
-//! copy the host never wrote (an alarm, and `--again`).
+//! Unlock custody's rotation driver in the bridge (#234, the custody plan's
+//! row 9; the driver is `custody::driver`, its agent requests
+//! `custody::jobs`). Each pass's Station step (`station_pass_at`), while
+//! custody runs: after the Station's messages (their answers handed to the
+//! driver as they were read, [`HostBridge::custody_answered`]) and the
+//! puts' 35 s retirement, the lapsed slots and the agent's replies go to the
+//! driver, its step decides the next agent request, and the copies it gives
+//! are signed here with `host_channel_key` and handed to the Station link's
+//! puts, before the pass's calls go out. Nothing here waits for the cred
+//! agent or the network: the agent's requests run on threads of their own.
+//!
+//! Row 7's stand-in, the debug hook `ATEM_TEST_CUSTODY_PUTS`, is gone (the
+//! plan's fix to row 9): a copy the agent never wrote, stored at the
+//! Station, would read as one the host never wrote (an alarm).
 use super::*;
-use crate::runtime::custody::puts::Answered;
+use crate::runtime::custody::driver::{AnswerJob, Facts, LinkFacts, ListFacts, Out, Puts};
+use crate::runtime::custody::puts::{Answered, CustodyPuts};
+use atem_client::custody::Slot;
+
+/// The Station link's custody slots of this host, as the driver asks.
+struct SlotsOf<'a> {
+    puts: Option<&'a CustodyPuts>,
+    host_id: &'a str,
+}
+
+impl Puts for SlotsOf<'_> {
+    fn may_put(&self, device_id: &str) -> bool {
+        self.puts.is_some_and(|puts| {
+            puts.may_put(&Slot {
+                host_id: self.host_id.to_string(),
+                device_id: device_id.to_string(),
+            })
+        })
+    }
+}
 
 impl HostBridge {
-    /// The copies to put this pass, before the Station step's calls go out
-    /// (`station_pass_at`): the debug hook's files, while custody runs on
-    /// the Station link.
-    pub(in crate::runtime::host_bridge) fn custody_wanted(&mut self) {
-        let Some(station) = self.station.as_mut().filter(|s| s.custody_on()) else {
+    /// The rotation driver's pass (the module docs), at the pass's
+    /// monotonic time `now_mono`. With custody stopped (its gate off, no
+    /// list pinned) the driver starts afresh, and a reply of its earlier
+    /// requests is never read.
+    pub(in crate::runtime::host_bridge) fn custody_drive(&mut self, now_mono: u64) {
+        let on = self.custody_runs() && self.station.as_ref().is_some_and(|s| s.custody_on());
+        if !on {
+            self.custody.stop();
             return;
+        }
+        self.custody.start();
+        let facts = self.custody_facts(now_mono);
+        let lapsed: Vec<String> = self
+            .station
+            .as_mut()
+            .map(|s| s.custody.take_lapsed())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|slot| slot.device_id)
+            .collect();
+        self.custody.driver.on_lapsed(&lapsed);
+        let mut outs = Vec::new();
+        for done in self.custody.take_done() {
+            outs.extend(self.custody.driver.on_done(done, &facts));
+        }
+        let host_id = self
+            .membership
+            .as_ref()
+            .map(|m| m.pin_of().host_id.clone())
+            .unwrap_or_default();
+        let slots = SlotsOf {
+            puts: self.station.as_ref().map(|s| &s.custody),
+            host_id: &host_id,
         };
-        for (file, bytes) in crate::runtime::test_hooks::custody_puts() {
-            let put = atem_client::custody::CustodyObject::parse(&bytes)
-                .map_err(|refusal| refusal.code().to_string())
-                .and_then(|object| {
-                    station
-                        .custody
-                        .put(&object)
-                        .map_err(|e| e.code().to_string())
-                });
-            if let Err(error) = put {
-                crate::runtime::test_hooks::custody_put_done(
-                    &serde_json::json!({"file": file, "error": error}),
-                );
+        outs.extend(self.custody.driver.step(&facts, &slots));
+        self.custody_apply(outs, &facts);
+        self.custody.facts = facts;
+    }
+
+    /// What the driver said to do.
+    fn custody_apply(&mut self, outs: Vec<Out>, facts: &Facts) {
+        let mut outs: std::collections::VecDeque<Out> = outs.into();
+        while let Some(out) = outs.pop_front() {
+            match out {
+                Out::Job(job) => self.custody.start_job(job),
+                Out::Put(copies) => {
+                    for copy in copies {
+                        let device = copy.device_id.clone();
+                        if let Err(why) = self.custody_put(&copy) {
+                            outs.extend(self.custody.driver.on_put_failed(&device, &why, facts));
+                        }
+                    }
+                }
+                Out::DropSlot(device_id) => {
+                    if let (Some(station), Some(m)) = (self.station.as_mut(), &self.membership) {
+                        station.custody.drop_slot(&Slot {
+                            host_id: m.pin_of().host_id.clone(),
+                            device_id,
+                        });
+                    }
+                }
+                Out::Abandon => {
+                    if let Some(station) = self.station.as_mut() {
+                        station.custody.abandon();
+                    }
+                }
+                Out::Line(line) => eprintln!("atem runtime: unlock custody: {line}"),
+                #[cfg_attr(test, allow(unused_variables))]
+                Out::Crash(point) => {
+                    // Debug builds: the runtime is killed here (custody's
+                    // crash points, tests/custody_binary.rs).
+                    #[cfg(not(test))]
+                    crate::runtime::test_hooks::crash_point(point, point);
+                }
             }
         }
     }
 
+    /// A copy the agent sealed, signed with `host_channel_key` and handed to
+    /// the Station link's puts.
+    fn custody_put(&mut self, copy: &crate::memory::custody::CopyWire) -> Result<(), String> {
+        let key = self
+            .host_key
+            .as_ref()
+            .ok_or_else(|| "no host_channel_key loaded".to_string())?;
+        let sealed = copy.sealed().map_err(|e| format!("{e:#}"))?;
+        let object = key
+            .sign_custody(&sealed)
+            .map_err(|e| format!("not signed ({e})"))?;
+        let station = self
+            .station
+            .as_mut()
+            .ok_or_else(|| "no Station link".to_string())?;
+        station
+            .custody
+            .put(&object)
+            .map(|_| ())
+            .map_err(|e| e.code().to_string())
+    }
+
+    /// What the host knows now, for the driver.
+    fn custody_facts(&mut self, now_mono: u64) -> Facts {
+        let deferred = self.list_deferral();
+        let list = self.membership.as_ref().map(|m| {
+            let membership = m.membership();
+            let head = m.head();
+            let custodians = match &self.custody.custodians {
+                Some((at, devices)) if *at == head => devices.clone(),
+                _ => {
+                    let devices: Vec<String> = atem_client::custody::custodians(membership)
+                        .into_iter()
+                        .map(|c| c.device_id)
+                        .collect();
+                    self.custody.custodians = Some((head, devices.clone()));
+                    devices
+                }
+            };
+            let unreconciled = if m.is_frozen() {
+                Some("frozen")
+            } else if m.held().is_some() {
+                Some("held")
+            } else if m.faulted().is_some() {
+                Some("faulted")
+            } else if m.deferred_stop().is_some() {
+                Some("stopped at a deferred entry")
+            } else {
+                None
+            };
+            ListFacts {
+                head_seq: head.seq,
+                host_trust_gen: membership
+                    .host(&m.pin_of().host_id)
+                    .map(|h| h.host_trust_gen),
+                custodians,
+                unreconciled: unreconciled.map(str::to_string),
+            }
+        });
+        let station = self.station.as_ref();
+        let at_station_head = match (station.and_then(|s| s.list_fetch()), &self.membership) {
+            (Some(fetch), Some(m)) => {
+                fetch.part.stopped.is_none() && fetch.part.holds(m.membership(), deferred)
+            }
+            _ => false,
+        };
+        let d_ms = self
+            .work
+            .clock
+            .as_ref()
+            .filter(|c| !c.damaged())
+            .and_then(HostClock::reading)
+            .map(|n| n.d_ms);
+        Facts {
+            mono_ms: now_mono,
+            d_ms,
+            wall_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            list,
+            link: LinkFacts {
+                ready: station.is_some_and(|s| s.custody.ready()),
+                at_station_head,
+            },
+        }
+    }
+
     /// An answer the custody puts matched (`Station::receive_stamped`):
-    /// the debug hook's line for a put's answer; drained and unsolicited
-    /// ones are only counted (the client's dump).
+    /// for the driver, which hands it to the agent with its put's epoch and
+    /// kid; drained and unsolicited ones are only counted (the client's
+    /// dump).
     pub(in crate::runtime::host_bridge) fn custody_answered(&mut self, answered: Answered) {
         let Answered::Put { slot, put, result } = answered else {
             return;
         };
-        let mut line = serde_json::json!({
-            "host_id": slot.host_id,
-            "device_id": slot.device_id,
-            "request_id": put.request_id,
-            "outcome": result.outcome.as_str(),
+        let Ok(object) = put.object() else {
+            return;
+        };
+        let rotation = &object.body().rotation;
+        self.custody.driver.on_answer(AnswerJob {
+            device_id: slot.device_id,
+            epoch: rotation.epoch,
+            storage_kid: rotation.storage_kid.clone(),
+            outcome: result.outcome.as_str().to_string(),
+            // Its exact text (the agent reads it strictly).
+            stored: result
+                .stored()
+                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()),
         });
-        if let Some(stored) = result.stored() {
-            line["stored"] = String::from_utf8_lossy(stored).into_owned().into();
-        }
-        crate::runtime::test_hooks::custody_put_done(&line);
+    }
+
+    /// `atem status`'s `Custody:` line, while custody runs.
+    pub fn custody_status(&self) -> Option<String> {
+        self.custody_runs()
+            .then(|| self.custody.driver.status_line(&self.custody.facts))
     }
 }

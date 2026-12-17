@@ -134,6 +134,14 @@ pub struct StatusReport {
     /// `host.native_mail`: the opt-ins, or the debug hook) and the file
     /// exists.
     pub host_key: Option<Line>,
+    /// Unlock custody (`Custody:`, e2e-encryption.md "Unlock custody
+    /// (#234)"; the custody plan's row 9): what the running runtime's
+    /// rotation driver reports, only while custody runs there (its gate,
+    /// debug-only until the cutover, and a pinned list): `pending …` until
+    /// the first rotation completes (Astation's item 7), who holds the key,
+    /// a rotation under way or what one waits for, an alarm (let running
+    /// work finish, then `atem unpair`, then `atem pair`), no custodian.
+    pub custody: Option<Line>,
     /// `Agent hosting:` only while `runtime.toml` exists and doesn't load:
     /// why, as the runtime says it when it turns hosting off
     /// (designs/agent-workspaces.md §8: a version 1 file, a profile's
@@ -449,6 +457,13 @@ pub fn gather_full(
         } => status.workspaces.as_ref().and_then(workspaces_line),
         _ => None,
     };
+    let custody = match runtime {
+        Look::Running {
+            status: Some(status),
+            ..
+        } => status.custody.clone().map(Line::new),
+        _ => None,
+    };
     // What the running runtime runs, never this process's own environment.
     let host_key = matches!(
         runtime,
@@ -500,6 +515,7 @@ pub fn gather_full(
         host_senders,
         workspaces,
         host_key: host_key_line(src, host_key),
+        custody,
         hosting: hosting_line(src),
         notes,
     }
@@ -1002,6 +1018,9 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.home {
         out.push_str(&format!("{:<16}{}\n", "Home Astation:", line.value));
     }
+    if let Some(line) = &report.custody {
+        out.push_str(&format!("{:<16}{}\n", "Custody:", line.value));
+    }
     if let Some(line) = &report.host_senders {
         out.push_str(&format!("{:<16}{}\n", "Host senders:", line.value));
     }
@@ -1257,6 +1276,7 @@ pub(crate) mod tests {
             host_senders: None,
             workspaces: None,
             host_key: None,
+            custody: None,
             hosting: None,
             notes: Vec::new(),
         };
@@ -1415,6 +1435,7 @@ pub(crate) mod tests {
             host_senders: None,
             workspaces: None,
             host_key: None,
+            custody: None,
             hosting: None,
             notes: Vec::new(),
         };
@@ -1550,6 +1571,39 @@ pub(crate) mod tests {
         );
         // No runtime, no line.
         assert_eq!(report(dir.path()).clock, None);
+    }
+
+    /// Unlock custody's line (the custody plan's row 9), when the runtime
+    /// reports one (custody runs there): `Custody:`, custody pending until
+    /// the first rotation completes (Astation's item 7), after the home's
+    /// line and before the clock's. None without it, and none without a
+    /// runtime (the gate is the runtime's).
+    #[test]
+    fn the_custody_line_shows_what_the_runtime_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Sources::in_dir(dir.path());
+        let quiet = gather_full(&src, None, &running(RuntimeStatus::default()));
+        assert_eq!(quiet.custody, None);
+        assert!(!render(&quiet).contains("Custody:"));
+        let text = crate::runtime::custody::driver::PENDING;
+        let pending = gather_full(
+            &src,
+            None,
+            &running(RuntimeStatus {
+                custody: Some(text.into()),
+                clock: Some("c".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(pending.custody, Some(Line::new(text)));
+        let shown = render(&pending);
+        assert!(
+            shown.contains(&format!("\nCustody:        {text}\n")),
+            "{shown}"
+        );
+        assert!(shown.find("Custody:") < shown.find("Clock:"), "{shown}");
+        assert!(shown.contains("Custody:        pending"), "{shown}");
+        assert_eq!(report(dir.path()).custody, None);
     }
 
     /// The host senders' line (host-work-v1 §11; #227 review I2), when the

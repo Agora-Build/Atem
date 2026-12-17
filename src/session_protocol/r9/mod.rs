@@ -245,6 +245,17 @@ impl HostKey {
         atem_client::host_mail::seal_envelope(&self.keys, &self.id, fields, plain, recipient_enc)
     }
 
+    /// An unlock custody copy the cred agent sealed (e2e-encryption.md
+    /// "Unlock custody (#234)", "The signature"; plan ruling O2: the agent
+    /// builds and seals the body, the runtime only signs it), signed by
+    /// this key.
+    pub fn sign_custody(
+        &self,
+        copy: &atem_client::custody::SealedCopy,
+    ) -> atem_client::Result<atem_client::custody::CustodyObject> {
+        copy.sign(&self.keys, &self.id)
+    }
+
     /// An `atem-result` this host signs back to a host sender (delegated
     /// host-work II.4.4): a status object sealed to `recipient_enc` (the
     /// shared core's `seal_result`).

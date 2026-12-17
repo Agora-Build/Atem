@@ -506,6 +506,14 @@ pub struct RuntimeStatus {
     /// key:` from that file only then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_key: bool,
+    /// Unlock custody's line (e2e-encryption.md "Unlock custody (#234)";
+    /// the custody plan's row 9, `HostBridge::custody_status`): only while
+    /// custody runs (its debug-only gate until the cutover, a pinned list):
+    /// custody pending until the first rotation completes (Astation's item
+    /// 7, #234 7777373284), who holds the key, a rotation under way, what
+    /// one waits for, an alarm, no custodian.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<String>,
 }
 
 /// What `atem status`'s `Delegated:` line shows.

@@ -1878,6 +1878,7 @@ impl Server {
                 .as_ref()
                 .and_then(HostBridge::host_senders_status),
             host_key: app.host_features.host_key(),
+            custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
         }
     }
 
