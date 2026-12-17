@@ -1331,3 +1331,33 @@ fn the_swaps_stale_temps_are_settled_at_the_start() {
         .collect();
     assert_eq!(kept, [b"{\"version\":1,\"dev".to_vec()]);
 }
+
+/// Row 9 (R48, `unlock_owed`): a custodian's v2 grant that unlocks the
+/// agent (`custody_unlock_finish`) owes a custody rotation: the agent's
+/// `custody_status.unlock_owed` is set, as for every unlock; a refused
+/// grant leaves it unset, and a completion clears it.
+#[test]
+fn a_custodians_grant_owes_a_rotation() {
+    let host = locked_host();
+    assert!(!host.agent.custody_status().unwrap().unlock_owed, "locked");
+    let (_, _, request) = ask(&host);
+    let mac = custodian(&host, "dev-mac");
+    let bad = mac.grant_edited(&request, OLD_KID, &OLD_KEY, |g| {
+        g.signer = "dev-evil".into()
+    });
+    assert!(finish(&host, &request, &bad).is_err());
+    assert!(!host.agent.custody_status().unwrap().unlock_owed, "refused");
+    finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap();
+    assert!(
+        host.agent.custody_status().unwrap().unlock_owed,
+        "unlocked by a custodian's grant"
+    );
+    let mut store = ReferenceStore::default();
+    let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    put_all(&host, &mut store, &copies, 7);
+    host.agent.custody_complete(vec![]).unwrap();
+    assert!(
+        !host.agent.custody_status().unwrap().unlock_owed,
+        "completed"
+    );
+}
