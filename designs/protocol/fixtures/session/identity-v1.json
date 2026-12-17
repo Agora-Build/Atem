@@ -572,8 +572,8 @@
       "wire": false
     },
     {
-      "at": "U+E000",
-      "input": "pua",
+      "at": "U+E001",
+      "input": "pua",
       "name": "private_use",
       "refused": "private_use",
       "wire": false

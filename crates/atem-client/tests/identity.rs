@@ -263,9 +263,11 @@ fn identity_vectors() -> Value {
         ),
         refused(
             "private_use",
-            "pua\u{e000}",
+            // U+E001, not U+E000: the Swift suite uses U+E000 as its
+            // stand-in for U+FEFF and refuses a vector file that holds it.
+            "pua\u{e001}",
             "private_use",
-            Some('\u{e000}'),
+            Some('\u{e001}'),
         ),
         refused(
             "private_use_plane_15",
