@@ -9,8 +9,8 @@
 //!                    ── finish(hello) ──▶
 //! AwaitWelcome::on_frame ◀── rec 0 ─────── welcome | session error
 //! Attached: list / acquire / submit / receipt_query / approval_seen /
-//!           revoke_grant / membership / control_records / host_enc_key_get,
-//!           and on_frame → events
+//!           revoke_grant / membership / control_records / host_enc_key_get /
+//!           unlock_get / unlock_answer, and on_frame → events
 //! ```
 //!
 //! Sans-I/O like the channel: the caller moves frames, passes the monotonic
@@ -436,6 +436,7 @@ impl AwaitWelcome {
             control_records: HashMap::new(),
             host_enc_key: HashSet::new(),
             host_enc_key_new: HashMap::new(),
+            unlock: HashMap::new(),
             host_senders_status: None,
             host_policy: HostPolicyTracker::new(&welcome, false),
             channel: self.channel,
@@ -561,6 +562,15 @@ enum Outstanding {
     Lease(String),
 }
 
+/// An unlock op awaiting its answer (`unlock_get` its `unlock_pending`,
+/// with the hint's plaintext its request must match; `unlock_answer` its
+/// `unlock_result`), as sent.
+#[derive(Debug, Clone)]
+enum UnlockAsked {
+    Get(crate::session::unlock::UnlockGet, crate::push::UnlockPlain),
+    Answer(Box<crate::session::unlock::UnlockAnswer>),
+}
+
 /// A welcomed attachment: the channel, the `welcome`, and r8's machines.
 pub struct Attached {
     host_work: HashMap<String, crate::session::host_work::Request>,
@@ -572,6 +582,9 @@ pub struct Attached {
     /// `host_enc_key_new` requests awaiting their answers: the request's
     /// `id` and its `request_id`.
     host_enc_key_new: HashMap<String, String>,
+    /// `unlock_get` and `unlock_answer` requests awaiting their answers, by
+    /// `id`.
+    unlock: HashMap<String, UnlockAsked>,
     host_senders_status: Option<String>,
     channel: Channel,
     welcome: Welcome,
@@ -717,12 +730,22 @@ impl Attached {
     }
 
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
-    /// work ops, `control_records`, `host_enc_key_get` and `host_enc_key_new`
-    /// are checked first, as their own methods check them: against the
-    /// features the host advertised, with their request tracked until the
-    /// host answers.
+    /// work ops, `control_records`, `host_enc_key_get`, `host_enc_key_new`,
+    /// `unlock_get` and `unlock_answer` are checked first, as their own
+    /// methods check them: against the features the host advertised, with
+    /// their request tracked until the host answers.
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
         let data = &message["data"];
+        if message["type"] == "session" && data["op"] == "unlock_get" {
+            // Its answer is checked against the hint: only through the
+            // method, which takes the hint's plaintext.
+            return Err(ConnectError::Request(
+                "an unlock_get needs its hint: use send_unlock_get",
+            ));
+        }
+        if message["type"] == "session" && data["op"] == "unlock_answer" {
+            return self.send_unlock_message(message, None, now_ms);
+        }
         if message["type"] == "session" && data["op"] == "control_records" {
             return self.send_control_records_message(message, now_ms);
         }
@@ -815,13 +838,14 @@ impl Attached {
 
     /// Whether `id` names a request still waiting for its answer, in any of
     /// the request maps (host work, `control_records`, `host_enc_key_get`,
-    /// `host_enc_key_new`): one id is one pending request, so an
-    /// `error{re}` can only ever name one.
+    /// `host_enc_key_new`, the unlock ops): one id is one pending request,
+    /// so an `error{re}` can only ever name one.
     fn id_pending(&self, id: &str) -> bool {
         self.host_work.contains_key(id)
             || self.control_records.contains_key(id)
             || self.host_enc_key.contains(id)
             || self.host_enc_key_new.contains_key(id)
+            || self.unlock.contains_key(id)
     }
 
     /// `list`: the registry snapshot (and subscribes to changes).
@@ -1309,6 +1333,91 @@ impl Attached {
         Ok(frame)
     }
 
+    /// `unlock_get`: a custodian fetches the request of the unlock its
+    /// `unlock_requested` hint named ([`crate::session::unlock::unlock_get`];
+    /// e2e-encryption.md "Unlock custody (#234)"), with what it opened from
+    /// that hint (`hinted`, [`crate::push::UnlockHint::open`]). Only to a host
+    /// that advertised `host.unlock` ("host feature not available"
+    /// otherwise: nothing is sealed). The answer, an `unlock_pending`
+    /// echoing this request's `id` and `unlock_id`, arrives as a `session`
+    /// [`Event::Family`] message (read it with
+    /// [`crate::session::unlock::UnlockPending::from_data`]) only when its
+    /// request's SHA-256 is the hint's `request_hash`: the core checks it
+    /// here, so no app has to ([`crate::session::unlock::UnlockPending::matches`]);
+    /// one that isn't is a malformed host message ("not the hinted
+    /// request"), and the app shows the owner nothing. A hand-built
+    /// `unlock_get` through [`Attached::send`] is refused: it has no hint.
+    pub fn send_unlock_get(
+        &mut self,
+        unlock_id: &str,
+        hinted: &crate::push::UnlockPlain,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let id = new_id();
+        let message = crate::session::unlock::unlock_get(&id, unlock_id);
+        let frame = self.send_unlock_message(&message, Some(hinted), now_ms)?;
+        Ok((id, frame))
+    }
+
+    /// `unlock_answer`: a custodian's grant or denial of the unlock
+    /// `unlock_id` ([`crate::session::unlock::unlock_answer`]). Only to a
+    /// host that advertised `host.unlock`. The answer, an `unlock_result`
+    /// echoing this request's `id` and `unlock_id`, arrives as a `session`
+    /// [`Event::Family`] message (read it with
+    /// [`crate::session::unlock::UnlockResult::from_data`]). After a lost
+    /// result, send the same answer again (a fresh `id`): the host gives it
+    /// the outcome its first copy got.
+    pub fn send_unlock_answer(
+        &mut self,
+        unlock_id: &str,
+        body: &crate::session::unlock::AnswerBody,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let id = new_id();
+        let frame = self.send(
+            &crate::session::unlock::unlock_answer(&id, unlock_id, body),
+            now_ms,
+        )?;
+        Ok((id, frame))
+    }
+
+    /// An `unlock_get` (with its hint's plaintext) or `unlock_answer`
+    /// message, however it was built: read as the host reads it, sent only
+    /// to a host that advertised `host.unlock` and tracked until its answer
+    /// comes ([`Attached::on_frame`] takes no answer nobody asked for). At
+    /// most 64 wait at once.
+    fn send_unlock_message(
+        &mut self,
+        message: &Value,
+        hinted: Option<&crate::push::UnlockPlain>,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        use crate::session::unlock::{UnlockAnswer, UnlockGet, unlock_allowed};
+        if !unlock_allowed(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        let plain = message.to_string();
+        let (id, asked) = if message["data"]["op"] == "unlock_get" {
+            let get = UnlockGet::decode(plain.as_bytes()).map_err(ConnectError::Request)?;
+            let hinted = hinted.ok_or(ConnectError::Request(
+                "an unlock_get needs its hint: use send_unlock_get",
+            ))?;
+            (get.id.clone(), UnlockAsked::Get(get, hinted.clone()))
+        } else {
+            let answer = UnlockAnswer::decode(plain.as_bytes()).map_err(ConnectError::Request)?;
+            (answer.id.clone(), UnlockAsked::Answer(Box::new(answer)))
+        };
+        if self.id_pending(&id) {
+            return Err(ConnectError::Request("duplicate unlock id"));
+        }
+        if self.unlock.len() >= 64 {
+            return Err(ConnectError::Request("too many unlock requests"));
+        }
+        let frame = self.seal(message, now_ms)?;
+        self.unlock.insert(id, asked);
+        Ok(frame)
+    }
+
     /// Opens one record and runs it through the machines. A failed record
     /// closes the channel (`ConnectError::Channel`).
     pub fn on_frame(&mut self, frame: &[u8], now_ms: u64) -> Result<Vec<Event>, ConnectError> {
@@ -1409,12 +1518,49 @@ impl Attached {
                     request: None,
                 })]);
             }
+            Incoming::UnlockPending(pending) => {
+                let hinted = match self.unlock.get(&pending.re) {
+                    Some(UnlockAsked::Get(get, hinted)) if pending.answers(get) => hinted,
+                    _ => return Err(ConnectError::Malformed("unbound unlock answer")),
+                };
+                // The request the hint announced, or nothing: a custodian
+                // never shows the owner, or grants, another (e2e-encryption.md
+                // "The fetch and the answer").
+                let matches = pending.matches(hinted);
+                self.unlock.remove(&pending.re);
+                if !matches {
+                    return Err(ConnectError::Malformed("not the hinted request"));
+                }
+                return Ok(vec![Event::Family(FamilyMessage {
+                    family: "session".into(),
+                    data: Some(pending.to_json()["data"].clone()),
+                    binding: None,
+                    request: None,
+                })]);
+            }
+            Incoming::UnlockResult(result) => {
+                let bound = matches!(
+                    self.unlock.get(&result.re),
+                    Some(UnlockAsked::Answer(answer)) if result.answers(answer)
+                );
+                if !bound {
+                    return Err(ConnectError::Malformed("unbound unlock answer"));
+                }
+                self.unlock.remove(&result.re);
+                return Ok(vec![Event::Family(FamilyMessage {
+                    family: "session".into(),
+                    data: Some(result.to_json()["data"].clone()),
+                    binding: None,
+                    request: None,
+                })]);
+            }
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {
                     self.host_work.remove(re);
                     self.control_records.remove(re);
                     self.host_enc_key.remove(re);
                     self.host_enc_key_new.remove(re);
+                    self.unlock.remove(re);
                     if self.host_senders_status.as_ref() == Some(re) {
                         self.host_senders_status = None;
                     }

@@ -910,5 +910,3254 @@
     "signing_input_hex": "0000000c6174656d2d7365656e2d7631000001827b226163636f756e745f6964223a22616363742d746573742d31222c22617070726f76616c5f6964223a2238633365396436622d316634302d346235322d386461652d346635613662376338643965222c22637265617465645f6174223a313739333236343030353030302c226465766963655f6964223a226465762d70686f6e65222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c2270726f636573735f67656e223a2233333333333333332d333333332d343333332d383333332d333333333333333333333333222c227365656e5f6174223a313739333236343032353030302c2273657373696f6e5f6964223a227365732d616161616161616161616161222c2274797065223a226174656d2d7365656e222c2276223a317d"
   },
   "seen_signing_input_hex": "0000000c6174656d2d7365656e2d7631000001827b226163636f756e745f6964223a22616363742d746573742d31222c22617070726f76616c5f6964223a2238633365396436622d316634302d346235322d386461652d346635613662376338643965222c22637265617465645f6174223a313739333236343030353030302c226465766963655f6964223a226465762d70686f6e65222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c2270726f636573735f67656e223a2232323232323232322d323232322d343232322d383232322d323232323232323232323232222c227365656e5f6174223a313739333236343032353030302c2273657373696f6e5f6964223a227365732d616161616161616161616161222c2274797065223a226174656d2d7365656e222c2276223a317d",
+  "unlock_cross_kind": [
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 0,
+      "name": "unlock_open_to_the_approval_verifier",
+      "verifier": "approval"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 0,
+      "name": "unlock_open_to_the_alert_verifier",
+      "verifier": "alert"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 5,
+      "name": "unlock_resolved_to_the_approval_verifier",
+      "verifier": "approval"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 5,
+      "name": "unlock_resolved_to_the_alert_verifier",
+      "verifier": "alert"
+    },
+    {
+      "code": "malformed",
+      "from": "open",
+      "index": 0,
+      "name": "approval_open_to_the_unlock_verifier",
+      "verifier": "unlock"
+    },
+    {
+      "code": "malformed",
+      "from": "resolved",
+      "name": "approval_resolved_to_the_unlock_verifier",
+      "verifier": "unlock"
+    },
+    {
+      "code": "malformed",
+      "from": "outcome_unknown",
+      "index": 0,
+      "name": "alert_to_the_unlock_verifier",
+      "verifier": "unlock"
+    }
+  ],
+  "unlock_errors": [
+    {
+      "data": {
+        "code": "forbidden",
+        "detail": "not an unlock custodian at the host's head",
+        "id": "aaaaaaaa-0000-4000-8000-0000000000d6",
+        "op": "error",
+        "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+        "v": 1
+      },
+      "type": "session"
+    },
+    {
+      "data": {
+        "code": "stale_target",
+        "detail": "no open unlock of that id",
+        "id": "aaaaaaaa-0000-4000-8000-0000000000d6",
+        "op": "error",
+        "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+        "v": 1
+      },
+      "type": "session"
+    },
+    {
+      "data": {
+        "code": "invalid_request",
+        "detail": "not an unlock_answer message",
+        "id": "aaaaaaaa-0000-4000-8000-0000000000d6",
+        "op": "error",
+        "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+        "v": 1
+      },
+      "type": "session"
+    },
+    {
+      "data": {
+        "code": "unsupported_version",
+        "detail": "host.unlock is not advertised",
+        "id": "aaaaaaaa-0000-4000-8000-0000000000d6",
+        "op": "error",
+        "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+        "v": 1
+      },
+      "type": "session"
+    }
+  ],
+  "unlock_note": "Hints of kind unlock_requested (e2e-encryption.md \"Unlock custody (#234)\", agreed with Astation, #120 7727695614; the ack, the ops' wire and the resolutions of a retry agreed with Astation, #234 7777373284): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` with a `state` (open: recipient and sealed_hash; resolved: reason granted, denied or expired, and resolved_at, no recipient or seal). The sealed plaintext is jcs({\"request_hash\"}), SHA-256 of the atem-unlock-request-v1 statement (custody/custody-v1.json's requests for-epoch-2 for U and L, for-epoch-1 for R). info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"unlock_requested\", unlock_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). unlock_requested: U's opens to dev-mac and dev-phone, its retry R's (a new unlock), L's open to dev-phone signed later for a custodian promoted while L was open (its own created_at, the unlock's expires_at: a window of 150 s; Atem's reading, for Astation's agreement), then U's and R's resolved hints (the run ended by a grant: both resolved). The window is expires_at after created_at by at most 300000 ms. unlock_requested_acks are the push_ack entries, device_id on opens only. Each unlock_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps U's dev-phone envelope unless the case is about the seal. unlock_requested_sequences: the book's verdicts as the hints come. unlock_ops: each op's messages, valid or refused by its reader (unlock_pending's request is for-epoch-2's statement with its unlock-auth signature; unlock_answer's grant is custody-v1.json's by-dev-mac). unlock_errors: the host's refusals, session-v1 §7's error{re, code, detail}. unlock_same_answers: an answer's digest is SHA-256 of jcs({unlock_id, grant | denied}) (everything but the message id); a byte-identical resend gets its first copy's outcome (agreed), byte-identical meaning the same JSON content whatever the key order, white space or string escapes (R39, Atem's reading, for Astation's agreement). unlock_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). unlock_requested_invalid_acks: ack entries of the kind that don't read (exactly 8 fields for an open, 7 for a resolved hint).",
+  "unlock_ops": [
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get",
+      "op": "unlock_get",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "extra": 1,
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_unknown_field",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "request_id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_request_id",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_needs_an_unlock_id",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "op": "unlock_get",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_needs_an_id",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "unlock_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_unlock_id_v5",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "unlock_id": "3F2A9C4E-8B1D-4E6F-9A7B-2C5D8E1F4A6B",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_unlock_id_upper_case",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "op": "unlock_get",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_id_v5",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 2
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_version",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "terminal"
+      },
+      "name": "unlock_get_is_a_session_message",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "op": "unlock_get",
+          "unlock_id": null,
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_get_unlock_id_not_null",
+      "op": "unlock_get",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending",
+      "op": "unlock_pending",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ==",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_request_of_1024_bytes",
+      "op": "unlock_pending",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "extra": 1,
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_unknown_field",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_needs_re",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_needs_a_signature",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "request_id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_request_id",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_empty_request",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_request_of_1025_bytes",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpK",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_signature_of_63_bytes",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAAA=",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_signature_of_65_bytes",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_base64url",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_unpadded",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAB==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_non_canonical_padding_bits",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_unlock_id_v5",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
+          "op": "unlock_pending",
+          "re": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "request": "AAAAFmF0ZW0tdW5sb2NrLXJlcXVlc3QtdjEAAAALYWNjdC10ZXN0LTEAAAAGaG9zdC1hAAAABmJvb3QtMQAAAAAAAAAgFMqeTTh7zPNXRuBAfaqsxrKKT4RF71pRWIlNuYPiQHAAAAAgu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sAAAAIAAAAAGrjChYAAAAINWM2ZDdlOGY=",
+          "signature": "ze72j/nnNSRmsQ5lyc+EffNKqD+3vbfWpgRjJRksqCK88KLp0FyizqxcU26aYXVAgoXl4aeq7SRpTqO4bJpKAA==",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_pending_re_v5",
+      "op": "unlock_pending",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_grant",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_storage_kid_not_current",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "owner_denied",
+            "reason": "Denied on dev-mac",
+            "revoked": true
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_owner_denied_and_revoked",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "not_a_custodian",
+            "reason": "refused"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_code_not_a_custodian",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "bad_request",
+            "reason": "refused"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_code_bad_request",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "no_custody",
+            "reason": "refused"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_code_no_custody",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "reason": "refused"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_code_storage_kid_not_current",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "time",
+            "reason": "refused"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_code_time",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "copy_too_old",
+            "reason": "refused"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_code_copy_too_old",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "owner_denied",
+            "reason": "refused"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_code_owner_denied",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid",
+            "revoked": false
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_revoked_false",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééab"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_reason_of_256_bytes",
+      "op": "unlock_answer",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_both",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_neither",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "extra": 1,
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_unknown_field",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "request_id": "aaaaaaaa-0000-4000-8000-0000000000d1",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_request_id",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_needs_an_unlock_id",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_unlock_id_v5",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_id_v5",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "extra": 1,
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_grant_unknown_field",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw=="
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_grant_without_statement",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_grant_base64url",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "grant": null,
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_grant_null",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "busy",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_unknown_code",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "signer_unknown",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_a_hosts_grant_code",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_needs_a_code",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_needs_a_reason",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": ""
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_empty_reason",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééabc"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_reason_of_257_bytes",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "  　"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_blank_reason",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "no\ncopy"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_reason_with_a_line_feed",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "no​copy"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_reason_with_a_format_character",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "no copy"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_reason_with_a_line_separator",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "no copy"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_reason_with_a_paragraph_separator",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid",
+            "revoked": "true"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_revoked_a_string",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid",
+            "text": "x"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_denied_unknown_field",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "at": 1,
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_held_unknown_field",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4E5F6A7B"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_held_kid_upper_case",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 0,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_held_epoch_zero",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": null,
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_answer_held_null",
+      "op": "unlock_answer",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "accepted",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_accepted",
+      "op": "unlock_result",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "recorded",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_recorded",
+      "op": "unlock_result",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "refused",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_refused",
+      "op": "unlock_result",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "ended",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_ended",
+      "op": "unlock_result",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "granted",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_unknown_outcome",
+      "op": "unlock_result",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "RECORDED",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_outcome_upper_case",
+      "op": "unlock_result",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_needs_an_outcome",
+      "op": "unlock_result",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "recorded",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_needs_re",
+      "op": "unlock_result",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "recorded",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "reason": "x",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_unknown_field",
+      "op": "unlock_result",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "recorded",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "request_id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_request_id",
+      "op": "unlock_result",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d4",
+          "op": "unlock_result",
+          "outcome": "recorded",
+          "re": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "unlock_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "unlock_result_unlock_id_v5",
+      "op": "unlock_result",
+      "valid": false
+    }
+  ],
+  "unlock_requested": [
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264007000,
+        "expires_at": 1793264307000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "recipient": {
+          "device_id": "dev-mac",
+          "enc_kid": "742c1f83d7133047"
+        },
+        "sealed_hash": "8df01461aa38f26a15590068f4fbe09dabc17c98e968df8109fa1cdfa3fde44a",
+        "state": "open",
+        "type": "atem-push-hint",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "v": 1
+      },
+      "ct": "pSuaxJAxYXPo81A6D2TU2cl5loX_2dJ945K_-k4OAD4S6saxjVBTJ5bk2q2y8J1hNUdUC44KqHG2forD0hxLABCqOhCtaZClDksY3YTEx8luamSCTGJ_aSQDF18rDThXCcFX",
+      "enc": "bnpg-NgW-gID7M1bE4yl_VxSpQE87L8vop-TbpEzJCI",
+      "sig": "IcM_oHmWpy0UcbMed2WX4G087QFRKKojOkMYdfJxIdNFWLbPsHfBA4fI9sU7dQ_hRJxd-UTVCgF1XbXzGE09BQ"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264007000,
+        "expires_at": 1793264307000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "recipient": {
+          "device_id": "dev-phone",
+          "enc_kid": "07b69e3ee18d1695"
+        },
+        "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+        "state": "open",
+        "type": "atem-push-hint",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "v": 1
+      },
+      "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+      "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+      "sig": "Wi1sCW7JaOfxgY_i7bK07kDlAqrzFkvjU8aVn8C_gRdMSubtvfztpH6VChD2fZ2nDeDNNUeWiZIpqvspVjpiAw"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264012000,
+        "expires_at": 1793264312000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "recipient": {
+          "device_id": "dev-mac",
+          "enc_kid": "742c1f83d7133047"
+        },
+        "sealed_hash": "d21c1cc8a884a9ed8a1f555a56f298af3c1b8fa1b679a43ed2c9e888e7a15b16",
+        "state": "open",
+        "type": "atem-push-hint",
+        "unlock_id": "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a",
+        "v": 1
+      },
+      "ct": "B2Loxr65F2JNz_STjpffugrGk00_VodePRebjJWrEar9Nmnm6_zreLVDVs26ootvshFGh-1JwuHWh82xPBvS6EAvxTYOSHGq2JvNbI7v1Fsl4W6ogIb18cZUUBLNzUN-P4fo",
+      "enc": "TeHsd5VCueJUga8sNJbjbJicOHhTE6cgodgBYFSwHW8",
+      "sig": "YUocnPj-iuAvX4bQARHNb4UQFfjvR9e3OUB_-anLIuy8HCv6Ynj-r3tJ6TcQ_SAtTW219lCqvK0IXKV6rFhkCw"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264012000,
+        "expires_at": 1793264312000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "recipient": {
+          "device_id": "dev-phone",
+          "enc_kid": "07b69e3ee18d1695"
+        },
+        "sealed_hash": "f46e0ef90f033258f60064e4a482cfdff5f97eb9833c2cf95890342a2462550e",
+        "state": "open",
+        "type": "atem-push-hint",
+        "unlock_id": "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a",
+        "v": 1
+      },
+      "ct": "-VlyvNKXmseMmBMc-BUQ4agthhdQXgQ3D8peAWLOKMMaTCuEe2oUAPhbz-izsHUpwMfqxB91WYPBAVU1BuOHJtupFIumhf7CeFcevK0tQxr9IkF7kFngRVs1GntNBo5I8_8R",
+      "enc": "_2jLtVK3bxJ6zEiCecvz_U2sPSoT8nuf01RHC9rPQVY",
+      "sig": "20C-ZbGZ-CzwnVpLliitCFiGzrwuiBurYiOM_FQ-8WTgVV6-Hp5WTlM6RdTQtphWKE5GtDRPCFsI35w6EjsECg"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264008000,
+        "expires_at": 1793264158000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "recipient": {
+          "device_id": "dev-phone",
+          "enc_kid": "07b69e3ee18d1695"
+        },
+        "sealed_hash": "9cb81d8418a0a4df73f824621f40a18947545ef57cce040595e159bc9fb390dd",
+        "state": "open",
+        "type": "atem-push-hint",
+        "unlock_id": "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        "v": 1
+      },
+      "ct": "5D2pt-x8-FDCfnqbnW2T7sI9_ACwv43kt2gpCel1LRmb50wOAGJz_3jh_2kQ04_SwKV5yZOdAfbPLtcMdcO0mie55z0enVaRoiVG8_AT0poU7RQmE1Fivx5ZJDQWgfZlqMf1",
+      "enc": "WQ0xr7p8nRfl2djsQjWgxxk90jrTLr3KeSJv223Zqyc",
+      "sig": "IMOO0aGZQqs9l3BnKyn0nALToyem9VtpUyr8cKe6dO2Nmiq0j2wPXndTNWTPDderUckDQS0-ohm2dKsFq1k_AA"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264007000,
+        "expires_at": 1793264307000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "reason": "granted",
+        "resolved_at": 1793264027000,
+        "state": "resolved",
+        "type": "atem-push-hint",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "v": 1
+      },
+      "sig": "V-s5tbqly7BvZRMpKWvXxCMJpjfCkPS9a12AXfKw1nTvo0lALfVGB8qhzqAhIAyOd_tqduA7pHogbPQfT3VsCg"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264012000,
+        "expires_at": 1793264312000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "reason": "granted",
+        "resolved_at": 1793264027000,
+        "state": "resolved",
+        "type": "atem-push-hint",
+        "unlock_id": "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a",
+        "v": 1
+      },
+      "sig": "ooWMGZAZG0VKH81RrVoYgR8lwCt1FnkBdsb4yy-eS7LkNmt5Fu5AvY06Z2x2pFPRFrqMhWv6EbMsOgJbVaj8Cg"
+    }
+  ],
+  "unlock_requested_acks": [
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-mac",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "unlock_requested",
+      "state": "open",
+      "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+    },
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-phone",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "unlock_requested",
+      "state": "open",
+      "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+    },
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-mac",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "unlock_requested",
+      "state": "open",
+      "unlock_id": "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a"
+    },
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-phone",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "unlock_requested",
+      "state": "open",
+      "unlock_id": "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a"
+    },
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-phone",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "unlock_requested",
+      "state": "open",
+      "unlock_id": "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+    },
+    {
+      "account_id": "acct-test-1",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "unlock_requested",
+      "state": "resolved",
+      "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+    },
+    {
+      "account_id": "acct-test-1",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "unlock_requested",
+      "state": "resolved",
+      "unlock_id": "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a"
+    }
+  ],
+  "unlock_requested_details": [
+    {
+      "ct_hex": "a52b9ac490316173e8f3503a0f64d4d9c9799685ffd9d27de392bffa4e0e003e12eac6b18d50532796e4daadb2f09d613547540b8e0aa871b67e8ac3d21c4b0010aa3a10ad6990a50e4b18dd84c4c7c96e6a64824c627f692403175f2b0d385709c157",
+      "device_id": "dev-mac",
+      "enc_hex": "6e7a60f8d816fa0203eccd5b138ca5fd5c52a5013cecbf2fa29f936e91332422",
+      "enc_kid": "742c1f83d7133047",
+      "ikmE_hex": "e18ce18827c14508614bb0207d4dc5131fd7b4d6a7f597d1cfa450230bf76f01",
+      "ikm_label": "unlock-U-dev-mac",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6100000008000000000000000100000010756e6c6f636b5f7265717565737465640000002433663261396334652d386231642d346536662d396137622d32633564386531663461366200000008000001a186dd375800000008000001a186e1cb38000000076465762d6d61630000001037343263316638336437313333303437",
+      "plain_jcs": "{\"request_hash\":\"126c92a89f31fc7891d8cf55724c8aed0a314afa5dbfa53b0e542e9067f9008d\"}",
+      "sealed_hash": "8df01461aa38f26a15590068f4fbe09dabc17c98e968df8109fa1cdfa3fde44a",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d67b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030373030302c22657870697265735f6174223a313739333236343330373030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22756e6c6f636b5f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d6d6163222c22656e635f6b6964223a2237343263316638336437313333303437227d2c227365616c65645f68617368223a2238646630313436316161333866323661313535393030363866346662653039646162633137633938653936386466383130396661316364666133666465343461222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c22756e6c6f636b5f6964223a2233663261396334652d386231642d346536662d396137622d326335643865316634613662222c2276223a317d",
+      "unlock": "U"
+    },
+    {
+      "ct_hex": "de05111bbeec40163caa983c61513013122a5343a4fac8ff28895affaa49089222ee29262b3b408c2b7ff756107b122f0d90e303829a7b74390ffbcb5674e3361cea1762fb5f2536996e6a090e7fb9dcf0f61a1517ee934bcf3fee0853afee58f619bc",
+      "device_id": "dev-phone",
+      "enc_hex": "1d21aa1009624f98efa5dd5ab93472870772d2134cbc2477741baa40461c4b19",
+      "enc_kid": "07b69e3ee18d1695",
+      "ikmE_hex": "0904be7eef51ba6948ee2cc1d5229ccb438f40b693723f1701c1bd0c1b2fefee",
+      "ikm_label": "unlock-U-dev-phone",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6100000008000000000000000100000010756e6c6f636b5f7265717565737465640000002433663261396334652d386231642d346536662d396137622d32633564386531663461366200000008000001a186dd375800000008000001a186e1cb38000000096465762d70686f6e650000001030376236396533656531386431363935",
+      "plain_jcs": "{\"request_hash\":\"126c92a89f31fc7891d8cf55724c8aed0a314afa5dbfa53b0e542e9067f9008d\"}",
+      "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d87b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030373030302c22657870697265735f6174223a313739333236343330373030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22756e6c6f636b5f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d70686f6e65222c22656e635f6b6964223a2230376236396533656531386431363935227d2c227365616c65645f68617368223a2239306538636265623735326131353437386562376437373631316664336334353934613935646639643733393337643630626234346535313531313338653035222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c22756e6c6f636b5f6964223a2233663261396334652d386231642d346536662d396137622d326335643865316634613662222c2276223a317d",
+      "unlock": "U"
+    },
+    {
+      "ct_hex": "0762e8c6beb917624dcff4938e97dfba0ac6934d3f56875e3d179b8c95ab11aafd3669e6ebfceb78b54356cdbaa28b6fb2114687ed49c2e1d687cdb13c1bd2e8402fc5360e4871aad89bcd6c8eefd45b25e16ea88086f5f1c6545012cdcd437e3f87e8",
+      "device_id": "dev-mac",
+      "enc_hex": "4de1ec779542b9e25481af2c3496e36c989c38785313a720a1d8016054b01d6f",
+      "enc_kid": "742c1f83d7133047",
+      "ikmE_hex": "7834ee9f90f7ce25beec8e9971ad76c7175614c36d1a9a31be5623dfb3deb651",
+      "ikm_label": "unlock-R-dev-mac",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6100000008000000000000000100000010756e6c6f636b5f7265717565737465640000002437633165356132622d396433662d346138652d623663342d31663265336434633562366100000008000001a186dd4ae000000008000001a186e1dec0000000076465762d6d61630000001037343263316638336437313333303437",
+      "plain_jcs": "{\"request_hash\":\"27200766000992c5bf87e8f267863ea80e73767ea83827f7708b9e569ad38827\"}",
+      "sealed_hash": "d21c1cc8a884a9ed8a1f555a56f298af3c1b8fa1b679a43ed2c9e888e7a15b16",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d67b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343031323030302c22657870697265735f6174223a313739333236343331323030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22756e6c6f636b5f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d6d6163222c22656e635f6b6964223a2237343263316638336437313333303437227d2c227365616c65645f68617368223a2264323163316363386138383461396564386131663535356135366632393861663363316238666131623637396134336564326339653838386537613135623136222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c22756e6c6f636b5f6964223a2237633165356132622d396433662d346138652d623663342d316632653364346335623661222c2276223a317d",
+      "unlock": "R"
+    },
+    {
+      "ct_hex": "f95972bcd2979ac78c98131cf81510e1a82d8617505e04370fca5e0162ce28c31a4c2b847b6a1400f85bcfe8b3b07529c0c7eac41f755983c101553506e38726dba9148ba685fec278571ebcad2d431afd22417b9059e0455b351a7b4d068e48f3ff11",
+      "device_id": "dev-phone",
+      "enc_hex": "ff68cbb552b76f127acc488279cbf3fd4dac3d2a13f27b9fd354470bdacf4156",
+      "enc_kid": "07b69e3ee18d1695",
+      "ikmE_hex": "e93591125dc3feaca0ad0686f0b6fd01fae9d8f4b608296bc5b74f99c7df67dd",
+      "ikm_label": "unlock-R-dev-phone",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6100000008000000000000000100000010756e6c6f636b5f7265717565737465640000002437633165356132622d396433662d346138652d623663342d31663265336434633562366100000008000001a186dd4ae000000008000001a186e1dec0000000096465762d70686f6e650000001030376236396533656531386431363935",
+      "plain_jcs": "{\"request_hash\":\"27200766000992c5bf87e8f267863ea80e73767ea83827f7708b9e569ad38827\"}",
+      "sealed_hash": "f46e0ef90f033258f60064e4a482cfdff5f97eb9833c2cf95890342a2462550e",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d87b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343031323030302c22657870697265735f6174223a313739333236343331323030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22756e6c6f636b5f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d70686f6e65222c22656e635f6b6964223a2230376236396533656531386431363935227d2c227365616c65645f68617368223a2266343665306566393066303333323538663630303634653461343832636664666635663937656239383333633263663935383930333432613234363235353065222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c22756e6c6f636b5f6964223a2237633165356132622d396433662d346138652d623663342d316632653364346335623661222c2276223a317d",
+      "unlock": "R"
+    },
+    {
+      "ct_hex": "e43da9b7ec7cf850c27e7a9b9d6d93eec23dfc00b0bf8de4b7682909e9752d199be74c0e006273ff78e1ff6910d38fd2c0a579c9939d01f6cf2ed70c75c3b49a27b9e73d1e9d5691a22546f3f013d29a14ed1426135162bf1e5924341681f665a8c7f5",
+      "device_id": "dev-phone",
+      "enc_hex": "590d31afba7c9d17e5d9d8ec4235a0c7193dd23ad32ebdca79226fdb6dd9ab27",
+      "enc_kid": "07b69e3ee18d1695",
+      "ikmE_hex": "3992d707a9b4d353f878eccf1f67d5f55b2432e8bf3e6c69f3468799504bc229",
+      "ikm_label": "unlock-L-dev-phone",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6100000008000000000000000100000010756e6c6f636b5f7265717565737465640000002439623861376336642d356534662d346133622d386332642d31653066396138623763366400000008000001a186dd3b4000000008000001a186df8530000000096465762d70686f6e650000001030376236396533656531386431363935",
+      "plain_jcs": "{\"request_hash\":\"126c92a89f31fc7891d8cf55724c8aed0a314afa5dbfa53b0e542e9067f9008d\"}",
+      "sealed_hash": "9cb81d8418a0a4df73f824621f40a18947545ef57cce040595e159bc9fb390dd",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d87b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030383030302c22657870697265735f6174223a313739333236343135383030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22756e6c6f636b5f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d70686f6e65222c22656e635f6b6964223a2230376236396533656531386431363935227d2c227365616c65645f68617368223a2239636238316438343138613061346466373366383234363231663430613138393437353435656635376363653034303539356531353962633966623339306464222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c22756e6c6f636b5f6964223a2239623861376336642d356534662d346133622d386332642d316530663961386237633664222c2276223a317d",
+      "unlock": "L"
+    },
+    {
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001777b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030373030302c22657870697265735f6174223a313739333236343330373030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22756e6c6f636b5f726571756573746564222c22726561736f6e223a226772616e746564222c227265736f6c7665645f6174223a313739333236343032373030302c227374617465223a227265736f6c766564222c2274797065223a226174656d2d707573682d68696e74222c22756e6c6f636b5f6964223a2233663261396334652d386231642d346536662d396137622d326335643865316634613662222c2276223a317d",
+      "unlock": "U"
+    },
+    {
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001777b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343031323030302c22657870697265735f6174223a313739333236343331323030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22756e6c6f636b5f726571756573746564222c22726561736f6e223a226772616e746564222c227265736f6c7665645f6174223a313739333236343032373030302c227374617465223a227265736f6c766564222c2274797065223a226174656d2d707573682d68696e74222c22756e6c6f636b5f6964223a2237633165356132622d396433662d346138652d623663342d316632653364346335623661222c2276223a317d",
+      "unlock": "R"
+    }
+  ],
+  "unlock_requested_invalid": [
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "extra": 1,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "g3qbA0mv_1WWK5k2oe8EGGaVlrIrA22TwsJ8b3QCkvPA0ndJrInN0nrW2b-uUQEr_brcMw5aqPhpbzX1VchuCA"
+      },
+      "name": "unknown_field",
+      "now": 1793264005000,
+      "reason": "an unknown field",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "ZeD_RAI0OPBlMTyJRxOuGNVJi8EwNBGiZWENG3Ssr7DBuCxJahN5Gc_LSiOK7CmLgauMSu2g4Rpu3S_EodLfBg"
+      },
+      "name": "request_hash_in_the_clear",
+      "now": 1793264005000,
+      "reason": "the request's hash beside the identity: only the sealed part names it",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "9rEAIx9V2X4tqij92sKbrsYuyGcUqxdidrBKoW2Gi3GF5SxC9on0iciaWmhC0F7j74JOA3DqxQDKQ5hH78PaCQ"
+      },
+      "name": "no_kind",
+      "now": 1793264005000,
+      "reason": "no kind (an approval hint's shape with an unlock's fields)",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_resolved",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "E2WofWWn3SvFcF1Op48Grhou7k3nQRNUdTm3FJUGgCm-Wlzgj-hwxPXQJSPgUxnHteawR9oSm__9_cgt9McgBg"
+      },
+      "name": "unknown_kind",
+      "now": 1793264005000,
+      "reason": "kind `unlock_resolved`: the kind is `unlock_requested`, open or resolved",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "seen",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "lGgqw86fp0QWmG3_kSx56ku98VJji5mzHsgiHDjse0F3kNShyW4G3V1uIiVCQMKhxvz6gy1l8hqgQr6ENTaBBw"
+      },
+      "name": "unknown_state",
+      "now": 1793264005000,
+      "reason": "state `seen`",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "approval_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "1kYRftSbNz_SRAyuR4SY7iyphrVyvuvLCaflvnCKBJKNvHx_4zwqvM49AgT4YJiNhkD21kDDsCOGqABqInpnCg"
+      },
+      "name": "approval_id_beside",
+      "now": 1793264005000,
+      "reason": "an approval's id beside the unlock's",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "alert_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "n_OuNQmyejawQ0Uofh_gYfiT1uQNiEfp_cp6l6-23cpteo-kBSfaJJN_Gf_ikQnBBnQL1QJnyhx0VlCAMncLCQ"
+      },
+      "name": "alert_id_instead",
+      "now": 1793264005000,
+      "reason": "an alert's `alert_id` where the `unlock_id` belongs",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "rJWlizi2L947GInT_IWftOkB90E_iEliD7unSbxccItuk7MNTSyCuDu6K1-9zFUpzZ6-Q6261hXXyjMXTGNTBA"
+      },
+      "name": "unlock_id_v5",
+      "now": 1793264005000,
+      "reason": "an unlock_id that isn't a UUID v4",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3F2A9C4E-8B1D-4E6F-9A7B-2C5D8E1F4A6B",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "BFUfES0wMQhu5Oj-tn0VYT7rxWEcsiC3xUHiCT8luwTAp1wfZ84jB0R-KuPHrVyC4saRnpbMoJdykrskTHBHDA"
+      },
+      "name": "unlock_id_upper_case",
+      "now": 1793264005000,
+      "reason": "an unlock_id in upper case",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07B69E3EE18D1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "ql1ntKtadEgRWl9qjkqyuRVlhL34xAGhisDWanjsLWN4JUy9IgwE4BNranpz1UXGo_r-uCequOKG36WwvsPYDA"
+      },
+      "name": "enc_kid_upper_case",
+      "now": 1793264005000,
+      "reason": "recipient.enc_kid in upper case",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 0,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "jK1RAKoWG8ResbFLaGVaZAriNoa4NzHtz0hllA52cGlMcA3x-WyL2WKPwQ3fey2t3NQqAcv7yZYtDqh5IZtGCQ"
+      },
+      "name": "host_trust_gen_zero",
+      "now": 1793264005000,
+      "reason": "host_trust_gen 0",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "0gBkfjUnaSPgEgPCayhsyMLR7dA3wSLNzUy1TykYQJeQGVnOp1717im3YubOXCO2l4LBqJYtLU8Bgq3Fv-gcBA"
+      },
+      "name": "reason_on_an_open",
+      "now": 1793264005000,
+      "reason": "a resolved hint's reason on an open one",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "recipient": {
+            "device_id": "dev-mac",
+            "enc_kid": "0000000000000000"
+          },
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "acMq6Qmul-07O9ntgM8O0vBHG--f-OjGmo-SRcAz-Kql2W_U1bHTP9wtuqnpltDIPSa0McJBuyAi6i8J10XwAg"
+      },
+      "name": "recipient_on_a_resolved",
+      "now": 1793264005000,
+      "reason": "a recipient on a resolved hint",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "owner_denied",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "pUqGEB1ixFNtl0WQPfUa8RX35funLyrch98HkcpQ3bXG-21ts9JdX7DyuCyqGkgf9fHcXQmP00FMGlIWbqfYBg"
+      },
+      "name": "owner_denied_reason",
+      "now": 1793264005000,
+      "reason": "reason `owner_denied`: a resolved hint's reason is granted, denied or expired",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "answered_remote",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "ZkQ4eKzIV3-iENij4PcVFSAxb4fSyckl8ME6OlvXsp1Mxom8-5x_DIbpjdesV2EKyW9Ozc9JB7dkOtmZcN2qDA"
+      },
+      "name": "approval_reason",
+      "now": 1793264005000,
+      "reason": "an approval's close reason",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "binding",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 2,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "N-L42xm8aRM7YeWYz8pg2SsskIGYNvTSZeoALWNV5osyPL0OumeIYc0vS8b54hbQNMhU59SOTz1L4XqSXdF1DA"
+      },
+      "name": "another_generation",
+      "now": 1793264005000,
+      "reason": "host_trust_gen 2: not the host's newest add_host generation",
+      "relay": "binding"
+    },
+    {
+      "book": [],
+      "client": "binding",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-2",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "HjoS1ReNY824BX-YR2dD7_qveAbwWn5QBQPsRrMGI2NsLa0Z7GDwIoJuAVCNNUDIw3cbNCWVKm2etaZ0LMgCDQ"
+      },
+      "name": "another_account",
+      "now": 1793264005000,
+      "reason": "another account than the verifier's log",
+      "relay": "binding"
+    },
+    {
+      "book": [],
+      "client": "binding",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-z",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "aW8mcVgszFVEFKNd5k391-BQ4x-S5aawQPeI5eU-N2qh3yWgTSopokETZXkDdf8JyowSczV3Z6l9cqsz7sEnBA"
+      },
+      "name": "unknown_host",
+      "now": 1793264005000,
+      "reason": "a host the verifier's log doesn't hold",
+      "relay": "binding"
+    },
+    {
+      "book": [],
+      "client": "bad_signature",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "G2Ypw2YdyLtLh9yEHDvtaPaTgQ8yLU-yQ9XQnqKNJa5v7qCqijrsTAP8vmEfSW5c4YnEH8JD9A0Qu8tvApZlCg"
+      },
+      "name": "another_hosts_signature",
+      "now": 1793264005000,
+      "reason": "signed by host-b's host_key, naming host-a",
+      "relay": "bad_signature"
+    },
+    {
+      "book": [],
+      "client": "invalid_times",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264007000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "j34HWDy3Hh6Fr_2cQmI7Wnm74-qDisqEqk0xZ_7vqjo_jy99aJK-ZLiQBh4FS6swVqIo0SxBQs2Swzxj0e2cDA"
+      },
+      "name": "empty_window",
+      "now": 1793264005000,
+      "reason": "expires_at = created_at",
+      "relay": "invalid_times"
+    },
+    {
+      "book": [],
+      "client": "invalid_times",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307001,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "deQtjLeX_PPEogOkxhsALSebqvHwGNljdV3V4LY6sRTbCPwK-knHAtogsAGVO3cvGlJ-735Wqn-97ZKJXVYjDQ"
+      },
+      "name": "window_over_300_s",
+      "now": 1793264005000,
+      "reason": "a window of 300001 ms: an unlock lasts 300 s",
+      "relay": "invalid_times"
+    },
+    {
+      "book": [],
+      "client": "invalid_times",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307001,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "Vs9CwVUsWC-gC_Jd7kjVBADhQIw9Ghu-QJu9vFqyv0vqT62hJ_WEFvzgovGOKfkWFVymkqmWwFh7g5PxdppHDw"
+      },
+      "name": "resolved_window_over_300_s",
+      "now": 1793264005000,
+      "reason": "a resolved hint's window of 300001 ms",
+      "relay": "invalid_times"
+    },
+    {
+      "book": [],
+      "client": "skew",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264305001,
+          "expires_at": 1793264605001,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "vJ778J6XV1D6A-4r_Z21M_LwK0VkCv7FS-IljJLt9SRcEdbuykuPSHdnD5yfruRbIt5OiTC246cgGA2RM045Cw"
+      },
+      "name": "created_far_ahead",
+      "now": 1793264005000,
+      "reason": "created_at 300001 ms after the verifier's clock: refused by a client (over 300 s) and by the relay (over 120 s)",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264125001,
+          "expires_at": 1793264425001,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "xDteH7j605n24jW5f7sFbq9MlVAwVX8EL4vKtQOn-2q-eet7VkAC8HXu_PGgks5aQ1FYIcaHDfEsh7q7L_uDBg"
+      },
+      "name": "created_ahead_of_the_relay",
+      "now": 1793264005000,
+      "reason": "created_at 120001 ms after the clock: within a client's 300 s, beyond the relay's 120 s at first receipt",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "V-s5tbqly7BvZRMpKWvXxCMJpjfCkPS9a12AXfKw1nTvo0lALfVGB8qhzqAhIAyOd_tqduA7pHogbPQfT3VsCg"
+      },
+      "name": "resolved_ahead_of_the_relay",
+      "now": 1793263807000,
+      "reason": "a resolved hint 200 s ahead of the relay's clock: the relay's skew bound is an open's only",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "stale",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "V-s5tbqly7BvZRMpKWvXxCMJpjfCkPS9a12AXfKw1nTvo0lALfVGB8qhzqAhIAyOd_tqduA7pHogbPQfT3VsCg"
+      },
+      "name": "stale",
+      "now": 1793264607000,
+      "reason": "at expires_at + 300 s",
+      "relay": "stale"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "V-s5tbqly7BvZRMpKWvXxCMJpjfCkPS9a12AXfKw1nTvo0lALfVGB8qhzqAhIAyOd_tqduA7pHogbPQfT3VsCg"
+      },
+      "name": "stale_bound",
+      "now": 1793264606999,
+      "reason": "at expires_at + 299999 ms: not stale yet",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264125000,
+          "expires_at": 1793264425000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "6DlQDBW9D11UNPdmSpRk_z27SEuLR6ExSdUz-_vY2aNDrq3SWa39naC-znn6r7rvzeh4jIzlZZtZwvhU9YYPDQ"
+      },
+      "name": "created_at_the_relays_bound",
+      "now": 1793264005000,
+      "reason": "created_at exactly 120000 ms after the clock: within the relay's bound",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "Wi1sCW7JaOfxgY_i7bK07kDlAqrzFkvjU8aVn8C_gRdMSubtvfztpH6VChD2fZ2nDeDNNUeWiZIpqvspVjpiAw"
+      },
+      "name": "created_behind_the_relay",
+      "now": 1793264127001,
+      "reason": "created_at 120001 ms before the relay's clock: its bound runs both ways; a client takes it",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264305000,
+          "expires_at": 1793264605000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "7vFqzbjmgIlUO-paFoJ976Mtvcr_XFmSZ1vfcLuL9Egb5Tr_ItUzaGpeTztmPycHP75kHUcOTIRZny2gKlHNCQ"
+      },
+      "name": "created_at_the_clients_bound",
+      "now": 1793264005000,
+      "reason": "created_at exactly 300000 ms after the clock: within a client's bound, beyond the relay's",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "bad_sealed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "pSuaxJAxYXPo81A6D2TU2cl5loX_2dJ945K_-k4OAD4S6saxjVBTJ5bk2q2y8J1hNUdUC44KqHG2forD0hxLABCqOhCtaZClDksY3YTEx8luamSCTGJ_aSQDF18rDThXCcFX",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "Wi1sCW7JaOfxgY_i7bK07kDlAqrzFkvjU8aVn8C_gRdMSubtvfztpH6VChD2fZ2nDeDNNUeWiZIpqvspVjpiAw"
+      },
+      "name": "swapped_ct",
+      "now": 1793264005000,
+      "reason": "U's dev-phone hint with dev-mac's ct: not the sealed part sealed_hash names",
+      "relay": "bad_sealed"
+    },
+    {
+      "book": [],
+      "client": "bad_sealed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "90e8cbeb752a15478eb7d77611fd3c4594a95df9d73937d60bb44e5151138e05",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "sig": "Wi1sCW7JaOfxgY_i7bK07kDlAqrzFkvjU8aVn8C_gRdMSubtvfztpH6VChD2fZ2nDeDNNUeWiZIpqvspVjpiAw"
+      },
+      "name": "open_without_its_seal",
+      "now": 1793264005000,
+      "reason": "an open hint without its sealed part",
+      "relay": "bad_sealed"
+    },
+    {
+      "book": [],
+      "client": "bad_sealed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "reason": "granted",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "3gURG77sQBY8qpg8YVEwExIqU0Ok-sj_KIla_6pJCJIi7ikmKztAjCt_91YQexIvDZDjA4Kae3Q5D_vLVnTjNhzqF2L7XyU2mW5qCQ5_udzw9hoVF-6TS88_7ghTr-5Y9hm8",
+        "enc": "HSGqEAliT5jvpd1auTRyhwdy0hNMvCR3dBuqQEYcSxk",
+        "sig": "V-s5tbqly7BvZRMpKWvXxCMJpjfCkPS9a12AXfKw1nTvo0lALfVGB8qhzqAhIAyOd_tqduA7pHogbPQfT3VsCg"
+      },
+      "name": "resolved_with_a_seal",
+      "now": 1793264005000,
+      "reason": "a resolved hint carrying a sealed part",
+      "relay": "bad_sealed"
+    },
+    {
+      "book": [
+        1
+      ],
+      "client": "duplicate",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264307000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "unlock_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "c6c4d49889389cbda97c1bc31aff6be0853bf2cc6bfc97c139992b83ad52b6bd",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "7heZzK_Cn_b9r-C3Pgg5P9Up3VQOLAN_FdekVpIrVEA4aEJasmOoeRSrjuj7WTVyYYKNdLYtgv8LF1wcJtuE1T4UnP-WHr1uNHzcyZSboNwzQcxhy7PIxHyL03M29ipggDXD",
+        "enc": "EBCSjLgNDMZzwIvkGL08HnznBkZiWIIfe0oe52RICn8",
+        "sig": "sn9GGqMTd3tyMvrlfMi_PQ3zihevJODrWkpPvQPeFLf6_dCYnqDkIPW9XLOWxD7yP1gmC0n7BDuCnAceBvZPAg"
+      },
+      "name": "duplicate",
+      "now": 1793264005000,
+      "reason": "the identity of unlock_requested[1] with other bytes (another ephemeral), offered after it: the first stays",
+      "relay": "duplicate"
+    }
+  ],
+  "unlock_requested_invalid_acks": [
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "resolved",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "a_device_on_a_resolved"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "an_open_without_its_device"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "extra": 1,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "an_unknown_field"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "no_state"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "seen",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "a_seens_state"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8"
+      },
+      "name": "an_unlock_id_v5"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3F2A9C4E-8B1D-4E6F-9A7B-2C5D8E1F4A6B"
+      },
+      "name": "an_unlock_id_upper_case"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 0,
+        "kind": "unlock_requested",
+        "state": "resolved",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "host_trust_gen_zero"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542F5F9F4A7CE3D08F79E267D4D80DF3F8E35AE852F47216E3CC559CD89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "resolved",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "genesis_upper_case"
+    },
+    {
+      "ack": {
+        "account_id": "",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "an_empty_account"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": 1,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "unlock_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "a_device_not_a_string"
+    }
+  ],
+  "unlock_requested_sequences": [
+    {
+      "hints": [
+        0,
+        1,
+        5,
+        0
+      ],
+      "name": "opens_then_resolved",
+      "verdicts": [
+        "accepted",
+        "accepted",
+        "accepted",
+        "ignored_after_resolved"
+      ]
+    },
+    {
+      "hints": [
+        5,
+        1
+      ],
+      "name": "resolved_first",
+      "verdicts": [
+        "accepted",
+        "ignored_after_resolved"
+      ]
+    },
+    {
+      "hints": [
+        2,
+        2
+      ],
+      "name": "the_same_bytes_again",
+      "verdicts": [
+        "accepted",
+        "idempotent"
+      ]
+    },
+    {
+      "hints": [
+        5,
+        2,
+        6,
+        3
+      ],
+      "name": "the_retry_is_its_own_unlock",
+      "verdicts": [
+        "accepted",
+        "accepted",
+        "accepted",
+        "ignored_after_resolved"
+      ]
+    }
+  ],
+  "unlock_same_answers": [
+    {
+      "a": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "a_digest_hex": "4c4cd354d84805e9769bfcb0a66631ab44f2bde6d378d6d5e2cb69f46998e68b",
+      "b_raw": "{\"data\":{\"denied\":{\"held\":{\"epoch\":1,\"storage_kid\":\"4e5f6a7b\"},\"reason\":\"the copy dev-mac holds is of another kid\",\"code\":\"storage_kid_not_current\"},\"unlock_id\":\"3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b\",\"op\":\"unlock_answer\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000d5\",\"v\":1},\"type\":\"session\"}",
+      "name": "a_resend_with_a_fresh_id_in_another_order",
+      "same": true
+    },
+    {
+      "a": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "a_digest_hex": "4c4cd354d84805e9769bfcb0a66631ab44f2bde6d378d6d5e2cb69f46998e68b",
+      "b_raw": "{ \"type\" : \"session\",\n  \"data\" : { \"v\" : 1, \"op\" : \"unlock_answer\", \"id\" : \"aaaaaaaa-0000-4000-8000-0000000000d5\", \"unlock_id\" : \"3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b\",\n    \"denied\" : { \"code\" : \"storage_kid_not_current\", \"reason\" : \"the \\u0063opy dev-mac holds is of another kid\", \"held\" : { \"storage_kid\" : \"4e5f6a7b\", \"epoch\" : 1 } } } }",
+      "name": "the_same_content_with_other_spacing_and_escapes",
+      "same": true
+    },
+    {
+      "a": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "a_digest_hex": "402a6996209d0eda90d405a733bd98dd0d03c3f88a5dc24db8f3a5a985ec414c",
+      "b": {
+        "data": {
+          "grant": {
+            "ciphertext": "JlZS48IR2Sj77U5umWxPGEk7xqUeZMUvmmC6CZbVX3hGUUN0KSVVqiWVDbIuISo9",
+            "encapped_key": "TXo3uD0CXwlmjr40oZXFW064wTmmEkqM0cH7GlDX3jo=",
+            "grant": {
+              "signature": "xWT+TEmipTjGBGe0kWQ1ijC+YbiCdNy8H6UYoS3HfhplxY0KM4/XMpjvCoF0qwq5fm+qySQhBODrIuIkPhYzuw==",
+              "statement": "AAAAFGF0ZW0tdW5sb2NrLWdyYW50LXYyAAAAC2FjY3QtdGVzdC0xAAAAB2Rldi1tYWMAAAAGaG9zdC1hAAAACDVjNmQ3ZThmAAAAIBJskqifMfx4kdjPVXJMiu0KMUr6Xb+lOw5ULpBn+QCNAAAAIANrKB/yUQSwwdCkMbWgrZJeZ3qN+1suuLBpjgkA7uNo"
+            }
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d5",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "a_grant_resent",
+      "same": true
+    },
+    {
+      "a": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "a_digest_hex": "4c4cd354d84805e9769bfcb0a66631ab44f2bde6d378d6d5e2cb69f46998e68b",
+      "b": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid",
+            "revoked": false
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "revoked_false_spelled_out",
+      "same": false
+    },
+    {
+      "a": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "a_digest_hex": "4c4cd354d84805e9769bfcb0a66631ab44f2bde6d378d6d5e2cb69f46998e68b",
+      "b": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "another_reason",
+      "same": false
+    },
+    {
+      "a": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "a_digest_hex": "4c4cd354d84805e9769bfcb0a66631ab44f2bde6d378d6d5e2cb69f46998e68b",
+      "b": {
+        "data": {
+          "denied": {
+            "code": "storage_kid_not_current",
+            "held": {
+              "epoch": 1,
+              "storage_kid": "4e5f6a7b"
+            },
+            "reason": "the copy dev-mac holds is of another kid"
+          },
+          "id": "aaaaaaaa-0000-4000-8000-0000000000d3",
+          "op": "unlock_answer",
+          "unlock_id": "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "another_unlock",
+      "same": false
+    }
+  ],
   "verifier_now": 1793264005000
 }

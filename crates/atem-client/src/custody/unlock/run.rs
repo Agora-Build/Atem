@@ -26,8 +26,8 @@
 //! the host has a file for is asked again once, with that kid; one naming
 //! any other kid ends the unlock" (e2e-encryption.md "Files across a
 //! crash"). With the carrier's rule that automatic refusals are recorded,
-//! the plan reads it so (posted to Astation on #234 7761400937, Atem's
-//! readings, for Astation's agreement):
+//! the plan reads it so (posted to Astation on #234 7761400937; agreed with
+//! Astation, #234 7777373284 items 2 and 3):
 //! - plan ruling O10, [`UnlockRun::retry_kid`] and [`UnlockRun::retry`]: the
 //!   retry is a new unlock: a fresh `unlock_id`, `E`, request and hints to
 //!   every custodian (a new request has a new hash, and the hints' sealed
@@ -43,8 +43,12 @@
 //! `created_at` + 300 s, [`UNLOCK_TTL_MS`]), and the run ends `expired` only
 //! when no request of it is open. The cost of the first, for the apps: after
 //! a retry one `atem cred unlock` can show the owner two prompts nothing
-//! links, and denying one as a duplicate fails the unlock (row 4 may let
-//! the retry's hint name the first `unlock_id`, so an app merges them).
+//! links, and denying one as a duplicate fails the unlock. Astation's answer
+//! (#234 7777373284 item 3, agreed): the retry is a new unlock and no field
+//! links the two (a custodian holds one kid per host, so on any one device
+//! only one of the two reaches a prompt); when the run ends the host signs a
+//! resolved hint for both `unlock_id`s ([`crate::push::close_unlocks`], with
+//! [`crate::push::UnlockReason::of_end`]).
 //!
 //! **`revoked`** (plan ruling O16): the owner's "Deny and revoke" is
 //! `owner_denied` with `revoked`; [`Ended::OwnerDenied`] keeps it with the

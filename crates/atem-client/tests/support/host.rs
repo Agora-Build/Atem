@@ -117,6 +117,25 @@ pub struct HostCore {
     /// revision, committed revision).
     pub policy: (bool, u64),
     policy_requests: Vec<(String, String, bool, u64, u64)>,
+    /// Unlock custody's ops (`host.unlock`): whether this host serves them
+    /// (a test lists the feature in the welcome too), the unlocks it asks
+    /// about by `unlock_id`, and the first outcome of each answer.
+    pub unlock_listed: bool,
+    pub unlocks: BTreeMap<String, StandInUnlock>,
+    pub unlock_memo: atem_client::session::unlock::AnswerMemo,
+    /// A misbehaving host for client tests: rewrites its `unlock_pending`.
+    pub unlock_pending_override: Option<fn(&mut atem_client::session::unlock::UnlockPending)>,
+    /// A misbehaving host for client tests: rewrites its `unlock_result`.
+    pub unlock_result_override: Option<fn(&mut atem_client::session::unlock::UnlockResult)>,
+}
+
+/// An unlock the stand-in host asks its custodians about: the request's
+/// bytes and signature, and whether it is still open.
+#[derive(Debug, Clone)]
+pub struct StandInUnlock {
+    pub request: Vec<u8>,
+    pub signature: [u8; 64],
+    pub open: bool,
 }
 
 /// The X25519 key the stand-in host vouches for (`host_enc_key_get`).
@@ -168,6 +187,11 @@ impl HostCore {
             authority_override: None,
             policy: (false, 0),
             policy_requests: Vec::new(),
+            unlock_listed: false,
+            unlocks: BTreeMap::new(),
+            unlock_memo: Default::default(),
+            unlock_pending_override: None,
+            unlock_result_override: None,
         }
     }
 
@@ -1130,6 +1154,89 @@ impl HostConn {
                         rewrite(&mut answer);
                     }
                     return vec![answer.to_json().to_string().into_bytes()];
+                }
+                Some(op @ ("unlock_get" | "unlock_answer")) => {
+                    // A stand-in for the real host's carrier (the runtime's is
+                    // a later row): the refusals in the core's order, the
+                    // pending request of an open unlock, and an answer's
+                    // outcome (any grant ends the unlock here: checking it is
+                    // the host's acceptance, not the wire's), a resend's first
+                    // outcome again. An unlock it asked about stays known in
+                    // its memo after it ended (`unlocks` is its run record,
+                    // which a test may drop), until expiry + 300 s.
+                    use atem_client::custody::unlock::Step;
+                    use atem_client::session::unlock::{
+                        AnswerBody, Final, UnlockAnswer, UnlockError, UnlockGet, UnlockPending,
+                        UnlockResult, may_unlock,
+                    };
+                    let refuse = |e: UnlockError| vec![e.to_error(Some(&id)).to_bytes()];
+                    if !core.unlock_listed {
+                        return refuse(UnlockError::UnsupportedVersion);
+                    }
+                    if op == "unlock_get" {
+                        let get = match UnlockGet::decode(plain) {
+                            Ok(get) => get,
+                            Err(why) => return refuse(UnlockError::InvalidRequest(why)),
+                        };
+                        if !may_unlock(&core.log, &authority.principal) {
+                            return refuse(UnlockError::Forbidden);
+                        }
+                        let Some(unlock) = core.unlocks.get(&get.unlock_id).filter(|u| u.open)
+                        else {
+                            return refuse(UnlockError::StaleTarget);
+                        };
+                        let mut pending = UnlockPending::new(
+                            &get.id,
+                            &get.unlock_id,
+                            &unlock.request,
+                            &unlock.signature,
+                        )
+                        .unwrap();
+                        if let Some(rewrite) = core.unlock_pending_override {
+                            rewrite(&mut pending);
+                        }
+                        return vec![pending.to_json().to_string().into_bytes()];
+                    }
+                    let answer = match UnlockAnswer::decode(plain) {
+                        Ok(answer) => answer,
+                        Err(why) => return refuse(UnlockError::InvalidRequest(why)),
+                    };
+                    if !may_unlock(&core.log, &authority.principal) {
+                        return refuse(UnlockError::Forbidden);
+                    }
+                    let custodian = authority.name();
+                    let now = core.now.wall_ms;
+                    core.unlock_memo.prune(now);
+                    let outcome = match core.unlock_memo.first(&custodian, &answer) {
+                        Some(first) => first,
+                        None => {
+                            if !core.unlock_memo.knows(&answer.unlock_id, now) {
+                                return refuse(UnlockError::StaleTarget);
+                            }
+                            let step = match core.unlocks.get_mut(&answer.unlock_id) {
+                                Some(unlock) if unlock.open => match &answer.body {
+                                    AnswerBody::Grant(_) => Step::Ended,
+                                    AnswerBody::Denied(d) if d.code.ends_unlock() => Step::Ended,
+                                    AnswerBody::Denied(_) => Step::Recorded,
+                                },
+                                _ => Step::Closed,
+                            };
+                            if step == Step::Ended
+                                && let Some(unlock) = core.unlocks.get_mut(&answer.unlock_id)
+                            {
+                                unlock.open = false;
+                            }
+                            let judged = Final::of_step(step);
+                            core.unlock_memo.record(&custodian, &answer, judged);
+                            judged.outcome()
+                        }
+                    };
+                    let mut result =
+                        UnlockResult::new(&answer.id, &answer.unlock_id, outcome).unwrap();
+                    if let Some(rewrite) = core.unlock_result_override {
+                        rewrite(&mut result);
+                    }
+                    return vec![result.to_json().to_string().into_bytes()];
                 }
                 Some("approval_seen") => {
                     let approval_id = data["approval_id"].as_str().unwrap_or_default();

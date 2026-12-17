@@ -2261,6 +2261,26 @@ fn push_hint() {
     run.get("verifier_now");
     run.pass("verifier_now: every time rule above ran against it");
     check_outcome_unknown(&mut run, &book);
+    // The unlock_requested entries (unlock custody, e2e-encryption.md
+    // "Unlock custody (#234)"): their runner is tests/unlock_carrier.rs
+    // (`the_push_hint_files_unlock_vectors`), beside the core's tests of
+    // the hint and the ops.
+    for field in [
+        "unlock_cross_kind",
+        "unlock_errors",
+        "unlock_note",
+        "unlock_ops",
+        "unlock_requested",
+        "unlock_requested_acks",
+        "unlock_requested_details",
+        "unlock_requested_invalid",
+        "unlock_requested_invalid_acks",
+        "unlock_requested_sequences",
+        "unlock_same_answers",
+    ] {
+        run.get(field);
+    }
+    run.pass("unlock_*: run by tests/unlock_carrier.rs");
     run.finish();
 }
 
