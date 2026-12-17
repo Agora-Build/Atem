@@ -1882,7 +1882,6 @@ mod ceremony_tests {
         assert_eq!(rotate.old_storage_kid, "");
         assert_eq!(rotate.new_storage_kid, sealed.storage_kid);
         let mut server = FakeKeyServer {
-            device_id: certificate.device_id.clone(),
             astation: fake,
             device_sign_pub: certificate.device_sign_pub,
             unlock_auth_pub: certificate.unlock_auth_pub,
@@ -1906,7 +1905,6 @@ mod ceremony_tests {
     /// A key server that holds nothing yet for the device `certificate` names.
     fn empty_server(fake: FakeAstation, certificate: &DeviceVerified) -> FakeKeyServer {
         FakeKeyServer {
-            device_id: certificate.device_id.clone(),
             astation: fake,
             device_sign_pub: certificate.device_sign_pub,
             unlock_auth_pub: certificate.unlock_auth_pub,

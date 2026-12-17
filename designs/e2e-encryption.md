@@ -1663,12 +1663,10 @@ compared at the millisecond: exactly 300 s and exactly W still pass.
   rule until build step 7), `e_pub` 32 bytes and no low-order point (no
   seal can be made to one: refused at step 2, before any prompt), `nonce`
   32 bytes, `time` 8, `storage_kid` 8 lowercase hex; at most 1 KiB, checked
-  before decoding. The host reads its own request in flight, and a home's
-  branch reads requests, as step 2a does (`UnlockRequest::decode`: the
-  label, nine fields, UTF-8 texts and the fixed lengths): a host verified
-  before device lists may keep a non-ASCII `atem_id` as its device id
-  (atem-identity.md), and must still unlock (over v1 today, the home's
-  branch later).
+  before decoding. There is one reader (`UnlockRequest::parse`): the host
+  reads its own request in flight with it too, since its device id, its
+  `atem_id`, is ASCII only (owner decision 2026-12-16,
+  atem-identity.md).
 - **The copy held** is the body of the copy the custodian's read accepted
   now (or a handoff's bridged copy). The core takes no body on trust: step
   3 is `no_custody` unless the copy is one a read would accept at the
@@ -1818,13 +1816,9 @@ Astation's agreement:**
   `signer_not_p256`.
 - Step 1: `account` need only be UTF-8 (step 4 judges its value); the
   wire is exactly its fields, standard base64 with canonical padding, each
-  at most 1 KiB, bounded before decoding. `device_id` is read as a host's
-  own id (1 to 128 bytes of UTF-8 a custodian can show), not the list's id
-  rule: a host verified before device lists may keep a non-ASCII `atem_id`,
-  and its home's grant must name it. Step 4 requires it to be the host's
-  own, so on the list's branch it is a list `host_id` all the same. This
-  departs from step 1's "an id outside the id rule" for `device_id` only
-  (`signer` keeps the id rule).
+  at most 1 KiB, bounded before decoding. `device_id` and `signer` keep
+  the id rule (step 1's "an id outside the id rule"): a host's `atem_id`
+  is ASCII only (owner decision 2026-12-16, atem-identity.md).
 - The home's branch only for a host with no list: `Judge::of(list, home)`
   takes the committed list whenever one is pinned (the home is then a
   custodian like any other, and its key decides nothing). On the home's

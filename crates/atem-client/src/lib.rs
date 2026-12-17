@@ -139,6 +139,7 @@ pub mod host_mail;
 pub mod host_principal;
 pub mod host_route;
 pub mod hpke;
+pub mod identity;
 pub mod keys;
 pub mod kit;
 pub mod member_report;

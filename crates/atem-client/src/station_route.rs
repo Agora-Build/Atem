@@ -97,10 +97,8 @@ impl Request {
             || ![&c.astation_id, &c.binding_id, &c.session_id]
                 .into_iter()
                 .all(|s| identifier(s))
-            // Atem's stable relay ID preserves non-ASCII hostnames.
-            || c.atem_id.is_empty()
-            || c.atem_id.len() > 128
-            || !c.atem_id.chars().all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || b"._:-".contains(&(c as u8)))
+            // ASCII only (owner decision 2026-12-16): the one rule.
+            || !crate::identity::atem_id_ok(&c.atem_id)
             || c.host_trust_gen == 0
             || c.account_id.as_ref().is_some_and(|s| !identifier(s))
             || c.host_device_id.as_ref().is_some_and(|s| !identifier(s))

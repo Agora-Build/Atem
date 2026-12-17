@@ -165,6 +165,10 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
         adopt::WorkerPaths::new(&state_dir(&config_dir), std::env::var_os("XDG_RUNTIME_DIR"))?;
     // Chat directories of workers that are gone (a live worker's names its pid).
     crate::chat::claude::hooks::sweep_stale(&crate::chat::claude::hooks::session_dir_root());
+    // This host's `atem_id` at its load: a stored one outside the rule (a
+    // non-ASCII id an older build made) is replaced now, with its
+    // runtime.log line (designs/atem-identity.md).
+    crate::identity::atem_id(&crate::auth::get_hostname());
     // The identity the host starts under, read before the Astation connect
     // starts writing to the profile (`instance_id`, `atem_id`).
     let profile = crate::profile::Sources::current().ok();

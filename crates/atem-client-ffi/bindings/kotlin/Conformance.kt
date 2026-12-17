@@ -3,7 +3,8 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
-// (fixtures/session/descriptors-v1.json) and the account Credentials vectors
+// (fixtures/session/descriptors-v1.json), the identity vectors
+// (fixtures/session/identity-v1.json) and the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
@@ -3191,6 +3192,31 @@ fun main(args: Array<String>) {
                 mapOf("message_id" to it.messageId, "role" to it.role, "at" to it.at.toLong(), "preview" to it.preview)
             }
             eq(last, read["last_message"], "$name: last_message")
+        }
+    }
+
+    // -------------------------------------------------------------- identity
+    // designs/protocol/fixtures/session/identity-v1.json
+    // (designs/atem-identity.md, owner decision 2026-12-16): each atem_id's
+    // verdict (ASCII only) and each display name's check (any script; NFC,
+    // trimmed, 1-64 scalar values, no control, format, separator or
+    // private-use character, but ZWJ, ZWNJ and tags where they belong).
+    val identity = Json.parse(File(File(dir, "session"), "identity-v1.json").readText())
+    check("identity: atem_id and display_name as the vectors say") {
+        val ids = identity["atem_id"].arr()
+        eq(ids.size, 18)
+        for (c in ids) eq(atemIdOk(c["id"].s()), c["valid"] == true, c["name"].s())
+        val names = identity["display_name"].arr()
+        eq(names.size, 78)
+        for (c in names) {
+            val name = c["name"].s()
+            val input = c["input"].s()
+            val r = displayNameCheck(input)
+            eq(r.displayName, c.obj()["display_name"], "$name: name")
+            eq(r.refused, c.obj()["refused"], "$name: refusal")
+            eq(r.at, c.obj()["at"], "$name: character")
+            eq(r.reason != null, r.refused != null, "$name: reason")
+            eq(r.displayName == input, c["wire"] == true, "$name: as it travels")
         }
     }
 

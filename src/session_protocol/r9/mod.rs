@@ -545,6 +545,10 @@ pub struct R9Host {
     /// The local link is about to close for relay only: new channels are
     /// refused (`close{closed}`), never admitted on it.
     refuse_opens: bool,
+    /// This host's display name, in every welcome that follows
+    /// (designs/atem-identity.md; Atem's proposal, for Astation's
+    /// agreement): set by the runtime at its start and at a `reload`.
+    display_name: Option<atem_client::identity::DisplayName>,
     /// Tests: the next revoked-grants write "crashes" after this step.
     #[cfg(test)]
     pub(super) revoked_crash: Option<revoked::Step>,
@@ -1064,6 +1068,7 @@ impl R9Host {
             policy_changes: Vec::new(),
             policy_roll_at: 0,
             refuse_opens: false,
+            display_name: None,
             #[cfg(test)]
             revoked_crash: None,
             #[cfg(test)]
@@ -1073,6 +1078,19 @@ impl R9Host {
         };
         host.load_revoked(pairing.and_then(|p| p.pin_floor));
         host
+    }
+
+    /// This host's display name for the welcomes that follow, a native
+    /// member's (none: the welcome carries none). A channel already
+    /// welcomed keeps what it was told.
+    pub fn set_display_name(&mut self, name: Option<atem_client::identity::DisplayName>) {
+        self.display_name = name;
+    }
+
+    /// The display name the next welcomes carry.
+    #[cfg(test)]
+    pub(crate) fn display_name(&self) -> Option<&atem_client::identity::DisplayName> {
+        self.display_name.as_ref()
     }
 
     /// Where the host policy is stored (§R9.8a); a pending write is rolled
@@ -2004,6 +2022,14 @@ impl R9Host {
             // a verifier reports itself"; Atem's proposal, for Astation's
             // agreement).
             verifier: Some(atem_client::membership::VerifierInventory::ours()),
+            // What a person calls this host (designs/atem-identity.md;
+            // Atem's proposal, for Astation's agreement), to native members
+            // only: by default it is the machine's full hostname, which
+            // often names a person; a scoped service or a browser grant
+            // has the host's id.
+            display_name: (authority.client_kind == ClientKind::Native)
+                .then(|| self.display_name.clone())
+                .flatten(),
         };
         let frame = match channel.seal(&welcome.to_bytes(), mono) {
             Ok(frame) => frame,

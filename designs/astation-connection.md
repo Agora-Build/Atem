@@ -17,7 +17,8 @@ How Atem reaches Astation: the link, its order, authentication, pairing, the rel
 ## Identity
 
 - `instance_id`: a UUID v4 in config.toml, this install's identity.
-- `atem_id`: the relay id `<host>[-<filler>]-<suffix:8>`, built once and frozen in config.toml, percent-encoded in the relay URL. See [atem-identity.md](atem-identity.md).
+- `atem_id`: the relay id `<host>[-<filler>]-<suffix:8>`, ASCII only (`[A-Za-z0-9-]`, owner decision 2026-12-16), built once and frozen in config.toml, in the relay URL as it is. See [atem-identity.md](atem-identity.md).
+- `display_name`: what people call the host, any script; config.toml's, else the hostname. It travels beside `hostname` (below). See [atem-identity.md](atem-identity.md).
 - `astation_id`: names one Astation on every transport. It is a routing id, not a secret.
 - `pairing/pairing.enc` (machine-bound AES-256-GCM) is the one pairing: the Astation's id, the binding (host trust generation), the saved session (`session_id`, `token`, `last_activity`) and the login Astation shared. There is one pairing at a time.
 
@@ -48,7 +49,7 @@ The runtime connects when it starts and whenever it has no link (`App::spawn_ast
 
 ## Authentication (device authentication v2)
 
-Astation challenges a new local socket at once, and a relay link after Atem's `hello` (`statusUpdate{status:"hello", data:{hostname}}`):
+Astation challenges a new local socket at once, and a relay link after Atem's `hello` (`statusUpdate{status:"hello", data:{hostname, display_name}}`):
 
 ```json
 {"type":"statusUpdate","data":{"status":"auth_required","data":{
@@ -58,7 +59,8 @@ Astation challenges a new local socket at once, and a relay link after Atem's `h
 
 - Atem refuses a challenge without `protocol: "2"`, with a malformed challenge or with another transport. There is no bearer-session fallback.
 - The proof is lowercase hex HMAC-SHA256 over `astation-auth-v2\n<challenge>\n<astation_id>\n<atem_id>\n<session_id>`, sent as `statusUpdate{status:"auth", data:{session_id, atem_id, proof}}`.
-- `loopback`: the key is Astation's `local-bootstrap-token` and the session id is the literal `local` (`method: local_proof`). It works offline and needs no approval.
+- `loopback`: the key is Astation's `local-bootstrap-token` and the session id is the literal `local` (`method: local_proof`, with `hostname` and `display_name`). It works offline and needs no approval.
+- `display_name` (the `hello`, the pairing code's `auth`, the `local_proof` `auth` and `POST /api/pair`): the host's display name beside the raw `hostname`, which Astation's readers still require. They read these string maps by key, so an extra key is ignored until Astation shows it. These paths come before any authentication, so a hostile peer isn't bound by the host's guarantee: Astation reads the name with the core's rule (`DisplayName::read`, `display_name_check`) and shows the `atem_id` when it fails, shows the `atem_id` beside the name in the pairing approval, and renders the name in a bidi isolate (designs/atem-identity.md "Showing a name"; **Atem's proposal and asks, for Astation's agreement**).
 - Atem reads that token only on macOS, from `~/Library/Application Support/Astation/`, and only from a regular file this user owns with no group or other permission bits (opened with `O_NOFOLLOW`).
 - Astation decides `loopback` from the socket's peer address. Atem can't claim it, and a LAN address never gets it.
 - `lan` and `relay`: the key is the saved session token and the session id is the real one. The token crosses the wire only in the grant.
@@ -82,7 +84,7 @@ The saved session:
 1. Local first: connect `astation_ws` with pairing allowed. On loopback the bootstrap proof authenticates and the challenge names the Astation. On a LAN or VPN address Atem sends an eight-digit code; the user approves it in Astation within 5 minutes, and Astation grants a session.
 2. Else the relay: `POST <Station>/api/pair` returns a pairing room code. Atem joins that room with its `atem_id` and prints the code, which the user enters in Astation.
 3. The token-free pairing bootstrap v1: Atem sends `pairing{v:1, op:"hello", id}` every 3 s until `pairing{v:1, op:"introduction", id, astation_id}` (at most 600 s, the room's life) or `pairing{op:"error", id, code}`. Received `pairing` frames are read strictly (`pairing_wire::parse`: ≤ 4096 bytes, exact fields).
-4. The `astation_id` is only a routing hint. Atem opens the identity link to that room with the same `atem_id`. Its `auth` carries the room's code as `pairing_code` and the hello's `id` as `pairing_attempt_id`, so Astation attaches it to this attempt, and Astation grants the session there.
+4. The `astation_id` is only a routing hint. Atem opens the identity link to that room with the same `atem_id`. Its `auth` carries the room's code as `pairing_code` and the hello's `id` as `pairing_attempt_id` (with `hostname`, `display_name` and `atem_id`), so Astation attaches it to this attempt, and Astation grants the session there.
 5. Atem binds the pairing in the next host trust generation (`pairing::bind_new`), installs the link as the runtime's link, and verifies the device on it.
 
 - No account credentials cross during pairing. `--save` only records `save_credentials` for a later `credentialSync`.

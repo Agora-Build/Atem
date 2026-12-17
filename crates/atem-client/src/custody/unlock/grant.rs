@@ -65,16 +65,10 @@
 //!   bound; its value is step 4's); the wire is exactly its three fields
 //!   and the grant's two, each standard base64 with canonical padding, each
 //!   at most 1 KiB decoded, checked before decoding;
-//! - step 1: `device_id` is read as a host's own id, 1 to 128 bytes of UTF-8
-//!   with nothing a custodian couldn't show, not the list's id rule: a host
-//!   verified before device lists may keep a non-ASCII `atem_id`
-//!   (atem-identity.md), and its home's branch must name it. Step 4 requires
-//!   it to be the host's own, so on the list's branch it is a list
-//!   `host_id` all the same;
-//! - step 4 also refuses a request in flight that doesn't read (step 2a's
-//!   decode, the host's own reader, [`UnlockRequest::decode`]) or names
-//!   another account or device than the host's, and on the list's branch a
-//!   list of another account than the host's: fail closed;
+//! - step 4 also refuses a request in flight that doesn't read (the one
+//!   reader, [`UnlockRequest::parse`]) or names another account or device
+//!   than the host's, and on the list's branch a list of another account
+//!   than the host's: fail closed;
 //! - the home's branch verifies the home's key, not its `signer`: there
 //!   [`CheckedGrant::signer`] is none, and the grant's `signer` is only the
 //!   home's claim, never a verified device;
@@ -92,7 +86,7 @@ use super::check::{
     CheckedRequest, Confirmation, DeniedCode, RequestRefusal, Verdict, release_verdict,
     require_custodian, require_held,
 };
-use super::request::{MAX_STATEMENT_BYTES, UnlockRequest, request_hash, shown_ok, unlock_info};
+use super::request::{MAX_STATEMENT_BYTES, UnlockRequest, request_hash, unlock_info};
 use super::window::StaleKey;
 use crate::custody::custodians::{Custodian, Standing, custodian, standing};
 use crate::custody::object::{STORAGE_KEY_BYTES, kid_ok};
@@ -184,26 +178,13 @@ impl UnlockGrantV2 {
         let grant = UnlockGrantV2 {
             account: text(fields[1])?,
             signer: id(fields[2], "signer is outside the id rule")?,
-            device_id: own_id(text(fields[3])?)?,
+            device_id: id(fields[3], "device_id is outside the id rule")?,
             storage_kid,
             request_hash: hash(fields[5], "the request hash isn't 32 bytes")?,
             sealed_hash: hash(fields[6], "sealed_hash isn't 32 bytes")?,
         };
         debug_assert_eq!(grant.encode(), statement);
         Ok(grant)
-    }
-}
-
-/// Step 1's `device_id`: a host's own id (its `atem_device_id`), which a host
-/// verified before device lists may hold outside the list's id rule (a
-/// non-ASCII `atem_id`): 1 to 128 bytes of UTF-8 a custodian can show.
-fn own_id(id: String) -> std::result::Result<String, GrantRefusal> {
-    if (1..=128).contains(&id.len()) && shown_ok(&id) {
-        Ok(id)
-    } else {
-        Err(GrantRefusal::malformed(
-            "device_id isn't 1 to 128 bytes of a host's id",
-        ))
     }
 }
 
@@ -499,7 +480,7 @@ pub fn check_grant(
             "another account or device than the host's",
         ));
     }
-    let in_flight = UnlockRequest::decode(request)
+    let in_flight = UnlockRequest::parse(request)
         .map_err(|_| GrantRefusal::mismatch("the request in flight isn't an unlock request"))?;
     if in_flight.account != account_id || in_flight.device_id != device_id {
         return Err(GrantRefusal::mismatch(
@@ -948,15 +929,12 @@ mod tests {
         let g = grant();
         assert_eq!(UnlockGrantV2::parse(&g.encode()), Ok(g.clone()));
         assert_eq!(fields_of(&g)[0], b"atem-unlock-grant-v2");
-        // `device_id` is a host's own id: outside the list's id rule too
-        // (a non-ASCII `atem_id`); step 4 compares it with the host's.
-        for device_id in ["私のパソコン端末-e29b-550e8400", "host/a", &"h".repeat(128)] {
-            let g = UnlockGrantV2 {
-                device_id: device_id.into(),
-                ..grant()
-            };
-            assert_eq!(UnlockGrantV2::parse(&g.encode()), Ok(g));
-        }
+        // `device_id` keeps the list's id rule, to its bound.
+        let g = UnlockGrantV2 {
+            device_id: "A-z.0_9:x".repeat(14),
+            ..grant()
+        };
+        assert_eq!(UnlockGrantV2::parse(&g.encode()), Ok(g));
         // At most 1 KiB, before decoding.
         let at = UnlockGrantV2 {
             account: "a".repeat(MAX_STATEMENT_BYTES - (grant().encode().len() - 6)),
@@ -1008,6 +986,11 @@ mod tests {
             ("an empty device_id", with(3, b"")),
             ("a device_id of 129 bytes", with(3, &[b'h'; 129])),
             ("a device_id with a control character", with(3, b"host\na")),
+            (
+                "a non-ASCII device_id",
+                with(3, "私のパソコン端末-e29b-550e8400".as_bytes()),
+            ),
+            ("a device_id with a slash", with(3, b"host/a")),
             (
                 "a device_id with a bidi override",
                 with(3, "host\u{202e}a".as_bytes()),

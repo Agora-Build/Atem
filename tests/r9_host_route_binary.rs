@@ -1035,6 +1035,13 @@ fn a_local_link_never_reconnects_for_a_pin() {
     let runtime_log =
         || std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap_or_default();
     let _router = Router::new(&astation);
+    // The pin comes while the runtime runs: only once its bridge has
+    // opened with no list (it says so on a paired host), or a pin written
+    // before that open is opened silently at the start and the reopen this
+    // test waits for never comes.
+    within("the bridge to open with no list", || {
+        runtime_log().contains("no device list pinned")
+    });
     write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
     within("the list to be opened", || {
         runtime_log().contains("device list: opened at seq")

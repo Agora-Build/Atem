@@ -203,10 +203,15 @@ pub enum ConfigCommands {
     Show,
     /// Set a configuration value
     Set {
-        /// Config key (astation_ws, astation_relay_url)
+        /// Config key (astation_ws, astation_relay_url, display_name)
         key: String,
         /// Config value
         value: String,
+    },
+    /// Remove a configuration value (display_name: back to the hostname)
+    Unset {
+        /// Config key (display_name)
+        key: String,
     },
     /// Clear the current project
     Clear,
@@ -939,12 +944,38 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                         config.save_to_disk()?;
                         println!("astation_relay_url = {}", value);
                     }
+                    "display_name" | "display-name" => {
+                        // Any script; the shared core's rule
+                        // (designs/atem-identity.md), stored canonical.
+                        let name = atem_client::identity::DisplayName::new(&value).map_err(
+                            |why| anyhow::anyhow!("\"{}\" isn't a display name: {why}", value.escape_debug()),
+                        )?;
+                        crate::config::AtemConfig::store_display_name(Some(name.as_str()))?;
+                        println!("display_name = {name}");
+                        // A running runtime's next welcome names it.
+                        reload_runtime().await;
+                    }
                     _ => {
                         anyhow::bail!(
-                            "Unknown config key '{}'. Available keys: astation_ws, astation_relay_url",
+                            "Unknown config key '{}'. Available keys: astation_ws, astation_relay_url, display_name",
                             key
                         );
                     }
+                }
+                Ok(())
+            }
+            ConfigCommands::Unset { key } => {
+                match key.as_str() {
+                    "display_name" | "display-name" => {
+                        crate::config::AtemConfig::store_display_name(None)?;
+                        let config = crate::config::AtemConfig::load()?;
+                        println!(
+                            "display_name unset: {}",
+                            crate::identity::display_name(&config).name
+                        );
+                        reload_runtime().await;
+                    }
+                    _ => anyhow::bail!("Unknown config key '{key}'. Available keys: display_name"),
                 }
                 Ok(())
             }
@@ -2026,6 +2057,27 @@ mod tests {
                 assert_eq!(value, "https://custom.relay.example.com");
             }
             _ => panic!("Expected Config Set command"),
+        }
+    }
+
+    #[test]
+    fn cli_config_set_and_unset_display_name() {
+        let cli = Cli::try_parse_from(["atem", "config", "set", "display_name", "私のパソコン 🚀"]).unwrap();
+        match cli.command {
+            Some(Commands::Config {
+                config_command: ConfigCommands::Set { key, value },
+            }) => {
+                assert_eq!(key, "display_name");
+                assert_eq!(value, "私のパソコン 🚀");
+            }
+            _ => panic!("Expected Config Set command"),
+        }
+        let cli = Cli::try_parse_from(["atem", "config", "unset", "display-name"]).unwrap();
+        match cli.command {
+            Some(Commands::Config {
+                config_command: ConfigCommands::Unset { key },
+            }) => assert_eq!(key, "display-name"),
+            _ => panic!("Expected Config Unset command"),
         }
     }
 

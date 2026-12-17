@@ -87,7 +87,13 @@ optional fields as a client reads them (`model`, `models`, `sign_in`, and
 know read as absent. And session/submit-v1 (session-v1 §6, feature
 `chat.force_send`): a submit's `deliver`, a string, `force_send` the only
 mode a host takes (the reserved `queue` and any other value refused), never
-in the payload digest, refused beside a kind other than `prompt`.
+in the payload digest, refused beside a kind other than `prompt`. And
+session/identity-v1 (designs/atem-identity.md, owner decision 2026-12-16):
+the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
+1-64 scalar values, no Cc, Cf (but ZWNJ, ZWJ and tag characters), Zl, Zp
+or Co), each case's verdict derived
+here, and the r9 welcome's optional `display_name` read by that rule
+(`r9-vectors-delegated-wire`).
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -2922,6 +2928,8 @@ def check_delegated_wire(file, data, report, context):
             or not isinstance(head["hash"], str) or re.fullmatch(r"[0-9a-f]{64}", head["hash"]) is None
         ):
             return False
+        if "display_name" in data_ and display_name_read(data_["display_name"]) is None:
+            return False
         return "verifier" not in data_ or verifier_ok(data_["verifier"])
 
     with report.case(file, "verifier") as case:
@@ -2939,6 +2947,10 @@ def check_delegated_wire(file, data, report, context):
             any(set(c["message"]["data"].get("verifier", {}).get("actions", [])) - set(R9_2_ACTIONS) for c in valid),
             "a welcome naming an action this release doesn't know, read",
         )
+    with report.case(file, "welcome display_name") as case:
+        named = [c for c in data["welcome"] if "message" in c and "display_name" in c["message"]["data"]]
+        case.check(any(c["valid"] and not c["message"]["data"]["display_name"].isascii() for c in named), "a welcome with a display name in another script, read")
+        case.check(any(not c["valid"] for c in named), "a welcome with a malformed display name, refused")
 
     for section, rule, rules in (
         ("host_enc_key_get", get_ok, "R9.14's"),
@@ -9733,6 +9745,157 @@ def check_session_submit(file, data, report):
         case.check({c.get("host") for c in data["cases"]} >= {"accepted", "invalid_request", "stale_lease"}, "every host verdict")
 
 
+# ---------------------------------------------------- session/identity-v1
+
+MAX_DISPLAY_NAME_CHARS = 64
+# A refused character's code by its General Category.
+DISPLAY_NAME_REFUSED = {"Cc": "control", "Cf": "format", "Zl": "separator", "Zp": "separator", "Co": "private_use"}
+DISPLAY_NAME_CODES = ("blank", "control", "format", "separator", "private_use", "too_long")
+
+
+def display_name_joiner(c):
+    """The format characters a display name may hold where they belong (the
+    owner's rulings, 2026-12-17): ZWNJ, ZWJ and the tag characters
+    U+E0020-U+E007F."""
+    return c in ("\u200c", "\u200d") or "\U000e0020" <= c <= "\U000e007f"
+
+
+def atem_id_ok(text):
+    """An atem_id (designs/atem-identity.md): 1-128 bytes of [A-Za-z0-9-],
+    the device list's id rule in the relay room's charset, ASCII only."""
+    return isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9-]{1,128}", text, re.ASCII) is not None
+
+
+def in_ranges(c, ranges):
+    return any(a <= ord(c) <= b for a, b in ranges)
+
+
+# Variation selectors, and Other_Default_Ignorable_Code_Point (PropList),
+# written here as the rule lists them.
+VARIATION_SELECTORS = ((0x180B, 0x180D), (0x180F, 0x180F), (0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+OTHER_DEFAULT_IGNORABLE = (
+    (0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x2065, 0x2065), (0x3164, 0x3164),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xE0000, 0xE0000), (0xE0002, 0xE001F),
+    (0xE0080, 0xE00FF), (0xE01F0, 0xE0FFF),
+)
+
+
+def display_name_blank_like(c):
+    """Shows as nothing: White_Space, Cf, a variation selector, another
+    default-ignorable, U+2800."""
+    return (
+        c in WHITE_SPACE or unicodedata.category(c) == "Cf" or in_ranges(c, VARIATION_SELECTORS)
+        or in_ranges(c, OTHER_DEFAULT_IGNORABLE) or c == "\u2800"
+    )
+
+
+def display_name_attached(c):
+    """A combining mark (Mn, Me) or a variation selector."""
+    return in_ranges(c, VARIATION_SELECTORS) or unicodedata.category(c) in ("Mn", "Me")
+
+
+def display_name_visible(c):
+    return not display_name_blank_like(c) and not display_name_attached(c)
+
+
+def display_name_tags(name):
+    """Positions inside a flag tag sequence: U+1F3F4, one or more of
+    U+E0020-U+E007E, then U+E007F."""
+    tags = [False] * len(name)
+    for i, c in enumerate(name):
+        if c != "\U0001f3f4":
+            continue
+        j = i + 1
+        while j < len(name) and "\U000e0020" <= name[j] <= "\U000e007e":
+            j += 1
+        if j > i + 1 and j < len(name) and name[j] == "\U000e007f":
+            for k in range(i + 1, j + 1):
+                tags[k] = True
+    return tags
+
+
+def display_name_joiner_in_place(name, tags, i):
+    if name[i] in ("\u200c", "\u200d"):
+        before = next((c for c in reversed(name[:i]) if not display_name_attached(c)), None)
+        after = name[i + 1] if i + 1 < len(name) else None
+        return before is not None and display_name_visible(before) and after is not None and display_name_visible(after)
+    return tags[i]
+
+
+def display_name_new(text):
+    """A display name by its rule: NFC, White_Space trimmed at both ends,
+    then blank (nothing left, or every character blank-like), the first
+    Cc/Cf/Zl/Zp/Co character (a joiner where it belongs excepted), or more
+    than 64 scalar values refused. Returns (name, None, None) or (None,
+    code, at)."""
+    name = unicodedata.normalize("NFC", text)
+    start, end = 0, len(name)
+    while start < end and name[start] in WHITE_SPACE:
+        start += 1
+    while end > start and name[end - 1] in WHITE_SPACE:
+        end -= 1
+    name = name[start:end]
+    if all(display_name_blank_like(c) for c in name):
+        return None, "blank", None
+    tags = display_name_tags(name)
+    for i, c in enumerate(name):
+        code = DISPLAY_NAME_REFUSED.get(unicodedata.category(c))
+        if code == "format" and display_name_joiner(c) and display_name_joiner_in_place(name, tags, i):
+            continue
+        if code is not None:
+            return None, code, f"U+{ord(c):04X}"
+    if len(name) > MAX_DISPLAY_NAME_CHARS:
+        return None, "too_long", None
+    return name, None, None
+
+
+def display_name_read(value):
+    """A display name as it travels: a string that is exactly its own
+    display name; else None."""
+    if not isinstance(value, str) or has_lone_surrogate(value):
+        return None
+    name, _, _ = display_name_new(value)
+    return value if name == value else None
+
+
+def check_identity(file, data, report):
+    """session/identity-v1: each atem_id's verdict and each display name's
+    reading (the name, or the refusal's code and character, and whether the
+    input travels as it is), derived here, and what the cases cover."""
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "identity"), "name, kind, requires")
+        case.equal((data.get("unicode_version"), data.get("max_display_name_chars")), ("18.0.0", MAX_DISPLAY_NAME_CHARS), "Unicode version, bound")
+    with report.case(file, "atem_id") as case:
+        for c in data["atem_id"]:
+            case.equal(atem_id_ok(c["id"]), c["valid"], f"{c['name']}: {'valid' if c['valid'] else 'refused'}")
+        case.check(any(c["valid"] for c in data["atem_id"]) and any(not c["valid"] for c in data["atem_id"]), "valid and refused ids")
+        case.check(any(not c["valid"] and not c["id"].isascii() for c in data["atem_id"]), "a non-ASCII id refused")
+    with report.case(file, f"display_name (this checker's Unicode data: {unicodedata.unidata_version})") as case:
+        cases = data["display_name"]
+        # The vectors hold only characters this checker's (older) data
+        # assigns, or reserved default-ignorables, so its verdicts are the
+        # 18.0.0 rule's.
+        unassigned = sorted({f"U+{ord(c):04X}" for c_ in cases for c in c_["input"]
+                             if unicodedata.category(c) == "Cn" and not in_ranges(c, OTHER_DEFAULT_IGNORABLE)})
+        case.equal(unassigned, [], "every character assigned in this checker's Unicode data")
+        for c in cases:
+            name, code, at = display_name_new(c["input"])
+            case.equal(name, c.get("display_name"), f"{c['name']}: name")
+            case.equal(code, c.get("refused"), f"{c['name']}: refusal")
+            case.equal(at, c.get("at"), f"{c['name']}: character")
+            case.equal(display_name_read(c["input"]) is not None, c["wire"], f"{c['name']}: as it travels")
+        for code in DISPLAY_NAME_CODES:
+            case.check(any(c.get("refused") == code for c in cases), f"a {code} refusal")
+        case.check(any("display_name" in c and not c["wire"] for c in cases), "a name read after NFC or trimming")
+        case.check(any(c["wire"] and not c["input"].isascii() for c in cases), "a name in another script, as it travels")
+        for joiner, what in (("\u200d", "an emoji ZWJ sequence"), ("\u200c", "a ZWNJ"), ("\U000e007f", "a tag sequence")):
+            case.check(any(c["wire"] and joiner in c["input"] for c in cases), f"{what}, as it travels")
+            case.check(any(c.get("at") == f"U+{ord(joiner):04X}" for c in cases), f"{what}: a joiner out of place refused")
+        case.check(sum(c.get("refused") == "blank" and c["input"].strip() != "" for c in cases) >= 8, "invisible-only names blank")
+        for bidi in ("\u061c", "\u200e", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\u200b", "\u2060", "\ufeff"):
+            case.check(any(c.get("at") == f"U+{ord(bidi):04X}" for c in cases), f"U+{ord(bidi):04X} refused")
+
+
 # ---------------------------------------------------------------------- main
 
 # In order: a checker may use what an earlier one recorded in `context`.
@@ -9793,6 +9956,8 @@ def main(argv):
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     submits = "session/submit-v1"
     check_session_submit(submits, load_strict(fixtures / f"{submits}.json"), report)
+    identity = "session/identity-v1"
+    check_identity(identity, load_strict(fixtures / f"{identity}.json"), report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

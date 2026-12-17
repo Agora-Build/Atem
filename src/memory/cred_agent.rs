@@ -106,6 +106,22 @@ pub fn build_id() -> &'static str {
 /// Appended to key-file errors, which never stop the agent (it starts locked).
 pub const RESET: &str = "To set this device up again: move ~/.config/atem/cred into a backup folder (don't delete it: its device_keys.sealed holds the memory encryption key and its older keys, which older data may need), then run `atem unpair` and `atem pair`. Astation grants the current memory key again; older keys come back only from that backup.";
 
+/// A device verified under an `atem_id` outside the id rule (a non-ASCII
+/// one an older build made) can't ask for its keys: its request would name
+/// a device id no reader takes, its own read-back included (the one strict
+/// `UnlockRequest::parse`; atem_id is ASCII only, owner decision
+/// 2026-12-16). Said with the way out, the device-key reset, rather than
+/// a bare `malformed`.
+fn unlockable_device_id(device_id: &str) -> Result<()> {
+    if atem_client::membership::entry::id_ok(device_id) {
+        return Ok(());
+    }
+    bail!(
+        "this device was verified under the id \"{}\", which isn't ASCII, so its keys can't be unlocked. {RESET}",
+        device_id.escape_debug()
+    )
+}
+
 /// What the agent serves. Only the same user can reach it (agent_socket.rs).
 /// Fields that carry secrets are `Zeroizing`.
 #[derive(Serialize, Deserialize)]
@@ -1193,6 +1209,7 @@ impl CredAgent {
             bail!("this device's keys are already unlocked");
         }
         let trust = self.home(astation_id)?;
+        unlockable_device_id(&trust.device_id)?;
         // The current file decides: only when it is absent (between a
         // promotion's renames) may a spare be named. Any error reading it
         // fails closed, so a transient error can't make a request name a
@@ -1259,10 +1276,7 @@ impl CredAgent {
         let request_bytes = STANDARD
             .decode(request)
             .context("unlock request is not base64")?;
-        // This host's own request: step 2a's decode, not a custodian's
-        // reader (its device id is its `atem_id`, which may keep a non-ASCII
-        // host name: atem-identity.md).
-        let sent = UnlockRequest::decode(&request_bytes)?;
+        let sent = UnlockRequest::parse(&request_bytes)?;
         if sent.e_pub != pending.e_pub || sent.nonce != pending.nonce {
             bail!("the unlock reply answers a different request");
         }
@@ -2621,40 +2635,17 @@ mod tests {
         assert!(error_of(agent.begin_unlock(ASTATION_ID)).contains("already unlocked"));
     }
 
-    /// A host verified before device lists may keep a non-ASCII `atem_id`
-    /// as its device id (designs/atem-identity.md). Its own request is read
-    /// back as step 2a wrote it, not by a custodian's id rule, so it still
-    /// unlocks: the challenge, the request, the home's grant and the open.
+    /// A device verified under a non-ASCII atem_id (older builds) is told
+    /// the device-key reset instead of a bare `malformed`.
     #[test]
-    fn a_host_with_a_non_ascii_atem_id_unlocks() {
-        let atem_id = "私のパソコン端末-e29b-550e8400";
-        assert!(
-            UnlockRequest::parse(
-                &UnlockRequest {
-                    account: ACCOUNT.into(),
-                    device_id: atem_id.into(),
-                    boot_id: "boot-1".into(),
-                    ticket: String::new(),
-                    e_pub: [7; 32],
-                    nonce: [1; 32],
-                    time: 1,
-                    storage_kid: "0a1b2c3d".into(),
-                }
-                .encode()
-            )
-            .is_err(),
-            "a custodian's reader refuses it"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) =
-            crate::memory::fake_astation::sealed_device_as(dir.path(), "0a1b2c3d", atem_id);
-        let agent = agent(&paths);
-        assert_eq!(agent.begin_unlock(ASTATION_ID).unwrap().device_id, atem_id);
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), "0a1b2c3d");
-        assert!(agent.status().unwrap().unlocked);
+    fn a_device_verified_under_a_non_ascii_id_is_told_the_reset() {
+        assert!(unlockable_device_id(DEVICE_ID).is_ok());
+        let error = unlockable_device_id("私のパソコン端末-e29b-550e8400").unwrap_err();
         assert_eq!(
-            agent.public_keys().unwrap(),
-            (keys.device_pub(), keys.device_sign_pub())
+            error.to_string(),
+            format!(
+                "this device was verified under the id \"私のパソコン端末-e29b-550e8400\", which isn't ASCII, so its keys can't be unlocked. {RESET}"
+            )
         );
     }
 

@@ -105,7 +105,7 @@ Atem ignores an offer when there is no pending challenge, when the challenge exp
 
 - An envelope is at most 4096 bytes. Atem's reader drops a longer `stationRoute` message.
 - The parser refuses duplicate keys, extra fields, unsafe or non-integer numbers, unknown versions and malformed identifiers.
-- Identifiers are 1 to 128 ASCII bytes from `[A-Za-z0-9._:-]`. `atem_id` also keeps non-ASCII hostname characters, within 128 UTF-8 bytes.
+- Identifiers are 1 to 128 ASCII bytes from `[A-Za-z0-9._:-]`. `atem_id` is 1 to 128 bytes of `[A-Za-z0-9-]` (ASCII only, owner decision 2026-12-16: `atem_client::identity::atem_id_ok`; [atem-identity.md](../atem-identity.md)).
 - Generations and revisions are safe JSON integers. The trust generation is positive.
 - A genesis hash is 32 bytes of lowercase hex.
 - A relay origin is at most 1024 ASCII bytes: HTTPS, or HTTP on an explicit loopback IP for development. Credentials, paths, queries, fragments, whitespace, backslashes and other schemes are refused. Normalize before signing; a normalized origin has no trailing `/`.

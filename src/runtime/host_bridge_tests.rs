@@ -1626,6 +1626,60 @@ async fn adoption_refuses_a_worker_epoch_beyond_the_reserved_block() {
     assert_eq!(again.host().context().runtime_epoch, first + 1);
 }
 
+/// The welcome never carries an invalid display name
+/// (designs/atem-identity.md): a hand-edited `config.toml` value that
+/// fails the rule is ignored, logged once per value (not again at a
+/// `reload` with the same value), and the host goes by its default; a
+/// valid one is used, and a later invalid one is logged again.
+#[test]
+fn an_invalid_configured_display_name_is_ignored_and_logged_once() {
+    use atem_client::identity::DisplayName;
+    let dir = short_dir();
+    let profile = dir.path().join("profile");
+    crate::paths::write_test_file(
+        &profile.join("config.toml"),
+        "atem_id = \"Genie-dc1649f-956631ec\"\ndisplay_name = \"evil\\u202Egpj\"\n",
+    );
+    let sources = crate::profile::Sources::in_dir(&profile);
+    assert_eq!(
+        sources.config.display_name.as_deref(),
+        Some("evil\u{202e}gpj")
+    );
+    let mut bridge = super::HostBridge::open(
+        &dir.path().join("journal"),
+        Some(&sources),
+        Clock::default(),
+    )
+    .unwrap();
+    let expected = crate::identity::display_name(&sources.config);
+    assert!(expected.ignored.is_some());
+    let name = bridge.r9.display_name().cloned().expect("a display name");
+    assert_eq!(name, expected.name);
+    assert_eq!(DisplayName::read(name.as_str()), Some(name.clone()));
+    assert_ne!(name.as_str(), "evil\u{202e}gpj");
+    // Logged at the open: the same value again (a reload) logs nothing.
+    assert_eq!(bridge.display_name_line(&expected), None);
+    assert_eq!(
+        bridge.display_name_ignored.as_deref(),
+        Some("evil\u{202e}gpj")
+    );
+    // A valid one is used, and clears the mark.
+    let mut config = sources.config.clone();
+    config.display_name = Some("私のパソコン 👨\u{200d}💻".into());
+    bridge.set_display_name(&config);
+    assert_eq!(
+        bridge.r9.display_name().map(DisplayName::as_str),
+        Some("私のパソコン 👨\u{200d}💻")
+    );
+    assert_eq!(bridge.display_name_ignored, None);
+    // An invalid one again: one line again.
+    config.display_name = Some("evil\u{202e}gpj".into());
+    let host = crate::identity::display_name(&config);
+    let line = bridge.display_name_line(&host).expect("one line");
+    assert!(line.starts_with("atem runtime: display_name in config.toml ignored (\"evil\\u{202e}gpj\": it has an invisible format character (U+202E)"), "{line}");
+    assert_eq!(bridge.display_name_line(&host), None);
+}
+
 /// r8 §H: an orderly stop writes the journal's clean close for its runtime
 /// epoch, and the next start (reading the previous epoch before taking the
 /// next) finds it; a run that just ends (a crash) leaves none.

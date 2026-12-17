@@ -3,7 +3,8 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the session descriptor vectors
-// (fixtures/session/descriptors-v1.json) and the account Credentials vectors
+// (fixtures/session/descriptors-v1.json), the identity vectors
+// (fixtures/session/identity-v1.json) and the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
@@ -3799,6 +3800,36 @@ final class ConformanceTests: XCTestCase {
             }
         }
 
+        // A host's identity over designs/protocol/fixtures/session/
+        // identity-v1.json (designs/atem-identity.md, owner decision
+        // 2026-12-16): each atem_id's verdict (ASCII only) and each display
+        // name's check (any script; NFC, trimmed, 1-64 scalar values, no
+        // control, format, separator or private-use character, but ZWJ,
+        // ZWNJ and the tag characters where they belong).
+        let identity = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("identity-v1.json"))))
+        check("identity: atem_id and display_name as the vectors say") {
+            let ids = a(identity["atem_id"]).map(o)
+            try eq(ids.count, 18)
+            for c in ids {
+                try eq(atemIdOk(id: s(c["id"])), c["valid"] as? Bool == true, s(c["name"]))
+            }
+            let names = a(identity["display_name"]).map(o)
+            try eq(names.count, 78)
+            // Compared scalar by scalar: Swift's String == is canonical
+            // equivalence, which would hide the NFC step.
+            func scalars(_ t: String?) -> [UInt32]? { t.map { $0.unicodeScalars.map { $0.value } } }
+            for c in names {
+                let name = s(c["name"])
+                let input = s(c["input"])
+                let r = displayNameCheck(input: input)
+                try eq(scalars(r.displayName), scalars(c["display_name"] as? String), "\(name): name")
+                try eq(r.refused, c["refused"] as? String, "\(name): refusal")
+                try eq(r.at, c["at"] as? String, "\(name): character")
+                try eq(r.reason != nil, r.refused != nil, "\(name): reason")
+                try eq(scalars(r.displayName) == scalars(input), c["wire"] as? Bool == true, "\(name): as it travels")
+            }
+        }
+
         // Account Credentials over designs/protocol/fixtures/credentials/
         // credentials-v1.json (e2e-encryption "Test vectors (build step 5)"),
         // with credentials/device-list-v1.json, its inputs.device_list
@@ -4095,6 +4126,6 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 180)
+        XCTAssertEqual(passed, 181)
     }
 }

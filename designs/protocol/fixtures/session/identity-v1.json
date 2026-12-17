@@ -1,0 +1,616 @@
+{
+  "atem_id": [
+    {
+      "id": "mbp-e29b41d4a-550e8400",
+      "name": "built_short_host",
+      "valid": true
+    },
+    {
+      "id": "MacBook-Prol-550e8400",
+      "name": "built_long_host",
+      "valid": true
+    },
+    {
+      "id": "e29b41d4a716-550e8400",
+      "name": "built_no_host",
+      "valid": true
+    },
+    {
+      "id": "a",
+      "name": "one_letter",
+      "valid": true
+    },
+    {
+      "id": "-",
+      "name": "a_hyphen",
+      "valid": true
+    },
+    {
+      "id": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+      "name": "128_bytes",
+      "valid": true
+    },
+    {
+      "id": "",
+      "name": "empty",
+      "valid": false
+    },
+    {
+      "id": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+      "name": "129_bytes",
+      "valid": false
+    },
+    {
+      "id": "私のパソコン端末-e29b-550e8400",
+      "name": "cjk",
+      "valid": false
+    },
+    {
+      "id": "내컴퓨터-e29b41d4-550e8400",
+      "name": "hangul",
+      "valid": false
+    },
+    {
+      "id": "café-e29b41d4-550e8400",
+      "name": "latin_accent",
+      "valid": false
+    },
+    {
+      "id": "host.lan-550e8400",
+      "name": "a_dot",
+      "valid": false
+    },
+    {
+      "id": "host_1-550e8400",
+      "name": "an_underscore",
+      "valid": false
+    },
+    {
+      "id": "host:1-550e8400",
+      "name": "a_colon",
+      "valid": false
+    },
+    {
+      "id": "host 1",
+      "name": "a_space",
+      "valid": false
+    },
+    {
+      "id": "host/1",
+      "name": "a_slash",
+      "valid": false
+    },
+    {
+      "id": "host+1",
+      "name": "a_plus",
+      "valid": false
+    },
+    {
+      "id": "host\n1",
+      "name": "a_newline",
+      "valid": false
+    }
+  ],
+  "display_name": [
+    {
+      "display_name": "Genie",
+      "input": "Genie",
+      "name": "ascii",
+      "wire": true
+    },
+    {
+      "display_name": "私のパソコン端末",
+      "input": "私のパソコン端末",
+      "name": "japanese",
+      "wire": true
+    },
+    {
+      "display_name": "내컴퓨터",
+      "input": "내컴퓨터",
+      "name": "korean",
+      "wire": true
+    },
+    {
+      "display_name": "我的电脑 🚀",
+      "input": "我的电脑 🚀",
+      "name": "chinese_and_emoji",
+      "wire": true
+    },
+    {
+      "display_name": "Ωμέγα",
+      "input": "Ωμέγα",
+      "name": "greek",
+      "wire": true
+    },
+    {
+      "display_name": "مرحبا",
+      "input": "مرحبا",
+      "name": "arabic",
+      "wire": true
+    },
+    {
+      "display_name": "Brent’s MacBook Pro",
+      "input": "Brent’s MacBook Pro",
+      "name": "an_apostrophe",
+      "wire": true
+    },
+    {
+      "display_name": "❤️",
+      "input": "❤️",
+      "name": "emoji_variation_selector",
+      "wire": true
+    },
+    {
+      "display_name": "👍🏽",
+      "input": "👍🏽",
+      "name": "emoji_skin_tone",
+      "wire": true
+    },
+    {
+      "display_name": "🇯🇵",
+      "input": "🇯🇵",
+      "name": "flag",
+      "wire": true
+    },
+    {
+      "display_name": "👨‍💻",
+      "input": "👨‍💻",
+      "name": "emoji_zwj_sequence",
+      "wire": true
+    },
+    {
+      "display_name": "🏳️‍🌈",
+      "input": "🏳️‍🌈",
+      "name": "emoji_zwj_rainbow_flag",
+      "wire": true
+    },
+    {
+      "display_name": "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "input": "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "name": "subdivision_flag_tag_sequence",
+      "wire": true
+    },
+    {
+      "display_name": "خانه‌ی من",
+      "input": "خانه‌ی من",
+      "name": "persian_zero_width_non_joiner",
+      "wire": true
+    },
+    {
+      "display_name": "👩🏽‍💻",
+      "input": "👩🏽‍💻",
+      "name": "an_emoji_zwj_sequence_with_a_skin_tone",
+      "wire": true
+    },
+    {
+      "display_name": "Genie 🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "input": "Genie 🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+      "name": "a_subdivision_flag_beside_text",
+      "wire": true
+    },
+    {
+      "display_name": "ㅤGenie",
+      "input": "ㅤGenie",
+      "name": "a_filler_beside_text",
+      "wire": true
+    },
+    {
+      "display_name": "á́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́",
+      "input": "á́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́",
+      "name": "combining_marks_within_the_bound",
+      "wire": false
+    },
+    {
+      "display_name": "Brent 👨‍💻",
+      "input": "Brent 👨‍💻",
+      "name": "a_name_and_an_emoji_sequence",
+      "wire": true
+    },
+    {
+      "display_name": "a  b",
+      "input": "a  b",
+      "name": "inner_spaces_kept",
+      "wire": true
+    },
+    {
+      "display_name": "a　b",
+      "input": "a　b",
+      "name": "inner_ideographic_space_kept",
+      "wire": true
+    },
+    {
+      "display_name": "x",
+      "input": "x",
+      "name": "one_character",
+      "wire": true
+    },
+    {
+      "display_name": "名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名",
+      "input": "名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名",
+      "name": "64_characters",
+      "wire": true
+    },
+    {
+      "display_name": "école",
+      "input": "école",
+      "name": "nfc",
+      "wire": false
+    },
+    {
+      "display_name": "가",
+      "input": "가",
+      "name": "nfc_hangul_jamo",
+      "wire": false
+    },
+    {
+      "display_name": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "input": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "name": "64_decomposed_characters",
+      "wire": false
+    },
+    {
+      "display_name": "Genie",
+      "input": "  Genie  ",
+      "name": "trimmed_spaces",
+      "wire": false
+    },
+    {
+      "display_name": "端末",
+      "input": "　端末　",
+      "name": "trimmed_ideographic_space",
+      "wire": false
+    },
+    {
+      "display_name": "Genie",
+      "input": "\t\nGenie\r\n",
+      "name": "trimmed_tab_and_newlines",
+      "wire": false
+    },
+    {
+      "display_name": "Genie",
+      "input": " Genie ",
+      "name": "trimmed_separators",
+      "wire": false
+    },
+    {
+      "display_name": "Genie",
+      "input": "Genie ",
+      "name": "trimmed_nel_and_nbsp",
+      "wire": false
+    },
+    {
+      "display_name": "名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名",
+      "input": " 名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名 ",
+      "name": "trimmed_then_64",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "",
+      "name": "empty",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "   ",
+      "name": "only_spaces",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "　\t ",
+      "name": "only_white_space",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": "U+0007",
+      "input": "a\u0007b",
+      "name": "a_bell",
+      "refused": "control",
+      "wire": false
+    },
+    {
+      "at": "U+0009",
+      "input": "a\tb",
+      "name": "an_inner_tab",
+      "refused": "control",
+      "wire": false
+    },
+    {
+      "at": "U+001B",
+      "input": "a\u001b[31mb",
+      "name": "an_escape_sequence",
+      "refused": "control",
+      "wire": false
+    },
+    {
+      "at": "U+007F",
+      "input": "a",
+      "name": "a_delete",
+      "refused": "control",
+      "wire": false
+    },
+    {
+      "at": "U+009B",
+      "input": "ab",
+      "name": "a_c1_control",
+      "refused": "control",
+      "wire": false
+    },
+    {
+      "at": "U+202E",
+      "input": "evil‮gpj",
+      "name": "a_bidi_override",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+2066",
+      "input": "a⁦b",
+      "name": "a_bidi_isolate",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200B",
+      "input": "zero​width",
+      "name": "a_zero_width_space",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200E",
+      "input": "a‎b",
+      "name": "a_left_to_right_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200F",
+      "input": "a‏b",
+      "name": "a_right_to_left_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+061C",
+      "input": "a؜b",
+      "name": "an_arabic_letter_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+202A",
+      "input": "a‪b",
+      "name": "a_bidi_embedding",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+2069",
+      "input": "a⁩b",
+      "name": "a_pop_directional_isolate",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+2060",
+      "input": "a⁠b",
+      "name": "a_word_joiner",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0001",
+      "input": "a󠀁b",
+      "name": "a_language_tag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "‍‌",
+      "name": "only_joiners",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "ㅤ",
+      "name": "only_a_hangul_filler",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "️",
+      "name": "only_a_variation_selector",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "͏",
+      "name": "only_a_grapheme_joiner",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "⠀",
+      "name": "only_a_braille_blank",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "ᅟᅠ",
+      "name": "only_hangul_fillers",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "󠄀",
+      "name": "only_a_supplementary_selector",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "⁥󠂀",
+      "name": "only_unassigned_ignorables",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "Genie‍",
+      "name": "a_zwj_last",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "‍Genie",
+      "name": "a_zwj_first",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "a‍‍b",
+      "name": "a_zwj_doubled",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "a‍ b",
+      "name": "a_zwj_before_a_space",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200D",
+      "input": "a‍́b",
+      "name": "a_zwj_before_a_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+200C",
+      "input": "Genie‌",
+      "name": "a_zwnj_last",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0041",
+      "input": "Genie󠁁",
+      "name": "a_stray_tag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E007F",
+      "input": "Genie󠁿",
+      "name": "a_stray_cancel_tag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0067",
+      "input": "🏴󠁧󠁢",
+      "name": "a_flag_tag_sequence_not_ended",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+E0067",
+      "input": "x󠁧󠁢󠁿",
+      "name": "tags_without_the_flag",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "󠁧󠁢󠁿",
+      "name": "only_tag_characters",
+      "refused": "blank",
+      "wire": false
+    },
+    {
+      "at": "U+FEFF",
+      "input": "bom﻿",
+      "name": "a_byte_order_mark",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+00AD",
+      "input": "soft­hyphen",
+      "name": "a_soft_hyphen",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+2028",
+      "input": "a b",
+      "name": "a_line_separator",
+      "refused": "separator",
+      "wire": false
+    },
+    {
+      "at": "U+2029",
+      "input": "a b",
+      "name": "a_paragraph_separator",
+      "refused": "separator",
+      "wire": false
+    },
+    {
+      "at": "U+E001",
+      "input": "pua",
+      "name": "private_use",
+      "refused": "private_use",
+      "wire": false
+    },
+    {
+      "at": "U+F0000",
+      "input": "pua󰀀",
+      "name": "private_use_plane_15",
+      "refused": "private_use",
+      "wire": false
+    },
+    {
+      "at": null,
+      "input": "名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名",
+      "name": "65_characters",
+      "refused": "too_long",
+      "wire": false
+    },
+    {
+      "at": "U+200B",
+      "input": "a​b\u0007",
+      "name": "first_offender_decides",
+      "refused": "format",
+      "wire": false
+    },
+    {
+      "at": "U+0007",
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u0007",
+      "name": "a_character_before_the_length",
+      "refused": "control",
+      "wire": false
+    }
+  ],
+  "kind": "vectors",
+  "max_display_name_chars": 64,
+  "name": "session/identity-v1",
+  "note": "A host's identity as the shared core checks it (designs/atem-identity.md; owner decision 2026-12-16; the display_name and its rule are Atem's proposal, for Astation's agreement). atem_id: valid iff 1-128 bytes of [A-Za-z0-9-] (the device list's id rule, 1-128 bytes of [A-Za-z0-9._:-], in the relay room's charset; ASCII only). display_name: the input NFC-normalized (Unicode 18.0.0), then White_Space trimmed at both ends; refused blank when nothing is left or every character shows as nothing (White_Space, Cf, a variation selector U+180B-U+180D, U+180F, U+FE00-U+FE0F, U+E0100-U+E01EF, an Other_Default_Ignorable_Code_Point U+034F, U+115F-U+1160, U+17B4-U+17B5, U+2065, U+3164, U+FFA0, U+FFF0-U+FFF8, U+E0000, U+E0002-U+E001F, U+E0080-U+E00FF, U+E01F0-U+E0FFF, or U+2800), else at the first character of General Category Cc (control), Cf (format), Zl or Zp (separator) or Co (private_use), with that character as at (U+XXXX), the joiners where they belong excepted (owner's rulings 2026-12-17): U+200D and U+200C only between two visible characters (not first, last, doubled, or beside White_Space, a Cf, a default-ignorable, a variation selector or a combining mark Mn/Me; before it, variation selectors and combining marks are skipped to their base), the tag characters U+E0020-U+E007F only in a flag tag sequence (U+1F3F4, one or more of U+E0020-U+E007E, then U+E007F); every other Cf (the bidi controls, U+200B, U+2060, U+FEFF among them) refused. Every character in these vectors is assigned, or reserved default-ignorable, in Unicode 15.0, so a checker on older Unicode data (Python 3.12's unicodedata is 15.0.0) agrees with the 18.0.0 rule, else too_long beyond 64 Unicode scalar values; otherwise display_name is the name. wire: whether the input is a name as it travels (the r9 welcome's display_name, the pairing auth's): exactly its own display_name.",
+  "requires": "identity",
+  "unicode_version": "18.0.0"
+}

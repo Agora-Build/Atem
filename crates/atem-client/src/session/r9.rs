@@ -407,9 +407,10 @@ fn pending_list(value: &Value) -> Option<Vec<PendingRecovery>> {
 
 /// The r9 `welcome` (§R9.8): r8's fields with `revision: 9`, plus the
 /// principal, its kind, permissions and scope, the head after the carriage,
-/// `pending_recovery` (always present), `channel_id`, and the host
-/// verifier's report `verifier` (optional; Atem's proposal, for Astation's
-/// agreement).
+/// `pending_recovery` (always present), `channel_id`, the host verifier's
+/// report `verifier` (optional; Atem's proposal, for Astation's agreement)
+/// and the host's `display_name` (optional; Atem's proposal, for
+/// Astation's agreement: designs/atem-identity.md).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Welcome {
     pub id: String,
@@ -434,6 +435,13 @@ pub struct Welcome {
     /// The host verifier's report (R9.2 "How a verifier reports itself"):
     /// absent from hosts that send none, never `null`.
     pub verifier: Option<crate::membership::VerifierInventory>,
+    /// What a person calls the host, any script
+    /// ([`crate::identity::DisplayName`], in its canonical form on the
+    /// wire): absent from hosts that send none (a host sends it to native
+    /// members only), never `null`. An app shows it beside the host's id,
+    /// never in its place (names aren't unique), in a bidi isolate
+    /// (designs/atem-identity.md "Showing a name").
+    pub display_name: Option<crate::identity::DisplayName>,
 }
 
 impl Welcome {
@@ -467,6 +475,9 @@ impl Welcome {
         if let Some(verifier) = &self.verifier {
             data["verifier"] = verifier.to_json();
         }
+        if let Some(name) = &self.display_name {
+            data["display_name"] = json!(name.as_str());
+        }
         json!({"type": "session", "data": data})
     }
 
@@ -475,8 +486,10 @@ impl Welcome {
     }
 
     /// Reads a `welcome`'s `data` (unknown fields ignored, §1; every field
-    /// above required, `scope` and `verifier` optional, `verifier` read
-    /// strictly inside: [`crate::membership::VerifierInventory::from_json`]).
+    /// above required, `scope`, `verifier` and `display_name` optional,
+    /// `verifier` read strictly inside:
+    /// [`crate::membership::VerifierInventory::from_json`]; `display_name`
+    /// a string in its canonical form: [`crate::identity::DisplayName::read`]).
     /// The client's checks against its own state are [`crate::connect`]'s.
     pub fn from_data(data: &Value) -> Result<Welcome, &'static str> {
         use crate::membership::VerifierInventory;
@@ -541,6 +554,14 @@ impl Welcome {
             verifier: match o.get("verifier") {
                 None => None,
                 Some(v) => Some(VerifierInventory::from_json(v)?),
+            },
+            display_name: match o.get("display_name") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .and_then(crate::identity::DisplayName::read)
+                        .ok_or("display_name")?,
+                ),
             },
         })
     }
@@ -2082,6 +2103,7 @@ mod tests {
                 pending_recovery: vec![],
                 channel_id: "ch-1".into(),
                 verifier: None,
+                display_name: None,
             }
         }
 
@@ -2221,6 +2243,48 @@ mod tests {
                 read(&both).unwrap().verifier(),
                 Some(&VerifierInventory::ours())
             );
+        }
+
+        /// The welcome's optional `display_name` (designs/atem-identity.md;
+        /// Atem's proposal, for Astation's agreement): absent as before,
+        /// any script in its canonical form, written back as read.
+        #[test]
+        fn welcome_reads_an_optional_display_name() {
+            let data = welcome().to_json()["data"].clone();
+            assert!(
+                data.get("display_name").is_none(),
+                "nothing written without one"
+            );
+            for name in ["Genie", "私のパソコン端末", "我的电脑 🚀", "a b"] {
+                let mut with = data.clone();
+                with["display_name"] = json!(name);
+                let w = read(&with).unwrap();
+                assert_eq!(w.display_name.as_ref().map(|n| n.as_str()), Some(name));
+                assert_eq!(w.to_json()["data"], with, "written back as read");
+            }
+        }
+
+        /// A `display_name` that isn't a string in its canonical form
+        /// refuses the welcome, as a malformed `verifier` does.
+        #[test]
+        fn welcome_refuses_a_malformed_display_name() {
+            for (why, name) in [
+                ("null", json!(null)),
+                ("a number", json!(7)),
+                ("empty", json!("")),
+                ("blank", json!("   ")),
+                ("untrimmed", json!(" Genie")),
+                ("not NFC", json!("e\u{301}cole")),
+                ("a control character", json!("a\u{7}b")),
+                ("a bidi override", json!("evil\u{202e}gpj")),
+                ("a line separator", json!("a\u{2028}b")),
+                ("private use", json!("pua\u{e000}")),
+                ("65 characters", json!("名".repeat(65))),
+            ] {
+                let mut data = welcome().to_json()["data"].clone();
+                data["display_name"] = name;
+                assert_eq!(read(&data).map(|_| ()), Err("display_name"), "{why}");
+            }
         }
     }
 

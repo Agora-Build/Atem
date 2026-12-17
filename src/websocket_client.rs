@@ -1506,7 +1506,19 @@ impl AstationClient {
     fn resolved_atem_id(&self, hostname: &str) -> String {
         self.atem_id_override
             .clone()
-            .unwrap_or_else(|| resolved_atem_id(hostname))
+            .unwrap_or_else(|| crate::identity::atem_id(hostname))
+    }
+
+    /// This host's display name as it travels to Astation (the pairing
+    /// `auth`, the relay link's `hello`): the profile's, else the
+    /// hostname's (designs/atem-identity.md; Atem's proposal, for
+    /// Astation's agreement).
+    fn display_name(&self) -> String {
+        let config = self
+            .profile_sources()
+            .map(|src| src.config)
+            .unwrap_or_default();
+        crate::identity::display_name(&config).name.into_string()
     }
 
     /// The pairing's valid saved session for `astation_id`.
@@ -2338,6 +2350,7 @@ impl AstationClient {
             auth_data.insert("pairing_attempt_id".to_string(), attempt_id.clone());
         }
         auth_data.insert("hostname".to_string(), hostname.clone());
+        auth_data.insert("display_name".to_string(), self.display_name());
         auth_data.insert("atem_id".to_string(), atem_id.to_string());
 
         let auth_msg = AstationMessage::StatusUpdate {
@@ -2394,6 +2407,7 @@ impl AstationClient {
             auth_data.insert("method".to_string(), "local_proof".to_string());
             auth_data.insert("atem_id".to_string(), atem_id.clone());
             auth_data.insert("hostname".to_string(), hostname);
+            auth_data.insert("display_name".to_string(), self.display_name());
             auth_data.insert(
                 "proof".to_string(),
                 device_auth_proof(&token, &challenge.challenge, astation_id, &atem_id, "local")?,
@@ -3219,6 +3233,7 @@ impl AstationClient {
         // Send hello to announce ourselves and trigger Astation to send credentials
         let mut hello_data = std::collections::HashMap::new();
         hello_data.insert("hostname".to_string(), hostname.clone());
+        hello_data.insert("display_name".to_string(), self.display_name());
 
         let result = async {
             self.send_message(AstationMessage::StatusUpdate {
@@ -3271,7 +3286,7 @@ impl AstationClient {
             .unwrap_or_else(|_| reqwest::Client::new());
         let resp = client
             .post(format!("{}/api/pair", station_url))
-            .json(&serde_json::json!({"hostname": hostname}))
+            .json(&serde_json::json!({"hostname": hostname, "display_name": self.display_name()}))
             .send()
             .await
             .map_err(|e| anyhow!("Failed to register with relay: {}", e))?;
@@ -3357,15 +3372,6 @@ fn link_down(
     ws_closed || (ended() && drained())
 }
 
-pub(crate) fn resolved_atem_id(hostname: &str) -> String {
-    if let Some(existing) = AtemConfig::stored_atem_id() {
-        return existing;
-    }
-    let atem_id = build_atem_id(hostname, &AtemConfig::ensure_instance_id());
-    AtemConfig::store_atem_id(&atem_id);
-    atem_id
-}
-
 pub(crate) fn device_auth_proof(
     token: &str,
     challenge: &str,
@@ -3425,85 +3431,13 @@ fn read_local_bootstrap_token_from(path: &std::path::Path) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Length of the host segment of an `atem_id` (truncated or padded to this).
-const ATEM_ID_HOST_LEN: usize = 12;
-/// Length of the instance-id suffix of an `atem_id`.
-const ATEM_ID_SUFFIX_LEN: usize = 8;
-
-/// Build the relay `atem_id`: `<host>[-<filler>]-<instance suffix:8>`.
-///
-/// Lengths are counted in **characters**, not bytes (CJK chars are multibyte).
-/// Host charset: non-ASCII chars (CJK etc.) are kept as-is; ASCII is restricted
-/// to `[A-Za-z0-9-]` (dots, underscores, and other punctuation are dropped). A
-/// host longer than [`ATEM_ID_HOST_LEN`] chars is truncated; a shorter one is
-/// followed by a `-` and filler chars so host + filler is
-/// [`ATEM_ID_HOST_LEN`] chars (`Genie` → `Genie-dc1649f-956631ec`). Filler and
-/// suffix are drawn from the instance-id hex (the suffix is the first UUID
-/// block), so the id is unique per install and *stable* across restarts, never
-/// fresh-random.
-///
-/// Because non-ASCII is allowed, the value must be percent-encoded before it
-/// goes into the relay URL (see `connect_relay_identity`).
-fn build_atem_id(hostname: &str, instance_id: &str) -> String {
-    // Pool of stable chars from the instance id (UUID → 32 hex chars).
-    let pool: Vec<char> = instance_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-
-    // Host segment: keep non-ASCII as-is; for ASCII keep only [A-Za-z0-9-].
-    let mut host: Vec<char> = hostname
-        .chars()
-        .filter(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || *c == '-')
-        .take(ATEM_ID_HOST_LEN)
-        .collect();
-
-    // Without an instance id there's nothing unique to add; fall back to the
-    // bare (truncated) hostname.
-    if pool.is_empty() {
-        return if host.is_empty() {
-            "atem".to_string()
-        } else {
-            host.into_iter().collect()
-        };
-    }
-
-    let suffix: String = pool.iter().take(ATEM_ID_SUFFIX_LEN).collect();
-
-    // Fill a short host up to a uniform width using chars from the instance-id
-    // pool, drawn after the suffix chars so filler and suffix differ. A `-`
-    // separates the real hostname from the filler (not when the host is empty
-    // or already ends in `-`).
-    let pad: Vec<char> = pool.iter().skip(ATEM_ID_SUFFIX_LEN).copied().collect();
-    let fill = ATEM_ID_HOST_LEN.saturating_sub(host.len());
-    if fill > 0 && host.last().is_some_and(|&c| c != '-') {
-        host.push('-');
-    }
-    for i in 0..fill {
-        let c = if pad.is_empty() {
-            pool[i % pool.len()]
-        } else {
-            pad[i % pad.len()]
-        };
-        host.push(c);
-    }
-
-    let host: String = host.into_iter().collect();
-    format!("{host}-{suffix}")
-}
-
-/// Build the relay WebSocket URL. `atem_id` may contain non-ASCII (CJK etc.), so
-/// it is percent-encoded into the query value — the resulting URL is pure ASCII
-/// and valid URI syntax. The relay percent-decodes the query param back to the
-/// canonical `atem_id`. `relay_base` is the ws/wss scheme + host (e.g.
-/// `wss://relay.example`); `identity_code` is already ASCII.
+/// Build the relay WebSocket URL. `relay_base` is the ws/wss scheme + host
+/// (e.g. `wss://relay.example`); `identity_code` is ASCII, and so is
+/// `atem_id` (`[A-Za-z0-9-]` only: `atem_client::identity::atem_id_ok`), so
+/// both go into the query as they are.
 fn relay_ws_url(relay_base: &str, identity_code: &str, atem_id: &str) -> String {
-    format!(
-        "{}/ws?role=atem&code={}&atem_id={}",
-        relay_base,
-        identity_code,
-        urlencoding::encode(atem_id)
-    )
+    debug_assert!(atem_id.is_ascii(), "{atem_id}");
+    format!("{relay_base}/ws?role=atem&code={identity_code}&atem_id={atem_id}")
 }
 
 #[cfg(test)]
@@ -5534,6 +5468,7 @@ mod tests {
         assert_eq!(status, "auth");
         assert_eq!(data["method"], "local_proof");
         assert_eq!(data["atem_id"], "atem-test-loopback");
+        assert_eq!(data["display_name"], client.display_name());
         assert_eq!(
             data["proof"],
             device_auth_proof("bootstrap-secret", &"d".repeat(64), "astation-local", "atem-test-loopback", "local").unwrap()
@@ -5733,6 +5668,7 @@ mod tests {
             assert_eq!(status, "auth");
             assert!(!data["atem_id"].is_empty());
             assert!(!data["hostname"].is_empty());
+            assert_eq!(data["display_name"], "私のパソコン 🚀");
             assert_eq!(data["pairing_code"].len(), 8);
             assert!(
                 data["pairing_code"]
@@ -5755,7 +5691,7 @@ mod tests {
                 .unwrap();
         });
 
-        let (_state, mut client) = isolated_client("atem-test-denial");
+        let (_state, mut client) = named_client("atem-test-denial", "私のパソコン 🚀");
         let error = client
             .connect(&format!("ws://{address}"))
             .await
@@ -6691,166 +6627,127 @@ mod tests {
         }
     }
 
-    // --- atem_id shape + charset + uniqueness ---
-
-    /// Every ASCII char of an atem_id must be in `[A-Za-z0-9-]`; non-ASCII (CJK
-    /// etc.) is allowed through.
-    fn assert_atem_id_charset(id: &str) {
-        assert!(
-            id.chars().all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || c == '-'),
-            "atem_id has disallowed ASCII chars: {id}"
-        );
-    }
-
-    // Instance id 550e8400-e29b-41d4-a716-446655440000 → suffix "550e8400",
-    // filler drawn from "e29b41d4a716446655440000".
-    const UUID_A: &str = "550e8400-e29b-41d4-a716-446655440000";
-
-    #[test]
-    fn atem_id_drops_dots_keeps_digits_and_fills_to_12() {
-        // Dot dropped: "host-01.lan" → "host-01lan" (10) → "-" + 2 filler chars.
-        let id = build_atem_id("host-01.lan", UUID_A);
-        assert_eq!(id, "host-01lan-e2-550e8400");
-        assert_atem_id_charset(&id);
-    }
-
-    #[test]
-    fn atem_id_separates_hostname_from_filler() {
-        // The example that motivated the dash.
-        let id = build_atem_id("Genie", "956631ec-dc16-49f2-b546-86ca45ce7926");
-        assert_eq!(id, "Genie-dc1649f-956631ec");
-    }
-
-    #[test]
-    fn atem_id_has_no_filler_or_extra_dash_at_exactly_12() {
-        assert_eq!(build_atem_id("MacBookPro20", UUID_A), "MacBookPro20-550e8400");
-    }
-
-    #[test]
-    fn atem_id_does_not_double_a_trailing_dash() {
-        assert_eq!(build_atem_id("web-", UUID_A), "web-e29b41d4-550e8400");
-    }
-
-    #[test]
-    fn atem_id_is_filler_only_for_an_empty_hostname() {
-        // "..." sanitizes to nothing: no leading dash.
-        assert_eq!(build_atem_id("...", UUID_A), "e29b41d4a716-550e8400");
-    }
-
-    #[test]
-    fn atem_id_truncates_long_ascii_to_12() {
-        let id = build_atem_id("MacBookPro2024Dev", "550e8400-e29b-41d4-a716-446655440000");
-        let (host, _suffix) = id.rsplit_once('-').unwrap();
-        assert_eq!(host, "MacBookPro20");
-        assert_eq!(host.chars().count(), ATEM_ID_HOST_LEN);
-    }
-
-    #[test]
-    fn atem_id_fills_short_hostname_to_12() {
-        let id = build_atem_id("mbp", UUID_A);
-        assert_eq!(id, "mbp-e29b41d4a-550e8400");
-        assert_atem_id_charset(&id);
-    }
-
-    #[test]
-    fn atem_id_keeps_chinese_hostname() {
-        let id = build_atem_id("我的电脑", "abcdef12-3456-7890-abcd-ef1234567890");
-        assert_eq!(id, "我的电脑-34567890-abcdef12");
-        assert_atem_id_charset(&id);
-    }
-
-    #[test]
-    fn atem_id_keeps_japanese_hostname() {
-        // Mixed kanji + hiragana + katakana; filler counted in chars.
-        let id = build_atem_id("私のパソコン端末", UUID_A);
-        assert_eq!(id, "私のパソコン端末-e29b-550e8400");
-        assert_atem_id_charset(&id);
-    }
-
-    #[test]
-    fn atem_id_keeps_korean_hostname() {
-        let id = build_atem_id("내컴퓨터", UUID_A);
-        assert_eq!(id, "내컴퓨터-e29b41d4-550e8400");
-        assert_atem_id_charset(&id);
-    }
-
-    #[test]
-    fn atem_id_truncates_long_non_ascii_hostname_by_chars() {
-        // 14 CJK chars → truncated to 12 chars (not bytes).
-        let id = build_atem_id("一二三四五六七八九十甲乙丙丁", "550e8400-e29b-41d4-a716-446655440000");
-        let (host, _suffix) = id.rsplit_once('-').unwrap();
-        assert_eq!(host.chars().count(), ATEM_ID_HOST_LEN);
-        assert_eq!(host, "一二三四五六七八九十甲乙");
-    }
-
-    #[test]
-    fn atem_id_keeps_mixed_korean_and_ascii_hostname() {
-        // Korean + ASCII letters/digits kept; dot dropped.
-        let id = build_atem_id("서버01.dev", UUID_A);
-        assert_eq!(id, "서버01dev-e29b4-550e8400");
-        assert_atem_id_charset(&id);
-    }
-
-    #[test]
-    fn atem_id_is_stable_for_same_inputs() {
-        let a = build_atem_id("mbp", "11111111-aaaa-bbbb-cccc-dddddddddddd");
-        let b = build_atem_id("mbp", "11111111-aaaa-bbbb-cccc-dddddddddddd");
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn atem_id_unique_for_same_hostname_different_instance() {
-        let a = build_atem_id("mbp", "11111111-aaaa-bbbb-cccc-dddddddddddd");
-        let b = build_atem_id("mbp", "22222222-aaaa-bbbb-cccc-dddddddddddd");
-        assert_ne!(a, b);
-        assert!(a.starts_with("mbp"));
-        assert!(b.starts_with("mbp"));
-    }
-
-    #[test]
-    fn atem_id_is_hostname_only_when_instance_id_empty() {
-        let id = build_atem_id("host", "");
-        assert_eq!(id, "host");
-    }
-
-    // --- relay URL encoding ---
+    // --- relay URL ---
 
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+    /// An `atem_id` is ASCII only (owner decision 2026-12-16): it goes into
+    /// the relay URL as it is, which the WS client parses and the relay's
+    /// query reader reads back unchanged.
     #[test]
-    fn relay_url_is_ascii_and_parses_for_non_ascii_atem_id() {
-        let atem_id = build_atem_id("私のパソコン", "550e8400-e29b-41d4-a716-446655440000");
-        let url = relay_ws_url("wss://relay.example", "astation-abc", &atem_id);
-
-        // The built URL must be pure ASCII (percent-encoded UTF-8).
-        assert!(url.is_ascii(), "relay URL not ASCII: {url}");
-
-        // It must parse with the exact path the WS client uses (connect_async).
-        assert!(
-            url.as_str().into_client_request().is_ok(),
-            "encoded relay URL rejected by WS client: {url}"
-        );
+    fn relay_url_carries_the_atem_id_as_it_is() {
+        for (hostname, instance) in [
+            ("Genie", "956631ec-dc16-49f2-b546-86ca45ce7926"),
+            ("私のパソコン", "550e8400-e29b-41d4-a716-446655440000"),
+            ("host-01.lan", "550e8400-e29b-41d4-a716-446655440000"),
+        ] {
+            let atem_id = crate::identity::build_atem_id(hostname, instance);
+            let url = relay_ws_url("wss://relay.example", "astation-abc", &atem_id);
+            assert_eq!(
+                url,
+                format!("wss://relay.example/ws?role=atem&code=astation-abc&atem_id={atem_id}")
+            );
+            assert!(url.is_ascii(), "{url}");
+            assert!(url.as_str().into_client_request().is_ok(), "{url}");
+            let query = url.split("atem_id=").nth(1).unwrap();
+            assert_eq!(urlencoding::decode(query).unwrap(), atem_id);
+        }
     }
 
-    #[test]
-    fn relay_url_query_round_trips_to_canonical_atem_id() {
-        let atem_id = build_atem_id("我的电脑", "550e8400-e29b-41d4-a716-446655440000");
-        let url = relay_ws_url("wss://relay.example", "code", &atem_id);
-
-        // Pull the atem_id query value back out and percent-decode it.
-        let encoded = url.split("atem_id=").nth(1).unwrap();
-        let decoded = urlencoding::decode(encoded).unwrap();
-        assert_eq!(decoded, atem_id);
+    /// A test client whose profile's config.toml names the host `name`.
+    fn named_client(atem_id: &str, name: &str) -> (tempfile::TempDir, AstationClient) {
+        let directory = tempfile::tempdir().unwrap();
+        crate::paths::write_test_file(
+            &directory.path().join("config.toml"),
+            format!("display_name = {}\n", toml::Value::String(name.into())),
+        );
+        let client = AstationClient::new_with_test_state(atem_id, directory.path());
+        (directory, client)
     }
 
+    /// The name the client sends: config.toml's, any script; a value that
+    /// fails the rule is never sent (the default, a display name, instead).
     #[test]
-    fn raw_non_ascii_atem_id_would_break_the_url() {
-        // Demonstrates why encoding is required: a raw CJK value yields a URL the
-        // WS client refuses to parse.
-        let raw = "wss://relay.example/ws?role=atem&code=c&atem_id=我的电脑";
-        assert!(
-            raw.into_client_request().is_err(),
-            "expected raw non-ASCII URL to be rejected"
-        );
+    fn the_client_sends_the_configured_name_or_a_valid_default() {
+        let (_dir, client) = named_client("atem-test-name", "私のパソコン 👨\u{200d}💻");
+        assert_eq!(client.display_name(), "私のパソコン 👨\u{200d}💻");
+        for bad in ["evil\u{202e}gpj", "Genie\u{200d}", "a\u{7}b", "   "] {
+            let (_dir, client) = named_client("atem-test-name", bad);
+            let sent = client.display_name();
+            assert_ne!(sent, bad);
+            assert_eq!(
+                atem_client::identity::DisplayName::read(&sent).map(|n| n.into_string()),
+                Some(sent.clone()),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The relay identity link's `hello` carries the display name beside
+    /// the hostname (designs/atem-identity.md; Atem's proposal, for
+    /// Astation's agreement).
+    #[tokio::test]
+    async fn the_relay_hello_carries_the_display_name() {
+        let (_dir, mut client) = named_client("atem-test-hello", "私のパソコン 🚀");
+        let (url, server) = recording_peer().await;
+        let base = url.replace("ws://", "http://");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.connect_relay_identity(&base, "mac-hello"),
+        )
+        .await;
+        let Some(AstationMessage::StatusUpdate { status, data }) = server.await.unwrap() else {
+            panic!("no hello reached the relay");
+        };
+        assert_eq!(status, "hello");
+        assert_eq!(data["display_name"], "私のパソコン 🚀");
+        assert!(!data["hostname"].is_empty());
+    }
+
+    /// The relay's `POST /api/pair` carries the display name beside the
+    /// hostname.
+    #[tokio::test]
+    async fn the_pair_registration_carries_the_display_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, client) = named_client("atem-test-register", "我的电脑 🚀");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..n]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some(at) = text.find("\r\n\r\n") {
+                    let length = text[..at]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if request.len() >= at + 4 + length {
+                        let body = request[at + 4..at + 4 + length].to_vec();
+                        let reply = "{\"code\":\"12345678\"}";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        return serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                    }
+                }
+                if n == 0 {
+                    panic!("the request ended early");
+                }
+            }
+        });
+        let code = client
+            .register_pair(&format!("http://{address}"))
+            .await
+            .unwrap();
+        assert_eq!(code, "12345678");
+        let body = server.await.unwrap();
+        assert_eq!(body["display_name"], "我的电脑 🚀");
+        assert!(body["hostname"].is_string());
     }
 }

@@ -135,7 +135,10 @@ fn restart_without_a_runtime_starts_nothing() {
     assert_eq!(sandbox.runtime_pid(), None, "status starts no runtime");
     let (out, _, ok) = sandbox.atem(&["-V"]);
     assert!(ok);
-    assert_eq!(out.lines().count(), 1, "{out}");
+    // The version, then this host's display name and atem_id
+    // (designs/atem-identity.md): nothing runs.
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(out.lines().nth(1).unwrap().starts_with("host       "), "{out}");
 }
 
 #[test]

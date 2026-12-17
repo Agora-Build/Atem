@@ -694,6 +694,8 @@ Ngrok startup warnings include its error code when available. `ERR_NGROK_334` me
 atem config show                        # Show resolved config
 atem config set astation_ws <URL>       # Set Astation WebSocket URL
 atem config set astation_relay_url <URL> # Set Astation relay URL
+atem config set display_name "私のパソコン 🚀" # Name this host, in any script
+atem config unset display_name          # Back to the hostname
 atem config clear                       # Clear active project selection
 atem config convo                       # Interactive wizard to configure ConvoAI agent
 atem config convo --validate            # Validate ConvoAI config without modifying
@@ -802,6 +804,60 @@ only allowlisted variables. Pairing records, credential files, databases,
 logs, locks and sockets are generated state rather than additional settings
 files.
 
+### This host's name and id
+
+Each atem install has two names for itself:
+
+- **`atem_id`** (for example `Genie-dc1649f-956631ec`): the id Astation,
+  the relay and the device list use. Atem makes it once from the hostname's
+  ASCII letters, digits and `-` and a part of the install's own id, and
+  never changes it. It is ASCII only. If your host had an id with other
+  characters (an older Atem kept non-ASCII host names), Atem replaces it
+  with a new ASCII one and writes a line to `~/.config/atem/runtime.log`
+  (see "If your host's id was replaced" below).
+- **`display_name`**: what you call the host, in any script, emoji
+  included, up to 64 characters, proposed for Astation's apps to show
+  beside the `atem_id`. Unset, it is the machine's hostname (or, if the
+  hostname breaks the rules below, the first part of the `atem_id`).
+
+```bash
+atem config set display_name "私のパソコン 🚀"
+atem config unset display_name   # back to the hostname
+```
+
+Emoji sequences (👨‍💻, 🏳️‍🌈, 🏴󠁧󠁢󠁳󠁣󠁴󠁿) and text that needs a zero-width
+non-joiner (Persian, Indic scripts) work. A name with a control character,
+another invisible formatting character (a bidi control, a zero-width space,
+a joiner outside an emoji sequence or a word), a line separator or a
+private-use character is refused, with the reason, and so is a name that
+shows as nothing. Leading and trailing spaces are dropped. A name edited by
+hand into `config.toml` that breaks these rules is ignored (the host goes
+by its default, as when unset), with a line in `runtime.log`. `atem status`
+shows both on its `Host:` line, and `atem --version` on its second line.
+
+#### If your host's id was replaced
+
+An older Atem kept non-ASCII host names in the `atem_id`; this one replaces
+such an id once, with a line in `runtime.log`, and keeps nothing of it:
+
+- **Pair again.** The host's relay room changed, so Astation no longer
+  reaches it: `atem unpair`, then `atem pair`.
+- **If its device keys were sealed under the old id** (the line says so:
+  a host verified with its home Astation before device lists), plain
+  re-pairing can't unlock them. Reset the device keys first: move
+  `~/.config/atem/cred` into a backup folder (don't delete it: it holds
+  older memory keys older data may need), then `atem unpair`, then `atem
+  pair`. The current memory key is granted again; the keys sealed under the
+  old id are lost.
+- **Memory facts recorded under the old id are no longer this host's.**
+  Editing a Claude memory file harvested under the old id adds a new fact
+  and leaves the old one in force (both reach every agent on every
+  machine); deleting it no longer retires its fact; machine-scoped facts
+  and skills from the old id stop applying here; Claude's own project facts
+  from this host are copied into `CLAUDE.local.md`. Harvesting starts fresh
+  under the new id. Review with `atem memory list --history` and retire
+  stale facts with `atem memory invalidate <id>`.
+
 ### Login
 
 ```bash
@@ -816,7 +872,7 @@ Files in `~/.config/atem/`:
 
 | File | Contents | Encryption |
 |------|----------|------------|
-| `config.toml` | Non-sensitive settings (Astation/relay URLs, extra_hostnames, SSO/BFF overrides) and this atem's generated identity (`instance_id`, `atem_id`) | None |
+| `config.toml` | Non-sensitive settings (Astation/relay URLs, extra_hostnames, SSO/BFF overrides), this atem's generated identity (`instance_id`, `atem_id`) and its optional `display_name` | None |
 | `runtime.toml` | Approved remote-launch profiles, notification routes and opt-in hosting (disabled by default) | None (chmod 0600) |
 | `convo.toml` | ConvoAI agent config (API keys, provider params) | None (chmod 0600) |
 | `webhooks.toml` | Webhook listener, HMAC validation and tunnel settings | None |
@@ -858,6 +914,9 @@ Machine-bound files can't be decrypted on another machine. `device_keys.sealed` 
 
 # Prefix key of the shared agent terminal (default Ctrl+]; env ATEM_TERMINAL_PREFIX wins)
 # terminal_prefix = "Ctrl-a"
+
+# What this host is called, any script (atem config set display_name; unset: the hostname)
+# display_name = "私のパソコン 🚀"
 ```
 
 ### Environment variable overrides

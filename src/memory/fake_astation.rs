@@ -105,32 +105,15 @@ pub(crate) fn pin_device(
 /// A verified device in `dir`: home Astation pinned, keys sealed under a
 /// storage key with id `kid` that Astation holds, unlock-auth key on disk.
 pub(crate) fn sealed_device(dir: &Path, kid: &str) -> (CredPaths, FakeKeyServer, DeviceKeys) {
-    sealed_device_as(dir, kid, DEVICE_ID)
-}
-
-/// [`sealed_device`] for the device id `device_id` (this host's `atem_id`).
-pub(crate) fn sealed_device_as(
-    dir: &Path,
-    kid: &str,
-    device_id: &str,
-) -> (CredPaths, FakeKeyServer, DeviceKeys) {
     let paths = CredPaths::in_dir(dir);
     let keys = DeviceKeys::generate();
     let astation = FakeAstation::new();
-    pin_device(
-        &paths,
-        ASTATION_ID,
-        &astation,
-        &keys,
-        true,
-        ACCOUNT,
-        device_id,
-    );
+    pin(&paths, &astation, &keys, true);
     let mut trust = TrustStore::load_from(&paths.trust).unwrap();
     trust.set_escrowed_kid(kid);
     trust.save_to(&paths.trust).unwrap();
     let storage_key = new_storage_key();
-    SealedDeviceKeys::seal(&keys, device_id, kid, &storage_key)
+    SealedDeviceKeys::seal(&keys, DEVICE_ID, kid, &storage_key)
         .unwrap()
         .save_to(&paths.device_keys_sealed)
         .unwrap();
@@ -138,7 +121,6 @@ pub(crate) fn sealed_device_as(
         .save_to(&paths.unlock_auth_key)
         .unwrap();
     let server = FakeKeyServer {
-        device_id: device_id.into(),
         astation,
         device_sign_pub: keys.device_sign_pub(),
         unlock_auth_pub: keys.unlock_auth_pub(),
@@ -189,8 +171,6 @@ impl std::fmt::Display for Rejected {
 impl std::error::Error for Rejected {}
 
 pub(crate) struct FakeKeyServer {
-    /// The device this Astation holds keys for: its `atem_device_id`.
-    pub device_id: String,
     pub astation: FakeAstation,
     pub device_sign_pub: [u8; 32],
     pub unlock_auth_pub: [u8; 32],
@@ -236,20 +216,17 @@ pub(crate) fn captured_rotation(
 }
 
 impl FakeKeyServer {
-    /// "Touch ID approved": releases the storage key the request names. The
-    /// home reads a request as step 2a does (`UnlockRequest::decode`), with
-    /// its own checks: a host verified before device lists may keep a
-    /// non-ASCII `atem_id` as its device id.
+    /// "Touch ID approved": releases the storage key the request names.
     pub fn grant_unlock(&self, request: &SignedWire) -> Result<UnlockGrantWire> {
         let bytes = STANDARD.decode(&request.statement)?;
-        let kid = UnlockRequest::decode(&bytes)?.storage_kid;
+        let kid = UnlockRequest::parse(&bytes)?.storage_kid;
         self.unlock_grant(&self.astation, request, &kid)
     }
 
     /// Like `grant_unlock`, but a request naming the pending key confirms it first.
     pub fn grant_unlock_confirming(&mut self, request: &SignedWire) -> Result<UnlockGrantWire> {
         let bytes = STANDARD.decode(&request.statement)?;
-        let kid = UnlockRequest::decode(&bytes)?.storage_kid;
+        let kid = UnlockRequest::parse(&bytes)?.storage_kid;
         // Only a request the unlock-auth key signed may settle a rotation.
         verify_device(&self.unlock_auth_pub, request).context("unlock-auth signature")?;
         if self
@@ -272,12 +249,9 @@ impl FakeKeyServer {
     ) -> Result<UnlockGrantWire> {
         verify_device(&self.unlock_auth_pub, request).context("unlock-auth signature")?;
         let statement = STANDARD.decode(&request.statement)?;
-        let parsed = UnlockRequest::decode(&statement)?;
-        if parsed.account != ACCOUNT || parsed.device_id != self.device_id {
+        let parsed = UnlockRequest::parse(&statement)?;
+        if parsed.account != ACCOUNT || parsed.device_id != DEVICE_ID {
             bail!("unlock request for another account or device");
-        }
-        if !crate::memory::crypto::valid_kid(&parsed.storage_kid) || !parsed.ticket.is_empty() {
-            bail!("unlock request with an invalid storage key id or a ticket");
         }
         let key = self
             .storage_keys
@@ -293,13 +267,13 @@ impl FakeKeyServer {
         let request_hash = unlock_request_hash(&statement).0;
         let (encapped, ciphertext) = hpke_seal(
             &parsed.e_pub,
-            &unlock_info(ACCOUNT, &self.device_id, kid, &request_hash),
+            &unlock_info(ACCOUNT, DEVICE_ID, kid, &request_hash),
             &key,
         )?;
         let statement = UnlockGrant {
             account: ACCOUNT.into(),
             sign_gen: 1,
-            device_id: self.device_id.clone(),
+            device_id: DEVICE_ID.into(),
             storage_kid: kid.into(),
             request_hash,
             sealed_hash: sealed_hash(&encapped, &ciphertext),
@@ -328,7 +302,7 @@ impl FakeKeyServer {
     pub fn accept_rotation(&mut self, rotation: &StorageRotation) -> Result<SignedWire, Rejected> {
         let rotate =
             StorageRotate::parse(&verify_device(&self.device_sign_pub, &rotation.rotate)?)?;
-        if rotate.account != ACCOUNT || rotate.device_id != self.device_id {
+        if rotate.account != ACCOUNT || rotate.device_id != DEVICE_ID {
             return Err(Rejected::new("rotation for another account or device"));
         }
         if !crate::memory::crypto::valid_kid(&rotate.new_storage_kid) {
@@ -405,7 +379,7 @@ impl FakeKeyServer {
             &self.astation.enc_secret_bytes(),
             &encapped,
             &ciphertext,
-            &storage_key_info(ACCOUNT, &self.device_id, &rotate.new_storage_kid),
+            &storage_key_info(ACCOUNT, DEVICE_ID, &rotate.new_storage_kid),
         )?;
         let key: [u8; 32] = plain
             .as_slice()
@@ -420,7 +394,7 @@ impl FakeKeyServer {
             &StorageAck {
                 account: ACCOUNT.into(),
                 sign_gen: 1,
-                device_id: self.device_id.clone(),
+                device_id: DEVICE_ID.into(),
                 storage_kid: rotate.new_storage_kid,
             }
             .encode(),
@@ -432,7 +406,7 @@ impl FakeKeyServer {
     pub fn accept_abandon(&mut self, abandon: &SignedWire) -> Result<()> {
         let fields = verify_device(&self.device_sign_pub, abandon)?;
         let abandoned = StorageAbandon::parse(&fields)?;
-        if abandoned.account != ACCOUNT || abandoned.device_id != self.device_id {
+        if abandoned.account != ACCOUNT || abandoned.device_id != DEVICE_ID {
             bail!("abandon for another account or device");
         }
         if self
@@ -449,7 +423,7 @@ impl FakeKeyServer {
     /// checked before anything is dropped, so a stray confirm changes nothing.
     pub fn confirm(&mut self, confirm: &SignedWire) -> Result<()> {
         let confirmed = StorageConfirm::parse(&verify_device(&self.device_sign_pub, confirm)?)?;
-        if confirmed.account != ACCOUNT || confirmed.device_id != self.device_id {
+        if confirmed.account != ACCOUNT || confirmed.device_id != DEVICE_ID {
             bail!("confirmation for another account or device");
         }
         match &self.pending {
@@ -477,7 +451,6 @@ pub(crate) fn migrated_device(
     pin(&paths, &astation, &keys, false);
     let agent = test_agent(&paths);
     let server = FakeKeyServer {
-        device_id: DEVICE_ID.into(),
         astation,
         device_sign_pub: keys.device_sign_pub(),
         unlock_auth_pub: keys.unlock_auth_pub(),

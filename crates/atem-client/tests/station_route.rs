@@ -106,35 +106,36 @@ fn station_route_acceptance_authenticates_the_exact_persisted_offer() {
     }
 }
 
+/// An `atem_id` is ASCII only (owner decision 2026-12-16): a request
+/// naming a non-ASCII one, or one outside the relay room's charset, is
+/// refused.
 #[test]
-fn station_route_preserves_unicode_relay_ids() {
+fn station_route_refuses_a_non_ascii_relay_id() {
     let v = vector();
-    let Message::Request { mut request, .. } =
+    let Message::Request { request, .. } =
         Message::parse(v["request"].to_string().as_bytes()).unwrap()
     else {
         panic!()
     };
-    request.context.atem_id = "\u{6211}\u{7684}\u{7535}\u{8111}-abcdef12".into();
-    let offer = Offer::sign(
-        request,
-        "https://station-dev.agora.build",
-        true,
-        b"test-only",
-    )
-    .unwrap();
-    let Message::Offer { offer: decoded, .. } = Message::parse(
-        Message::Offer {
-            v: 1,
-            offer: offer.clone(),
-        }
-        .to_json()
-        .as_bytes(),
-    )
-    .unwrap() else {
-        panic!()
-    };
-    assert_eq!(decoded, offer);
-    decoded.verify(b"test-only").unwrap();
+    assert!(request.validate().is_ok());
+    for atem_id in [
+        "\u{6211}\u{7684}\u{7535}\u{8111}-abcdef12",
+        "caf\u{e9}-abcdef12",
+        "host.lan-abcdef12",
+        "",
+    ] {
+        let mut bad = request.clone();
+        bad.context.atem_id = atem_id.into();
+        assert_eq!(
+            bad.validate(),
+            Err("invalid routing context"),
+            "{atem_id:?}"
+        );
+        assert!(
+            Offer::sign(bad, "https://station-dev.agora.build", true, b"test-only").is_err(),
+            "{atem_id:?}"
+        );
+    }
 }
 
 #[test]

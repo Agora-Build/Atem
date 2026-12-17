@@ -97,16 +97,12 @@ fn instance_selectors_match_one_atem_id_and_route() {
     }
 }
 
-/// `build_atem_id` keeps non-ASCII characters (CJK host names) and ASCII
-/// `[A-Za-z0-9-]`; every id it can make must be addressable.
+/// An `atem_id` is ASCII only (owner decision 2026-12-16): every id the
+/// relay identity builds is addressable, and a non-ASCII one is no
+/// selector at all.
 #[test]
 fn atem_ids_accept_what_the_relay_identity_builds() {
-    for id in [
-        "Genie-dc1649f-956631ec",
-        "测试主机-1a2b3c4d-956631ec",
-        "ホスト-dc1649f-956631ec",
-        "x",
-    ] {
+    for id in ["Genie-dc1649f-956631ec", "mbp-e29b41d4a-550e8400", "x"] {
         assert!(is_atem_id(id), "{id}");
         for value in [format!("atem:{id}"), format!("atem:{id}/auth")] {
             let Selector::Instance { atem_id, .. } = value.parse().unwrap() else {
@@ -115,18 +111,21 @@ fn atem_ids_accept_what_the_relay_identity_builds() {
             assert_eq!(atem_id, id);
         }
     }
-    let labels = BTreeSet::new();
-    let selector: Selector = "atem:测试主机-1a2b3c4d-956631ec/auth".parse().unwrap();
-    assert!(selector.matches(&AgentLabels {
-        atem_id: "测试主机-1a2b3c4d-956631ec",
-        route_id: "auth",
-        labels: &labels,
-    }));
+    for id in [
+        "测试主机-1a2b3c4d-956631ec",
+        "ホスト-dc1649f-956631ec",
+        "café-1a2b3c4d",
+    ] {
+        assert!(!is_atem_id(id), "{id}");
+        for value in [format!("atem:{id}"), format!("atem:{id}/auth")] {
+            assert!(value.parse::<Selector>().is_err(), "{value}");
+        }
+    }
 }
 
 #[test]
 fn atem_ids_refuse_what_the_selector_grammar_uses() {
-    let long = "a".repeat(65);
+    let long = "a".repeat(129);
     for id in [
         "",
         "a:b",
@@ -145,8 +144,12 @@ fn atem_ids_refuse_what_the_selector_grammar_uses() {
             assert!(format!("atem:{id}").parse::<Selector>().is_err(), "{id:?}");
         }
     }
-    assert!(is_atem_id(&"主".repeat(64)));
-    assert!(!is_atem_id(&"主".repeat(65)));
+    assert!(is_atem_id(&"h".repeat(128)));
+    assert!(!is_atem_id(&"h".repeat(129)));
+    // The device list's `.`, `_` and `:` aren't the relay room's.
+    for id in ["a.b", "a_b"] {
+        assert!(!is_atem_id(id), "{id}");
+    }
     // The route id keeps the opaque-id rules.
     assert!("atem:host/a b".parse::<Selector>().is_err());
     assert!("atem:host/".parse::<Selector>().is_err());
@@ -167,7 +170,7 @@ fn a_bad_selector_reports_its_own_reason() {
     );
     assert_eq!(
         selectors_problem(&list(&["atem:a:b"]), 32).as_deref(),
-        Some("selector 1: atem ids are 1-64 characters without spaces, controls, `:`, `/` or `+`")
+        Some("selector 1: atem ids are letters, digits and `-` (at most 128 bytes)")
     );
     assert_eq!(
         selectors_problem(&list(&["other:x"]), 32).as_deref(),

@@ -27,6 +27,7 @@ fn welcome(features: &[&str]) -> Welcome {
         pending_recovery: vec![],
         channel_id: "ch-1".into(),
         verifier: None,
+        display_name: None,
     }
 }
 

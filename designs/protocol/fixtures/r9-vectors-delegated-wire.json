@@ -1058,7 +1058,7 @@
   ],
   "kind": "vectors",
   "name": "r9-vectors-delegated-wire",
-  "note": "Delegated host work's session-v1 shapes (R9.14; listed by a host that opted in, [host_senders] enabled = true): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
+  "note": "Delegated host work's session-v1 shapes (R9.14; listed by a host that opted in, [host_senders] enabled = true): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions); and the welcome's optional display_name (designs/atem-identity.md; Atem's proposal, for Astation's agreement): absent, or a string exactly in its canonical form (session/identity-v1's rule: NFC, trimmed, 1-64 scalar values, no Cc, Cf, Zl, Zp or Co character), else the welcome is refused. Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
   "receipt": [
     {
       "message": {
@@ -3241,6 +3241,1174 @@
         "type": "session"
       },
       "name": "welcome_verifier_action_at_most_32_bytes",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "Genie",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_with_display_name",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "私のパソコン端末",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_any_script",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "我的电脑 🚀",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_emoji",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "Genie 👨‍💻",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_emoji_zwj_sequence",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": null,
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_not_null",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": 7,
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_is_a_string",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "   ",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_not_blank",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": " Genie",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_trimmed",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "école",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_nfc",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "a\u0007b",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_no_control",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "evil‮gpj",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_no_bidi_override",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "a b",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_no_line_separator",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "pua",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_no_private_use",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "Genie‍",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_no_trailing_zwj",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "Genie󠁁",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_no_stray_tag",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "account_id": "acct-test-1",
+          "atem_device_id": "host-a",
+          "attachment_gen": "c1c2c3c4-0000-4000-8000-0000000000a3",
+          "authorization_ms_left": 86400000,
+          "channel_id": "5666bb33cbfd2a1f6d5bafcdf76f40a9",
+          "client_kind": "native",
+          "controller_session": "c1c2c3c4-0000-4000-8000-0000000000a2",
+          "display_name": "名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名",
+          "features": [
+            "chat.history_end",
+            "chat.history",
+            "chat.lookup",
+            "chat.coverage",
+            "receipt.result",
+            "approval.session_rules",
+            "approval.card_reason",
+            "chat.send_acquire",
+            "approval.lease_free",
+            "membership.carry",
+            "push.sealed",
+            "approval.seen",
+            "grant.revoke",
+            "recovery.wait",
+            "host.policy"
+          ],
+          "head": {
+            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "seq": 6
+          },
+          "host_trust_gen": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "welcome",
+          "pending_recovery": [],
+          "permissions": [
+            "control",
+            "view"
+          ],
+          "principal": "member:dev-phone",
+          "re": "c1c2c3c4-0000-4000-8000-000000000002",
+          "revision": 9,
+          "runtime_gen": "c1c2c3c4-0000-4000-8000-0000000000a1",
+          "server_time": 1793620800000,
+          "v": 1,
+          "verifier": {
+            "actions": [
+              "add",
+              "add_host",
+              "genesis",
+              "host_enc_key",
+              "host_sender_readmit",
+              "host_sender_revoke",
+              "k_backup",
+              "project_remove",
+              "project_set",
+              "recovery_add",
+              "recovery_approve",
+              "recovery_veto",
+              "remove",
+              "remove_host",
+              "set_recovery_key",
+              "set_roles"
+            ],
+            "version": 2
+          }
+        },
+        "type": "session"
+      },
+      "name": "welcome_display_name_at_most_64",
       "valid": false
     },
     {

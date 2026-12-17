@@ -700,38 +700,6 @@ fn a_reply_that_could_never_be_delivered_is_refused_and_can_be_corrected() {
     assert_eq!(task["result"]["text"], "the short answer", "{task}");
 }
 
-/// `build_atem_id` keeps non-ASCII characters, and the selectors that
-/// `atem message directory` prints must address the instance again.
-#[test]
-fn a_directory_selector_for_a_non_ascii_instance_id_sends_back() {
-    let mut rig = Rig::unstarted();
-    let id = "测试主机-1a2b3c4d-956631ec";
-    private(
-        &rig.sandbox.config().join("config.toml"),
-        &format!("atem_id = {id:?}\n[codex]\nhooks = false\n"),
-    );
-    rig.start();
-    let (_, a) = rig.launch("a", "sender");
-    let (_, b) = rig.launch("b", "recipient");
-    let directory = rig.agent(&a, 1, &["message", "directory", "tag:b"]);
-    assert_eq!(directory["code"], 0, "{directory}");
-    let line = directory["stdout"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .to_string();
-    let selector = line.split_whitespace().next().unwrap();
-    assert_eq!(selector, format!("atem:{id}/b"), "{line}");
-    rig.send(&a, 2, selector, "reach a non-ASCII instance id");
-    within("non-ASCII instance prompt", || {
-        std::fs::read_to_string(b.join("input"))
-            .unwrap_or_default()
-            .contains("reach a non-ASCII instance id")
-    });
-}
-
 #[test]
 fn a_bad_selector_reports_its_own_reason() {
     let rig = Rig::new();

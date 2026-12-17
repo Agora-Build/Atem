@@ -214,6 +214,11 @@ FILES+=("$DESCRIPTOR_VECTOR")
 SUBMIT_VECTOR="atem-client-${VERSION}-session-submit-v1.json"
 cp designs/protocol/fixtures/session/submit-v1.json "$OUT/$SUBMIT_VECTOR"
 FILES+=("$SUBMIT_VECTOR")
+# A host's identity (designs/atem-identity.md): the atem_id rule (ASCII
+# only) and the display_name rule, for apps that check or show them.
+IDENTITY_VECTOR="atem-client-${VERSION}-session-identity-v1.json"
+cp designs/protocol/fixtures/session/identity-v1.json "$OUT/$IDENTITY_VECTOR"
+FILES+=("$IDENTITY_VECTOR")
 FRAMING_VECTOR="atem-client-${VERSION}-host-work-prompt-framing-v1.json"
 cp designs/protocol/fixtures/host-work/prompt-framing-v1.json "$OUT/$FRAMING_VECTOR"
 FILES+=("$FRAMING_VECTOR")
