@@ -98,6 +98,7 @@ runner: `r9-vectors-required-verifier`, which holds no cryptographic value,
 runs in `crates/atem-client/tests/required_verifier.rs`).
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -2289,6 +2290,372 @@ def check_push_hint(file, data, report, context):
         kinds = [delegated_task(c["facts"]) for c in data["outcome_unknown_invalid_facts"]]
         case.check(False in kinds, "a task that isn't a delegated sender's")
         case.check(kinds.count(True) == 1, "the deferred blank-reason case: a delegated task's blank reason (Astation's review of PR 2)")
+    check_unlock_requested(file, data, report, context)
+
+
+# The unlock_requested hints and the host.unlock ops (unlock custody,
+# e2e-encryption.md "Unlock custody (#234)", agreed with Astation, #120
+# 7727695614; the ack, the ops' wire and a retry's resolutions, #234
+# 7777373284), read here from the contract: the hint's fields, the host's
+# signature and binding against log L, its window (after created_at, by at
+# most 300 s), each verifier's skew rule, staleness, the book (a resolved
+# dominates its opens; the same identity with other bytes a duplicate),
+# its sealed part; each op's reader; an answer's digest.
+UNLOCK_KIND = "unlock_requested"
+UNLOCK_TTL_MS = 300_000
+UNLOCK_BASE_KEYS = {
+    "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
+    "unlock_id", "created_at", "expires_at", "state",
+}
+UNLOCK_REASONS = ("granted", "denied", "expired")
+UNLOCK_DENIED_CODES = (
+    "not_a_custodian", "bad_request", "no_custody", "storage_kid_not_current", "time",
+    "copy_too_old", "owner_denied",
+)
+UNLOCK_OUTCOMES = ("accepted", "recorded", "refused", "ended")
+UNLOCK_ERRORS = ("forbidden", "stale_target", "invalid_request", "unsupported_version")
+UNLOCK_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
+SAFE_MAX = 2**53 - 1
+
+
+def _unlock_nat(v):
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= SAFE_MAX
+
+
+class UnlockBook:
+    """Accepted unlock hints by identity, and the resolved unlocks (a
+    resolved dominates its opens)."""
+
+    def __init__(self):
+        self.held, self.resolved = {}, set()
+
+
+def unlock_identity(body):
+    """(account, genesis, host, generation, unlock_id, state, device or None)."""
+    device = body["recipient"]["device_id"] if body["state"] == "open" else None
+    return (body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"], body["unlock_id"], body["state"], device)
+
+
+def unlock_hint_verdict(wire, now, verifier, log, book):
+    """What `verifier` ("client" or "relay") makes of an unlock hint at
+    `now`, after the hints in `book`: a refusal's code, or what the book
+    does with it (accepted, idempotent, ignored_after_resolved). `log` is
+    (account, genesis hex, {host_id: (newest generation, alg, public)})."""
+    account, genesis, hosts = log
+    body = wire.get("body")
+    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != UNLOCK_KIND:
+        return "malformed"
+    state = body.get("state")
+    own = {"open": {"recipient", "sealed_hash"}, "resolved": {"reason", "resolved_at"}}.get(state)
+    if own is None or set(body) != UNLOCK_BASE_KEYS | own:
+        return "malformed"
+    if not (
+        isinstance(body["account_id"], str) and body["account_id"]
+        and isinstance(body["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["genesis_hash"])
+        and isinstance(body["host_id"], str) and body["host_id"]
+        and _unlock_nat(body["host_trust_gen"]) and body["host_trust_gen"] >= 1
+        and isinstance(body["unlock_id"], str) and re.fullmatch(UUID_V4, body["unlock_id"])
+        and _unlock_nat(body["created_at"]) and _unlock_nat(body["expires_at"])
+    ):
+        return "malformed"
+    if state == "open":
+        r = body["recipient"]
+        if not (
+            isinstance(r, dict) and sorted(r) == ["device_id", "enc_kid"] and isinstance(r["device_id"], str)
+            and isinstance(r["enc_kid"], str) and re.fullmatch(r"[0-9a-f]{16}", r["enc_kid"])
+            and isinstance(body["sealed_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["sealed_hash"])
+        ):
+            return "malformed"
+    elif body["reason"] not in UNLOCK_REASONS or not _unlock_nat(body["resolved_at"]):
+        return "malformed"
+    # The host's newest key signs it; then the binding to the verifier's log.
+    if body["host_id"] not in hosts:
+        return "binding"
+    gen, alg, public = hosts[body["host_id"]]
+    if not verify(alg, public, b64u_decode(wire["sig"]), enc(["atem-push-hint-v1", jcs(body)])):
+        return "bad_signature"
+    if body["account_id"] != account or body["genesis_hash"] != genesis or body["host_trust_gen"] != gen:
+        return "binding"
+    created, expires = body["created_at"], body["expires_at"]
+    if not (expires > created and expires - created <= UNLOCK_TTL_MS):
+        return "invalid_times"
+    if verifier == "client" and created > now + 300_000:
+        return "skew"
+    if verifier == "relay" and state == "open" and abs(created - now) > 120_000:
+        return "skew"
+    if expires + 300_000 <= now:
+        return "stale"
+    identity = unlock_identity(body)
+    if state == "open" and identity[:5] in book.resolved:
+        return "ignored_after_resolved"
+    if identity in book.held:
+        return "idempotent" if book.held[identity] == wire else "duplicate"
+    sealed = "enc" in wire and "ct" in wire
+    if state == "open":
+        if not sealed or sha256(enc([b64u_decode(wire["enc"]), b64u_decode(wire["ct"])])).hex() != body["sealed_hash"]:
+            return "bad_sealed"
+    elif "enc" in wire or "ct" in wire:
+        return "bad_sealed"
+    book.held[identity] = wire
+    if state == "resolved":
+        book.resolved.add(identity[:5])
+    return "accepted"
+
+
+def relay_receive_unlock(wire, now, log, book):
+    """The relay's verdict on a received unlock hint: bytes it holds are
+    idempotent whenever they come (or ignored, an open of a resolved
+    unlock), before any check; else the relay's verification and its book."""
+    for identity, held in book.held.items():
+        if held == wire:
+            return "ignored_after_resolved" if identity[5] == "open" and identity[:5] in book.resolved else "idempotent"
+    return unlock_hint_verdict(wire, now, "relay", log, book)
+
+
+def std_b64(text, max_len):
+    """Standard base64 with canonical padding and bits, at most `max_len`
+    bytes decoded (refused by its length before it is decoded)."""
+    if not isinstance(text, str) or len(text) > -(-max_len // 3) * 4 or re.fullmatch(r"[A-Za-z0-9+/]*={0,2}", text) is None:
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except Exception:
+        return None
+    if base64.b64encode(raw).decode() != text or len(raw) > max_len:
+        return None
+    return raw
+
+
+def unlock_data(message, op, keys):
+    """A session message's data with v 1, this op and exactly `keys`."""
+    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
+        return None
+    d = message["data"]
+    if not isinstance(d, dict) or set(d) != {"v", "op"} | set(keys):
+        return None
+    if not (isinstance(d["v"], int) and not isinstance(d["v"], bool) and d["v"] == 1) or d["op"] != op:
+        return None
+    return d
+
+
+def _uuid4(v):
+    return isinstance(v, str) and re.fullmatch(UUID_V4, v) is not None
+
+
+def unlock_grant_ok(g):
+    """Today's unlockGrant shape: exactly {grant: {statement, signature},
+    encapped_key, ciphertext}, each standard base64 of at most 1 KiB."""
+    if not isinstance(g, dict) or sorted(g) != ["ciphertext", "encapped_key", "grant"]:
+        return False
+    inner = g["grant"]
+    if not isinstance(inner, dict) or sorted(inner) != ["signature", "statement"]:
+        return False
+    return all(std_b64(t, 1024) is not None for t in (inner["statement"], inner["signature"], g["encapped_key"], g["ciphertext"]))
+
+
+def unlock_denied_ok(d):
+    """denied{code, reason, revoked?, held?}: a known code, the reason as
+    service text, revoked a boolean, held exactly {storage_kid, epoch}."""
+    if not isinstance(d, dict) or not {"code", "reason"} <= set(d) <= {"code", "reason", "revoked", "held"}:
+        return False
+    if d["code"] not in UNLOCK_DENIED_CODES or not service_text_ok(d["reason"]):
+        return False
+    if "revoked" in d and not isinstance(d["revoked"], bool):
+        return False
+    if "held" in d:
+        h = d["held"]
+        if not (
+            isinstance(h, dict) and sorted(h) == ["epoch", "storage_kid"]
+            and isinstance(h["storage_kid"], str) and re.fullmatch(r"[0-9a-f]{8}", h["storage_kid"])
+            and _unlock_nat(h["epoch"]) and h["epoch"] >= 1
+        ):
+            return False
+    return True
+
+
+def unlock_op_ok(op, message):
+    """Whether the reader of `op` takes `message`."""
+    if op == "unlock_get":
+        d = unlock_data(message, op, ["id", "unlock_id"])
+        return d is not None and _uuid4(d["id"]) and _uuid4(d["unlock_id"])
+    if op == "unlock_pending":
+        d = unlock_data(message, op, ["id", "re", "unlock_id", "request", "signature"])
+        if d is None or not all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")):
+            return False
+        request, signature = std_b64(d["request"], 1024), std_b64(d["signature"], 64)
+        return request is not None and len(request) >= 1 and signature is not None and len(signature) == 64
+    if op == "unlock_answer":
+        for field, rule in (("grant", unlock_grant_ok), ("denied", unlock_denied_ok)):
+            d = unlock_data(message, op, ["id", "unlock_id", field])
+            if d is not None:
+                return _uuid4(d["id"]) and _uuid4(d["unlock_id"]) and rule(d[field])
+        return False
+    if op == "unlock_result":
+        d = unlock_data(message, op, ["id", "re", "unlock_id", "outcome"])
+        return d is not None and all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")) and d["outcome"] in UNLOCK_OUTCOMES
+    raise ValueError(op)
+
+
+def unlock_answer_digest(message):
+    """SHA-256 of jcs({unlock_id, grant | denied}): the answer a resend
+    repeats (everything but the message's id)."""
+    d = message["data"]
+    field = "grant" if "grant" in d else "denied"
+    return sha256(jcs({"unlock_id": d["unlock_id"], field: d[field]}).encode()).hex()
+
+
+def check_unlock_requested(file, data, report, context):
+    """r9-vectors-push-hint's unlock entries: every hint's signing input and
+    host signature, enc_kid, seal info from its fields, its sealed part
+    opened here and sealed again from ikmE, the plaintext exactly
+    {request_hash} naming custody-v1.json's request; each hint's ack entry;
+    every verdict of the refused cases and sequences derived here; each op
+    message's verdict by readers written here; the refusals' shape; each
+    answer's digest."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+    replay = Replay([entries[label] for label in LOG_L])
+    gens = [g for (h, g) in replay.hosts if h == "host-a"]
+    host_key = replay.hosts[("host-a", max(gens))]
+    log = (mlog["account_id"], mlog["genesis_hash"], {"host-a": (max(gens), host_key["alg"], b64u_decode(host_key["pub"]))})
+    secrets = data["recipient_secrets"]
+    now = data["verifier_now"]
+    with open(context["fixtures"] / "custody" / "custody-v1.json", encoding="utf-8") as f:
+        custody = json.load(f)
+    requests = {r["name"]: r for r in custody["requests"]}
+    grants = {g["name"]: g for g in custody["grants"]}
+    unlock_auth = unhex(custody["inputs"]["keys"]["unlock_auth"]["pub"])
+    request_of = {"U": "for-epoch-2", "R": "for-epoch-1", "L": "for-epoch-2"}
+
+    hints = data["unlock_requested"]
+    details = data["unlock_requested_details"]
+    acks = data["unlock_requested_acks"]
+    with report.case(file, "unlock_requested: shape") as case:
+        case.equal((len(hints), len(details), len(acks)), (7, 7, 7), "seven hints, each with its details and ack")
+        states = [h["body"]["state"] for h in hints]
+        case.equal(states, ["open"] * 5 + ["resolved"] * 2, "five opens, then two resolved hints")
+        by_unlock = {}
+        for h in hints:
+            by_unlock.setdefault(h["body"]["unlock_id"], set()).add(h["body"].get("recipient", {}).get("device_id"))
+        case.equal(len(by_unlock), 3, "three unlocks: U, its retry R, and L")
+    for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
+        name = f"unlock_requested[{i}]"
+        with report.case(file, name) as case:
+            body = wire["body"]
+            signing_input = enc(["atem-push-hint-v1", jcs(body)])
+            case.equal(signing_input.hex(), d["signing_input_hex"], "signing input")
+            case.check(len(jcs(body).encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
+            for verifier in ("client", "relay"):
+                case.equal(unlock_hint_verdict(wire, now, verifier, log, UnlockBook()), "accepted", f"taken by a {verifier} at verifier_now")
+            want = {"kind": UNLOCK_KIND, "state": body["state"]}
+            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("unlock_id",)})
+            if body["state"] == "open":
+                want["device_id"] = body["recipient"]["device_id"]
+            case.equal(ack, want, "ack entry (device_id on opens only)")
+            if body["state"] == "resolved":
+                case.check("enc" not in wire and "ct" not in wire, "no sealed part")
+                continue
+            device = body["recipient"]["device_id"]
+            case.equal(device, d["device_id"], "the recipient")
+            case.equal(enc_kid(keys.public(device, "enc")), body["recipient"]["enc_kid"], f"{device}'s enc_kid")
+            info = enc([
+                "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
+                u64(body["host_trust_gen"]), UNLOCK_KIND, body["unlock_id"], u64(body["created_at"]),
+                u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
+            ])
+            case.equal(info.hex(), d["info_hex"], "seal info from the body's fields (11 fields)")
+            enc_bytes, ct = b64u_decode(wire["enc"]), b64u_decode(wire["ct"])
+            case.equal((enc_bytes.hex(), ct.hex()), (d["enc_hex"], d["ct_hex"]), "enc and ct")
+            case.equal(sha256(enc([enc_bytes, ct])).hex(), body["sealed_hash"], "sealed_hash = SHA-256(enc([enc, ct]))")
+            plain = hpke_open(unhex(secrets[device]), enc_bytes, ct, info)
+            case.equal(plain.decode(), d["plain_jcs"], f"opens for {device}")
+            parsed = json.loads(plain, object_pairs_hook=_no_duplicates)
+            case.check(sorted(parsed) == ["request_hash"] and re.fullmatch(r"[0-9a-f]{64}", parsed["request_hash"]) is not None, "exactly {request_hash}, 64 lowercase hex")
+            case.equal(jcs(parsed), plain.decode(), "the plaintext is canonical")
+            request = requests[request_of[d["unlock"]]]
+            case.equal(parsed["request_hash"], sha256(unhex(request["statement"])).hex(), f"the hash of custody-v1.json's {request['name']}")
+            other = "dev-mac" if device == "dev-phone" else "dev-phone"
+            try:
+                hpke_open(unhex(secrets[other]), enc_bytes, ct, info)
+                case.fail(f"{other} opened it")
+            except Exception:
+                case.check(True, f"{other} can't open it")
+            case.equal(sha256(enc(["atem-r9-test-ikm", d["ikm_label"]])).hex(), d["ikmE_hex"], "ikmE from its label")
+            case.equal(hpke_seal(keys.public(device, "enc"), info, plain, unhex(d["ikmE_hex"])), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
+
+    with report.case(file, "unlock_requested: windows") as case:
+        windows = {h["body"]["unlock_id"]: h["body"]["expires_at"] - h["body"]["created_at"] for h in hints[:5]}
+        case.equal(sorted(windows.values()), [150_000, 300_000, 300_000], "U and R: 300 s; L, signed later: 150 s")
+        for res in hints[5:]:
+            opens = [h for h in hints[:5] if h["body"]["unlock_id"] == res["body"]["unlock_id"]]
+            case.check(all((h["body"]["created_at"], h["body"]["expires_at"]) == (res["body"]["created_at"], res["body"]["expires_at"]) for h in opens), "a resolved hint carries its opens' window")
+            case.equal(res["body"]["reason"], "granted", "the run ended by a grant")
+        case.equal(hints[5]["body"]["resolved_at"], hints[6]["body"]["resolved_at"], "the run's end resolves both unlocks at once")
+
+    invalid = data["unlock_requested_invalid"]
+    seen = set()
+    for c in invalid:
+        with report.case(file, f"unlock_requested_invalid {c['name']}") as case:
+            for verifier in ("client", "relay"):
+                book = UnlockBook()
+                for i in c["book"]:
+                    case.equal(unlock_hint_verdict(hints[i], c["now"], verifier, log, book), "accepted", f"book: unlock_requested[{i}]")
+                got = unlock_hint_verdict(c["hint"], c["now"], verifier, log, book)
+                case.equal(got, c[verifier], f"{verifier}: {c['reason']}")
+                seen.add(got)
+            if "enc" in c["hint"] and c["client"] not in ("bad_sealed", "duplicate"):
+                case.check(c["hint"]["enc"] == hints[1]["enc"] and c["hint"]["ct"] == hints[1]["ct"], "U's dev-phone envelope")
+    with report.case(file, "unlock_requested_invalid: coverage") as case:
+        case.check(set(UNLOCK_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(UNLOCK_REFUSALS) - seen)}")
+        case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
+        case.check(any(c["client"] == "accepted" and c["relay"] == "accepted" for c in invalid), "a resolved hint the relay's skew bound doesn't refuse")
+
+    for s in data["unlock_requested_sequences"]:
+        with report.case(file, f"unlock_requested_sequences {s['name']}") as case:
+            book = UnlockBook()
+            got = [relay_receive_unlock(hints[i], now, log, book) for i in s["hints"]]
+            case.equal(got, s["verdicts"], "the relay's verdicts in order")
+
+    ops = data["unlock_ops"]
+    for c in ops:
+        with report.case(file, f"unlock_ops {c['name']}") as case:
+            case.equal(unlock_op_ok(c["op"], c["message"]), c["valid"], f"{'read' if c['valid'] else 'refused'} by {c['op']}'s reader")
+    with report.case(file, "unlock_ops: coverage and links") as case:
+        both = {(c["op"], c["valid"]) for c in ops}
+        case.equal(both, {(op, v) for op in ("unlock_get", "unlock_pending", "unlock_answer", "unlock_result") for v in (True, False)}, "every op read and refused")
+        codes = {c["message"]["data"]["denied"]["code"] for c in ops if c["valid"] and c["op"] == "unlock_answer" and "denied" in c["message"]["data"]}
+        case.equal(codes, set(UNLOCK_DENIED_CODES), "every denied.code read")
+        outcomes = {c["message"]["data"]["outcome"] for c in ops if c["valid"] and c["op"] == "unlock_result"}
+        case.equal(outcomes, set(UNLOCK_OUTCOMES), "every outcome read")
+        reasons = sorted((len(c["message"]["data"]["denied"]["reason"].encode()), c["valid"]) for c in ops if c["name"].startswith("unlock_answer_reason_of_"))
+        case.equal(reasons, [(256, True), (257, False)], "a reason at 256 bytes read, at 257 refused")
+        pending = next(c for c in ops if c["name"] == "unlock_pending")["message"]["data"]
+        statement, signature = base64.b64decode(pending["request"]), base64.b64decode(pending["signature"])
+        case.equal(statement.hex(), requests["for-epoch-2"]["statement"], "the request is custody-v1.json's for-epoch-2")
+        case.check(verify("ed25519", unlock_auth, signature, statement), "its signature by host-a's unlock-auth key")
+        case.equal(sha256(statement).hex(), json.loads(details[0]["plain_jcs"])["request_hash"], "the request U's hints seal")
+        grant = next(c for c in ops if c["name"] == "unlock_answer_grant")["message"]["data"]["grant"]
+        case.equal(grant, grants["by-dev-mac"]["wire"], "the grant is custody-v1.json's by-dev-mac")
+        get = next(c for c in ops if c["name"] == "unlock_get")["message"]["data"]
+        case.equal((pending["re"], pending["unlock_id"]), (get["id"], get["unlock_id"]), "the pending answers the get")
+
+    with report.case(file, "unlock_errors") as case:
+        got = []
+        for e in data["unlock_errors"]:
+            d = unlock_data(e, "error", ["id", "re", "code", "detail"])
+            case.check(d is not None and _uuid4(d["id"]) and _uuid4(d["re"]) and service_text_ok(d["detail"]), f"{e['data'].get('code')}: error{{id, re, code, detail}}")
+            got.append(e["data"]["code"])
+        case.equal(sorted(got), sorted(UNLOCK_ERRORS), "forbidden, stale_target, invalid_request, unsupported_version")
+
+    for c in data["unlock_same_answers"]:
+        with report.case(file, f"unlock_same_answers {c['name']}") as case:
+            b = json.loads(c["b_raw"], object_pairs_hook=_no_duplicates) if "b_raw" in c else c["b"]
+            case.check(unlock_op_ok("unlock_answer", c["a"]) and unlock_op_ok("unlock_answer", b), "both are answers")
+            case.equal(unlock_answer_digest(c["a"]), c["a_digest_hex"], "a's digest")
+            case.equal(unlock_answer_digest(c["a"]) == unlock_answer_digest(b), c["same"], "the same answer" if c["same"] else "another answer")
+            if c["same"]:
+                case.check(c["a"]["data"]["id"] != b["data"]["id"], "a resend's fresh id")
 
 
 # R9.2's table of actions, in its order: the eleven of version 1 (v0.8.2 to

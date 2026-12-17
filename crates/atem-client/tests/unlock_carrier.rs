@@ -1283,3 +1283,1251 @@ fn the_custody_vectors_hints_are_the_cores() {
     let custodians: Vec<String> = custodians(at7).into_iter().map(|c| c.device_id).collect();
     assert_eq!(opens, custodians);
 }
+
+// ------------------------------------- r9-vectors-push-hint's unlock part
+
+/// The verifier's clock of `r9-vectors-push-hint`.
+fn push_now() -> u64 {
+    load("r9-vectors-push-hint")["verifier_now"]
+        .as_u64()
+        .unwrap()
+}
+
+/// `ikmE = SHA-256(enc(["atem-r9-test-ikm", label]))`, as the file's other
+/// hints derive theirs.
+fn ikm(label: &str) -> [u8; 32] {
+    Hash32::of_enc(&[b"atem-r9-test-ikm", label.as_bytes()]).0
+}
+
+/// A request of custody/custody-v1.json (`statement`, `signature`).
+fn custody_request(name: &str) -> (Vec<u8>, [u8; 64]) {
+    let bytes = std::fs::read(fixtures_dir().join("custody/custody-v1.json")).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let r = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == name)
+        .unwrap();
+    let hex_bytes = |t: &str| -> Vec<u8> {
+        (0..t.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    (
+        hex_bytes(r["statement"].as_str().unwrap()),
+        hex_bytes(r["signature"].as_str().unwrap())
+            .try_into()
+            .unwrap(),
+    )
+}
+
+/// custody/custody-v1.json's grant `name`, as on the wire.
+fn custody_grant(name: &str) -> Value {
+    let bytes = std::fs::read(fixtures_dir().join("custody/custody-v1.json")).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    v["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == name)
+        .unwrap()["wire"]
+        .clone()
+}
+
+/// One unlock of the vectors: its id, its window, its request.
+struct VecUnlock {
+    name: &'static str,
+    unlock_id: &'static str,
+    created_at: u64,
+    expires_at: u64,
+    request: &'static str,
+}
+
+fn vec_unlocks(now: u64) -> [VecUnlock; 3] {
+    [
+        VecUnlock {
+            name: "U",
+            unlock_id: UNLOCK_ID,
+            created_at: now + 2_000,
+            expires_at: now + 2_000 + UNLOCK_TTL_MS,
+            request: "for-epoch-2",
+        },
+        VecUnlock {
+            name: "R",
+            unlock_id: RETRY_ID,
+            created_at: now + 7_000,
+            expires_at: now + 7_000 + UNLOCK_TTL_MS,
+            request: "for-epoch-1",
+        },
+        VecUnlock {
+            name: "L",
+            unlock_id: "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+            created_at: now + 3_000,
+            expires_at: now + 3_000 + 150_000,
+            request: "for-epoch-2",
+        },
+    ]
+}
+
+/// The `unlock_requested` entries of `r9-vectors-push-hint` (kept apart
+/// from the file's other fields, whose bytes never move): every value from
+/// the crate's own builders, ephemerals derived from labels, ids fixed.
+fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
+    use atem_client::custody::unlock::{DeniedCode, GrantWire, HeldKid};
+    use atem_client::session::unlock::{
+        AnswerBody, Denied, UnlockError, UnlockOutcome, UnlockPending, UnlockResult, unlock_answer,
+        unlock_get,
+    };
+    let v = Vectors::load();
+    let log = log_l(&v);
+    let now = push_now();
+    let unlocks = vec_unlocks(now);
+    let key_of = |u: &VecUnlock| UnlockKey::new(&log, "host-a", 1, u.unlock_id);
+    let plain_of = |u: &VecUnlock| UnlockPlain {
+        request_hash: Hash32::of(&custody_request(u.request).0),
+    };
+
+    // The hints: U and its retry R to both custodians, then their resolved
+    // hints (the run ended by a grant: one for each); L, a hint signed later
+    // for a custodian promoted while its unlock was open.
+    let mut hints = Vec::new();
+    let mut details = Vec::new();
+    let mut acks = Vec::new();
+    let mut open = |u: &VecUnlock, device: &str| {
+        let label = format!("unlock-{}-{device}", u.name);
+        let enc_key = book.public(&format!("{device}/enc"));
+        let object = push::unlock_hint_with_ikm(
+            &book.provider,
+            &host(),
+            &key_of(u),
+            u.created_at,
+            u.expires_at,
+            device,
+            &enc_key,
+            &plain_of(u),
+            &ikm(&label),
+        )
+        .unwrap();
+        let kid = atem_client::keys::enc_kid(&enc_key).unwrap();
+        let sealed = object.sealed().unwrap();
+        let info =
+            push::unlock_seal_info(&key_of(u), u.created_at, u.expires_at, device, &kid).unwrap();
+        details.push(json!({
+            "unlock": u.name,
+            "device_id": device,
+            "enc_kid": kid,
+            "ikm_label": label,
+            "ikmE_hex": hex(&ikm(&label)),
+            "info_hex": hex(&info),
+            "plain_jcs": format!(r#"{{"request_hash":"{}"}}"#, plain_of(u).request_hash.to_hex()),
+            "sealed_hash": Hash32::of_enc(&[&sealed.enc, &sealed.ct]).to_hex(),
+            "enc_hex": hex(&sealed.enc),
+            "ct_hex": hex(&sealed.ct),
+            "signing_input_hex": hex(object.signing_input().as_bytes()),
+        }));
+        acks.push(
+            Identity::UnlockOpen {
+                key: key_of(u),
+                device_id: device.into(),
+            }
+            .to_ack(),
+        );
+        hints.push(object.to_json());
+    };
+    for u in &unlocks[..2] {
+        for device in ["dev-mac", "dev-phone"] {
+            open(u, device);
+        }
+    }
+    open(&unlocks[2], "dev-phone");
+    for u in &unlocks[..2] {
+        let object = push::unlock_resolved_hint(
+            &book.provider,
+            &host(),
+            &key_of(u),
+            u.created_at,
+            u.expires_at,
+            UnlockReason::Granted,
+            now + 22_000,
+        )
+        .unwrap();
+        details.push(json!({
+            "unlock": u.name,
+            "signing_input_hex": hex(object.signing_input().as_bytes()),
+        }));
+        acks.push(Identity::UnlockResolved { key: key_of(u) }.to_ack());
+        hints.push(object.to_json());
+    }
+    let wire = |i: usize| SignedObject::from_strict(&strict(&hints[i])).unwrap();
+    let (u_mac, u_phone, u_resolved) = (wire(0), wire(1), wire(5));
+
+    // Refused hints: re-signed bodies of U's hints (an open keeps its sealed
+    // envelope), so only the stated rule refuses each; each with the codes
+    // of both verifiers at its clock.
+    let mut invalid = Vec::new();
+    let mut case = |name: &str,
+                    hint: Value,
+                    at: u64,
+                    client: &str,
+                    relay: &str,
+                    book_: &[usize],
+                    reason: &str| {
+        invalid.push(json!({
+            "name": name, "hint": hint, "now": at, "client": client, "relay": relay,
+            "book": book_, "reason": reason,
+        }));
+    };
+    let edit = |o: &SignedObject, f: &dyn Fn(&mut Value)| resigned(book, o, HOST, f).to_json();
+    let malformed = [
+        (
+            "unknown_field",
+            edit(&u_phone, &|b| b["extra"] = json!(1)),
+            "an unknown field",
+        ),
+        (
+            "request_hash_in_the_clear",
+            edit(&u_phone, &|b| b["request_hash"] = json!("00".repeat(32))),
+            "the request's hash beside the identity: only the sealed part names it",
+        ),
+        (
+            "no_kind",
+            edit(&u_phone, &|b| {
+                b.as_object_mut().unwrap().remove("kind");
+            }),
+            "no kind (an approval hint's shape with an unlock's fields)",
+        ),
+        (
+            "unknown_kind",
+            edit(&u_phone, &|b| b["kind"] = json!("unlock_resolved")),
+            "kind `unlock_resolved`: the kind is `unlock_requested`, open or resolved",
+        ),
+        (
+            "unknown_state",
+            edit(&u_phone, &|b| b["state"] = json!("seen")),
+            "state `seen`",
+        ),
+        (
+            "approval_id_beside",
+            edit(&u_phone, &|b| b["approval_id"] = json!(UNLOCK_ID)),
+            "an approval's id beside the unlock's",
+        ),
+        (
+            "alert_id_instead",
+            edit(&u_phone, &|b| {
+                b.as_object_mut().unwrap().remove("unlock_id");
+                b["alert_id"] = json!(UNLOCK_ID);
+            }),
+            "an alert's `alert_id` where the `unlock_id` belongs",
+        ),
+        (
+            "unlock_id_v5",
+            edit(&u_phone, &|b| {
+                b["unlock_id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")
+            }),
+            "an unlock_id that isn't a UUID v4",
+        ),
+        (
+            "unlock_id_upper_case",
+            edit(&u_phone, &|b| {
+                b["unlock_id"] = json!(UNLOCK_ID.to_uppercase())
+            }),
+            "an unlock_id in upper case",
+        ),
+        (
+            "enc_kid_upper_case",
+            edit(&u_phone, &|b| {
+                b["recipient"]["enc_kid"] =
+                    json!(b["recipient"]["enc_kid"].as_str().unwrap().to_uppercase())
+            }),
+            "recipient.enc_kid in upper case",
+        ),
+        (
+            "host_trust_gen_zero",
+            edit(&u_phone, &|b| b["host_trust_gen"] = json!(0)),
+            "host_trust_gen 0",
+        ),
+        (
+            "reason_on_an_open",
+            edit(&u_phone, &|b| b["reason"] = json!("granted")),
+            "a resolved hint's reason on an open one",
+        ),
+        (
+            "recipient_on_a_resolved",
+            edit(&u_resolved, &|b| {
+                b["recipient"] = json!({"device_id": "dev-mac", "enc_kid": "00".repeat(8)})
+            }),
+            "a recipient on a resolved hint",
+        ),
+        (
+            "owner_denied_reason",
+            edit(&u_resolved, &|b| b["reason"] = json!("owner_denied")),
+            "reason `owner_denied`: a resolved hint's reason is granted, denied or expired",
+        ),
+        (
+            "approval_reason",
+            edit(&u_resolved, &|b| b["reason"] = json!("answered_remote")),
+            "an approval's close reason",
+        ),
+    ];
+    for (name, hint, reason) in malformed {
+        case(name, hint, now, "malformed", "malformed", &[], reason);
+    }
+    case(
+        "another_generation",
+        edit(&u_phone, &|b| b["host_trust_gen"] = json!(2)),
+        now,
+        "binding",
+        "binding",
+        &[],
+        "host_trust_gen 2: not the host's newest add_host generation",
+    );
+    case(
+        "another_account",
+        edit(&u_phone, &|b| b["account_id"] = json!("acct-test-2")),
+        now,
+        "binding",
+        "binding",
+        &[],
+        "another account than the verifier's log",
+    );
+    case(
+        "unknown_host",
+        edit(&u_phone, &|b| b["host_id"] = json!("host-z")),
+        now,
+        "binding",
+        "binding",
+        &[],
+        "a host the verifier's log doesn't hold",
+    );
+    case(
+        "another_hosts_signature",
+        resigned(book, &u_phone, "host-b/host_key", &|_| {}).to_json(),
+        now,
+        "bad_signature",
+        "bad_signature",
+        &[],
+        "signed by host-b's host_key, naming host-a",
+    );
+    let created = unlocks[0].created_at;
+    case(
+        "empty_window",
+        edit(&u_phone, &|b| b["expires_at"] = json!(created)),
+        now,
+        "invalid_times",
+        "invalid_times",
+        &[],
+        "expires_at = created_at",
+    );
+    case(
+        "window_over_300_s",
+        edit(&u_phone, &|b| b["expires_at"] = json!(created + 300_001)),
+        now,
+        "invalid_times",
+        "invalid_times",
+        &[],
+        "a window of 300001 ms: an unlock lasts 300 s",
+    );
+    case(
+        "resolved_window_over_300_s",
+        edit(&u_resolved, &|b| b["expires_at"] = json!(created + 300_001)),
+        now,
+        "invalid_times",
+        "invalid_times",
+        &[],
+        "a resolved hint's window of 300001 ms",
+    );
+    case(
+        "created_far_ahead",
+        edit(&u_phone, &|b| {
+            b["created_at"] = json!(now + 300_001);
+            b["expires_at"] = json!(now + 300_001 + UNLOCK_TTL_MS);
+        }),
+        now,
+        "skew",
+        "skew",
+        &[],
+        "created_at 300001 ms after the verifier's clock: refused by a client (over 300 s) and by the relay (over 120 s)",
+    );
+    case(
+        "created_ahead_of_the_relay",
+        edit(&u_phone, &|b| {
+            b["created_at"] = json!(now + 120_001);
+            b["expires_at"] = json!(now + 120_001 + UNLOCK_TTL_MS);
+        }),
+        now,
+        "accepted",
+        "skew",
+        &[],
+        "created_at 120001 ms after the clock: within a client's 300 s, beyond the relay's 120 s at first receipt",
+    );
+    case(
+        "resolved_ahead_of_the_relay",
+        u_resolved.to_json(),
+        created - 200_000,
+        "accepted",
+        "accepted",
+        &[],
+        "a resolved hint 200 s ahead of the relay's clock: the relay's skew bound is an open's only",
+    );
+    case(
+        "stale",
+        u_resolved.to_json(),
+        unlocks[0].expires_at + 300_000,
+        "stale",
+        "stale",
+        &[],
+        "at expires_at + 300 s",
+    );
+    let mut swapped = u_phone.to_json();
+    swapped["ct"] = u_mac.to_json()["ct"].clone();
+    case(
+        "swapped_ct",
+        swapped,
+        now,
+        "bad_sealed",
+        "bad_sealed",
+        &[],
+        "U's dev-phone hint with dev-mac's ct: not the sealed part sealed_hash names",
+    );
+    let mut bare = u_phone.to_json();
+    bare.as_object_mut().unwrap().remove("enc");
+    bare.as_object_mut().unwrap().remove("ct");
+    case(
+        "open_without_its_seal",
+        bare,
+        now,
+        "bad_sealed",
+        "bad_sealed",
+        &[],
+        "an open hint without its sealed part",
+    );
+    let mut carrying = u_resolved.to_json();
+    carrying["enc"] = u_phone.to_json()["enc"].clone();
+    carrying["ct"] = u_phone.to_json()["ct"].clone();
+    case(
+        "resolved_with_a_seal",
+        carrying,
+        now,
+        "bad_sealed",
+        "bad_sealed",
+        &[],
+        "a resolved hint carrying a sealed part",
+    );
+    let again = push::unlock_hint_with_ikm(
+        &book.provider,
+        &host(),
+        &key_of(&unlocks[0]),
+        unlocks[0].created_at,
+        unlocks[0].expires_at,
+        "dev-phone",
+        &book.public("dev-phone/enc"),
+        &plain_of(&unlocks[0]),
+        &ikm("unlock-U-dev-phone-again"),
+    )
+    .unwrap();
+    case(
+        "duplicate",
+        again.to_json(),
+        now,
+        "duplicate",
+        "duplicate",
+        &[1],
+        "the identity of unlock_requested[1] with other bytes (another ephemeral), offered after it: the first stays",
+    );
+
+    // The book's verdicts over sequences of the hints above (a resolved
+    // dominates its opens in either order).
+    let sequences = json!([
+        {"name": "opens_then_resolved", "hints": [0, 1, 5, 0], "verdicts": ["accepted", "accepted", "accepted", "ignored_after_resolved"]},
+        {"name": "resolved_first", "hints": [5, 1], "verdicts": ["accepted", "ignored_after_resolved"]},
+        {"name": "the_same_bytes_again", "hints": [2, 2], "verdicts": ["accepted", "idempotent"]},
+        {"name": "the_retry_is_its_own_unlock", "hints": [5, 2, 6, 3], "verdicts": ["accepted", "accepted", "accepted", "ignored_after_resolved"]},
+    ]);
+
+    // The ops' wire.
+    const GET_ID: &str = "aaaaaaaa-0000-4000-8000-0000000000d1";
+    const PENDING_ID: &str = "aaaaaaaa-0000-4000-8000-0000000000d2";
+    const ANSWER_ID: &str = "aaaaaaaa-0000-4000-8000-0000000000d3";
+    const RESULT_ID: &str = "aaaaaaaa-0000-4000-8000-0000000000d4";
+    const RESEND_ID: &str = "aaaaaaaa-0000-4000-8000-0000000000d5";
+    const ERROR_ID: &str = "aaaaaaaa-0000-4000-8000-0000000000d6";
+    const V5: &str = "6ba7b810-9dad-51d1-80b4-00c04fd430c8";
+    let mut ops = Vec::new();
+    let mut op_case = |name: &str, op: &str, valid: bool, message: Value| {
+        ops.push(json!({"name": name, "op": op, "valid": valid, "message": message}));
+    };
+    let edited = |m: &Value, f: &dyn Fn(&mut Value)| {
+        let mut m = m.clone();
+        f(&mut m);
+        m
+    };
+    let drop_key = |m: &mut Value, k: &str| {
+        m["data"].as_object_mut().unwrap().remove(k);
+    };
+
+    let get = unlock_get(GET_ID, UNLOCK_ID);
+    op_case("unlock_get", "unlock_get", true, get.clone());
+    for (name, m) in [
+        (
+            "unlock_get_unknown_field",
+            edited(&get, &|m| m["data"]["extra"] = json!(1)),
+        ),
+        (
+            "unlock_get_request_id",
+            edited(&get, &|m| m["data"]["request_id"] = json!(ANSWER_ID)),
+        ),
+        (
+            "unlock_get_needs_an_unlock_id",
+            edited(&get, &|m| drop_key(m, "unlock_id")),
+        ),
+        (
+            "unlock_get_needs_an_id",
+            edited(&get, &|m| drop_key(m, "id")),
+        ),
+        (
+            "unlock_get_unlock_id_v5",
+            edited(&get, &|m| m["data"]["unlock_id"] = json!(V5)),
+        ),
+        (
+            "unlock_get_unlock_id_upper_case",
+            edited(&get, &|m| {
+                m["data"]["unlock_id"] = json!(UNLOCK_ID.to_uppercase())
+            }),
+        ),
+        (
+            "unlock_get_id_v5",
+            edited(&get, &|m| m["data"]["id"] = json!(V5)),
+        ),
+        (
+            "unlock_get_version",
+            edited(&get, &|m| m["data"]["v"] = json!(2)),
+        ),
+        (
+            "unlock_get_is_a_session_message",
+            edited(&get, &|m| m["type"] = json!("terminal")),
+        ),
+        (
+            "unlock_get_unlock_id_not_null",
+            edited(&get, &|m| m["data"]["unlock_id"] = Value::Null),
+        ),
+    ] {
+        op_case(name, "unlock_get", false, m);
+    }
+
+    let (statement, signature) = custody_request("for-epoch-2");
+    let pending = UnlockPending {
+        id: PENDING_ID.into(),
+        re: GET_ID.into(),
+        unlock_id: UNLOCK_ID.into(),
+        request: statement.clone(),
+        signature,
+    }
+    .to_json();
+    op_case("unlock_pending", "unlock_pending", true, pending.clone());
+    let at_bound = UnlockPending {
+        id: PENDING_ID.into(),
+        re: GET_ID.into(),
+        unlock_id: UNLOCK_ID.into(),
+        request: vec![0x61; 1024],
+        signature,
+    }
+    .to_json();
+    op_case(
+        "unlock_pending_request_of_1024_bytes",
+        "unlock_pending",
+        true,
+        at_bound.clone(),
+    );
+    let non_canonical = {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let text = pending["data"]["signature"].as_str().unwrap().to_owned();
+        let mut chars = text.into_bytes();
+        let at = chars.len() - 3;
+        let index = ALPHABET.iter().position(|c| *c == chars[at]).unwrap();
+        chars[at] = ALPHABET[index ^ 1];
+        String::from_utf8(chars).unwrap()
+    };
+    let std_b64 = |bytes: &[u8]| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    let url_b64 = |bytes: &[u8]| {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    };
+    for (name, m) in [
+        (
+            "unlock_pending_unknown_field",
+            edited(&pending, &|m| m["data"]["extra"] = json!(1)),
+        ),
+        (
+            "unlock_pending_needs_re",
+            edited(&pending, &|m| drop_key(m, "re")),
+        ),
+        (
+            "unlock_pending_needs_a_signature",
+            edited(&pending, &|m| drop_key(m, "signature")),
+        ),
+        (
+            "unlock_pending_request_id",
+            edited(&pending, &|m| m["data"]["request_id"] = json!(GET_ID)),
+        ),
+        (
+            "unlock_pending_empty_request",
+            edited(&pending, &|m| m["data"]["request"] = json!("")),
+        ),
+        (
+            "unlock_pending_request_of_1025_bytes",
+            edited(&at_bound, &|m| {
+                m["data"]["request"] = json!(std_b64(&[0x61; 1025]))
+            }),
+        ),
+        (
+            "unlock_pending_signature_of_63_bytes",
+            edited(&pending, &|m| {
+                m["data"]["signature"] = json!(std_b64(&signature[..63]))
+            }),
+        ),
+        (
+            "unlock_pending_signature_of_65_bytes",
+            edited(&pending, &|m| {
+                m["data"]["signature"] = json!(std_b64(&[signature.as_slice(), &[0]].concat()))
+            }),
+        ),
+        (
+            "unlock_pending_base64url",
+            edited(&pending, &|m| {
+                m["data"]["request"] = json!(url_b64(&statement))
+            }),
+        ),
+        (
+            "unlock_pending_unpadded",
+            edited(&pending, &|m| {
+                m["data"]["signature"] = json!(std_b64(&signature).trim_end_matches('='))
+            }),
+        ),
+        (
+            "unlock_pending_non_canonical_padding_bits",
+            edited(&pending, &|m| m["data"]["signature"] = json!(non_canonical)),
+        ),
+        (
+            "unlock_pending_unlock_id_v5",
+            edited(&pending, &|m| m["data"]["unlock_id"] = json!(V5)),
+        ),
+        (
+            "unlock_pending_re_v5",
+            edited(&pending, &|m| m["data"]["re"] = json!(V5)),
+        ),
+    ] {
+        op_case(name, "unlock_pending", false, m);
+    }
+
+    let grant = GrantWire::from_json(&custody_grant("by-dev-mac")).unwrap();
+    let granted = unlock_answer(ANSWER_ID, UNLOCK_ID, &AnswerBody::Grant(grant.clone()));
+    op_case(
+        "unlock_answer_grant",
+        "unlock_answer",
+        true,
+        granted.clone(),
+    );
+    let held = Denied::new(
+        DeniedCode::StorageKidNotCurrent,
+        "the copy dev-mac holds is of another kid",
+    )
+    .unwrap()
+    .with_held(HeldKid {
+        storage_kid: "4e5f6a7b".into(),
+        epoch: 1,
+    });
+    let denied_held = unlock_answer(ANSWER_ID, UNLOCK_ID, &AnswerBody::Denied(held));
+    op_case(
+        "unlock_answer_storage_kid_not_current",
+        "unlock_answer",
+        true,
+        denied_held.clone(),
+    );
+    let owner = Denied::new(DeniedCode::OwnerDenied, "Denied on dev-mac")
+        .unwrap()
+        .with_revoked(true);
+    op_case(
+        "unlock_answer_owner_denied_and_revoked",
+        "unlock_answer",
+        true,
+        unlock_answer(ANSWER_ID, UNLOCK_ID, &AnswerBody::Denied(owner)),
+    );
+    for code in DeniedCode::ALL {
+        let d = Denied::new(code, "refused").unwrap();
+        op_case(
+            &format!("unlock_answer_code_{}", code.as_str()),
+            "unlock_answer",
+            true,
+            unlock_answer(ANSWER_ID, UNLOCK_ID, &AnswerBody::Denied(d)),
+        );
+    }
+    op_case(
+        "unlock_answer_revoked_false",
+        "unlock_answer",
+        true,
+        edited(&denied_held, &|m| {
+            m["data"]["denied"]["revoked"] = json!(false)
+        }),
+    );
+    let reason_256 = format!("{}{}", "é".repeat(127), "ab");
+    assert_eq!(reason_256.len(), 256);
+    op_case(
+        "unlock_answer_reason_of_256_bytes",
+        "unlock_answer",
+        true,
+        edited(&denied_held, &|m| {
+            m["data"]["denied"]["reason"] = json!(reason_256)
+        }),
+    );
+    for (name, m) in [
+        (
+            "unlock_answer_both",
+            edited(&granted, &|m| {
+                m["data"]["denied"] = denied_held["data"]["denied"].clone()
+            }),
+        ),
+        (
+            "unlock_answer_neither",
+            edited(&granted, &|m| drop_key(m, "grant")),
+        ),
+        (
+            "unlock_answer_unknown_field",
+            edited(&granted, &|m| m["data"]["extra"] = json!(1)),
+        ),
+        (
+            "unlock_answer_request_id",
+            edited(&granted, &|m| m["data"]["request_id"] = json!(GET_ID)),
+        ),
+        (
+            "unlock_answer_needs_an_unlock_id",
+            edited(&granted, &|m| drop_key(m, "unlock_id")),
+        ),
+        (
+            "unlock_answer_unlock_id_v5",
+            edited(&granted, &|m| m["data"]["unlock_id"] = json!(V5)),
+        ),
+        (
+            "unlock_answer_id_v5",
+            edited(&granted, &|m| m["data"]["id"] = json!(V5)),
+        ),
+        (
+            "unlock_answer_grant_unknown_field",
+            edited(&granted, &|m| m["data"]["grant"]["extra"] = json!(1)),
+        ),
+        (
+            "unlock_answer_grant_without_statement",
+            edited(&granted, &|m| {
+                m["data"]["grant"]["grant"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("statement");
+            }),
+        ),
+        (
+            "unlock_answer_grant_base64url",
+            edited(&granted, &|m| {
+                m["data"]["grant"]["encapped_key"] = json!(url_b64(&grant.encapped_key))
+            }),
+        ),
+        (
+            "unlock_answer_grant_null",
+            edited(&granted, &|m| m["data"]["grant"] = Value::Null),
+        ),
+        (
+            "unlock_answer_unknown_code",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["code"] = json!("busy")
+            }),
+        ),
+        (
+            "unlock_answer_a_hosts_grant_code",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["code"] = json!("signer_unknown")
+            }),
+        ),
+        (
+            "unlock_answer_needs_a_code",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"].as_object_mut().unwrap().remove("code");
+            }),
+        ),
+        (
+            "unlock_answer_needs_a_reason",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("reason");
+            }),
+        ),
+        (
+            "unlock_answer_empty_reason",
+            edited(&denied_held, &|m| m["data"]["denied"]["reason"] = json!("")),
+        ),
+        (
+            "unlock_answer_reason_of_257_bytes",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["reason"] = json!(format!("{}{}", "é".repeat(127), "abc"))
+            }),
+        ),
+        (
+            "unlock_answer_blank_reason",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["reason"] = json!(" \u{a0}\u{3000}")
+            }),
+        ),
+        (
+            "unlock_answer_reason_with_a_line_feed",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["reason"] = json!("no\ncopy")
+            }),
+        ),
+        (
+            "unlock_answer_reason_with_a_format_character",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["reason"] = json!("no\u{200b}copy")
+            }),
+        ),
+        (
+            "unlock_answer_reason_with_a_line_separator",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["reason"] = json!("no\u{2028}copy")
+            }),
+        ),
+        (
+            "unlock_answer_reason_with_a_paragraph_separator",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["reason"] = json!("no\u{2029}copy")
+            }),
+        ),
+        (
+            "unlock_answer_revoked_a_string",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["revoked"] = json!("true")
+            }),
+        ),
+        (
+            "unlock_answer_denied_unknown_field",
+            edited(&denied_held, &|m| m["data"]["denied"]["text"] = json!("x")),
+        ),
+        (
+            "unlock_answer_held_unknown_field",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["held"]["at"] = json!(1)
+            }),
+        ),
+        (
+            "unlock_answer_held_kid_upper_case",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["held"]["storage_kid"] = json!("4E5F6A7B")
+            }),
+        ),
+        (
+            "unlock_answer_held_epoch_zero",
+            edited(&denied_held, &|m| {
+                m["data"]["denied"]["held"]["epoch"] = json!(0)
+            }),
+        ),
+        (
+            "unlock_answer_held_null",
+            edited(&denied_held, &|m| m["data"]["denied"]["held"] = Value::Null),
+        ),
+    ] {
+        op_case(name, "unlock_answer", false, m);
+    }
+
+    let result = |outcome: UnlockOutcome| {
+        UnlockResult {
+            id: RESULT_ID.into(),
+            re: ANSWER_ID.into(),
+            unlock_id: UNLOCK_ID.into(),
+            outcome,
+        }
+        .to_json()
+    };
+    for outcome in UnlockOutcome::ALL {
+        op_case(
+            &format!("unlock_result_{}", outcome.as_str()),
+            "unlock_result",
+            true,
+            result(outcome),
+        );
+    }
+    let recorded = result(UnlockOutcome::Recorded);
+    for (name, m) in [
+        (
+            "unlock_result_unknown_outcome",
+            edited(&recorded, &|m| m["data"]["outcome"] = json!("granted")),
+        ),
+        (
+            "unlock_result_outcome_upper_case",
+            edited(&recorded, &|m| m["data"]["outcome"] = json!("RECORDED")),
+        ),
+        (
+            "unlock_result_needs_an_outcome",
+            edited(&recorded, &|m| drop_key(m, "outcome")),
+        ),
+        (
+            "unlock_result_needs_re",
+            edited(&recorded, &|m| drop_key(m, "re")),
+        ),
+        (
+            "unlock_result_unknown_field",
+            edited(&recorded, &|m| m["data"]["reason"] = json!("x")),
+        ),
+        (
+            "unlock_result_request_id",
+            edited(&recorded, &|m| m["data"]["request_id"] = json!(ANSWER_ID)),
+        ),
+        (
+            "unlock_result_unlock_id_v5",
+            edited(&recorded, &|m| m["data"]["unlock_id"] = json!(V5)),
+        ),
+    ] {
+        op_case(name, "unlock_result", false, m);
+    }
+
+    // The refusals, as the host sends them.
+    let errors: Vec<Value> = [
+        UnlockError::Forbidden,
+        UnlockError::StaleTarget,
+        UnlockError::InvalidRequest("not an unlock_answer message"),
+        UnlockError::UnsupportedVersion,
+    ]
+    .into_iter()
+    .map(|e| {
+        let mut error = e.to_error(Some(ANSWER_ID));
+        error.id = Some(ERROR_ID.into());
+        error.to_json()
+    })
+    .collect();
+
+    // Answers a resend repeats, and answers that differ.
+    let resend = format!(
+        r#"{{"data":{{"denied":{{"held":{{"epoch":1,"storage_kid":"4e5f6a7b"}},"reason":"the copy dev-mac holds is of another kid","code":"storage_kid_not_current"}},"unlock_id":"{UNLOCK_ID}","op":"unlock_answer","id":"{RESEND_ID}","v":1}},"type":"session"}}"#
+    );
+    let digest = |m: &Value| {
+        atem_client::session::unlock::UnlockAnswer::decode(m.to_string().as_bytes())
+            .unwrap()
+            .digest()
+            .to_hex()
+    };
+    let mut same = Vec::new();
+    let mut pair = |name: &str, a: &Value, b: Value, raw_b: Option<&str>, equal: bool| {
+        let mut c = json!({"name": name, "a": a, "a_digest_hex": digest(a), "same": equal});
+        match raw_b {
+            Some(raw) => c["b_raw"] = json!(raw),
+            None => c["b"] = b,
+        }
+        same.push(c);
+    };
+    pair(
+        "a_resend_with_a_fresh_id_in_another_order",
+        &denied_held,
+        Value::Null,
+        Some(&resend),
+        true,
+    );
+    pair(
+        "a_grant_resent",
+        &granted,
+        edited(&granted, &|m| m["data"]["id"] = json!(RESEND_ID)),
+        None,
+        true,
+    );
+    pair(
+        "revoked_false_spelled_out",
+        &denied_held,
+        edited(&denied_held, &|m| {
+            m["data"]["denied"]["revoked"] = json!(false)
+        }),
+        None,
+        false,
+    );
+    pair(
+        "another_reason",
+        &denied_held,
+        edited(&denied_held, &|m| {
+            m["data"]["denied"]["reason"] = json!("another kid")
+        }),
+        None,
+        false,
+    );
+    pair(
+        "another_unlock",
+        &denied_held,
+        edited(&denied_held, &|m| m["data"]["unlock_id"] = json!(RETRY_ID)),
+        None,
+        false,
+    );
+
+    BTreeMap::from([
+        ("unlock_errors", Value::Array(errors)),
+        ("unlock_ops", Value::Array(ops)),
+        ("unlock_requested", Value::Array(hints)),
+        ("unlock_requested_acks", Value::Array(acks)),
+        ("unlock_requested_details", Value::Array(details)),
+        ("unlock_requested_invalid", Value::Array(invalid)),
+        ("unlock_requested_sequences", sequences),
+        ("unlock_same_answers", Value::Array(same)),
+        (
+            "unlock_note",
+            json!(
+                "Hints of kind unlock_requested (e2e-encryption.md \"Unlock custody (#234)\", agreed with Astation, #120 7727695614; the ack, the ops' wire and the resolutions of a retry agreed with Astation, #234 7777373284): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` with a `state` (open: recipient and sealed_hash; resolved: reason granted, denied or expired, and resolved_at, no recipient or seal). The sealed plaintext is jcs({\"request_hash\"}), SHA-256 of the atem-unlock-request-v1 statement (custody/custody-v1.json's requests for-epoch-2 for U and L, for-epoch-1 for R). info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"unlock_requested\", unlock_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). unlock_requested: U's opens to dev-mac and dev-phone, its retry R's (a new unlock), L's open to dev-phone signed later for a custodian promoted while L was open (its own created_at, the unlock's expires_at: a window of 150 s; Atem's reading, for Astation's agreement), then U's and R's resolved hints (the run ended by a grant: both resolved). The window is expires_at after created_at by at most 300000 ms. unlock_requested_acks are the push_ack entries, device_id on opens only. Each unlock_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps U's dev-phone envelope unless the case is about the seal. unlock_requested_sequences: the book's verdicts as the hints come. unlock_ops: each op's messages, valid or refused by its reader (unlock_pending's request is for-epoch-2's statement with its unlock-auth signature; unlock_answer's grant is custody-v1.json's by-dev-mac). unlock_errors: the host's refusals, session-v1 §7's error{re, code, detail}. unlock_same_answers: an answer's digest is SHA-256 of jcs({unlock_id, grant | denied}) (everything but the message id); a byte-identical resend gets its first copy's outcome."
+            ),
+        ),
+    ])
+}
+
+/// Adds the unlock entries to `r9-vectors-push-hint`: text insertion before
+/// `verifier_now` (the file's last field), so every other byte stays. A file
+/// that already has them is rewritten from the old fields.
+#[test]
+#[ignore = "writes the unlock_requested push hint vectors"]
+fn write_unlock_vectors() {
+    let path = fixtures_dir().join("r9-vectors-push-hint.json");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let anchor = "  \"verifier_now\": ";
+    if let Some(start) = text.find("  \"unlock_errors\": [") {
+        let end = text.find(anchor).unwrap();
+        text.replace_range(start..end, "");
+    }
+    let fields = unlock_vectors(&Book::load());
+    let pretty = serde_json::to_string_pretty(&serde_json::Map::from_iter(
+        fields.iter().map(|(k, v)| ((*k).to_owned(), v.clone())),
+    ))
+    .unwrap();
+    let lines: Vec<&str> = pretty.lines().collect();
+    let mut block = lines[1..lines.len() - 1].join("\n");
+    block.push_str(",\n");
+    let at = text.find(anchor).unwrap();
+    text.insert_str(at, &block);
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    for (key, value) in &fields {
+        assert_eq!(parsed[key], *value, "{key}");
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// What a verifier makes of a hint at `now`, after the hints of `book` were
+/// offered: its refusal's code, or `accepted` (a duplicate and the sealed
+/// part are the book's).
+fn unlock_verdict(
+    object: &SignedObject,
+    log: &Membership,
+    now: u64,
+    verifier: Verifier,
+    book: &[SignedObject],
+) -> String {
+    let mut b = HintBook::new();
+    for o in book {
+        b.offer_unlock(UnlockHint::verify(o, log, now, verifier).unwrap())
+            .unwrap();
+    }
+    match UnlockHint::verify(object, log, now, verifier) {
+        Err(r) => r.code().to_owned(),
+        Ok(hint) => match b.offer_unlock(hint) {
+            Err(r) => r.code().to_owned(),
+            Ok(_) => "accepted".to_owned(),
+        },
+    }
+}
+
+/// `r9-vectors-push-hint`'s unlock entries: exactly what the core builds;
+/// every hint verified by a client and by the relay, opened by its
+/// custodian only, its ack entry; each refused case's codes from the core's
+/// verifiers and book; the relay ledger's verdicts over the sequences; each
+/// op's message read (or refused) by its reader; the refusals read as
+/// session errors; the answers a resend repeats.
+#[test]
+fn the_push_hint_files_unlock_vectors() {
+    use atem_client::session::r9::SessionError;
+    use atem_client::session::unlock::{UnlockAnswer, UnlockGet, UnlockPending, UnlockResult};
+    let file = load("r9-vectors-push-hint");
+    let book = Book::load();
+    let v = Vectors::load();
+    let log = log_l(&v);
+    let now = push_now();
+    for (key, value) in unlock_vectors(&book) {
+        assert_eq!(
+            file[key], value,
+            "{key}: the file holds what the core builds"
+        );
+    }
+    let object = |w: &Value| SignedObject::from_strict(&strict(w)).unwrap();
+
+    let hints: Vec<SignedObject> = file["unlock_requested"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(object)
+        .collect();
+    let details = file["unlock_requested_details"].as_array().unwrap();
+    let acks = file["unlock_requested_acks"].as_array().unwrap();
+    assert_eq!((hints.len(), details.len(), acks.len()), (7, 7, 7));
+    for ((o, d), ack) in hints.iter().zip(details).zip(acks) {
+        assert_eq!(
+            hex(o.signing_input().as_bytes()),
+            d["signing_input_hex"].as_str().unwrap()
+        );
+        o.verify(&book.public(HOST)).unwrap();
+        let hint = verify(o, &log, Verifier::Client);
+        assert_eq!(
+            UnlockHint::verify(o, &log, now, Verifier::Relay),
+            Ok(hint.clone())
+        );
+        hint.check_sealed().unwrap();
+        assert_eq!(&hint.identity().to_ack(), ack);
+        assert_eq!(Identity::from_ack(ack), Ok(hint.identity()));
+        if let UnlockHintState::Open { device_id, .. } = hint.state() {
+            assert_eq!(device_id, d["device_id"].as_str().unwrap());
+            let opened = hint
+                .open(
+                    &book.provider,
+                    &KeyId::new(format!("{device_id}/enc")),
+                    device_id,
+                )
+                .unwrap();
+            assert_eq!(
+                format!(r#"{{"request_hash":"{}"}}"#, opened.request_hash.to_hex()),
+                d["plain_jcs"].as_str().unwrap()
+            );
+            let other = if device_id == "dev-mac" {
+                "dev-phone"
+            } else {
+                "dev-mac"
+            };
+            assert!(
+                hint.open(&book.provider, &KeyId::new(format!("{other}/enc")), other)
+                    .is_err()
+            );
+        }
+    }
+
+    let mut cases = 0;
+    for c in file["unlock_requested_invalid"].as_array().unwrap() {
+        let o = object(&c["hint"]);
+        let at = c["now"].as_u64().unwrap();
+        let first: Vec<SignedObject> = c["book"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| hints[i.as_u64().unwrap() as usize].clone())
+            .collect();
+        for (verifier, field) in [(Verifier::Client, "client"), (Verifier::Relay, "relay")] {
+            assert_eq!(
+                unlock_verdict(&o, &log, at, verifier, &first),
+                c[field].as_str().unwrap(),
+                "{} ({field})",
+                c["name"]
+            );
+        }
+        cases += 1;
+    }
+    assert!(cases >= 25);
+
+    for s in file["unlock_requested_sequences"].as_array().unwrap() {
+        let mut ledger = RelayLedger::new();
+        let verdicts: Vec<String> = s["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                let (verdict, identity) =
+                    ledger.receive_hint(&hints[i.as_u64().unwrap() as usize], &log, now);
+                assert!(identity.is_some(), "acknowledged by its identity");
+                verdict.code().to_owned()
+            })
+            .collect();
+        assert_eq!(json!(verdicts), s["verdicts"], "{}", s["name"]);
+    }
+
+    let mut seen = BTreeSet::new();
+    for c in file["unlock_ops"].as_array().unwrap() {
+        let message = &c["message"];
+        let plain = message.to_string().into_bytes();
+        let op = c["op"].as_str().unwrap();
+        let read = match op {
+            "unlock_get" => UnlockGet::decode(&plain).map(|_| ()),
+            "unlock_answer" => UnlockAnswer::decode(&plain).map(|a| {
+                assert_eq!(&a.to_json(), message, "read back exactly");
+            }),
+            "unlock_pending" => {
+                if message["type"] != "session" {
+                    Err("type")
+                } else {
+                    UnlockPending::from_data(&message["data"]).map(|p| {
+                        assert_eq!(&p.to_json(), message, "read back exactly");
+                    })
+                }
+            }
+            "unlock_result" => UnlockResult::from_data(&message["data"]).map(|r| {
+                assert_eq!(&r.to_json(), message, "read back exactly");
+            }),
+            other => panic!("{other}"),
+        };
+        assert_eq!(read.is_ok(), c["valid"].as_bool().unwrap(), "{}", c["name"]);
+        seen.insert((op.to_owned(), c["valid"].as_bool().unwrap()));
+    }
+    assert_eq!(seen.len(), 8, "every op valid and refused");
+    // The pending request is the one U's hints seal, signed by host-a's
+    // unlock-auth key (custody/custody-v1.json's inputs).
+    let pending = file["unlock_ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "unlock_pending")
+        .unwrap();
+    let pending = UnlockPending::from_data(&pending["message"]["data"]).unwrap();
+    let u_hint = verify(&hints[0], &log, Verifier::Client);
+    assert!(
+        pending.matches(
+            &u_hint
+                .open(&book.provider, &KeyId::new("dev-mac/enc"), "dev-mac")
+                .unwrap()
+        )
+    );
+
+    let codes: BTreeSet<String> = file["unlock_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let error = SessionError::from_data(&e["data"]).unwrap();
+            assert!(error.re.is_some() && error.detail.is_some());
+            error.code
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        BTreeSet::from(
+            [
+                "forbidden",
+                "invalid_request",
+                "stale_target",
+                "unsupported_version"
+            ]
+            .map(String::from)
+        )
+    );
+
+    for c in file["unlock_same_answers"].as_array().unwrap() {
+        let a = UnlockAnswer::decode(c["a"].to_string().as_bytes()).unwrap();
+        let b = match c.get("b_raw") {
+            Some(raw) => UnlockAnswer::decode(raw.as_str().unwrap().as_bytes()).unwrap(),
+            None => UnlockAnswer::decode(c["b"].to_string().as_bytes()).unwrap(),
+        };
+        assert_eq!(a.digest().to_hex(), c["a_digest_hex"].as_str().unwrap());
+        assert_eq!(
+            a.digest() == b.digest(),
+            c["same"].as_bool().unwrap(),
+            "{}",
+            c["name"]
+        );
+    }
+}
