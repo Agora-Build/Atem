@@ -774,6 +774,7 @@ fn the_agent_a_read_uses() {
                     build: "0.0.0+older".into(),
                     frames: None,
                     creds: None,
+                    custody: None,
                 }),
                 _ => anyhow::bail!("cred agent request is malformed: unknown variant `cred_hmacs`"),
             }

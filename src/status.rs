@@ -1126,6 +1126,7 @@ pub(crate) mod tests {
                     build: self.build.clone(),
                     frames: None,
                     creds: None,
+                    custody: None,
                 }),
                 _ => Err(anyhow!("not in this test")),
             }

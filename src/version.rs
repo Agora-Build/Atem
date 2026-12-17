@@ -167,6 +167,7 @@ mod tests {
                 older_build: build != OWN,
                 build: build.into(),
                 creds: true,
+                custody: false,
             },
             pid,
         )))

@@ -21,6 +21,7 @@ pub mod trust;
 pub mod grant;
 pub mod storage_key;
 pub mod cred_agent;
+pub mod custody;
 pub mod cred_keys;
 pub mod account_keys;
 pub mod project_names;
@@ -41,6 +42,8 @@ mod kat_tests;
 pub(crate) mod fake_astation;
 #[cfg(test)]
 mod k_agent_tests;
+#[cfg(test)]
+mod custody_tests;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]

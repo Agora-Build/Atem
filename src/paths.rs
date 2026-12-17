@@ -13,6 +13,7 @@
 //!     trust_gen      the host trust generation (+ trust_gen.lock)
 //!   cred/            0700: this device's keys, trust state, cred agent
 //!     trust_gen_floor  a floor copy of the host trust generation
+//!     custody_floor    unlock custody's floor: its highest order, latest rotation, alarm
 //! ```
 use std::path::{Path, PathBuf};
 
@@ -162,6 +163,12 @@ pub struct CredPaths {
     /// device id Astation keys its floor by, so losing `pairing/` never
     /// lowers it (`pairing::load`).
     pub trust_gen_floor: PathBuf,
+    /// `custody_floor`: unlock custody's floor (`memory::custody`): the
+    /// highest order the host wrote, its latest rotation and an alarm, only
+    /// ever raised, written before the custody state in `state.json`, so a
+    /// rewrite of that file by a build that drops the state never pulls an
+    /// epoch back.
+    pub custody_floor: PathBuf,
 }
 
 impl CredPaths {
@@ -181,6 +188,7 @@ impl CredPaths {
             agent_socket: dir.join("agent.socket"),
             agent_log: dir.join("agent.log"),
             trust_gen_floor: dir.join("trust_gen_floor"),
+            custody_floor: dir.join("custody_floor"),
             dir,
         }
     }
@@ -268,6 +276,7 @@ mod tests {
             (&paths.agent_socket, "agent.socket"),
             (&paths.agent_log, "agent.log"),
             (&paths.trust_gen_floor, "trust_gen_floor"),
+            (&paths.custody_floor, "custody_floor"),
         ] {
             assert_eq!(path, &cred.join(name));
         }

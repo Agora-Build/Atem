@@ -2767,6 +2767,23 @@ pub struct ListRefused {
 /// next start replays the write. Read only, and silent (no runtime.log
 /// line: the caller names the state).
 pub fn committed_list(pairing: &PairingPaths) -> Result<Membership, ListRefused> {
+    let (list, unreconciled) = committed_head(pairing)?;
+    match unreconciled {
+        Some(refused) => Err(refused),
+        None => Ok(list),
+    }
+}
+
+/// [`committed_list`]'s files, read the same way, for a reader that judges
+/// at the last committed head whatever the list's state (unlock custody:
+/// the cred agent accepts grants by it, and seals no copy unless the list is
+/// reconciled; e2e-encryption.md "The cred agent reads the list itself"):
+/// the list as committed, and why it isn't reconciled (`frozen` or `held`),
+/// if it isn't. Refused only when there is no list to judge by
+/// (`not_pinned`, `failed`). Never the carriage or the intent.
+pub fn committed_head(
+    pairing: &PairingPaths,
+) -> Result<(Membership, Option<ListRefused>), ListRefused> {
     const REPAIR: &str = "re-pair this host: atem unpair, then atem pair";
     if !store::present(&pairing.membership) {
         return Err(ListRefused {
@@ -2799,18 +2816,20 @@ pub fn committed_list(pairing: &PairingPaths) -> Result<Membership, ListRefused>
     };
     let m = Membership::from_stored(account, &genesis, &value).map_err(|_| failed())?;
     if m.frozen().is_some() || store::present(&pairing.freeze) {
-        return Err(ListRefused {
+        let frozen = ListRefused {
             state: "frozen",
             text: format!("the device list is frozen (conflicting signed history); {REPAIR}"),
-        });
+        };
+        return Ok((m, Some(frozen)));
     }
     if fault_recorded(&Store::new(pairing, &journal_of(pairing))) {
-        return Err(ListRefused {
+        let held = ListRefused {
             state: "held",
             text: "the device list is held (a device-list write fault is recorded); a managing device reconciles it when it connects".into(),
-        });
+        };
+        return Ok((m, Some(held)));
     }
-    Ok(m)
+    Ok((m, None))
 }
 
 /// The latest wall time a pinned device list vouches for (§R9.6): its

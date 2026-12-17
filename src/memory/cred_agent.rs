@@ -16,6 +16,7 @@ use crate::memory::cred_keys::{
 };
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
 use crate::memory::crypto::EncryptionMode;
+use crate::memory::custody;
 use crate::memory::grant::{GrantWire, hpke_open, hpke_seal, open_grant as open_sealed_grant};
 use crate::memory::statements::{
     SignedWire, StorageAbandon, StorageConfirm, StorageRotate, UnlockRequest, sealed_hash,
@@ -213,6 +214,38 @@ pub enum Request {
         grant: GrantWire,
         rows: Vec<CredNameRow>,
     },
+    /// Unlock custody (custody.rs; e2e-encryption.md "Unlock custody
+    /// (#234)"): a rotation, its copies sealed to the custodians at the
+    /// committed head this agent reads itself. `created_at` is a reading of
+    /// the delegated clock `D` (it is in each seal's `info`).
+    CustodyBegin {
+        created_at: u64,
+        reason: custody::Reason,
+    },
+    /// The running rotation's copy for one custodian at the committed head:
+    /// the one sealed already, or one for a custodian that joined.
+    CustodySealFor {
+        device_id: String,
+    },
+    /// A Station answer to the running rotation's put for `device_id`: its
+    /// `outcome` and `stored` object (its exact text, when it carries one).
+    CustodyAnswer {
+        device_id: String,
+        epoch: u64,
+        storage_kid: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<String>,
+    },
+    /// The promotion, once every custodian at the committed head is done;
+    /// `excused`: custodians the Station refused `not_a_custodian` after a
+    /// fresh fetch.
+    CustodyComplete {
+        #[serde(default)]
+        excused: Vec<String>,
+    },
+    /// Custody's state, read only.
+    CustodyStatus,
     /// Wipes the keys. With `stop` (`atem cred lock`), the agent then stops
     /// listening, lets requests in flight finish (briefly) and exits; an
     /// agent from before the field ignores it and only wipes.
@@ -244,6 +277,11 @@ pub enum Reply {
         /// agent older than them (#236 question 6).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         creds: Option<u32>,
+        /// The unlock custody ops the agent serves (`custody_*`:
+        /// `custody::CUSTODY_VERSION`); absent from an agent older than
+        /// them, or of a build that doesn't serve them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custody: Option<u32>,
     },
     PublicKeys {
         device_pub: String,
@@ -300,6 +338,10 @@ pub enum Reply {
     CredNames {
         names: Vec<String>,
     },
+    CustodyCopies(custody::Copies),
+    CustodyAnswered(custody::Answered),
+    CustodyCompleted(custody::Completed),
+    CustodyStatus(Box<custody::Status>),
     Done,
 }
 
@@ -316,6 +358,8 @@ pub struct AgentStatus {
     pub build: String,
     /// It serves account Credentials' ops (`"creds": 1`).
     pub creds: bool,
+    /// It serves unlock custody's ops (`"custody": 1`).
+    pub custody: bool,
 }
 
 struct Unlocked {
@@ -394,6 +438,9 @@ pub struct CredAgent {
     pending_rotation: Option<PendingRotation>,
     /// Credential keys opened from grants, until a lock (cred_keys.rs).
     creds: CredKeyring,
+    /// Unlock custody's running rotation: its storage key lives only here
+    /// (custody.rs), until it completes, is abandoned or a lock.
+    custody: Option<custody::Live>,
     /// The last prune failure, so it is logged once, not at every call.
     last_prune_error: Option<String>,
     /// How often a prune failure was logged.
@@ -535,6 +582,7 @@ impl CredAgent {
             pending_unlock: None,
             pending_rotation: None,
             creds: CredKeyring::default(),
+            custody: None,
             last_prune_error: None,
             #[cfg(test)]
             prune_failures_logged: 0,
@@ -544,7 +592,22 @@ impl CredAgent {
             #[cfg(test)]
             trust_loads: 0,
         };
-        if let Err(error) = agent.migrate_plain_keys() {
+        // A custody completion decided before a crash is finished first: its
+        // plain file, if any, goes with it (custody.rs).
+        match custody::roll_forward(&agent.paths) {
+            Ok(true) => eprintln!("cred agent: settled an unlock custody completion"),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("cred agent: an unlock custody completion couldn't finish: {error:#}")
+            }
+        }
+        // One still unfinished keeps the plain-file migration away: it
+        // would re-seal device_keys.sealed over the custodians' file.
+        if custody::completion_pending(&agent.paths) {
+            eprintln!(
+                "cred agent: an unlock custody completion is unfinished; device_keys left as it is"
+            );
+        } else if let Err(error) = agent.migrate_plain_keys() {
             eprintln!("cred agent: {error:#}");
             agent.wipe();
         }
@@ -706,6 +769,67 @@ impl CredAgent {
                 let names = self.creds.open_names(&holder, &grant, &rows)?;
                 Ok(Reply::CredNames { names })
             }
+            Request::CustodyBegin { created_at, reason } => {
+                let keys = self.unlocked.as_ref().map(custody_keys);
+                let v1_pending = self.pending_rotation.is_some();
+                custody::begin(
+                    &self.paths,
+                    keys,
+                    &mut self.custody,
+                    v1_pending,
+                    created_at,
+                    reason,
+                )
+                .map(Reply::CustodyCopies)
+            }
+            Request::CustodySealFor { device_id } => {
+                let keys = self.unlocked.as_ref().map(custody_keys);
+                custody::seal_for(&self.paths, keys, &mut self.custody, &device_id)
+                    .map(Reply::CustodyCopies)
+            }
+            Request::CustodyAnswer {
+                device_id,
+                epoch,
+                storage_kid,
+                outcome,
+                stored,
+            } => {
+                let keys = self.unlocked.as_ref().map(custody_keys);
+                custody::answer(
+                    &self.paths,
+                    keys,
+                    &mut self.custody,
+                    custody::StationAnswer {
+                        device_id: &device_id,
+                        epoch,
+                        storage_kid: &storage_kid,
+                        outcome: &outcome,
+                        stored: stored.as_deref(),
+                    },
+                )
+                .map(Reply::CustodyAnswered)
+            }
+            Request::CustodyComplete { excused } => {
+                let keys = self.unlocked.as_ref().map(custody_keys);
+                let (completed, kid, key) =
+                    custody::complete(&self.paths, keys, &mut self.custody, &excused)?;
+                // The current file is under the new key now, which the
+                // custodians hold.
+                let unlocked = self
+                    .unlocked
+                    .as_mut()
+                    .expect("custody::complete needs the keys");
+                unlocked.storage_kid = kid;
+                unlocked.storage_key = key;
+                unlocked.escrowed = true;
+                unlocked.via_prev = false;
+                Ok(Reply::CustodyCompleted(completed))
+            }
+            Request::CustodyStatus => {
+                let keys = self.unlocked.as_ref().map(custody_keys);
+                custody::status(&self.paths, keys, self.custody.as_ref())
+                    .map(|status| Reply::CustodyStatus(Box::new(status)))
+            }
             // Always allowed: until Astation holds the storage key, the plain
             // device_keys file stays on disk and is re-sealed at the next start.
             Request::Lock { .. } => {
@@ -720,6 +844,7 @@ impl CredAgent {
         self.unlocked = None;
         self.pending_unlock = None;
         self.pending_rotation = None;
+        self.custody = None;
         self.trust_cache = None;
         self.creds = CredKeyring::default();
     }
@@ -768,6 +893,7 @@ impl CredAgent {
                 build: build_id().to_string(),
                 frames: None,
                 creds: Some(CREDS_VERSION),
+                custody: custody::served().then_some(custody::CUSTODY_VERSION),
             },
             None => Reply::Status {
                 unlocked: false,
@@ -780,6 +906,7 @@ impl CredAgent {
                 build: build_id().to_string(),
                 frames: None,
                 creds: Some(CREDS_VERSION),
+                custody: custody::served().then_some(custody::CUSTODY_VERSION),
             },
         }
     }
@@ -1010,6 +1137,26 @@ impl CredAgent {
                 &unlocked.device_id,
                 &pending.storage_kid,
                 &pending.storage_key,
+            )?
+            .save_to(&self.paths.device_keys_next)?;
+        }
+        // Unlock custody's running rotation promotes .next too.
+        if let Some(live) = &self.custody {
+            if let Some(next) = SealedDeviceKeys::load_from(&self.paths.device_keys_next)?
+                && (next.device_id != unlocked.device_id || next.storage_kid != live.storage_kid())
+            {
+                bail!(
+                    "device_keys.sealed.next is under storage key {}, not the custody rotation's ({})",
+                    next.storage_kid,
+                    live.storage_kid()
+                );
+            }
+            SealedDeviceKeys::seal_with(
+                &unlocked.keys,
+                accounts,
+                &unlocked.device_id,
+                live.storage_kid(),
+                live.storage_key(),
             )?
             .save_to(&self.paths.device_keys_next)?;
         }
@@ -1351,6 +1498,10 @@ impl CredAgent {
         if !crate::memory::crypto::valid_kid(storage_kid) {
             bail!("storage key id must be 8 lowercase hex characters");
         }
+        // Custodians may hold a custody kid's key: its file is never given up.
+        if custody::names_kid(&self.paths, self.custody.as_ref(), storage_kid) {
+            bail!("storage key {storage_kid} is unlock custody's; it is never abandoned");
+        }
         if let Some(rotation) = &self.pending_rotation
             && rotation.storage_kid == storage_kid
         {
@@ -1544,6 +1695,31 @@ fn remove_plain_keys(paths: &CredPaths) -> Result<()> {
     }
 }
 
+/// The unlocked keys as unlock custody takes them.
+fn custody_keys(unlocked: &Unlocked) -> custody::Keys<'_> {
+    custody::Keys {
+        device: &unlocked.keys,
+        accounts: &unlocked.accounts,
+        device_id: &unlocked.device_id,
+        storage_kid: &unlocked.storage_kid,
+        storage_key: &unlocked.storage_key,
+        via_prev: unlocked.via_prev,
+    }
+}
+
+#[cfg(test)]
+impl CredAgent {
+    /// As if the keys had been opened from `.prev` (custody tests).
+    pub(crate) fn set_via_prev(&mut self) {
+        self.unlocked.as_mut().expect("unlocked").via_prev = true;
+    }
+
+    /// A running custody rotation as a test sets it up (custody tests).
+    pub(crate) fn set_custody_live(&mut self, live: custody::Live) {
+        self.custody = Some(live);
+    }
+}
+
 /// How callers talk to the agent: over its socket (`CredAgentClient`), or
 /// in process (`Mutex<CredAgent>`, used by tests and by the socket server).
 pub trait CredAgentApi: Send + Sync {
@@ -1572,6 +1748,7 @@ pub trait CredAgentApi: Send + Sync {
                 escrowed,
                 build,
                 creds,
+                custody,
                 ..
             } => Ok(AgentStatus {
                 unlocked,
@@ -1580,6 +1757,7 @@ pub trait CredAgentApi: Send + Sync {
                 older_build: build != build_id(),
                 build,
                 creds: creds == Some(CREDS_VERSION),
+                custody: custody == Some(custody::CUSTODY_VERSION),
             }),
             _ => unexpected(),
         }
@@ -1795,6 +1973,82 @@ pub trait CredAgentApi: Send + Sync {
             astation_id: astation_id.into(),
         })? {
             Reply::HeldKid { kid } => Ok(kid),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody: a rotation's copies, to sign and put (custody.rs).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
+    )]
+    fn custody_begin(&self, created_at: u64, reason: custody::Reason) -> Result<custody::Copies> {
+        match self.call(Request::CustodyBegin { created_at, reason })? {
+            Reply::CustodyCopies(copies) => Ok(copies),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody: the running rotation's copy for `device_id`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
+    )]
+    fn custody_seal_for(&self, device_id: &str) -> Result<custody::Copies> {
+        match self.call(Request::CustodySealFor {
+            device_id: device_id.into(),
+        })? {
+            Reply::CustodyCopies(copies) => Ok(copies),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody: a Station answer to the put of the running rotation's
+    /// copy for `device_id` (`epoch`, `storage_kid`: the rotation's).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
+    )]
+    fn custody_answer(
+        &self,
+        device_id: &str,
+        epoch: u64,
+        storage_kid: &str,
+        outcome: &str,
+        stored: Option<&str>,
+    ) -> Result<custody::Answered> {
+        match self.call(Request::CustodyAnswer {
+            device_id: device_id.into(),
+            epoch,
+            storage_kid: storage_kid.into(),
+            outcome: outcome.into(),
+            stored: stored.map(str::to_string),
+        })? {
+            Reply::CustodyAnswered(answered) => Ok(answered),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody: the running rotation's promotion.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
+    )]
+    fn custody_complete(&self, excused: Vec<String>) -> Result<custody::Completed> {
+        match self.call(Request::CustodyComplete { excused })? {
+            Reply::CustodyCompleted(completed) => Ok(completed),
+            _ => unexpected(),
+        }
+    }
+
+    /// Unlock custody's state.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
+    )]
+    fn custody_status(&self) -> Result<custody::Status> {
+        match self.call(Request::CustodyStatus)? {
+            Reply::CustodyStatus(status) => Ok(*status),
             _ => unexpected(),
         }
     }

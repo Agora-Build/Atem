@@ -761,6 +761,15 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   one only when no sealed file (current, `.next`, `.prev`) and no rotation
   in progress carries that kid (a stale `.next` is deleted first), and
   records the kid so it is never used again.
+- **Unlock custody (#234, built in the cred agent behind the custody
+  gate).** The custodians' rotation keeps its state in `cred/state.json`'s
+  `custody` object (the write log, the running rotation, who holds the
+  current and kept files' keys, an alarm) with its floor
+  `cred/custody_floor`, writes `device_keys.sealed.next` only after them, and
+  promotes it once every custodian at the committed head holds the new key
+  (the current file then `.prev`, deleted after a removal or demotion; a
+  plain `device_keys` deleted at the first completion). See "The cred agent
+  reads the list itself".
 - Until build step 2b, the agent opened `K` grants and handed `K` back to
   the caller for `data_keys.enc`; grants that arrive while it is locked are
   ignored and requested again after `atem cred unlock`.
@@ -1017,7 +1026,10 @@ but for the shared core's object and reader (row 1 of the build), the
 Station's put rule, the relay frames and the host's reading of the answers
 (row 2), and the unlock statements, a custodian's checks of a request, the
 time bound and which answers end an unlock (row 3): `atem_client::custody`,
-below.**
+below; and the cred agent's part (row 8: its own reading of the list, the
+rotation's requests, the custody state and the file rules,
+`src/memory/custody.rs`, served only by debug builds until the cutover),
+"The cred agent reads the list itself" below.**
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1788,7 +1800,9 @@ them and whose grants count. Its caller, the runtime, doesn't.
 - It reads `pairing/membership.json` only, never `membership.carriage` or
   `membership.intent`.
 - It verifies the list from the genesis pinned at the verification, with
-  the shared core's strict reader (`Membership::verify_chain`).
+  the shared core's strict reader (`Membership::verify_chain`). (As built:
+  `Membership::from_stored`, plan ruling O4, from the genesis
+  `membership.json` carries; see below.)
 - When the list is frozen, held, faulted, or stopped at a deferred entry,
   the agent accepts grants by the last committed head. It writes no new
   copies until the list is reconciled.
@@ -1797,6 +1811,155 @@ them and whose grants count. Its caller, the runtime, doesn't.
 - This adds the device list's parser (JSON, signatures, the chain's rules)
   to the process that holds the keys: a larger surface there. It is the
   shared core's reader, the one hosts and apps already run.
+
+Built in the cred agent (plan row 8, `src/memory/custody.rs`; protocol
+v2, no bump; `"custody": 1` in the agent's `status` only in a build that
+serves the requests, which until the cutover is a debug build, as the
+runtime's custody gate is; a release build refuses them `custody_off`; a
+locked agent refuses all but `custody_status`, `cred_locked`):
+- **The list.** `membership::committed_head`: `membership.json`, its
+  freeze marker and fault record (never the carriage or the intent), at the
+  last committed head whatever its state, with why it isn't reconciled
+  (`frozen`, `held`). It is read with the host's own reader,
+  `Membership::from_stored`, which checks the chain from the genesis
+  `membership.json` carries (the pin wrote it there; "the genesis pinned
+  at the verification" is that one: `cred/state.json` keeps no genesis of
+  its own) and keeps the runtime's recorded decisions (plan rulings O3 and
+  O4: `verify_chain` would restart a pending recovery's wait at the
+  agent's own clock), and its account must be the one this device was
+  verified in (`cred/state.json`). A stop at a deferred entry lives only
+  in the runtime, which doesn't begin a rotation then (O3). Only for
+  sealing, a carriage or an intent on disk (an unfinished write the
+  runtime replays at its start, and may hold the list for meanwhile) counts
+  as not reconciled too; it is never read.
+- **`custody_begin{created_at, reason}`.** `created_at` is a reading of
+  `D` the runtime passes in, since it is in each seal's `info` (O2); the
+  agent builds the bodies, the runtime only signs; one more than 30 days
+  past the agent's own clock (a unit error) is `bad_request`. `reason` is
+  recorded and decides nothing, so one the agent doesn't know is kept
+  as given (1 to 64 bytes of `[a-z0-9_]`). Refused: an unreconciled list
+  (`list_not_reconciled`), this host not current there
+  (`host_not_current`), keys that aren't this device's pinned ones
+  (`keys_not_pinned`, naming which of `device_pub`, `device_sign_pub` and
+  `unlock_auth_pub` differ: no copy names an unlock-auth key no verified
+  Astation pinned, nor `.next` a device key it didn't), no custodian
+  (`no_custodian`: nothing written, no plain copy, O15), a rotation
+  running (`rotation_running`), an alarm in this generation
+  (`custody_alarm`, O24), keys opened from `.prev` (`via_prev`), a `.next`
+  or rotation of the home Astation's flow (`next_in_the_way`), a current
+  file not under the key it holds (`files_changed`). Then, in this order:
+  an unfinished custody rotation's `.next` (one whose key went with an
+  earlier process, or one abandoned) is kept as `.prev`, since a
+  custodian's newest copy may name its kid (the file table's "the
+  unfinished `.next` becomes `.prev`"); the epoch (one past the larger of
+  the write log's highest for this generation and the floor's, the highest
+  kept through every pruning) and a kid never used here (not the current,
+  escrowed or abandoned kids, nor any the custody state, its floor or a
+  sealed file names) are drawn; one copy is sealed per custodian at the
+  committed head (`custody::seal_rotation`); the floor, then the rotation
+  and every copy's write-log entry (generation, epoch, kid, `sealed_hash`,
+  custodian) are written; then `.next` (with the account keys); then the
+  copies go back: `{device_id, body (no sig), enc, ct}`.
+- **Who holds which file's key.** The state records, for the current file
+  (`last_complete`) and for the `.prev` custody keeps (`kept_prev`), the
+  rotation whose key it is under and every custodian that key was sealed
+  for. An unlock may make a custody file current another way: a `.next`
+  an earlier process left (the file table's "`.next` becomes current"),
+  or a kept `.prev` (below); the next begin then takes that file's record
+  as the current file's. That set decides what the copies name (the
+  current kid as `prev_storage_kid` only when the current file is a
+  recorded custody file: a previous custody rotation's; absent at a host's
+  first sealing, a fresh pairing's: owner decision 2026-12-16, custody
+  always starts from a fresh pairing, every existing host re-pairing at the
+  switch-over, so no home-held legacy key is ever named) and which `.prev`
+  goes (a custodian that may hold the
+  current file's key is none at this begin's head: that rotation's
+  completion deletes `.prev`). After a second abandoned rotation the
+  custodians' key may sit in `.prev`: `kept_prev` names it, with its
+  holders. Atem's reading for the unlock (row 10, Atem-side only): an
+  unlock that opens a custody-recorded `.prev` makes it current (the old
+  current file becomes `.prev`) and the host rotates, never `via_prev`,
+  since a custodian just released that key.
+- **`custody_seal_for{device_id}`.** A custodian at the committed head
+  now, on the running rotation's own list (its account and genesis, else
+  `list_changed`), with the pinned keys: the copy it was sealed (the same
+  bytes; the runtime's Ed25519 signature is the same too, so the Station
+  answers `unchanged`), or, for one that joined, a copy of this rotation
+  (its epoch, kid and `created_at`) at the head it was judged at, logged
+  before it is handed out. One that left gets nothing, not even its
+  earlier copy.
+- **`custody_answer{device_id, epoch, storage_kid, outcome, stored?}`.**
+  The core's `read_answer`, with the write log and the keys held (the
+  current file's, and `.next`'s): `done` (recorded in memory), `next_epoch`
+  (the epoch kept durably as the highest order, the rotation abandoned),
+  `alarm` (recorded durably, the rotation abandoned; no copies in that
+  generation until the host is paired again, `atem unpair` then `atem
+  pair`: `atem pair verify --again` is dropped, owner decision 2026-12-16)
+  or `retry`. An answer
+  that names another rotation than the running one is refused
+  `not_this_rotation` and moves nothing: the agent's side of retiring an
+  abandoned rotation's request ids. `complete` is said only once every
+  custodian at the head, one at least, is done.
+- **`custody_complete{excused}`.** Every custodian at the committed head
+  done, or refused `not_a_custodian` and named in `excused` by the runtime
+  (which fetched the list first); never with none done; refused on an
+  unreconciled list; and only while `.next` reads and carries the
+  rotation's key: a `.next` gone or unreadable abandons the rotation
+  (`files_changed`), never a decision no file can carry out. The decision
+  is written first (`completing`), then `device_keys.sealed` becomes
+  `.prev` and `.next` becomes `device_keys.sealed`, `.prev` is deleted when
+  the rotation followed a custodian's removal or demotion, a plain
+  `device_keys` is deleted, and the state records the new current file's
+  holders, the kept `.prev`'s, and prunes the log. A crash anywhere after
+  the decision: the agent's next start rolls it forward, each step
+  idempotent, before the plain-file migration (which waits while a
+  completion is unfinished, so it never re-seals over the custodians'
+  file); a decided completion no file carries the key of any more (its
+  `.next` set aside by `atem unpair`, say) is abandoned with a log line,
+  never retried for good. A step that fails in a running agent:
+  `custody_complete` again finishes it. `follow_up` when a custodian it
+  sealed for left: another rotation follows. The agent then holds the new
+  key, `escrowed` in its `status`.
+- **`custody_status`** (read only, resent on a dropped connection): the
+  list's state (`open`, `frozen`, `held`, `replay`, `not_pinned`,
+  `failed`, `not_verified`), head, this host's generation and the
+  custodians; the recorded rotation (live in this agent or abandoned;
+  sealed, done, refused); the current and kept files with their holders;
+  the highest order; an alarm; whether the custody state was lost; a plain
+  file; and `pending` (Astation's answer on #234, 7777373284 item 7): no
+  custodian holds the current key yet, or the plain `device_keys` remains,
+  so a copy of the disk opens without any custodian. It is true from `atem
+  pair` until its first rotation completes; the runtime shows it as
+  "custody pending" in `atem status` (plan row 9).
+- **The custody state** is `cred/state.json`'s `custody` object (O1),
+  read strictly within every field's bound (a damaged one stops custody,
+  `custody_state`, and nothing else) and written under `state.lock`: the
+  write log (at most 1,024 entries: the running rotation's and the current
+  file's, this generation's), the highest order, the running rotation, the
+  current and kept files with who holds their keys, and an alarm (a later
+  generation's first rotation drops it). **Its floor** (plan ruling, the
+  plan owner's, additive to O1): `cred/custody_floor`, written as
+  `cred/trust_gen_floor` is (durable, only ever raised, before the state it
+  guards), keeps the highest order, the latest rotation's kid and the
+  highest generation's alarm. A build released before cred/state.json kept
+  the fields it doesn't know drops the custody state when it rewrites the
+  file; the floor, which no such build touches, keeps a rotation from
+  starting below the host's own copies (the next put would read the
+  Station's copy as never written: a false alarm), keeps that rotation's
+  `.next` as custody's, keeps an alarm, and names the current file's
+  rotation (so custody isn't reported pending when custodians hold the
+  current key). The loss is reported (`custody_status`, the agent's log)
+  until the next complete rotation, and no alarm is suppressed for it. The
+  floor counts only in the host's current generation: one a reset left
+  behind reports no loss and raises no epoch.
+- **Readings beyond the text (Atem's, host-side, no wire change):** a
+  rotation whose key went with its process (a restart, a lock) is
+  abandoned at the next begin, as one an answer abandons; a completion an
+  earlier process decided is finished by a later request once the current
+  file carries its key (what is left needs none), abandoned when no file
+  carries it, else finished at the agent's next start; a `K` installed
+  during a rotation is sealed into `.next` too; the home Astation's abandon
+  never names a custody kid.
 
 **The host's head** (**agreed with Astation, #120 7727695614**). Before it
 seals a rotation, the host brings its committed list to the head its Station
@@ -5213,10 +5376,16 @@ If this device's keys can't be unlocked (the sealed file or
 
 > To set this device up again: move ~/.config/atem/cred/device_keys,
 > device_keys.sealed, device_keys.sealed.next, device_keys.sealed.prev,
-> unlock_auth_key and cred/state.json into a backup folder (don't delete them:
+> unlock_auth_key, custody_floor and cred/state.json into a backup folder
+> (don't delete them:
 > device_keys.sealed holds the memory encryption key and its older keys, which
 > older data may need), then run `atem unpair` and `atem pair`. Astation grants
 > the current memory key again; older keys come back only from that backup.
+
+(The agent's own text, `cred_agent::RESET`, moves the whole of
+`~/.config/atem/cred`, the custody floor with it. A `custody_floor` left
+behind is harmless: it counts only in its own generation, and the reset's
+pairing starts a newer one.)
 
 Key files are never deleted as routine recovery: setting a device up again
 moves them aside, and `atem unpair` / `atem pair` establish the new trust
