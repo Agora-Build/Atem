@@ -157,6 +157,10 @@ pub struct OpEnv {
     /// How long a verification waits for Astation's answer to
     /// `verifyCommit` (`pair_verify::FIRST_REPLY_TIMEOUT`).
     pub first_reply_wait: Duration,
+    /// Unlock custody's gate (`HostFeatures::custody`: the debug hook's
+    /// `host.unlock` until the cutover): `atem cred unlock` asks the paired
+    /// Astation as a custodian, for a v2 grant only (plan row 10).
+    pub custody: bool,
 }
 
 impl OpEnv {
@@ -167,7 +171,14 @@ impl OpEnv {
             agent: Arc::new(|| Ok(default_agent())),
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
+            custody: false,
         }
+    }
+
+    /// With unlock custody's gate as `custody` says.
+    pub fn with_custody(mut self, custody: bool) -> Self {
+        self.custody = custody;
+        self
     }
 
     /// The profile `src` and the cred agent `agent`.
@@ -178,6 +189,7 @@ impl OpEnv {
             agent: Arc::new(move || Ok(agent.clone())),
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
+            custody: false,
         }
     }
 
@@ -203,6 +215,7 @@ impl OpEnv {
             agent: Arc::new(|| Err(anyhow!("this runtime runs no Astation operations"))),
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
+            custody: false,
         }
     }
 
@@ -1272,6 +1285,9 @@ async fn cred_unlock<U: OpUi>(
     let src = env.sources()?;
     let paths = &src.paths.cred;
     let home = unlock_home(&src)?;
+    if env.custody {
+        return cred_unlock_custody(ui, calls, env, &src, &home).await;
+    }
     let agent = env.agent()?;
     let nothing_to_do = {
         let (agent, paths, home) = (agent.clone(), paths.clone(), home.clone());
@@ -1318,6 +1334,123 @@ async fn cred_unlock<U: OpUi>(
             crate::memory::unlock::UNLOCK_TIMEOUT,
         )
         .await?;
+    }
+    settle_encryption(&mut view, ui).await;
+    // The report sent on connect was skipped (the keys were still locked);
+    // send it now. Best effort, like on connect.
+    let _ = view
+        .report_credential_projects_with(None, env.agent()?)
+        .await;
+    Ok(())
+}
+
+/// `atem cred unlock` behind unlock custody's gate (plan row 10;
+/// e2e-encryption.md "Unlock custody (#234)", "`atem cred unlock`"): the
+/// paired Astation, a custodian at the host's committed head, is asked on
+/// the runtime's link (`unlockRequest` with `unlock_id`) and only its
+/// `atem-unlock-grant-v2` unlocks (`custody_unlock`). No v1 rotation or
+/// escrow follows: rotating to the custodians is the runtime's driver's.
+/// `K` is asked for as today. The r9 carrier to the other custodians is
+/// row 11's.
+async fn cred_unlock_custody<U: OpUi>(
+    ui: &U,
+    calls: &mpsc::UnboundedSender<OpCall>,
+    env: &OpEnv,
+    src: &Sources,
+    home: &str,
+) -> Result<()> {
+    use crate::memory::trust::TrustStore;
+    use crate::memory::unlock::{migration_pending, request_missing_key};
+    use crate::memory::verification::key_needed;
+    let paths = &src.paths.cred;
+    let agent = env.agent()?;
+    let nothing_to_do = {
+        let (agent, paths, home) = (agent.clone(), paths.clone(), home.to_string());
+        blocking(move || {
+            let status = agent.status()?;
+            Ok(
+                (status.unlocked && !key_needed(&paths, agent.as_ref(), &home)?)
+                    .then(|| status.storage_kid.unwrap_or_default()),
+            )
+        })
+        .await?
+    };
+    if let Some(kid) = nothing_to_do {
+        ui.print(
+            PrintLevel::Info,
+            &format!("Already unlocked (storage key {kid})."),
+        );
+        if migration_pending(&TrustStore::load_from(&paths.trust)?, home)? {
+            ui.print(
+                PrintLevel::Info,
+                "Finishing the encryption migration with Astation…",
+            );
+            let view = link_to(calls, env, home, "this device's home Astation", true).await?;
+            match view.finish_pending_migration(home).await {
+                Ok(Some(status)) => ui.print(PrintLevel::Info, &shown(&status)),
+                Ok(None) => {}
+                Err(error) => ui.print(
+                    PrintLevel::Warn,
+                    &format!("⚠️  {}", shown(&format!("{error:#}"))),
+                ),
+            }
+        }
+        return Ok(());
+    }
+    // The runtime's link: the paired Astation's.
+    let mut view = link(calls, env.link_wait, true, false).await?;
+    let paired = view
+        .connected_astation_id()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!(NO_LINK))?;
+    // Every cred-agent request from here on runs only while the pairing the
+    // link authenticated under is current.
+    let capture = view
+        .capture()
+        .cloned()
+        .ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?;
+    let agent: Arc<dyn CredAgentApi> = Arc::new(crate::pairing::BoundAgent::new(capture, agent)?);
+    {
+        let mut link = UiLink {
+            client: &mut view,
+            ui,
+        };
+        let status = {
+            let agent = agent.clone();
+            blocking(move || agent.status()).await?
+        };
+        if status.unlocked {
+            // Unlocked, but `K` is missing: asked for below.
+            link.print(
+                PrintLevel::Info,
+                &format!(
+                    "Already unlocked (storage key {}).",
+                    status.storage_kid.unwrap_or_default()
+                ),
+            );
+        } else {
+            link.print(
+                PrintLevel::Info,
+                &format!("Approve on Astation {paired}, a custodian of this host…"),
+            );
+            let granted = crate::memory::custody_unlock::unlock_via_link(
+                &mut link,
+                &agent,
+                paths,
+                &paired,
+                crate::memory::unlock::UNLOCK_TIMEOUT,
+            )
+            .await?;
+            let by = granted
+                .signer
+                .map(|signer| format!(", released by {signer}"))
+                .unwrap_or_default();
+            link.print(
+                PrintLevel::Info,
+                &format!("✅ Unlocked (storage key {}{by}).", granted.storage_kid),
+            );
+        }
+        request_missing_key(&mut link, &agent, paths, &paired).await?;
     }
     settle_encryption(&mut view, ui).await;
     // The report sent on connect was skipped (the keys were still locked);

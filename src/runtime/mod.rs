@@ -192,7 +192,7 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
         launcher: broker::Launcher::Process(paths),
         profile,
         clock: host_bridge::Clock::default(),
-        ops: ops::OpEnv::for_user(),
+        ops: ops::OpEnv::for_user().with_custody(features.custody),
     };
     let served = server::serve(app, listener, options, shutdown).await;
     // A clean exit takes its pid out of the lock and removes its socket.
