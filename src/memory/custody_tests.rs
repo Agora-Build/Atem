@@ -110,7 +110,7 @@ pub(super) struct Host {
     pub(super) pairing: PairingPaths,
     pub(super) host_id: String,
     pub(super) keys: DeviceKeys,
-    astation: FakeAstation,
+    pub(super) astation: FakeAstation,
     pub(super) agent: Mutex<CredAgent>,
     head: u64,
     /// The vectors' host keys (the runtime's `host_channel_key`s) and the

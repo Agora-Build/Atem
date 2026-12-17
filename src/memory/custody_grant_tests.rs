@@ -83,6 +83,50 @@ fn locked_host() -> Host {
     host
 }
 
+/// A `K` grant installs after an unlock: the agent seals it into the file
+/// that holds its keys (`persist`: `.prev` under `via_prev`, else the
+/// current file), which must be where it expects (row 10's review I1).
+fn install_k(host: &Host) {
+    use crate::memory::crypto::EncryptionMode;
+    use crate::memory::fake_astation::ASTATION_ID;
+    let state = crate::memory::statements::AccountState {
+        account: ACCOUNT.into(),
+        sign_gen: 1,
+        mode: EncryptionMode::On,
+        kid: Some("0123abcd".into()),
+        epoch: 2,
+    };
+    let signed = host.astation.sign(&state.encode());
+    crate::memory::trust::TrustStore::update(&host.cred.trust, |trust| {
+        trust.accept_account_state(ASTATION_ID, &signed)?;
+        Ok(())
+    })
+    .unwrap();
+    let grant = crate::memory::grant::seal_k_grant(
+        &host.astation,
+        ACCOUNT,
+        &host.host_id,
+        host.keys.device_pub(),
+        "0123abcd",
+        [42; 32],
+    );
+    host.agent
+        .install_grant(ASTATION_ID, &grant)
+        .unwrap_or_else(|e| panic!("K doesn't install: {e:#}"));
+}
+
+/// The agent is whole after an unlock (row 10's review M9): a `K` installs,
+/// then custody's begin succeeds, or refuses with `begin`'s code.
+fn assert_whole(host: &Host, begin: Option<&str>) {
+    install_k(host);
+    match begin {
+        None => {
+            host.agent.custody_begin(T, Reason::Unlock).unwrap();
+        }
+        Some(expected) => assert_eq!(code(host.agent.custody_begin(T, Reason::Unlock)), expected),
+    }
+}
+
 fn unlocked(storage_kid: &str, signer: &str, file: &str, via_prev: bool) -> Unlocked {
     Unlocked {
         storage_kid: storage_kid.into(),
@@ -473,7 +517,7 @@ fn current_alone_or_with_prev() {
     let mac = custodian(&host, "dev-mac");
     finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap();
     assert_eq!(host.files(), (Some(OLD_KID.into()), None, None));
-    host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    assert_whole(&host, None);
 
     // current, .prev: a grant for the current kid; .prev goes.
     let host = locked_host();
@@ -482,6 +526,7 @@ fn current_alone_or_with_prev() {
     assert_eq!(challenge.storage_kid, OLD_KID);
     finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap();
     assert_eq!(host.files(), (Some(OLD_KID.into()), None, None));
+    assert_whole(&host, None);
 }
 
 /// current, `.prev` the retry opens: a `.prev` custody doesn't record keeps
@@ -508,10 +553,7 @@ fn prev_opened_by_the_retry() {
         host.files(),
         (Some(OLD_KID.into()), None, Some("4e5f6a7b".into()))
     );
-    assert_eq!(
-        code(host.agent.custody_begin(T, Reason::Unlock)),
-        "via_prev"
-    );
+    assert_whole(&host, Some("via_prev"));
 
     // Two complete rotations: the current file is the second's, `.prev`
     // the first's, which custody records (kept_prev, with its holders).
@@ -548,6 +590,7 @@ fn prev_opened_by_the_retry() {
         )
     );
     // The host rotates: the copies name the released kid.
+    install_k(&host);
     let third = host.agent.custody_begin(T + 1, Reason::Unlock).unwrap();
     let body = third.copies[0].sealed().unwrap().body().clone();
     assert_eq!(
@@ -591,6 +634,7 @@ fn next_asked_first_and_its_retry() {
             host.files(),
             (Some(next.clone()), None, Some(OLD_KID.into()))
         );
+        install_k(&host);
         let after = host.agent.custody_begin(T + 1, Reason::Unlock).unwrap();
         let body = after.copies[0].sealed().unwrap().body().clone();
         assert_eq!(
@@ -626,6 +670,7 @@ fn next_asked_first_and_its_retry() {
         host.files(),
         (Some(OLD_KID.into()), None, Some(next.clone()))
     );
+    install_k(&host);
     host.agent.custody_begin(T + 1, Reason::Unlock).unwrap();
     // The unfinished rotation's file is kept as .prev with its holders.
     let kept = host.state().kept_prev.unwrap();
@@ -681,6 +726,7 @@ fn prev_opened_beside_a_next() {
             Some(OLD_KID.into())
         )
     );
+    install_k(&host);
     let third = host.agent.custody_begin(T + 2, Reason::Unlock).unwrap();
     let body = third.copies[0].sealed().unwrap().body().clone();
     assert_eq!(
@@ -720,11 +766,13 @@ fn prev_opened_beside_a_next() {
             Some("4e5f6a7b".into())
         )
     );
+    assert_whole(&host, Some("via_prev"));
 }
 
 /// No current file (a crash inside a promotion, or a lost one): `.next`
 /// opened becomes current; `.prev` opened (the retry, or alone) becomes
-/// current again, `via_prev` only while a newer `.next` is kept beside it.
+/// current again, never `via_prev` (as today's unlock: the opened file is
+/// the current one now; row 10's review I1).
 #[test]
 fn no_current_file() {
     let mac_for = |host: &Host| custodian(host, "dev-mac");
@@ -748,9 +796,11 @@ fn no_current_file() {
         host.files(),
         (Some("5c6d7e8f".into()), None, Some(OLD_KID.into()))
     );
+    assert_whole(&host, None);
 
-    // .next, .prev: the retry opens .prev, which becomes current; .next is
-    // newer and custody doesn't record .prev: via_prev.
+    // .next, .prev: the retry opens .prev, which becomes current, not
+    // via_prev; the unrecorded .next keeps custody's begin waiting until an
+    // unlock opens the current file.
     let host = locked_host();
     std::fs::rename(&host.cred.device_keys_sealed, &host.cred.device_keys_prev).unwrap();
     file(&host, &host.cred.device_keys_next, "5c6d7e8f", &[0x55; 32]);
@@ -759,12 +809,13 @@ fn no_current_file() {
     let mac = mac_for(&host);
     assert_eq!(
         finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap(),
-        unlocked(OLD_KID, "dev-mac", "prev", true)
+        unlocked(OLD_KID, "dev-mac", "prev", false)
     );
     assert_eq!(
         host.files(),
         (Some(OLD_KID.into()), Some("5c6d7e8f".into()), None)
     );
+    assert_whole(&host, Some("next_in_the_way"));
 
     // .prev alone: asked, opened, current again; nothing newer to keep.
     let host = locked_host();
@@ -777,7 +828,7 @@ fn no_current_file() {
         unlocked(OLD_KID, "dev-mac", "prev", false)
     );
     assert_eq!(host.files(), (Some(OLD_KID.into()), None, None));
-    host.agent.custody_begin(T, Reason::Unlock).unwrap();
+    assert_whole(&host, None);
 
     // None: the reset.
     let host = locked_host();
@@ -788,4 +839,375 @@ fn no_current_file() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("no sealed keys"), "{error}");
+}
+
+// ------------------------------------------------------------ the review
+
+/// Review I1 (probe P6): `.next`, `.prev` and no current file; the retry
+/// opens a `.prev` custody doesn't record. It is current again and the
+/// agent says so (not `via_prev`), so a `K` installs into it.
+#[test]
+fn the_retry_that_makes_prev_current_keeps_k_installable() {
+    let host = locked_host();
+    std::fs::rename(&host.cred.device_keys_sealed, &host.cred.device_keys_prev).unwrap();
+    file(&host, &host.cred.device_keys_next, "5c6d7e8f", &[0x55; 32]);
+    let (_, _, _first) = ask(&host);
+    let (_, request) = retry(&host, OLD_KID);
+    let mac = custodian(&host, "dev-mac");
+    let done = finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap();
+    assert!(!done.via_prev);
+    assert!(!host.agent.custody_status().unwrap().via_prev);
+    install_k(&host);
+    // K went into the current file, under the released key.
+    let sealed = SealedDeviceKeys::load_from(&host.cred.device_keys_sealed)
+        .unwrap()
+        .unwrap();
+    let unlock_auth = UnlockAuthKey::load_from(&host.cred.unlock_auth_key)
+        .unwrap()
+        .unwrap();
+    let (_, accounts) = sealed.open_with_accounts(&OLD_KEY, unlock_auth).unwrap();
+    assert_eq!(
+        accounts.current_kid(ACCOUNT),
+        Some("0123abcd"),
+        "K sealed in"
+    );
+}
+
+/// Review M1 (probes P1, P1b): a `.next` that doesn't read is passed over
+/// at the grant as at the request: a lone `.prev`, or the retry for
+/// `.prev`, still unlocks.
+#[test]
+fn a_damaged_next_never_blocks_the_file_it_passed_over() {
+    let host = locked_host();
+    std::fs::rename(&host.cred.device_keys_sealed, &host.cred.device_keys_prev).unwrap();
+    private(&host.cred.device_keys_next, "{not json");
+    let (challenge, kids, request) = ask(&host);
+    assert_eq!(
+        (challenge.storage_kid.as_str(), kids),
+        (OLD_KID, vec![OLD_KID.to_string()])
+    );
+    let mac = custodian(&host, "dev-mac");
+    finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap();
+    let current = SealedDeviceKeys::load_from(&host.cred.device_keys_sealed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.storage_kid, OLD_KID);
+
+    let host = locked_host();
+    file(&host, &host.cred.device_keys_prev, "4e5f6a7b", &[0x44; 32]);
+    private(&host.cred.device_keys_next, "{not json");
+    let (challenge, _, _first) = ask(&host);
+    assert_eq!(challenge.storage_kid, OLD_KID);
+    let (_, request) = retry(&host, "4e5f6a7b");
+    assert_eq!(
+        finish(
+            &host,
+            &request,
+            &mac.grant(&request, "4e5f6a7b", &[0x44; 32])
+        )
+        .unwrap(),
+        unlocked("4e5f6a7b", "dev-mac", "prev", true)
+    );
+    // The kid no readable file carries, with one that doesn't read: that
+    // is the host's refusal (`files_unreadable`), not `no_file`; with none
+    // damaged, `no_file`. `E` is kept either way.
+    let host = locked_host();
+    let (_, _, request) = ask(&host);
+    let grant = mac.grant(&request, OLD_KID, &OLD_KEY);
+    let good = std::fs::read_to_string(&host.cred.device_keys_sealed).unwrap();
+    private(&host.cred.device_keys_sealed, "{not json");
+    assert_eq!(code(finish(&host, &request, &grant)), "files_unreadable");
+    std::fs::remove_file(&host.cred.device_keys_sealed).unwrap();
+    assert_eq!(code(finish(&host, &request, &grant)), "no_file");
+    private(&host.cred.device_keys_sealed, &good);
+    finish(&host, &request, &grant).unwrap();
+}
+
+/// Review M2 (probe P4): custody's records that don't read record nothing
+/// here, the cautious side for a swap: an unrecorded `.prev` beside the
+/// current file stays `.prev` under `via_prev`.
+#[test]
+fn custody_records_that_dont_read_swap_nothing_in() {
+    for damage in ["floor", "state"] {
+        let host = locked_host();
+        file(&host, &host.cred.device_keys_prev, "4e5f6a7b", &[0x44; 32]);
+        match damage {
+            "floor" => private(&host.cred.custody_floor, "{damaged"),
+            _ => {
+                let mut raw: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&host.cred.trust).unwrap()).unwrap();
+                raw["custody"] = serde_json::json!({"v": 9});
+                private(&host.cred.trust, &raw.to_string());
+            }
+        }
+        let (_, _, _first) = ask(&host);
+        let (_, request) = retry(&host, "4e5f6a7b");
+        let mac = custodian(&host, "dev-mac");
+        assert_eq!(
+            finish(
+                &host,
+                &request,
+                &mac.grant(&request, "4e5f6a7b", &[0x44; 32])
+            )
+            .unwrap(),
+            unlocked("4e5f6a7b", "dev-mac", "prev", true),
+            "{damage}"
+        );
+        assert_eq!(
+            host.files(),
+            (Some(OLD_KID.into()), None, Some("4e5f6a7b".into())),
+            "{damage}"
+        );
+    }
+}
+
+/// Review M6: a sealed file whose version or fields don't read, or whose
+/// authenticated content doesn't parse, is the host's fault
+/// (`files_unreadable`), never the grant's `open_failed`; `E` is kept.
+#[test]
+fn a_sealed_file_that_doesnt_read_is_the_hosts_fault() {
+    use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, Payload};
+    use chacha20poly1305::{Key, XChaCha20Poly1305};
+    let host = locked_host();
+    let (_, _, request) = ask(&host);
+    let mac = custodian(&host, "dev-mac");
+    let grant = mac.grant(&request, OLD_KID, &OLD_KEY);
+    let good = std::fs::read(&host.cred.device_keys_sealed).unwrap();
+    let mut sealed = SealedDeviceKeys::load_from(&host.cred.device_keys_sealed)
+        .unwrap()
+        .unwrap();
+    sealed.version = 2;
+    sealed.save_to(&host.cred.device_keys_sealed).unwrap();
+    assert_eq!(code(finish(&host, &request, &grant)), "files_unreadable");
+    // Authenticated under the released key, but not device keys.
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(&OLD_KEY));
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut rand::rngs::OsRng);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: b"not device keys",
+                aad: &crate::memory::storage_key::device_keys_aad("host-a", OLD_KID),
+            },
+        )
+        .unwrap();
+    sealed.version = 1;
+    sealed.nonce = base64(&nonce);
+    sealed.ciphertext = base64(&ciphertext);
+    sealed.save_to(&host.cred.device_keys_sealed).unwrap();
+    assert_eq!(code(finish(&host, &request, &grant)), "files_unreadable");
+    assert!(!custody_grant::refuses_the_grant("files_unreadable"));
+    assert_eq!(host.agent.lock().unwrap().custody_unlocks(), 1);
+    // Repaired, the same grant unlocks.
+    private(
+        &host.cred.device_keys_sealed,
+        std::str::from_utf8(&good).unwrap(),
+    );
+    finish(&host, &request, &grant).unwrap();
+}
+
+/// Review M7: a finished unlock leaves no single-use key of either path:
+/// the v1 unlock drops custody's `E`, and custody's drops the v1 one.
+#[test]
+fn a_finished_unlock_leaves_no_single_use_key_on_either_path() {
+    use crate::memory::fake_astation::ASTATION_ID;
+    use crate::memory::grant::hpke_seal;
+    use crate::memory::statements::{UnlockGrant, sealed_hash, unlock_info, unlock_request_hash};
+    let unlock_auth = |host: &Host| {
+        UnlockAuthKey::load_from(&host.cred.unlock_auth_key)
+            .unwrap()
+            .unwrap()
+    };
+    // The home Astation's v1 grant for `request`, releasing the current key.
+    let v1_grant = |host: &Host, request: &SignedWire, e_pub: &[u8; 32]| {
+        let statement = hex_of_b64(&request.statement);
+        let request_hash = unlock_request_hash(&statement).0;
+        let (encapped, ciphertext) = hpke_seal(
+            e_pub,
+            &unlock_info(ACCOUNT, "host-a", OLD_KID, &request_hash),
+            &OLD_KEY,
+        )
+        .unwrap();
+        let grant = UnlockGrant {
+            account: ACCOUNT.into(),
+            sign_gen: 1,
+            device_id: "host-a".into(),
+            storage_kid: OLD_KID.into(),
+            request_hash,
+            sealed_hash: sealed_hash(&encapped, &ciphertext),
+        };
+        UnlockGrantWire {
+            grant: host.astation.sign(&grant.encode()),
+            encapped_key: base64(&encapped),
+            ciphertext: base64(&ciphertext),
+        }
+    };
+    // Custody's request in flight, then the v1 unlock.
+    let host = locked_host();
+    let (_, _, _custody) = ask(&host);
+    assert_eq!(host.agent.lock().unwrap().custody_unlocks(), 1);
+    let challenge = host.agent.begin_unlock(ASTATION_ID).unwrap();
+    let request = build_unlock_request(&challenge, "boot-1", 1, &unlock_auth(&host));
+    let grant = v1_grant(&host, &request, &challenge.e_pub);
+    host.agent
+        .finish_unlock(ASTATION_ID, &request.statement, &grant)
+        .unwrap();
+    assert_eq!(host.agent.lock().unwrap().custody_unlocks(), 0);
+
+    // The v1 request in flight, then custody's unlock: the v1 key is gone.
+    let host = locked_host();
+    let challenge = host.agent.begin_unlock(ASTATION_ID).unwrap();
+    let v1_request = build_unlock_request(&challenge, "boot-1", 1, &unlock_auth(&host));
+    let v1 = v1_grant(&host, &v1_request, &challenge.e_pub);
+    let (_, _, request) = ask(&host);
+    let mac = custodian(&host, "dev-mac");
+    finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap();
+    let error = format!(
+        "{:#}",
+        host.agent
+            .finish_unlock(ASTATION_ID, &v1_request.statement, &v1)
+            .unwrap_err()
+    );
+    assert!(error.contains("no unlock is in progress"), "{error}");
+}
+
+// ------------------------------------------------------- the I5 swap (I2)
+
+/// The restored Station's case: two complete rotations, the current file
+/// the second's (newer), `.prev` the first's (custody records it); the
+/// custodian's newest copy is the first's, so the retry asks for it. The
+/// host, the first kid, its key, the second kid, the retry's request and
+/// the custodian's grant for it.
+fn restored_station() -> (Host, String, String, SignedWire, UnlockGrantWire) {
+    let mut host = Host::new("host-a", 7);
+    let mut store = ReferenceStore::default();
+    let (first, key1) = host.rotate(&mut store, 7);
+    let (second, _) = host.rotate(&mut store, 7);
+    host.restart();
+    let (_, _, _first) = ask(&host);
+    let (_, request) = retry(&host, &first.storage_kid);
+    let grant = custodian(&host, "dev-mac").grant(&request, &first.storage_kid, &key1);
+    (host, first.storage_kid, second.storage_kid, request, grant)
+}
+
+/// Each file's bytes, by name.
+fn bytes(host: &Host) -> [Option<Vec<u8>>; 4] {
+    [
+        &host.cred.device_keys_sealed,
+        &host.cred.device_keys_next,
+        &host.cred.device_keys_prev,
+        &host.cred.device_keys_swap,
+    ]
+    .map(|path| std::fs::read(path).ok())
+}
+
+/// Review I2: the swap is one atomic exchange of the two names where the
+/// filesystem can (Linux `renameat2(RENAME_EXCHANGE)`, macOS
+/// `renamex_np(RENAME_SWAP)`), else three steps through `.swap`; either
+/// way the two files trade names byte for byte and nothing is left over.
+#[test]
+fn the_swap_trades_the_two_files_byte_for_byte() {
+    for three_names in [false, true] {
+        let (host, first, second, request, grant) = restored_station();
+        let [current, _, prev, _] = bytes(&host);
+        let _hook = three_names.then(custody_grant::without_exchange);
+        assert_eq!(
+            finish(&host, &request, &grant).unwrap(),
+            unlocked(&first, "dev-mac", "prev", false)
+        );
+        assert_eq!(bytes(&host), [prev, None, current, None], "{three_names}");
+        assert_eq!(host.files(), (Some(first), None, Some(second)));
+        assert_whole(&host, None);
+    }
+    // The call itself, on this filesystem.
+    let dir = tempfile::tempdir().unwrap();
+    let paths = crate::paths::CredPaths::in_dir(dir.path());
+    std::fs::create_dir_all(&paths.dir).unwrap();
+    std::fs::write(&paths.device_keys_sealed, b"current").unwrap();
+    std::fs::write(&paths.device_keys_prev, b"prev").unwrap();
+    let swapped = custody_grant::swap_files(&paths).unwrap();
+    eprintln!("this filesystem's swap: {swapped:?}");
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert_eq!(swapped, custody_grant::Swapped::Exchanged);
+    }
+    assert_eq!(std::fs::read(&paths.device_keys_sealed).unwrap(), b"prev");
+    assert_eq!(std::fs::read(&paths.device_keys_prev).unwrap(), b"current");
+}
+
+/// Review I2: a crash at each step of the three-name swap loses no file:
+/// the agent's next start finishes it (past the move) or undoes it (before
+/// it), byte for byte, and the host still unlocks.
+#[test]
+fn a_crash_at_each_step_of_the_swap_loses_no_file() {
+    for point in ["swap_after_copy", "swap_after_move"] {
+        let (mut host, first, second, request, grant) = restored_station();
+        let [current, _, prev, _] = bytes(&host);
+        {
+            let _three = custody_grant::without_exchange();
+            let _stop = custody_grant::stop_swap_at(point);
+            let error = format!("{:#}", finish(&host, &request, &grant).unwrap_err());
+            assert!(error.contains(&format!("crashed at {point}")), "{error}");
+        }
+        let after_crash = bytes(&host);
+        match point {
+            "swap_after_copy" => assert_eq!(
+                after_crash,
+                [current.clone(), None, prev.clone(), current.clone()]
+            ),
+            _ => assert_eq!(after_crash, [prev.clone(), None, None, current.clone()]),
+        }
+        host.restart();
+        let expected = match point {
+            // Undone: the files as they were.
+            "swap_after_copy" => [current.clone(), None, prev.clone(), None],
+            // Finished: the opened file current, the replaced one .prev.
+            _ => [prev.clone(), None, current.clone(), None],
+        };
+        assert_eq!(bytes(&host), expected, "{point}");
+        // The next unlock asks for the kid now current.
+        let (challenge, _, _) = ask(&host);
+        let kid = if point == "swap_after_copy" {
+            &second
+        } else {
+            &first
+        };
+        assert_eq!(&challenge.storage_kid, kid, "{point}");
+    }
+}
+
+/// Review I2: a write that fails (out of space) before anything moved
+/// leaves the files as they were, `E` kept, and the resend swaps; a failure
+/// past the move leaves the replaced file at `.swap`, and the resend
+/// finishes that swap (the replaced file kept as `.prev`, not deleted as
+/// a current grant's `.prev` is).
+#[test]
+fn a_failed_swap_loses_no_file_and_its_resend_finishes_it() {
+    let (host, first, second, request, grant) = restored_station();
+    let [current, _, prev, _] = bytes(&host);
+    {
+        let _three = custody_grant::without_exchange();
+        let _full = crate::memory::crypto::fail_writes_to(&host.cred.device_keys_swap);
+        assert!(finish(&host, &request, &grant).is_err());
+    }
+    assert_eq!(bytes(&host), [current.clone(), None, prev.clone(), None]);
+    assert_eq!(host.agent.lock().unwrap().custody_unlocks(), 2);
+    finish(&host, &request, &grant).unwrap();
+    assert_eq!(bytes(&host), [prev.clone(), None, current.clone(), None]);
+
+    let (host, first2, second2, request, grant) = restored_station();
+    let [current, _, prev, _] = bytes(&host);
+    {
+        let _three = custody_grant::without_exchange();
+        let _stop = custody_grant::stop_swap_at("swap_after_move");
+        assert!(finish(&host, &request, &grant).is_err());
+    }
+    assert!(!host.agent.status().unwrap().unlocked);
+    assert_eq!(
+        finish(&host, &request, &grant).unwrap(),
+        unlocked(&first2, "dev-mac", "current", false)
+    );
+    assert_eq!(bytes(&host), [prev, None, current, None]);
+    assert_eq!(host.files(), (Some(first2), None, Some(second2)));
+    assert_whole(&host, None);
+    let _ = (first, second);
 }

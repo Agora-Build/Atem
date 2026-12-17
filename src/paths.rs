@@ -150,6 +150,11 @@ pub struct CredPaths {
     /// The sealed file a rotation replaced, kept until an unlock proves
     /// Astation holds the new storage key.
     pub device_keys_prev: PathBuf,
+    /// The current file's exact bytes while unlock custody swaps it with
+    /// `.prev` on a filesystem without an atomic exchange
+    /// (`memory::custody_grant`); the cred agent's start finishes or undoes
+    /// a swap a crash cut short.
+    pub device_keys_swap: PathBuf,
     pub unlock_auth_key: PathBuf,
     /// Held (flock, with its pid) by the one cred agent serving these
     /// files, for its life.
@@ -183,6 +188,7 @@ impl CredPaths {
             device_keys_sealed: dir.join("device_keys.sealed"),
             device_keys_next: dir.join("device_keys.sealed.next"),
             device_keys_prev: dir.join("device_keys.sealed.prev"),
+            device_keys_swap: dir.join("device_keys.sealed.swap"),
             unlock_auth_key: dir.join("unlock_auth_key"),
             agent_lock: dir.join("agent.lock"),
             agent_socket: dir.join("agent.socket"),
@@ -271,6 +277,7 @@ mod tests {
             (&paths.device_keys_sealed, "device_keys.sealed"),
             (&paths.device_keys_next, "device_keys.sealed.next"),
             (&paths.device_keys_prev, "device_keys.sealed.prev"),
+            (&paths.device_keys_swap, "device_keys.sealed.swap"),
             (&paths.unlock_auth_key, "unlock_auth_key"),
             (&paths.agent_lock, "agent.lock"),
             (&paths.agent_socket, "agent.socket"),

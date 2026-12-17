@@ -27,6 +27,9 @@ const WAIT: Duration = Duration::from_secs(5);
 /// Messages a script makes from the request it answers.
 type Before = Box<dyn Fn(&FakeCustodian, &SignedWire) -> Vec<AstationMessage> + Send>;
 
+/// Messages a script makes from the request and its `unlock_id`, alone.
+type Made = Box<dyn Fn(&FakeCustodian, &SignedWire, &str) -> Vec<AstationMessage> + Send>;
+
 /// What the far end does with the next `unlockRequest`.
 enum Script {
     /// The custodian's own answer (its checks 3 and 5, no prompt).
@@ -40,6 +43,8 @@ enum Script {
     },
     /// Messages made from the request first, then the custodian's answer.
     BeforeMade(Before),
+    /// Only the messages made from the request and its `unlock_id`.
+    Only(Made),
     /// Nothing.
     Silent,
 }
@@ -90,7 +95,7 @@ impl AstationLink for CustodianLink {
             statement: request,
             signature,
         };
-        self.requests.push((request.clone(), unlock_id));
+        self.requests.push((request.clone(), unlock_id.clone()));
         if let Some(run) = self.on_request.take() {
             run();
         }
@@ -109,12 +114,17 @@ impl AstationLink for CustodianLink {
             } => self.inbox.push_back(AstationMessage::UnlockDenied {
                 reason: reason.into(),
                 revoked,
-                code: code.map(str::to_string),
+                code: code.map(Into::into),
                 held,
+                unlock_id: None,
             }),
             Script::BeforeMade(make) => {
                 self.inbox.extend(make(&self.custodian, &request));
                 self.inbox.push_back(answer(&self.custodian));
+            }
+            Script::Only(make) => {
+                let id = unlock_id.unwrap_or_default();
+                self.inbox.extend(make(&self.custodian, &request, &id));
             }
             Script::Silent => {}
         }
@@ -426,7 +436,7 @@ async fn automatic_refusals_are_recorded_and_unknown_codes_end_nothing() {
         );
         let error = error_of(rig.unlock(&mut link).await);
         assert!(
-            error.contains("no custodian released the key within"),
+            error.contains("denied the unlock without a code this host knows: no"),
             "{error}"
         );
         assert!(
@@ -577,5 +587,150 @@ async fn keys_unlocked_meanwhile_end_the_unlock() {
             storage_kid: KID.into(),
             signer: None
         }
+    );
+}
+
+/// A denial `{reason, code, unlock_id?}` on the link.
+fn denied(code: Value, unlock_id: Option<&str>, held: Option<Value>) -> AstationMessage {
+    AstationMessage::UnlockDenied {
+        reason: "denied".into(),
+        revoked: false,
+        code: Some(code),
+        held,
+        unlock_id: unlock_id.map(Into::into),
+    }
+}
+
+/// Review M4: a denial that names its request (`unlock_id`, asked of
+/// Astation) answers only that one; a late denial of an earlier run's
+/// request (another `unlock_id`) answers nothing here, and the custodian's
+/// own answer still ends the unlock.
+#[tokio::test]
+async fn a_denial_naming_another_request_answers_nothing_here() {
+    let rig = Rig::new();
+    let mut link = CustodianLink::new(
+        rig.custodian(),
+        [Script::Only(Box::new(|custodian, request, _| {
+            vec![
+                denied(
+                    "owner_denied".into(),
+                    Some("4d1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"),
+                    None,
+                ),
+                custodian.answer(request).message(),
+            ]
+        }))],
+    );
+    let granted = rig.unlock(&mut link).await.unwrap();
+    assert_eq!(granted.signer.as_deref(), Some("dev-mac"));
+
+    // Naming its own request: the owner's denial ends it.
+    let rig = Rig::new();
+    let mut link = CustodianLink::new(
+        rig.custodian(),
+        [Script::Only(Box::new(|_, _, id| {
+            vec![denied("owner_denied".into(), Some(id), None)]
+        }))],
+    );
+    let error = error_of(rig.unlock(&mut link).await);
+    assert!(error.contains("denied the unlock: denied"), "{error}");
+}
+
+/// Review M8(a): a `code` that isn't a string is no code this host knows,
+/// never a dropped message: the denial is read and shown.
+#[tokio::test]
+async fn a_code_of_another_type_is_read_as_unknown() {
+    let rig = Rig::new();
+    let mut link = CustodianLink::new(
+        rig.custodian(),
+        [Script::Only(Box::new(|_, _, _| {
+            vec![denied(json!(7), None, None)]
+        }))],
+    );
+    let error = error_of(rig.unlock(&mut link).await);
+    assert!(error.contains("without a code this host knows"), "{error}");
+    assert!(link.printed[0].contains("(7)"), "{:?}", link.printed);
+}
+
+/// Review M5: a retry the agent can't begin (the held kid's file gone
+/// since the request) is shown, never the command's error: the unlock goes
+/// on with what it has (here, the link answered its one request, so it
+/// ends with the recorded refusal; row 11's other custodians would still
+/// be waited for).
+#[tokio::test]
+async fn a_retry_that_cant_begin_is_shown_and_the_unlock_goes_on() {
+    let rig = Rig::new();
+    let prev = rig.paths.device_keys_prev.clone();
+    let device = rig.device();
+    SealedDeviceKeys::seal(
+        &device,
+        crate::memory::fake_astation::DEVICE_ID,
+        "4e5f6a7b",
+        &[0x44; 32],
+    )
+    .unwrap()
+    .save_to(&prev)
+    .unwrap();
+    let mut link = CustodianLink::new(
+        rig.custodian(),
+        [Script::Only(Box::new(move |_, _, _| {
+            // The file the held kid names is gone before the retry.
+            std::fs::remove_file(&prev).unwrap();
+            vec![denied(
+                "storage_kid_not_current".into(),
+                None,
+                Some(json!({"storage_kid": "4e5f6a7b", "epoch": 2})),
+            )]
+        }))],
+    );
+    let error = error_of(rig.unlock(&mut link).await);
+    assert!(
+        error.contains("no custodian released the key: dev-mac answered storage_kid_not_current"),
+        "{error}"
+    );
+    assert!(
+        link.printed
+            .iter()
+            .any(|l| l.contains("Couldn't ask again for storage key 4e5f6a7b")),
+        "{:?}",
+        link.printed
+    );
+    assert_eq!(link.requests.len(), 1, "no retry went out");
+}
+
+/// Review M8(c): a grant this host couldn't take for a fault of its own
+/// (its device list gone meanwhile) says that Astation sends a grant once
+/// and `atem cred unlock` is to be run again.
+#[tokio::test]
+async fn a_host_fault_says_to_unlock_again() {
+    let rig = Rig::new();
+    let membership = crate::paths::ProfilePaths::in_dir(rig.paths.profile_dir())
+        .pairing
+        .membership;
+    let mut link = CustodianLink::new(
+        rig.custodian(),
+        [Script::Only(Box::new(move |custodian, request, _| {
+            std::fs::remove_file(&membership).unwrap();
+            vec![custodian.answer(request).message()]
+        }))],
+    );
+    let error = format!(
+        "{:#}",
+        unlock_via_link(
+            &mut link,
+            &rig.agent,
+            &rig.paths,
+            ASTATION_ID,
+            Duration::from_millis(300)
+        )
+        .await
+        .unwrap_err()
+    );
+    assert!(error.contains("within 0 s"), "{error}");
+    assert!(
+        link.printed[0].contains("couldn't be taken")
+            && link.printed[0].contains("run `atem cred unlock` again"),
+        "{:?}",
+        link.printed
     );
 }

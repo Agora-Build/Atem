@@ -2046,6 +2046,22 @@ pub fn names_kid(paths: &CredPaths, live: Option<&Live>, storage_kid: &str) -> b
     }
 }
 
+/// Whether custody's records name `storage_kid` (the state's rotation,
+/// current and kept files or log, or the floor's rotation), reading a
+/// state or floor that doesn't read as naming nothing: the opposite of
+/// [`names_kid`]'s fail direction, for a decision where "recorded" is the
+/// bolder answer (an unlock swapping a `.prev` in over the current file).
+pub fn records_kid(paths: &CredPaths, storage_kid: &str) -> bool {
+    let floor = load_floor(paths).ok().flatten();
+    let in_floor = floor
+        .and_then(|f| f.rotation)
+        .is_some_and(|r| r.storage_kid == storage_kid);
+    in_floor
+        || load_state(paths)
+            .ok()
+            .is_some_and(|state| state.kids().contains(storage_kid))
+}
+
 /// The list's state as `custody_status` shows it.
 fn list_status(paths: &CredPaths, device_id: Option<&str>) -> ListStatus {
     let empty = |state: &str, text: String| ListStatus {

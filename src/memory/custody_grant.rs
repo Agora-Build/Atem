@@ -36,11 +36,13 @@
 //! **The refusals** (each a `cred_keys::Coded`): a grant's own, by the
 //! core's codes (`malformed`, `signer_unknown`, `signer_not_p256`,
 //! `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`: a
-//! key that opens `E`'s seal but not the file is `open_failed` too), which a
-//! carrier answers `refused` ([`refuses_the_grant`]); and the host's, which
-//! say nothing about the grant (`list_unavailable`, `not_verified`,
-//! `files_unreadable`, `no_file`, `keys_not_pinned`, and an uncoded error),
-//! so a resend is judged afresh; `no_unlock` for a request not in flight.
+//! key whose AEAD doesn't open the sealed file is `open_failed` too), which
+//! a carrier answers `refused` ([`refuses_the_grant`]); and the host's,
+//! which say nothing about the grant (`list_unavailable`, `not_verified`,
+//! `files_unreadable`: a file that doesn't read, or whose authenticated
+//! content doesn't parse; `no_file`, `keys_not_pinned`, and an uncoded
+//! error), so a resend is judged afresh; `no_unlock` for a request not in
+//! flight.
 //!
 //! **The files** (the design's table, "The file states, and what an unlock
 //! does"), once the opened file is known:
@@ -49,17 +51,33 @@
 //!   held: that rotation is never finished);
 //! - `.next` opened: it becomes current, the current file `.prev`;
 //! - `.prev` opened (the retry): with no current file it becomes current
-//!   again; a `.prev` custody records (its kid in cred/state.json's custody
-//!   state or floor, `custody::names_kid`) becomes current, the current file
-//!   `.prev` (plan-fixes row 10, the coordinator's ruling on row 8's review
-//!   I5, Atem's reading): never `via_prev`, which would block custody for
-//!   good, since a custodian just released its key. Any other `.prev` is
-//!   today's `via_prev` (no rotation until an unlock opens the current file)
-//!   while a newer file (current or `.next`) is kept beside it, which may
-//!   hold keys it lacks; a lone `.prev` has nothing newer and is simply
-//!   current again, as today's unlock does (Atem's reading: the design's
-//!   table says `via_prev` there too, which would only cost one more
-//!   unlock).
+//!   again, as today's unlock does (never `via_prev`: the opened file is the
+//!   current one now; an unrecorded `.next` beside it keeps custody's begin
+//!   waiting, `next_in_the_way`, until an unlock opens the current file).
+//!   Beside a current file, a `.prev` custody records (its kid in
+//!   cred/state.json's custody state or floor, `custody::records_kid`: one
+//!   that doesn't read records nothing) becomes current and the current file
+//!   `.prev`, in one atomic exchange of the two names ([`swap_files`]; plan-
+//!   fixes row 10, the coordinator's ruling on row 8's review I5): never
+//!   `via_prev`, which would block custody for good, since a custodian just
+//!   released its key. Any other `.prev` beside a current file is today's
+//!   `via_prev` (no rotation until an unlock opens the current file): the
+//!   current file may hold keys it lacks.
+//!
+//! **The swap** is the file table's one move that isn't a single rename.
+//! Where the filesystem exchanges two names atomically (`renameat2` with
+//! `RENAME_EXCHANGE` on Linux, `renamex_np` with `RENAME_SWAP` on macOS) it
+//! is that one call; elsewhere it takes three names: the current file's
+//! exact bytes written to `device_keys.sealed.swap`, `.prev` renamed over
+//! the current file, `.swap` renamed to `.prev`. A crash or a failure at
+//! any step loses no file: [`recover_swap`] (at the agent's start, and
+//! before each unlock request) renames a `.swap` with no `.prev` to `.prev`
+//! (the swap was past its second step) and removes one beside a `.prev` (a
+//! copy of the current file, which was never moved). Either way the file it
+//! replaces, older or newer than the opened one, is kept as `.prev`; the
+//! rotation that follows seals from the opened file's account keys, so a
+//! `K` only the replaced file carried is asked for again, and a retired `K`
+//! only it carried goes with it at that rotation's completion.
 //!
 //! The rotation after an unlock is the runtime's driver's (plan row 9):
 //! nothing here rotates. A plain `device_keys` file stays until custody's
@@ -79,7 +97,7 @@ use crate::memory::cred_keys::{Coded, LIST_UNAVAILABLE};
 use crate::memory::custody;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
 use crate::memory::grant::hpke_open;
-use crate::memory::storage_key::{SealedDeviceKeys, StorageKey, UnlockGrantWire};
+use crate::memory::storage_key::{OpenError, SealedDeviceKeys, StorageKey, UnlockGrantWire};
 use crate::paths::CredPaths;
 use crate::session_protocol::membership::committed_head;
 
@@ -280,6 +298,7 @@ pub fn begin(
             "this device's keys are already unlocked",
         ));
     }
+    recover_swap(paths)?;
     let (newest, file_kids) = newest(paths)?;
     let read = account_of(paths, &newest.device_id)?;
     let account = read.list.account_id().to_string();
@@ -365,8 +384,12 @@ pub fn grant_wire(grant: &UnlockGrantWire) -> std::result::Result<GrantWire, Gra
 }
 
 /// The sealed file that carries `kid`, and which it is. One that doesn't
-/// read is `files_unreadable` (the host's, never the grant's).
+/// read can't carry it and is passed over, as `begin` passes over a damaged
+/// `.next` (the key still has to open the file found); when no file carries
+/// it and one didn't read, that is the refusal (`files_unreadable`, the
+/// host's), else `no_file`.
 fn file_with(paths: &CredPaths, kid: &str) -> Result<(SealedDeviceKeys, Which)> {
+    let mut damaged = None;
     for (path, which) in [
         (&paths.device_keys_sealed, Which::Current),
         (&paths.device_keys_next, Which::Next),
@@ -375,13 +398,15 @@ fn file_with(paths: &CredPaths, kid: &str) -> Result<(SealedDeviceKeys, Which)> 
         match SealedDeviceKeys::load_from(path) {
             Ok(Some(file)) if file.storage_kid == kid => return Ok((file, which)),
             Ok(_) => {}
-            Err(error) => return Err(unreadable(path, error)),
+            Err(error) => damaged = damaged.or(Some(unreadable(path, error))),
         }
     }
-    Err(Coded::error(
-        NO_FILE,
-        format!("no sealed file of this host carries storage key {kid}"),
-    ))
+    Err(damaged.unwrap_or_else(|| {
+        Coded::error(
+            NO_FILE,
+            format!("no sealed file of this host carries storage key {kid}"),
+        )
+    }))
 }
 
 /// `custody_unlock_finish` (module docs): `request` is the host's own
@@ -409,6 +434,9 @@ pub fn finish(
     let request = STANDARD.decode(request).map_err(|_| not_in_flight())?;
     // The host's own request, read with the core's one strict reader.
     let sent = UnlockRequest::parse(&request).map_err(|_| not_in_flight())?;
+    // A swap an earlier grant of this unlock left half done (a failure past
+    // its second step) is finished first: that grant's outcome.
+    let recovered = recover_swap(paths)?;
     let pending = unlocking
         .requests
         .iter()
@@ -476,15 +504,27 @@ pub fn finish(
             crate::memory::cred_agent::RESET
         )
     })?;
-    let (keys, accounts) = sealed.open_with_accounts(&key, unlock_auth).map_err(|error| {
-        Coded::error(
-            GrantCode::OpenFailed.as_str(),
-            format!(
-                "the key {signer} released for {kid} doesn't open this host's {} sealed file ({error:#})",
-                which.as_str()
+    let (keys, accounts) = sealed.open_classified(&key, unlock_auth).map_err(
+        |error| match error {
+            // The AEAD didn't open: the released key isn't this file's.
+            OpenError::Key => Coded::error(
+                GrantCode::OpenFailed.as_str(),
+                format!(
+                    "the key {signer} released for {kid} doesn't open this host's {} sealed file",
+                    which.as_str()
+                ),
             ),
-        )
-    })?;
+            // The file's own fault: a version or fields that don't read,
+            // or authenticated content that doesn't parse.
+            OpenError::File(error) => Coded::error(
+                custody::FILES_UNREADABLE,
+                format!(
+                    "this host's {} sealed file under {kid} doesn't read ({error:#})",
+                    which.as_str()
+                ),
+            ),
+        },
+    )?;
     let read = account_of(paths, &pending.device_id)?;
     custody::check_pins(
         &read.pins,
@@ -497,7 +537,13 @@ pub fn finish(
             via_prev: false,
         },
     )?;
-    let via_prev = move_files(paths, which, &kid)?;
+    let via_prev = if which == Which::Current && recovered == Recovered::Finished {
+        // The swap that grant began is done: the file it opened is current,
+        // the one it replaced `.prev`, kept as the swap keeps it.
+        false
+    } else {
+        move_files(paths, which, &kid)?
+    };
     let device_id = pending.device_id.clone();
     // Done: every E of this unlock goes.
     unlocking.clear();
@@ -516,10 +562,10 @@ pub fn finish(
 }
 
 /// The file states after `which` opened under `kid` (module docs). Gives
-/// whether the keys came from a `.prev` custody doesn't record
-/// (`via_prev`). Each step is a rename (or a removal) with its directory
-/// synced; a step that fails leaves the unlock in flight, and the next
-/// grant finds the file where it is then.
+/// whether the keys came from a `.prev` custody doesn't record beside the
+/// current file (`via_prev`). Each step is a rename (or a removal) with its
+/// directory synced, or the swap; a step that fails leaves the unlock in
+/// flight, and the next grant finds the file where it is then.
 fn move_files(paths: &CredPaths, which: Which, kid: &str) -> Result<bool> {
     let (current, next, prev) = (
         &paths.device_keys_sealed,
@@ -547,31 +593,199 @@ fn move_files(paths: &CredPaths, which: Which, kid: &str) -> Result<bool> {
             Ok(false)
         }
         Which::Prev => {
-            let recorded = custody::names_kid(paths, None, kid);
-            let has_current = current.symlink_metadata().is_ok();
-            // Keys from a .prev custody doesn't record, with a newer file
-            // beside it: no rotation until an unlock opens the current file
-            // (a newer file may hold keys this one lacks). A lone .prev has
-            // nothing newer (today's rule: it is simply current again).
-            let via_prev = !recorded && (has_current || next.symlink_metadata().is_ok());
-            if !has_current {
+            if current.symlink_metadata().is_err() {
+                // Current again, as today's unlock makes it.
                 custody::move_file(prev, current)?;
-                return Ok(via_prev);
+                return Ok(false);
             }
-            if !recorded {
-                return Ok(via_prev);
+            if !custody::records_kid(paths, kid) {
+                // Beside a current file that may hold keys it lacks.
+                return Ok(true);
             }
             // A custodian released the key of a .prev custody records: it
             // becomes current, the current file .prev (plan-fixes row 10,
-            // I5). The current file's bytes are held while .prev moves over
-            // it, then written as .prev (a crash between the two loses only
-            // that older file: the opened one is current).
-            let replaced = SealedDeviceKeys::load_from(current)?;
-            custody::move_file(prev, current)?;
-            if let Some(replaced) = replaced {
-                replaced.save_to(prev)?;
-            }
+            // I5), the two names exchanged.
+            swap_files(paths)?;
             Ok(false)
         }
     }
+}
+
+/// How the current file and `.prev` were exchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Swapped {
+    /// In one atomic call.
+    Exchanged,
+    /// Through `device_keys.sealed.swap` (no atomic exchange here).
+    ThroughSwap,
+}
+
+/// Exchanges `device_keys.sealed` and `device_keys.sealed.prev` (module
+/// docs, "The swap"): atomically where the filesystem can, else through
+/// `.swap` in three steps that [`recover_swap`] finishes or undoes; the
+/// directory synced after.
+pub(crate) fn swap_files(paths: &CredPaths) -> Result<Swapped> {
+    let (current, prev, swap) = (
+        &paths.device_keys_sealed,
+        &paths.device_keys_prev,
+        &paths.device_keys_swap,
+    );
+    match exchange(prev, current) {
+        Ok(()) => {
+            sync_dir(current)?;
+            return Ok(Swapped::Exchanged);
+        }
+        Err(error) if !unsupported(&error) => return Err(error.into()),
+        Err(_) => {}
+    }
+    // 1. The current file's exact bytes at .swap (written, synced).
+    crate::memory::crypto::write_private(swap, &std::fs::read(current)?)?;
+    swap_step("swap_after_copy")?;
+    // 2. .prev over the current file (the opened file is current now; the
+    //    replaced one lives at .swap).
+    custody::move_file(prev, current)?;
+    swap_step("swap_after_move")?;
+    // 3. .swap to .prev.
+    custody::move_file(swap, prev)?;
+    Ok(Swapped::ThroughSwap)
+}
+
+/// What [`recover_swap`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovered {
+    /// No swap was cut short.
+    Nothing,
+    /// One past its second step, finished: the opened file is current, the
+    /// replaced one `.prev`.
+    Finished,
+    /// One before its second step, undone: the files are as they were.
+    Undone,
+}
+
+/// A swap through `.swap` a crash or a failure cut short, finished or
+/// undone (module docs, "The swap"): a `.swap` with no `.prev` is the
+/// replaced current file, past the swap's second step, and becomes `.prev`;
+/// one beside a `.prev` is a copy of the current file, which never moved,
+/// and goes.
+pub fn recover_swap(paths: &CredPaths) -> Result<Recovered> {
+    let (prev, swap) = (&paths.device_keys_prev, &paths.device_keys_swap);
+    if swap.symlink_metadata().is_err() {
+        return Ok(Recovered::Nothing);
+    }
+    if prev.symlink_metadata().is_err() {
+        custody::move_file(swap, prev)?;
+        Ok(Recovered::Finished)
+    } else {
+        custody::remove_synced(swap)?;
+        Ok(Recovered::Undone)
+    }
+}
+
+fn sync_dir(path: &std::path::Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The filesystem (or the kernel) can't exchange two names atomically.
+fn unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+    ) || error.kind() == std::io::ErrorKind::Unsupported
+        || error.raw_os_error() == Some(libc::EOPNOTSUPP)
+}
+
+/// Exchanges the names `a` and `b` in one call, where the platform can.
+fn exchange(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_EXCHANGE.with(std::cell::Cell::get) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    exchange_names(a, b)
+}
+
+#[cfg(target_os = "linux")]
+fn exchange_names(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: two NUL-terminated paths that live through the call.
+    let done = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exchange_names(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: two NUL-terminated paths that live through the call.
+    let done = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange_names(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SWAP_STOP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: this thread's swaps take the three-name path, as on a
+/// filesystem without an atomic exchange, until the guard is dropped.
+#[cfg(test)]
+pub(crate) fn without_exchange() -> TestHook {
+    NO_EXCHANGE.with(|off| off.set(true));
+    TestHook
+}
+
+/// Test hook: this thread's next three-name swap stops after `point`
+/// (`swap_after_copy`, `swap_after_move`), as a process death would.
+#[cfg(test)]
+pub(crate) fn stop_swap_at(point: &'static str) -> TestHook {
+    assert!(matches!(point, "swap_after_copy" | "swap_after_move"));
+    SWAP_STOP.with(|stop| stop.set(Some(point)));
+    TestHook
+}
+
+#[cfg(test)]
+pub(crate) struct TestHook;
+
+#[cfg(test)]
+impl Drop for TestHook {
+    fn drop(&mut self) {
+        NO_EXCHANGE.with(|off| off.set(false));
+        SWAP_STOP.with(|stop| stop.set(None));
+    }
+}
+
+fn swap_step(point: &'static str) -> Result<()> {
+    #[cfg(test)]
+    if SWAP_STOP.with(std::cell::Cell::get) == Some(point) {
+        anyhow::bail!("crashed at {point}");
+    }
+    let _ = point;
+    Ok(())
 }

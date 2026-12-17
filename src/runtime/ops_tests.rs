@@ -1426,6 +1426,7 @@ fn a_reply_without_an_operation_is_dropped() {
             revoked: true,
             code: None,
             held: None,
+            unlock_id: None,
         });
         // Handled in order: once the hello after them is answered, they were.
         let mut peer = peer;
@@ -1647,6 +1648,7 @@ fn cred_unlock_behind_the_custody_gate_ends_at_the_owners_denial() {
             revoked: true,
             code: Some("owner_denied".into()),
             held: None,
+            unlock_id: None,
         });
         let error = op.done().await.unwrap_err();
         assert!(

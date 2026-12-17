@@ -622,6 +622,17 @@ impl CredAgent {
             #[cfg(test)]
             trust_loads: 0,
         };
+        // An unlock's swap of the current file and .prev that a crash cut
+        // short is finished or undone first (custody_grant.rs): no file is
+        // lost, and nothing reads the key files before it.
+        match custody_grant::recover_swap(&agent.paths) {
+            Ok(custody_grant::Recovered::Nothing) => {}
+            Ok(recovered) => eprintln!(
+                "cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: {}",
+                if recovered == custody_grant::Recovered::Finished { "finished" } else { "undone" }
+            ),
+            Err(error) => eprintln!("cred agent: an unlock's swap couldn't be recovered: {error:#}"),
+        }
         // A custody completion decided before a crash is finished first: its
         // plain file, if any, goes with it (custody.rs).
         match custody::roll_forward(&agent.paths) {
@@ -884,6 +895,8 @@ impl CredAgent {
                     &request,
                     &grant,
                 )?;
+                // A single-use key of the v1 flow has nothing left to open.
+                self.pending_unlock = None;
                 self.unlocked = Some(Unlocked {
                     keys: opened.keys,
                     accounts: opened.accounts,
@@ -1416,6 +1429,8 @@ impl CredAgent {
                 remove_plain_keys(&self.paths)?;
             }
         }
+        // Unlock custody's single-use keys have nothing left to open.
+        self.custody_unlock.clear();
         self.unlocked = Some(Unlocked {
             keys,
             accounts,

@@ -272,19 +272,20 @@ pub(crate) async fn unlock_via_link<L: AstationLink>(
                                 signer: None,
                             });
                         }
-                        let what = match code.as_deref() {
-                            Some(code) if custody_grant::refuses_the_grant(code) => {
-                                format!("A grant naming {} was refused ({code})", statement.signer)
-                            }
-                            _ => format!("A grant naming {} couldn't be taken", statement.signer),
-                        };
-                        link.print(
-                            PrintLevel::Warn,
-                            &format!(
-                                "⚠️  {what}: {}. Still waiting…",
-                                shown(&format!("{error:#}"))
+                        let error = shown(&format!("{error:#}"));
+                        let text = match code.as_deref() {
+                            Some(code) if custody_grant::refuses_the_grant(code) => format!(
+                                "⚠️  A grant naming {} was refused ({code}): {error}. Still waiting…",
+                                statement.signer
                             ),
-                        );
+                            // This host's fault: Astation sends its grant
+                            // once, so only a new unlock can use it again.
+                            _ => format!(
+                                "⚠️  A grant naming {} couldn't be taken: {error}. Astation sends a grant once: run `atem cred unlock` again once this is fixed. Still waiting…",
+                                statement.signer
+                            ),
+                        };
+                        link.print(PrintLevel::Warn, &text);
                     }
                 }
             }
@@ -293,6 +294,7 @@ pub(crate) async fn unlock_via_link<L: AstationLink>(
                 revoked: flag,
                 code,
                 held,
+                unlock_id: named,
             } => {
                 // Today's recording first, whatever the code.
                 if denial_revokes(&reason, flag) && !revoked {
@@ -313,19 +315,36 @@ pub(crate) async fn unlock_via_link<L: AstationLink>(
                         );
                     }
                 }
-                // It answers the oldest request still waiting on the link.
-                let Some(answered) = sent.iter_mut().find(|s| !s.done) else {
+                // The request it answers: the one it names, when Astation
+                // echoes `unlock_id` (asked of Astation, row 10's review
+                // M4), so a late denial of an earlier run's request answers
+                // nothing here; else the oldest still waiting on the link
+                // (R53: one waits at a time).
+                let named = named.as_ref().and_then(serde_json::Value::as_str);
+                let answered = match named {
+                    Some(id) => sent.iter_mut().find(|s| !s.done && s.unlock_id == id),
+                    None => sent.iter_mut().find(|s| !s.done),
+                };
+                let Some(answered) = answered else {
                     continue;
                 };
                 answered.done = true;
                 let unlock_id = answered.unlock_id.clone();
                 denial = shown(&reason);
-                let Some(code) = code.as_deref().and_then(DeniedCode::of_str) else {
+                let known = code
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(DeniedCode::of_str);
+                let Some(code) = known else {
+                    let code = code.map_or_else(
+                        || "none".to_string(),
+                        |c| c.as_str().map_or_else(|| c.to_string(), str::to_string),
+                    );
                     link.print(
                         PrintLevel::Warn,
                         &format!(
                             "⚠️  {who} denied the unlock without a code this host knows ({}): {denial}",
-                            shown(code.as_deref().unwrap_or("none"))
+                            shown(&code)
                         ),
                     );
                     continue;
@@ -353,7 +372,21 @@ pub(crate) async fn unlock_via_link<L: AstationLink>(
                 );
                 let kids: Vec<&str> = file_kids.iter().map(String::as_str).collect();
                 if let Some(kid) = held.and_then(|held| run.retry_kid(&held, &kids)) {
-                    let (retry, _, kids) = ask(agent, paths, Some(&kid), wait).await?;
+                    // A retry the agent can't begin (a file changed since,
+                    // say) is shown; the first request goes on waiting.
+                    let (retry, _, kids) = match ask(agent, paths, Some(&kid), wait).await {
+                        Ok(asked) => asked,
+                        Err(error) => {
+                            link.print(
+                                PrintLevel::Warn,
+                                &format!(
+                                    "⚠️  Couldn't ask again for storage key {kid}: {}",
+                                    shown(&format!("{error:#}"))
+                                ),
+                            );
+                            continue;
+                        }
+                    };
                     file_kids = kids;
                     run.retry(&retry.unlock_id, &kid);
                     link.print(
@@ -389,10 +422,16 @@ pub(crate) async fn unlock_via_link<L: AstationLink>(
                     )
                 })
                 .collect();
-            let why = if recorded.is_empty() {
-                format!("no custodian released the key within {} s", wait.as_secs())
-            } else {
-                format!("no custodian released the key: {}", recorded.join("; "))
+            let why = match (run.ended(), recorded.is_empty()) {
+                (_, false) => format!("no custodian released the key: {}", recorded.join("; ")),
+                (Some(_), true) => {
+                    format!("no custodian released the key within {} s", wait.as_secs())
+                }
+                // The link answered every request, with no code this host
+                // knows.
+                (None, true) => {
+                    format!("{who} denied the unlock without a code this host knows: {denial}")
+                }
             };
             bail!("The keys stay locked: {why}{revoked_note}")
         }

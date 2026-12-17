@@ -509,8 +509,9 @@ impl CustodianAnswer {
             CustodianAnswer::Denied { code, reason, held } => AstationMessage::UnlockDenied {
                 reason,
                 revoked: false,
-                code: Some(code),
+                code: Some(code.into()),
                 held,
+                unlock_id: None,
             },
         }
     }

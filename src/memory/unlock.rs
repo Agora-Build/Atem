@@ -974,6 +974,7 @@ mod tests {
                             revoked: self.deny_revoked,
                             code: None,
                             held: None,
+                            unlock_id: None,
                         },
                         None => {
                             let request = SignedWire {
