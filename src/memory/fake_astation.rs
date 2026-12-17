@@ -54,6 +54,19 @@ pub(crate) fn pin_for_account(
     home: bool,
     account: &str,
 ) {
+    pin_device(paths, astation_id, astation, keys, home, account, DEVICE_ID);
+}
+
+/// [`pin_for_account`] for another device id (this host's `atem_id`).
+pub(crate) fn pin_device(
+    paths: &CredPaths,
+    astation_id: &str,
+    astation: &FakeAstation,
+    keys: &DeviceKeys,
+    home: bool,
+    account: &str,
+    device_id: &str,
+) {
     let pinned = AstationKeys {
         sign_pub: astation.sign_pub(),
         enc_pub: astation.enc_pub(),
@@ -64,7 +77,7 @@ pub(crate) fn pin_for_account(
     let mut trust = TrustStore::load_from(&paths.trust).unwrap();
     trust.set_pending(
         astation_id,
-        DEVICE_ID,
+        device_id,
         keys,
         &pinned,
         "AAAA-BBBB-CCCC",
@@ -73,7 +86,7 @@ pub(crate) fn pin_for_account(
     let certificate = DeviceVerified {
         account: account.into(),
         sign_gen: 1,
-        device_id: DEVICE_ID.into(),
+        device_id: device_id.into(),
         device_pub: keys.device_pub(),
         device_sign_pub: keys.device_sign_pub(),
         unlock_auth_pub: keys.unlock_auth_pub(),
