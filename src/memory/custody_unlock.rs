@@ -234,7 +234,7 @@ impl Drop for RunGuard<'_> {
 /// What woke the wait.
 enum Wake<L> {
     Link(Option<L>),
-    Message(Option<AstationMessage>),
+    Message(Option<Box<AstationMessage>>),
     Changed,
     Tick,
 }
@@ -306,7 +306,7 @@ pub(crate) async fn unlock<L: AstationLink>(
             let (has_waiting, has_up) = (waiting.is_some(), up.is_some());
             tokio::select! {
                 l = async { waiting.expect("checked").await }, if has_waiting => Wake::Link(l),
-                m = async { up.expect("checked").recv().await }, if has_up => Wake::Message(m),
+                m = async { up.expect("checked").recv().await }, if has_up => Wake::Message(m.map(Box::new)),
                 _ = version.changed() => Wake::Changed,
                 _ = tokio::time::sleep(POLL) => Wake::Tick,
             }
@@ -338,7 +338,7 @@ pub(crate) async fn unlock<L: AstationLink>(
             }
             Wake::Message(Some(message)) => {
                 let held = on_link_message(
-                    message,
+                    *message,
                     unlocks,
                     agent,
                     paths,

@@ -1065,11 +1065,6 @@ impl HostPush {
         self.unhinted_alerts
     }
 
-    /// Whether `unlock_id` has hints tracked (tests).
-    #[cfg(test)]
-    pub fn tracks_unlock(&self, unlock_id: &str) -> bool {
-        self.unlocks.contains_key(unlock_id)
-    }
 
     // ── Internal ──
 
