@@ -296,6 +296,9 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
 /// locked agent refuses a rotation with the locked code, and answers
 /// `custody_status` (an unverified profile: no list to read).
 #[test]
+// Custody is served by a debug build's agent only until the cutover
+// (`custody::served()`); a release agent answers `custody_off`.
+#[cfg_attr(not(debug_assertions), ignore)]
 fn the_real_agent_serves_custody_and_refuses_it_while_locked() {
     use std::io::BufRead;
     let dir = tempfile::Builder::new()
@@ -358,6 +361,9 @@ fn private(path: &std::path::Path, text: &str) {
 /// `custody_begin`, `custody_status`, `custody_answer` and
 /// `custody_complete` as the JSON lines the runtime will read.
 #[test]
+// Custody is served by a debug build's agent only until the cutover
+// (`custody::served()`); a release agent answers `custody_off`.
+#[cfg_attr(not(debug_assertions), ignore)]
 fn the_real_agent_begins_a_custody_rotation_over_its_socket() {
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
