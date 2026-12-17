@@ -67,22 +67,35 @@ fn client() -> CustodyPuts {
 #[test]
 fn puts_wait_for_the_stations_heads_on_each_link_generation() {
     let log = log();
+    // The agent's sealing is idempotent (R32): one copy's bytes throughout.
+    let epoch1 = copy(&log, MAC, 1);
     let mut c = CustodyPuts::default();
-    c.put(&copy(&log, MAC, 1)).unwrap();
+    c.put(&epoch1).unwrap();
     assert!(c.outgoing().is_empty(), "no link");
     c.on_heads();
     assert!(c.outgoing().is_empty(), "no link: a heads counts nothing");
     c.on_link(Some(&link(1, 1)));
+    // A copy handed in with no link lapses as the link begins: the driver
+    // seals only for a ready link.
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
+    c.put(&epoch1).unwrap();
     assert!(c.outgoing().is_empty(), "no heads yet");
     c.on_heads();
     let first = c.outgoing();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].object().unwrap(), copy_of(&first[0]));
-    // A new generation: the live put retired (its answer drained), the
-    // copy put again, with a fresh id, once its own `heads` came.
+    // A new generation: the live put retired (its answer drained) and its
+    // slot lapsed: the driver seals it again (`custody_seal_for`, plan
+    // fix R32) and hands it in, put with a fresh id once the new
+    // generation's own `heads` came.
     c.on_link(Some(&link(2, 1)));
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
+    assert!(c.take_lapsed().is_empty(), "taken once");
+    assert!(!c.may_put(&slot(MAC)), "the new generation's heads first");
+    c.put(&epoch1).unwrap();
     assert!(c.outgoing().is_empty(), "the new generation's heads first");
     c.on_heads();
+    assert!(c.holds(&slot(MAC)));
     let second = c.outgoing();
     assert_eq!(second.len(), 1);
     assert_ne!(second[0].request_id, first[0].request_id);
@@ -91,20 +104,32 @@ fn puts_wait_for_the_stations_heads_on_each_link_generation() {
         c.on_result(&answer(&first[0], Outcome::Stored)),
         Answered::Drained
     );
-    // The identity moved on the live socket: retired, nothing more there.
+    // The identity moved on the live socket: retired, lapsed, nothing more
+    // there.
     c.on_identity_moved();
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
     c.on_heads();
+    assert!(!c.may_put(&slot(MAC)), "nothing on a moved socket");
+    c.put(&epoch1).unwrap();
     assert!(c.outgoing().is_empty(), "nothing on a moved socket");
     c.on_link(Some(&link(3, 1)));
+    assert_eq!(c.take_lapsed(), [slot(MAC)], "the unsent copy lapses too");
     c.on_heads();
+    c.put(&epoch1).unwrap();
     assert!(c.outgoing().is_empty(), "the same socket: still moved");
     c.on_link(Some(&link(4, 2)));
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
+    c.put(&epoch1).unwrap();
     assert!(c.outgoing().is_empty(), "a new socket waits for its heads");
     c.on_heads();
+    assert!(c.ready());
     assert_eq!(c.outgoing().len(), 1);
-    // The link down: every put retired, none until the next link's heads.
+    // The link down: every put retired and lapsed, none until the next
+    // link's heads.
     c.on_link(None);
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
     c.on_heads();
+    assert!(!c.ready());
     assert!(c.outgoing().is_empty());
     assert_eq!(c.dump()["live"], serde_json::json!([]));
 }
@@ -189,9 +214,10 @@ fn answers_match_their_put_by_request_id() {
 }
 
 /// A put unanswered for 35 s is retired (its late answer drained) and its
-/// copy goes again, with a fresh id, at the link's next `heads`: a Station
-/// that answers nothing (a link that proved no route, plan ruling O20)
-/// gets at most one put per `heads`.
+/// slot lapses: the driver seals it again and hands it in, and it goes,
+/// with a fresh id, at the link's next `heads`: a Station that answers
+/// nothing (a link that proved no route, plan ruling O20) gets at most one
+/// put per `heads`.
 #[test]
 fn an_unanswered_put_is_retired_after_35_s_and_goes_again_at_the_next_heads() {
     let log = log();
@@ -200,10 +226,22 @@ fn an_unanswered_put_is_retired_after_35_s_and_goes_again_at_the_next_heads() {
     let first = c.outgoing().remove(0);
     c.tick(1_000 + 34_999);
     assert!(c.outgoing().is_empty(), "still live");
+    assert!(c.take_lapsed().is_empty());
+    assert!(c.holds(&slot(MAC)));
     c.tick(1_000 + 35_000);
-    assert!(c.outgoing().is_empty(), "retired: waits for the next heads");
+    assert!(c.outgoing().is_empty(), "retired: nothing goes by itself");
     assert_eq!(c.dump()["timeouts"], 1);
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
+    assert!(!c.holds(&slot(MAC)));
+    assert!(!c.may_put(&slot(MAC)), "waits for the next heads");
+    assert!(c.ready(), "the link itself still may");
+    c.put(&copy(&log, MAC, 1)).unwrap();
+    assert!(
+        c.outgoing().is_empty(),
+        "handed in again: waits for the heads"
+    );
     c.on_heads();
+    assert!(c.holds(&slot(MAC)));
     let again = c.outgoing();
     assert_eq!(again.len(), 1);
     assert_ne!(again[0].request_id, first.request_id);
@@ -233,13 +271,20 @@ fn a_suspension_retires_every_put() {
         c.on_result(&answer(&put, Outcome::Stored)),
         Answered::Drained
     );
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
+    c.put(&copy(&log, MAC, 1)).unwrap();
     assert!(c.outgoing().is_empty());
     c.on_heads();
     assert_eq!(c.outgoing().len(), 1, "the local link's next heads");
     c.on_suspended(true);
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
     c.on_heads();
+    assert!(!c.ready(), "nothing more on that socket");
+    c.put(&copy(&log, MAC, 1)).unwrap();
     assert!(c.outgoing().is_empty(), "nothing more on that socket");
     c.on_link(Some(&link(2, 2)));
+    assert_eq!(c.take_lapsed(), [slot(MAC)], "the unsent copy lapses");
+    c.put(&copy(&log, MAC, 1)).unwrap();
     c.on_heads();
     assert_eq!(c.outgoing().len(), 1, "a new socket");
 }
@@ -272,6 +317,7 @@ fn a_dropped_slot_and_an_abandoned_rotation_drain_their_answers() {
     let puts = c.outgoing();
     assert_eq!(puts.len(), 2);
     c.drop_slot(&slot(PAD));
+    assert!(!c.holds(&slot(PAD)));
     let pad = puts
         .iter()
         .find(|p| copy_of(p).body().custodian.device_id == PAD)
@@ -291,6 +337,7 @@ fn a_dropped_slot_and_an_abandoned_rotation_drain_their_answers() {
     );
     c.on_heads();
     assert!(c.outgoing().is_empty());
+    assert!(c.take_lapsed().is_empty(), "nothing to seal again");
     assert_eq!(c.dump()["wanted"], 0);
 }
 
@@ -306,6 +353,7 @@ fn a_copy_handed_in_again_after_a_retirement_waits_for_the_next_heads() {
     c.put(&epoch1).unwrap();
     assert_eq!(c.outgoing().len(), 1);
     c.tick(1_000 + 35_000);
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
     c.put(&epoch1).unwrap();
     assert!(c.outgoing().is_empty(), "the same copy again: still waits");
     c.put(&copy(&log, MAC, 2)).unwrap();
@@ -347,8 +395,35 @@ fn live_puts_are_capped_per_link_generation() {
         Answered::Put { .. }
     ));
     assert_eq!(c.outgoing().len(), 1);
-    // A new link generation: retired, the cap again from its heads.
+    // A new link generation: retired and lapsed (live and waiting alike),
+    // handed in again, the cap again from its heads.
     c.on_link(Some(&link(2, 1)));
+    assert_eq!(c.take_lapsed().len(), devices.len() - 1);
+    for device in &devices[1..] {
+        c.put(&copy(&log, device, 1)).unwrap();
+    }
     c.on_heads();
     assert_eq!(c.outgoing().len(), MAX_LIVE_CUSTODY_PUTS);
+}
+
+/// The plan's fix R32: the client never puts a copy twice by itself. A
+/// copy goes once; a put the link didn't take goes again at the next
+/// `outgoing` (it was never sent); anything retired unanswered lapses to
+/// the driver, which seals it again first.
+#[test]
+fn a_copy_is_put_once_and_a_retired_one_lapses_to_the_driver() {
+    let log = log();
+    let mut c = client();
+    c.put(&copy(&log, MAC, 1)).unwrap();
+    assert!(c.holds(&slot(MAC)));
+    assert!(!c.may_put(&slot(MAC)), "a copy is held already");
+    let first = c.outgoing();
+    assert_eq!(first.len(), 1);
+    assert_eq!(c.dump()["wanted"], 0, "sent: no longer wanted");
+    assert!(!c.may_put(&slot(MAC)), "live");
+    assert!(c.may_put(&slot(PAD)));
+    c.tick(1_000 + 35_000);
+    c.on_heads();
+    assert!(c.outgoing().is_empty(), "never put again by itself");
+    assert_eq!(c.take_lapsed(), [slot(MAC)]);
 }

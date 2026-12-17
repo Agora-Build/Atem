@@ -24,19 +24,28 @@
 //!   wanted); one of a retired put is drained, one the host never sent is
 //!   unsolicited. Neither moves anything.
 //! - **Retirement**: a put unanswered for 35 s (the Station calls' window,
-//!   `sync::SYNC_TIMEOUT_MS`), whose copy goes again, with a fresh id, at
-//!   the link's next `heads` (a copy handed in again meanwhile waits too:
-//!   at most one put per slot per `heads` on a link that answers nothing);
-//!   every put at a new link generation (the
-//!   client starts afresh: its copies go again once that generation's
-//!   `heads` came), at an identity change on the live link (nothing more on
-//!   that socket, host-work-v1 §11.4 "An identity change") and at the
-//!   Station's suspension of this host's service (the delegated host-work
-//!   design III.5: on a relay or routed link nothing more on that socket;
-//!   on Astation's local link, which stays, again at its next `heads`).
-//!   The driver's own: a slot dropped (its custodian left) or a rotation
+//!   `sync::SYNC_TIMEOUT_MS`), after which its slot's next copy waits for
+//!   the link's next `heads` (at most one put per slot per `heads` on a
+//!   link that answers nothing); every put at a new link generation (the
+//!   client starts afresh: copies go once that generation's `heads` came),
+//!   at an identity change on the live link (nothing more on that socket,
+//!   host-work-v1 §11.4 "An identity change") and at the Station's
+//!   suspension of this host's service (the delegated host-work design
+//!   III.5: on a relay or routed link nothing more on that socket; on
+//!   Astation's local link, which stays, again at its next `heads`). The
+//!   driver's own: a slot dropped (its custodian left) or a rotation
 //!   abandoned retires their puts too, so a late answer can't raise a false
 //!   alarm (row 2's review, I1).
+//! - **A copy goes once** (the custody plan's fix to row 9, from row 8's
+//!   review R32): the client never puts a copy again by itself. A put
+//!   retired unanswered, and a copy handed in and not sent when its link
+//!   generation, socket or association ends, **lapses**: its slot is handed
+//!   back to the driver ([`CustodyPuts::take_lapsed`]), which takes the
+//!   copy's bytes from the cred agent again (`custody_seal_for`) before it
+//!   hands it in, so the agent's own reading of the list gates every put
+//!   and retry (a custodian that left gets none). Only a put the link
+//!   didn't take ([`CustodyPuts::unsent`]) goes again as it is: it was never
+//!   sent.
 use crate::runtime::delegated::station::StationLink;
 use crate::runtime::delegated::sync::{RETIRED_KEPT, SYNC_TIMEOUT_MS};
 use atem_client::control::{CustodyPut, CustodyPutResult, RelayError};
@@ -70,18 +79,19 @@ pub enum Answered {
     Unsolicited,
 }
 
-/// A copy to put, and whether it waits for the link's next `heads` (its
-/// put went unanswered for 35 s).
+/// A copy handed in and not sent yet, and whether it waits for the link's
+/// next `heads` (its slot's put went unanswered for 35 s).
 #[derive(Debug, Clone)]
 struct Wanted {
     object: CustodyObject,
     waits: bool,
 }
 
-/// A live put and when it went.
+/// A live put (its copy, as handed in) and when it went.
 #[derive(Debug, Clone)]
 struct Live {
     put: CustodyPut,
+    object: CustodyObject,
     sent_at: u64,
 }
 
@@ -100,8 +110,15 @@ pub struct CustodyPuts {
     /// relay or routed one: as `moved`.
     suspended: bool,
     now: u64,
+    /// Copies handed in, not sent yet.
     wanted: BTreeMap<Slot, Wanted>,
     live: BTreeMap<Slot, Live>,
+    /// Slots whose put went unanswered for 35 s: their next copy waits for
+    /// the link's next `heads`.
+    after_heads: std::collections::BTreeSet<Slot>,
+    /// Slots whose copy lapsed (retired unanswered, or dropped unsent), for
+    /// the driver to seal again ([`CustodyPuts::take_lapsed`]).
+    lapsed: std::collections::BTreeSet<Slot>,
     retired: VecDeque<String>,
     sent: u64,
     answered: u64,
@@ -145,9 +162,35 @@ impl CustodyPuts {
             return;
         }
         self.associated = true;
+        self.after_heads.clear();
         for wanted in self.wanted.values_mut() {
             wanted.waits = false;
         }
+    }
+
+    /// Whether copies may go now: a link whose `heads` came on its
+    /// generation, on a socket where this host's identity didn't move and
+    /// the Station didn't suspend its service. The driver seals only then.
+    pub fn ready(&self) -> bool {
+        self.link.is_some() && !self.moved && !self.suspended && self.associated
+    }
+
+    /// Whether a copy for `slot` handed in now would go at once: the link
+    /// [`ready`](CustodyPuts::ready), nothing held for the slot (handed in
+    /// or live), and no unanswered put of the slot since the last `heads`.
+    pub fn may_put(&self, slot: &Slot) -> bool {
+        self.ready() && !self.holds(slot) && !self.after_heads.contains(slot)
+    }
+
+    /// Whether a copy for `slot` is held: handed in, or live.
+    pub fn holds(&self, slot: &Slot) -> bool {
+        self.wanted.contains_key(slot) || self.live.contains_key(slot)
+    }
+
+    /// The slots whose copy lapsed since the last call (the module docs),
+    /// each once, for the driver to seal again.
+    pub fn take_lapsed(&mut self) -> Vec<Slot> {
+        std::mem::take(&mut self.lapsed).into_iter().collect()
     }
 
     /// The host's identity changed on the live link: every live put
@@ -180,17 +223,19 @@ impl CustodyPuts {
         for slot in late {
             self.timeouts += 1;
             self.retire_slot(&slot);
+            self.lapse(&slot);
+            self.after_heads.insert(slot.clone());
             if let Some(wanted) = self.wanted.get_mut(&slot) {
                 wanted.waits = true;
             }
         }
     }
 
-    /// `object` is to be put in its slot (replacing a copy queued for it
-    /// and not put yet; one live there keeps its put, and this one goes
-    /// after its answer; one waiting for the next `heads` after a
-    /// retirement keeps waiting, so a slot whose put went unanswered gets
-    /// at most one put per `heads`): its slot. A copy whose put the shared
+    /// `object` is to be put in its slot (replacing a copy handed in for
+    /// it and not put yet; one live there keeps its put, and this one goes
+    /// after its answer; a slot whose put went unanswered since the last
+    /// `heads` waits for the next one, so it gets at most one put per
+    /// `heads`): its slot, no longer lapsed. A copy whose put the shared
     /// builder refuses is refused here, never queued.
     pub fn put(&mut self, object: &CustodyObject) -> Result<Slot, RelayError> {
         CustodyPut::new(
@@ -199,7 +244,8 @@ impl CustodyPuts {
         )
         .to_text()?;
         let slot = slot_of(object);
-        let waits = self.wanted.get(&slot).is_some_and(|w| w.waits);
+        let waits = self.after_heads.contains(&slot);
+        self.lapsed.remove(&slot);
         self.wanted.insert(
             slot.clone(),
             Wanted {
@@ -210,14 +256,14 @@ impl CustodyPuts {
         Ok(slot)
     }
 
-    /// The puts to send now, live from now: each wanted copy whose slot
+    /// The puts to send now, live from now: each copy handed in whose slot
     /// has no put live and that waits for no `heads`, once the Station
     /// associated the link (none with no link, before its `heads`, on a
     /// socket whose identity moved or that the Station suspended this
     /// host's service on), at most [`MAX_LIVE_CUSTODY_PUTS`] live, in slot
-    /// order.
+    /// order. A copy sent is no longer wanted: it goes once.
     pub fn outgoing(&mut self) -> Vec<CustodyPut> {
-        if self.link.is_none() || self.moved || self.suspended || !self.associated {
+        if !self.ready() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -235,10 +281,12 @@ impl CustodyPuts {
             out.push((slot.clone(), put));
         }
         for (slot, put) in &out {
+            let wanted = self.wanted.remove(slot).expect("wanted above");
             self.live.insert(
                 slot.clone(),
                 Live {
                     put: put.clone(),
+                    object: wanted.object,
                     sent_at: self.now,
                 },
             );
@@ -247,11 +295,24 @@ impl CustodyPuts {
         out.into_iter().map(|(_, put)| put).collect()
     }
 
-    /// The put `request_id` wasn't handed to the link: no longer live (its
-    /// copy goes again at the next [`CustodyPuts::outgoing`]), its id never
-    /// one an answer may carry.
+    /// The put `request_id` wasn't handed to the link: no longer live, its
+    /// copy wanted again as it was (it was never sent: it goes at the next
+    /// [`CustodyPuts::outgoing`], unless a newer copy was handed in
+    /// meanwhile), its id never one an answer may carry.
     pub fn unsent(&mut self, request_id: &str) {
-        self.live.retain(|_, l| l.put.request_id != request_id);
+        let Some(slot) = self
+            .live
+            .iter()
+            .find(|(_, l)| l.put.request_id == request_id)
+            .map(|(slot, _)| slot.clone())
+        else {
+            return;
+        };
+        let live = self.live.remove(&slot).expect("live above");
+        self.wanted.entry(slot).or_insert(Wanted {
+            object: live.object,
+            waits: false,
+        });
     }
 
     /// `custody_put_result` (the module docs).
@@ -269,15 +330,9 @@ impl CustodyPuts {
             self.unsolicited += 1;
             return Answered::Unsolicited;
         };
+        // The copy it put is settled; a newer one handed in for the slot
+        // meanwhile goes next.
         let live = self.retire_slot(&slot).expect("live");
-        // The copy it put is settled; a newer one for the slot goes next.
-        if self
-            .wanted
-            .get(&slot)
-            .is_some_and(|w| w.object.to_bytes() == live.put.object_bytes())
-        {
-            self.wanted.remove(&slot);
-        }
         self.answered += 1;
         Answered::Put {
             slot,
@@ -286,20 +341,29 @@ impl CustodyPuts {
         }
     }
 
-    /// The driver's (row 9): nothing more for `slot` (its custodian left);
-    /// its live put retired.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The driver's: nothing more for `slot` (its custodian left); its
+    /// live put retired, nothing of it lapses.
     pub fn drop_slot(&mut self, slot: &Slot) {
         self.wanted.remove(slot);
         self.retire_slot(slot);
+        self.lapsed.remove(slot);
     }
 
-    /// The driver's (row 9): a rotation abandoned: every copy dropped,
-    /// every live put retired (a late answer drains, row 2's review I1).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The driver's: a rotation abandoned (or ended): every copy dropped,
+    /// every live put retired (a late answer drains, row 2's review I1),
+    /// nothing lapses.
     pub fn abandon(&mut self) {
         self.wanted.clear();
-        self.retire_all();
+        let slots: Vec<Slot> = self.live.keys().cloned().collect();
+        for slot in slots {
+            self.retire_slot(&slot);
+        }
+        self.lapsed.clear();
+    }
+
+    /// `slot`'s copy lapsed: the driver seals it again.
+    fn lapse(&mut self, slot: &Slot) {
+        self.lapsed.insert(slot.clone());
     }
 
     fn retire_slot(&mut self, slot: &Slot) -> Option<Live> {
@@ -311,12 +375,18 @@ impl CustodyPuts {
         Some(live)
     }
 
-    /// Every live put retired, and the Station's association with it: the
-    /// copies go again after the next `heads`.
+    /// Every live put retired and every copy not sent dropped, each slot
+    /// lapsed (the driver seals it again), and the Station's association
+    /// with the link ended: copies go after the next `heads`.
     fn retire_all(&mut self) {
         let slots: Vec<Slot> = self.live.keys().cloned().collect();
         for slot in slots {
             self.retire_slot(&slot);
+            self.lapse(&slot);
+        }
+        let unsent: Vec<Slot> = std::mem::take(&mut self.wanted).into_keys().collect();
+        for slot in unsent {
+            self.lapse(&slot);
         }
         self.associated = false;
     }
@@ -328,6 +398,7 @@ impl CustodyPuts {
         json!({
             "live": self.live.keys().map(name).collect::<Vec<_>>(),
             "wanted": self.wanted.len(),
+            "lapsed": self.lapsed.len(),
             "associated": self.associated,
             "sent": self.sent,
             "answered": self.answered,
