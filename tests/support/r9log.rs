@@ -395,6 +395,41 @@ impl TestLog {
         )
     }
 
+    /// A custody copy (e2e-encryption.md "Unlock custody (#234)") the host
+    /// `host_id` writes for the custodian `device` at this list's head: its
+    /// generation `host_trust_gen` (its `add_host` signed by `host_seed`'s
+    /// key), epoch `epoch`, the storage key `[epoch as u8; 32]` under the
+    /// kid `epoch` as 8 hex characters, made now, sealed to `device`'s
+    /// `enc_key` and signed with the host's key: what every judge at this
+    /// head reads, with the shared core's builder.
+    pub fn custody_copy(
+        &self,
+        host_id: &str,
+        host_trust_gen: u64,
+        host_seed: &[u8; 32],
+        device: &str,
+        epoch: u64,
+    ) -> atem_client::custody::CustodyObject {
+        use atem_client::custody::{Rotation, custodian, seal_copy};
+        let mut keys = SoftwareKeys::new();
+        let host_key = KeyId::new(format!("{host_id} custody host"));
+        keys.insert_ed25519(host_key.clone(), host_seed);
+        let rotation = Rotation {
+            account_id: self.account.clone(),
+            genesis_hash: self.genesis_hash(),
+            host_id: host_id.into(),
+            host_trust_gen,
+            unlock_auth_pub: ed_pub(&secret(&format!("{host_id} unlock auth"))),
+            epoch,
+            storage_kid: format!("{epoch:08x}"),
+            prev_storage_kid: None,
+            created_at: now_wall(),
+            signed_at_head: self.log.head(),
+        };
+        let custodian = custodian(&self.log, device).expect("a custodian at the head");
+        seal_copy(&keys, &host_key, &rotation, &custodian, &[epoch as u8; 32]).expect("a copy")
+    }
+
     /// Every entry, wire form.
     pub fn wire(&self) -> Vec<Value> {
         self.entries.iter().map(|e| e.object().to_json()).collect()

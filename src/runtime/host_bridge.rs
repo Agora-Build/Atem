@@ -978,6 +978,7 @@ impl HostBridge {
                 r9.set_senders_feature(features.senders);
                 r9.set_native_mail_feature(features.native_mail);
                 r9.set_station_feature(features.controls);
+                r9.set_custody_feature(features.custody);
                 // With the control feeds on (`host.delegated`, or an
                 // opted-out host that keeps a control state), no service
                 // holds session-v1 until the control state is loaded and
@@ -1574,11 +1575,15 @@ impl HostBridge {
     /// The host's Station link follows the r9 link (host-work-v1 §11.4):
     /// only with the control feeds on (`HostFeatures::controls`:
     /// `host.delegated`, or an opted-out host that keeps a control state;
-    /// Decision 11; off, the bridge has none and the Station's messages are
-    /// dropped, as before); a new generation starts afresh, its kind and the
-    /// selected Station's origin taken then.
+    /// Decision 11), or with unlock custody's plumbing running (#234,
+    /// [`HostBridge::custody_runs`]; the custody plan's row 7(c) and ruling
+    /// O8: its device-list part and custody's puts, no feed sync,
+    /// acknowledgment or mailbox); otherwise the bridge has none and the
+    /// Station's messages are dropped, as before. A new generation starts
+    /// afresh, its kind and the selected Station's origin taken then.
     fn sync_station_link(&mut self, app: &App) {
-        if !self.features.controls {
+        let custody = self.custody_runs();
+        if !(self.features.controls || custody) {
             self.station = None;
             self.suspension = None;
             return;
@@ -1604,6 +1609,10 @@ impl HostBridge {
         let station = self
             .station
             .get_or_insert_with(|| Station::with_features(senders, native_mail));
+        // What runs on the link: the feeds with the control feeds on, the
+        // custody puts while custody runs (dropped when it stops).
+        station.set_feeds(self.features.controls);
+        station.set_custody(custody);
         // The pass's clocks first: a new link generation begins now (a
         // fresh local link's grace runs from it).
         station.on_clocks(clocks);
@@ -1620,6 +1629,11 @@ impl HostBridge {
         // (with no Station link, a caught-up channel can exist only then).
         station.on_route(app.astation_client.route_contact());
         station.on_channels(channels_up);
+        // Nothing of the feeds or their gate on a link that runs for
+        // custody alone.
+        if !self.features.controls {
+            return;
+        }
         // The native mailbox's rows as committed, before its gate part goes
         // to the start view with the feed's (designs/offline-tasks.md §3.7).
         self.mail_observe_of(crate::runtime::delegated::mailbox::MailboxKind::Native);
@@ -1718,15 +1732,19 @@ impl HostBridge {
                 // The gates closed already (Decision 20); the
                 // acknowledgments' book holds what it owes (Task 36).
                 StationInbound::AckRefused => self.ack_refused(),
+                // Unlock custody's answers (#234): for the rotation driver.
+                StationInbound::Custody(answered) => self.custody_answered(answered),
                 // The fetch took the announced list head; the feed sync
-                // takes its feeds (§11.4).
+                // takes its feeds (§11.4), with the control feeds on.
                 StationInbound::Heads(heads, fetch) => {
                     calls.extend(fetch.map(StationCall::Fetch));
-                    calls.extend(self.feed_heads(&heads));
-                    self.publish_feed_gates();
-                    // The mailbox head the link took (rule 6): a reset
-                    // marked.
-                    self.mail_step();
+                    if self.features.controls {
+                        calls.extend(self.feed_heads(&heads));
+                        self.publish_feed_gates();
+                        // The mailbox head the link took (rule 6): a reset
+                        // marked.
+                        self.mail_step();
+                    }
                 }
                 StationInbound::Page(page) => {
                     calls.extend(self.feed_page(page));
@@ -1774,21 +1792,38 @@ impl HostBridge {
         // The feed sync's tick after the pass's messages: a page that came
         // before its call's 35 s deadline answers it first, never drained
         // as a retired call's (Task 33 re-review 3, m1; ruling C1b-a).
-        calls.extend(self.feed_tick(now));
-        self.mail_tick(now.mono_ms);
-        // The device list may have moved (a carriage): pending control
-        // records are applied again.
-        self.feeds_reverify();
-        // What the records' effects asked once they committed (design
-        // I.5.5): withdrawals, fences, intents; then the services' admission
-        // as the committed standings have it (a hold's fence).
-        self.effects_pass(cx);
+        // Nothing of the feeds on a link that runs for custody alone.
+        let feeds = self.features.controls;
+        if feeds {
+            calls.extend(self.feed_tick(now));
+            self.mail_tick(now.mono_ms);
+            // The device list may have moved (a carriage): pending control
+            // records are applied again.
+            self.feeds_reverify();
+            // What the records' effects asked once they committed (design
+            // I.5.5): withdrawals, fences, intents; then the services'
+            // admission as the committed standings have it (a hold's fence).
+            self.effects_pass(cx);
+        }
         // The acknowledgments due (Task 36, §11.4): after the records'
         // commits and their followups (a revoke's or a hold's session-v1
         // fence), so a result goes once its effects are durable and its
         // fence ran.
-        let acks = self.acks_due();
-        let mail = self.mail_outgoing();
+        let acks = if feeds { self.acks_due() } else { Vec::new() };
+        let mail = if feeds {
+            self.mail_outgoing()
+        } else {
+            Vec::new()
+        };
+        // Unlock custody's puts unanswered for 35 s retired, after the
+        // pass's messages, so an answer read in its put's deadline pass
+        // answers it (ruling C1b-a, as the feed sync and the mailboxes);
+        // then the copies handed in this pass (the debug hook's, until the
+        // rotation driver's, row 9), and its puts due.
+        if let Some(station) = self.station.as_mut() {
+            station.custody.tick(now.mono_ms);
+        }
+        self.custody_wanted();
         let Some(station) = self.station.as_mut() else {
             return;
         };
@@ -1813,11 +1848,20 @@ impl HostBridge {
                 .map(StationCall::Sync),
         );
         calls.extend(mail);
+        if station.custody_on() {
+            calls.extend(
+                station
+                    .custody
+                    .outgoing()
+                    .into_iter()
+                    .map(StationCall::CustodyPut),
+            );
+        }
         for call in calls {
             let sent = self.r9_link.is_some()
                 && call
-                    .to_json()
-                    .is_some_and(|text| cx.client.try_send_wire(text.to_string(), false).is_ok());
+                    .to_text()
+                    .is_some_and(|text| cx.client.try_send_wire(text, false).is_ok());
             if !sent {
                 match call {
                     StationCall::Fetch(_) => station.fetch.unsent(),
@@ -1832,6 +1876,7 @@ impl HostBridge {
                         station.native.done_unsent(&done.request_id);
                     }
                     StationCall::MailboxPut(put) => station.puts.unsent(&put.request_id),
+                    StationCall::CustodyPut(put) => station.custody.unsent(&put.request_id),
                 }
             }
         }
@@ -2320,8 +2365,16 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // §11.4 "An identity change" (with the control feeds on only: the
-        // Station link is there only then): the host's identity moved while its link
+        // The local link's proxied route proof follows the list as it is
+        // pinned or unpinned (unlock custody, #234; a constant with the
+        // control feeds alone): the next connect reads it, and a local
+        // link a pin left without its route reconnects once
+        // (`App::route_reconnect_due`).
+        app.local_route_proof =
+            crate::app::local_route_proof_for(self.features, self.custody_list());
+        // §11.4 "An identity change" (with the control feeds on, or unlock
+        // custody's plumbing: the Station link is there only then): the
+        // host's identity moved while its link
         // was up (a re-verify on the live link, this pass's re-pin
         // included), or while Astation authenticated the link again (its
         // Station link down until Astation answers, on the same socket):
@@ -2632,6 +2685,24 @@ impl HostBridge {
         #[cfg(not(test))]
         let listed = self.membership.is_some();
         listed && self.membership_error.is_none()
+    }
+
+    /// A device list pinned for this host, as unlock custody counts it
+    /// (#234): opened, and not one an unpairing left behind.
+    pub(super) fn custody_list(&self) -> bool {
+        self.list_pinned() && self.membership.as_ref().is_none_or(|m| !m.unpaired())
+    }
+
+    /// Unlock custody's plumbing runs (#234, the custody plan's row 7): its
+    /// gate on (`HostFeatures::custody`, the debug hook's `host.unlock`
+    /// until the cutover) on a host with a pinned device list
+    /// ([`HostBridge::custody_list`]), opted in to delegated work or not:
+    /// the Station link's device-list part and custody puts
+    /// (`sync_station_link`), the delegated clock (`ensure_clock`) and the
+    /// local link's proxied route proof (`app::local_route_proof_for`).
+    /// None of it turns on the control feeds or a delegated feature.
+    pub(super) fn custody_runs(&self) -> bool {
+        self.features.custody && self.custody_list()
     }
 
     /// `local` still has the authority of a verified host: paired, a pinned

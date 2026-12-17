@@ -30,6 +30,11 @@ const CLOCK_EVERY: Duration = Duration::from_secs(1);
 /// scheduling pass (`take_reading`).
 const READ_EVERY: Duration = Duration::from_millis(100);
 
+/// How long a custody-only host (#234: agent hosting off) waits before it
+/// tries again to open a host-work store that couldn't be opened
+/// (`work_config`; row 7's review, M3).
+pub(super) const CUSTODY_STORE_RETRY: Duration = Duration::from_secs(60);
+
 /// How often the payloads of host-work records settled a day past their
 /// deadline are dropped, and collaboration counters whose windows passed
 /// are pruned (counters also at each counted send).
@@ -73,6 +78,8 @@ pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 mod collab_bridge;
 #[path = "collab_launch_bridge.rs"]
 mod collab_launch_bridge;
+#[path = "custody/pass.rs"]
+mod custody_pass;
 #[path = "delegated/admit_native.rs"]
 mod delegated_admit_native;
 #[path = "delegated/admit_pass.rs"]
@@ -311,6 +318,11 @@ pub(super) struct State {
     workspaces: Option<crate::runtime::workspaces::WorkspaceDb>,
     /// Why they last couldn't be opened, as `runtime.log` said.
     workspaces_error: Option<String>,
+    /// On a custody-only host (#234, agent hosting off): why the host-work
+    /// store, which keeps the delegated clock, last couldn't be opened, as
+    /// `runtime.log` said (once per reason), and when it is tried again
+    /// ([`CUSTODY_STORE_RETRY`]). For the rotation driver's status (row 9).
+    custody_store: Option<(String, Instant)>,
     /// Each session's workspace as recorded (by id): its root as
     /// configured and its path under it, what routes match on
     /// (`session_in_route`). A record moves (its root re-spelled, a created
@@ -561,6 +573,7 @@ impl State {
             config_problem: None,
             workspaces: None,
             workspaces_error: None,
+            custody_store: None,
             spots: HashMap::new(),
             facts: std::sync::Mutex::new(crate::runtime::workspace_launch::DirFactsCache::new(
                 budget.clone(),
@@ -932,14 +945,31 @@ impl HostBridge {
         self.work.config = config;
         // With the control feeds on, a store that exists opens whatever
         // hosting's state, so a control state it keeps loads with hosting
-        // off too (ruling T35d, A); otherwise only with hosting on, as on
-        // main.
+        // off too (ruling T35d, A); with unlock custody's plumbing running
+        // (#234), the store opens (made if need be) whatever hosting's
+        // state, for the delegated clock `D` it keeps (`ensure_clock`);
+        // otherwise only with hosting on, as on main.
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
-        let wanted = self.work.config.enabled || (self.features.controls && exists);
-        if wanted && self.work.store.is_none() && !self.work.error {
+        let wanted =
+            self.work.config.enabled || (self.features.controls && exists) || self.custody_runs();
+        // Wanted for custody alone: a store that couldn't be opened is
+        // tried again only after a minute (row 7's review, M3).
+        let custody_only = !self.work.config.enabled && (!self.features.controls || !exists);
+        let held_back = custody_only
+            && self
+                .work
+                .custody_store
+                .as_ref()
+                .is_some_and(|(_, retry)| Instant::now() < *retry);
+        if wanted && !held_back && self.work.store.is_none() && !self.work.error {
             match Store::open(&state) {
                 Ok(store) => {
+                    if self.work.custody_store.take().is_some() {
+                        eprintln!(
+                            "atem runtime: unlock custody: the host-work store opened; the delegated clock runs"
+                        );
+                    }
                     // An opted-in host's store keeps a control state from
                     // its open, never read if fresh (ruling T35d, B): this
                     // pass's `hello`s come before its first load. Only an
@@ -959,12 +989,29 @@ impl HostBridge {
                         self.read_kept();
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     if self.features.controls && exists {
                         self.work.kept = Some(KeptControls::Unreadable);
                     }
                     if self.work.config.enabled {
                         self.work_fail();
+                    } else if custody_only {
+                        // Said once per reason, then tried again after a
+                        // minute: the delegated clock custody dates its
+                        // copies on waits for it.
+                        let why = format!("{error:#}");
+                        if self
+                            .work
+                            .custody_store
+                            .as_ref()
+                            .is_none_or(|(said, _)| *said != why)
+                        {
+                            eprintln!(
+                                "atem runtime: unlock custody: the host-work store ({}) can't be opened ({why}); the delegated clock waits for it, tried again every minute",
+                                state.join("host-work.sqlite").display()
+                            );
+                        }
+                        self.work.custody_store = Some((why, Instant::now() + CUSTODY_STORE_RETRY));
                     }
                 }
             }
@@ -974,6 +1021,7 @@ impl HostBridge {
         self.r9.set_senders_feature(self.features.senders);
         self.r9.set_native_mail_feature(self.features.native_mail);
         self.r9.set_station_feature(self.features.controls);
+        self.r9.set_custody_feature(self.features.custody);
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
     }
@@ -1892,19 +1940,23 @@ impl HostBridge {
     /// The delegated clock, built once the store is open (host-work-v1
     /// §11.6): with the control feeds on (`host.delegated`, or an
     /// opted-out host's controls-only mode: their acknowledgments and the
-    /// Station's time run on it), or while the store holds a delegated
-    /// task whatever the opt-in says now (step 4's Decision 10,
-    /// ruling T18a: such a task still expires at its deadline on it). The
-    /// store is asked once (an open-record index read); a store that can't
-    /// answer gets one.
+    /// Station's time run on it), whenever unlock custody's plumbing runs
+    /// (#234: a copy's `created_at` and the 24 h keep-alive are readings of
+    /// `D`; e2e-encryption.md "A rotation", "Build change", the custody
+    /// plan's row 7(b)), or while the store holds a delegated task whatever
+    /// the opt-in says now (step 4's Decision 10, ruling T18a: such a task
+    /// still expires at its deadline on it). The store is asked once (an
+    /// open-record index read); a store that can't answer gets one. Once
+    /// built, it stays for the run.
     fn ensure_clock(&mut self) {
         if self.work.clock.is_some() || self.work.error {
             return;
         }
+        let custody = self.custody_runs();
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let wanted = if self.features.controls {
+        let wanted = if self.features.controls || custody {
             true
         } else if self.work.clock_checked {
             false
@@ -4648,6 +4700,13 @@ mod local_tests {
         // Results at the turn's end (designs/task-results.md §1.12), v1
         // and delegated, on the helpers above.
         include!("turn_results_tests.rs");
+    }
+    /// Unlock custody's plumbing (#234, the custody plan's row 7), beside
+    /// the rig.
+    mod custody_tests {
+        use super::*;
+        use atem_client::custody::CustodyObject;
+        include!("custody/bridge_tests.rs");
     }
     /// `host_routes` (`host.routes`), beside the rig.
     mod host_routes_tests {

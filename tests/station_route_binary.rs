@@ -1180,3 +1180,240 @@ fn fake_station_keeps_the_hosts_exact_bytes() {
     expected.extend(host.calls.iter().cloned());
     assert_eq!(station.sent(), expected);
 }
+
+// ------------------------------------------------ unlock custody (#234)
+//
+// The fake Station's custody slots (the custody plan's row 7(d)): the
+// shared core's reference store behind `custody_put`, played by hand as
+// above.
+
+use atem_client::control::{CustodyPut, CustodyPutResult};
+use atem_client::custody::{Code, CustodyObject, Outcome, Slot};
+
+const FS_PAD: &str = "dev-pad";
+const FS_OTHER_HOST: &str = "host-fake-station-other";
+
+impl HostSide {
+    /// Sends a custody put of `object` (the shared builder's text, a fresh
+    /// `request_id`): the put.
+    fn put(&mut self, object: &CustodyObject) -> CustodyPut {
+        let put = CustodyPut::new(uuid::Uuid::new_v4().to_string(), object);
+        let text = put.to_text().unwrap();
+        self.calls.push(text.clone());
+        self.ws.send(WsMessage::Text(text)).unwrap();
+        put
+    }
+
+    /// The Station's next message, which must be the answer to `put`.
+    fn answer(&mut self, put: &CustodyPut) -> CustodyPutResult {
+        match self.next().1 {
+            ToHost::CustodyPutResult(result) => {
+                assert!(result.answers(put), "{result:?} answers {put:?}");
+                result
+            }
+            other => panic!("not a custody answer: {other:?}"),
+        }
+    }
+}
+
+/// [`station_log`] with a second custodian (the pad) and another host.
+fn custody_log() -> TestLog {
+    let mut log = station_log();
+    log.add_native(FS_PAD, &["manage", "view"]);
+    log.add_host(FS_OTHER_HOST, 1, &secret("fake station other host"));
+    log
+}
+
+/// `log`'s host's copy for `device` at `epoch`.
+fn custody_copy(log: &TestLog, device: &str, epoch: u64) -> CustodyObject {
+    log.custody_copy(FS_HOST, 1, &secret("fake station host"), device, epoch)
+}
+
+fn slot(device: &str) -> Slot {
+    Slot {
+        host_id: FS_HOST.into(),
+        device_id: device.into(),
+    }
+}
+
+/// e2e-encryption.md "The Station": the fake's custody slots follow the
+/// shared core's put rule (`custody::put_check`) and order, for the link's
+/// host, its answers built by the shared builder with the slot's object
+/// verbatim: `stored`, a retry `unchanged`, another sealing at the same
+/// order `custody_conflict`, a lower order `custody_superseded` (each
+/// naming the slot's copy), another host's copy `not_this_host` (no
+/// `stored`). The deletions (`custody::keeps`) at its list's change: a
+/// demoted custodian's slot goes, the other stays. A lost answer keeps its
+/// effect; a slot restored with bytes that don't read counts as empty
+/// (R7); an injected copy is the slot's as given.
+#[test]
+fn fake_station_keeps_custody_slots_by_the_shared_rule() {
+    let astation = FakeAstation::start();
+    let mut log = custody_log();
+    let mut station = FakeStation::new(&astation, FS_ORIGIN, &log, FS_HOST, 1);
+    station.silence_heads(true);
+    let mut host = HostSide::connect(&astation);
+    station.serve(host.link);
+
+    let epoch1 = custody_copy(&log, MAC, 1);
+    let put = host.put(&epoch1);
+    assert_eq!(
+        station.next_call(host.link),
+        Ok(ToStation::CustodyPut(put.clone()))
+    );
+    let result = host.answer(&put);
+    assert_eq!(result.outcome, Outcome::Stored);
+    assert_eq!(result.stored(), Some(epoch1.to_bytes().as_slice()));
+    assert_eq!(station.custody_slot(FS_HOST, MAC), Some(epoch1.to_bytes()));
+    // A retry: unchanged.
+    let put = host.put(&epoch1);
+    station.next_call(host.link).unwrap();
+    assert_eq!(host.answer(&put).outcome, Outcome::Unchanged);
+    // Another sealing at the same order: a conflict naming the slot's.
+    let resealed = custody_copy(&log, MAC, 1);
+    assert_ne!(resealed, epoch1);
+    let put = host.put(&resealed);
+    station.next_call(host.link).unwrap();
+    let result = host.answer(&put);
+    assert_eq!(result.outcome, Outcome::CustodyConflict);
+    assert_eq!(result.stored(), Some(epoch1.to_bytes().as_slice()));
+    // A higher order replaces it; the lower is superseded.
+    let epoch2 = custody_copy(&log, MAC, 2);
+    let put = host.put(&epoch2);
+    station.next_call(host.link).unwrap();
+    assert_eq!(host.answer(&put).outcome, Outcome::Stored);
+    let put = host.put(&epoch1);
+    station.next_call(host.link).unwrap();
+    let result = host.answer(&put);
+    assert_eq!(result.outcome, Outcome::CustodySuperseded);
+    assert_eq!(result.stored(), Some(epoch2.to_bytes().as_slice()));
+    // Another host's copy on this host's link.
+    let other = log.custody_copy(FS_OTHER_HOST, 1, &secret("fake station other host"), MAC, 1);
+    let put = host.put(&other);
+    station.next_call(host.link).unwrap();
+    let result = host.answer(&put);
+    assert_eq!(result.outcome, Outcome::Refused(Code::NotThisHost));
+    assert_eq!(result.stored(), None);
+    assert_eq!(station.custody_slot(FS_OTHER_HOST, MAC), None);
+
+    // The pad's slot, then its demotion: deleted at the list's change.
+    let pad = custody_copy(&log, FS_PAD, 1);
+    let put = host.put(&pad);
+    station.next_call(host.link).unwrap();
+    assert_eq!(host.answer(&put).outcome, Outcome::Stored);
+    log.set_native_roles(FS_PAD, &["view"]);
+    station.set_log(&log);
+    assert_eq!(station.custody_slot(FS_HOST, FS_PAD), None, "demoted");
+    assert_eq!(
+        station.custody_slot(FS_HOST, MAC),
+        Some(epoch2.to_bytes()),
+        "kept"
+    );
+
+    // A lost answer: its effect kept, the retry `unchanged`.
+    let epoch3 = custody_copy(&log, MAC, 3);
+    station.lose_custody_results(1);
+    let lost = host.put(&epoch3);
+    station.next_call(host.link).unwrap();
+    assert_eq!(station.custody_slot(FS_HOST, MAC), Some(epoch3.to_bytes()));
+    let put = host.put(&epoch3);
+    station.next_call(host.link).unwrap();
+    let result = host.answer(&put);
+    assert_eq!(result.outcome, Outcome::Unchanged);
+    let made: Vec<_> = station
+        .custody_answers()
+        .iter()
+        .map(|(_, r)| r.clone())
+        .collect();
+    assert!(
+        made.iter()
+            .any(|r| r.answers(&lost) && r.outcome == Outcome::Stored)
+    );
+
+    // A slot restored with bytes that don't read: empty to a put (R7).
+    station.restore_custody(slot(MAC), b"{\"junk\":1}".to_vec());
+    let epoch4 = custody_copy(&log, MAC, 4);
+    let put = host.put(&epoch4);
+    station.next_call(host.link).unwrap();
+    assert_eq!(host.answer(&put).outcome, Outcome::Stored);
+    assert_eq!(station.custody_store().unreadable_overwrites(), [slot(MAC)]);
+    // An injected copy (a forgery, or one the host never wrote): the slot's
+    // as given, named to a lower put.
+    let injected = custody_copy(&log, MAC, 9);
+    station.inject_custody(&injected.to_bytes());
+    let put = host.put(&epoch4);
+    station.next_call(host.link).unwrap();
+    let result = host.answer(&put);
+    assert_eq!(result.outcome, Outcome::CustodySuperseded);
+    assert_eq!(result.stored(), Some(injected.to_bytes().as_slice()));
+}
+
+/// The custody plan's row 7(d) and ruling O20: with
+/// [`FakeStation::require_proof`], a custody put on a link that hasn't
+/// proved its host gets no answer at all (no refusal frame for a put),
+/// while a control call there gets its typed refusal; once the host's
+/// proxy-kind proof verified, its puts are answered. While the account's
+/// service is suspended no put is answered.
+#[test]
+fn fake_station_answers_custody_puts_only_on_a_proved_link() {
+    use atem_client::host_route::{
+        HostChallenge, HostRouteBody, RouteKind, host_route_message, sign_host_route_as,
+    };
+    const ATEM_ID: &str = "atem-fake-station-custody";
+    let astation = FakeAstation::start();
+    let log = custody_log();
+    let mut station = FakeStation::new(&astation, FS_ORIGIN, &log, FS_HOST, 1);
+    station.silence_heads(true);
+    station.require_proof(ASTATION, ATEM_ID);
+    let mut host = HostSide::connect(&astation);
+    station.on_link(host.link);
+    let challenge = host.text();
+    let challenge = HostChallenge::parse(challenge.as_bytes()).expect("the Station's challenge");
+
+    // Not proved: the put gets nothing; the control call behind it its
+    // refusal, the next thing the host reads.
+    let copy = custody_copy(&log, MAC, 1);
+    let unanswered = host.put(&copy);
+    assert!(matches!(
+        station.next_call(host.link),
+        Ok(ToStation::CustodyPut(_))
+    ));
+    host.call(fetch(2));
+    station.next_call(host.link).unwrap();
+    assert_eq!(
+        host.next().1,
+        ToHost::MembershipFetchRefused(RefusalCode::Forbidden)
+    );
+    assert!(station.custody_answers().is_empty());
+    assert_eq!(station.custody_slot(FS_HOST, MAC), None);
+
+    // The host proves itself (the proxy kind, at the list's head).
+    let mut keys = atem_client::SoftwareKeys::new();
+    let key = atem_client::KeyId::new("fake station host");
+    keys.insert_ed25519(key.clone(), &secret("fake station host"));
+    let body = HostRouteBody::at(&log.log, FS_HOST, ATEM_ID, &challenge);
+    let proof = sign_host_route_as(RouteKind::Proxy, &keys, &key, &body).unwrap();
+    host.ws
+        .send(WsMessage::Text(host_route_message(&proof).to_string()))
+        .unwrap();
+    within("the proof verified", || {
+        station.serve(host.link);
+        station.verified(host.link)
+    });
+    assert!(host.text().contains("host_route_ok"));
+    let put = host.put(&copy);
+    station.next_call(host.link).unwrap();
+    let result = host.answer(&put);
+    assert_eq!(result.outcome, Outcome::Stored);
+    assert!(!result.answers(&unanswered));
+
+    // Suspended: no answer, the next call's refusal first.
+    station.suspend("service suspended: account disabled", &[]);
+    assert!(host.text().contains("service_suspended"));
+    let _ = host.put(&custody_copy(&log, MAC, 2));
+    station.next_call(host.link).unwrap();
+    host.call(fetch(2));
+    station.next_call(host.link).unwrap();
+    assert!(matches!(host.next().1, ToHost::MembershipFetchRefused(_)));
+    assert_eq!(station.custody_slot(FS_HOST, MAC), Some(copy.to_bytes()));
+}

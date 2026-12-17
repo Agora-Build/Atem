@@ -109,6 +109,28 @@
 //!   host's proof of one of them isn't refused (the host answers one at a
 //!   time and ignores the others).
 //!
+//! Unlock custody's slots (e2e-encryption.md "Unlock custody (#234)", "The
+//! Station"; the custody plan's row 7(d)), modelled by the shared core's
+//! reference store (`atem_client::custody::ReferenceStore`, one atomic step
+//! per slot):
+//! - `custody_put`: judged by `custody::put_check` against the Station's
+//!   own device list of the host's account, for the link's host (the host
+//!   the fake was made for), and answered `custody_put_result` built by the
+//!   shared builder (`CustodyPutResult::of_answer`), `stored` the slot's
+//!   object verbatim. Only on a link the Station serves: with
+//!   [`FakeStation::require_proof`], a link that hasn't proved its host
+//!   gets no answer (no refusal frame for a put, plan ruling O20), and
+//!   while suspended no put is answered. A frame the shared reader refuses
+//!   gets no answer.
+//! - The deletions (`custody::keeps`) at every change of the Station's
+//!   list ([`FakeStation::set_log`]) and before each put.
+//! - Switches: [`FakeStation::lose_custody_results`] (the next answers
+//!   lost, their effect kept), [`FakeStation::restore_custody`] (a slot
+//!   holding given bytes, no check: a Station restored from a backup, or an
+//!   older core's store) and [`FakeStation::inject_custody`] (a copy put in
+//!   the slot it names with no check: a forgery, or a copy the host never
+//!   wrote).
+//!
 //! Host senders' mailboxes (host-work-v1 §11.5, "The mailbox calls"),
 //! read and answered with `atem_client::host_mail::mailbox`'s readers and
 //! builders only:
@@ -192,7 +214,9 @@ use atem_client::control::{
     FeedEntry, FeedHead, Heads, LinkAssociation, MembershipFetch, MembershipFetchResult,
     RefusalCode, RefusedCall, RelayError, ToStation, build_control, principal_key_of,
 };
+use atem_client::control::{CustodyPut, CustodyPutResult};
 use atem_client::control::{HeadsWithMailbox, MailboxHead};
+use atem_client::custody::{ReferenceStore, Slot, slot_of};
 use atem_client::encoding::Hash32;
 pub use atem_client::host_features::{HOST_NATIVE_MAIL, HOST_SENDERS};
 use atem_client::host_features::{HostFeatures, is_host_features};
@@ -584,6 +608,12 @@ pub struct FakeStation {
     /// The verdicts on the host's next proofs lost on their way
     /// ([`FakeStation::lose_verdicts`]).
     lost_verdicts: u64,
+    /// Unlock custody's slots of the host's account (#234), the shared
+    /// core's reference store; how many of the next answers are lost; and
+    /// every answer the Station made, by link (sent or lost).
+    custody: ReferenceStore,
+    lost_custody_results: u64,
+    custody_answers: Vec<(u64, CustodyPutResult)>,
 }
 
 impl FakeStation {
@@ -654,6 +684,9 @@ impl FakeStation {
             relay_suspension: astation.suspension(),
             relay: astation.is_relay(),
             lost_verdicts: 0,
+            custody: ReferenceStore::default(),
+            lost_custody_results: 0,
+            custody_answers: Vec::new(),
         }
     }
 
@@ -1081,6 +1114,7 @@ impl FakeStation {
             served.entries = log.entries.iter().map(|e| e.object().clone()).collect();
             served.membership = log.log.clone();
             served.head = log.log.head();
+            self.custody_deletions();
             return;
         }
         *self.served_mut() = Account::of(&origin, log);
@@ -1088,6 +1122,7 @@ impl FakeStation {
             self.ledger =
                 AckLedger::new(&origin, &log.account, log.genesis_hash()).expect("an account id");
         }
+        self.custody_deletions();
     }
 
     /// [`FakeStation::set_log`], then `beyond` after `log`'s head: signed
@@ -1722,8 +1757,9 @@ impl FakeStation {
                 Ok(ToStation::ControlSync(_)) => Some(RefusedCall::ControlSync),
                 Ok(ToStation::MembershipFetch(_)) => Some(RefusedCall::MembershipFetch),
                 Ok(ToStation::ControlAck(_)) => Some(RefusedCall::ControlAck),
-                // Unlock custody's puts (#234): no slots here yet (plan
-                // row 7), so no answer.
+                // Unlock custody's puts (#234): no refusal frame for a put
+                // (plan ruling O20), so no answer; the host puts again after
+                // its proof.
                 Ok(ToStation::CustodyPut(_)) | Err(_) => None,
             };
             if let Some(refused) = refused {
@@ -1735,7 +1771,11 @@ impl FakeStation {
             Ok(ToStation::ControlSync(sync)) => Some(self.page(sync)),
             Ok(ToStation::MembershipFetch(fetch)) => Some(self.fetched(*fetch)),
             Ok(ToStation::ControlAck(ack)) => self.counted(link, ack),
-            Ok(ToStation::CustodyPut(_)) | Err(_) => None,
+            Ok(ToStation::CustodyPut(put)) => {
+                self.custody_put(link, put);
+                None
+            }
+            Err(_) => None,
         };
         if let Some(reply) = reply {
             self.out.send(link, reply.to_string());
@@ -1831,6 +1871,74 @@ impl FakeStation {
                 reply
             }
         }
+    }
+}
+
+// ------------------------------------------------ unlock custody (#234)
+
+impl FakeStation {
+    /// The next `n` answers to the host's custody puts are lost on their
+    /// way: the slot moves as it would, the host gets nothing.
+    pub fn lose_custody_results(&mut self, n: u64) {
+        self.lost_custody_results = n;
+    }
+
+    /// `slot` holds `bytes` as they are, unchecked: a Station restored from
+    /// a backup (or an older core's store; bytes that don't read as the
+    /// slot's copy count as empty to a put, R7).
+    pub fn restore_custody(&mut self, slot: Slot, bytes: Vec<u8>) {
+        self.custody.restore(slot, bytes);
+    }
+
+    /// `object` (a custody copy's bytes) in the slot it names, unchecked:
+    /// a forgery, or a copy the host never wrote, as a Station that skipped
+    /// its checks holds it.
+    pub fn inject_custody(&mut self, object: &[u8]) {
+        let slot = slot_of(object).expect("a custody copy that reads");
+        self.custody.restore(slot, object.to_vec());
+    }
+
+    /// The bytes the slot of `host_id` and `device_id` holds.
+    pub fn custody_slot(&self, host_id: &str, device_id: &str) -> Option<Vec<u8>> {
+        let slot = Slot {
+            host_id: host_id.into(),
+            device_id: device_id.into(),
+        };
+        self.custody.get(&slot).map(<[u8]>::to_vec)
+    }
+
+    /// The Station's custody store.
+    pub fn custody_store(&self) -> &ReferenceStore {
+        &self.custody
+    }
+
+    /// Every answer the Station made to a custody put, with the link it
+    /// went on (or would have: a lost one too), in order.
+    pub fn custody_answers(&self) -> &[(u64, CustodyPutResult)] {
+        &self.custody_answers
+    }
+
+    /// The deletions at the Station's head now (`custody::keeps`).
+    fn custody_deletions(&mut self) {
+        self.custody.sync(&self.own.membership);
+    }
+
+    /// A custody put on `link` (a link the Station serves): one atomic step
+    /// at the Station's head of the host's account, for the link's host,
+    /// its answer built by the shared builder (or lost).
+    fn custody_put(&mut self, link: u64, put: &CustodyPut) {
+        let answer = self
+            .custody
+            .put(put.object_bytes(), &self.host_id, &self.own.membership);
+        let result = CustodyPutResult::of_answer(put.request_id.clone(), &answer)
+            .expect("the store's bytes are a put's text");
+        self.custody_answers.push((link, result.clone()));
+        if self.lost_custody_results > 0 {
+            self.lost_custody_results -= 1;
+            return;
+        }
+        let text = result.to_text().expect("the shared builder's answer");
+        self.out.send(link, text);
     }
 }
 

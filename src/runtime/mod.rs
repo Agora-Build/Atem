@@ -10,6 +10,7 @@ pub mod client;
 pub mod collab;
 pub mod collab_context;
 pub mod commands;
+pub mod custody;
 pub mod delegated;
 mod dotenv;
 mod host_attachments;
@@ -172,10 +173,18 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     app.host_features = features;
     app.host_mode = Some(mode);
     // With the control feeds on (opted in; or not, with something kept
-    // from an earlier opt-in or a store that can't be read), its local link
-    // answers the Station's challenge that Astation's proxy forwards
-    // (design I.5.8).
-    app.local_route_proof = crate::app::local_route_proof_for(app.host_features);
+    // from an earlier opt-in or a store that can't be read), or unlock
+    // custody's plumbing on a host with a pinned list (#234), its local
+    // link answers the Station's challenge that Astation's proxy forwards
+    // (design I.5.8). The broker sets it again at every pass, from the
+    // list as it opened (`HostBridge::custody_list`): only this first
+    // connect reads the pin file alone, and a list that then doesn't open
+    // (or an unpairing's leftover) answers no proof anyway (its route
+    // state is off).
+    let pinned = profile
+        .as_ref()
+        .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());
+    app.local_route_proof = crate::app::local_route_proof_for(app.host_features, pinned);
     app.spawn_astation_connect();
     let options = server::Options {
         idle: idle_timeout(),

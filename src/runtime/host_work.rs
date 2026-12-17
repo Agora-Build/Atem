@@ -3667,21 +3667,27 @@ impl HostMode {
     /// `host.native_mail` runs whenever `host.delegated` does
     /// (designs/offline-tasks.md §3.1), unless the debug hook, with
     /// `host.delegated`, turns it off (`-host.native_mail`; a release
-    /// build's hook is always off).
+    /// build's hook is always off). Unlock custody's plumbing (#234) is the
+    /// hook's `host.unlock` alone, in every mode (`HostFeatures::custody`).
     fn features(&self, host_senders: bool, hook: HostFeatures) -> HostFeatures {
-        match self {
+        let features = match self {
             HostMode::On { .. } => HostFeatures {
                 delegated: true,
                 alerts: hook.alerts,
                 senders: host_senders || hook.senders,
                 native_mail: !hook.delegated || hook.native_mail,
                 controls: true,
+                custody: false,
             },
             HostMode::ControlsOnly(_) => HostFeatures {
                 controls: true,
                 ..HostFeatures::default()
             },
             HostMode::Off => HostFeatures::default(),
+        };
+        HostFeatures {
+            custody: hook.custody,
+            ..features
         }
     }
 
@@ -8141,6 +8147,42 @@ profile_id = "backend-codex"
                 "{mode:?} {host_senders} {hook_value:?}"
             );
         }
+    }
+
+    /// Unlock custody's plumbing (#234, plan row 7) is the debug hook's
+    /// `host.unlock` alone, in every mode: it doesn't move the mode, and
+    /// neither turns on the control feeds or a delegated feature for it,
+    /// nor does any mode or opt-in turn it on.
+    #[test]
+    fn custody_follows_the_hook_alone_in_every_mode() {
+        let hook = |value: &str| HostFeatures::parse(value).unwrap();
+        let by = HostMode::On {
+            by: "runtime.toml [delegated] enabled = true",
+        };
+        let controls = HostMode::ControlsOnly(Ok(Kept::default()));
+        for mode in [&by, &controls, &HostMode::Off] {
+            for host_senders in [false, true] {
+                let plain = mode.features(host_senders, hook(""));
+                let custody = mode.features(host_senders, hook("host.unlock"));
+                assert!(!plain.custody, "{mode:?}");
+                assert_eq!(
+                    custody,
+                    HostFeatures {
+                        custody: true,
+                        ..plain
+                    },
+                    "{mode:?} {host_senders}"
+                );
+            }
+        }
+        // Off and custody alone: no control feeds, nothing delegated.
+        let off = HostMode::Off.features(false, hook("host.unlock"));
+        assert!(!off.controls && !off.delegated && !off.host_key() && off.announced().is_empty());
+        // The start's read: the hook doesn't change the mode.
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), &DELEGATED_ON.replace("true", "false"));
+        let (_, mode, _) = startup_logged(dir.path());
+        assert_eq!(mode, HostMode::Off);
     }
 
     /// `[delegated] enabled = false` alone is not opted in, as a missing

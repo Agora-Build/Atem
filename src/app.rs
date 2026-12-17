@@ -61,12 +61,19 @@ pub enum MenuAction {
 }
 
 /// Whether the runtime's local link answers the Station's challenge that
-/// Astation's proxy forwards ([`App::local_route_proof`], design I.5.8):
-/// only when this runtime reads its Station's control feed
-/// (`HostFeatures::controls`: opted in, or opted out with a control state
-/// kept), so the Station associates the link's calls.
-pub fn local_route_proof_for(features: crate::runtime::test_hooks::HostFeatures) -> bool {
-    features.controls
+/// Astation's proxy forwards ([`App::local_route_proof`], design I.5.8),
+/// so the Station associates the link's calls: when this runtime reads its
+/// Station's control feed (`HostFeatures::controls`: opted in, or opted out
+/// with a control state kept), and, with unlock custody's plumbing on
+/// (`HostFeatures::custody`, #234), on a host with a pinned device list
+/// (`list_pinned`), whose custody puts the proof is the credential for
+/// (e2e-encryption.md "The Station", "Build change (Atem)"). The rules of
+/// the proof are the same either way.
+pub fn local_route_proof_for(
+    features: crate::runtime::test_hooks::HostFeatures,
+    list_pinned: bool,
+) -> bool {
+    features.controls || (features.custody && list_pinned)
 }
 
 pub struct App {
@@ -120,12 +127,17 @@ pub struct App {
     /// The mode runtime startup decided them by, and why (`atem status`'s
     /// `Host senders:` line keeps the start's reason).
     pub host_mode: Option<crate::runtime::host_work::HostMode>,
-    /// Inside `atem runtime` with the control feeds on (see
-    /// [`local_route_proof_for`]: opted in, or controls only): the local
-    /// link (Astation's `:8080`) answers
-    /// the Station's `host_challenge` that Astation's proxy forwards, from
-    /// `host_route` (§R9.7b; the delegated host-work design I.5.8, "Which
-    /// host is calling"). Off, a local link ignores it, as before.
+    /// Inside `atem runtime` with the control feeds on, or unlock custody's
+    /// plumbing on a host with a pinned list (see [`local_route_proof_for`]:
+    /// opted in, controls only, or the debug hook's `host.unlock`): the
+    /// local link (Astation's `:8080`) answers the Station's
+    /// `host_challenge` that Astation's proxy forwards, from `host_route`
+    /// (§R9.7b; the delegated host-work design I.5.8, "Which host is
+    /// calling"). Off, a local link ignores it, as before. Read when a
+    /// connect starts; the broker sets it again at every pass, as a list is
+    /// pinned or unpinned (`HostBridge::tick`), and a local link that was
+    /// connected without it while custody now wants it is reconnected once
+    /// ([`App::route_reconnect_due`]).
     pub local_route_proof: bool,
     /// The host became able to answer the relay's challenge (a device list
     /// pinned, a held one reconciled) while its relay link may have answered
@@ -1171,6 +1183,38 @@ mod tests {
         app.rebuild_menu();
         assert_eq!(app.main_menu_items[3], "\u{1f916} Agent Sessions (2 running)");
         assert_eq!(app.selected_index, 6); // clamped to last valid index
+    }
+
+    /// Which runtimes' local links answer the Station's challenge
+    /// Astation's proxy forwards: with the control feeds on (design I.5.8),
+    /// whatever the list; with unlock custody's plumbing on (#234, plan row
+    /// 7: "in every mode on a host with a pinned list"), only with a pinned
+    /// device list; otherwise never.
+    #[test]
+    fn the_local_route_proof_is_the_control_feeds_or_custody_with_a_pinned_list() {
+        use crate::runtime::test_hooks::HostFeatures;
+        let controls = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        let custody = HostFeatures {
+            custody: true,
+            ..HostFeatures::default()
+        };
+        for (features, pinned, answers) in [
+            (HostFeatures::default(), false, false),
+            (HostFeatures::default(), true, false),
+            (controls, false, true),
+            (controls, true, true),
+            (custody, false, false),
+            (custody, true, true),
+        ] {
+            assert_eq!(
+                local_route_proof_for(features, pinned),
+                answers,
+                "{features:?} pinned {pinned}"
+            );
+        }
     }
 
     /// Design I.5.8 (the control feeds on: `local_route_proof`): the

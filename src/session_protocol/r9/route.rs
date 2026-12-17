@@ -38,7 +38,8 @@
 //! Astation's local link (`:8080`) carries the same challenge from the
 //! selected Station, forwarded unchanged by Astation's proxy, so the
 //! Station can tell which host calls it (the delegated host-work design
-//! I.5.8, "Which host is calling"; the control feeds on only,
+//! I.5.8, "Which host is calling"; the control feeds on, or unlock
+//! custody's plumbing on a host with a pinned list, #234,
 //! [`Carrier::Local`]). It is answered through the same code, for the same
 //! room and `atem_id` as the relay link, with a proof of the proxy kind
 //! (`atem-host-route-proxy`, [`RouteKind::Proxy`]; agreed with Astation
@@ -203,8 +204,8 @@ pub enum Carrier {
     /// never once the link is routed.
     Relay,
     /// Astation's local link (`:8080`), which forwards the Station's
-    /// challenge and its verdict unchanged (the control feeds on only): its
-    /// proof is the proxy kind.
+    /// challenge and its verdict unchanged (the control feeds on, or unlock
+    /// custody's plumbing with a pinned list): its proof is the proxy kind.
     Local,
 }
 
