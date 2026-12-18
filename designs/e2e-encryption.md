@@ -1787,9 +1787,9 @@ pinned has no custodians, so it accepts no grant. Every existing host
 pairs again at the switch-over (`atem unpair`, then `atem pair`; "The
 cutover" below), and that pairing's first rotation seals its key to
 the custodians; `K` is granted again at the verification, so no data is
-lost. That pairing is to draw fresh device keys (the plan owner's
-ruling, plan row 12; not built: today's `atem pair` reuses this device's
-sealed keys when it has them, `verification::device_keys_for_verification`).
+lost. That pairing draws fresh device keys (the plan owner's ruling of
+2026-12-17, plan row 12; built behind the custody gate: "Built in `atem
+pair`" below).
 
 **The grant back: `atem-unlock-grant-v2`** (**agreed with Astation, #120
 7727695614**). The grant names its signer instead of a `sign_gen`, as the
@@ -1826,7 +1826,8 @@ atem-unlock-grant-v2 = enc(label, account, signer, device_id, storage_kid,
     unlock and the storage-key escrow above, on both sides. Astation
     answers `unlockRequest` with v2 only.
   - Every existing host pairs again: `atem unpair`, then `atem pair`,
-    with fresh device keys (plan row 12, not built yet). Its custodians
+    with fresh device keys (plan row 12, built behind the custody gate).
+    Its custodians
     need the v2 signer: the Mac, iPhone and Android apps alike.
   - The Atem CLI release is held until Astation confirms its builds on
     Truck and Wraith (agreed, #120 7727695614).
@@ -2194,18 +2195,20 @@ owner's decisions of 2026-12-12):
   - at least every 24 hours (the keep-alive);
   - at once when its own `add_host` changes.
 
-  `atem pair`'s first verification writes the host's first rotation in the
-  same run, as it escrows today.
+  `atem pair`'s verification starts the host's first rotation: an
+  operation's link never proves a route, so the runtime's driver writes
+  it once the operation ended, and `atem pair` waits up to a minute for it
+  (ruling O7; "Built in `atem pair`" below).
 - **After an alarm** (owner decision 2026-12-16, which drops `atem pair
   verify --again`, the re-verification this design had planned as the
   remedy): let running work finish, then `atem unpair`, then `atem pair`.
   The new pairing's ceremony draws a new `host_channel_key`, so a forger
   holding the old one can't sign the new generation's copies and the
   alarm doesn't fire again; its first rotation seals the host's key to the
-  custodians under the new generation. That pairing is to draw fresh
-  device keys too, so the image's unlock-auth key signs nothing a new copy
-  names (the plan owner's ruling, plan row 12; not built: today's `atem
-  pair` reuses this device's sealed keys when it has them). Until the host
+  custodians under the new generation. That pairing draws fresh device
+  keys too, so the image's unlock-auth key signs nothing a new copy names
+  (the plan owner's ruling of 2026-12-17, plan row 12; built behind the
+  custody gate). Until the host
   pairs again, the cred agent writes no copies in the alarmed generation
   (`custody_alarm`). It is the remedy wherever this design says to pair
   again: the write log's alarm, and a pairing cut short ("The signature").
@@ -2457,6 +2460,46 @@ is never taken up: the next begin abandons it.
   move or after 10 minutes; a custodian the agent calls `not_a_custodian`
   at a head the runtime counts it a custodian at is sealed again after 10
   minutes; a lost Station-origin hint costs at most the keep-alive's day.
+
+**Built in `atem pair`** (plan row 12; behind the debug-only custody gate
+until the cutover, `OpEnv::custody`; the plan owner's ruling of
+2026-12-17 on fresh device keys, ruling O7 on the wait).
+- **Fresh device keys.** Every pairing's verification (`atem pair`, and
+  `atem pair verify`'s first verification of a pairing, the retry after a
+  failed one; never a rerun) draws fresh device keys: X25519, Ed25519
+  signing and unlock-auth (`VerificationKeys::Custody`), whatever key files
+  the device has and whatever the cred agent holds, which is asked nothing
+  before the pin. At the pin the agent drops the keys it holds and takes
+  the new ones, unlocked; the old key files (`device_keys.sealed`, its
+  `.next`, `.prev` and `.swap`, `unlock_auth_key`, a plain `device_keys`)
+  are renamed to `<name>.retired-<stamp>` (Unix seconds) in the same write
+  as the new files and pins, and renamed back if any of it fails: a failed
+  or cancelled ceremony keeps them, though the agent is then locked. The
+  new keys are written as a fresh device's, the plain `device_keys` file
+  included, kept until the first custody rotation completes (ruling O15).
+  Every verification of the retired keys, the home, the escrow fields and a
+  revocation are forgotten (`TrustStore::forget_retired_keys`), so the new
+  verification is the only pin `custody_begin` checks the agent's keys
+  against and this Astation becomes the home. `K` is asked for again
+  (`keyRequest`).
+- **No escrow.** No `storageKeyRotate` goes; the runtime's first custody
+  rotation (the trigger `pairing`) seals the storage key to the
+  custodians.
+- **The wait** (ruling O7). The operation ends after the verification, its
+  `done` naming the pinned generation; the runtime's link then reconnects
+  and proves its route, and the driver rotates. The CLI asks the runtime's
+  status every 500 ms for up to 60 s and says custody is complete once the
+  driver reads the agent's custody no longer pending, its last complete
+  rotation in that generation; otherwise it says custody is pending, what
+  it waits for (the runtime's `Custody:` line) and that `atem status` shows
+  when it completes, and exits 0: the pairing succeeded.
+- **After an alarm.** `atem pair` says the agent's alarm of the earlier
+  generation is cleared by the new one; the agent writes copies again in
+  it (its alarm is per generation).
+
+With the gate off `atem pair` is unchanged: it reuses this device's
+sealed keys when it has them and escrows the storage key with the home
+Astation, until the cutover (plan row 13).
 
 **What remains.**
 - **Old disk images.** An image no older than W, a custodian the Station
