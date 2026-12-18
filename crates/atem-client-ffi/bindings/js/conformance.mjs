@@ -3101,7 +3101,9 @@ check("custody: every bridge", () => {
 check("custody: every Station sequence, and what the Station keeps", () => {
   let puts = 0;
   const outcomes = new Set();
+  const text = (b) => (b == null ? null : Buffer.from(b).toString("utf8"));
   for (const seq of cust.station) {
+    // The Station's slots hold bytes, as the core takes them.
     const slots = new Map();
     for (const step of seq.steps) {
       const log = custLogs[step.head];
@@ -3113,14 +3115,17 @@ check("custody: every Station sequence, and what the Station keeps", () => {
       const slot = m.custodySlotOf(object);
       const held = slot ? slots.get(str([slot.hostId, slot.deviceId])) : undefined;
       const answer = m.custodyPutCheck(object, step.link_host, log, held);
-      if (answer.outcome === "stored") slots.set(str([answer.slot.hostId, answer.slot.deviceId]), object);
+      if (answer.outcome === "stored") slots.set(str([answer.slot.hostId, answer.slot.deviceId]), utf8(object));
       eq(answer.outcome, step.expect.outcome, `${seq.name} ${puts}`);
-      eq(answer.stored ?? null, step.expect.stored === null ? null : custObjects[step.expect.stored], `${seq.name} ${puts}`);
+      const stored = text(answer.stored);
+      eq(stored, step.expect.stored === null ? null : custObjects[step.expect.stored], `${seq.name} ${puts}`);
       const id = "5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d";
-      const read = m.relayDecodeToHost(m.relayCustodyPutResult(id, answer.outcome, answer.stored ?? undefined));
+      const frame = m.relayCustodyPutAnswer(id, answer);
+      eq(frame, m.relayCustodyPutResult(id, answer.outcome, stored ?? undefined));
+      const read = m.relayDecodeToHost(frame);
       eq(read.type, "custody_put_result");
       eq(read.outcome, answer.outcome);
-      eq(read.storedJson ?? null, answer.stored ?? null);
+      eq(read.storedJson ?? null, stored);
       outcomes.add(answer.outcome);
       puts++;
     }
@@ -3130,9 +3135,37 @@ check("custody: every Station sequence, and what the Station keeps", () => {
   for (const c of cust.station_keeps) {
     const slot = m.custodySlotOf(custObjects[c.copy]);
     for (const [head, kept] of Object.entries(c.kept_at)) {
-      eq(m.custodyStationKeeps(slot, custObjects[c.copy], custLogs[head]), kept, `${c.copy} at ${head}`);
+      eq(m.custodyStationKeeps(slot, utf8(custObjects[c.copy]), custLogs[head]), kept, `${c.copy} at ${head}`);
     }
   }
+  // A slot whose bytes aren't UTF-8 counts as empty: the put replaces it.
+  const replaced = m.custodyPutCheck(custObjects["e1-dev-mac"], "host-a", custLogs[6], new Uint8Array([0xff, 0xfe, 0x7b, 0x80]));
+  eq([replaced.outcome, replaced.slotUnreadable], ["stored", true]);
+});
+check("custody: the custody file's unlock hints", () => {
+  const at7 = custLogs[7];
+  const book = new m.PushHintBook();
+  const opens = [];
+  for (const c of cust.unlock_hints) {
+    const json = str(c.object);
+    const created = c.object.body.created_at;
+    m.verifyUnlockHint(json, at7, created, "relay");
+    const hint = m.verifyUnlockHint(json, at7, created, "client");
+    hint.checkSealed();
+    eq(hex(m.signedObjectInfo(json).signingInput), c.details.signing_input);
+    eq(hint.unlock().unlockId, c.object.body.unlock_id);
+    eq(book.offerUnlock(hint), "accepted");
+    const state = hint.state();
+    if (state.type === "open") {
+      const plain = hint.open(custStore, `${state.deviceId}/enc`, state.deviceId);
+      eq(`{"request_hash":"${plain.requestHash}"}`, c.details.plain_jcs);
+      opens.push(state.deviceId);
+    } else {
+      eq(state.reason, "granted");
+      eq(book.isUnlockResolved(hint.unlock()), true);
+    }
+  }
+  eq(opens, m.custodyCustodians(at7).map((c) => c.deviceId));
 });
 check("custody: the requests and every request check (its denial)", () => {
   for (const r of cust.requests) {

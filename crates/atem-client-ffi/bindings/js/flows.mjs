@@ -274,6 +274,26 @@ check("push: books prune, acks, host-signed seens", () => {
   throwsCode(() => m.verifySeen(m.signSeen(stranger, "host", hint.approval(), 1, "dev-phone", 2), log), "bad_signature");
 });
 
+check("unlock sends: the hint's plaintext and an answer convert before anything else", () => {
+  // No socket here: a connection that isn't attached shows each argument
+  // converted (a malformed one refused first, a valid one reaching the
+  // attachment); tests/no_lock_during_signing.rs sends both to a host.
+  const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);
+  const unlock = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+  const hinted = { requestHash: "ab".repeat(32) };
+  throwsCode(() => conn.sendUnlockGet(unlock, { requestHash: "ab" }, 1000), "malformed");
+  throwsCode(() => conn.sendUnlockGet(unlock, { requestHash: "ab".repeat(32), extra: 1 }, 1000), "malformed");
+  throwsCode(() => conn.sendUnlockGet(unlock, hinted, 1000), "request");
+  const denied = m.unlockDenied("time", "refused by the custodian");
+  eq(denied, { code: "time", reason: "refused by the custodian", revoked: null, held: null });
+  throwsCode(() => conn.sendUnlockAnswer(unlock, { type: "denied", denied: { code: "time", reason: "two\nlines" } }, 1000), "malformed");
+  throwsCode(() => conn.sendUnlockAnswer(unlock, { type: "denied", denied: { code: "time", reason: "r", revokd: true } }, 1000), "malformed");
+  throwsCode(() => conn.sendUnlockAnswer(unlock, { type: "maybe" }, 1000), "malformed");
+  throwsCode(() => conn.sendUnlockAnswer(unlock, { type: "denied", denied: { code: "time", reason: "r", revoked: true } }, 1000), "request");
+  const grant = { statement: new Uint8Array(200), signature: new Uint8Array(64), encappedKey: new Uint8Array(32), ciphertext: new Uint8Array(48) };
+  throwsCode(() => conn.sendUnlockAnswer(unlock, { type: "grant", grant }, 1000), "request");
+  throwsCode(() => conn.sendUnlockAnswer(unlock, { type: "grant", grant: { ...grant, statement: new Uint8Array(1025) } }, 1000), "malformed");
+});
 check("connection objects refuse out-of-order calls", () => {
   const log = logOf(["E1", "E2", "E3", "E4", "E5", "E6"]);
   const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);

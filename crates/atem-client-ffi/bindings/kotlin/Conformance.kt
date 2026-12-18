@@ -3598,18 +3598,21 @@ fun main(args: Array<String>) {
         var puts = 0
         val outcomes = HashSet<String>()
         for (seq in cust["station"].arr()) {
-            val slots = LinkedHashMap<CustodySlot, String>()
+            // The Station's slots hold bytes, as the core takes them.
+            val slots = LinkedHashMap<CustodySlot, ByteArray>()
             for (step in seq["steps"].arr()) {
                 val log = custLog(step["head"])
                 slots.entries.removeIf { !custodyStationKeeps(it.key, it.value, log) }
                 val obj = custObjects.getValue(step["put"].s())
                 val answer = custodyPutCheck(obj, step["link_host"].s(), log, custodySlotOf(obj)?.let { slots[it] })
-                if (answer.outcome == "stored") slots[answer.slot!!] = obj
+                if (answer.outcome == "stored") slots[answer.slot!!] = obj.toByteArray(Charsets.UTF_8)
                 val expect = step["expect"]
+                val stored = answer.stored?.toString(Charsets.UTF_8)
                 eq(answer.outcome, expect["outcome"], "${seq["name"]} $puts")
-                eq(answer.stored, expect["stored"]?.let { custObjects.getValue(it.s()) }, "${seq["name"]} $puts")
-                val frame = relayCustodyPutResult("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer.outcome, answer.stored)
-                eq(relayDecodeToHost(frame), RelayToHost.CustodyPutResult("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer.outcome, answer.stored))
+                eq(stored, expect["stored"]?.let { custObjects.getValue(it.s()) }, "${seq["name"]} $puts")
+                val frame = relayCustodyPutAnswer("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer)
+                eq(frame, relayCustodyPutResult("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer.outcome, stored))
+                eq(relayDecodeToHost(frame), RelayToHost.CustodyPutResult("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer.outcome, stored))
                 outcomes.add(answer.outcome)
                 puts++
             }
@@ -3620,9 +3623,41 @@ fun main(args: Array<String>) {
             val obj = custObjects.getValue(c["copy"].s())
             val slot = custodySlotOf(obj)!!
             for ((head, kept) in c["kept_at"].obj()) {
-                eq(custodyStationKeeps(slot, obj, custLogs.getValue(head.toInt())), kept, "${c["copy"]} at $head")
+                eq(custodyStationKeeps(slot, obj.toByteArray(Charsets.UTF_8), custLogs.getValue(head.toInt())), kept, "${c["copy"]} at $head")
             }
         }
+        // A slot whose bytes aren't UTF-8 counts as empty: the put replaces it.
+        val garbage = byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0x7b, 0x80.toByte())
+        val replaced = custodyPutCheck(custObjects.getValue("e1-dev-mac"), "host-a", custLogs.getValue(6), garbage)
+        eq(replaced.outcome, "stored")
+        eq(replaced.slotUnreadable, true)
+    }
+    check("custody: the custody file's unlock hints") {
+        val at7 = custLogs.getValue(7)
+        val book = PushHintBook()
+        val opens = ArrayList<String>()
+        for (c in cust["unlock_hints"].arr()) {
+            val json = Json.write(c["object"])
+            val created = c["object"]["body"]["created_at"].l().toULong()
+            verifyUnlockHint(json, at7, created, PushVerifier.RELAY)
+            val hint = verifyUnlockHint(json, at7, created, PushVerifier.CLIENT)
+            hint.checkSealed()
+            eq(hex(signedObjectInfo(json).signingInput), c["details"]["signing_input"])
+            eq(hint.unlock().unlockId, c["object"]["body"]["unlock_id"])
+            eq(book.offerUnlock(hint), HintOffer.ACCEPTED)
+            when (val state = hint.state()) {
+                is UnlockHintStateInfo.Open -> {
+                    val plain = hint.open(custJdk, "${state.deviceId}/enc", state.deviceId)
+                    eq("{\"request_hash\":\"${plain.requestHash}\"}", c["details"]["plain_jcs"])
+                    opens.add(state.deviceId)
+                }
+                is UnlockHintStateInfo.Resolved -> {
+                    eq(state.reason, UnlockReason.GRANTED)
+                    eq(book.isUnlockResolved(hint.unlock()), true)
+                }
+            }
+        }
+        eq(opens, custodyCustodians(at7).map { it.deviceId })
     }
     check("custody: the requests and every request check (its denial)") {
         for (r in cust["requests"].arr()) {

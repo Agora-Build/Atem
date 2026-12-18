@@ -4283,22 +4283,25 @@ final class ConformanceTests: XCTestCase {
             var puts = 0
             var outcomes = Set<String>()
             for seq in a(cust["station"]).map(o) {
-                var slots: [CustodySlot: String] = [:]
+                // The Station's slots hold bytes, as the core takes them.
+                var slots: [CustodySlot: Data] = [:]
                 for step in a(seq["steps"]).map(o) {
                     let log = custLog(step["head"])
-                    for (slot, copy) in Array(slots) where !custodyStationKeeps(slot: slot, copyJson: copy, log: log) {
+                    for (slot, copy) in Array(slots) where !custodyStationKeeps(slot: slot, copy: copy, log: log) {
                         slots[slot] = nil
                     }
                     let object = custObjects[s(step["put"])]!
                     let held = custodySlotOf(objectJson: object).flatMap { slots[$0] }
                     let answer = custodyPutCheck(objectJson: object, linkHost: s(step["link_host"]), log: log, slot: held)
-                    if answer.outcome == "stored" { slots[answer.slot!] = object }
+                    if answer.outcome == "stored" { slots[answer.slot!] = utf8(object) }
                     let expect = o(step["expect"])
+                    let stored = answer.stored.map { String(decoding: $0, as: UTF8.self) }
                     try eq(answer.outcome, s(expect["outcome"]), "\(s(seq["name"])) \(puts)")
-                    try eq(answer.stored, (expect["stored"] as? String).map { custObjects[$0]! }, "\(s(seq["name"])) \(puts)")
+                    try eq(stored, (expect["stored"] as? String).map { custObjects[$0]! }, "\(s(seq["name"])) \(puts)")
                     let id = "5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d"
-                    let frame = try relayCustodyPutResult(requestId: id, outcome: answer.outcome, storedJson: answer.stored)
-                    try eq(try relayDecodeToHost(message: frame), .custodyPutResult(requestId: id, outcome: answer.outcome, storedJson: answer.stored))
+                    let frame = try relayCustodyPutAnswer(requestId: id, answer: answer)
+                    try eq(frame, try relayCustodyPutResult(requestId: id, outcome: answer.outcome, storedJson: stored))
+                    try eq(try relayDecodeToHost(message: frame), .custodyPutResult(requestId: id, outcome: answer.outcome, storedJson: stored))
                     outcomes.insert(answer.outcome)
                     puts += 1
                 }
@@ -4309,9 +4312,40 @@ final class ConformanceTests: XCTestCase {
                 let object = custObjects[s(c["copy"])]!
                 let slot = custodySlotOf(objectJson: object)!
                 for (head, kept) in o(c["kept_at"]) {
-                    try eq(custodyStationKeeps(slot: slot, copyJson: object, log: custLogs[UInt64(head)!]!), kept as! Bool, "\(s(c["copy"])) at \(head)")
+                    try eq(custodyStationKeeps(slot: slot, copy: utf8(object), log: custLogs[UInt64(head)!]!), kept as! Bool, "\(s(c["copy"])) at \(head)")
                 }
             }
+            // A slot whose bytes aren't UTF-8 counts as empty: the put replaces it.
+            let replaced = custodyPutCheck(objectJson: custObjects["e1-dev-mac"]!, linkHost: "host-a", log: custLogs[6]!,
+                slot: Data([0xff, 0xfe, 0x7b, 0x80]))
+            try eq(replaced.outcome, "stored")
+            try eq(replaced.slotUnreadable, true)
+        }
+        check("custody: the custody file's unlock hints") {
+            let at7 = custLogs[7]!
+            let book = PushHintBook()
+            var opens: [String] = []
+            for c in a(cust["unlock_hints"]).map(o) {
+                let object = o(c["object"])
+                let json = js(object)
+                let created = u(o(object["body"])["created_at"])
+                _ = try verifyUnlockHint(hintJson: json, log: at7, nowMs: created, verifier: .relay)
+                let hint = try verifyUnlockHint(hintJson: json, log: at7, nowMs: created, verifier: .client)
+                try hint.checkSealed()
+                try eq(hex(try signedObjectInfo(json: json).signingInput), s(o(c["details"])["signing_input"]))
+                try eq(hint.unlock().unlockId, s(o(object["body"])["unlock_id"]))
+                try eq(try book.offerUnlock(hint: hint), .accepted)
+                switch hint.state() {
+                case let .open(deviceId, _, _):
+                    let plain = try hint.open(provider: custProvider, encKeyId: "\(deviceId)/enc", deviceId: deviceId)
+                    try eq("{\"request_hash\":\"\(plain.requestHash)\"}", s(o(c["details"])["plain_jcs"]))
+                    opens.append(deviceId)
+                case let .resolved(reason, _):
+                    try eq(reason, .granted)
+                    try eq(try book.isUnlockResolved(unlock: hint.unlock()), true)
+                }
+            }
+            try eq(opens, custodyCustodians(log: at7).map { $0.deviceId })
         }
         check("custody: the requests and every request check (its denial)") {
             for r in a(cust["requests"]).map(o) {
@@ -4557,7 +4591,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 193)
+        XCTAssertEqual(passed, 194)
     }
 }
 

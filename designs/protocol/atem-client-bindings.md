@@ -1258,15 +1258,21 @@ stored?, slot_unreadable}` (`outcome` the wire's: `stored`, `unchanged`,
 `not_this_host`, `binding`, `head_unknown`, `host_not_current`,
 `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`,
 `not_a_custodian`, `not_for_this_key`, `bad_sealed`; `stored` the slot's
-object after the put, verbatim); `custody_slot_of(object_json)`;
-`custody_station_keeps(slot, copy_json, log)` (the deletions at a head).
+object after the put, verbatim). The slot's bytes go in, and `stored`
+comes out, **as bytes** (`Data`, `ByteArray`, `Uint8Array`), as the core
+takes them: bytes that aren't UTF-8 are passed as they are and count as
+empty (`slot_unreadable`), never read lossily. `custody_slot_of(object_json)`;
+`custody_station_keeps(slot, copy, log)` (the deletions at a head; `copy`
+the slot's bytes).
 **The read, the judgment and the write are one atomic step per slot** (a
 compare-and-swap, or the slot's row locked), as are the deletions. The
 frames are `relay_decode_to_station`'s `CustodyPut{request_id,
 object_json}` and `relay_decode_to_host`'s `CustodyPutResult{request_id,
 outcome, stored_json?}` (each object kept as its exact text), with
-`relay_custody_put`, `relay_custody_put_result` and
-`relay_custody_put_result_answers(put, result)` (§9 "Custody puts"). The
+`relay_custody_put`, `relay_custody_put_answer(request_id, answer)` (the
+frame straight from `custody_put_check`'s answer; `stored` that isn't
+UTF-8 is refused `malformed`, never changed), `relay_custody_put_result`
+and `relay_custody_put_result_answers(put, result)` (§9 "Custody puts"). The
 per-device read's challenge is Astation's format; the core reserves only
 its label, `custody_read_label()` (`astation-custody-read-v1`).
 
@@ -1275,11 +1281,11 @@ its label, `custody_read_label()` (`astation-custody-read-v1`).
 | call | what it does |
 |---|---|
 | `unlock_request_parse(statement)`, `unlock_request_hash(statement)`, `unlock_info(account, device_id, storage_kid, request_hash)` | `atem-unlock-request-v1`'s one reader (at most 1 KiB, nine fields by their rules: `Custody{malformed}`), its SHA-256 (what a grant names and a hint seals), and the HPKE `info` of a key released to its `e_pub` |
-| `unlock_check_request(log, custodian, held_json?, statement, signature, now, mode)` | the custodian's checks 1 to 7 before any prompt (`not_a_custodian`, also on a frozen list; `bad_request`; `no_custody`; `bad_request`; `storage_kid_not_current` with `held`; `time`, 300 s; `copy_too_old`, beyond W outside the stale-key path), `mode` `Prompt`, `Stale` (the stale-key path the owner chose) or `Auto`: the `CheckedUnlockRequest` handle (`request()`, `statement()`, `request_hash()`, `held()`, `custodian()`, `mode()`, `verdict()`: `Prompt`, `StaleKeyPrompt{stale_key: UnlockStaleKey{days, host, date, text}}` or `AutoRelease`, and `confirmations()`). Each refusal's `denied` is recorded by the host and never ends the unlock |
+| `unlock_check_request(log, custodian, held_json?, statement, signature, now, mode)` | the custodian's checks 1 to 7 before any prompt (`not_a_custodian`, also on a frozen list; `bad_request`; `no_custody`; `bad_request`; `storage_kid_not_current` with `held`; `time`, 300 s; `copy_too_old`, beyond W outside the stale-key path), `mode` `Prompt`, `Stale` (the stale-key path the owner chose) or `Auto` (not built: build step 7's auto-unlock; its `AutoRelease` verdict lists no confirmation, but a grant's `sign_request()` still says `fresh_confirmation: true`): the `CheckedUnlockRequest` handle (`request()`, `statement()`, `request_hash()`, `held()`, `custodian()`, `mode()`, `verdict()`: `Prompt`, `StaleKeyPrompt{stale_key: UnlockStaleKey{days, host, date, text}}` or `AutoRelease`, and `confirmations()`). Each refusal's `denied` is recorded by the host and never ends the unlock |
 | `UnlockGrantRequest(log, checked, storage_key, now, key_id)` | the grant built at the custodian's list and clock, the checks run again (the owner may have taken a while: a verdict that would now ask more, `copy_too_old`; a key that isn't the held copy's, `no_custody`; each with `denied`), the key sealed to `e_pub` with a fresh ephemeral, held as its exact bytes (an immutable handle; the key argument wiped once used). `UnlockGrantRequest.with_ikm` (feature `test-vectors` only) reproduces the vectors |
 | `request.sign_request()` / `statement()` / `statement_bytes()` / `signer()` / `confirmations()` / `verdict()` / `stale_key()` / `encapped_key()` / `ciphertext()` | the `SignRequest` for `key_id`: purpose `UnlockGrant`, `fresh_confirmation: true`, `label` `atem-unlock-grant-v2`, `input` the statement itself, `body_json` `{"type":"atem-unlock-grant-v2","account","signer","device_id","storage_kid","request_hash","sealed_hash","confirmations","stale_key"?}` (§3); the held statement's fields (`UnlockGrantInfo`) and bytes; the confirmations the owner gives, in order; the stale-key facts |
 | `request.finish(signature, confirmed, log, now)` | the grant on the wire (`UnlockGrantWire{statement, signature, encapped_key, ciphertext}`), released only if `confirmed` are exactly the verdict's (`Custody{confirmations}`: the stale-key one is never skipped), the signature (64-byte `r‖s`, either S, normalized to low S) is the custodian's over the held statement (`bad_signature`), and every check holds at **the app's list and clock as they are after the prompt returned** (`Custody{code, denied}`: a host removed, the custodian demoted, a request past 300 s meanwhile) |
-| `sign_unlock_grant(provider, request, confirmed, log, clock)` (Swift, Kotlin; JS `signUnlockGrant(store, request, confirmed, log, now)` with a `SoftwareKeyStore`, tests and tools) | the provider asked (only when `confirmed` are the verdict's), then `log` (the app's live list) and the `CustodianClock` (`now_ms()`: the app's `custodian_now`, its high-water mark stored first) read once it returned, then `finish`: `signing_failed` when the provider declines or fails |
+| `sign_unlock_grant(provider, request, confirmed, log, clock)` (Swift, Kotlin; JS `signUnlockGrant(store, request, confirmed, log, now)` with a `SoftwareKeyStore`, tests and tools) | the provider asked (only when `confirmed` are the verdict's), then `log` (the app's live list) and the `CustodianClock` (`now_ms()`: the app's `custodian_now`, its high-water mark stored first) read once it returned, then `finish`: `cancelled` when the owner declines (`ProviderError.Cancelled`: answer nothing, the unlock stays open for the other custodians), `signing_failed` when the provider fails otherwise |
 | `unlock_released(held_json, released_at)`, `unlock_release_alarm(log, newer_json)` | the release log's entry for a release (`UnlockReleased`, kept durably per host), and the alarm a newer copy raises against it (`UnlockReleaseAlarm{host, released, date, text}`, or none): pass only a copy whose read passed checks 2 to 13 |
 | `unlock_check_grant(log, grant, request, account_id, device_id)` | the host's check of a grant for its request in flight, steps 1 to 4 at its committed head (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`): the `UnlockCheckedGrant` handle (`grant()`, `signer()`, `storage_kid()`, `info()`, `encapped_key()`, `ciphertext()`, `finish_open(opened?)`: step 5, `open_failed`); a custodian may check its own grant so |
 | `unlock_grant_parse(statement)`, `unlock_grant_to_json(grant)`, `unlock_grant_from_json(json)` | a grant's statement read strictly (a v1 grant `malformed`), and its wire JSON (`unlock_answer`'s `grant`, the Mac link's `unlockGrant`) written canonically and read strictly |
@@ -1337,12 +1343,23 @@ Tests: `custody/custody-v1.json` runs in the core's `tests/custody.rs` and
 `tests/custody_unlock.rs`, the FFI's `tests/custody.rs` (every object,
 read, bridge, Station sequence, `station_keeps` case, request check,
 release log, grant and grant check; the host's builders and the grants'
-`ikm_e` with `host` and `test-vectors`) and twelve checks in each
-conformance suite; `r9-vectors-push-hint`'s `unlock_*` in the core's
+`ikm_e` with `host` and `test-vectors`) and thirteen checks in each
+conformance suite (the file's own `unlock_hints` among them);
+`r9-vectors-push-hint`'s `unlock_*` in the core's
 `tests/unlock_carrier.rs`, the FFI's `tests/unlock_hints.rs` and the
 suites; `r9-vectors-station-calls`' `custody` section in the FFI's
-`tests/station.rs` and the suites. The host's own reading of the Station's
-answers (`custody::read_answer`) and its run (`UnlockRun`) aren't exported:
+`tests/station.rs` and the suites. `ClientConnection::send_unlock_get` and
+`send_unlock_answer` run against the test host in the FFI's
+`tests/no_lock_during_signing.rs` (refused without `host.unlock`, the
+hinted request, a denial and a grant, a request that isn't the hinted one),
+and their argument conversions in the WASM flows. **The suites skip
+`host_answers` on purpose** (13 cases): they are the host's own reading of
+its Station's answers (`custody::read_answer`, with its write log and the
+keys it holds), which the bindings deliberately don't export; the FFI's
+`tests/custody.rs` writes and reads each one's frames, and the core's
+`tests/custody.rs` runs the readings. The host's own reading of the
+Station's answers (`custody::read_answer`) and its run (`UnlockRun`)
+aren't exported:
 the core's tests run `host_answers` and `unlock_runs`.
 
 ### Control records (delegated host work)
@@ -1693,7 +1710,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Stored{code, detail}` | a stored snapshot didn't load. `MembershipLog::from_stored`: `too_large` (over 16 MiB), `malformed` (not strict JSON, not an object, no `v`, no `account_id`/`genesis_hash`), `unsupported_version` (a `v` other than 1), `account_mismatch`, `genesis_mismatch` (the snapshot's are not the caller's anchors), `stored_invalid` (the shared verifier refused it, or it isn't exactly `stored_json()`'s form); a malformed anchor argument is `Invalid`. `ControlStateHandle::from_json` (§9): `too_large` (over 64 MiB), `malformed` (not strict JSON, not an object, no `v`, an `account_id` or `genesis_hash` missing or not readable: such a header names no list; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `unsupported_version` (a `v` other than 2: amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `account_mismatch`, `genesis_mismatch` (a well-formed header naming another device list: delete the state and start with `new`), `stored_invalid` (the state's own rules refuse it, or it isn't exactly `to_json()`'s form). `control_state_from_parts` (§9; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: new): `too_large` (over 64 MiB in all), `malformed` (a part that isn't strict JSON), `stored_invalid` (a principal given twice; a part of this list its rules refuse, that isn't exactly `part()`'s form, or whose principal is no principal; a part whose device list can't be read); never `account_mismatch` or `genesis_mismatch` (another list's parts are reported in `foreign`) |
 | `Report{code, detail}` | a member's verifier report, its challenge or its build refused: `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `expired` (the verifier's order); the reporter's `origin_mismatch` and `signing_failed` (JS `kind: "report"`; a new variant: a source change for an exhaustive switch). A manager's signer report (§2 "A manager's signed signer report") adds `not_a_manager`, `recovery_mismatch`, `records_mismatch` and `processes_mismatch` (v2, its roster), in its own order. A manager's Station binding proof (§2 "A manager's Station binding proof") uses `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager`, `bad_signature`, `stale_log`, `fork`, `challenge_mismatch`, `expired` in its verifier's order, and its builder adds `origin_mismatch`, `signer_mismatch` and `binding_mismatch` |
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
-| `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`confirmations`, `bad_signature`, `signing_failed`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
+| `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -1853,7 +1870,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (191 checks in JS, 193 in Kotlin and in Swift: the same 191
+- **Conformance** (192 checks in JS, 194 in Kotlin and in Swift: the same 192
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -1876,15 +1893,17 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (with a CryptoKit `AppKeyProvider`).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
-  `tests/unlock_carrier.rs` in the core; twelve conformance checks per
-  language, of the 191 and 193 above): `custody/custody-v1.json`'s
+  `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
+  language, of the 192 and 194 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
   bridges, Station sequences with the deletions, request checks with their
   denials, release logs, grants and grant checks, a custodian's grant
   (purpose `UnlockGrant`, `finish` after the prompt, the vector's grant from
-  its `ikm_e`); `r9-vectors-station-calls`' `custody` frames;
+  its `ikm_e`), the file's own `unlock_hints` (both verifiers at head 7,
+  opened by their custodians, kept by a book); `r9-vectors-station-calls`'
+  `custody` frames;
   `r9-vectors-push-hint`'s unlock hints (both verifiers, open, acks, the 34
   refusals with the book, sequences, other kinds) and ops (every message
   read or refused, the resend digests).
@@ -2834,9 +2853,9 @@ Station reads the frame with `relay_decode_to_station` (`CustodyPut`, the
 object as its exact text: a frame whose object isn't a strict I-JSON
 object is dropped unanswered), looks up the slot `custody_slot_of` names,
 judges the put with `custody_put_check(object_json, link_host, log,
-slot)` at its own head (`link_host` the host the link proved), writes a
-`stored` put verbatim, and answers `relay_custody_put_result(request_id,
-outcome, stored_json)` with the answer's `outcome` and `stored`. The read,
+slot)` at its own head (`link_host` the host the link proved; `slot` the
+bytes it holds, as they are), writes a `stored` put verbatim, and answers
+`relay_custody_put_answer(request_id, answer)`. The read,
 the judgment and the write are one atomic step per slot (a compare-and-swap,
 or the slot's row locked); at each head it deletes what
 `custody_station_keeps` refuses, against the bytes judged. It serves each
