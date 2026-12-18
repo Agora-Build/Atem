@@ -176,7 +176,9 @@ pub(crate) async fn run_with(
                 return match (ok, error) {
                     (true, _) => {
                         if let Some(host_trust_gen) = custody_gen {
-                            await_custody(&mut client, host_trust_gen, ui, CUSTODY_WAIT).await;
+                            // A debug build's test hook may shorten it.
+                            let wait = super::test_hooks::custody_wait().unwrap_or(CUSTODY_WAIT);
+                            await_custody(&mut client, host_trust_gen, ui, wait).await;
                         }
                         Ok(())
                     }

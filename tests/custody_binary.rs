@@ -732,8 +732,12 @@ fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
 /// list and requires the proxied proof, and the runtime's next link (the
 /// operation's proves no route, ruling O7) becomes the rig's. The CLI, the
 /// reveal, and the types of what the runtime sent Astation meanwhile.
-fn pair(rig: &mut Rig, ceremony: &mut Ceremony) -> (support::Frontend, Value, Vec<String>) {
-    let mut cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
+fn pair(
+    rig: &mut Rig,
+    ceremony: &mut Ceremony,
+    env: &[(&str, &str)],
+) -> (support::Frontend, Value, Vec<String>) {
+    let mut cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, env);
     let mut seen = Vec::new();
     let (link, commit) = astation_saw(rig, "verifyCommit", &mut seen);
     rig.astation
@@ -782,8 +786,9 @@ fn cli_wrote(cli: &support::Frontend, text: &str) {
 
 /// The custody plan's row 12 through the real `atem pair`, behind the
 /// gate, on a profile an earlier pairing (generation 1) left its keys and a
-/// custody alarm on: the ceremony reveals fresh device keys, not the ones
-/// pinned before; at the pin the old key files are retired
+/// custody alarm on, the real cred agent still unlocked with those keys:
+/// the ceremony reveals fresh device keys, not the ones pinned before; the
+/// agent ends holding the new ones; at the pin the old key files are retired
 /// (`<name>.retired-<stamp>`, byte for byte) and the CLI says the alarm of
 /// generation 1 is cleared; no `storageKeyRotate` goes. The operation ends;
 /// the runtime's next link proves its route, the first rotation of
@@ -802,8 +807,18 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
     let trust: Value =
         serde_json::from_slice(&std::fs::read(cred.join("state.json")).unwrap()).unwrap();
     let old_sign_pub = trust["astations"][ASTATION]["device_sign_pub"].clone();
+    // The agent from the earlier pairing, still unlocked with its keys.
+    rig.start_agent();
+    rig.unlock();
+    let held = |rig: &Rig| rig.ask(serde_json::json!({"op": "public_keys", "v": 2}));
+    assert_eq!(
+        held(&rig)["reply"]["device_sign_pub"],
+        old_sign_pub,
+        "{}",
+        held(&rig)
+    );
     let mut ceremony = Ceremony::new(ACCOUNT);
-    let (mut cli, reveal, seen) = pair(&mut rig, &mut ceremony);
+    let (mut cli, reveal, seen) = pair(&mut rig, &mut ceremony, &[]);
     assert_ne!(
         reveal["data"]["device_sign_pub"], old_sign_pub,
         "fresh keys, not the ones pinned before"
@@ -854,6 +869,11 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
     assert_eq!(status["pending"], false, "{status}");
     assert_eq!(status["last_complete"]["host_trust_gen"], 2, "{status}");
     assert_ne!(rig.kid_of("device_keys.sealed").as_deref(), Some(OLD_KID));
+    assert_eq!(
+        held(&rig)["reply"]["device_sign_pub"],
+        reveal["data"]["device_sign_pub"],
+        "the agent holds the new keys"
+    );
     assert!(
         !rig.plain_keys(),
         "the plain file goes at the first rotation"
@@ -869,7 +889,8 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
 
 /// The custody plan's row 12, ruling O7: `atem pair` on a fresh profile
 /// behind the gate, its runtime's next link never served by the Station (no
-/// proof, no `heads`): after 60 s the CLI says custody is pending, with the
+/// proof, no `heads`): at the end of its wait (60 s; 3 s here, the debug
+/// hook `ATEM_TEST_CUSTODY_WAIT_MS`) the CLI says custody is pending, with the
 /// runtime's `Custody:` line (waiting for the Station link) and that `atem
 /// status` shows when it completes, and exits 0: the pairing succeeded. The
 /// plain `device_keys` file stays; once the Station serves the link the
@@ -882,11 +903,16 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
 fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
     let mut rig = Rig::start(Setup::pairing(1));
     let mut ceremony = Ceremony::new(ACCOUNT);
-    let (mut cli, _, seen) = pair(&mut rig, &mut ceremony);
+    let (mut cli, _, seen) = pair(
+        &mut rig,
+        &mut ceremony,
+        &[("ATEM_TEST_CUSTODY_WAIT_MS", "3000")],
+    );
     cli_wrote(&cli, "Custody pending");
     assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
     let written = cli.written();
     for line in [
+        "Waiting up to 3 s for the first custody rotation",
         "Custody: pending: no custodian holds this host's storage key yet",
         "a rotation waits for the Station link (its route proof and heads)",
         "`atem status` shows when it completes",
