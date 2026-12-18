@@ -2854,7 +2854,7 @@ impl R9Host {
         re: Option<&str>,
         parts: &mut Parts<'_, J>,
     ) {
-        use atem_client::session::unlock::{UnlockAnswer, UnlockError, UnlockGet, may_unlock};
+        use atem_client::session::unlock::{UnlockAnswer, UnlockError, UnlockGet};
         let mono = parts.now.host.mono_ms;
         let refuse = |me: &mut Self, refusal: UnlockError| {
             me.seal_to(att, &refusal.to_error(re).to_bytes(), mono);
@@ -2868,15 +2868,12 @@ impl R9Host {
             Ok(op) => op,
             Err(why) => return refuse(self, UnlockError::InvalidRequest(why)),
         };
-        let custodian = match (&parts.list, &authority.principal) {
-            (DeviceList::Open { m, .. }, Principal::Native { device_id })
-                if may_unlock(m.membership(), &authority.principal)
-                    && atem_client::custody::custodian(m.membership(), device_id)
-                        .is_some_and(|c| c.auth_key == authority.key) =>
-            {
-                device_id.clone()
-            }
-            _ => return refuse(self, UnlockError::Forbidden),
+        let custodian = match &parts.list {
+            DeviceList::Open { m, .. } => unlock_custodian(m.membership(), authority),
+            _ => None,
+        };
+        let Some(custodian) = custodian else {
+            return refuse(self, UnlockError::Forbidden);
         };
         if self.unlock_calls.len() >= MAX_UNLOCK_CALLS {
             self.input_log.log(mono, || {
@@ -4305,6 +4302,25 @@ fn alert_push_key(list: &DeviceList<'_>, alert_id: &str) -> Option<atem_client::
         pin.host_trust_gen,
         alert_id,
     ))
+}
+
+/// The device id of `authority` when it may call the unlock ops at
+/// `list`'s head (the host's committed head): a native member that is a
+/// custodian there (`may_unlock`: in effect, holding `manage`, a P-256
+/// `auth_key`; nobody on a frozen list), and whose channel was admitted
+/// with that same `auth_key` (Atem's reading R67, as `holds_manage`
+/// checks a manager's key).
+pub(crate) fn unlock_custodian(
+    list: &atem_client::membership::Membership,
+    authority: &Authority,
+) -> Option<String> {
+    let Principal::Native { device_id } = &authority.principal else {
+        return None;
+    };
+    (atem_client::session::unlock::may_unlock(list, &authority.principal)
+        && atem_client::custody::custodian(list, device_id)
+            .is_some_and(|c| c.auth_key == authority.key))
+    .then(|| device_id.clone())
 }
 
 /// An unlock's push identity on this host (R9.9, `unlock_requested`): the

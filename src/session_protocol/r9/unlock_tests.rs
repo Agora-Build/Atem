@@ -439,3 +439,86 @@ fn hints_queued_while_the_link_is_down() {
         .collect();
     assert_eq!(opens, [U1, U1]);
 }
+
+/// R67: the ops need a custodian at the committed head whose channel was
+/// admitted with that custodian's own `auth_key`; the same device id with
+/// another key, a member without `manage`, a service, or a frozen list's
+/// custodian may not call them (`unlock_custodian`, `R9Host::unlock_op`'s
+/// check).
+#[test]
+fn only_a_custodian_admitted_with_its_own_key_may_call_the_ops() {
+    use atem_client::KeyProvider;
+    use atem_client::principal::{Authority, ClientKind, Permission};
+    let rig = rig();
+    let native = |device: &str, key_of: &str| Authority {
+        principal: atem_client::channel::Principal::Native {
+            device_id: device.into(),
+        },
+        client_kind: ClientKind::Native,
+        key: rig.log.keys.public_key(&r9log::auth(key_of)).unwrap(),
+        permissions: [Permission::View, Permission::Control].into(),
+        scope: None,
+        expires_at: None,
+        issuer: None,
+    };
+    let list = &rig.log.log;
+    assert_eq!(
+        unlock_custodian(list, &native(KEEPER, KEEPER)).as_deref(),
+        Some(KEEPER)
+    );
+    assert_eq!(
+        unlock_custodian(list, &native(MAC, MAC)).as_deref(),
+        Some(MAC)
+    );
+    assert_eq!(
+        unlock_custodian(list, &native(KEEPER, MAC)),
+        None,
+        "another key than the custodian's"
+    );
+    assert_eq!(
+        unlock_custodian(list, &native("dev-phone", "dev-phone")),
+        None,
+        "no manage"
+    );
+}
+
+/// A custodian demoted mid-unlock (no `manage` any more): the demotion
+/// fences its open channel, and on a channel it opens again (still a native
+/// member with `control`) its ops get `forbidden`.
+#[test]
+fn a_custodian_demoted_mid_unlock_is_forbidden() {
+    let mut rig = rig();
+    rig.connect("ch-mac", mac());
+    rig.advance(1000);
+    rig.connect("ch-keeper", keeper());
+    send_raw(&mut rig, "ch-keeper", &unlock_get(U1));
+    assert_eq!(rig.engine.take_unlock_calls().len(), 1, "a custodian's");
+    let demotion = rig.log.set_native_roles(KEEPER, &["control", "view"]);
+    super::push_tests::carry(&mut rig, "ch-mac", &demotion);
+    assert_eq!(
+        rig.refused("ch-keeper").0,
+        "closed",
+        "fenced by the demotion"
+    );
+    rig.advance(1000);
+    rig.connect("ch-keeper-again", keeper());
+    send_raw(&mut rig, "ch-keeper-again", &unlock_get(U1));
+    let reply = &replies(&mut rig, "ch-keeper-again")[0];
+    assert_eq!(reply["code"], "forbidden", "{reply}");
+    assert!(rig.engine.take_unlock_calls().is_empty());
+}
+
+/// More than 64 unlock ops waiting for the runtime: `busy`.
+#[test]
+fn unlock_ops_waiting_for_the_runtime_are_bounded() {
+    let mut rig = rig();
+    rig.connect("ch-keeper", keeper());
+    for _ in 0..64 {
+        send_raw(&mut rig, "ch-keeper", &unlock_get(U1));
+    }
+    assert!(replies(&mut rig, "ch-keeper").is_empty(), "all waiting");
+    send_raw(&mut rig, "ch-keeper", &unlock_get(U1));
+    let reply = &replies(&mut rig, "ch-keeper")[0];
+    assert_eq!(reply["code"], "busy", "{reply}");
+    assert_eq!(rig.engine.take_unlock_calls().len(), 64);
+}

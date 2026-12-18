@@ -893,12 +893,16 @@ impl HostPush {
             }
         }
         // An unlock's hints go to its custodians: one no longer a custodian
-        // at the head (removed, demoted) is never sent its hint again.
-        let custodians: std::collections::BTreeSet<String> =
+        // at the head (removed, demoted) is never sent its hint again (read
+        // only while an unlock is tracked: never with the gate off).
+        let custodians: std::collections::BTreeSet<String> = if self.unlocks.is_empty() {
+            Default::default()
+        } else {
             atem_client::custody::custodians(membership)
                 .into_iter()
                 .map(|c| c.device_id)
-                .collect();
+                .collect()
+        };
         for (id, t) in self.unlocks.iter_mut() {
             let stale: Vec<Identity> = t
                 .unacked
