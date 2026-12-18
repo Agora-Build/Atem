@@ -204,7 +204,10 @@ impl Outcome {
 pub type RunId = u64;
 
 /// A grant the cred agent is judging (or about to), counted on its run
-/// while it is out ([`Unlocks::begin_grant`], [`Unlocks::end_grant`]).
+/// while it is out ([`Unlocks::begin_grant`], [`Unlocks::end_grant`]). A
+/// ticket dropped before it was ended (the operation's future dropped
+/// while the agent judges, its CLI gone; a job dropped) ends it as not
+/// taken, so the run's count never stays up (row 11's re-review, R1).
 pub struct GrantTicket {
     pub run: RunId,
     pub unlock_id: String,
@@ -213,6 +216,17 @@ pub struct GrantTicket {
     /// The request's statement, standard base64 (what
     /// `custody_unlock_finish` takes).
     pub request: String,
+    unlocks: Unlocks,
+    ended: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for GrantTicket {
+    fn drop(&mut self) {
+        if !self.ended.load(std::sync::atomic::Ordering::SeqCst) {
+            let unlocks = self.unlocks.clone();
+            unlocks.end_grant(self, GrantEnd::NotTaken);
+        }
+    }
 }
 
 /// How the cred agent answered a grant.
@@ -695,22 +709,33 @@ impl Unlocks {
         )))
     }
 
-    /// A grant for `unlock_id` goes to the agent: counted on its run while
-    /// it is out, so no other end of the run is final until it is judged
-    /// ([`Unlocks::end_grant`]). None when the request isn't open or the
-    /// run is ending: the grant is answered `ended`, never judged.
-    pub fn begin_grant(&self, unlock_id: &str) -> Option<GrantTicket> {
+    /// A grant for `unlock_id` goes to the agent at `now` (host clock):
+    /// counted on its run while it is out, so no other end of the run is
+    /// final until it is judged ([`Unlocks::end_grant`]). None when the
+    /// request isn't open, its time has passed (during a hold, when
+    /// nothing expires: only the grants already out are judged, re-review
+    /// R3), or the run is ending: the grant is answered `ended`, never
+    /// judged.
+    pub fn begin_grant(&self, unlock_id: &str, now: u64) -> Option<GrantTicket> {
         use base64::Engine;
-        let mut state = self.state();
-        let run = state.run_of(unlock_id)?;
-        let request = run.open_requests().find(|r| r.unlock_id == unlock_id)?;
-        let request = base64::engine::general_purpose::STANDARD.encode(&request.statement);
-        run.out += 1;
+        let (run, agent, request) = {
+            let mut state = self.state();
+            let run = state.run_of(unlock_id)?;
+            let request = run
+                .open_requests()
+                .find(|r| r.unlock_id == unlock_id && now < r.expires_at)?;
+            let request = base64::engine::general_purpose::STANDARD.encode(&request.statement);
+            run.out += 1;
+            (run.id, run.agent.clone(), request)
+        };
+        // Made with the record unlocked: a ticket's drop takes it.
         Some(GrantTicket {
-            run: run.id,
+            run,
             unlock_id: unlock_id.to_owned(),
-            agent: run.agent.clone(),
+            agent,
             request,
+            unlocks: self.clone(),
+            ended: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -723,7 +748,11 @@ impl Unlocks {
     /// (`ended`), the run ending `UnlockedMeanwhile` once no grant of it is
     /// out. A grant not taken changes nothing but the count (`Closed`).
     /// When the last grant out is judged, the end that waited applies.
+    /// A ticket is ended once: again (or its drop after) changes nothing.
     pub fn end_grant(&self, ticket: &GrantTicket, end: GrantEnd) -> Step {
+        if ticket.ended.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Step::Closed;
+        }
         let mut state = self.state();
         let Some(run) = state.run_mut(ticket.run) else {
             return Step::Closed;
@@ -941,13 +970,14 @@ impl Unlocks {
         }
     }
 
-    /// `unlock_get`: the open request's statement and signature, none for
-    /// an unknown or ended `unlock_id`, or a run that is ending
+    /// `unlock_get` at `now` (host clock): the open request's statement
+    /// and signature, none for an unknown or ended `unlock_id`, one whose
+    /// time has passed (during a hold), or a run that is ending
     /// (`stale_target`).
-    pub fn pending(&self, unlock_id: &str) -> Option<(Vec<u8>, [u8; 64])> {
+    pub fn pending(&self, unlock_id: &str, now: u64) -> Option<(Vec<u8>, [u8; 64])> {
         self.state().run.as_ref().and_then(|run| {
             run.open_requests()
-                .find(|r| r.unlock_id == unlock_id)
+                .find(|r| r.unlock_id == unlock_id && now < r.expires_at)
                 .map(|r| (r.statement.clone(), r.signature))
         })
     }

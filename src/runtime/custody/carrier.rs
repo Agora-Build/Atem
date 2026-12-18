@@ -274,7 +274,7 @@ impl Carrier {
             UnlockOp::Get(get) => {
                 let pending = self
                     .unlocks
-                    .pending(&get.unlock_id)
+                    .pending(&get.unlock_id, now)
                     .and_then(|(r, s)| UnlockPending::new(&get.id, &get.unlock_id, &r, &s).ok());
                 return match pending {
                     Some(pending) => reply(pending.to_json().to_string().into_bytes()),
@@ -355,7 +355,7 @@ impl Carrier {
                 UnlockOutcome::Refused,
             ));
         };
-        let Some(ticket) = self.unlocks.begin_grant(&answer.unlock_id) else {
+        let Some(ticket) = self.unlocks.begin_grant(&answer.unlock_id, now) else {
             // The unlock ended, or is ending: nothing to judge.
             let judged = Final::of_step(Step::Closed);
             self.unlocks.record(&call.custodian, &answer, judged);
@@ -397,7 +397,13 @@ impl Carrier {
             job.grant.clone(),
         );
         std::thread::spawn(move || {
-            let answered = judge(agent.as_ref(), &request, &grant);
+            // A judgement that panics still answers (a fault of the host's,
+            // recorded nowhere), so its slot frees and the next grant goes
+            // (row 11's re-review, R2).
+            let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                judge(agent.as_ref(), &request, &grant)
+            }))
+            .unwrap_or_else(|_| Err((None, "the cred agent's judgement failed".to_owned())));
             let _ = done.send((id, answered));
         });
     }

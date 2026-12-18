@@ -6405,7 +6405,14 @@ custody gate until the cutover; `runtime/custody/{unlock,carrier}.rs`,
   even when its own request's time passed meanwhile, resolving every
   unlock of the run (a retry's too); a held denial then gets `ended`.
   When every grant out was refused, the end that waited applies (the
-  denial `accepted`). The hold lasts the agent's judgement.
+  denial `accepted`). The hold lasts while any grant of the run is with
+  the agent or queued for it: up to 16 judgements one after another,
+  each bounded by the agent client's 30 s wait for a reply. A grant whose
+  judgement can't finish still releases the hold: the command's going
+  away releases its link grant, and a judgement that fails (a panic
+  included) answers `refused`, recorded nowhere. During the hold a
+  request whose time has passed takes no new grant and is no longer
+  handed out: only the grants already out are judged.
 - A grant is judged by the cred agent off the runtime's pass (steps 1 to
   5 and the sealed file), one at a time on one thread, the rest waiting in
   order (at most 16; more is `busy`); its `unlock_result` waits for that

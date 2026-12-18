@@ -30,6 +30,8 @@ struct Gate {
     inner: Arc<dyn CredAgentApi>,
     hold: AtomicBool,
     fail: AtomicBool,
+    /// The judgement panics (a bug in it, injected).
+    panics: AtomicBool,
     /// Finishes in the agent now, and the most at once.
     judging: AtomicU64,
     most: AtomicU64,
@@ -42,6 +44,10 @@ impl CredAgentApi for Gate {
         }
         let now = self.judging.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
+        if self.panics.load(Ordering::SeqCst) {
+            self.judging.fetch_sub(1, Ordering::SeqCst);
+            panic!("an injected panic in the judgement");
+        }
         let answered = (|| {
             if self.fail.load(Ordering::SeqCst) {
                 anyhow::bail!("the cred agent isn't running");
@@ -82,6 +88,7 @@ impl Rig {
                 inner,
                 hold: AtomicBool::new(false),
                 fail: AtomicBool::new(false),
+                panics: AtomicBool::new(false),
                 judging: AtomicU64::new(0),
                 most: AtomicU64::new(0),
             }),
@@ -746,4 +753,44 @@ fn grants_go_to_the_agent_one_at_a_time_and_are_bounded() {
     let replies = rig.settle();
     assert_eq!(replies.len(), MAX_COPIES_WAITING + MAX_GRANTS - 1);
     assert_eq!(rig.gate.most.load(Ordering::SeqCst), 1, "one at a time");
+}
+
+/// Re-review R2: a judgement that panics frees its slot: its grant is
+/// answered `refused` as a fault of the host's (recorded nowhere), the run's
+/// count drops, and the next grant (here its resend) is judged.
+#[test]
+fn a_panic_in_the_judgement_frees_its_slot() {
+    let mut rig = Rig::new();
+    let (id, wire) = rig.start(U1);
+    rig.gate.panics.store(true, Ordering::SeqCst);
+    let key = rig.server.storage_keys[KID];
+    let grant = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
+    assert!(
+        rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(grant.clone())))
+            .is_none()
+    );
+    assert_eq!(outcome(&rig.settle()[0]), "refused");
+    assert!(matches!(
+        &rig.carrier.unlocks.take_events(id)[..],
+        [Event::GrantRefused {
+            host_fault: true,
+            ..
+        }]
+    ));
+    assert_eq!(rig.carrier.unlocks.out(id), 0);
+    assert_eq!(
+        rig.carrier.unlocks.first(CUSTODIAN, &grant),
+        None,
+        "recorded nowhere"
+    );
+    rig.gate.panics.store(false, Ordering::SeqCst);
+    let resend = UnlockAnswer {
+        id: new_id(),
+        ..grant
+    };
+    assert!(
+        rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(resend)))
+            .is_none()
+    );
+    assert_eq!(outcome(&rig.settle()[0]), "accepted");
 }

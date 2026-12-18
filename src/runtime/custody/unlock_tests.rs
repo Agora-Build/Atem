@@ -89,7 +89,7 @@ fn grant() -> UnlockAnswer {
 /// when it was never sent to the agent (the request not open, the run
 /// ending).
 fn agent(rig: &Rig, unlock_id: &str, end: GrantEnd) -> Option<Step> {
-    let ticket = rig.unlocks.begin_grant(unlock_id)?;
+    let ticket = rig.unlocks.begin_grant(unlock_id, rig.at())?;
     Some(rig.unlocks.end_grant(&ticket, end))
 }
 
@@ -123,10 +123,10 @@ fn a_run_orders_its_hints_and_serves_its_request() {
     assert!(rig.unlocks.knows(U1, rig.at()));
     assert!(!rig.unlocks.knows(U2, rig.at()));
     assert_eq!(
-        rig.unlocks.pending(U1),
+        rig.unlocks.pending(U1, rig.at()),
         Some((request.statement.clone(), [7; 64]))
     );
-    assert_eq!(rig.unlocks.pending(U2), None);
+    assert_eq!(rig.unlocks.pending(U2, rig.at()), None);
     assert!(rig.unlocks.is_open(id, U1));
     assert!(rig.unlocks.open(U1));
     assert_eq!(rig.unlocks.outcome(id), None);
@@ -248,7 +248,11 @@ fn the_owners_denial_ends_the_run_and_resolves_both_unlocks() {
         Judged::Now(UnlockOutcome::Ended)
     );
     assert!(rig.unlocks.take_orders().is_empty(), "resolved once");
-    assert_eq!(rig.unlocks.pending(U1), None, "an ended unlock is stale");
+    assert_eq!(
+        rig.unlocks.pending(U1, rig.at()),
+        None,
+        "an ended unlock is stale"
+    );
     assert!(rig.unlocks.knows(U1, rig.at()), "but still known");
     // Nothing reaches the operation for an answer that changed nothing.
     assert!(rig.unlocks.take_events(id).is_empty());
@@ -285,7 +289,7 @@ fn a_grant_ends_the_run_and_its_resend_gets_accepted_until_the_memo_forgets() {
         }]
     );
     assert!(
-        rig.unlocks.begin_grant(U1).is_none(),
+        rig.unlocks.begin_grant(U1, rig.at()).is_none(),
         "nothing more to judge: the first grant wins"
     );
     assert_eq!(
@@ -342,7 +346,7 @@ fn requests_expire_on_their_own_and_the_run_with_the_last() {
     );
     assert!(!rig.unlocks.expire_due(rig.at() + 1));
     assert!(
-        rig.unlocks.begin_grant(U2).is_none(),
+        rig.unlocks.begin_grant(U2, rig.at()).is_none(),
         "an expired unlock's grant is never judged"
     );
 }
@@ -429,7 +433,7 @@ fn the_links_answers_move_the_same_run() {
         rig.unlocks.outcome(id),
         Some(Outcome::Granted { custodian, .. }) if custodian == "dev-mac"
     ));
-    assert!(rig.unlocks.begin_grant(U1).is_none());
+    assert!(rig.unlocks.begin_grant(U1, rig.at()).is_none());
 }
 
 /// The hints' side: who was hinted and whether a relay acknowledged one
@@ -500,7 +504,7 @@ fn a_grant_with_the_agent_outranks_a_denial_held_meanwhile() {
     let rig = Rig::new();
     let id = rig.start();
     rig.unlocks.take_orders();
-    let ticket = rig.unlocks.begin_grant(U1).unwrap();
+    let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
     assert_eq!(rig.unlocks.out(id), 1);
     let deny = denied(U1, DeniedCode::OwnerDenied);
     let AnswerBody::Denied(d) = &deny.body else {
@@ -513,11 +517,11 @@ fn a_grant_with_the_agent_outranks_a_denial_held_meanwhile() {
     assert_eq!(rig.unlocks.outcome(id), None, "held");
     assert_eq!(rig.unlocks.first("dev-phone", &deny), None, "not final yet");
     assert!(
-        rig.unlocks.pending(U1).is_none(),
+        rig.unlocks.pending(U1, rig.at()).is_none(),
         "an ending run hands nothing out"
     );
     assert!(
-        rig.unlocks.begin_grant(U1).is_none(),
+        rig.unlocks.begin_grant(U1, rig.at()).is_none(),
         "nor judges more grants"
     );
     rig.advance(TTL_MS + 1);
@@ -569,7 +573,7 @@ fn a_denial_held_applies_when_the_grant_out_is_refused() {
     let rig = Rig::new();
     let id = rig.start();
     rig.unlocks.take_orders();
-    let ticket = rig.unlocks.begin_grant(U1).unwrap();
+    let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
     let first = denied(U1, DeniedCode::OwnerDenied);
     let second = denied(U1, DeniedCode::OwnerDenied);
     let judge = |custodian: &str, answer: &UnlockAnswer| {
@@ -623,7 +627,7 @@ fn a_grant_accepted_after_its_requests_time_ends_the_whole_run() {
             assert!(rig.unlocks.retry(id, rig.request(U2, "4e5f6a7b")));
         }
         rig.unlocks.take_orders();
-        let ticket = rig.unlocks.begin_grant(U1).unwrap();
+        let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
         rig.advance(TTL_MS);
         assert!(!rig.unlocks.expire_due(rig.at()));
         assert_eq!(
@@ -647,7 +651,7 @@ fn a_grant_accepted_after_its_requests_time_ends_the_whole_run() {
                 reason: UnlockReason::Granted,
             }]
         );
-        assert!(rig.unlocks.pending(U2).is_none());
+        assert!(rig.unlocks.pending(U2, rig.at()).is_none());
         assert!(!rig.unlocks.expire_due(rig.at() + 1));
     }
 }
@@ -660,7 +664,7 @@ fn a_cancel_waits_for_the_grant_out() {
     for accepted in [true, false] {
         let rig = Rig::new();
         let id = rig.start();
-        let ticket = rig.unlocks.begin_grant(U1).unwrap();
+        let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
         rig.unlocks.cancel(id);
         assert_eq!(rig.unlocks.outcome(id), None, "held");
         let end = if accepted {
@@ -690,8 +694,8 @@ fn an_already_unlocked_waits_for_the_other_grant_out() {
     for other_unlocks in [true, false] {
         let rig = Rig::new();
         let id = rig.start();
-        let link = rig.unlocks.begin_grant(U1).unwrap();
-        let r9 = rig.unlocks.begin_grant(U1).unwrap();
+        let link = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
+        let r9 = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
         assert_eq!(rig.unlocks.out(id), 2);
         assert_eq!(
             rig.unlocks.end_grant(&r9, GrantEnd::AlreadyUnlocked),
@@ -721,7 +725,7 @@ fn an_already_unlocked_waits_for_the_other_grant_out() {
 fn a_link_denial_is_held_too() {
     let rig = Rig::new();
     let id = rig.start();
-    let ticket = rig.unlocks.begin_grant(U1).unwrap();
+    let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
     let deny = Answer::Denied {
         code: DeniedCode::OwnerDenied,
         revoked: true,
@@ -743,4 +747,56 @@ fn a_link_denial_is_held_too() {
         })
     );
     assert!(rig.unlocks.take_resolved().is_empty(), "no r9 answer held");
+}
+
+/// Re-review R1: a ticket dropped before its grant was judged (the
+/// operation's future dropped mid-judgement) releases its count, so the
+/// end that waited applies: no run held forever.
+#[test]
+fn a_ticket_dropped_unjudged_releases_its_count() {
+    let rig = Rig::new();
+    let id = rig.start();
+    rig.unlocks.take_orders();
+    let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
+    rig.unlocks.cancel(id);
+    assert_eq!(rig.unlocks.outcome(id), None, "held");
+    drop(ticket);
+    assert_eq!(rig.unlocks.out(id), 0);
+    assert_eq!(rig.unlocks.outcome(id), Some(Outcome::Cancelled));
+    assert_eq!(
+        rig.unlocks.take_orders(),
+        [Order::Close {
+            unlock_ids: vec![U1.into()],
+            reason: UnlockReason::Expired,
+        }]
+    );
+    // A ticket ended once is never ended again by its drop.
+    let rig = Rig::new();
+    let id = rig.start();
+    let a = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
+    let b = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
+    rig.unlocks.end_grant(&a, GrantEnd::NotTaken);
+    drop(a);
+    assert_eq!(rig.unlocks.out(id), 1, "b still out");
+    drop(b);
+    assert_eq!(rig.unlocks.out(id), 0);
+}
+
+/// Re-review R3: during a hold, a request whose time passed takes no new
+/// grant and is no longer handed out; only the grants already out are
+/// judged, then it expires.
+#[test]
+fn a_request_past_its_time_takes_no_new_grant_during_a_hold() {
+    let rig = Rig::new();
+    let id = rig.start();
+    rig.unlocks.take_orders();
+    let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
+    assert!(rig.unlocks.pending(U1, rig.at()).is_some());
+    rig.advance(TTL_MS);
+    assert!(rig.unlocks.begin_grant(U1, rig.at()).is_none());
+    assert!(rig.unlocks.pending(U1, rig.at()).is_none());
+    assert!(!rig.unlocks.expire_due(rig.at()), "the grant out first");
+    rig.unlocks.end_grant(&ticket, GrantEnd::NotTaken);
+    assert!(rig.unlocks.expire_due(rig.at()));
+    assert_eq!(rig.unlocks.outcome(id), Some(Outcome::Expired));
 }

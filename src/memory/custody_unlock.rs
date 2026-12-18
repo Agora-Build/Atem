@@ -684,7 +684,7 @@ async fn on_link_message<L: AstationLink>(
             };
             // Counted on the run while the agent judges it, as the r9
             // path's are: no other end of the run is final meanwhile.
-            let Some(ticket) = unlocks.begin_grant(unlock_id) else {
+            let Some(ticket) = unlocks.begin_grant(unlock_id, unlocks.now()) else {
                 return Ok(None);
             };
             let (finisher, request) = (ticket.agent.clone(), ticket.request.clone());

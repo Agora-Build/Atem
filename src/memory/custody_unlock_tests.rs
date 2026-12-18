@@ -1142,7 +1142,7 @@ async fn a_link_denial_waits_for_the_grant_with_the_agent() {
         else {
             panic!("the unlock's hints ordered")
         };
-        *taken.lock().unwrap() = unlocks.begin_grant(&unlock_id);
+        *taken.lock().unwrap() = unlocks.begin_grant(&unlock_id, unlocks.now());
     }));
     let run = rig.unlock(link);
     let judge = async {
@@ -1311,4 +1311,50 @@ async fn a_link_grant_being_judged_holds_an_r9_denial() {
     let resolved = rig.unlocks.take_resolved();
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].outcome, UnlockOutcome::Ended);
+}
+
+/// Row 11's re-review, R1: the command goes away (its future dropped, as
+/// `ops::guard` drops it when the CLI leaves) while the link's grant is with
+/// the agent. The grant's count is released with it, so the run ends
+/// (`Cancelled`) and resolves its unlocks, never held forever.
+#[tokio::test]
+async fn a_command_gone_mid_judgement_releases_its_grant() {
+    use crate::runtime::custody::unlock::{Order, Outcome};
+    let rig = Rig::new();
+    rig.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The agent goes on whatever happens here, so a failure fails the test
+    // instead of hanging it.
+    struct Release(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _release = Release(rig.hold.clone());
+    let link = CustodianLink::new(rig.custodian(), [Script::Answer]);
+    let run = rig.unlock(link);
+    let judging = async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rig.unlocks.out(1) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the link's grant never went out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = run => panic!("the unlock ended while its grant was held"),
+        () = judging => {}
+    }
+    // The command's future is gone; the agent's judgement is still held.
+    assert_eq!(rig.unlocks.out(1), 0, "the count released with it");
+    assert_eq!(rig.unlocks.outcome(1), Some(Outcome::Cancelled));
+    assert!(
+        rig.unlocks
+            .take_orders()
+            .iter()
+            .any(|o| matches!(o, Order::Close { .. })),
+        "its unlocks resolved"
+    );
 }

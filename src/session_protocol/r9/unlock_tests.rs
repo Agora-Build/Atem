@@ -441,10 +441,9 @@ fn hints_queued_while_the_link_is_down() {
 }
 
 /// R67: the ops need a custodian at the committed head whose channel was
-/// admitted with that custodian's own `auth_key`; the same device id with
-/// another key, a member without `manage`, a service, or a frozen list's
-/// custodian may not call them (`unlock_custodian`, `R9Host::unlock_op`'s
-/// check).
+/// admitted with that custodian's own `auth_key` (`unlock_custodian`,
+/// `R9Host::unlock_op`'s check): the same device id with another key, and a
+/// native member without `manage`, may not call them.
 #[test]
 fn only_a_custodian_admitted_with_its_own_key_may_call_the_ops() {
     use atem_client::KeyProvider;
