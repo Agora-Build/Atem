@@ -8396,8 +8396,8 @@ WAIT_DETAILS = [
     ("native_own_inbox_row", "blocked", "waiting for the Station's mailbox"),
     ("native_station_part_closed_too", "blocked", "revocations not yet checked"),
     ("host_sender_mailbox_part", "blocked", "revocations not yet checked"),
-    # Atem's reading, for Astation's agreement: a caught-up channel stands
-    # in for the feed and device-list parts.
+    # Atem's reading, agreed with Astation (#120 7808168877): a caught-up
+    # channel stands in for the feed and device-list parts.
     ("native_behind_its_caught_up_channel", "blocked", "waiting for the Station's mailbox"),
 ]
 
