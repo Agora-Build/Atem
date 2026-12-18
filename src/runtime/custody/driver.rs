@@ -1483,6 +1483,18 @@ impl Driver {
         self.plain_keys || self.status.as_ref().is_some_and(|s| s.pending)
     }
 
+    /// Custody's progress (`atem pair`'s wait, the custody plan's row 12):
+    /// pending as [`Driver::pending`] says, and the generation of the last
+    /// complete rotation, from the agent's status at the last full look
+    /// (none before one).
+    pub fn progress(&self) -> Option<crate::runtime::protocol::CustodyProgress> {
+        let status = self.status.as_deref()?;
+        Some(crate::runtime::protocol::CustodyProgress {
+            pending: self.pending(),
+            complete_gen: status.last_complete.as_ref().map(|f| f.host_trust_gen),
+        })
+    }
+
     /// `atem status`'s `Custody:` line (the module docs).
     pub fn status_line(&self, facts: &Facts) -> String {
         let pending = |text: String| {

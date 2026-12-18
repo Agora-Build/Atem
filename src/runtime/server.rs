@@ -1898,6 +1898,7 @@ impl Server {
                 .and_then(HostBridge::host_senders_status),
             host_key: app.host_features.host_key(),
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
+            custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
         }
     }
 
@@ -1962,6 +1963,7 @@ impl Server {
                     request_id,
                     ok: false,
                     error: Some(BUSY.into()),
+                    custody_gen: None,
                 },
             );
             return;

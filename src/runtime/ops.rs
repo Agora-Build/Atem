@@ -47,6 +47,10 @@ pub(crate) trait OpUi: Send + Sync {
     fn ask(&self, kind: AskKind, text: &str) -> impl Future<Output = Option<AnswerValue>> + Send;
     /// Completes once the CLI went away.
     fn gone(&self) -> impl Future<Output = ()> + Send;
+    /// The operation verified this host under unlock custody's gate in
+    /// `host_trust_gen`: its `done` tells the CLI to wait for the runtime's
+    /// first custody rotation there (the custody plan's row 12, ruling O7).
+    fn custody_pending(&self, host_trust_gen: u64);
 }
 
 /// The broker's `OpUi`: messages to one client, its answers back.
@@ -56,6 +60,8 @@ pub(super) struct ClientUi {
     answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<(u64, AnswerValue)>>,
     next_question: AtomicU64,
     gone: watch::Receiver<bool>,
+    /// `custody_pending`'s generation, sent with `done`.
+    custody_gen: std::sync::Mutex<Option<u64>>,
 }
 
 impl ClientUi {
@@ -71,14 +77,20 @@ impl ClientUi {
             answers: tokio::sync::Mutex::new(answers),
             next_question: AtomicU64::new(0),
             gone,
+            custody_gen: std::sync::Mutex::new(None),
         }
     }
 
     fn done(&self, ok: bool, error: Option<String>) {
+        // Only a verification that succeeded has anything to wait for.
+        let custody_gen = ok
+            .then(|| *self.custody_gen.lock().unwrap_or_else(|e| e.into_inner()))
+            .flatten();
         (self.out)(RuntimeMsg::Done {
             request_id: self.request_id.clone(),
             ok,
             error,
+            custody_gen,
         });
     }
 }
@@ -136,6 +148,10 @@ impl OpUi for ClientUi {
                 return;
             }
         }
+    }
+
+    fn custody_pending(&self, host_trust_gen: u64) {
+        *self.custody_gen.lock().unwrap_or_else(|e| e.into_inner()) = Some(host_trust_gen);
     }
 }
 
@@ -982,6 +998,7 @@ pub(crate) async fn verify_device<U: OpUi>(
             ui.print(PrintLevel::Info, &line);
         }
         ui.print(PrintLevel::Info, CUSTODY_FIRST_ROTATION);
+        ui.custody_pending(host_trust_gen);
     } else {
         escrow_after_verification(client, &agent, paths, astation_id, outcome.escrow, ui).await;
     }

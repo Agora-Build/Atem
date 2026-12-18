@@ -785,6 +785,9 @@ struct Op {
     client: RuntimeClient,
     request_id: String,
     printed: Vec<String>,
+    /// `done`'s `custody_gen` (unlock custody's wait, the custody plan's
+    /// row 12).
+    custody_gen: Option<u64>,
 }
 
 impl Op {
@@ -802,6 +805,7 @@ impl Op {
             client,
             request_id,
             printed: Vec::new(),
+            custody_gen: None,
         }
     }
 
@@ -863,6 +867,7 @@ impl Op {
     async fn done(&mut self) -> Result<(), String> {
         let id = self.request_id.clone();
         let printed = &mut self.printed;
+        let custody = &mut self.custody_gen;
         expect(&mut self.client, |m| match m {
             RuntimeMsg::Print {
                 request_id, text, ..
@@ -874,11 +879,15 @@ impl Op {
                 request_id,
                 ok,
                 error,
-            } if request_id == id => Some(if ok {
-                Ok(())
-            } else {
-                Err(error.unwrap_or_default())
-            }),
+                custody_gen,
+            } if request_id == id => {
+                *custody = custody_gen;
+                Some(if ok {
+                    Ok(())
+                } else {
+                    Err(error.unwrap_or_default())
+                })
+            }
             _ => None,
         })
         .await
@@ -1865,6 +1874,7 @@ fn first_pairing(leftover: Option<&str>) {
             pending_kid: None,
         });
         op.done().await.unwrap();
+        assert_eq!(op.custody_gen, None, "the custody gate off: no wait");
         assert!(op.printed.iter().any(|l| l == "Paired with Astation."));
         assert!(
             !peer.seen.iter().any(|m| m["type"] == "pairing"),
@@ -1906,7 +1916,8 @@ fn first_pairing(leftover: Option<&str>) {
 /// pairing's home, the agent locked) verifies fresh device keys, never the
 /// old ones; at the pin the old key files are retired (`.retired-<stamp>`)
 /// and the agent holds the new keys, unlocked. No `storageKeyRotate` goes:
-/// the runtime's first custody rotation seals the storage key.
+/// `done` names the pairing's generation for the CLI's wait for the
+/// runtime's first custody rotation.
 #[test]
 fn atem_pair_behind_the_custody_gate_draws_fresh_keys_and_escrows_nothing() {
     local(async {
@@ -1950,6 +1961,7 @@ fn atem_pair_behind_the_custody_gate_draws_fresh_keys_and_escrows_nothing() {
         op.printed("Waiting for your Mac").await;
         peer.send(&certificate);
         op.done().await.unwrap();
+        assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
         assert!(
             op.printed
                 .iter()
