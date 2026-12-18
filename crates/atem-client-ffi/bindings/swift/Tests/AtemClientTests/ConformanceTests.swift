@@ -4,8 +4,9 @@
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
-// (fixtures/session/identity-v1.json) and the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json) run through the Swift binding, the
+// (fixtures/session/identity-v1.json), the account Credentials vectors
+// (fixtures/credentials/credentials-v1.json) and the unlock custody vectors
+// (fixtures/custody/custody-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
@@ -220,6 +221,7 @@ func codeOf(_ e: AtemError) -> (String, String?) {
     case let .Stored(code, detail): return (code, detail)
     case let .Report(code, detail): return (code, detail)
     case let .Credential(code, detail): return (code, detail)
+    case let .Custody(code, detail, _): return (code, detail)
     case let .State(detail): return ("state", detail)
     }
 }
@@ -4123,9 +4125,447 @@ final class ConformanceTests: XCTestCase {
             #endif
         }
 
+        // Unlock custody (#234) over designs/protocol/fixtures/custody/
+        // custody-v1.json, r9-vectors-push-hint's unlock part and
+        // r9-vectors-station-calls' custody section: the custodians at every
+        // head, every object's read and derived values, every read in the
+        // two phases (CryptoKit's HPKE open between them) and through the
+        // provider, the bridges, the Station's put check and deletions, the
+        // request checks with each refusal's denial, the release logs, the
+        // grants and the host's grant checks, a custodian's grant (purpose
+        // UnlockGrant, finished after the prompt), the frames, the hints and
+        // the ops. Twelve checks.
+        let cust = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("custody").appendingPathComponent("custody-v1.json"))))
+        let custInputs = o(cust["inputs"])
+        let custKeys = o(custInputs["keys"])
+        let custChain = a(cust["chain"]).map { js(o($0)["entry"]!) }
+        var custLogs: [UInt64: MembershipLog] = [:]
+        for h in 1...custChain.count {
+            custLogs[UInt64(h)] = try MembershipLog.verify(accountId: s(custInputs["account_id"]), genesisHash: s(custInputs["genesis_hash"]),
+                entries: Array(custChain[0..<h]), now: HostClock(wallMs: 1793264500000, monoMs: 1000, bootId: "boot-1"))
+        }
+        func custLog(_ head: Any?) -> MembershipLog { custLogs[u(head)]! }
+        var custObjects: [String: String] = [:]
+        var custDetails: [String: [String: Any]] = [:]
+        for v in a(cust["objects"]).map(o) {
+            custObjects[s(v["name"])] = js(v["object"]!)
+            custDetails[s(v["name"])] = o(v["details"])
+        }
+        let custStore = SoftwareKeyStore()
+        for (name, value) in custKeys {
+            let k = o(value)
+            if let secret = k["auth_secret"] as? String {
+                if s(k["auth_alg"]) == "p256" { try custStore.insertP256(keyId: name, secret: unhex(secret)) } else { try custStore.insertEd25519(keyId: name, seed: unhex(secret)) }
+                try custStore.insertX25519(keyId: "\(name)/enc", secret: unhex(s(k["enc_secret"])))
+            }
+        }
+        try custStore.insertX25519(keyId: "E", secret: unhex(s(o(custKeys["E"])["secret"])))
+        let custProvider = custStore.provider()
+        // The app's own HPKE open: CryptoKit's where there is one.
+        func custOpen(_ keyId: String, _ enc: Data, _ ct: Data, _ info: Data) throws -> Data? {
+            #if canImport(CryptoKit)
+            let ck = CryptoKitKeys()
+            let secretHex = keyId == "E" ? s(o(custKeys["E"])["secret"]) : s(o(custKeys[String(keyId.dropLast(4))])["enc_secret"])
+            try ck.addX25519(keyId, secret: unhex(secretHex))
+            let provider: AppKeyProvider = ck
+            #else
+            let provider = custProvider
+            #endif
+            do {
+                return try provider.hpkeOpen(keyId: keyId, enc: enc, ct: ct, info: info, aad: Data())
+            } catch ProviderError.OpenFailed {
+                return nil
+            }
+        }
+        func custodyRefusal(_ f: () throws -> Void) throws -> (String, String, UnlockDenied?) {
+            do {
+                try f()
+            } catch let e as AtemError {
+                if case let .Custody(code, detail, denied) = e { return (code, detail, denied) }
+                throw Failure(description: "not a custody refusal: \(e)")
+            }
+            throw Failure(description: "expected a custody refusal")
+        }
+        func custFloor(_ v: Any?) -> CustodyFloor? {
+            guard let f = v as? [String: Any] else { return nil }
+            return CustodyFloor(hostTrustGen: u(f["host_trust_gen"]), epoch: u(f["epoch"]), bodyHash: s(f["body_hash"]))
+        }
+        func custRequest(_ name: String) -> [String: Any] { a(cust["requests"]).map(o).first { s($0["name"]) == name }! }
+        func custGrant(_ name: String) -> [String: Any] { a(cust["grants"]).map(o).first { s($0["name"]) == name }! }
+        func parsed(_ text: String) throws -> Any { try JSONSerialization.jsonObject(with: utf8(text), options: [.fragmentsAllowed]) }
+        let custCheckNow: UInt64 = 1793264160000
+        check("custody: the custodians and standings at every head") {
+            for (head, log) in custLogs {
+                try eq(log.head().hash, s(o(o(cust["heads"])[String(head)])["hash"]), "head \(head)")
+                guard let want = o(cust["custodians"])[String(head)] else { continue }
+                try eq(custodyCustodians(log: log).map { $0.deviceId }, a(want).map(s), "custodians at \(head)")
+            }
+            try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-desk"), .notP256)
+            try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-newmac"), .custodian)
+            try eq(custodyReadLabel(), "astation-custody-read-v1")
+        }
+        check("custody: every object reads with its derived values") {
+            var read = 0
+            for (name, d) in custDetails {
+                if d.isEmpty || name == "plaintext-31" {
+                    try eq(try custodyRefusal { _ = try custodyParse(objectJson: custObjects[name]!) }.0, "malformed", name)
+                    continue
+                }
+                read += 1
+                let info = try custodyParse(objectJson: custObjects[name]!)
+                try eq(info.jcs, s(d["jcs"]), "\(name): jcs")
+                try eq(hex(try signedObjectInfo(json: custObjects[name]!).signingInput) == s(d["signing_input"]),
+                    name != "edited-after-signing" && name != "push-hint-label", "\(name): signing input")
+                let sealInfo = hex(try custodySealInfo(rotation: info.body.rotation, custodian: info.body.custodian))
+                try eq(sealInfo == s(d["info"]), name != "other-info" && name != "edited-after-signing", "\(name): info")
+                try eq(try custodyKeyCheck(rotation: info.body.rotation, storageKey: unhex(s(d["storage_key"]))) == info.body.keyCheck,
+                    name != "key-check-other" && name != "edited-after-signing", "\(name): key_check")
+                try eq(custodySealedHash(enc: info.enc, ct: info.ct) == info.body.sealedHash, name != "sealed-hash-other", "\(name): sealed_hash")
+                try eq(custodySlotOf(objectJson: custObjects[name]!), CustodySlot(hostId: info.body.rotation.hostId, deviceId: info.body.custodian.deviceId))
+            }
+            try eq(read, 32)
+        }
+        check("custody: every read in two phases and through the provider") {
+            var accepted = 0
+            for c in a(cust["reads"]).map(o) {
+                let name = s(c["name"])
+                let reader = s(c["reader"])
+                let log = custLog(c["head"])
+                let floor = custFloor(c["floor"])
+                let now = custodianNow(wallMs: u(c["custodian_now"]), highWaterMs: 0)
+                let object = custObjects[s(c["object"])]!
+                let expect = o(c["expect"])
+                func outcome(_ f: () throws -> CustodyOpened) throws -> String {
+                    do {
+                        let opened = try f()
+                        try eq(hex(opened.storageKey), s(expect["storage_key"]), name)
+                        try eq(opened.floor, custFloor(expect["floor_after"])!, name)
+                        return "accepted"
+                    } catch let e as AtemError {
+                        guard case let .Custody(code, _, _) = e else { throw e }
+                        return code
+                    }
+                }
+                let phased = try outcome {
+                    let checked = try custodyCheckCopy(log: log, objectJson: object, reader: reader, floor: floor, nowMs: now)
+                    return try checked.finishOpen(opened: try custOpen("\(reader)/enc", checked.enc(), checked.ct(), checked.info()))
+                }
+                let through = try outcome {
+                    try custodyReadCopy(provider: custProvider, log: log, objectJson: object, reader: reader, floor: floor, nowMs: now, encKeyId: "\(reader)/enc")
+                }
+                try eq(phased, s(expect["outcome"]), "\(name): two phases")
+                try eq(through, s(expect["outcome"]), "\(name): through the provider")
+                if phased == "accepted" { accepted += 1 }
+            }
+            try eq(accepted, 10)
+            let first = o(a(cust["reads"])[0])
+            try eq(try custodyRefusal {
+                _ = try custodyReadCopy(provider: custProvider, log: custLog(first["head"]), objectJson: custObjects[s(first["object"])]!,
+                    reader: "dev-mac", floor: nil, nowMs: u(first["custodian_now"]), encKeyId: "no such key")
+            }.0, "unavailable")
+        }
+        check("custody: every bridge") {
+            let now = u(o(a(cust["reads"])[0])["custodian_now"])
+            for c in a(cust["bridges"]).map(o) {
+                let expect = o(c["expect"])
+                do {
+                    let floor = try custodyCheckBridge(log: custLog(c["head"]), objectJson: custObjects[s(c["object"])]!, handing: s(c["handing"]),
+                        receiver: s(c["receiver"]), floor: nil, nowMs: now, storageKey: unhex(s(c["storage_key"])))
+                    try eq(s(expect["outcome"]), "accepted", s(c["name"]))
+                    try eq(floor, custFloor(expect["floor_after"])!, s(c["name"]))
+                } catch let e as AtemError {
+                    guard case let .Custody(code, _, _) = e else { throw e }
+                    try eq(code, s(expect["outcome"]), s(c["name"]))
+                }
+            }
+        }
+        check("custody: every Station sequence, and what the Station keeps") {
+            var puts = 0
+            var outcomes = Set<String>()
+            for seq in a(cust["station"]).map(o) {
+                var slots: [CustodySlot: String] = [:]
+                for step in a(seq["steps"]).map(o) {
+                    let log = custLog(step["head"])
+                    for (slot, copy) in Array(slots) where !custodyStationKeeps(slot: slot, copyJson: copy, log: log) {
+                        slots[slot] = nil
+                    }
+                    let object = custObjects[s(step["put"])]!
+                    let held = custodySlotOf(objectJson: object).flatMap { slots[$0] }
+                    let answer = custodyPutCheck(objectJson: object, linkHost: s(step["link_host"]), log: log, slot: held)
+                    if answer.outcome == "stored" { slots[answer.slot!] = object }
+                    let expect = o(step["expect"])
+                    try eq(answer.outcome, s(expect["outcome"]), "\(s(seq["name"])) \(puts)")
+                    try eq(answer.stored, (expect["stored"] as? String).map { custObjects[$0]! }, "\(s(seq["name"])) \(puts)")
+                    let id = "5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d"
+                    let frame = try relayCustodyPutResult(requestId: id, outcome: answer.outcome, storedJson: answer.stored)
+                    try eq(try relayDecodeToHost(message: frame), .custodyPutResult(requestId: id, outcome: answer.outcome, storedJson: answer.stored))
+                    outcomes.insert(answer.outcome)
+                    puts += 1
+                }
+            }
+            try eq(puts, 38)
+            try eq(outcomes.count, 15)
+            for c in a(cust["station_keeps"]).map(o) {
+                let object = custObjects[s(c["copy"])]!
+                let slot = custodySlotOf(objectJson: object)!
+                for (head, kept) in o(c["kept_at"]) {
+                    try eq(custodyStationKeeps(slot: slot, copyJson: object, log: custLogs[UInt64(head)!]!), kept as! Bool, "\(s(c["copy"])) at \(head)")
+                }
+            }
+        }
+        check("custody: the requests and every request check (its denial)") {
+            for r in a(cust["requests"]).map(o) {
+                let statement = unhex(s(r["statement"]))
+                try eq(unlockRequestHash(statement: statement), s(r["request_hash"]))
+                try eq(try unlockRequestParse(statement: statement).ticket, "")
+            }
+            for c in a(cust["request_checks"]).map(o) {
+                let name = s(c["name"])
+                let r = custRequest(s(c["request"]))
+                let mode: UnlockMode = s(c["mode"]) == "prompt" ? .prompt : (s(c["mode"]) == "stale" ? .stale : .auto)
+                let now = custodianNow(wallMs: u(c["custodian_wall"]), highWaterMs: u(c["custodian_high_water"]))
+                let expect = o(c["expect"])
+                do {
+                    let checked = try unlockCheckRequest(log: custLog(c["head"]), custodian: s(c["custodian"]), heldJson: custObjects[s(c["held"])]!,
+                        statement: unhex(s(r["statement"])), signature: unhex(s(r["signature"])), nowMs: now, mode: mode)
+                    switch checked.verdict() {
+                    case .prompt:
+                        try eq("prompt", s(expect["outcome"]), name)
+                    case .autoRelease:
+                        try eq("auto_release", s(expect["outcome"]), name)
+                    case let .staleKeyPrompt(staleKey):
+                        try eq("stale_key_prompt", s(expect["outcome"]), name)
+                        try eq(staleKey.days, u(expect["days"]), name)
+                        try eq(staleKey.host, s(expect["host"]), name)
+                        try eq(staleKey.date, s(expect["date"]), name)
+                        try eq(staleKey.text, s(expect["text"]), name)
+                    }
+                    try eq(checked.confirmations().map { $0 == .fresh ? "fresh" : "stale_key" }, a(expect["confirmations"]).map(s), name)
+                } catch let e as AtemError {
+                    guard case let .Custody(code, detail, denied) = e else { throw e }
+                    try eq(code, s(expect["outcome"]), name)
+                    guard let denied = denied else { throw Failure(description: "\(name): a denial") }
+                    try eq(denied.reason, detail, name)
+                    let held = (expect["held"] as? [String: Any]).map { UnlockHeldKid(storageKid: s($0["storage_kid"]), epoch: u($0["epoch"])) }
+                    try eq(denied.held, held, name)
+                    _ = try unlockAnswerMessage(id: "aaaaaaaa-0000-4000-8000-0000000000d3", unlockId: "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+                        body: .denied(denied: denied))
+                }
+            }
+        }
+        check("custody: the release logs") {
+            for c in a(cust["release_logs"]).map(o) {
+                let log = a(c["log"]).map(o).map {
+                    UnlockReleased(hostTrustGen: u($0["host_trust_gen"]), epoch: u($0["epoch"]), storageKid: s($0["storage_kid"]),
+                        createdAt: u($0["created_at"]), releasedAt: u($0["released_at"]))
+                }
+                let alarm = try unlockReleaseAlarm(log: log, newerJson: custObjects[s(c["read"])]!)
+                let expect = o(c["expect"])
+                try eq(alarm != nil, expect["alarm"] as! Bool, s(c["name"]))
+                if let alarm = alarm {
+                    try eq(alarm.released, s(expect["released"]), s(c["name"]))
+                    try eq(alarm.text, s(expect["text"]), s(c["name"]))
+                }
+            }
+        }
+        check("custody: every grant's wire and statement, and every grant check") {
+            for g in a(cust["grants"]).map(o) {
+                let name = s(g["name"])
+                let d = o(g["details"])
+                let wire = try unlockGrantFromJson(json: js(g["wire"]!))
+                try eq(hex(wire.statement), s(d["statement"]), name)
+                try eq(canon(try parsed(try unlockGrantToJson(grant: wire))), canon(g["wire"]!), name)
+                do {
+                    try eq(try unlockGrantParse(statement: wire.statement).sealedHash == s(d["sealed_hash"]), name != "other-sealed-hash", name)
+                } catch let e as AtemError {
+                    guard case let .Custody(code, _, _) = e else { throw e }
+                    try eq(code, "malformed", name)
+                    try eq(name == "v1" || name == "extra-field", true, name)
+                }
+            }
+            for c in a(cust["grant_checks"]).map(o) {
+                let name = s(c["name"])
+                let expect = o(c["expect"])
+                do {
+                    let checked = try unlockCheckGrant(log: custLog(c["host_head"]), grant: try unlockGrantFromJson(json: js(custGrant(s(c["grant"]))["wire"]!)),
+                        request: unhex(s(custRequest(s(c["request"]))["statement"])), accountId: "acct-test-1", deviceId: "host-a")
+                    let opened = try custOpen("E", checked.encappedKey(), checked.ciphertext(), checked.info())
+                    try eq(hex(try checked.finishOpen(opened: opened)), s(expect["storage_key"]), name)
+                    try eq(s(expect["outcome"]), "accepted", name)
+                } catch let e as AtemError {
+                    guard case let .Custody(code, _, _) = e else { throw e }
+                    try eq(code, s(expect["outcome"]), name)
+                }
+            }
+        }
+        check("custody: a custodian's grant (purpose UnlockGrant, finished after the prompt)") {
+            let r = custRequest("for-epoch-2")
+            let statement = unhex(s(r["statement"]))
+            let at7 = custLogs[7]!
+            let key = Data(repeating: 0xf2, count: 32)
+            for custodian in ["dev-mac", "dev-phone"] {
+                let checked = try unlockCheckRequest(log: at7, custodian: custodian, heldJson: custObjects["e2-\(custodian)"]!, statement: statement,
+                    signature: unhex(s(r["signature"])), nowMs: custCheckNow, mode: .prompt)
+                let request = try UnlockGrantRequest(log: at7, checked: checked, storageKey: key, nowMs: custCheckNow, keyId: custodian)
+                let sr = request.signRequest()
+                try eq(sr.purpose, .unlockGrant, "purpose")
+                try eq(sr.freshConfirmation, true, "a fresh confirmation")
+                try eq(sr.label, "atem-unlock-grant-v2")
+                try eq(hex(sr.input), hex(request.statementBytes()))
+                try eq(a(o(try parsed(sr.bodyJson!))["confirmations"]).map(s), ["fresh"])
+                try eq(request.confirmations(), [.fresh])
+                let signature = try custProvider.sign(request: sr)
+                try eq(try custodyRefusal { _ = try request.finish(signature: signature, confirmed: [], log: at7, nowMs: custCheckNow) }.0, "confirmations")
+                let late = try custodyRefusal { _ = try request.finish(signature: signature, confirmed: [.fresh], log: at7, nowMs: custCheckNow + 310000) }
+                try eq(late.0, "time")
+                try eq(late.2?.code, UnlockDeniedCode.time)
+                let wire = try signUnlockGrant(provider: custProvider, request: request, confirmed: [.fresh], log: at7, clock: FixedCustodianClock(custCheckNow))
+                let accepted = try unlockCheckGrant(log: at7, grant: wire, request: statement, accountId: "acct-test-1", deviceId: "host-a")
+                try eq(accepted.signer(), custodian)
+                try eq(hex(try accepted.finishOpen(opened: try custOpen("E", accepted.encappedKey(), accepted.ciphertext(), accepted.info()))),
+                    String(repeating: "f2", count: 32))
+                // From the vector's ikm_e, finished with its signature.
+                let g = custGrant("by-\(custodian)")
+                let again = try UnlockGrantRequest.withIkm(log: at7, checked: checked, storageKey: key, nowMs: custCheckNow, keyId: custodian,
+                    ikmE: unhex(s(o(g["details"])["ikm_e"])))
+                let built = try again.finish(signature: unhex(s(o(g["details"])["signature"])), confirmed: [.fresh], log: at7, nowMs: custCheckNow)
+                try eq(canon(try parsed(try unlockGrantToJson(grant: built))), canon(g["wire"]!))
+            }
+        }
+        check("custody: the custody_put frames") {
+            let frames = o(try load("r9-vectors-station-calls")["custody"])
+            for c in a(frames["calls"]).map(o) {
+                let f = o(c["fields"])
+                let wire = s(c["wire"])
+                if s(c["op"]) == "custody_put" {
+                    try eq(canon(try parsed(try relayCustodyPut(requestId: s(f["request_id"]), objectJson: js(f["object"]!)))), canon(try parsed(wire)), s(c["name"]))
+                    guard case let .custodyPut(_, objectJson) = try relayDecodeToStation(message: wire) else { throw Failure(description: s(c["name"])) }
+                    try eq(canon(try parsed(objectJson)), canon(f["object"]!), s(c["name"]))
+                    try throwsCode("wrong_message") { _ = try relayDecodeToHost(message: wire) }
+                } else {
+                    let stored = f["stored"].map { js($0) }
+                    try eq(canon(try parsed(try relayCustodyPutResult(requestId: s(f["request_id"]), outcome: s(f["outcome"]), storedJson: stored))),
+                        canon(try parsed(wire)), s(c["name"]))
+                    guard case let .custodyPutResult(_, outcome, storedJson) = try relayDecodeToHost(message: wire) else { throw Failure(description: s(c["name"])) }
+                    try eq(outcome, s(f["outcome"]), s(c["name"]))
+                    try eq(storedJson.map { canon(try! parsed($0)) }, f["stored"].map { canon($0) }, s(c["name"]))
+                    try throwsCode("wrong_message") { _ = try relayDecodeToStation(message: wire) }
+                }
+            }
+            for c in a(frames["invalid"]).map(o) {
+                var wire = c["wire"] as? String ?? ""
+                if let fill = c["wire_fill"] as? [String: Any] {
+                    wire = s(fill["prefix"]) + String(repeating: s(fill["fill"]), count: Int(u(fill["count"]))) + s(fill["suffix"])
+                }
+                try throwsCode(s(c["code"])) {
+                    if s(c["reader"]) == "to_station" { _ = try relayDecodeToStation(message: wire) } else { _ = try relayDecodeToHost(message: wire) }
+                }
+            }
+            for c in a(frames["matching"]).map(o) {
+                for (put, want) in zip(a(c["calls"]).map(s), a(c["verdicts"]).map(s)) {
+                    try eq(try relayCustodyPutResultAnswers(put: put, result: s(c["result"])) ? "answers" : "request_id", want, s(c["name"]))
+                }
+            }
+        }
+        check("unlock hints: verify, open, acks, refusals, sequences and the other kinds") {
+            let hints = a(push["unlock_requested"]).map(o)
+            let details = a(push["unlock_requested_details"]).map(o)
+            let nowU = u(push["verifier_now"])
+            let store = SoftwareKeyStore()
+            for device in ["dev-mac", "dev-phone"] { try store.insertX25519(keyId: "\(device)/enc", secret: unhex(s(secrets[device]))) }
+            let provider = store.provider()
+            var acks: [String] = []
+            for (i, h) in hints.enumerated() {
+                let hint = try verifyUnlockHint(hintJson: js(h), log: logL(), nowMs: nowU, verifier: .client)
+                _ = try verifyUnlockHint(hintJson: js(h), log: logL(), nowMs: nowU, verifier: .relay)
+                try hint.checkSealed()
+                try eq(canon(try parsed(hint.ackJson())), canon(a(push["unlock_requested_acks"])[i]))
+                acks.append(hint.ackJson())
+                if case let .open(deviceId, _, _) = hint.state() {
+                    let plain = try hint.open(provider: provider, encKeyId: "\(deviceId)/enc", deviceId: deviceId)
+                    try eq("{\"request_hash\":\"\(plain.requestHash)\"}", s(details[i]["plain_jcs"]))
+                    let other = deviceId == "dev-mac" ? "dev-phone" : "dev-mac"
+                    try throwsCode("malformed") { _ = try hint.open(provider: provider, encKeyId: "\(other)/enc", deviceId: other) }
+                }
+            }
+            try eq(try parsePushAck(messageJson: pushAckMessage(acks: acks)), acks)
+            for c in a(push["unlock_requested_invalid_acks"]).map(o) {
+                try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
+            }
+            for c in a(push["unlock_requested_invalid"]).map(o) {
+                for field in ["client", "relay"] {
+                    let v: PushVerifier = field == "client" ? .client : .relay
+                    let at = u(c["now"])
+                    let book = PushHintBook()
+                    for i in a(c["book"]) { _ = try book.offerUnlock(hint: verifyUnlockHint(hintJson: js(hints[Int(u(i))]), log: logL(), nowMs: at, verifier: v)) }
+                    var got = "accepted"
+                    do {
+                        _ = try book.offerUnlock(hint: verifyUnlockHint(hintJson: js(c["hint"]!), log: logL(), nowMs: at, verifier: v))
+                    } catch let e as AtemError {
+                        got = codeOf(e).0
+                    }
+                    try eq(got, s(c[field]), "\(s(c["name"])) (\(field))")
+                }
+            }
+            for seq in a(push["unlock_requested_sequences"]).map(o) {
+                let book = PushHintBook()
+                var verdicts: [String] = []
+                for i in a(seq["hints"]) {
+                    switch try book.offerUnlock(hint: verifyUnlockHint(hintJson: js(hints[Int(u(i))]), log: logL(), nowMs: nowU, verifier: .relay)) {
+                    case .accepted: verdicts.append("accepted")
+                    case .idempotent: verdicts.append("idempotent")
+                    case .ignoredAfterResolved: verdicts.append("ignored_after_resolved")
+                    }
+                }
+                try eq(verdicts, a(seq["verdicts"]).map(s), s(seq["name"]))
+            }
+            for c in a(push["unlock_cross_kind"]).map(o) {
+                let source = push[s(c["from"])]!
+                let hint: Any = c["index"] != nil ? a(source)[Int(u(c["index"]))] : source
+                try throwsCode(s(c["code"])) {
+                    if s(c["verifier"]) == "unlock" { _ = try verifyUnlockHint(hintJson: js(hint), log: logL(), nowMs: nowU, verifier: .client) } else { _ = try verifyPushHint(hintJson: js(hint), log: logL(), nowMs: nowU, verifier: .client) }
+                }
+            }
+        }
+        check("unlock ops: every message read or refused, and the resend digests") {
+            for c in a(push["unlock_ops"]).map(o) {
+                let message = js(c["message"]!)
+                var ok = true
+                do {
+                    switch s(c["op"]) {
+                    case "unlock_get": _ = try unlockGetRead(messageJson: message)
+                    case "unlock_answer": _ = try unlockAnswerRead(messageJson: message)
+                    case "unlock_pending": _ = try unlockPendingRead(messageJson: message)
+                    default: _ = try unlockResultRead(messageJson: message)
+                    }
+                } catch let e as AtemError {
+                    try eq(codeOf(e).0, "malformed", s(c["name"]))
+                    ok = false
+                }
+                try eq(ok, c["valid"] as! Bool, s(c["name"]))
+            }
+            for c in a(push["unlock_same_answers"]).map(o) {
+                let a1 = try unlockAnswerRead(messageJson: js(c["a"]!))
+                let b1 = try unlockAnswerRead(messageJson: (c["b_raw"] as? String) ?? js(c["b"]!))
+                try eq(a1.digest, s(c["a_digest_hex"]), s(c["name"]))
+                try eq(a1.digest == b1.digest, c["same"] as! Bool, s(c["name"]))
+            }
+            try eq(unlockAllowed(features: ["host.unlock"]), true)
+            try eq(unlockAllowed(features: []), false)
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 181)
+        XCTAssertEqual(passed, 193)
     }
+}
+
+// The custodian's clock `signUnlockGrant` reads once the provider returned
+// (a custodian's is the larger of its wall clock and its durable high-water
+// mark; the vectors' is fixed).
+final class FixedCustodianClock: CustodianClock, @unchecked Sendable {
+    private let now: UInt64
+    init(_ now: UInt64) { self.now = now }
+    func nowMs() -> UInt64 { now }
 }

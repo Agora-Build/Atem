@@ -518,15 +518,23 @@ impl AppKeyProvider for SoftwareKeyStore {
             // software key, R9.6 rule 1).
             SignLabel::SignerReport,
             SignLabel::StationBinding,
+            // Unlock custody (#234): a host's copy (host role, the tests'
+            // builders) and a custodian's grant, signed here by the
+            // conformance suites only (a custodian's key is never a
+            // software key).
+            SignLabel::Custody,
+            SignLabel::UnlockGrantV2,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == label)
         .ok_or(ProviderError::Failed {
             reason: "unknown label".into(),
         })?;
-        // One payload after the label, or a host's `enc_sig` fields (II.4.1).
+        // One payload after the label, or a host's `enc_sig` fields (II.4.1)
+        // or an unlock grant's.
         let payload = &fields[1..];
-        if payload.len() != 1 && label != SignLabel::HostEncKey {
+        if payload.len() != 1 && !matches!(label, SignLabel::HostEncKey | SignLabel::UnlockGrantV2)
+        {
             return Err(ProviderError::Failed {
                 reason: "not a signing input".into(),
             });
