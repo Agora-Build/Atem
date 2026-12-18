@@ -100,6 +100,30 @@ pub enum AtemError {
     /// code for it. A new variant: an app that switches over `AtemError`
     /// exhaustively needs a source change.
     Credential { code: String, detail: String },
+    /// Unlock custody (#234) refused (`atem_client::custody`;
+    /// e2e-encryption.md "Unlock custody (#234)"): `code` the core's stable
+    /// code, `detail` the reason in the vectors' words. A custodian's read
+    /// of a copy and the bridge (`malformed`, `binding`, `list_behind`,
+    /// `host_not_current`, `host_trust_gen_not_current`, `bad_signature`,
+    /// `head_mismatch`, `not_for_this_device`, `not_a_custodian`,
+    /// `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`,
+    /// `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`:
+    /// the key store failed, nothing decided); a custodian's checks of an
+    /// unlock request and its grant's builder (`not_a_custodian`,
+    /// `bad_request`, `no_custody`, `storage_kid_not_current`, `time`,
+    /// `copy_too_old`), each with `denied`, the `unlock_answer` denial to
+    /// send as it is (its `held` for `storage_kid_not_current`); the host's
+    /// check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`,
+    /// `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`);
+    /// and a grant's signing (`signing_failed`: the provider declined or
+    /// failed; `confirmations`: not the owner's confirmations the verdict
+    /// asks; `bad_signature`). A new variant: an app that switches over
+    /// `AtemError` exhaustively needs a source change.
+    Custody {
+        code: String,
+        detail: String,
+        denied: Option<crate::custody::UnlockDenied>,
+    },
 }
 
 impl AtemError {
@@ -115,7 +139,8 @@ impl AtemError {
             | AtemError::Push { code, .. }
             | AtemError::Stored { code, .. }
             | AtemError::Report { code, .. }
-            | AtemError::Credential { code, .. } => code.clone(),
+            | AtemError::Credential { code, .. }
+            | AtemError::Custody { code, .. } => code.clone(),
             AtemError::BadWelcome { .. } => "bad_welcome".into(),
             AtemError::Request { .. } => "request".into(),
             AtemError::State { .. } => "state".into(),
@@ -167,7 +192,8 @@ impl std::fmt::Display for AtemError {
             | AtemError::Push { code, detail }
             | AtemError::Stored { code, detail }
             | AtemError::Report { code, detail }
-            | AtemError::Credential { code, detail } => write!(f, "{code}: {detail}"),
+            | AtemError::Credential { code, detail }
+            | AtemError::Custody { code, detail, .. } => write!(f, "{code}: {detail}"),
             AtemError::Membership { detail, index, .. } => match index {
                 Some(i) => write!(f, "membership_invalid at {i}: {detail}"),
                 None => write!(f, "membership_invalid: {detail}"),

@@ -63,6 +63,15 @@
 //!   the base-URL and key rules, and the immutable `CredStatementRequest`
 //!   with its synchronous signer (purpose `Credentials`, a fresh
 //!   confirmation every time);
+//! - [`custody`]: unlock custody (e2e-encryption.md "Unlock custody
+//!   (#234)"): the custody object for a custodian (the strict read, the
+//!   seal's `info`, `key_check`, a read in two phases around the app's own
+//!   HPKE open, the bridge), the Station's put check and deletions, a
+//!   custodian's checks of an unlock request, its release log and its grant
+//!   (`UnlockGrantRequest`, purpose `UnlockGrant`, a fresh confirmation
+//!   every time, finished at the list and clock after the prompt), the
+//!   host's check of a grant, and the `host.unlock` ops' messages; the
+//!   `unlock_requested` hint is [`push`]'s;
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
@@ -92,6 +101,7 @@ mod macros;
 pub mod connection;
 pub mod control;
 pub mod credentials;
+pub mod custody;
 pub mod encoding;
 pub mod error;
 pub mod framing;

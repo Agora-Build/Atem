@@ -11,6 +11,16 @@
 //! `Resolved`, `approval()`) and an `outcome_unknown` hint's (delegated host
 //! work, I.4.6: `state()` `OutcomeUnknown`, `alert()`), told apart by the
 //! body's `kind`; `open` returns each kind's own sealed content.
+//!
+//! The third kind, `unlock_requested` (unlock custody, e2e-encryption.md
+//! "Unlock custody (#234)": an unlock custodian is asked to answer one
+//! unlock request), has its own verifier and object, `verify_unlock_hint`
+//! and `UnlockHint` (`verify_push_hint` refuses it `malformed`, as the
+//! unlock verifier refuses the other kinds): an open's `open` gives the
+//! request's hash (`UnlockPlain`) to pass to
+//! `ClientConnection::send_unlock_get`; `PushHintBook::offer_unlock` keeps
+//! it (a resolved hint dominates its unlock's opens); its `ack_json` goes
+//! through the same `push_ack_message` and `parse_push_ack`.
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -18,9 +28,11 @@ use atem_client::principal::{BrowserGrant, Op};
 use atem_client::provider::{KeyId, KeyProvider};
 use atem_client::push::{
     self, Accepted, AlertHint, AlertKey, ApprovalKey, DeviceClass, Hint, HintBook, HintState,
-    Identity, RecipientInfo, Seen, Stage, Verifier,
+    Identity, RecipientInfo, Seen, Stage, UnlockHint as CoreUnlockHint, UnlockHintState, UnlockKey,
+    UnlockReason as CoreUnlockReason, Verifier,
 };
 
+use crate::custody::{UnlockPlain, plain_info};
 use crate::encoding::{canonical, canonical_lossy, hash_of, safe_int, signed, strict};
 use crate::error::{AtemError, Result};
 use crate::log::{MembershipLog, object_json};
@@ -308,21 +320,384 @@ impl PushHintBook {
             Verified::Approval(hint) => self.lock().offer(hint.clone())?,
             Verified::Alert(hint) => self.lock().offer_alert(hint.clone())?,
         };
-        Ok(match offered {
-            Accepted::Accepted => HintOffer::Accepted,
-            Accepted::Idempotent => HintOffer::Idempotent,
-            Accepted::IgnoredAfterResolved => HintOffer::IgnoredAfterResolved,
-        })
+        Ok(offer_of(offered))
     }
 
     pub fn is_resolved(&self, approval: ApprovalRef) -> Result<bool> {
         Ok(self.lock().is_resolved(&approval.to_key()?))
     }
 
+    /// Offers a verified `unlock_requested` hint: a resolved hint dominates
+    /// its unlock's opens whatever order they arrive in
+    /// (`IgnoredAfterResolved`); the same identity with other bytes is
+    /// refused `duplicate` (the first stays); a new open must carry its
+    /// sealed part and a resolved none (`bad_sealed`).
+    pub fn offer_unlock(&self, hint: Arc<UnlockHint>) -> Result<HintOffer> {
+        Ok(offer_of(self.lock().offer_unlock(hint.hint.clone())?))
+    }
+
+    /// Whether the book holds the resolved hint of `unlock`: close its
+    /// prompt.
+    pub fn is_unlock_resolved(&self, unlock: UnlockRef) -> Result<bool> {
+        Ok(self.lock().is_unlock_resolved(&unlock.to_key()?))
+    }
+
     /// Forgets hints whose `expires_at + 300 s` passed.
     pub fn prune(&self, now_ms: u64) {
         self.lock().prune(now_ms)
     }
+}
+
+fn offer_of(offered: Accepted) -> HintOffer {
+    match offered {
+        Accepted::Accepted => HintOffer::Accepted,
+        Accepted::Idempotent => HintOffer::Idempotent,
+        Accepted::IgnoredAfterResolved => HintOffer::IgnoredAfterResolved,
+    }
+}
+
+// ------------------------------------------- the unlock_requested hint
+
+io_record! {
+    /// The unlock an `unlock_requested` hint is about: the host's
+    /// `unlock_id` (a lowercase UUID v4, `unlock_get`'s and
+    /// `unlock_answer`'s) within its account, genesis and trust generation.
+    /// A retry is a new unlock with its own `unlock_id`.
+    pub struct UnlockRef {
+        pub account_id: String,
+        pub genesis_hash: String,
+        pub host_id: String,
+        pub host_trust_gen: u64,
+        pub unlock_id: String,
+    }
+}
+
+io_unit_enum! {
+    /// Why an unlock ended: a resolved hint's `reason`.
+    pub enum UnlockReason {
+        /// A custodian's grant opened the host's key.
+        Granted,
+        /// The owner denied it ("Deny" or "Deny and revoke").
+        Denied,
+        /// Its 300 s passed.
+        Expired,
+    }
+}
+
+data_enum! {
+    /// An `unlock_requested` hint's own part: an open's custodian and seal,
+    /// or a resolved hint's reason and time (it closes every custodian's
+    /// prompt).
+    pub enum UnlockHintStateInfo {
+        Open { device_id: String, enc_kid: String, sealed_hash: String },
+        Resolved { reason: UnlockReason, resolved_at: u64 },
+    }
+}
+
+impl From<&UnlockKey> for UnlockRef {
+    fn from(k: &UnlockKey) -> Self {
+        UnlockRef {
+            account_id: k.account_id.clone(),
+            genesis_hash: k.genesis_hash.clone(),
+            host_id: k.host_id.clone(),
+            host_trust_gen: k.host_trust_gen,
+            unlock_id: k.unlock_id.clone(),
+        }
+    }
+}
+
+impl UnlockRef {
+    pub(crate) fn to_key(&self) -> Result<UnlockKey> {
+        Ok(UnlockKey {
+            account_id: self.account_id.clone(),
+            genesis_hash: hash_of(&self.genesis_hash)?.to_hex(),
+            host_id: self.host_id.clone(),
+            host_trust_gen: self.host_trust_gen,
+            unlock_id: self.unlock_id.clone(),
+        })
+    }
+}
+
+fn reason_info(r: CoreUnlockReason) -> UnlockReason {
+    match r {
+        CoreUnlockReason::Granted => UnlockReason::Granted,
+        CoreUnlockReason::Denied => UnlockReason::Denied,
+        CoreUnlockReason::Expired => UnlockReason::Expired,
+    }
+}
+
+#[cfg(all(feature = "host", feature = "uniffi"))]
+fn reason_of(r: UnlockReason) -> CoreUnlockReason {
+    match r {
+        UnlockReason::Granted => CoreUnlockReason::Granted,
+        UnlockReason::Denied => CoreUnlockReason::Denied,
+        UnlockReason::Expired => CoreUnlockReason::Expired,
+    }
+}
+
+/// A verified `unlock_requested` hint (only `verify_unlock_hint` makes
+/// one).
+#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
+pub struct UnlockHint {
+    hint: CoreUnlockHint,
+}
+
+impl UnlockHint {
+    pub(crate) fn open_with(
+        &self,
+        provider: &dyn KeyProvider,
+        enc_key_id: &str,
+        device_id: &str,
+    ) -> Result<UnlockPlain> {
+        let plain = self
+            .hint
+            .open(provider, &KeyId::new(enc_key_id), device_id)?;
+        Ok(plain_info(&plain))
+    }
+}
+
+/// §R9.9's verification of an `unlock_requested` hint with the verifier's
+/// log and wall clock, in an open approval hint's order: exact fields (an
+/// unknown field, another `kind` or `state`, an approval's or an alert's
+/// ids, a `reason` no unlock ends with, an `unlock_id` that isn't a
+/// lowercase UUID v4: `malformed`), the host's newest key, binding, the
+/// window (`expires_at` after `created_at` by at most 300 s:
+/// `invalid_times`), skew (the verifier's rule; the relay's only for an
+/// open), staleness (`expires_at + 300 s`). `Push{code}` otherwise. The
+/// sealed part is checked when it is offered to a book or opened. An
+/// approval's or an `outcome_unknown` hint is `malformed` here.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn verify_unlock_hint(
+    hint_json: String,
+    log: Arc<MembershipLog>,
+    now_ms: u64,
+    verifier: PushVerifier,
+) -> Result<Arc<UnlockHint>> {
+    let object = signed(&hint_json)?;
+    let verifier = match verifier {
+        PushVerifier::Client => Verifier::Client,
+        PushVerifier::Relay => Verifier::Relay,
+    };
+    let hint = CoreUnlockHint::verify(&object, &log.lock(), now_ms, verifier)?;
+    Ok(Arc::new(UnlockHint { hint }))
+}
+
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+impl UnlockHint {
+    /// The unlock it is about.
+    pub fn unlock(&self) -> UnlockRef {
+        self.hint.key().into()
+    }
+
+    pub fn state(&self) -> UnlockHintStateInfo {
+        match self.hint.state() {
+            UnlockHintState::Open {
+                device_id,
+                enc_kid,
+                sealed_hash,
+            } => UnlockHintStateInfo::Open {
+                device_id: device_id.clone(),
+                enc_kid: enc_kid.clone(),
+                sealed_hash: sealed_hash.to_hex(),
+            },
+            UnlockHintState::Resolved {
+                reason,
+                resolved_at,
+            } => UnlockHintStateInfo::Resolved {
+                reason: reason_info(*reason),
+                resolved_at: *resolved_at,
+            },
+        }
+    }
+
+    pub fn created_at(&self) -> u64 {
+        self.hint.created_at()
+    }
+
+    /// The unlock's `expires_at` (the host's request's 300 s).
+    pub fn expires_at(&self) -> u64 {
+        self.hint.expires_at()
+    }
+
+    /// The hint's `push_ack` entry (canonical JSON; `device_id` on an open
+    /// only): the Station acknowledges exactly this.
+    pub fn ack_json(&self) -> String {
+        ack_json(&self.hint.identity())
+    }
+
+    /// The hint in canonical JSON (what to forward or store).
+    pub fn json(&self) -> String {
+        object_json(self.hint.object())
+    }
+
+    /// The sealed part is the one `sealed_hash` names (none on a resolved).
+    pub fn check_sealed(&self) -> Result<()> {
+        Ok(self.hint.check_sealed()?)
+    }
+}
+
+#[cfg(feature = "uniffi")]
+#[uniffi::export]
+impl UnlockHint {
+    /// The custodian opens an open hint with this device's `enc_key`
+    /// (`enc_key_id` in the provider) as `device_id`: the hash of the
+    /// request the host asks about, to pass to `send_unlock_get` (the
+    /// connection then refuses a pending request that isn't this one).
+    /// Refused before anything is opened for another device or another key,
+    /// or a resolved hint (`Invalid{malformed}`).
+    pub fn open(
+        &self,
+        provider: Arc<dyn crate::provider::AppKeyProvider>,
+        enc_key_id: String,
+        device_id: String,
+    ) -> Result<UnlockPlain> {
+        self.open_with(
+            &crate::provider::Platform(provider),
+            &enc_key_id,
+            &device_id,
+        )
+    }
+}
+
+#[cfg(all(feature = "host", feature = "uniffi"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_unlock_hint_with(
+    provider: &dyn KeyProvider,
+    host_key_id: &str,
+    unlock: &UnlockRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKeyData,
+    plain: &UnlockPlain,
+    ikm_e: Option<Vec<u8>>,
+) -> Result<String> {
+    let key = unlock.to_key()?;
+    let host = KeyId::new(host_key_id);
+    let enc_key = enc_key.to_key()?;
+    let plain = crate::custody::plain_of(plain)?;
+    let object = match ikm_e {
+        None => push::unlock_hint(
+            provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain,
+        )?,
+        #[cfg(feature = "test-vectors")]
+        Some(ikm) => {
+            let ikm: [u8; 32] = ikm
+                .as_slice()
+                .try_into()
+                .map_err(|_| AtemError::malformed("ikm_e is 32 bytes"))?;
+            push::unlock_hint_with_ikm(
+                provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain, &ikm,
+            )?
+        }
+        #[cfg(not(feature = "test-vectors"))]
+        Some(_) => return Err(AtemError::malformed("ikm_e is for the vectors only")),
+    };
+    Ok(object_json(&object))
+}
+
+/// Host role (feature `host`, never in an app build): one open
+/// `unlock_requested` hint for the custodian `device_id`, the request's hash
+/// sealed to its `enc_key`, signed with `host_channel_key`.
+#[cfg(all(feature = "uniffi", feature = "host"))]
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_unlock_hint(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    unlock: UnlockRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_key: PublicKeyData,
+    plain: UnlockPlain,
+) -> Result<String> {
+    sign_unlock_hint_with(
+        &crate::provider::Platform(provider),
+        &host_key_id,
+        &unlock,
+        created_at,
+        expires_at,
+        &device_id,
+        &enc_key,
+        &plain,
+        None,
+    )
+}
+
+/// `sign_unlock_hint` with the HPKE ephemeral `DeriveKeyPair(ikm_e)`: the
+/// known-answer vectors only (features `host` and `test-vectors`).
+#[cfg(all(feature = "uniffi", feature = "host", feature = "test-vectors"))]
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_unlock_hint_with_ikm(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    unlock: UnlockRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_key: PublicKeyData,
+    plain: UnlockPlain,
+    ikm_e: Vec<u8>,
+) -> Result<String> {
+    sign_unlock_hint_with(
+        &crate::provider::Platform(provider),
+        &host_key_id,
+        &unlock,
+        created_at,
+        expires_at,
+        &device_id,
+        &enc_key,
+        &plain,
+        Some(ikm_e),
+    )
+}
+
+#[cfg(all(feature = "host", feature = "uniffi"))]
+pub(crate) fn sign_unlock_resolved_hint_with(
+    provider: &dyn KeyProvider,
+    host_key_id: &str,
+    unlock: &UnlockRef,
+    created_at: u64,
+    expires_at: u64,
+    reason: UnlockReason,
+    resolved_at: u64,
+) -> Result<String> {
+    let object = push::unlock_resolved_hint(
+        provider,
+        &KeyId::new(host_key_id),
+        &unlock.to_key()?,
+        created_at,
+        expires_at,
+        reason_of(reason),
+        resolved_at,
+    )?;
+    Ok(object_json(&object))
+}
+
+/// Host role (feature `host`, never in an app build): an unlock's resolved
+/// hint (its first hints' window, why it ended and when).
+#[cfg(all(feature = "uniffi", feature = "host"))]
+#[uniffi::export]
+pub fn sign_unlock_resolved_hint(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    unlock: UnlockRef,
+    created_at: u64,
+    expires_at: u64,
+    reason: UnlockReason,
+    resolved_at: u64,
+) -> Result<String> {
+    sign_unlock_resolved_hint_with(
+        &crate::provider::Platform(provider),
+        &host_key_id,
+        &unlock,
+        created_at,
+        expires_at,
+        reason,
+        resolved_at,
+    )
 }
 
 /// The stages for one recipient and when each is due (signed `created_at`

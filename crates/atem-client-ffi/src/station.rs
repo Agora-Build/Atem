@@ -49,12 +49,13 @@ use std::sync::Arc;
 use atem_client::canonical::{Numbers, parse_strict};
 use atem_client::control::{
     Accept, AckLedger, AckResult, ApplicationResult, CallRefused, ControlAck, ControlRecord,
-    ControlSync, ControlSyncResult, EffectKind, EffectResult, EffectWhy, EntryRef, FeedEntry,
-    FeedHead, Heads, LedgerAlert, LedgerTransition, LinkAssociation, MembershipFetch,
-    MembershipFetchResult, RefusalCode, RefusedCall, RelayError, Report, ReportAnswer,
-    ReportIntent, SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost, ToStation,
-    check_snapshot_consistency,
+    ControlSync, ControlSyncResult, CustodyPut, CustodyPutResult, EffectKind, EffectResult,
+    EffectWhy, EntryRef, FeedEntry, FeedHead, Heads, LedgerAlert, LedgerTransition,
+    LinkAssociation, MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError,
+    Report, ReportAnswer, ReportIntent, SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost,
+    ToStation, check_snapshot_consistency,
 };
+use atem_client::custody::Outcome;
 use atem_client::host_features::HostFeatures;
 use serde_json::Value;
 
@@ -300,8 +301,10 @@ fn wire(value: Value) -> String {
 // -------------------------------------------------------------- relay calls
 
 /// Reads a host's call to its Station strictly (at most 256 KiB, one strict
-/// I-JSON parse, exact fields): `control_sync`, `control_ack` or
-/// `membership_fetch`. Another relay message (`push_hint`, …) is
+/// I-JSON parse, exact fields): `control_sync`, `control_ack`,
+/// `membership_fetch` or `custody_put` (its object a JSON object, kept as its
+/// exact text: its own checks are `custody_put_check`'s, whose `malformed`
+/// the Station answers). Another relay message (`push_hint`, …) is
 /// `Invalid{wrong_message}`: dispatch it elsewhere. The calling host is the
 /// link's verified association: compare a `control_ack`'s claim with it
 /// (`AckLedgerHandle::ack` does).
@@ -318,17 +321,19 @@ pub fn relay_decode_to_station(message: String) -> Result<RelayToStation> {
             ack: ControlAckInfo::of(&ack),
         },
         ToStation::MembershipFetch(fetch) => RelayToStation::MembershipFetch { after: fetch.after },
-        // Unlock custody's frames (#234) are exported with the rest of
-        // custody (plan row 5); until then the bindings read them as they
-        // read any other relay message, `wrong_message`, so no binding API
-        // changes before its SDK pin.
-        ToStation::CustodyPut(_) => return Err(RelayError::WrongMessage.into()),
+        // Unlock custody's put (#234): the object kept as its exact text.
+        ToStation::CustodyPut(put) => RelayToStation::CustodyPut {
+            object_json: String::from_utf8_lossy(put.object_bytes()).into_owned(),
+            request_id: put.request_id,
+        },
     })
 }
 
 /// Reads a Station's message to a host strictly: `control_sync_result`
 /// (each record as the Station sent it, of any JSON type: judge each with
-/// `parse_control_record`), `heads` or `membership_fetch_result`.
+/// `parse_control_record`), `heads`, `membership_fetch_result`, a refusal,
+/// or `custody_put_result` (an outcome of the put's closed list, `stored`
+/// exactly where that outcome carries it, kept as its exact text).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_decode_to_host(message: String) -> Result<RelayToHost> {
     to_host(ToHost::decode(message.as_bytes())?)
@@ -411,8 +416,14 @@ fn to_host(message: ToHost) -> Result<RelayToHost> {
         ToHost::ControlAckRefused(code) => RelayToHost::ControlAckRefused {
             code: refusal_code(code),
         },
-        // As `relay_decode_to_station`: custody's answer is row 5's export.
-        ToHost::CustodyPutResult(_) => return Err(RelayError::WrongMessage.into()),
+        // Unlock custody's answer (#234): `stored` kept as its exact text.
+        ToHost::CustodyPutResult(result) => RelayToHost::CustodyPutResult {
+            stored_json: result
+                .stored()
+                .map(|s| String::from_utf8_lossy(s).into_owned()),
+            outcome: result.outcome.as_str().into(),
+            request_id: result.request_id,
+        },
     })
 }
 
@@ -557,6 +568,43 @@ pub fn relay_decode_host_features(message: String) -> Result<Vec<String>> {
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_membership_fetch(after: u64) -> Result<String> {
     Ok(wire(MembershipFetch { after }.to_json()?))
+}
+
+/// `custody_put{request_id, object}` (host → Station; unlock custody, #234):
+/// the object text verbatim (one strict I-JSON object, no white space around
+/// it), a lowercase UUID v4 `request_id`, a fresh one for every put, a
+/// retry's included; at most 256 KiB. `Invalid{code}` otherwise.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_custody_put(request_id: String, object_json: String) -> Result<String> {
+    Ok(CustodyPut::with_object_text(request_id, object_json).to_text()?)
+}
+
+/// `custody_put_result{request_id, outcome, stored?}` (Station → host): the
+/// answer to the put `request_id` names, as `custody_put_check` decided it
+/// (`CustodyPutAnswer.outcome` and `.stored`), `stored_json` verbatim.
+/// Refused (`Invalid{malformed}`) for an outcome outside the put's closed
+/// list, or `stored_json` where the outcome doesn't carry it (or missing
+/// where it must): the host would drop such an answer.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_custody_put_result(
+    request_id: String,
+    outcome: String,
+    stored_json: Option<String>,
+) -> Result<String> {
+    let outcome = Outcome::of_str(&outcome).ok_or(RelayError::Malformed("outcome"))?;
+    Ok(CustodyPutResult::new(request_id, outcome, stored_json).to_text()?)
+}
+
+/// Whether the `custody_put_result` text `result` answers the `custody_put`
+/// text `put`, each read strictly by its own reader (`Invalid{code}` if
+/// either isn't one): the same `request_id` (a fresh one for every put, a
+/// retry's included). An answer that answers no live put (a retired put's,
+/// another put's) is drained, never read.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_custody_put_result_answers(put: String, result: String) -> Result<bool> {
+    let put = CustodyPut::decode(put.as_bytes())?;
+    let result = CustodyPutResult::decode(result.as_bytes())?;
+    Ok(result.answers(&put))
 }
 
 /// `membership_fetch_result{head, entries}` (Station → host): the device

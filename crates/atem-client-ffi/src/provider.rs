@@ -169,6 +169,8 @@ impl From<SignLabelKind> for SignLabel {
             SignLabelKind::CredManifest => SignLabel::CredManifest,
             SignLabelKind::ScopeDirectory => SignLabel::ScopeDirectory,
             SignLabelKind::CredGrant => SignLabel::CredGrant,
+            SignLabelKind::Custody => SignLabel::Custody,
+            SignLabelKind::UnlockGrantV2 => SignLabel::UnlockGrantV2,
         }
     }
 }
@@ -218,11 +220,13 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         | SignLabel::ScopeDirectory
         | SignLabel::CredGrant => (SigningPurpose::Credentials, None),
         // A custodian's unlock grant (e2e-encryption.md "Unlock custody
-        // (#234)"): a fresh confirmation every time, over fields, so no
-        // body. Its own purpose, `UnlockGrant`, comes with custody's
-        // exports (row 5 of the build); until then no binding builds one,
-        // and it asks as a credential statement does: fresh, every time.
-        SignLabel::UnlockGrantV2 => (SigningPurpose::Credentials, None),
+        // (#234)"): a fresh confirmation every time, over fields. The
+        // statement alone doesn't say which confirmations the owner gives
+        // (the stale-key one, its facts), so the input gives no body: the
+        // core asks for this purpose only through `UnlockGrantRequest`,
+        // whose `sign_request()` carries them in `body_json`, and a
+        // provider refuses an `UnlockGrant` request without one.
+        SignLabel::UnlockGrantV2 => (SigningPurpose::UnlockGrant, None),
         // A host's unlock request, by its unlock-auth key: the host's own
         // signing (the cred agent's key), never an app's; over fields.
         SignLabel::UnlockRequest => (SigningPurpose::HostSigning, None),
@@ -791,14 +795,22 @@ mod tests {
     }
 
     /// Unlock custody's statements (e2e-encryption.md "Unlock custody
-    /// (#234)"), each over fields, so no body: a custodian's grant asks a
+    /// (#234)"), each over fields, so the input gives no body: a
+    /// custodian's grant has its own purpose, `UnlockGrant`, which asks a
     /// fresh confirmation every time ("A custodian's checks of an unlock
-    /// request"; its own purpose comes with custody's exports, row 5 of the
-    /// build); a host's request is the host's own signing, never an app's.
+    /// request"; its `body_json` comes from `UnlockGrantRequest`, which
+    /// knows the confirmations); a host's request is the host's own
+    /// signing, never an app's.
     #[test]
     fn the_unlock_statements_name_their_purposes() {
         let grant = SigningInput::fields(SignLabel::UnlockGrantV2, &[b"acct-1", b"dev-mac"]);
         let request = sign_request(&KeyId::new("k"), &grant);
+        assert_eq!(request.purpose, SigningPurpose::UnlockGrant);
+        assert_eq!(
+            SignLabel::from(SignLabelKind::UnlockGrantV2),
+            SignLabel::UnlockGrantV2
+        );
+        assert_eq!(SignLabel::from(SignLabelKind::Custody), SignLabel::Custody);
         assert!(request.fresh_confirmation);
         assert!(request.purpose.needs_fresh_confirmation());
         assert_eq!(request.label, "atem-unlock-grant-v2");
