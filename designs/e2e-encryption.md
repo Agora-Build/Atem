@@ -1609,8 +1609,11 @@ once; the first valid grant wins.
     refuses the ops in `host_enc_key_get`'s order; the bridge's carrier
     (`runtime/custody/carrier.rs`) answers them from the command's run
     (`unlock_pending` from the request's exact bytes; a grant judged by the
-    cred agent off the pass, its `unlock_result` held until then; a host
-    fault `refused` and recorded nowhere) and hands `HostPush` each
+    cred agent off the pass, one at a time, its `unlock_result` held until
+    then; a host fault `refused` and recorded nowhere; while a grant of the
+    run is with the agent no other end is final, and one the agent
+    accepts ends the run `Granted` whatever else waited, an owner's denial
+    held meanwhile then `ended`) and hands `HostPush` each
     unlock's hints (the first only while Atem's link carries relay
     messages, within 120 s of the request; a custodian promoted mid-unlock
     hinted at the next pass, a demoted one no more; the resolved hint at

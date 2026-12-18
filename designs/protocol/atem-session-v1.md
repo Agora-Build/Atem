@@ -6395,12 +6395,25 @@ custody gate until the cutover; `runtime/custody/{unlock,carrier}.rs`,
   The first grant that verifies and opens the host's file wins, on either
   path (the cred agent unlocks once; a grant judged after finds it
   `already_unlocked`: `ended`).
-- A grant is judged by the cred agent off the runtime's pass (a thread per
-  grant: steps 1 to 5 and the sealed file); its `unlock_result` waits for
-  that answer. The same answer from the same custodian while its first
-  copy is being judged waits for that copy's outcome, never a second
-  judgement. A fault of the host's own (the agent unavailable, a file it
-  couldn't read) is answered `refused` and recorded nowhere.
+- **The agent's acceptance is the run's end** (row 11's review): the
+  record counts the run's grants with the agent, on both paths. While
+  any is out no other end is final: no request expires, the owner's
+  denial (on either path) waits as the run's pending end, its
+  `unlock_result` held with it, and so does the command's going away;
+  fetches and new grants are answered as for an ended unlock. A grant the
+  agent accepts ends the run `Granted` (`accepted`, named by its signer),
+  even when its own request's time passed meanwhile, resolving every
+  unlock of the run (a retry's too); a held denial then gets `ended`.
+  When every grant out was refused, the end that waited applies (the
+  denial `accepted`). The hold lasts the agent's judgement.
+- A grant is judged by the cred agent off the runtime's pass (steps 1 to
+  5 and the sealed file), one at a time on one thread, the rest waiting in
+  order (at most 16; more is `busy`); its `unlock_result` waits for that
+  answer. The same answer from the same custodian while its first copy
+  waits, is judged or is held waits for that copy's outcome (at most 8
+  copies; more is `busy`), never a second judgement. A fault of the host's
+  own (the agent unavailable, a file it couldn't read) is answered
+  `refused` and recorded nowhere.
 - Each request expires 300 s after its `created_at` on the host clock;
   the unlock ends `expired` with the last. The command waits until the
   unlock ends, with no Astation link at all, and when the paired Astation
