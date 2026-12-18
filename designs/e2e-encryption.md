@@ -2464,24 +2464,45 @@ is never taken up: the next begin abandons it.
 **Built in `atem pair`** (plan row 12; behind the debug-only custody gate
 until the cutover, `OpEnv::custody`; the plan owner's ruling of
 2026-12-17 on fresh device keys, ruling O7 on the wait).
-- **Fresh device keys.** Every pairing's verification (`atem pair`, and
-  `atem pair verify`'s first verification of a pairing, the retry after a
-  failed one; never a rerun) draws fresh device keys: X25519, Ed25519
-  signing and unlock-auth (`VerificationKeys::Custody`), whatever key files
-  the device has and whatever the cred agent holds, which is asked nothing
-  before the pin. At the pin the agent drops the keys it holds and takes
-  the new ones, unlocked; the old key files (`device_keys.sealed`, its
-  `.next`, `.prev` and `.swap`, `unlock_auth_key`, a plain `device_keys`)
-  are renamed to `<name>.retired-<stamp>` (Unix seconds) in the same write
-  as the new files and pins, and renamed back if any of it fails: a failed
-  or cancelled ceremony keeps them, though the agent is then locked. The
-  new keys are written as a fresh device's, the plain `device_keys` file
-  included, kept until the first custody rotation completes (ruling O15).
-  Every verification of the retired keys, the home, the escrow fields and a
-  revocation are forgotten (`TrustStore::forget_retired_keys`), so the new
-  verification is the only pin `custody_begin` checks the agent's keys
-  against and this Astation becomes the home. `K` is asked for again
-  (`keyRequest`).
+- **Fresh device keys.** Every verification (`atem pair`, and every `atem
+  pair verify`, a rerun included: under the gate a rerun is only ever the
+  retry of a re-pair whose ceremony failed or was cancelled, since `atem
+  unpair` keeps cred/state.json; row 12's review, C1) draws fresh device
+  keys: X25519, Ed25519 signing and unlock-auth
+  (`VerificationKeys::Custody`), whatever key files the device has and
+  whatever the cred agent holds, which is asked nothing before the codes
+  are confirmed; no legacy rerun note or question is shown. A cancelled
+  ceremony, or one that fails before Astation's certificate is applied,
+  touches neither the key files, nor their pins, nor the agent.
+- **The switch, in an order no crash can undo** (row 12's review, I1):
+  1. Once the certificate and its device list check, and before the list
+     is pinned: the agent drops the keys it holds, and every verification
+     (all of them pin the keys about to be retired), the home, the escrow
+     fields and a revocation are forgotten, durably
+     (`forget_old_keys_before_pin`, `TrustStore::forget_retired_keys`).
+  2. The new generation's device list is pinned.
+  3. The agent takes the new keys, unlocked; the old key files
+     (`device_keys.sealed`, its `.next`, `.prev` and `.swap`,
+     `unlock_auth_key`, a plain `device_keys`) are renamed to
+     `<name>.retired-<stamp>` (Unix seconds); the new ones are written as
+     a fresh device's, the plain `device_keys` included, kept until the
+     first custody rotation completes (ruling O15); the new pins are saved
+     and this Astation becomes the home.
+  4. The retired plain `device_keys` is deleted, overwritten first; the
+     retired sealed files stay aside (the coordinator's ruling M3: they
+     can be deleted once the new pairing works).
+
+  A crash after step 1 leaves no pin of the old keys anywhere, so
+  `custody_begin` finds the device unverified (nothing is sealed in the
+  new generation) and an agent restarted from an old plain file finds no
+  pin to take it under; `atem pair verify` verifies again with fresh keys.
+  A failure in step 3 renames the old files back and leaves the agent as
+  step 1 left it (locked). `K` is asked for again (`keyRequest`).
+- **Storage key ids.** The new sealed file's kid, and the one the agent
+  draws when it re-seals a plain file at its start, avoid every kid
+  custody's records name (`custody::recorded_kids`, read once; at most 64
+  draws), so an older generation's record never reads the new file as its
+  own (row 12's review, I2).
 - **No escrow.** No `storageKeyRotate` goes; the runtime's first custody
   rotation (the trigger `pairing`) seals the storage key to the
   custodians.
@@ -2492,7 +2513,8 @@ until the cutover, `OpEnv::custody`; the plan owner's ruling of
   driver reads the agent's custody no longer pending, its last complete
   rotation in that generation; otherwise it says custody is pending, what
   it waits for (the runtime's `Custody:` line) and that `atem status` shows
-  when it completes, and exits 0: the pairing succeeded.
+  when it completes, and exits 0: the pairing succeeded. (Debug builds:
+  `ATEM_TEST_CUSTODY_WAIT_MS` shortens the wait for the binary tests.)
 - **After an alarm.** `atem pair` says the agent's alarm of the earlier
   generation is cleared by the new one; the agent writes copies again in
   it (its alarm is per generation).
