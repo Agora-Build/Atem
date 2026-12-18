@@ -765,7 +765,6 @@ impl HostPush {
             .collect()
     }
 
-
     /// The relay's `push_ack` (any other relay message is ignored): each
     /// identity it names is done; an acknowledged resolved hint ends its
     /// approval, an alert whose every hint is acknowledged ends its
@@ -1064,7 +1063,6 @@ impl HostPush {
     pub fn unhinted_alerts(&self) -> u64 {
         self.unhinted_alerts
     }
-
 
     // ── Internal ──
 
