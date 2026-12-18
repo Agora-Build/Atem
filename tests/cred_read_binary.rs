@@ -3,23 +3,26 @@
 //! verified as the vectors' device `dev-1`, the vectors' device list
 //! pinned, a real `atem cred-agent` unlocked with `dev-1`'s keys, and the
 //! Station's answers for the vectors' reads (made with the shared core's
-//! builders) served through the debug builds' stand-in
-//! (`ATEM_TEST_CRED_STATION`). Each case's exit code, stdout (the value,
-//! only on exit 0) and the floor `cred/state.json` keeps after it are the
-//! vectors'; the steps before any read (pairing, verification, the device
-//! list, the cred agent) give their own exit codes.
+//! builders) served over HTTP by a fake Station (`station_over_http`, at
+//! the profile's `astation_relay_url`), or through the debug builds'
+//! stand-in (`ATEM_TEST_CRED_STATION`). Each case's exit code, stdout (the
+//! value, only on exit 0) and the floor `cred/cred_floors.json` keeps after
+//! it are the vectors'; the steps before any read (pairing, verification,
+//! the device list, the cred agent) give their own exit codes.
 //!
-//! The stand-in is compiled out of release builds (a release build has no
-//! Station API to call yet: exit 1, `API_PENDING`), so every test that needs
-//! it is ignored there and run in a debug build (CI's "Run the debug-hook
-//! tests" step); the release builds' own answer is tested in both.
+//! The stand-in is compiled out of release builds (they always call the
+//! Station over HTTP), so every test that needs it is ignored there and run
+//! in a debug build (CI's "Run the debug-hook tests" step); the tests over
+//! HTTP run in every build.
 #![cfg(unix)]
 mod support;
 
 use serde_json::Value;
 use support::Sandbox;
+use support::cred_station::fake_http::{Answer, FakeHttp};
 use support::cred_station::{
-    self as cs, Ran, kept_floor, ready_host, run, scenario, start_agent, write_list, write_trust,
+    self as cs, Ran, kept_floor, ready_host, run, run_http, run_over_http, scenario, start_agent,
+    write_list, write_trust,
 };
 
 fn s(v: &Value) -> &str {
@@ -312,8 +315,8 @@ fn get(sandbox: &Sandbox, doc: Option<&Value>) -> Ran {
 /// Before any read: not paired, not verified, no device list or one that
 /// can't judge a signer is exit 5; a locked or absent cred agent exit 4,
 /// at once and asking nothing without a terminal (no runtime started); the
-/// Station unreachable, or no Station API at all, exit 1; a name outside
-/// the name rule exit 1.
+/// Station unreachable (the stand-in's, or no Station listening over
+/// HTTP) exit 1; a name outside the name rule exit 1.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -363,7 +366,8 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     assert_eq!(sandbox.runtime_pid(), None);
     cs::unlock_agent(&sandbox);
     assert_eq!(get(&sandbox, Some(&doc)).stdout, "sk-o");
-    // The Station unreachable: exit 1; no Station API (no stand-in): exit 1.
+    // The Station unreachable: exit 1; without the stand-in, over HTTP to
+    // the sandbox's relay URL, where nothing listens: exit 1, naming it.
     let mut down = doc.clone();
     down["unreachable"] = Value::from("connection refused");
     let ran = get(&sandbox, Some(&down));
@@ -532,8 +536,9 @@ fn an_older_agent_is_exit_1() {
     assert!(ran.stderr.contains("atem cred lock"), "{ran:?}");
 }
 
-/// From a terminal with no Station API to fetch from, a locked agent asks
-/// for no unlock: exit 1 at once, nothing started.
+/// From a terminal with no Station to fetch from (none listening at the
+/// relay URL), a locked agent asks for no unlock: `GET device` comes
+/// first, so exit 1 at once, nothing started.
 #[test]
 fn no_unlock_is_asked_when_nothing_can_be_fetched() {
     let sandbox = Sandbox::new();
@@ -603,13 +608,14 @@ fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
     sandbox.track();
 }
 
-/// What every build answers without a Station to fetch from, and a release
-/// build always (its stand-in compiled out, `ATEM_TEST_CRED_STATION` read
-/// by nothing): `get` and `list` stop at the fetch with exit 1, naming the
-/// API they wait for, after the local checks and before the agent's (a
-/// locked agent is never asked to unlock), with nothing on stdout.
+/// What every build answers with no Station listening at its relay URL
+/// (a release build whatever `ATEM_TEST_CRED_STATION` says: its stand-in
+/// is compiled out): `get` and `list` stop at the fetch with exit 1,
+/// naming the URL they asked, after the local checks and before the
+/// agent's (a locked agent is never asked to unlock), with nothing on
+/// stdout.
 #[test]
-fn without_a_station_api_a_read_is_exit_1() {
+fn with_no_station_listening_a_read_is_exit_1() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
     let v = scenario::vectors();
@@ -652,4 +658,264 @@ fn without_a_station_api_a_read_is_exit_1() {
     )
     .0;
     assert_eq!(ran.code, 5, "{ran:?}");
+}
+
+/// `atem cred get`'s exit codes 0 to 6 ("Commands"), the real binary over
+/// HTTP, in every build: the Station a fake at the profile's
+/// `astation_relay_url`, every request on `?id=dev-1` with the pairing's
+/// session. 5 (not paired, not verified) asks the Station nothing; 4 (no
+/// agent, a locked one) comes after `GET device`, so a read that can't
+/// fetch asks for no unlock; 0 the value alone on stdout; 2 not found; 3
+/// no directory yet (Astation's answer until a manager commits one); 6 a
+/// directory below the floor; 1 every refusal (403 "this session names no
+/// host yet", 429, 503), its words plain.
+#[test]
+fn the_exit_codes_through_http() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.config();
+    let v = scenario::vectors();
+    let account = scenario::Account::new();
+    let doc = scenario::case_doc(&account, &v, &v["cred_get"][0]);
+    let get = |name: &str, base: &str| {
+        run_http(
+            &sandbox,
+            &["cred", "get", name, "--global"],
+            &sandbox.home,
+            base,
+        )
+    };
+    let http = cs::station_over_http(doc.clone());
+    // 5: not paired, then not verified; nothing asked.
+    assert_eq!(get("OPENAI_API_KEY", &http.base).code, 5);
+    support::profile::write_pairing(&config, cs::ASTATION, 1);
+    let ran = get("OPENAI_API_KEY", &http.base);
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert!(http.asked().is_empty());
+    write_trust(&config, None);
+    write_list(&config);
+    // 4: no agent, then a locked one; `GET device` asked first each time.
+    let ran = get("OPENAI_API_KEY", &http.base);
+    assert_eq!(ran.code, 4, "{ran:?}");
+    assert_eq!(cs::lines(&http.asked()), ["device"]);
+    let _agent = start_agent(&sandbox);
+    let ran = get("OPENAI_API_KEY", &http.base);
+    assert_eq!(ran.code, 4, "{ran:?}");
+    assert!(ran.stderr.contains("atem cred unlock"), "{ran:?}");
+    assert_eq!(sandbox.runtime_pid(), None);
+    cs::unlock_agent(&sandbox);
+    // 0: the value alone; one value fetched.
+    let (ran, fetched) = run_over_http(
+        &sandbox,
+        &["cred", "get", "OPENAI_API_KEY", "--global"],
+        &sandbox.home,
+        &doc,
+    );
+    assert_eq!(
+        (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
+        (0, "sk-o", "")
+    );
+    assert_eq!(fetched.len(), 3, "{fetched:?}");
+    assert!(fetched[2].starts_with("row "), "{fetched:?}");
+    // 2: not found.
+    let (ran, _) = run_over_http(
+        &sandbox,
+        &["cred", "get", "NOWHERE", "--global"],
+        &sandbox.home,
+        &doc,
+    );
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert_eq!(
+        ran.stderr,
+        "atem cred: NOWHERE not found in this project or global\n"
+    );
+    // 1: the Station refusing, plainly; nothing on stdout.
+    for (answer, words) in [
+        (
+            Answer::json(
+                403,
+                r#"{"error":"forbidden","detail":"this session names no host yet"}"#,
+            ),
+            "GET device refused: 403 forbidden (this session names no host yet)",
+        ),
+        (
+            Answer::json(429, r#"{"error":"rate_limited"}"#).header("Retry-After", "1"),
+            "GET device refused: 429 rate_limited",
+        ),
+        (
+            Answer::new(429, "Too Many Requests").header("x-ratelimit-after", "1"),
+            "GET device refused: 429 rate limited (Too Many Requests)",
+        ),
+        (
+            Answer::json(503, r#"{"error":"unavailable"}"#),
+            "GET device refused: 503 unavailable",
+        ),
+        (
+            Answer::new(302, "").header("Location", "http://127.0.0.1:1/"),
+            "GET device refused: 302 (a redirect, never followed)",
+        ),
+    ] {
+        let refusing = FakeHttp::start(move |_| Some(answer.clone()));
+        let ran = get("OPENAI_API_KEY", &refusing.base);
+        assert_eq!((ran.code, ran.stdout.as_str()), (1, ""), "{ran:?}");
+        assert_eq!(ran.stderr, format!("atem cred: the Station: {words}\n"));
+        assert_eq!(refusing.asked().len(), 1);
+    }
+    // 3: no directory yet.
+    let (ran, _) = run_over_http(
+        &sandbox,
+        &["cred", "get", "OPENAI_API_KEY", "--global"],
+        &sandbox.home,
+        &serde_json::json!({"device": [{"v": 1, "directory": null, "grants": []}]}),
+    );
+    // This host's floor shows a directory existed (the read before): a
+    // withheld one, exit 1; on a fresh floor, exit 3.
+    assert_eq!(ran.code, 1, "{ran:?}");
+    write_trust(&config, None);
+    let (ran, fetched) = run_over_http(
+        &sandbox,
+        &["cred", "get", "OPENAI_API_KEY", "--global"],
+        &sandbox.home,
+        &serde_json::json!({"device": [{"v": 1, "directory": null, "grants": []}]}),
+    );
+    assert_eq!(ran.code, 3, "{ran:?}");
+    assert!(ran.stderr.contains("no credentials grant yet"), "{ran:?}");
+    assert_eq!(fetched, ["device"]);
+    // 6: a directory below this host's floor.
+    let case = v["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["expect"]["exit"] == 6)
+        .unwrap();
+    write_trust(&config, Some(&case["floor"]));
+    let (ran, _) = run_over_http(
+        &sandbox,
+        &[
+            "cred",
+            "get",
+            "ANTHROPIC_API_KEY",
+            "--project",
+            "github.com/agora-build/dialf",
+        ],
+        &sandbox.home,
+        &scenario::read_case_doc(&v, case),
+    );
+    assert_eq!((ran.code, ran.stdout.as_str()), (6, ""), "{ran:?}");
+    assert!(
+        ran.stderr.starts_with("atem cred: integrity failure"),
+        "{ran:?}"
+    );
+    assert_eq!(kept_floor(&config), case["expect"]["floor_after"]);
+}
+
+/// The vectors' 11 `atem cred get` cases and 13 whole reads through the
+/// binary over HTTP, in every build: the exit code, the value alone on
+/// stdout, a value fetched only for the one returned, and the floor kept.
+#[test]
+fn the_vectors_through_http() {
+    let sandbox = Sandbox::new();
+    let _agent = ready_host(&sandbox);
+    let v = scenario::vectors();
+    let account = scenario::Account::new();
+    for case in v["cred_get"].as_array().unwrap() {
+        let name = s(&case["case"]);
+        write_trust(&sandbox.config(), None);
+        let doc = scenario::case_doc(&account, &v, case);
+        let (ran, fetched) = run_over_http(
+            &sandbox,
+            &[
+                "cred",
+                "get",
+                s(&case["name"]),
+                "--project",
+                s(&case["project"]),
+            ],
+            &sandbox.home,
+            &doc,
+        );
+        let exit = case["expect"]["exit"].as_i64().unwrap();
+        assert_eq!(i64::from(ran.code), exit, "{name}: {ran:?}");
+        if exit == 0 {
+            assert_eq!(
+                ran.stdout,
+                value_of(case, s(&case["expect"]["scope"])),
+                "{name}"
+            );
+            assert_eq!(ran.stderr, "", "{name}");
+            assert_eq!(
+                fetched.iter().filter(|f| f.starts_with("row ")).count(),
+                1,
+                "{name}"
+            );
+        } else {
+            assert_eq!(ran.stdout, "", "{name}");
+            assert!(ran.stderr.starts_with("atem cred: "), "{name}: {ran:?}");
+        }
+    }
+    for case in v["reads"].as_array().unwrap() {
+        let name = s(&case["case"]);
+        write_trust(&sandbox.config(), Some(&case["floor"]));
+        let (ran, _) = run_over_http(
+            &sandbox,
+            &[
+                "cred",
+                "get",
+                "ANTHROPIC_API_KEY",
+                "--project",
+                "github.com/agora-build/dialf",
+            ],
+            &sandbox.home,
+            &scenario::read_case_doc(&v, case),
+        );
+        let expect = &case["expect"];
+        assert_eq!(
+            i64::from(ran.code),
+            expect["exit"].as_i64().unwrap(),
+            "{name}: {ran:?}"
+        );
+        match expect.get("reason") {
+            None => assert_eq!(ran.stdout, "sk-ant-test-dialf", "{name}"),
+            Some(reason) => {
+                assert_eq!(ran.stdout, "", "{name}");
+                assert!(ran.stderr.contains(s(reason)), "{name}: {ran:?}");
+            }
+        }
+        assert_eq!(
+            kept_floor(&sandbox.config()),
+            expect["floor_after"],
+            "{name}"
+        );
+    }
+}
+
+/// `atem cred list` over HTTP: names, scopes and versions, never a value,
+/// and no value fetched (display-name-only reads).
+#[test]
+fn a_listing_over_http_shows_names_never_values() {
+    let sandbox = Sandbox::new();
+    let _agent = ready_host(&sandbox);
+    let v = scenario::vectors();
+    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["resolve_anthropic"][0]);
+    let (ran, fetched) = run_over_http(&sandbox, &["cred", "list", "--all"], &sandbox.home, &doc);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        fetched.iter().any(|f| f.starts_with("names ")),
+        "{fetched:?}"
+    );
+    assert!(
+        fetched.iter().all(|f| !f.starts_with("row ")),
+        "{fetched:?}"
+    );
+    for value in [
+        "sk-ant-test-dialf",
+        "sk-ant-test-global",
+        "gateway.example.com",
+    ] {
+        assert!(
+            !ran.stdout.contains(value) && !ran.stderr.contains(value),
+            "{ran:?}"
+        );
+    }
+    assert!(ran.stdout.starts_with("NAME"), "{ran:?}");
+    assert!(ran.stdout.contains("ANTHROPIC_API_KEY"), "{ran:?}");
 }
