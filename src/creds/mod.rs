@@ -9,8 +9,9 @@
 //!   and `resolve_anthropic` (with its manifest-only preview) for the
 //!   `credentials` launch mode;
 //! - [`station`]: what the read asks of the Station (`GET device`, `POST
-//!   read`); its HTTP wire isn't agreed yet, so release builds can't fetch
-//!   (exit 1), and debug builds read a stand-in (`ATEM_TEST_CRED_STATION`);
+//!   read`) in the agreed wire, over HTTP on the selected Station
+//!   (`HttpStation`); debug builds can read a stand-in instead
+//!   (`ATEM_TEST_CRED_STATION`);
 //! - [`cmd`]: `atem cred get` and `atem cred list`, with the design's exit
 //!   codes ([`Exit`]).
 pub mod cmd;
@@ -18,6 +19,8 @@ pub mod floors;
 pub mod read;
 pub mod station;
 
+#[cfg(test)]
+pub(crate) mod fake_http;
 #[cfg(test)]
 pub(crate) mod scenario;
 #[cfg(test)]

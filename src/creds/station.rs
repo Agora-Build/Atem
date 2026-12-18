@@ -11,13 +11,13 @@
 //! [`wire`] is the agreed wire: its request and response bodies, its
 //! bounds, its URL and header, and the reader of an answer
 //! ([`wire::device_answer`], [`wire::read_answer`]: the status, the size,
-//! the version, the fields, strictly). **No HTTP binding yet:** the Station
-//! doesn't serve the API yet, so a release build calls nothing and a read
-//! stops at the fetch with exit 1 ([`API_PENDING`]). Debug builds and the
-//! tests answer through [`FileStation`], which serves every request in the
-//! wire's exact bodies, refuses one as the Station does, and reads every
-//! answer with the same reader an HTTP binding will use: the reference for
-//! the shapes, which Astation's tests take as golden answers.
+//! the version, the fields, strictly). [`HttpStation`] calls the selected
+//! Station over HTTP (served on station-dev since Astation #345): every
+//! build's Station. Debug builds can answer through [`FileStation`] instead
+//! (`ATEM_TEST_CRED_STATION`), which serves every request in the wire's
+//! exact bodies, refuses one as the Station does, and reads every answer
+//! with the same reader: the reference for the shapes, which Astation's
+//! tests take as golden answers (and which the tests serve over HTTP too).
 //!
 //! A Station labels each answer with what it was asked for (a manifest by
 //! its scope, a row by its name), and the reader checks the statement's own
@@ -121,10 +121,6 @@ pub trait CredStation {
     ) -> Result<BTreeMap<[u8; 32], NameView>, StationError>;
 }
 
-/// Why a host can't fetch credentials until the Station serves its
-/// credentials API (this module's docs).
-pub const API_PENDING: &str = "the Station's credentials API (/api/cred/v1: GET device, POST read) isn't served yet (agreed with Astation, #236 7727695169), so atem can't fetch credentials from it";
-
 /// The Station's credentials read API as agreed (e2e-encryption.md
 /// "The Station's credentials read API"): bodies, bounds and the reader of
 /// an answer. Statements travel as `SignedWire` and grants as `GrantWire`
@@ -135,7 +131,7 @@ pub const API_PENDING: &str = "the Station's credentials API (/api/cred/v1: GET 
     not(debug_assertions),
     allow(
         dead_code,
-        reason = "release builds have no binding of the API yet: only the stand-in reads it"
+        reason = "the Station's side of the wire (a request's reader, `read_capped`) is the stand-in's, which release builds leave out"
     )
 )]
 pub mod wire {
@@ -150,10 +146,8 @@ pub mod wire {
     /// The wire's version, in every body.
     pub const VERSION: u64 = 1;
     /// `GET`, the directory and this device's grants.
-    #[allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")]
     pub const DEVICE_PATH: &str = "/api/cred/v1/device";
     /// `POST`, manifests, a value or display names.
-    #[allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")]
     pub const READ_PATH: &str = "/api/cred/v1/read";
     /// Every request's body type (a Station refuses any other with 400
     /// `invalid_request`).
@@ -173,10 +167,6 @@ pub mod wire {
     /// Station compares it byte for byte with the session's bound host,
     /// 403 otherwise). Not the `instance_id` `/api/vault` and `/api/memory`
     /// take.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the HTTP binding calls it once the API is built")
-    )]
     pub fn url(base: &str, path: &str, atem_device_id: &str) -> String {
         format!(
             "{}{path}?id={}",
@@ -187,10 +177,6 @@ pub mod wire {
 
     /// The session header every request carries, as the relay's other
     /// APIs: `Authorization: session <session_id>`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the HTTP binding calls it once the API is built")
-    )]
     pub fn authorization(session_id: &str) -> (&'static str, String) {
         ("Authorization", format!("session {session_id}"))
     }
@@ -370,8 +356,12 @@ pub mod wire {
                 }
                 Err(_) => {
                     let words = plain(String::from_utf8_lossy(body).trim(), MAX_STATION_TEXT);
+                    // The Station answers 503 after a serialization
+                    // conflict it couldn't retry away (Astation #345): a
+                    // read again clears it.
                     let what = match status {
                         429 => "rate limited",
+                        503 => "unavailable",
                         _ => "no error body",
                     };
                     if words.is_empty() {
@@ -439,10 +429,6 @@ pub mod wire {
 
     /// The HTTP client of the Station's credentials API: no redirect is
     /// followed (a 3xx is a refusal, `answer_body`), bounded in time.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")
-    )]
     pub fn http_client() -> reqwest::Result<reqwest::Client> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -454,10 +440,6 @@ pub mod wire {
     /// An HTTP answer's status and body, the body read as it arrives and
     /// refused once it passes [`MAX_RESPONSE_BYTES`] (a `Content-Length`
     /// above it before any byte): never buffered whole first.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")
-    )]
     pub async fn read_response(
         mut response: reqwest::Response,
     ) -> Result<(u16, Vec<u8>), StationError> {
@@ -492,6 +474,229 @@ pub mod wire {
                 plain(&e.to_string(), MAX_STATION_TEXT)
             ))
         })
+    }
+
+    /// `POST read`'s body for `form`, exactly as every host sends it.
+    pub fn request_body(form: ReadForm) -> Result<Vec<u8>, StationError> {
+        serde_json::to_vec(&ReadRequest { v: VERSION, form })
+            .map_err(|e| StationError::new(format!("POST read: {e}")))
+    }
+}
+
+/// `POST read`, manifests only, of `scopes`.
+fn manifests_form(scopes: &[Hash32]) -> wire::ReadForm {
+    wire::ReadForm::Manifests {
+        scopes: scopes.iter().map(Hash32::to_hex).collect(),
+    }
+}
+
+/// `POST read`, the one row of `name` in `scope` with its value.
+fn value_form(scope: &Hash32, name: &Hash32) -> wire::ReadForm {
+    wire::ReadForm::Value {
+        scope: scope.to_hex(),
+        name: name.to_hex(),
+    }
+}
+
+/// `POST read`, display names only, of `names` in `scope`.
+fn names_form(scope: &Hash32, names: &[Hash32]) -> wire::ReadForm {
+    wire::ReadForm::Names {
+        scope: scope.to_hex(),
+        names: names.iter().map(Hash32::to_hex).collect(),
+    }
+}
+
+/// Each manifest `answer` serves of those asked (`scopes`), keyed by the
+/// scope asked: nothing it serves unasked is taken.
+fn manifests_of(scopes: &[Hash32], answer: &wire::ReadResponse) -> BTreeMap<[u8; 32], SignedWire> {
+    scopes
+        .iter()
+        .filter_map(|s| Some((s.0, answer.manifests.get(&s.to_hex())?.clone())))
+        .collect()
+}
+
+/// The row `answer` serves for `name` (a value form's answer), if any.
+fn row_of(name: &Hash32, answer: &wire::ReadResponse) -> Result<Option<RowView>, StationError> {
+    let Some(served) = answer.rows.get(&name.to_hex()) else {
+        return Ok(None);
+    };
+    let value = served
+        .value
+        .clone()
+        .ok_or_else(|| StationError::new("POST read: a value form's row without its value"))?;
+    Ok(Some(RowView {
+        row: served.row.clone(),
+        value,
+        name: served.name.clone(),
+    }))
+}
+
+/// Each row `answer` serves of the names asked (`names`), keyed by the
+/// name asked, without a value.
+fn names_of(names: &[Hash32], answer: &wire::ReadResponse) -> BTreeMap<[u8; 32], NameView> {
+    names
+        .iter()
+        .filter_map(|n| {
+            let served = answer.rows.get(&n.to_hex())?;
+            Some((
+                n.0,
+                NameView {
+                    row: served.row.clone(),
+                    name: served.name.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The Station's credentials API over HTTP: each call one request on the
+/// selected Station's origin, with the pairing session and this host's
+/// `atem_device_id` as the wire builds them ([`wire::url`],
+/// [`wire::authorization`]), its client following no redirect and bounded
+/// in time ([`wire::http_client`]), its answer read as it arrives up to
+/// the wire's bound ([`wire::read_response`]), then by the wire's strict
+/// readers. Any answer but a 200 is the Station refusing (exit 1, its
+/// status and words plain); nothing is retried here (a write between a
+/// read's requests is the read's to take care of, `read::Stop::Stale`).
+///
+/// Blocking, like every `CredStation`: the read calls it off the async
+/// threads (`spawn_blocking`), so each request runs on the tokio runtime
+/// it was made under (`Handle::block_on`), or on a runtime of its own when
+/// it was made outside one. Never call it from an async task.
+pub struct HttpStation {
+    base: String,
+    atem_device_id: String,
+    /// The pairing's session: sent only in the `Authorization` header,
+    /// never in a message.
+    session_id: zeroize::Zeroizing<String>,
+    client: reqwest::Client,
+    exec: Exec,
+}
+
+/// Where an `HttpStation`'s requests run.
+enum Exec {
+    Handle(tokio::runtime::Handle),
+    Own(tokio::runtime::Runtime),
+}
+
+impl HttpStation {
+    /// The Station at `base` (its origin: `https`, or `http` on a loopback
+    /// address only, as a selected Station's: the session never crosses a
+    /// network in clear text), asked as the host `atem_device_id` on the
+    /// pairing's session `session_id`.
+    pub fn new(base: &str, atem_device_id: &str, session_id: &str) -> Result<Self, StationError> {
+        let base = atem_client::station_route::normalize_relay(base).map_err(|_| {
+            StationError::new(format!(
+                "its address {base:?} isn't an https origin (http only on a loopback address)"
+            ))
+        })?;
+        let client = wire::http_client()
+            .map_err(|e| StationError::new(format!("the HTTP client can't be made ({e})")))?;
+        let exec = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Exec::Handle(handle),
+            Err(_) => Exec::Own(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        StationError::new(format!("the HTTP client's runtime can't start ({e})"))
+                    })?,
+            ),
+        };
+        Ok(Self {
+            base,
+            atem_device_id: atem_device_id.into(),
+            session_id: zeroize::Zeroizing::new(session_id.into()),
+            client,
+            exec,
+        })
+    }
+
+    /// One request (`body`: a `POST read`'s; none: `GET device`) and its
+    /// answer's status and body, as received within the wire's bound.
+    fn call(
+        &self,
+        what: &'static str,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<(u16, Vec<u8>), StationError> {
+        let url = wire::url(&self.base, path, &self.atem_device_id);
+        let (name, value) = wire::authorization(&self.session_id);
+        // Marked sensitive: no `Debug` of the request shows the session.
+        let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+            StationError::new(format!(
+                "{what}: the pairing's session can't be sent in a header"
+            ))
+        })?;
+        value.set_sensitive(true);
+        let request = match body {
+            None => self.client.get(&url),
+            Some(body) => self
+                .client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, wire::CONTENT_TYPE)
+                .body(body),
+        }
+        .header(name, value);
+        let at = format!("{}{path}", self.base);
+        let answer = async move {
+            let response = request.send().await.map_err(|e| {
+                StationError::new(format!(
+                    "{what} ({at}): no answer from the Station ({})",
+                    e.without_url()
+                ))
+            })?;
+            wire::read_response(response)
+                .await
+                .map_err(|e| StationError::new(format!("{what} ({at}): {e}")))
+        };
+        match &self.exec {
+            Exec::Handle(handle) => handle.block_on(answer),
+            Exec::Own(runtime) => runtime.block_on(answer),
+        }
+    }
+
+    /// `POST read` of `form`, its answer read.
+    fn read(&self, form: wire::ReadForm) -> Result<wire::ReadResponse, StationError> {
+        let (status, answer) = self.call(
+            "POST read",
+            wire::READ_PATH,
+            Some(wire::request_body(form)?),
+        )?;
+        wire::read_answer(status, &answer)
+    }
+}
+
+impl CredStation for HttpStation {
+    fn device(&self) -> Result<DeviceView, StationError> {
+        let (status, body) = self.call("GET device", wire::DEVICE_PATH, None)?;
+        wire::device_answer(status, &body)
+    }
+
+    fn manifests(&self, scopes: &[Hash32]) -> Result<BTreeMap<[u8; 32], SignedWire>, StationError> {
+        Ok(manifests_of(scopes, &self.read(manifests_form(scopes))?))
+    }
+
+    fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
+        row_of(name, &self.read(value_form(scope, name))?)
+    }
+
+    fn names(
+        &self,
+        scope: &Hash32,
+        names: &[Hash32],
+    ) -> Result<BTreeMap<[u8; 32], NameView>, StationError> {
+        Ok(names_of(names, &self.read(names_form(scope, names))?))
+    }
+}
+
+/// How the stand-in records a `POST read` of `form` (its `.fetches` line).
+#[cfg(any(test, debug_assertions))]
+fn line_of(form: &wire::ReadForm) -> String {
+    match form {
+        wire::ReadForm::Manifests { scopes } => format!("manifests {}", scopes.join(",")),
+        wire::ReadForm::Value { scope, name } => format!("row {scope} {name}"),
+        wire::ReadForm::Names { scope, names } => format!("names {scope} {}", names.len()),
     }
 }
 
@@ -697,14 +902,11 @@ impl FileStation {
         )
     }
 
-    /// `POST read` of `form`: the body sent, served, and its answer read.
+    /// `POST read` of `form`: recorded, the body sent, served, and its
+    /// answer read.
     fn read(&self, form: wire::ReadForm) -> Result<wire::ReadResponse, StationError> {
-        let request = wire::ReadRequest {
-            v: wire::VERSION,
-            form,
-        };
-        let body = serde_json::to_vec(&request)
-            .map_err(|e| StationError::new(format!("POST read: {e}")))?;
+        self.record(line_of(&form))?;
+        let body = wire::request_body(form)?;
         let (status, answer) = self.serve_read(wire::CONTENT_TYPE, &body);
         wire::read_answer(status, &wire::read_capped(&answer[..])?)
     }
@@ -732,6 +934,33 @@ impl FileStation {
     pub fn serve(&self, content_type: &str, request: &[u8]) -> (u16, Vec<u8>) {
         self.serve_read(content_type, request)
     }
+
+    /// One HTTP request (`method`, `path` without its query, the request's
+    /// `Content-Type` and exact body) as the tests' fake HTTP Station
+    /// serves it: recorded as the stand-in's own calls record it, then
+    /// answered with the stand-in's status and exact body; `None` (no
+    /// answer at all) when the document says it is unreachable.
+    pub fn http(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Option<(u16, Vec<u8>)> {
+        let line = match (method, path) {
+            ("GET", wire::DEVICE_PATH) => "device".to_string(),
+            ("POST", wire::READ_PATH) => match wire::parse_request(body) {
+                Ok(request) => line_of(&request.form),
+                Err(_) => "refused".into(),
+            },
+            _ => return Some(error(404, "not_found")),
+        };
+        self.record(line).ok()?;
+        Some(match method {
+            "GET" => self.serve_device(),
+            _ => self.serve_read(content_type, body),
+        })
+    }
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -743,33 +972,11 @@ impl CredStation for FileStation {
     }
 
     fn manifests(&self, scopes: &[Hash32]) -> Result<BTreeMap<[u8; 32], SignedWire>, StationError> {
-        let asked: Vec<String> = scopes.iter().map(Hash32::to_hex).collect();
-        self.record(format!("manifests {}", asked.join(",")))?;
-        let answer = self.read(wire::ReadForm::Manifests { scopes: asked })?;
-        Ok(scopes
-            .iter()
-            .filter_map(|s| Some((s.0, answer.manifests.get(&s.to_hex())?.clone())))
-            .collect())
+        Ok(manifests_of(scopes, &self.read(manifests_form(scopes))?))
     }
 
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
-        self.record(format!("row {} {}", scope.to_hex(), name.to_hex()))?;
-        let answer = self.read(wire::ReadForm::Value {
-            scope: scope.to_hex(),
-            name: name.to_hex(),
-        })?;
-        let Some(served) = answer.rows.get(&name.to_hex()) else {
-            return Ok(None);
-        };
-        let value = served
-            .value
-            .clone()
-            .ok_or_else(|| StationError::new("POST read: a value form's row without its value"))?;
-        Ok(Some(RowView {
-            row: served.row.clone(),
-            value,
-            name: served.name.clone(),
-        }))
+        row_of(name, &self.read(value_form(scope, name))?)
     }
 
     fn names(
@@ -777,23 +984,6 @@ impl CredStation for FileStation {
         scope: &Hash32,
         names: &[Hash32],
     ) -> Result<BTreeMap<[u8; 32], NameView>, StationError> {
-        self.record(format!("names {} {}", scope.to_hex(), names.len()))?;
-        let answer = self.read(wire::ReadForm::Names {
-            scope: scope.to_hex(),
-            names: names.iter().map(Hash32::to_hex).collect(),
-        })?;
-        Ok(names
-            .iter()
-            .filter_map(|n| {
-                let served = answer.rows.get(&n.to_hex())?;
-                Some((
-                    n.0,
-                    NameView {
-                        row: served.row.clone(),
-                        name: served.name.clone(),
-                    },
-                ))
-            })
-            .collect())
+        Ok(names_of(names, &self.read(names_form(scope, names))?))
     }
 }
