@@ -484,6 +484,15 @@ pub(crate) fn apply_device_verified(
         };
         let log = pin::verify_pairing_log(reply.membership.as_ref(), &inputs, pairing, &host_now())
             .map_err(|e| anyhow!("{e}"))?;
+        // Unlock custody's fresh keys (plan row 12, the review's I1): the
+        // old keys' pins and the agent's hold on them go durably before
+        // the new generation's list is pinned, so no crash can pair the two.
+        if matches!(
+            keys,
+            crate::memory::verification::VerificationKeys::Custody(_)
+        ) {
+            crate::memory::verification::forget_old_keys_before_pin(paths, agent)?;
+        }
         pin::pin_at_pairing_locked(
             pairing,
             &log,
@@ -493,6 +502,7 @@ pub(crate) fn apply_device_verified(
             host.enc_key,
         )
         .map_err(|e| anyhow!("couldn't pin the device list: {e}"))?;
+        crate::memory::verification::crash_point(paths, "after_pin");
         crate::memory::verification::complete_verification(
             paths,
             agent,

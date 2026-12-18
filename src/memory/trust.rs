@@ -86,6 +86,11 @@ pub struct TrustStore {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// At most this many draws for a storage kid that avoids every recorded one
+/// (`pick_storage_kid_avoiding`): 2^32 kids, so a run of misses this long
+/// means the draw itself is broken.
+pub const MAX_KID_DRAWS: usize = 64;
+
 /// Whether this device is verified with an Astation (`verification_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationStatus {
@@ -282,6 +287,24 @@ impl TrustStore {
         }
     }
 
+    /// [`TrustStore::pick_storage_kid`] that also avoids `avoid` (the kids
+    /// custody's records name, `custody::recorded_kids`), drawing at most
+    /// [`MAX_KID_DRAWS`] times; `None` when no draw was free (the caller
+    /// fails rather than loop).
+    pub fn pick_storage_kid_avoiding(
+        &self,
+        current: &str,
+        avoid: &BTreeSet<String>,
+        mut next: impl FnMut() -> String,
+    ) -> Option<String> {
+        (0..MAX_KID_DRAWS).map(|_| next()).find(|kid| {
+            kid != current
+                && self.escrowed_kid() != Some(kid)
+                && !self.was_abandoned(kid)
+                && !avoid.contains(kid)
+        })
+    }
+
     /// Records that `astation_id` revoked this device at `at` (Unix seconds).
     /// The signal is unsigned: see `verification::set_aside_revoked_keys`
     /// for why acting on it is safe.
@@ -312,15 +335,17 @@ impl TrustStore {
     }
 
     /// Unlock custody's fresh device keys (plan row 12, the ruling of
-    /// 2026-12-17): the keys every other verification pinned are retired,
-    /// so those verifications, the home, the escrowed storage kid, the
-    /// unanswered escrow note and a revocation (all about the retired keys)
-    /// are forgotten. `astation_id`'s own entry stays until the new
-    /// certificate replaces it, so its epoch floor carries on. Abandoned
-    /// kids stay (a replayed abandon must still never hit a new key), and
-    /// so does custody's state (its records are per generation).
-    pub fn forget_retired_keys(&mut self, astation_id: &str) {
-        self.astations.retain(|id, _| id == astation_id);
+    /// 2026-12-17): the keys every verification pinned are about to be
+    /// retired, so every verification, the home, the escrowed storage kid,
+    /// the unanswered escrow note and a revocation (all about those keys)
+    /// are forgotten. Done durably before the new device list is pinned
+    /// (the review's I1), so no crash can leave a pin of the old keys
+    /// beside the new generation's list. Pending entries stay (the
+    /// ceremony's own is one), and so do abandoned kids (a replayed abandon
+    /// must still never hit a new key) and custody's state (its records
+    /// are per generation).
+    pub fn forget_retired_keys(&mut self) {
+        self.astations.clear();
         self.home_astation = None;
         self.escrowed_storage_kid = None;
         self.escrow_unanswered = false;

@@ -508,15 +508,19 @@ async fn pair_verify<U: OpUi>(
     };
     // A device verified before device lists were pinned verifies again to
     // pin one (#128): first what starting does; a failure keeps its
-    // earlier verification.
-    if rerun {
+    // earlier verification. Under unlock custody's gate a rerun is only
+    // ever the retry of a re-pair whose ceremony failed or was cancelled
+    // (`atem unpair` keeps cred/state.json), which draws fresh keys like
+    // any verification (plan row 12, the review's C1): no legacy note.
+    let legacy_rerun = rerun && !env.custody;
+    if legacy_rerun {
         for line in crate::pair_verify::RERUN_NOTE {
             ui.print(PrintLevel::Info, line);
         }
     }
     // The keys to verify with must be usable before anything moves: no
     // link asked for, no rebind (sealed keys need the cred agent unlocked;
-    // a rerun never makes fresh keys; under unlock custody's gate any other
+    // a rerun never makes fresh keys; under unlock custody's gate every
     // verification draws fresh ones).
     let agent = env.agent()?;
     let custody = env.custody;
@@ -537,7 +541,7 @@ async fn pair_verify<U: OpUi>(
     check_keys().await?;
     // A rerun goes on only once confirmed: nothing has moved yet. The keys
     // are checked again after the answer, which can come any time later.
-    if rerun {
+    if legacy_rerun {
         let answer = ui
             .ask(AskKind::Text, crate::pair_verify::RERUN_QUESTION)
             .await;
@@ -591,7 +595,7 @@ async fn pair_verify<U: OpUi>(
     // couldn't be taken back) can't be run again (`verify_start` now finds
     // a list): only a new pairing settles it. A first verification keeps
     // its line: running it again pins over the leftovers.
-    let failed = if !rerun {
+    let failed = if !legacy_rerun {
         crate::pair_verify::PAIRED_NOT_VERIFIED
     } else if verification.is_err()
         && !had_list
@@ -635,8 +639,8 @@ pub(crate) struct Ceremony {
     /// How long Astation has to answer `verifyCommit`.
     pub first_reply: Duration,
     /// Unlock custody's gate (`OpEnv::custody`; the custody plan's row
-    /// 12): the verification draws fresh device keys (a rerun excepted:
-    /// `verification::ceremony_keys`), retiring this device's key files at
+    /// 12): the verification draws fresh device keys, a rerun included
+    /// (`verification::ceremony_keys`), retiring this device's key files at
     /// the pin, and escrows nothing with the home Astation; the runtime's
     /// first custody rotation seals the storage key to the custodians
     /// once the operation ended, which its CLI waits for.
@@ -699,8 +703,8 @@ pub(crate) async fn verify_device<U: OpUi>(
         // Revoked keys are never set aside here (`atem unpair` does that):
         // verification never replaces the keys an Astation trusts, but
         // under unlock custody's gate, where every pairing's verification
-        // draws fresh keys and retires the old ones at the pin. A rerun
-        // never makes fresh keys (`ceremony_keys`).
+        // draws fresh keys and retires the old ones at the pin. Outside it
+        // a rerun never makes fresh keys (`ceremony_keys`).
         blocking(move || ceremony_keys(&paths, agent.as_ref(), ceremony.rerun, ceremony.custody))
             .await?
     };

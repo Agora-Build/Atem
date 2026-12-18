@@ -1771,7 +1771,12 @@ impl CredAgent {
             .flatten()
             .map(|sealed| sealed.storage_kid)
             .unwrap_or_default();
-        let storage_kid = trust.pick_storage_kid(&earlier, new_storage_kid);
+        // Nor a kid custody's records name (an older generation's file
+        // would be read as this one: the custody plan's row 12, I2).
+        let recorded = custody::recorded_kids(&self.paths);
+        let storage_kid = trust
+            .pick_storage_kid_avoiding(&earlier, &recorded, new_storage_kid)
+            .ok_or_else(|| anyhow!("no free storage key id was drawn"))?;
         // The sealed file this overwrites can't be opened (its storage key
         // went with the agent that wrote it): any `K` in it is asked for
         // again (a `K` always comes as a signed grant), so none is sealed.
