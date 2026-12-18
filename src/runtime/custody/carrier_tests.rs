@@ -30,19 +30,29 @@ struct Gate {
     inner: Arc<dyn CredAgentApi>,
     hold: AtomicBool,
     fail: AtomicBool,
+    /// Finishes in the agent now, and the most at once.
+    judging: AtomicU64,
+    most: AtomicU64,
 }
 
 impl CredAgentApi for Gate {
     fn call(&self, request: AgentRequest) -> anyhow::Result<AgentReply> {
-        if matches!(request, AgentRequest::CustodyUnlockFinish { .. }) {
+        if !matches!(request, AgentRequest::CustodyUnlockFinish { .. }) {
+            return self.inner.call(request);
+        }
+        let now = self.judging.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        let answered = (|| {
             if self.fail.load(Ordering::SeqCst) {
                 anyhow::bail!("the cred agent isn't running");
             }
             while self.hold.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-        }
-        self.inner.call(request)
+            self.inner.call(request)
+        })();
+        self.judging.fetch_sub(1, Ordering::SeqCst);
+        answered
     }
 }
 
@@ -72,6 +82,8 @@ impl Rig {
                 inner,
                 hold: AtomicBool::new(false),
                 fail: AtomicBool::new(false),
+                judging: AtomicU64::new(0),
+                most: AtomicU64::new(0),
             }),
             server,
             unlock_auth_pub: keys.unlock_auth_pub(),
@@ -535,4 +547,203 @@ fn an_unlocks_first_hints_wait_for_the_link_within_120_s() {
         &rig.carrier.unlocks.take_events(id)[..],
         [Event::NotHinted { why, .. }] if why.contains("doesn't run")
     ));
+}
+
+/// Row 11's review, I1 (the reviewer's scratch test A): the owner's denial
+/// arrives while a grant is with the agent. Its `unlock_result` is held;
+/// the agent accepts the grant, so the run ends `Granted` (`accepted`, the
+/// host unlocked) and the denial gets `ended`, never `accepted`.
+#[test]
+fn a_denial_while_a_grant_is_judged_waits_and_the_grant_wins() {
+    let mut rig = Rig::new();
+    let (id, wire) = rig.start(U1);
+    rig.gate.hold.store(true, Ordering::SeqCst);
+    let key = rig.server.storage_keys[KID];
+    let grant = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
+    assert!(
+        rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(grant.clone())))
+            .is_none()
+    );
+    let deny = answer(U1, denial(DeniedCode::OwnerDenied));
+    assert!(
+        rig.call("dev-keeper", UnlockOp::Answer(Box::new(deny.clone())))
+            .is_none(),
+        "held with the grant out"
+    );
+    assert_eq!(rig.carrier.held(), 1);
+    // A resend of the held denial waits for it too.
+    let again = UnlockAnswer {
+        id: new_id(),
+        ..deny.clone()
+    };
+    assert!(
+        rig.call("dev-keeper", UnlockOp::Answer(Box::new(again.clone())))
+            .is_none()
+    );
+    assert_eq!(rig.carrier.unlocks.outcome(id), None);
+    rig.gate.hold.store(false, Ordering::SeqCst);
+    let by_re: std::collections::BTreeMap<String, String> = rig
+        .settle()
+        .iter()
+        .map(|r| (data(r)["re"].as_str().unwrap().to_string(), outcome(r)))
+        .collect();
+    assert_eq!(by_re[&grant.id], "accepted");
+    assert_eq!(by_re[&deny.id], "ended");
+    assert_eq!(by_re[&again.id], "ended");
+    assert!(matches!(
+        rig.carrier.unlocks.outcome(id),
+        Some(Outcome::Granted { .. })
+    ));
+    assert!(rig.gate.status().unwrap().unlocked);
+    assert_eq!(rig.carrier.held(), 0);
+}
+
+/// I1, the other way: the grant with the agent is refused (a key that
+/// doesn't open the file), so the held denial applies: `accepted`, the run
+/// `Denied`, the host locked.
+#[test]
+fn a_denial_held_applies_when_the_grant_is_refused() {
+    let mut rig = Rig::new();
+    let (id, wire) = rig.start(U1);
+    rig.gate.hold.store(true, Ordering::SeqCst);
+    let wrong = answer(
+        U1,
+        grant_body(rig.custodian().grant(&wire, KID, &[0x99; 32])),
+    );
+    assert!(
+        rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(wrong.clone())))
+            .is_none()
+    );
+    let deny = answer(U1, denial(DeniedCode::OwnerDenied));
+    assert!(
+        rig.call("dev-keeper", UnlockOp::Answer(Box::new(deny.clone())))
+            .is_none()
+    );
+    rig.gate.hold.store(false, Ordering::SeqCst);
+    let by_re: std::collections::BTreeMap<String, String> = rig
+        .settle()
+        .iter()
+        .map(|r| (data(r)["re"].as_str().unwrap().to_string(), outcome(r)))
+        .collect();
+    assert_eq!(by_re[&wrong.id], "refused");
+    assert_eq!(by_re[&deny.id], "accepted");
+    assert!(matches!(
+        rig.carrier.unlocks.outcome(id),
+        Some(Outcome::Denied { custodian, .. }) if custodian == "dev-keeper"
+    ));
+    assert!(!rig.gate.status().unwrap().unlocked);
+}
+
+/// I2 (the reviewer's scratch test B): the request's time passes while its
+/// grant is with the agent, with a retry open and without one. Nothing
+/// expires meanwhile; the agent accepts the grant, the run ends `Granted`
+/// and every one of its unlocks is resolved `granted` (the retry no longer
+/// handed out).
+#[test]
+fn a_request_whose_time_passes_while_its_grant_is_judged() {
+    for retry in [true, false] {
+        let mut rig = Rig::new();
+        let (id, wire) = rig.start(U1);
+        if retry {
+            let request = rig.carrier.unlocks.request(
+                U2.into(),
+                b"the retry's statement".to_vec(),
+                [1; 64],
+                "4e5f6a7b".into(),
+                TTL_MS,
+            );
+            assert!(rig.carrier.unlocks.retry(id, request));
+        }
+        rig.carrier.hint_actions(rig.at(), false, true);
+        rig.gate.hold.store(true, Ordering::SeqCst);
+        let key = rig.server.storage_keys[KID];
+        let grant = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
+        assert!(
+            rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(grant)))
+                .is_none()
+        );
+        rig.now.fetch_add(TTL_MS + 1, Ordering::SeqCst);
+        assert!(
+            rig.carrier.hint_actions(rig.at(), true, true).is_empty(),
+            "nothing expires while its grant is out"
+        );
+        rig.gate.hold.store(false, Ordering::SeqCst);
+        assert_eq!(outcome(&rig.settle()[0]), "accepted");
+        assert!(matches!(
+            rig.carrier.unlocks.outcome(id),
+            Some(Outcome::Granted { .. })
+        ));
+        let ids: Vec<String> = if retry {
+            vec![U1.into(), U2.into()]
+        } else {
+            vec![U1.into()]
+        };
+        assert_eq!(
+            rig.carrier.hint_actions(rig.at(), true, true),
+            [HintAction::Close {
+                unlock_ids: ids,
+                reason: UnlockReason::Granted,
+            }]
+        );
+        assert_eq!(
+            data(&rig.call(CUSTODIAN, get(U2)).unwrap())["code"],
+            "stale_target"
+        );
+    }
+}
+
+/// Review M1: one grant with the agent at a time, the rest waiting in
+/// order; at most `MAX_GRANTS` waiting or judged, and at most
+/// `MAX_COPIES_WAITING` copies of one answer: more is `busy`, recorded
+/// nowhere.
+#[test]
+fn grants_go_to_the_agent_one_at_a_time_and_are_bounded() {
+    let mut rig = Rig::new();
+    let (_, wire) = rig.start(U1);
+    rig.gate.hold.store(true, Ordering::SeqCst);
+    let key = rig.server.storage_keys[KID];
+    let first = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
+    assert!(
+        rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(first.clone())))
+            .is_none()
+    );
+    for _ in 1..MAX_GRANTS {
+        let other = answer(
+            U1,
+            grant_body(rig.custodian().grant(&wire, KID, &[0x99; 32])),
+        );
+        assert!(
+            rig.call("dev-keeper", UnlockOp::Answer(Box::new(other)))
+                .is_none()
+        );
+    }
+    assert_eq!(rig.carrier.judging().len(), MAX_GRANTS);
+    let one_more = answer(U1, grant_body(rig.custodian().grant(&wire, KID, &key)));
+    let reply = rig
+        .call("dev-pad", UnlockOp::Answer(Box::new(one_more.clone())))
+        .unwrap();
+    assert_eq!(data(&reply)["code"], "busy");
+    assert_eq!(rig.carrier.unlocks.first("dev-pad", &one_more), None);
+    for _ in 1..MAX_COPIES_WAITING {
+        let copy = UnlockAnswer {
+            id: new_id(),
+            ..first.clone()
+        };
+        assert!(
+            rig.call(CUSTODIAN, UnlockOp::Answer(Box::new(copy)))
+                .is_none()
+        );
+    }
+    let copy = UnlockAnswer {
+        id: new_id(),
+        ..first.clone()
+    };
+    let reply = rig
+        .call(CUSTODIAN, UnlockOp::Answer(Box::new(copy)))
+        .unwrap();
+    assert_eq!(data(&reply)["code"], "busy");
+    rig.gate.hold.store(false, Ordering::SeqCst);
+    let replies = rig.settle();
+    assert_eq!(replies.len(), MAX_COPIES_WAITING + MAX_GRANTS - 1);
+    assert_eq!(rig.gate.most.load(Ordering::SeqCst), 1, "one at a time");
 }

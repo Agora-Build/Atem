@@ -85,6 +85,21 @@ fn grant() -> UnlockAnswer {
     answer(U1, AnswerBody::Grant(wire))
 }
 
+/// A grant for `unlock_id` the agent judged with `end`: its step, or none
+/// when it was never sent to the agent (the request not open, the run
+/// ending).
+fn agent(rig: &Rig, unlock_id: &str, end: GrantEnd) -> Option<Step> {
+    let ticket = rig.unlocks.begin_grant(unlock_id)?;
+    Some(rig.unlocks.end_grant(&ticket, end))
+}
+
+fn unlocked(signer: &str, kid: &str) -> GrantEnd {
+    GrantEnd::Unlocked {
+        signer: signer.into(),
+        storage_kid: kid.into(),
+    }
+}
+
 /// A run orders its first unlock's hints at once, with the request's hash
 /// and `created_at`; the memo knows it and `unlock_get` gets its exact
 /// bytes; an unknown `unlock_id` gets nothing.
@@ -146,7 +161,7 @@ fn an_automatic_refusal_is_recorded_and_the_unlock_stays_open() {
             _ => unreachable!(),
         },
     );
-    assert_eq!(judged, UnlockOutcome::Recorded);
+    assert_eq!(judged, Judged::Now(UnlockOutcome::Recorded));
     assert_eq!(
         rig.unlocks.take_events(id),
         [Event::Recorded {
@@ -206,7 +221,7 @@ fn the_owners_denial_ends_the_run_and_resolves_both_unlocks() {
     };
     assert_eq!(
         rig.unlocks.judge_denied("dev-phone", &deny, d),
-        UnlockOutcome::Accepted
+        Judged::Now(UnlockOutcome::Accepted)
     );
     assert_eq!(
         rig.unlocks.outcome(id),
@@ -230,7 +245,7 @@ fn the_owners_denial_ends_the_run_and_resolves_both_unlocks() {
     };
     assert_eq!(
         rig.unlocks.judge_denied("dev-mac", &late, d),
-        UnlockOutcome::Ended
+        Judged::Now(UnlockOutcome::Ended)
     );
     assert!(rig.unlocks.take_orders().is_empty(), "resolved once");
     assert_eq!(rig.unlocks.pending(U1), None, "an ended unlock is stale");
@@ -248,8 +263,10 @@ fn a_grant_ends_the_run_and_its_resend_gets_accepted_until_the_memo_forgets() {
     let id = rig.start();
     rig.unlocks.take_orders();
     let g = grant();
-    assert!(rig.unlocks.grant_target(U1).is_some());
-    assert_eq!(rig.unlocks.granted(U1, "dev-mac", "5c6d7e8f"), Step::Ended);
+    assert_eq!(
+        agent(&rig, U1, unlocked("dev-mac", "5c6d7e8f")),
+        Some(Step::Ended)
+    );
     rig.unlocks
         .record("dev-mac", &g, Final::of_step(Step::Ended));
     assert_eq!(
@@ -268,13 +285,8 @@ fn a_grant_ends_the_run_and_its_resend_gets_accepted_until_the_memo_forgets() {
         }]
     );
     assert!(
-        rig.unlocks.grant_target(U1).is_none(),
-        "nothing more to judge"
-    );
-    assert_eq!(
-        rig.unlocks.granted(U1, "dev-phone", "5c6d7e8f"),
-        Step::Closed,
-        "the first grant wins"
+        rig.unlocks.begin_grant(U1).is_none(),
+        "nothing more to judge: the first grant wins"
     );
     assert_eq!(
         rig.unlocks.first("dev-mac", &g),
@@ -329,7 +341,10 @@ fn requests_expire_on_their_own_and_the_run_with_the_last() {
         }]
     );
     assert!(!rig.unlocks.expire_due(rig.at() + 1));
-    assert_eq!(rig.unlocks.granted(U2, "dev-mac", "4e5f6a7b"), Step::Closed);
+    assert!(
+        rig.unlocks.begin_grant(U2).is_none(),
+        "an expired unlock's grant is never judged"
+    );
 }
 
 /// The operation ending first cancels the run: its unlocks are resolved,
@@ -354,7 +369,7 @@ fn a_cancelled_run_resolves_its_unlocks_and_a_new_run_starts_afresh() {
     };
     assert_eq!(
         rig.unlocks.judge_denied("dev-mac", &late, d),
-        UnlockOutcome::Ended
+        Judged::Now(UnlockOutcome::Ended)
     );
     let next = rig
         .unlocks
@@ -394,8 +409,8 @@ fn the_links_answers_move_the_same_run() {
     };
     assert_eq!(
         rig.unlocks
-            .link_answer(id, U1, "dev-mac", no_custody, "no copy", None),
-        Step::Recorded
+            .link_denied(id, U1, "dev-mac", no_custody, "no copy"),
+        Judged::Now(UnlockOutcome::Recorded)
     );
     let late = denied(U1, DeniedCode::Time);
     let AnswerBody::Denied(d) = &late.body else {
@@ -403,22 +418,18 @@ fn the_links_answers_move_the_same_run() {
     };
     assert_eq!(
         rig.unlocks.judge_denied("dev-phone", &late, d),
-        UnlockOutcome::Recorded
+        Judged::Now(UnlockOutcome::Recorded)
     );
     assert_eq!(rig.unlocks.recorded(id).len(), 2);
     assert_eq!(
-        rig.unlocks
-            .link_answer(id, U1, "dev-mac", Answer::Granted, "", Some("5c6d7e8f")),
-        Step::Ended
+        agent(&rig, U1, unlocked("dev-mac", "5c6d7e8f")),
+        Some(Step::Ended)
     );
     assert!(matches!(
         rig.unlocks.outcome(id),
         Some(Outcome::Granted { custodian, .. }) if custodian == "dev-mac"
     ));
-    assert_eq!(
-        rig.unlocks.granted(U1, "dev-phone", "5c6d7e8f"),
-        Step::Closed
-    );
+    assert!(rig.unlocks.begin_grant(U1).is_none());
 }
 
 /// The hints' side: who was hinted and whether a relay acknowledged one
@@ -452,16 +463,24 @@ fn the_hints_side_reaches_the_operation() {
     assert!(rig.unlocks.delivered(id));
 }
 
-/// The keys unlocked otherwise (a grant answered `already_unlocked`) end
-/// the run that holds the unlock, resolved `granted`.
+/// The keys unlocked otherwise (a grant answered `already_unlocked`, none
+/// of the run's grants unlocking) end the run that holds the unlock,
+/// resolved `granted`.
 #[test]
 fn keys_unlocked_meanwhile_end_the_run() {
     let rig = Rig::new();
     let id = rig.start();
     rig.unlocks.take_orders();
-    rig.unlocks.unlocked_by_another(U2);
-    assert_eq!(rig.unlocks.outcome(id), None, "not the run's unlock");
-    rig.unlocks.unlocked_by_another(U1);
+    assert_eq!(
+        agent(&rig, U2, GrantEnd::AlreadyUnlocked),
+        None,
+        "not the run's"
+    );
+    assert_eq!(rig.unlocks.outcome(id), None);
+    assert_eq!(
+        agent(&rig, U1, GrantEnd::AlreadyUnlocked),
+        Some(Step::Closed)
+    );
     assert_eq!(rig.unlocks.outcome(id), Some(Outcome::UnlockedMeanwhile));
     assert_eq!(
         rig.unlocks.take_orders(),
@@ -472,25 +491,46 @@ fn keys_unlocked_meanwhile_end_the_run() {
     );
 }
 
-/// A grant the agent accepted after another path's `already_unlocked` was
-/// told first (their answers raced): that grant is what unlocked the keys,
-/// so the run names it (`accepted` for its custodian); a denial after it
-/// changes nothing.
+/// Row 11's review, I1: the owner's denial while a grant is with the agent
+/// waits (held) and nothing expires meanwhile; the grant the agent then
+/// accepts ends the run `Granted` (`accepted`), the held denial gets
+/// `ended`, in the memo too, and the run's unlocks are resolved `granted`.
 #[test]
-fn a_grant_after_unlocked_meanwhile_names_the_run() {
+fn a_grant_with_the_agent_outranks_a_denial_held_meanwhile() {
     let rig = Rig::new();
     let id = rig.start();
-    rig.unlocks.unlocked_by_another(U1);
-    assert_eq!(rig.unlocks.outcome(id), Some(Outcome::UnlockedMeanwhile));
-    let late = denied(U1, DeniedCode::OwnerDenied);
-    let AnswerBody::Denied(d) = &late.body else {
+    rig.unlocks.take_orders();
+    let ticket = rig.unlocks.begin_grant(U1).unwrap();
+    assert_eq!(rig.unlocks.out(id), 1);
+    let deny = denied(U1, DeniedCode::OwnerDenied);
+    let AnswerBody::Denied(d) = &deny.body else {
         unreachable!()
     };
     assert_eq!(
-        rig.unlocks.judge_denied("dev-phone", &late, d),
-        UnlockOutcome::Ended
+        rig.unlocks.judge_denied("dev-phone", &deny, d),
+        Judged::Held
     );
-    assert_eq!(rig.unlocks.granted(U1, "dev-mac", "5c6d7e8f"), Step::Ended);
+    assert_eq!(rig.unlocks.outcome(id), None, "held");
+    assert_eq!(rig.unlocks.first("dev-phone", &deny), None, "not final yet");
+    assert!(
+        rig.unlocks.pending(U1).is_none(),
+        "an ending run hands nothing out"
+    );
+    assert!(
+        rig.unlocks.begin_grant(U1).is_none(),
+        "nor judges more grants"
+    );
+    rig.advance(TTL_MS + 1);
+    assert!(
+        !rig.unlocks.expire_due(rig.at()),
+        "nothing expires meanwhile"
+    );
+    assert!(rig.unlocks.take_orders().is_empty());
+    assert_eq!(
+        rig.unlocks
+            .end_grant(&ticket, unlocked("dev-mac", "5c6d7e8f")),
+        Step::Ended
+    );
     assert_eq!(
         rig.unlocks.outcome(id),
         Some(Outcome::Granted {
@@ -500,14 +540,207 @@ fn a_grant_after_unlocked_meanwhile_names_the_run() {
         })
     );
     assert_eq!(
-        rig.unlocks.granted(U1, "dev-phone", "5c6d7e8f"),
+        rig.unlocks.take_resolved(),
+        [Resolved {
+            custodian: "dev-phone".into(),
+            digest: deny.digest(),
+            outcome: UnlockOutcome::Ended,
+        }]
+    );
+    assert_eq!(
+        rig.unlocks.first("dev-phone", &deny),
+        Some(UnlockOutcome::Ended)
+    );
+    assert_eq!(
+        rig.unlocks.take_orders(),
+        [Order::Close {
+            unlock_ids: vec![U1.into()],
+            reason: UnlockReason::Granted,
+        }]
+    );
+}
+
+/// I1, the other way: the grant with the agent is refused, so the held
+/// denial applies (`accepted`, the run `Denied`). A second owner's denial
+/// while the first waits gets `ended` at once: the run is ending, by the
+/// first denial or by the grant.
+#[test]
+fn a_denial_held_applies_when_the_grant_out_is_refused() {
+    let rig = Rig::new();
+    let id = rig.start();
+    rig.unlocks.take_orders();
+    let ticket = rig.unlocks.begin_grant(U1).unwrap();
+    let first = denied(U1, DeniedCode::OwnerDenied);
+    let second = denied(U1, DeniedCode::OwnerDenied);
+    let judge = |custodian: &str, answer: &UnlockAnswer| {
+        let AnswerBody::Denied(d) = &answer.body else {
+            unreachable!()
+        };
+        rig.unlocks.judge_denied(custodian, answer, d)
+    };
+    assert_eq!(judge("dev-phone", &first), Judged::Held);
+    assert_eq!(judge("dev-pad", &second), Judged::Now(UnlockOutcome::Ended));
+    assert_eq!(
+        rig.unlocks.end_grant(&ticket, GrantEnd::NotTaken),
         Step::Closed
     );
-    // Resolved once, `granted`.
-    let orders = rig.unlocks.take_orders();
-    let closes: Vec<_> = orders
-        .iter()
-        .filter(|o| matches!(o, Order::Close { .. }))
-        .collect();
-    assert_eq!(closes.len(), 1, "{orders:?}");
+    assert!(matches!(
+        rig.unlocks.outcome(id),
+        Some(Outcome::Denied { custodian, .. }) if custodian == "dev-phone"
+    ));
+    assert_eq!(
+        rig.unlocks
+            .take_resolved()
+            .iter()
+            .map(|r| (r.custodian.as_str(), r.outcome))
+            .collect::<Vec<_>>(),
+        [("dev-phone", UnlockOutcome::Accepted)]
+    );
+    assert_eq!(
+        rig.unlocks.first("dev-phone", &first),
+        Some(UnlockOutcome::Accepted)
+    );
+    assert_eq!(
+        rig.unlocks.take_orders(),
+        [Order::Close {
+            unlock_ids: vec![U1.into()],
+            reason: UnlockReason::Denied,
+        }]
+    );
+}
+
+/// I2: with a retry open, the first request's time passes while its grant
+/// is with the agent; the agent accepts it, and the whole run ends
+/// `Granted`, both `unlock_id`s resolved `granted`, the retry no longer
+/// handed out. The same with no retry: the grant ends the run although its
+/// request's time had passed.
+#[test]
+fn a_grant_accepted_after_its_requests_time_ends_the_whole_run() {
+    for retry in [true, false] {
+        let rig = Rig::new();
+        let id = rig.start();
+        if retry {
+            assert!(rig.unlocks.retry(id, rig.request(U2, "4e5f6a7b")));
+        }
+        rig.unlocks.take_orders();
+        let ticket = rig.unlocks.begin_grant(U1).unwrap();
+        rig.advance(TTL_MS);
+        assert!(!rig.unlocks.expire_due(rig.at()));
+        assert_eq!(
+            rig.unlocks
+                .end_grant(&ticket, unlocked("dev-mac", "5c6d7e8f")),
+            Step::Ended
+        );
+        assert!(matches!(
+            rig.unlocks.outcome(id),
+            Some(Outcome::Granted { .. })
+        ));
+        let ids: Vec<String> = if retry {
+            vec![U1.into(), U2.into()]
+        } else {
+            vec![U1.into()]
+        };
+        assert_eq!(
+            rig.unlocks.take_orders(),
+            [Order::Close {
+                unlock_ids: ids,
+                reason: UnlockReason::Granted,
+            }]
+        );
+        assert!(rig.unlocks.pending(U2).is_none());
+        assert!(!rig.unlocks.expire_due(rig.at() + 1));
+    }
+}
+
+/// The operation gone while a grant is with the agent: the run waits; the
+/// grant the agent accepts ends it `Granted`; refused, the run ends
+/// `Cancelled`.
+#[test]
+fn a_cancel_waits_for_the_grant_out() {
+    for accepted in [true, false] {
+        let rig = Rig::new();
+        let id = rig.start();
+        let ticket = rig.unlocks.begin_grant(U1).unwrap();
+        rig.unlocks.cancel(id);
+        assert_eq!(rig.unlocks.outcome(id), None, "held");
+        let end = if accepted {
+            unlocked("dev-mac", "5c6d7e8f")
+        } else {
+            GrantEnd::NotTaken
+        };
+        rig.unlocks.end_grant(&ticket, end);
+        assert_eq!(
+            rig.unlocks
+                .outcome(id)
+                .map(|o| matches!(o, Outcome::Granted { .. })),
+            Some(accepted)
+        );
+        if !accepted {
+            assert_eq!(rig.unlocks.outcome(id), Some(Outcome::Cancelled));
+        }
+    }
+}
+
+/// Two grants out (one per path): the one answered `already_unlocked`
+/// first waits for the other; that one's acceptance names the run. With
+/// the other refused instead, the keys were unlocked otherwise:
+/// `UnlockedMeanwhile`.
+#[test]
+fn an_already_unlocked_waits_for_the_other_grant_out() {
+    for other_unlocks in [true, false] {
+        let rig = Rig::new();
+        let id = rig.start();
+        let link = rig.unlocks.begin_grant(U1).unwrap();
+        let r9 = rig.unlocks.begin_grant(U1).unwrap();
+        assert_eq!(rig.unlocks.out(id), 2);
+        assert_eq!(
+            rig.unlocks.end_grant(&r9, GrantEnd::AlreadyUnlocked),
+            Step::Closed
+        );
+        assert_eq!(rig.unlocks.outcome(id), None);
+        let end = if other_unlocks {
+            unlocked("dev-mac", "5c6d7e8f")
+        } else {
+            GrantEnd::NotTaken
+        };
+        rig.unlocks.end_grant(&link, end);
+        if other_unlocks {
+            assert!(matches!(
+                rig.unlocks.outcome(id),
+                Some(Outcome::Granted { custodian, .. }) if custodian == "dev-mac"
+            ));
+        } else {
+            assert_eq!(rig.unlocks.outcome(id), Some(Outcome::UnlockedMeanwhile));
+        }
+    }
+}
+
+/// The link's owner's denial while a grant is out is held as the r9
+/// path's is: no outcome until the grant is judged.
+#[test]
+fn a_link_denial_is_held_too() {
+    let rig = Rig::new();
+    let id = rig.start();
+    let ticket = rig.unlocks.begin_grant(U1).unwrap();
+    let deny = Answer::Denied {
+        code: DeniedCode::OwnerDenied,
+        revoked: true,
+        held: None,
+    };
+    assert_eq!(
+        rig.unlocks.link_denied(id, U1, "dev-mac", deny, "no"),
+        Judged::Held
+    );
+    assert_eq!(rig.unlocks.outcome(id), None);
+    rig.unlocks.end_grant(&ticket, GrantEnd::NotTaken);
+    assert_eq!(
+        rig.unlocks.outcome(id),
+        Some(Outcome::Denied {
+            unlock_id: U1.into(),
+            custodian: "dev-mac".into(),
+            revoked: true,
+            reason: "no".into(),
+        })
+    );
+    assert!(rig.unlocks.take_resolved().is_empty(), "no r9 answer held");
 }

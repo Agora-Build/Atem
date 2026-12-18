@@ -23,6 +23,21 @@
 //! seen yet: the operation's [`Event`]s (refusals recorded by r9 as they
 //! come), the bridge's [`Order`]s (hints to sign, unlocks to resolve).
 //!
+//! **The agent's acceptance is the run's end** (row 11's review, I1 and
+//! I2). The record counts the run's grants with the agent, on both paths
+//! ([`Unlocks::begin_grant`], [`Unlocks::end_grant`]). While any is out, no
+//! other end is final: no request expires, the owner's denial waits as
+//! the run's pending end (its r9 `unlock_result` held: [`Judged::Held`]),
+//! and so does the operation's going away; new grants and fetches are
+//! refused as for an ended unlock. A grant the agent accepts ends the run
+//! `Granted`, named by its signer, even when its own request's time
+//! passed meanwhile, resolving every unlock of the run (a retry's too);
+//! the held denials then get `ended`. When every grant out was refused,
+//! the end that waited applies (the denial `accepted`). The hold is
+//! bounded by the agent's judgement. (Row 13's follow-up, plan-fixes: an
+//! agent-side `custody_unlock_end` that drops the run's `E`s, so the agent
+//! itself orders "end" against "finish".)
+//!
 //! **Expiry.** Each request lasts `UNLOCK_TTL_MS` (300 s) from its
 //! `created_at` on the host clock (`host_now`, §R9.5's wall ms, the clock
 //! push hints are signed on), and the run ends `expired` when none is open
@@ -188,6 +203,62 @@ impl Outcome {
 /// A run's id (one per `atem cred unlock`).
 pub type RunId = u64;
 
+/// A grant the cred agent is judging (or about to), counted on its run
+/// while it is out ([`Unlocks::begin_grant`], [`Unlocks::end_grant`]).
+pub struct GrantTicket {
+    pub run: RunId,
+    pub unlock_id: String,
+    /// The run's agent.
+    pub agent: Arc<dyn CredAgentApi>,
+    /// The request's statement, standard base64 (what
+    /// `custody_unlock_finish` takes).
+    pub request: String,
+}
+
+/// How the cred agent answered a grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantEnd {
+    /// It opened `E` and its key opened the sealed file carrying
+    /// `storage_kid`: the keys are unlocked, by the grant `signer` signed.
+    Unlocked { signer: String, storage_kid: String },
+    /// The keys were unlocked already (`already_unlocked`).
+    AlreadyUnlocked,
+    /// It didn't unlock: refused by its bytes, or a fault of the host's.
+    NotTaken,
+}
+
+/// How a denial was judged: now, or held until the run's grants with the
+/// agent are judged ([`Unlocks::take_resolved`] gives its outcome then).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judged {
+    Now(UnlockOutcome),
+    Held,
+}
+
+/// A held denial's outcome, once the run settled: the custodian, the
+/// answer's digest and what it got (recorded in the memo already).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub custodian: String,
+    pub digest: Hash32,
+    pub outcome: UnlockOutcome,
+}
+
+/// An end that waits while a grant of the run is with the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    /// The owner's denial, `digest` its r9 answer's (none on the link).
+    Denied {
+        unlock_id: String,
+        custodian: String,
+        revoked: bool,
+        reason: String,
+        digest: Option<Hash32>,
+    },
+    /// The operation ended first.
+    Cancelled,
+}
+
 struct Run {
     id: RunId,
     run: UnlockRun,
@@ -197,6 +268,17 @@ struct Run {
     agent: Arc<dyn CredAgentApi>,
     events: VecDeque<Event>,
     outcome: Option<Outcome>,
+    /// Grants with the agent (queued or judged), both paths: while any is
+    /// out, no other end is final (a grant it accepts must end the run).
+    out: u32,
+    /// The end that waits for them: the owner's denial, or the operation
+    /// gone. Expiry waits too (no request expires while a grant is out).
+    pending: Option<Pending>,
+    /// r9 denials whose `unlock_result` waits for the run to settle.
+    held: Vec<(String, UnlockAnswer)>,
+    /// A grant was answered `already_unlocked`: the keys are unlocked, by
+    /// a grant still out or by another path.
+    saw_unlocked: bool,
     /// Resolved (its hint ordered) already: each unlock once.
     closed: BTreeSet<String>,
     /// Custodians a hint was signed for.
@@ -206,14 +288,83 @@ struct Run {
 }
 
 impl Run {
+    /// The run takes answers: not ended, no end waiting.
+    fn live(&self) -> bool {
+        self.outcome.is_none() && self.pending.is_none()
+    }
+
     fn open_requests(&self) -> impl Iterator<Item = &Request> {
         self.requests
             .iter()
-            .filter(|r| self.outcome.is_none() && self.run.is_open(&r.unlock_id))
+            .filter(|r| self.live() && self.run.is_open(&r.unlock_id))
     }
 
     fn holds(&self, unlock_id: &str) -> bool {
         self.requests.iter().any(|r| r.unlock_id == unlock_id)
+    }
+
+    /// The run ends with `outcome`: no end waits any more, and each held
+    /// denial gets `ended` (the caller gives the one that ended it its own).
+    fn end(&mut self, outcome: Outcome, resolved: &mut Vec<(String, UnlockAnswer, Final)>) {
+        self.outcome = Some(outcome);
+        self.pending = None;
+        for (custodian, answer) in self.held.drain(..) {
+            resolved.push((custodian, answer, Final::of_step(Step::Closed)));
+        }
+    }
+
+    /// Once no grant is out: a grant answered `already_unlocked` with
+    /// nothing of the run unlocking ends it `UnlockedMeanwhile`; else the
+    /// end that waited applies (the owner's denial `accepted`, its other
+    /// held denials `ended`; the operation gone, `Cancelled`).
+    fn settle(&mut self, resolved: &mut Vec<(String, UnlockAnswer, Final)>) {
+        if self.out > 0 || self.outcome.is_some() {
+            return;
+        }
+        if self.saw_unlocked {
+            self.end(Outcome::UnlockedMeanwhile, resolved);
+            return;
+        }
+        match self.pending.take() {
+            None => {}
+            Some(Pending::Cancelled) => self.end(Outcome::Cancelled, resolved),
+            Some(Pending::Denied {
+                unlock_id,
+                custodian,
+                revoked,
+                reason,
+                digest,
+            }) => {
+                self.run.answer(
+                    &unlock_id,
+                    &custodian,
+                    Answer::Denied {
+                        code: DeniedCode::OwnerDenied,
+                        revoked,
+                        held: None,
+                    },
+                );
+                let mut held = std::mem::take(&mut self.held);
+                if let Some(digest) = digest
+                    && let Some(at) = held
+                        .iter()
+                        .position(|(c, a)| *c == custodian && a.digest() == digest)
+                {
+                    let (c, a) = held.remove(at);
+                    resolved.push((c, a, Final::of_step(Step::Ended)));
+                }
+                self.held = held;
+                self.end(
+                    Outcome::Denied {
+                        unlock_id,
+                        custodian,
+                        revoked,
+                        reason,
+                    },
+                    resolved,
+                );
+            }
+        }
     }
 }
 
@@ -223,6 +374,8 @@ struct State {
     run: Option<Run>,
     runs: RunId,
     orders: VecDeque<Order>,
+    /// Held denials' outcomes, for the bridge.
+    resolved: Vec<Resolved>,
 }
 
 impl State {
@@ -252,30 +405,82 @@ impl State {
         });
     }
 
-    /// The run's end as its `UnlockRun` gave it.
-    fn ended_by_run(run: &mut Run, reason: Option<String>) {
-        if run.outcome.is_some() {
-            return;
-        }
-        run.outcome = match run.run.ended() {
-            Some(Ended::Granted { .. }) | None => return,
-            Some(Ended::OwnerDenied {
-                unlock_id,
+    /// Held denials' final judgements: recorded in the memo, kept for the
+    /// bridge.
+    fn resolve(&mut self, resolved: Vec<(String, UnlockAnswer, Final)>) {
+        for (custodian, answer, judged) in resolved {
+            self.memo.record(&custodian, &answer, judged);
+            self.resolved.push(Resolved {
                 custodian,
-                revoked,
-            }) => Some(Outcome::Denied {
-                unlock_id: unlock_id.clone(),
-                custodian: custodian.clone(),
-                revoked: *revoked,
-                reason: reason.unwrap_or_default(),
-            }),
-            Some(Ended::Expired) => Some(Outcome::Expired),
-        };
+                digest: answer.digest(),
+                outcome: judged.outcome(),
+            });
+        }
+    }
+
+    /// After a change to the run: it settles if it can, its unlocks are
+    /// resolved once it ended.
+    fn settle(&mut self) {
+        let mut resolved = Vec::new();
+        if let Some(run) = self.run.as_mut() {
+            run.settle(&mut resolved);
+        }
+        self.resolve(resolved);
+        self.close_ended();
     }
 
     fn run_mut(&mut self, id: RunId) -> Option<&mut Run> {
         self.run.as_mut().filter(|r| r.id == id)
     }
+
+    /// The run holding `unlock_id`.
+    fn run_of(&mut self, unlock_id: &str) -> Option<&mut Run> {
+        self.run.as_mut().filter(|r| r.holds(unlock_id))
+    }
+}
+
+/// A denial applied to `run` now (no grant out): the run's step, its end
+/// kept, an r9 path's automatic refusal told to the operation (`tell`; the
+/// link's the operation shows itself).
+fn deny_now(
+    run: &mut Run,
+    unlock_id: &str,
+    custodian: &str,
+    answer: Answer,
+    reason: &str,
+    tell: bool,
+) -> Step {
+    let Answer::Denied { code, held, .. } = &answer else {
+        return Step::Closed;
+    };
+    let (code, held) = (*code, held.clone());
+    let step = run.run.answer(unlock_id, custodian, answer.clone());
+    match step {
+        Step::Recorded if tell => run.events.push_back(Event::Recorded {
+            unlock_id: unlock_id.to_owned(),
+            custodian: custodian.to_owned(),
+            code,
+            reason: reason.to_owned(),
+            held: held.filter(|_| code == DeniedCode::StorageKidNotCurrent),
+        }),
+        Step::Ended => {
+            if let Some(Ended::OwnerDenied {
+                unlock_id,
+                custodian,
+                revoked,
+            }) = run.run.ended()
+            {
+                run.outcome = Some(Outcome::Denied {
+                    unlock_id: unlock_id.clone(),
+                    custodian: custodian.clone(),
+                    revoked: *revoked,
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+        Step::Recorded | Step::Closed => {}
+    }
+    step
 }
 
 struct Inner {
@@ -363,15 +568,18 @@ impl Unlocks {
     // ── The operation's side ──
 
     /// A new run of one request, its grants judged by `agent`. A run still
-    /// open (none should be: one operation at a time) is cancelled first.
-    /// Its hints are ordered and the memo knows it.
+    /// open (none should be: one operation at a time) is cancelled first
+    /// (at once: its grants out, if any, are judged for a run nobody
+    /// waits for). Its hints are ordered and the memo knows it.
     pub fn start(&self, agent: Arc<dyn CredAgentApi>, request: Request) -> RunId {
         let mut state = self.state();
+        let mut resolved = Vec::new();
         if let Some(run) = state.run.as_mut()
             && run.outcome.is_none()
         {
-            run.outcome = Some(Outcome::Cancelled);
+            run.end(Outcome::Cancelled, &mut resolved);
         }
+        state.resolve(resolved);
         state.close_ended();
         state.runs += 1;
         let id = state.runs;
@@ -388,6 +596,10 @@ impl Unlocks {
             agent,
             events: VecDeque::new(),
             outcome: None,
+            out: 0,
+            pending: None,
+            held: Vec::new(),
+            saw_unlocked: false,
             closed: BTreeSet::new(),
             hinted: BTreeSet::new(),
             delivered: false,
@@ -399,13 +611,13 @@ impl Unlocks {
 
     /// The retry for a held kid (plan ruling O10), a new unlock beside the
     /// first: its hints ordered, the memo knows it. False when the run
-    /// takes no retry (`UnlockRun::retry`).
+    /// takes no retry (`UnlockRun::retry`) or is ending.
     pub fn retry(&self, id: RunId, request: Request) -> bool {
         let mut state = self.state();
         let Some(run) = state.run_mut(id) else {
             return false;
         };
-        if run.outcome.is_some() || !run.run.retry(&request.unlock_id, &request.storage_kid) {
+        if !run.live() || !run.run.retry(&request.unlock_id, &request.storage_kid) {
             return false;
         }
         let order = Order::Open {
@@ -422,66 +634,137 @@ impl Unlocks {
         true
     }
 
-    /// `custodian`'s answer on the Astation link to `unlock_id` (a denial,
-    /// or a grant the agent accepted, with the kid it opened): the run's
-    /// step. `reason` is a denial's, as sent.
-    pub fn link_answer(
+    /// `custodian`'s denial on the Astation link of `unlock_id` (`answer`
+    /// an `Answer::Denied`, `reason` as sent): `recorded` for an automatic
+    /// refusal, `accepted` for the owner's denial that ended the run, or
+    /// held while a grant of the run is with the agent; `ended` once the
+    /// run ended or is ending.
+    pub fn link_denied(
         &self,
         id: RunId,
         unlock_id: &str,
         custodian: &str,
         answer: Answer,
         reason: &str,
-        storage_kid: Option<&str>,
-    ) -> Step {
+    ) -> Judged {
         let mut state = self.state();
         let Some(run) = state.run_mut(id) else {
-            return Step::Closed;
+            return Judged::Now(UnlockOutcome::Ended);
         };
-        let step = Self::apply(run, unlock_id, custodian, answer, reason, storage_kid);
-        state.close_ended();
+        let judged = Self::deny(run, unlock_id, custodian, answer, reason, None);
+        state.settle();
         drop(state);
         self.changed();
-        step
+        judged
     }
 
-    /// One answer applied to `run` (the outcome kept on its end).
-    fn apply(
+    /// A denial of the run: held when it is the owner's and a grant is out
+    /// (the first such the run's pending end), else judged now.
+    fn deny(
         run: &mut Run,
         unlock_id: &str,
         custodian: &str,
         answer: Answer,
         reason: &str,
-        storage_kid: Option<&str>,
-    ) -> Step {
-        let granted = matches!(answer, Answer::Granted);
-        // A grant the agent accepted after another path found the keys
-        // unlocked (`already_unlocked`, judged first by a race between the
-        // two): this grant is what unlocked them, and the run names it.
-        let meanwhile = matches!(run.outcome, Some(Outcome::UnlockedMeanwhile));
-        if run.outcome.is_some() && !(granted && meanwhile) {
+        digest: Option<Hash32>,
+    ) -> Judged {
+        if !run.live() || !run.run.is_open(unlock_id) {
+            return Judged::Now(UnlockOutcome::Ended);
+        }
+        let owner = matches!(&answer, Answer::Denied { code, .. } if code.ends_unlock());
+        if owner && run.out > 0 {
+            let Answer::Denied { revoked, .. } = answer else {
+                unreachable!("an owner's denial")
+            };
+            run.pending = Some(Pending::Denied {
+                unlock_id: unlock_id.to_owned(),
+                custodian: custodian.to_owned(),
+                revoked,
+                reason: reason.to_owned(),
+                digest,
+            });
+            return Judged::Held;
+        }
+        Judged::Now(UnlockOutcome::of_step(deny_now(
+            run,
+            unlock_id,
+            custodian,
+            answer,
+            reason,
+            digest.is_some(),
+        )))
+    }
+
+    /// A grant for `unlock_id` goes to the agent: counted on its run while
+    /// it is out, so no other end of the run is final until it is judged
+    /// ([`Unlocks::end_grant`]). None when the request isn't open or the
+    /// run is ending: the grant is answered `ended`, never judged.
+    pub fn begin_grant(&self, unlock_id: &str) -> Option<GrantTicket> {
+        use base64::Engine;
+        let mut state = self.state();
+        let run = state.run_of(unlock_id)?;
+        let request = run.open_requests().find(|r| r.unlock_id == unlock_id)?;
+        let request = base64::engine::general_purpose::STANDARD.encode(&request.statement);
+        run.out += 1;
+        Some(GrantTicket {
+            run: run.id,
+            unlock_id: unlock_id.to_owned(),
+            agent: run.agent.clone(),
+            request,
+        })
+    }
+
+    /// The agent's answer to a grant [`Unlocks::begin_grant`] counted: its
+    /// step. A grant the agent accepted ends the run `Granted`, named by its
+    /// signer, whatever else waited (a denial held, the operation gone, or
+    /// its own request's time passed meanwhile: the agent unlocked with it,
+    /// so the run must say so), and every held denial gets `ended`:
+    /// `Step::Ended` (`accepted`). `already_unlocked`: `Step::Closed`
+    /// (`ended`), the run ending `UnlockedMeanwhile` once no grant of it is
+    /// out. A grant not taken changes nothing but the count (`Closed`).
+    /// When the last grant out is judged, the end that waited applies.
+    pub fn end_grant(&self, ticket: &GrantTicket, end: GrantEnd) -> Step {
+        let mut state = self.state();
+        let Some(run) = state.run_mut(ticket.run) else {
             return Step::Closed;
-        }
-        if meanwhile {
-            run.outcome = None;
-        }
-        let step = run.run.answer(unlock_id, custodian, answer);
-        if step == Step::Ended {
-            if granted {
-                run.outcome = Some(Outcome::Granted {
-                    unlock_id: unlock_id.to_owned(),
-                    custodian: custodian.to_owned(),
-                    storage_kid: storage_kid.unwrap_or_default().to_owned(),
-                });
-            } else {
-                State::ended_by_run(run, Some(reason.to_owned()));
+        };
+        run.out = run.out.saturating_sub(1);
+        let mut resolved = Vec::new();
+        let step = match end {
+            GrantEnd::Unlocked {
+                signer,
+                storage_kid,
+            } if run.outcome.is_none() => {
+                // The core run's own record, when the request is still
+                // open; the run's end either way.
+                run.run.answer(&ticket.unlock_id, &signer, Answer::Granted);
+                run.end(
+                    Outcome::Granted {
+                        unlock_id: ticket.unlock_id.clone(),
+                        custodian: signer,
+                        storage_kid,
+                    },
+                    &mut resolved,
+                );
+                Step::Ended
             }
-        }
+            GrantEnd::Unlocked { .. } => Step::Closed,
+            GrantEnd::AlreadyUnlocked => {
+                run.saw_unlocked = true;
+                Step::Closed
+            }
+            GrantEnd::NotTaken => Step::Closed,
+        };
+        state.resolve(resolved);
+        state.settle();
+        drop(state);
+        self.changed();
         step
     }
 
     /// The requests whose time passed at `now` expire (`close(Expired)`
-    /// each); the run ends `expired` with the last. The memo forgets what
+    /// each); the run ends `expired` with the last. Nothing expires while a
+    /// grant of the run is out (it is judged first). The memo forgets what
     /// it no longer keeps. Gives whether anything changed.
     pub fn expire_due(&self, now: u64) -> bool {
         let mut state = self.state();
@@ -489,7 +772,7 @@ impl Unlocks {
         let Some(run) = state.run.as_mut() else {
             return false;
         };
-        if run.outcome.is_some() {
+        if !run.live() || run.out > 0 {
             return false;
         }
         let due: Vec<String> = run
@@ -504,8 +787,9 @@ impl Unlocks {
         for unlock_id in &due {
             run.run.expire(unlock_id);
         }
-        State::ended_by_run(run, None);
-        let ended = run.outcome.is_some();
+        if matches!(run.run.ended(), Some(Ended::Expired)) {
+            run.outcome = Some(Outcome::Expired);
+        }
         // Each expired one resolved `expired` now; with the run's end every
         // other one too (none is left open by then).
         run.closed.extend(due.iter().cloned());
@@ -513,17 +797,16 @@ impl Unlocks {
             unlock_ids: due,
             reason: UnlockReason::Expired,
         });
-        if ended {
-            state.close_ended();
-        }
+        state.close_ended();
         drop(state);
         self.changed();
         true
     }
 
     /// The operation ended without the run's end (its CLI went away, or
-    /// it failed): the run ends, its unlocks are resolved, a later answer
-    /// gets `ended`.
+    /// it failed): the run ends `Cancelled` (once no grant of it is out:
+    /// one the agent accepts meanwhile ends it `Granted`), its unlocks are
+    /// resolved, a later answer gets `ended`.
     pub fn cancel(&self, id: RunId) {
         let mut state = self.state();
         let Some(run) = state.run_mut(id) else {
@@ -532,23 +815,10 @@ impl Unlocks {
         if run.outcome.is_some() {
             return;
         }
-        run.outcome = Some(Outcome::Cancelled);
-        state.close_ended();
-        drop(state);
-        self.changed();
-    }
-
-    /// The keys were unlocked otherwise meanwhile: the run ends.
-    pub fn unlocked_meanwhile(&self, id: RunId) {
-        let mut state = self.state();
-        let Some(run) = state.run_mut(id) else {
-            return;
-        };
-        if run.outcome.is_some() {
-            return;
+        if run.pending.is_none() {
+            run.pending = Some(Pending::Cancelled);
         }
-        run.outcome = Some(Outcome::UnlockedMeanwhile);
-        state.close_ended();
+        state.settle();
         drop(state);
         self.changed();
     }
@@ -561,7 +831,7 @@ impl Unlocks {
             .unwrap_or_default()
     }
 
-    /// How the run ended, once it did.
+    /// How the run ended, once it did (never while a grant of it is out).
     pub fn outcome(&self, id: RunId) -> Option<Outcome> {
         self.state().run_mut(id).and_then(|run| run.outcome.clone())
     }
@@ -574,18 +844,19 @@ impl Unlocks {
             .unwrap_or_default()
     }
 
-    /// Whether `unlock_id` is one of the run's requests still open.
+    /// Whether `unlock_id` is one of the run's requests still open (the run
+    /// not ending).
     pub fn is_open(&self, id: RunId, unlock_id: &str) -> bool {
         self.state()
             .run_mut(id)
-            .is_some_and(|run| run.outcome.is_none() && run.run.is_open(unlock_id))
+            .is_some_and(|run| run.live() && run.run.is_open(unlock_id))
     }
 
     /// The kid to ask again for after `held` (`UnlockRun::retry_kid`).
     pub fn retry_kid(&self, id: RunId, held: &HeldKid, file_kids: &[&str]) -> Option<String> {
         self.state()
             .run_mut(id)
-            .filter(|run| run.outcome.is_none())
+            .filter(|run| run.live())
             .and_then(|run| run.run.retry_kid(held, file_kids))
     }
 
@@ -601,6 +872,12 @@ impl Unlocks {
             .run_mut(id)
             .map(|run| run.hinted.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Grants of the run with the agent (tests).
+    #[cfg(test)]
+    pub fn out(&self, id: RunId) -> u32 {
+        self.state().run_mut(id).map_or(0, |run| run.out)
     }
 
     // ── The bridge's side ──
@@ -625,7 +902,7 @@ impl Unlocks {
             return;
         }
         let mut state = self.state();
-        let Some(run) = state.run.as_mut().filter(|r| r.holds(unlock_id)) else {
+        let Some(run) = state.run_of(unlock_id) else {
             return;
         };
         run.hinted.extend(custodians.iter().cloned());
@@ -640,7 +917,7 @@ impl Unlocks {
     /// No hint goes for `unlock_id`.
     pub fn not_hinted(&self, unlock_id: &str, why: &str) {
         let mut state = self.state();
-        let Some(run) = state.run.as_mut().filter(|r| r.holds(unlock_id)) else {
+        let Some(run) = state.run_of(unlock_id) else {
             return;
         };
         run.events.push_back(Event::NotHinted {
@@ -665,7 +942,8 @@ impl Unlocks {
     }
 
     /// `unlock_get`: the open request's statement and signature, none for
-    /// an unknown or ended `unlock_id` (`stale_target`).
+    /// an unknown or ended `unlock_id`, or a run that is ending
+    /// (`stale_target`).
     pub fn pending(&self, unlock_id: &str) -> Option<(Vec<u8>, [u8; 64])> {
         self.state().run.as_ref().and_then(|run| {
             run.open_requests()
@@ -692,93 +970,51 @@ impl Unlocks {
     /// `custodian`'s denial over r9 judged by the run (the memo knows the
     /// unlock): `accepted` for the owner's denial that ended it, `recorded`
     /// for an automatic refusal (told to the operation), `ended` for an
-    /// unlock no longer open. The judgement is recorded in the memo.
+    /// unlock no longer open or a run ending; the judgement recorded in the
+    /// memo. The owner's denial while a grant of the run is with the agent
+    /// is held ([`Judged::Held`]): its outcome comes with the run's
+    /// settling ([`Unlocks::take_resolved`]), `ended` if that grant unlocks.
     pub fn judge_denied(
         &self,
         custodian: &str,
         answer: &UnlockAnswer,
         denied: &atem_client::session::unlock::Denied,
-    ) -> UnlockOutcome {
+    ) -> Judged {
         let mut state = self.state();
-        let step = match state.run.as_mut().filter(|r| r.holds(&answer.unlock_id)) {
-            None => Step::Closed,
+        let judged = match state.run_of(&answer.unlock_id) {
+            None => Judged::Now(UnlockOutcome::Ended),
             Some(run) => {
-                let step = Self::apply(
+                let judged = Self::deny(
                     run,
                     &answer.unlock_id,
                     custodian,
                     denied.answer(),
                     &denied.reason,
-                    None,
+                    Some(answer.digest()),
                 );
-                if step == Step::Recorded {
-                    run.events.push_back(Event::Recorded {
-                        unlock_id: answer.unlock_id.clone(),
-                        custodian: custodian.to_owned(),
-                        code: denied.code,
-                        reason: denied.reason.clone(),
-                        held: denied
-                            .held
-                            .clone()
-                            .filter(|_| denied.code == DeniedCode::StorageKidNotCurrent),
-                    });
+                if judged == Judged::Held {
+                    run.held.push((custodian.to_owned(), answer.clone()));
                 }
-                step
+                judged
             }
         };
-        state.close_ended();
-        let judged = Final::of_step(step);
-        state.memo.record(custodian, answer, judged);
+        if let Judged::Now(outcome) = judged {
+            let step = match outcome {
+                UnlockOutcome::Accepted => Step::Ended,
+                UnlockOutcome::Recorded => Step::Recorded,
+                _ => Step::Closed,
+            };
+            state.memo.record(custodian, answer, Final::of_step(step));
+        }
+        state.settle();
         drop(state);
         self.changed();
-        judged.outcome()
+        judged
     }
 
-    /// What a grant for `unlock_id` is judged with: the run's agent and the
-    /// request's statement (standard base64), while the request is open.
-    pub fn grant_target(&self, unlock_id: &str) -> Option<(Arc<dyn CredAgentApi>, String)> {
-        use base64::Engine;
-        let state = self.state();
-        let run = state.run.as_ref()?;
-        let request = run.open_requests().find(|r| r.unlock_id == unlock_id)?;
-        Some((
-            run.agent.clone(),
-            base64::engine::general_purpose::STANDARD.encode(&request.statement),
-        ))
-    }
-
-    /// A grant over r9 the agent accepted (it opened `E` and its key opened
-    /// the sealed file carrying `storage_kid`): the run's step.
-    pub fn granted(&self, unlock_id: &str, custodian: &str, storage_kid: &str) -> Step {
-        let mut state = self.state();
-        let step = match state.run.as_mut().filter(|r| r.holds(unlock_id)) {
-            None => Step::Closed,
-            Some(run) => Self::apply(
-                run,
-                unlock_id,
-                custodian,
-                Answer::Granted,
-                "",
-                Some(storage_kid),
-            ),
-        };
-        state.close_ended();
-        drop(state);
-        self.changed();
-        step
-    }
-
-    /// The agent answered a grant `already_unlocked`: the keys are unlocked,
-    /// the run (if it held `unlock_id`) ends.
-    pub fn unlocked_by_another(&self, unlock_id: &str) {
-        let id = {
-            let state = self.state();
-            match state.run.as_ref().filter(|r| r.holds(unlock_id)) {
-                Some(run) => run.id,
-                None => return,
-            }
-        };
-        self.unlocked_meanwhile(id);
+    /// Held denials' outcomes the run's settling gave since the last call.
+    pub fn take_resolved(&self) -> Vec<Resolved> {
+        std::mem::take(&mut self.state().resolved)
     }
 
     /// A grant over r9 that didn't unlock (see [`Event::GrantRefused`]).
@@ -791,7 +1027,7 @@ impl Unlocks {
         host_fault: bool,
     ) {
         let mut state = self.state();
-        let Some(run) = state.run.as_mut().filter(|r| r.holds(unlock_id)) else {
+        let Some(run) = state.run_of(unlock_id) else {
             return;
         };
         run.events.push_back(Event::GrantRefused {
@@ -804,12 +1040,14 @@ impl Unlocks {
         self.changed();
     }
 
-    /// Whether anything is left for the bridge: a run, orders, or unlocks
-    /// the memo still keeps (it then wakes every pass).
+    /// Whether anything is left for the bridge: a run, orders, held
+    /// denials' outcomes, or unlocks the memo still keeps (it then wakes
+    /// every pass).
     pub fn idle(&self) -> bool {
         let state = self.state();
         state.run.as_ref().is_none_or(|r| r.outcome.is_some())
             && state.orders.is_empty()
+            && state.resolved.is_empty()
             && state.memo.is_empty()
     }
 }

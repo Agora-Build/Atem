@@ -13,37 +13,55 @@
 //!   link takes it).
 //! - **`unlock_get`** ([`Carrier::call`]): the open request's exact bytes
 //!   (`unlock_pending`), else `stale_target` (an unknown or ended
-//!   `unlock_id`).
+//!   `unlock_id`, or a run that is ending).
 //! - **`unlock_answer`**, in the order agreed (session-v1 R9.15, R31): a
 //!   byte-identical resend's first outcome (the memo), `stale_target` for an
-//!   `unlock_id` the memo doesn't know, then the judgement. A denial is
-//!   judged at once by the run (`accepted` for the owner's, `recorded` for
-//!   an automatic one, `ended` for an unlock no longer open). A grant goes
-//!   to the cred agent off the pass (a thread per grant: the core's checks,
-//!   the open with `E`, the sealed file); its `unlock_result` waits for that
-//!   answer ([`Carrier::poll`]). Then `accepted` (the run ended by it),
-//!   `ended` (the run had ended, or the keys were unlocked meanwhile:
-//!   `already_unlocked`), or `refused` (the grant's own bytes refused,
-//!   recorded; or a fault of this host's, the cred agent unavailable or a
-//!   file it couldn't read, answered `refused` but recorded nowhere, so the
-//!   custodian's resend is judged afresh). The same answer from the same
-//!   custodian while its first copy is with the agent waits for that copy's
-//!   result, never a second judgement. Only final judgements enter the memo.
+//!   `unlock_id` the memo doesn't know, then the judgement.
+//!   - A denial is judged by the run: `recorded` (automatic), `accepted`
+//!     (the owner's, ending the run), `ended` (an unlock no longer open).
+//!     The owner's denial while a grant of the run is with the agent is
+//!     held, its `unlock_result` with it, until the run settles
+//!     ([`Unlocks::take_resolved`]): `ended` if that grant unlocks.
+//!   - A grant goes to the cred agent off the pass (the core's checks, the
+//!     open with `E`, the sealed file), counted on its run while it is out
+//!     ([`Unlocks::begin_grant`]); its `unlock_result` waits for the answer
+//!     ([`Carrier::poll`]): `accepted` (the agent unlocked with it: the run
+//!     ends `Granted`, whatever else waited), `ended` (the run had ended or
+//!     is ending, or the keys were unlocked already), or `refused` (its own
+//!     bytes refused, recorded; or a fault of this host's, the cred agent
+//!     unavailable or a file it couldn't read, recorded nowhere, so the
+//!     custodian's resend is judged afresh).
+//!   - One grant with the agent at a time, on one thread; the rest wait in
+//!     order, at most [`MAX_GRANTS`] (more is `busy`, recorded nowhere).
+//!     The same answer from the same custodian while its first copy waits
+//!     or is judged waits for that copy's result (at most
+//!     [`MAX_COPIES_WAITING`] copies; more is `busy`), never a second
+//!     judgement; likewise a held denial's copies.
+//!
+//!   Only final judgements enter the memo.
+use std::collections::VecDeque;
 use std::sync::mpsc;
 
 use atem_client::custody::unlock::{GrantCode, GrantRefusal, Step};
 use atem_client::encoding::Hash32;
 use atem_client::push::{RELAY_SKEW_MS, UnlockReason};
+use atem_client::session::r9::{SessionError, code};
 use atem_client::session::unlock::{
     AnswerBody, Final, UnlockAnswer, UnlockError, UnlockOutcome, UnlockPending, UnlockResult,
 };
 
-use super::unlock::{Order, Unlocks};
+use super::unlock::{GrantEnd, GrantTicket, Judged, Order, Unlocks};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::Coded;
 use crate::memory::custody_grant::{self, ALREADY_UNLOCKED, Unlocked};
 use crate::memory::storage_key::UnlockGrantWire;
 use crate::session_protocol::r9::{UnlockCall, UnlockOp};
+
+/// Grants waiting for the agent or with it, at most; one more is `busy`.
+pub const MAX_GRANTS: usize = 16;
+/// Copies of one answer waiting for its first copy's result, at most; one
+/// more is `busy` (the memo keeps 8 answers per custodian and unlock too).
+pub const MAX_COPIES_WAITING: usize = 8;
 
 fn log(line: &str) {
     eprintln!("atem runtime: unlock custody: {line}");
@@ -80,30 +98,65 @@ struct Waiting {
     created_at: u64,
 }
 
-/// A grant with the cred agent.
+/// A grant waiting for the agent, or with it.
 struct GrantJob {
     id: u64,
+    ticket: GrantTicket,
     custodian: String,
     answer: UnlockAnswer,
+    grant: UnlockGrantWire,
     /// Each copy of it waiting for the result: `(attachment, re)`.
+    waiting: Vec<(String, String)>,
+    /// With the agent now (else waiting its turn).
+    started: bool,
+}
+
+/// An owner's denial over r9 whose `unlock_result` waits for its run to
+/// settle.
+struct HeldDenial {
+    custodian: String,
+    digest: Hash32,
+    unlock_id: String,
     waiting: Vec<(String, String)>,
 }
 
 /// How the agent answered a grant: the unlock, or its refusal's code (if
 /// coded) and text.
-type Judged = Result<Unlocked, (Option<String>, String)>;
+type AgentAnswer = Result<Unlocked, (Option<String>, String)>;
+
+/// `unlock_result{re, unlock_id, outcome}`'s bytes. The ids come from a
+/// decoded `unlock_answer` (UUID v4 both), so the builder takes them; were
+/// one not, the custodian gets `invalid_request`, never an empty frame.
+fn result_bytes(re: &str, unlock_id: &str, outcome: UnlockOutcome) -> Vec<u8> {
+    match UnlockResult::new(re, unlock_id, outcome) {
+        Ok(result) => result.to_json().to_string().into_bytes(),
+        Err(_) => UnlockError::InvalidRequest("unlock_answer")
+            .to_error(Some(re))
+            .to_bytes(),
+    }
+}
+
+/// `busy` for the answer `re`, recorded nowhere (its resend is judged
+/// afresh).
+fn busy(re: &str, detail: &str) -> Vec<u8> {
+    SessionError {
+        re: Some(re.to_owned()),
+        detail: Some(detail.to_owned()),
+        ..SessionError::new(code::BUSY)
+    }
+    .to_bytes()
+}
 
 /// The r9 path's state in the bridge (see the module docs).
 pub struct Carrier {
     pub unlocks: Unlocks,
     waiting: Vec<Waiting>,
-    jobs: Vec<GrantJob>,
-    /// Grants the agent answered `already_unlocked`, waiting for the ones
-    /// still with it ([`Carrier::poll`]).
-    deferred: Vec<(GrantJob, Judged)>,
+    /// Grants in order: the first with the agent once started.
+    jobs: VecDeque<GrantJob>,
+    held: Vec<HeldDenial>,
     next_job: u64,
-    done_tx: mpsc::Sender<(u64, Judged)>,
-    done_rx: mpsc::Receiver<(u64, Judged)>,
+    done_tx: mpsc::Sender<(u64, AgentAnswer)>,
+    done_rx: mpsc::Receiver<(u64, AgentAnswer)>,
 }
 
 impl Carrier {
@@ -112,8 +165,8 @@ impl Carrier {
         Carrier {
             unlocks,
             waiting: Vec::new(),
-            jobs: Vec::new(),
-            deferred: Vec::new(),
+            jobs: VecDeque::new(),
+            held: Vec::new(),
             next_job: 0,
             done_tx,
             done_rx,
@@ -127,11 +180,11 @@ impl Carrier {
     }
 
     /// Nothing to do this pass but take calls: no run, order, memo, waiting
-    /// hint or grant with the agent.
+    /// hint, grant or held denial.
     pub fn idle(&self) -> bool {
         self.waiting.is_empty()
             && self.jobs.is_empty()
-            && self.deferred.is_empty()
+            && self.held.is_empty()
             && self.unlocks.idle()
     }
 
@@ -208,7 +261,7 @@ impl Carrier {
     }
 
     /// One unlock op from the r9 host, at `now` (host clock): its answer
-    /// now, or none yet (a grant with the agent).
+    /// now, or none yet (a grant with the agent, or a denial held).
     pub fn call(&mut self, call: UnlockCall, now: u64) -> Option<Reply> {
         let attachment = call.attachment;
         let reply = |bytes: Vec<u8>| {
@@ -230,17 +283,8 @@ impl Carrier {
             }
             UnlockOp::Answer(answer) => *answer,
         };
-        let result = |outcome: UnlockOutcome| {
-            UnlockResult::new(&answer.id, &answer.unlock_id, outcome)
-                .map(|r| r.to_json().to_string().into_bytes())
-                .unwrap_or_else(|_| {
-                    UnlockError::InvalidRequest("unlock_answer")
-                        .to_error(Some(&answer.id))
-                        .to_bytes()
-                })
-        };
         if let Some(outcome) = self.unlocks.first(&call.custodian, &answer) {
-            return reply(result(outcome));
+            return reply(result_bytes(&answer.id, &answer.unlock_id, outcome));
         }
         if !self.unlocks.knows(&answer.unlock_id, now) {
             return reply(
@@ -249,170 +293,236 @@ impl Carrier {
                     .to_bytes(),
             );
         }
-        let wire = match &answer.body {
-            AnswerBody::Denied(denied) => {
-                let outcome = self.unlocks.judge_denied(&call.custodian, &answer, denied);
-                return reply(result(outcome));
-            }
-            AnswerBody::Grant(wire) => wire.clone(),
-        };
-        // Its first copy with the agent: this copy waits for its result.
+        // Its first copy waiting or with the agent (a grant), or held (a
+        // denial): this copy waits for that copy's result.
         let digest = answer.digest();
-        if let Some(job) = self
+        let copies = self
             .jobs
             .iter_mut()
             .find(|j| j.custodian == call.custodian && j.answer.digest() == digest)
-        {
-            job.waiting.push((attachment, answer.id));
+            .map(|j| &mut j.waiting)
+            .or_else(|| {
+                self.held
+                    .iter_mut()
+                    .find(|h| h.custodian == call.custodian && h.digest == digest)
+                    .map(|h| &mut h.waiting)
+            });
+        if let Some(copies) = copies {
+            if copies.len() >= MAX_COPIES_WAITING {
+                return reply(busy(
+                    &answer.id,
+                    "the first copy of this answer is being judged",
+                ));
+            }
+            copies.push((attachment, answer.id));
             return None;
         }
-        let Some((agent, request)) = self.unlocks.grant_target(&answer.unlock_id) else {
-            // The unlock ended: nothing to judge.
+        let wire = match &answer.body {
+            AnswerBody::Denied(denied) => {
+                return match self.unlocks.judge_denied(&call.custodian, &answer, denied) {
+                    Judged::Now(outcome) => {
+                        reply(result_bytes(&answer.id, &answer.unlock_id, outcome))
+                    }
+                    Judged::Held => {
+                        log(&format!(
+                            "unlock {}: {}'s denial waits for the grant with the cred agent",
+                            answer.unlock_id, call.custodian
+                        ));
+                        self.held.push(HeldDenial {
+                            custodian: call.custodian,
+                            digest,
+                            unlock_id: answer.unlock_id.clone(),
+                            waiting: vec![(attachment, answer.id)],
+                        });
+                        None
+                    }
+                };
+            }
+            AnswerBody::Grant(wire) => wire.clone(),
+        };
+        if self.jobs.len() >= MAX_GRANTS {
+            return reply(busy(
+                &answer.id,
+                "too many grants waiting for the cred agent",
+            ));
+        }
+        let Ok(grant) = serde_json::from_value::<UnlockGrantWire>(wire.to_json()) else {
+            // The reader took it, so this can't be; a fault of the host's
+            // own, never recorded.
+            return reply(result_bytes(
+                &answer.id,
+                &answer.unlock_id,
+                UnlockOutcome::Refused,
+            ));
+        };
+        let Some(ticket) = self.unlocks.begin_grant(&answer.unlock_id) else {
+            // The unlock ended, or is ending: nothing to judge.
             let judged = Final::of_step(Step::Closed);
             self.unlocks.record(&call.custodian, &answer, judged);
-            return reply(result(judged.outcome()));
-        };
-        let grant: UnlockGrantWire = match serde_json::from_value(wire.to_json()) {
-            Ok(grant) => grant,
-            Err(_) => {
-                // The reader took it, so this can't be; a fault of the
-                // host's own, never recorded.
-                return reply(result(UnlockOutcome::Refused));
-            }
+            return reply(result_bytes(
+                &answer.id,
+                &answer.unlock_id,
+                judged.outcome(),
+            ));
         };
         self.next_job += 1;
-        let id = self.next_job;
-        let done = self.done_tx.clone();
-        log(&format!(
-            "unlock {}: {}'s grant is with the cred agent",
-            answer.unlock_id, call.custodian
-        ));
-        std::thread::spawn(move || {
-            let judged = judge(agent.as_ref(), &request, &grant);
-            let _ = done.send((id, judged));
-        });
-        self.jobs.push(GrantJob {
-            id,
+        self.jobs.push_back(GrantJob {
+            id: self.next_job,
+            ticket,
             custodian: call.custodian,
             waiting: vec![(attachment, answer.id.clone())],
             answer,
+            grant,
+            started: false,
         });
+        self.start_next();
         None
     }
 
-    /// The grants the agent answered since the last pass: each one's
-    /// judgement, recorded when final, its result to every copy waiting.
+    /// The first grant waiting goes to the agent, when none is with it: one
+    /// thread, one judgement at a time.
+    fn start_next(&mut self) {
+        let Some(job) = self.jobs.front_mut().filter(|j| !j.started) else {
+            return;
+        };
+        job.started = true;
+        log(&format!(
+            "unlock {}: {}'s grant is with the cred agent",
+            job.ticket.unlock_id, job.custodian
+        ));
+        let (id, done) = (job.id, self.done_tx.clone());
+        let (agent, request, grant) = (
+            job.ticket.agent.clone(),
+            job.ticket.request.clone(),
+            job.grant.clone(),
+        );
+        std::thread::spawn(move || {
+            let answered = judge(agent.as_ref(), &request, &grant);
+            let _ = done.send((id, answered));
+        });
+    }
+
+    /// The grants the agent answered since the last pass, each judged and
+    /// its result to every copy waiting; then the held denials the run's
+    /// settling resolved; then the next grant to the agent.
     pub fn poll(&mut self) -> Vec<Reply> {
         let mut replies = Vec::new();
-        let mut judged_now = Vec::new();
-        while let Ok((id, judged)) = self.done_rx.try_recv() {
+        while let Ok((id, answered)) = self.done_rx.try_recv() {
             let Some(at) = self.jobs.iter().position(|j| j.id == id) else {
                 continue;
             };
-            judged_now.push((self.jobs.remove(at), judged));
-        }
-        // An `already_unlocked` waits for the grants still with the agent:
-        // the one that unlocked the keys may be among them (the agent takes
-        // one request at a time, but their answers come back in any order),
-        // and it is the one the run names.
-        let (unlocked, others): (Vec<_>, Vec<_>) = judged_now
-            .into_iter()
-            .partition(|(_, j)| matches!(j, Err((Some(code), _)) if code == ALREADY_UNLOCKED));
-        self.deferred.extend(unlocked);
-        let mut ready = others;
-        if self.jobs.is_empty() {
-            ready.append(&mut self.deferred);
-        }
-        for (job, judged) in ready {
-            let unlock_id = job.answer.unlock_id.clone();
-            let outcome = match judged {
-                Ok(unlocked) => {
-                    // The run names the grant's verified signer, as the
-                    // link path does ("released by").
-                    let step =
-                        self.unlocks
-                            .granted(&unlock_id, &unlocked.signer, &unlocked.storage_kid);
-                    log(&format!(
-                        "unlock {unlock_id}: {}'s grant (signed by {}) opened storage key {}{}",
-                        job.custodian,
-                        unlocked.signer,
-                        unlocked.storage_kid,
-                        if step == Step::Ended {
-                            ""
-                        } else {
-                            " after the unlock had ended"
-                        }
-                    ));
-                    let judged = Final::of_step(step);
-                    self.unlocks.record(&job.custodian, &job.answer, judged);
-                    judged.outcome()
-                }
-                Err((Some(code), _)) if code == ALREADY_UNLOCKED => {
-                    // Unlocked meanwhile (another grant, either path): the
-                    // unlock is over, whatever this grant held.
-                    self.unlocks.unlocked_by_another(&unlock_id);
-                    let judged = Final::of_step(Step::Closed);
-                    self.unlocks.record(&job.custodian, &job.answer, judged);
-                    judged.outcome()
-                }
-                Err((Some(code), text)) if custody_grant::refuses_the_grant(&code) => {
-                    log(&format!(
-                        "unlock {unlock_id}: {}'s grant refused ({code})",
-                        job.custodian
-                    ));
-                    let refusal = GrantRefusal::new(
-                        GrantCode::of_str(&code).expect("a grant code"),
-                        text.clone(),
-                    );
-                    let judged = Final::refused(&refusal);
-                    self.unlocks.record(&job.custodian, &job.answer, judged);
-                    self.unlocks.grant_refused(
-                        &unlock_id,
-                        &job.custodian,
-                        Some(&code),
-                        &text,
-                        false,
-                    );
-                    judged.outcome()
-                }
-                Err((code, text)) => {
-                    // This host's fault: `refused`, recorded nowhere, so a
-                    // resend is judged afresh.
-                    log(&format!(
-                        "unlock {unlock_id}: {}'s grant couldn't be taken ({}: {text})",
-                        job.custodian,
-                        code.as_deref().unwrap_or("uncoded")
-                    ));
-                    self.unlocks.grant_refused(
-                        &unlock_id,
-                        &job.custodian,
-                        code.as_deref(),
-                        &text,
-                        true,
-                    );
-                    UnlockOutcome::Refused
-                }
-            };
+            let job = self.jobs.remove(at).expect("found");
+            let outcome = self.judged(&job, answered);
             for (attachment, re) in job.waiting {
-                let bytes = UnlockResult::new(&re, &unlock_id, outcome)
-                    .map(|r| r.to_json().to_string().into_bytes())
-                    .unwrap_or_default();
-                replies.push(Reply { attachment, bytes });
+                replies.push(Reply {
+                    bytes: result_bytes(&re, &job.ticket.unlock_id, outcome),
+                    attachment,
+                });
             }
         }
+        for resolved in self.unlocks.take_resolved() {
+            let Some(at) = self
+                .held
+                .iter()
+                .position(|h| h.custodian == resolved.custodian && h.digest == resolved.digest)
+            else {
+                continue;
+            };
+            let held = self.held.remove(at);
+            for (attachment, re) in held.waiting {
+                replies.push(Reply {
+                    bytes: result_bytes(&re, &held.unlock_id, resolved.outcome),
+                    attachment,
+                });
+            }
+        }
+        self.start_next();
         replies
     }
 
-    /// The custodian of each grant with the agent, in order (tests).
+    /// What the agent's answer to `job` makes of it: the run's end for a
+    /// grant it accepted, the memo's final judgement, the operation told of
+    /// a grant that didn't unlock.
+    fn judged(&self, job: &GrantJob, answered: AgentAnswer) -> UnlockOutcome {
+        let unlock_id = &job.ticket.unlock_id;
+        match answered {
+            Ok(unlocked) => {
+                let step = self.unlocks.end_grant(
+                    &job.ticket,
+                    GrantEnd::Unlocked {
+                        // The run names the grant's verified signer, as the
+                        // link path does ("released by").
+                        signer: unlocked.signer.clone(),
+                        storage_kid: unlocked.storage_kid.clone(),
+                    },
+                );
+                log(&format!(
+                    "unlock {unlock_id}: {}'s grant (signed by {}) opened storage key {}",
+                    job.custodian, unlocked.signer, unlocked.storage_kid
+                ));
+                let judged = Final::of_step(step);
+                self.unlocks.record(&job.custodian, &job.answer, judged);
+                judged.outcome()
+            }
+            Err((Some(code), _)) if code == ALREADY_UNLOCKED => {
+                // Unlocked by another grant (either path) or otherwise: the
+                // unlock is over, whatever this grant held.
+                let step = self
+                    .unlocks
+                    .end_grant(&job.ticket, GrantEnd::AlreadyUnlocked);
+                let judged = Final::of_step(step);
+                self.unlocks.record(&job.custodian, &job.answer, judged);
+                judged.outcome()
+            }
+            Err((Some(code), text)) if custody_grant::refuses_the_grant(&code) => {
+                log(&format!(
+                    "unlock {unlock_id}: {}'s grant refused ({code})",
+                    job.custodian
+                ));
+                self.unlocks.end_grant(&job.ticket, GrantEnd::NotTaken);
+                let refusal = GrantRefusal::new(
+                    GrantCode::of_str(&code).expect("a grant code"),
+                    text.clone(),
+                );
+                let judged = Final::refused(&refusal);
+                self.unlocks.record(&job.custodian, &job.answer, judged);
+                self.unlocks
+                    .grant_refused(unlock_id, &job.custodian, Some(&code), &text, false);
+                judged.outcome()
+            }
+            Err((code, text)) => {
+                // This host's fault: `refused`, recorded nowhere, so a
+                // resend is judged afresh.
+                log(&format!(
+                    "unlock {unlock_id}: {}'s grant couldn't be taken ({}: {text})",
+                    job.custodian,
+                    code.as_deref().unwrap_or("uncoded")
+                ));
+                self.unlocks.end_grant(&job.ticket, GrantEnd::NotTaken);
+                self.unlocks
+                    .grant_refused(unlock_id, &job.custodian, code.as_deref(), &text, true);
+                UnlockOutcome::Refused
+            }
+        }
+    }
+
+    /// The custodian of each grant waiting for or with the agent, in order
+    /// (tests).
     #[cfg(test)]
     pub fn judging(&self) -> Vec<String> {
         self.jobs.iter().map(|j| j.custodian.clone()).collect()
+    }
+
+    /// Denials held (tests).
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.held.len()
     }
 }
 
 /// The agent's judgement of one grant (`custody_unlock_finish`): steps 1
 /// to 5 and the sealed file.
-fn judge(agent: &dyn CredAgentApi, request: &str, grant: &UnlockGrantWire) -> Judged {
+fn judge(agent: &dyn CredAgentApi, request: &str, grant: &UnlockGrantWire) -> AgentAnswer {
     agent
         .custody_unlock_finish(request, grant)
         .map_err(|error| {

@@ -1004,31 +1004,137 @@ async fn no_link_and_no_hint_delivered_says_so() {
     );
 }
 
-/// Both paths at once, the first grant wins: a custodian's grant over r9
-/// (the carrier's, told to the record once the agent accepted it) ends the
-/// unlock while the link's request still waits; the link's later grant is
-/// never judged.
+/// Both paths at once, the first grant wins: a custodian's grant over r9,
+/// through the bridge's carrier and judged by the real cred agent, unlocks
+/// the host and ends the unlock (`accepted`, named by the grant's signer)
+/// while the link's request still waits.
 #[tokio::test]
 async fn both_paths_at_once_the_first_grant_wins() {
+    use crate::runtime::custody::carrier::Carrier;
+    use crate::session_protocol::r9::{UnlockCall, UnlockOp};
+    use atem_client::session::unlock::{AnswerBody, UnlockAnswer, UnlockGet, UnlockPending};
     let rig = Rig::new();
     let link = CustodianLink::new(rig.custodian(), [Script::Silent]);
     let run = rig.unlock(link);
-    let grant = async {
+    let carrier = Mutex::new(Carrier::new(rig.unlocks.clone()));
+    let r9 = async {
         let (_, unlock_id) = r9::run_of(&rig).await;
-        rig.unlocks.granted(&unlock_id, "dev-phone", KID);
+        let call = |op| {
+            carrier.lock().unwrap().call(
+                UnlockCall {
+                    attachment: "att-phone".into(),
+                    custodian: "dev-phone".into(),
+                    op,
+                },
+                rig.unlocks.now(),
+            )
+        };
+        let id = || uuid::Uuid::new_v4().to_string();
+        let reply = call(UnlockOp::Get(UnlockGet {
+            id: id(),
+            unlock_id: unlock_id.clone(),
+        }))
+        .unwrap();
+        let data = &serde_json::from_slice::<Value>(&reply.bytes).unwrap()["data"];
+        let pending = UnlockPending::from_data(data).unwrap();
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let request = SignedWire {
+            statement: b64(&pending.request),
+            signature: b64(&pending.signature),
+        };
+        let grant = rig.custodian().grant(&request, KID, &rig.key());
+        let grant = atem_client::custody::unlock::GrantWire::from_json(
+            &serde_json::to_value(grant).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            call(UnlockOp::Answer(Box::new(UnlockAnswer {
+                id: id(),
+                unlock_id,
+                body: AnswerBody::Grant(grant),
+            })))
+            .is_none(),
+            "held until the agent answers"
+        );
+        loop {
+            let replies = carrier.lock().unwrap().poll();
+            if let Some(reply) = replies.first() {
+                let data = &serde_json::from_slice::<Value>(&reply.bytes).unwrap()["data"];
+                return data["outcome"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     };
-    let (out, ()) = tokio::join!(run, grant);
+    let (out, outcome) = tokio::join!(run, r9);
+    assert_eq!(outcome, "accepted");
+    assert_eq!(
+        out.result.unwrap(),
+        Granted {
+            storage_kid: KID.into(),
+            signer: Some("dev-mac".into())
+        }
+    );
+    assert!(rig.agent.status().unwrap().unlocked, "unlocked for real");
+    assert_eq!(
+        out.link.unwrap().requests.len(),
+        1,
+        "the link was asked too"
+    );
+}
+
+/// Row 11's review, I1, across the paths: the owner's denial on the link
+/// while a custodian's r9 grant is with the agent waits; the agent accepts
+/// the grant, so the command reports the unlock (released by its signer),
+/// never the denial.
+#[tokio::test]
+async fn a_link_denial_waits_for_the_grant_with_the_agent() {
+    let rig = Rig::new();
+    let link = CustodianLink::new(
+        rig.custodian(),
+        [Script::Deny {
+            code: Some("owner_denied"),
+            revoked: false,
+            reason: "no",
+            held: None,
+        }],
+    );
+    let ticket = std::sync::Arc::new(Mutex::new(None));
+    let (unlocks, taken) = (rig.unlocks.clone(), ticket.clone());
+    // The grant goes to the agent as the request is sent on the link, so
+    // it is out before the denial is read.
+    let mut link = link;
+    link.on_request = Some(Box::new(move || {
+        let orders = unlocks.take_orders();
+        let Some(crate::runtime::custody::unlock::Order::Open { unlock_id, .. }) =
+            orders.into_iter().next()
+        else {
+            panic!("the unlock's hints ordered")
+        };
+        *taken.lock().unwrap() = unlocks.begin_grant(&unlock_id);
+    }));
+    let run = rig.unlock(link);
+    let judge = async {
+        // The denial was read (the link's answer is queued at the send);
+        // the agent then accepts the grant out.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let ticket = ticket.lock().unwrap().take().expect("a grant out");
+        rig.unlocks.end_grant(
+            &ticket,
+            crate::runtime::custody::unlock::GrantEnd::Unlocked {
+                signer: "dev-phone".into(),
+                storage_kid: KID.into(),
+            },
+        )
+    };
+    let (out, step) = tokio::join!(run, judge);
+    assert_eq!(step, atem_client::custody::unlock::Step::Ended);
     assert_eq!(
         out.result.unwrap(),
         Granted {
             storage_kid: KID.into(),
             signer: Some("dev-phone".into())
         }
-    );
-    assert_eq!(
-        out.link.unwrap().requests.len(),
-        1,
-        "the link was asked too"
     );
 }
 

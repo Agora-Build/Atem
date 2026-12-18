@@ -53,7 +53,8 @@
 //! list's entry records it).
 use anyhow::{Result, anyhow, bail};
 use atem_client::custody::custodians;
-use atem_client::custody::unlock::{Answer, DeniedCode, HeldKid, Step, UnlockGrantV2};
+use atem_client::custody::unlock::{Answer, DeniedCode, HeldKid, UnlockGrantV2};
+use atem_client::session::unlock::UnlockOutcome;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::future::Future;
 use std::pin::Pin;
@@ -71,7 +72,7 @@ use crate::memory::unlock::{
     AstationLink, apply_encryption_message, boot_id, denial_revokes, now_secs, shown,
 };
 use crate::paths::CredPaths;
-use crate::runtime::custody::unlock::{Event, Outcome, Request, RunId, Unlocks};
+use crate::runtime::custody::unlock::{Event, GrantEnd, Judged, Outcome, Request, RunId, Unlocks};
 use crate::runtime::protocol::PrintLevel;
 use crate::session_protocol::membership::committed_head;
 use crate::websocket_client::AstationMessage;
@@ -344,7 +345,6 @@ pub(crate) async fn unlock<L: AstationLink>(
                 let held = on_link_message(
                     *message,
                     unlocks,
-                    agent,
                     paths,
                     run,
                     &wires,
@@ -626,7 +626,6 @@ async fn retry<L: AstationLink>(
 async fn on_link_message<L: AstationLink>(
     message: AstationMessage,
     unlocks: &Unlocks,
-    agent: &Arc<dyn CredAgentApi>,
     paths: &CredPaths,
     run: RunId,
     wires: &[(String, SignedWire)],
@@ -673,7 +672,7 @@ async fn on_link_message<L: AstationLink>(
                     return Ok(None);
                 }
             };
-            let Some((unlock_id, wire)) = wires.iter().find(|(id, wire)| {
+            let Some((unlock_id, _)) = wires.iter().find(|(id, wire)| {
                 unlocks.is_open(run, id)
                     && STANDARD
                         .decode(&wire.statement)
@@ -683,24 +682,29 @@ async fn on_link_message<L: AstationLink>(
             }) else {
                 return Ok(None);
             };
-            let (finisher, request) = (agent.clone(), wire.statement.clone());
+            // Counted on the run while the agent judges it, as the r9
+            // path's are: no other end of the run is final meanwhile.
+            let Some(ticket) = unlocks.begin_grant(unlock_id) else {
+                return Ok(None);
+            };
+            let (finisher, request) = (ticket.agent.clone(), ticket.request.clone());
             match blocking(move || finisher.custody_unlock_finish(&request, &grant)).await {
                 Ok(unlocked) => {
-                    unlocks.link_answer(
-                        run,
-                        unlock_id,
-                        &unlocked.signer,
-                        Answer::Granted,
-                        "",
-                        Some(&unlocked.storage_kid),
+                    unlocks.end_grant(
+                        &ticket,
+                        GrantEnd::Unlocked {
+                            signer: unlocked.signer,
+                            storage_kid: unlocked.storage_kid,
+                        },
                     );
                 }
                 Err(error) => {
                     let code = error.downcast_ref::<Coded>().map(|c| c.code.clone());
                     if code.as_deref() == Some(ALREADY_UNLOCKED) {
-                        unlocks.unlocked_meanwhile(run);
+                        unlocks.end_grant(&ticket, GrantEnd::AlreadyUnlocked);
                         return Ok(None);
                     }
+                    unlocks.end_grant(&ticket, GrantEnd::NotTaken);
                     let error = shown(&format!("{error:#}"));
                     let text = match code.as_deref() {
                         Some(code) if custody_grant::refuses_the_grant(code) => format!(
@@ -781,7 +785,7 @@ async fn on_link_message<L: AstationLink>(
                 return Ok(None);
             };
             let held = held.as_ref().and_then(HeldKid::from_json);
-            let step = unlocks.link_answer(
+            let judged = unlocks.link_denied(
                 run,
                 &unlock_id,
                 &device,
@@ -791,9 +795,8 @@ async fn on_link_message<L: AstationLink>(
                     held: held.clone(),
                 },
                 &reason,
-                None,
             );
-            if step != Step::Recorded {
+            if judged != Judged::Now(UnlockOutcome::Recorded) {
                 return Ok(None);
             }
             say(
