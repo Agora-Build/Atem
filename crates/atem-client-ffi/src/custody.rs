@@ -1820,6 +1820,7 @@ record! {
     }
 }
 
+#[cfg(feature = "host")]
 record! {
     /// An `unlock_get` as the host reads it (feature `host`).
     pub struct UnlockGetInfo {
@@ -1828,6 +1829,7 @@ record! {
     }
 }
 
+#[cfg(feature = "host")]
 record! {
     /// An `unlock_answer` as the host reads it (feature `host`), with the
     /// digest a resend repeats (`SHA-256(jcs({unlock_id, grant | denied}))`).
@@ -1858,7 +1860,7 @@ pub(crate) fn body_of(b: &UnlockAnswerBody) -> Result<ops::AnswerBody> {
     })
 }
 
-#[cfg_attr(not(feature = "host"), allow(dead_code))]
+#[cfg(feature = "host")]
 fn body_info_of(b: &ops::AnswerBody) -> UnlockAnswerBody {
     match b {
         ops::AnswerBody::Grant(grant) => UnlockAnswerBody::Grant {

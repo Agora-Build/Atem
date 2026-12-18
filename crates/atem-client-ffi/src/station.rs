@@ -22,7 +22,11 @@
 //!   senders, `relay_decode_to_host_with` reads `heads` with the host's own
 //!   mailbox (the mailbox calls themselves: [`crate::mailbox`]), and
 //!   `relay_host_features`/`relay_decode_host_features` write and read the
-//!   host's announcement of `host.senders`.
+//!   host's announcement of `host.senders`. Unlock custody's put
+//!   (`custody_put`, `custody_put_result`; #234) reads through the same two
+//!   decoders, each object as its exact text, with `relay_custody_put`,
+//!   `relay_custody_put_result` and `relay_custody_put_result_answers`; the
+//!   put's own rule is [`crate::custody`]'s `custody_put_check`.
 //! - **The ledger.** `AckLedgerHandle` is one device list's
 //!   acknowledgments at one Station: what each covered host has in force,
 //!   the reports owed to the Portal and the re-sign alerts. A handle never
