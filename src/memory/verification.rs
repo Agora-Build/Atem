@@ -141,6 +141,24 @@ pub fn transcript_for(commitment: &[u8; 32], nonce_a: &[u8; 32], nonce_s: &[u8; 
 pub enum VerificationKeys {
     Fresh(DeviceKeys),
     Sealed(DevicePublics),
+    /// Fresh keys drawn under unlock custody's gate (plan row 12, the
+    /// ruling of 2026-12-17): every pairing's verification draws them,
+    /// whatever key files this device has. Those are retired at the pin
+    /// (`<name>.retired-<stamp>`; a verification that fails keeps them), and
+    /// no storage key goes to the home Astation: the runtime's first custody
+    /// rotation seals it to the custodians, the plain `device_keys` file
+    /// kept until it completes (ruling O15).
+    Custody(DeviceKeys),
+}
+
+impl VerificationKeys {
+    /// The secret keys in hand: fresh ones, under custody's gate or not.
+    fn fresh(&self) -> Option<&DeviceKeys> {
+        match self {
+            Self::Fresh(keys) | Self::Custody(keys) => Some(keys),
+            Self::Sealed(_) => None,
+        }
+    }
 }
 
 impl From<DeviceKeys> for VerificationKeys {
@@ -152,19 +170,19 @@ impl From<DeviceKeys> for VerificationKeys {
 impl PublicKeys for VerificationKeys {
     fn device_pub(&self) -> [u8; 32] {
         match self {
-            Self::Fresh(keys) => keys.device_pub(),
+            Self::Fresh(keys) | Self::Custody(keys) => keys.device_pub(),
             Self::Sealed(publics) => publics.device_pub,
         }
     }
     fn device_sign_pub(&self) -> [u8; 32] {
         match self {
-            Self::Fresh(keys) => keys.device_sign_pub(),
+            Self::Fresh(keys) | Self::Custody(keys) => keys.device_sign_pub(),
             Self::Sealed(publics) => publics.device_sign_pub,
         }
     }
     fn unlock_auth_pub(&self) -> [u8; 32] {
         match self {
-            Self::Fresh(keys) => keys.unlock_auth_pub(),
+            Self::Fresh(keys) | Self::Custody(keys) => keys.unlock_auth_pub(),
             Self::Sealed(publics) => publics.unlock_auth_pub,
         }
     }
@@ -451,6 +469,10 @@ pub struct VerificationOutcome {
     pub escrow: Option<StorageRotation>,
     /// Something the user must act on although verification succeeded.
     pub warning: Option<String>,
+    /// Under unlock custody's gate (`VerificationKeys::Custody`): the key
+    /// files the fresh keys replaced, set aside at the pin, as the line to
+    /// print (none when this device had none).
+    pub retired: Option<String>,
 }
 
 /// Finishes verification once the user confirmed the code on this device and
@@ -469,6 +491,15 @@ pub struct VerificationOutcome {
 ///
 /// For fresh keys the outcome carries the storage key for the home Astation
 /// (the first escrow), prepared by the agent once the home is saved.
+///
+/// Fresh keys under unlock custody's gate (`VerificationKeys::Custody`, plan
+/// row 12) replace whatever key files this device has: the agent drops the
+/// keys it holds for them, the old files are set aside as
+/// `<name>.retired-<stamp>` in the same write as the new ones and the pins
+/// (renamed back if any of it fails, so a verification that fails keeps
+/// them), every verification of the retired keys is forgotten and this
+/// Astation becomes the home. No escrow is prepared: the runtime's first
+/// custody rotation seals the storage key to the custodians.
 pub fn complete_verification(
     paths: &CredPaths,
     agent: &dyn CredAgentApi,
@@ -495,6 +526,8 @@ pub fn complete_verification(
     };
     check_state(&state)?;
     match &keys {
+        // Custody's fresh keys replace this device's keys and their home.
+        VerificationKeys::Custody(_) => {}
         // New keys become the home Astation's to hold: never under another
         // home (the home never moves), which could never unlock them.
         VerificationKeys::Fresh(_) => {
@@ -526,12 +559,10 @@ pub fn complete_verification(
     // The agent installs `K` below, once the pins it checks against are saved.
     let granted_kids = grants
         .iter()
-        .map(|grant| match &keys {
-            VerificationKeys::Fresh(fresh) => {
-                open_grant(&entry, fresh, grant).map(|opened| opened.kid)
-            }
+        .map(|grant| match keys.fresh() {
+            Some(fresh) => open_grant(&entry, fresh, grant).map(|opened| opened.kid),
             // The staged pins: they aren't saved until everything holds.
-            VerificationKeys::Sealed(_) => agent.check_grant(grant, &entry),
+            None => agent.check_grant(grant, &entry),
         })
         .collect::<Result<Vec<_>>>()?;
     if granted_kids
@@ -541,24 +572,39 @@ pub fn complete_verification(
         bail!("a key grant names a different key id than the signed account state");
     }
 
-    let sealed = match &keys {
-        VerificationKeys::Fresh(fresh) => {
+    let custody = matches!(keys, VerificationKeys::Custody(_));
+    let sealed = match keys.fresh() {
+        Some(fresh) => {
             let storage_key = new_storage_key();
             let storage_kid = staged.pick_storage_kid("", new_storage_kid);
             let sealed =
                 SealedDeviceKeys::seal(fresh, &entry.device_id, &storage_kid, &storage_key)?;
+            // Custody's fresh keys replace the ones the agent may hold
+            // (retired below): it takes only keys it doesn't hold any for.
+            if custody && agent.status()?.unlocked {
+                agent.lock_keys()?;
+            }
             agent.load_unlocked(&entry.device_id, fresh, &storage_kid, &storage_key)?;
             Some((sealed, fresh.unlock_auth_key()))
         }
-        VerificationKeys::Sealed(_) => None,
+        None => None,
     };
+    // The key files custody's fresh keys set aside: (where, aside).
+    let mut retired: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut retired_line = None;
     // Returns the kid whose grants the agent installs afterwards.
-    let write = || -> Result<Option<String>> {
-        // Fresh keys: no key file exists (checked above). The plain file
-        // stays until Astation confirms it holds the storage key (the agent
-        // deletes it then), so an agent that stops before that re-seals the
-        // keys from it instead of losing them.
-        if let (Some((sealed, unlock_auth)), VerificationKeys::Fresh(fresh)) = (&sealed, &keys) {
+    let mut write = || -> Result<Option<String>> {
+        // Custody's fresh keys: this device's key files are set aside first
+        // (renamed back below if anything after fails).
+        if custody {
+            retired_line = retire_key_files(paths, &mut retired)?;
+        }
+        // Fresh keys: no key file exists (checked above, or set aside). The
+        // plain file stays until Astation confirms it holds the storage key
+        // (the agent deletes it then), or, under custody's gate, until the
+        // first custody rotation completes, so an agent that stops before
+        // that re-seals the keys from it instead of losing them.
+        if let (Some((sealed, unlock_auth)), Some(fresh)) = (&sealed, keys.fresh()) {
             sealed.save_to(&paths.device_keys_sealed)?;
             unlock_auth.save_to(&paths.unlock_auth_key)?;
             fresh.save_to(&paths.device_keys)?;
@@ -576,6 +622,11 @@ pub fn complete_verification(
             .verified_entries()
             .map(|entry| entry.data_account.clone())
             .collect();
+        // The retired keys' verifications go: only this one names the
+        // new keys, which custody checks the agent's against.
+        if custody {
+            current.forget_retired_keys(astation_id);
+        }
         current.confirm_since(astation_id, device_verified, checked_epoch)?;
         let newer = current
             .verified(astation_id)
@@ -612,8 +663,7 @@ pub fn complete_verification(
     let install_kid = match write() {
         Ok(kid) => kid,
         Err(error) => {
-            if let (Some((written, unlock_auth)), VerificationKeys::Fresh(fresh)) = (&sealed, &keys)
-            {
+            if let (Some((written, unlock_auth)), Some(fresh)) = (&sealed, keys.fresh()) {
                 // Undo the fresh keys entirely: no sealed file without its
                 // verification, and no agent holding keys that aren't on disk.
                 // Only files this call wrote go: a concurrent pairing run's stay.
@@ -640,6 +690,9 @@ pub fn complete_verification(
                     let _ = agent.lock_keys();
                 }
             }
+            // The files custody's fresh keys set aside are this device's
+            // again (the new ones went above).
+            restore_retired(&retired);
             return Err(error);
         }
     };
@@ -657,6 +710,8 @@ pub fn complete_verification(
         }
     }
     let escrow = match sealed {
+        // Custody: the runtime's first custody rotation, not the home.
+        Some(_) if custody => None,
         Some(_) => match agent.begin_rotation(astation_id) {
             Ok(rotation) => Some(rotation),
             Err(error) => {
@@ -679,6 +734,7 @@ pub fn complete_verification(
         key_needed,
         escrow,
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
+        retired: retired_line,
     })
 }
 
@@ -758,14 +814,7 @@ pub fn set_aside_revoked_keys(
         .unwrap_or_default()
         .as_secs();
     let mut moved = Vec::new();
-    for path in [
-        &paths.device_keys_sealed,
-        &paths.device_keys_next,
-        &paths.device_keys_prev,
-        &paths.device_keys_swap,
-        &paths.unlock_auth_key,
-        &paths.device_keys,
-    ] {
+    for path in key_files(paths) {
         if path.symlink_metadata().is_err() {
             continue;
         }
@@ -798,6 +847,101 @@ pub fn set_aside_revoked_keys(
             moved.join(", ")
         }
     )))
+}
+
+/// This device's key files: the sealed file, a rotation's `.next`, `.prev`
+/// and `.swap`, the unlock-auth key and a plain `device_keys`.
+fn key_files(paths: &CredPaths) -> [&std::path::PathBuf; 6] {
+    [
+        &paths.device_keys_sealed,
+        &paths.device_keys_next,
+        &paths.device_keys_prev,
+        &paths.device_keys_swap,
+        &paths.unlock_auth_key,
+        &paths.device_keys,
+    ]
+}
+
+/// Custody's fresh device keys (plan row 12, the ruling of 2026-12-17),
+/// inside the verification's write: renames each of this device's key
+/// files that exists to `<name>.retired-<stamp>` (never deletes; the stamp
+/// in Unix seconds, as `.revoked-<stamp>`), recording each in `moved` as it
+/// goes, so [`restore_retired`] puts them back when the write fails. A
+/// name already taken refuses before anything moves. The line to print,
+/// or none when there were no files.
+fn retire_key_files(
+    paths: &CredPaths,
+    moved: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+) -> Result<Option<String>> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let present: Vec<(std::path::PathBuf, std::path::PathBuf)> = key_files(paths)
+        .into_iter()
+        .filter(|path| path.symlink_metadata().is_ok())
+        .map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            (
+                path.clone(),
+                path.with_file_name(format!("{name}.retired-{stamp}")),
+            )
+        })
+        .collect();
+    if let Some((_, aside)) = present
+        .iter()
+        .find(|(_, aside)| aside.symlink_metadata().is_ok())
+    {
+        bail!(
+            "{} already exists; move it away and verify again",
+            aside.display()
+        );
+    }
+    for (path, aside) in present {
+        std::fs::rename(&path, &aside)
+            .with_context(|| format!("couldn't move {} aside", path.display()))?;
+        moved.push((path, aside));
+    }
+    if moved.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<String> = moved
+        .iter()
+        .map(|(path, _)| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    Ok(Some(format!(
+        "This device's old keys were retired for the fresh ones this pairing verified ({} renamed to *.retired-{stamp} in {}).",
+        names.join(", "),
+        paths.dir.display()
+    )))
+}
+
+/// Puts back the key files [`retire_key_files`] set aside (a failed
+/// verification keeps this device's keys), where nothing took their place;
+/// best effort, each one logged when it can't be.
+fn restore_retired(moved: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    for (path, aside) in moved.iter().rev() {
+        if path.symlink_metadata().is_ok() {
+            eprintln!(
+                "atem: {} is in the way; {} was kept aside",
+                path.display(),
+                aside.display()
+            );
+            continue;
+        }
+        if let Err(error) = std::fs::rename(aside, path) {
+            eprintln!(
+                "atem: couldn't put {} back as {} ({error})",
+                aside.display(),
+                path.display()
+            );
+        }
+    }
 }
 
 /// What a verified device needs before `atem pair verify` can verify it
@@ -858,12 +1002,18 @@ fn key_file_problem(paths: &CredPaths) -> Option<String> {
 /// unlock`). Key files `atem status` shows broken on a verified home (none
 /// on disk, or unreadable while the agent is locked) are never replaced by
 /// fresh ones over the keys that Astation pinned: the reset is the way out.
-/// A `rerun` (`rerun_keys`) never makes fresh keys at all.
+/// A `rerun` (`rerun_keys`) never makes fresh keys at all. Under unlock
+/// custody's gate (`custody`) any other verification draws fresh keys
+/// (`ceremony_keys`), so this device's key files need nothing.
 pub fn check_keys_for_verification(
     paths: &CredPaths,
     agent: &dyn CredAgentApi,
     rerun: bool,
+    custody: bool,
 ) -> Result<()> {
+    if custody && !rerun {
+        return Ok(());
+    }
     if rerun {
         let unlocked = has_device_keys(paths) && agent.status()?.unlocked;
         return match rerun_keys(paths, unlocked) {
@@ -899,12 +1049,20 @@ pub fn device_keys_for_verification(
 
 /// The keys a ceremony verifies with (`device_keys_for_verification`). A
 /// `rerun` never makes fresh ones: no key files is the reset, wherever the
-/// checks before it stood (the files can go while the user answers).
+/// checks before it stood (the files can go while the user answers). Under
+/// unlock custody's gate (`custody`, plan row 12, the ruling of
+/// 2026-12-17) every other verification draws fresh keys, whatever key
+/// files this device has (`VerificationKeys::Custody`: they are retired at
+/// the pin), and asks the cred agent nothing.
 pub fn ceremony_keys(
     paths: &CredPaths,
     agent: &dyn CredAgentApi,
     rerun: bool,
+    custody: bool,
 ) -> Result<VerificationKeys> {
+    if custody && !rerun {
+        return Ok(VerificationKeys::Custody(DeviceKeys::generate()));
+    }
     if !rerun {
         return device_keys_for_verification(paths, agent);
     }
@@ -981,12 +1139,12 @@ mod tests {
         for rerun in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (paths, agent, _, _) = verify(dir.path(), EncryptionMode::Off);
-            check_keys_for_verification(&paths, &agent, rerun).unwrap();
+            check_keys_for_verification(&paths, &agent, rerun, false).unwrap();
             // Locked: only the sealed file left (Astation holds the storage
             // key), the agent restarted.
             std::fs::remove_file(&paths.device_keys).unwrap();
             let locked = test_agent(&paths);
-            let error = check_keys_for_verification(&paths, &locked, rerun).unwrap_err();
+            let error = check_keys_for_verification(&paths, &locked, rerun, false).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("{LOCKED}, then `atem pair verify`"),
@@ -994,13 +1152,13 @@ mod tests {
             );
             // Locked over an unreadable sealed file: the reset.
             crate::paths::write_test_file(&paths.device_keys_sealed, b"{not json");
-            let error = check_keys_for_verification(&paths, &locked, rerun).unwrap_err();
+            let error = check_keys_for_verification(&paths, &locked, rerun, false).unwrap_err();
             let text = error.to_string();
             assert!(text.contains("device_keys.sealed is unreadable"), "{text}");
             assert!(text.ends_with(crate::memory::cred_agent::RESET), "{text}");
             // No key files at all on the verified home: the reset too.
             std::fs::remove_file(&paths.device_keys_sealed).unwrap();
-            let error = check_keys_for_verification(&paths, &locked, rerun).unwrap_err();
+            let error = check_keys_for_verification(&paths, &locked, rerun, false).unwrap_err();
             let text = error.to_string();
             assert!(text.contains("no sealed keys on disk"), "{text}");
             assert!(text.ends_with(crate::memory::cred_agent::RESET), "{text}");
@@ -1014,8 +1172,9 @@ mod tests {
     fn a_rerun_never_makes_fresh_keys() {
         let empty = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(empty.path());
-        check_keys_for_verification(&paths, &test_agent(&paths), false).unwrap();
-        let error = check_keys_for_verification(&paths, &test_agent(&paths), true).unwrap_err();
+        check_keys_for_verification(&paths, &test_agent(&paths), false, false).unwrap();
+        let error =
+            check_keys_for_verification(&paths, &test_agent(&paths), true, false).unwrap_err();
         let text = error.to_string();
         assert!(text.contains("no key files on disk"), "{text}");
         assert!(text.ends_with(crate::memory::cred_agent::RESET), "{text}");
@@ -1030,13 +1189,13 @@ mod tests {
     fn a_rerun_ceremony_never_picks_fresh_keys() {
         let dir = tempfile::tempdir().unwrap();
         let (paths, agent, _, device_pub) = verify(dir.path(), EncryptionMode::Off);
-        let keys = ceremony_keys(&paths, &agent, true).unwrap();
+        let keys = ceremony_keys(&paths, &agent, true, false).unwrap();
         assert!(matches!(keys, VerificationKeys::Sealed(_)));
         assert_eq!(keys.device_pub(), device_pub);
         for file in [&paths.device_keys, &paths.device_keys_sealed] {
             std::fs::remove_file(file).unwrap();
         }
-        let error = ceremony_keys(&paths, &agent, true)
+        let error = ceremony_keys(&paths, &agent, true, false)
             .err()
             .expect("refused")
             .to_string();
@@ -1044,13 +1203,63 @@ mod tests {
         assert!(error.ends_with(crate::memory::cred_agent::RESET), "{error}");
         let empty = tempfile::tempdir().unwrap();
         let empty_paths = CredPaths::in_dir(empty.path());
-        let fresh = ceremony_keys(&empty_paths, &test_agent(&empty_paths), false).unwrap();
+        let fresh = ceremony_keys(&empty_paths, &test_agent(&empty_paths), false, false).unwrap();
         assert!(matches!(fresh, VerificationKeys::Fresh(_)));
-        let error = ceremony_keys(&empty_paths, &test_agent(&empty_paths), true)
+        let error = ceremony_keys(&empty_paths, &test_agent(&empty_paths), true, false)
             .err()
             .expect("refused")
             .to_string();
         assert!(error.contains("no key files on disk"), "{error}");
+    }
+
+    /// Unlock custody's gate (plan row 12, the ruling of 2026-12-17): a
+    /// pairing's verification draws fresh keys whether or not this device
+    /// has key files, and whatever the cred agent holds (unlocked, or locked
+    /// over a sealed file that doesn't read), asking the agent nothing and
+    /// touching no file; its check before anything moves needs nothing of
+    /// them. A rerun is unchanged, and with the gate off the sealed keys
+    /// are reused as before.
+    #[test]
+    fn under_custody_a_verification_draws_fresh_keys() {
+        let empty = tempfile::tempdir().unwrap();
+        let empty_paths = CredPaths::in_dir(empty.path());
+        let empty_agent = test_agent(&empty_paths);
+        check_keys_for_verification(&empty_paths, &empty_agent, false, true).unwrap();
+        assert!(matches!(
+            ceremony_keys(&empty_paths, &empty_agent, false, true).unwrap(),
+            VerificationKeys::Custody(_)
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, agent, _, device_pub) = verify(dir.path(), EncryptionMode::Off);
+        // The gate off: today's reuse.
+        let reused = ceremony_keys(&paths, &agent, false, false).unwrap();
+        assert!(matches!(reused, VerificationKeys::Sealed(_)));
+        assert_eq!(reused.device_pub(), device_pub);
+        let sealed_before = std::fs::read(&paths.device_keys_sealed).unwrap();
+        let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+        assert!(matches!(keys, VerificationKeys::Custody(_)));
+        assert_ne!(keys.device_pub(), device_pub, "fresh keys");
+        let again = ceremony_keys(&paths, &agent, false, true).unwrap();
+        assert_ne!(again.device_pub(), keys.device_pub(), "drawn each time");
+        assert_eq!(
+            std::fs::read(&paths.device_keys_sealed).unwrap(),
+            sealed_before,
+            "nothing moves before the pin"
+        );
+        assert!(agent.status().unwrap().unlocked, "the agent keeps its keys");
+        // Locked over a sealed file that doesn't read: fresh all the same.
+        std::fs::remove_file(&paths.device_keys).unwrap();
+        crate::paths::write_test_file(&paths.device_keys_sealed, b"{not json");
+        let locked = test_agent(&paths);
+        check_keys_for_verification(&paths, &locked, false, true).unwrap();
+        assert!(matches!(
+            ceremony_keys(&paths, &locked, false, true).unwrap(),
+            VerificationKeys::Custody(_)
+        ));
+        // A rerun still checks and reuses the device's keys.
+        assert!(check_keys_for_verification(&paths, &locked, true, true).is_err());
+        assert!(ceremony_keys(&paths, &locked, true, true).is_err());
     }
 
     /// `rerun_keys`, the one rule for the rerun's check and `atem status`'s
@@ -1481,6 +1690,18 @@ mod ceremony_tests {
         nonce_s: u8,
         epoch: u64,
     ) -> (Handshake, DeviceVerified) {
+        start_with(paths, fake, ASTATION_ID, keys, nonce_s, epoch)
+    }
+
+    /// [`start`] with `astation_id`.
+    fn start_with(
+        paths: &CredPaths,
+        fake: &FakeAstation,
+        astation_id: &str,
+        keys: impl Into<VerificationKeys>,
+        nonce_s: u8,
+        epoch: u64,
+    ) -> (Handshake, DeviceVerified) {
         let handshake = Handshake::start(keys);
         let astation = AstationKeys {
             sign_pub: fake.sign_pub(),
@@ -1493,7 +1714,7 @@ mod ceremony_tests {
         let transcript = handshake.transcript(&astation);
         let mut trust = TrustStore::load_from(&paths.trust).unwrap();
         trust.set_pending(
-            ASTATION_ID,
+            astation_id,
             "dev-1",
             handshake.keys(),
             &astation,
@@ -2172,6 +2393,231 @@ mod ceremony_tests {
         let trust = TrustStore::load_from(&paths.trust).unwrap();
         assert_eq!(trust.home(), Some(ASTATION_ID));
         assert!(paths.device_keys_sealed.exists());
+    }
+
+    /// The entries of `dir` named `<name>.retired-<stamp>`.
+    fn retired(dir: &std::path::Path, name: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|file| {
+                file.strip_prefix(&format!("{name}.retired-"))
+                    .is_some_and(|stamp| {
+                        !stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_digit())
+                    })
+            })
+            .collect()
+    }
+
+    /// The key files a device verified and escrowed with Astation has, plus
+    /// a rotation's `.prev` left behind: each path and its bytes.
+    fn old_key_files(paths: &CredPaths) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        std::fs::write(&paths.device_keys_prev, b"old prev").unwrap();
+        [
+            &paths.device_keys_sealed,
+            &paths.unlock_auth_key,
+            &paths.device_keys_prev,
+        ]
+        .into_iter()
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect()
+    }
+
+    /// Unlock custody's fresh keys (plan row 12, the ruling of 2026-12-17)
+    /// on a device paired before, with Astation holding its storage key and
+    /// its agent unlocked: at the pin the old key files are set aside as
+    /// `<name>.retired-<stamp>` (renamed, not rewritten), the new keys are
+    /// sealed under a new storage key, the plain `device_keys` kept as for a
+    /// fresh device (until the first custody rotation), the agent holds the
+    /// new keys unlocked, and no escrow is prepared. The retired keys'
+    /// verifications and escrow state are forgotten (abandoned kids kept),
+    /// so the only pins custody checks the agent's keys against are the new
+    /// ones (no `keys_not_pinned`).
+    #[test]
+    fn custody_keys_retire_the_old_files_at_the_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CredPaths::in_dir(dir.path());
+        let agent = test_agent(&paths);
+        let fake = FakeAstation::new();
+        let (certificate, outcome) =
+            verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        escrow_first(&agent, &fake, &certificate, outcome);
+        let old_kid = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
+            .unwrap()
+            .unwrap()
+            .storage_kid;
+        let old = old_key_files(&paths);
+        TrustStore::update(&paths.trust, |store| {
+            store.record_abandoned("0f0f0f0f");
+            store.record_revoked("astation-old", 1_700_000_000);
+            Ok(())
+        })
+        .unwrap();
+        assert!(agent.status().unwrap().unlocked, "the old keys, unlocked");
+
+        let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+        let (handshake, certificate) = start(&paths, &fake, keys, 8, 3);
+        let outcome = complete_verification(
+            &paths,
+            &agent,
+            ASTATION_ID,
+            handshake.into_keys(),
+            &fake.sign(&certificate.encode()),
+            &state(&fake, EncryptionMode::Off, None, 4),
+            &[],
+        )
+        .unwrap();
+        assert!(outcome.escrow.is_none(), "custody's rotation, not the home");
+        let line = outcome.retired.expect("the old files were retired");
+        assert!(
+            line.contains("(device_keys.sealed, device_keys.sealed.prev, unlock_auth_key renamed to *.retired-"),
+            "{line}"
+        );
+        for (path, bytes) in &old {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let aside = retired(&paths.dir, name);
+            assert_eq!(aside.len(), 1, "{name}: {aside:?}");
+            assert_eq!(
+                &std::fs::read(paths.dir.join(&aside[0])).unwrap(),
+                bytes,
+                "{name}: renamed, not rewritten"
+            );
+        }
+        assert!(!paths.device_keys_prev.exists());
+        // The new keys: sealed under a new kid, their unlock-auth key, the
+        // plain file, and in the agent, unlocked.
+        let sealed = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
+            .unwrap()
+            .unwrap();
+        assert_ne!(sealed.storage_kid, old_kid);
+        assert_eq!(
+            UnlockAuthKey::load_from(&paths.unlock_auth_key)
+                .unwrap()
+                .unwrap()
+                .public(),
+            certificate.unlock_auth_pub
+        );
+        let plain = DeviceKeys::load_from(&paths.device_keys).unwrap().unwrap();
+        assert_eq!(plain.device_sign_pub(), certificate.device_sign_pub);
+        let status = agent.status().unwrap();
+        assert!(status.unlocked && !status.escrowed, "{status:?}");
+        assert_eq!(status.storage_kid, Some(sealed.storage_kid.clone()));
+        assert_eq!(
+            agent.public_keys().unwrap(),
+            (certificate.device_pub, certificate.device_sign_pub)
+        );
+        // The trust store describes the new keys only.
+        let trust = TrustStore::load_from(&paths.trust).unwrap();
+        assert_eq!(trust.home(), Some(ASTATION_ID));
+        assert_eq!(trust.escrowed_kid(), None);
+        assert!(trust.revoked().is_none());
+        assert!(trust.was_abandoned("0f0f0f0f"), "abandoned kids are kept");
+        let pins: Vec<AstationTrust> = trust.verified_entries().cloned().collect();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].device_pub, STANDARD.encode(certificate.device_pub));
+        let accounts = crate::memory::account_keys::AccountKeys::default();
+        crate::memory::custody::check_pins(
+            &pins,
+            &crate::memory::custody::Keys {
+                device: &plain,
+                accounts: &accounts,
+                device_id: "dev-1",
+                storage_kid: &sealed.storage_kid,
+                storage_key: &[0; 32],
+                via_prev: false,
+            },
+        )
+        .expect("the new keys are this device's pinned keys");
+        // A restarted agent re-seals them from the plain file, under the
+        // new home's pins (as any fresh device's before its first escrow).
+        drop(agent);
+        let restarted = test_agent(&paths);
+        assert!(restarted.status().unwrap().unlocked);
+        assert_eq!(
+            restarted.public_keys().unwrap(),
+            (certificate.device_pub, certificate.device_sign_pub)
+        );
+    }
+
+    /// Custody's fresh keys with another Astation than the one this
+    /// device's keys were verified and escrowed with: the home moves to it
+    /// (the old one's verification of the retired keys is forgotten), where
+    /// fresh keys without custody never verify under another home.
+    #[test]
+    fn custody_keys_move_the_home_to_the_astation_they_pair_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CredPaths::in_dir(dir.path());
+        let agent = test_agent(&paths);
+        let fake = FakeAstation::new();
+        let (certificate, outcome) =
+            verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        escrow_first(&agent, &fake, &certificate, outcome);
+        let other = FakeAstation::new();
+        let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+        let (handshake, second) = start_with(&paths, &other, "astation-2", keys, 9, 1);
+        complete_verification(
+            &paths,
+            &agent,
+            "astation-2",
+            handshake.into_keys(),
+            &other.sign(&second.encode()),
+            &state(&other, EncryptionMode::Off, None, 2),
+            &[],
+        )
+        .unwrap();
+        let trust = TrustStore::load_from(&paths.trust).unwrap();
+        assert_eq!(trust.home(), Some("astation-2"));
+        assert!(trust.verified(ASTATION_ID).is_none());
+        assert_eq!(
+            agent.public_keys().unwrap(),
+            (second.device_pub, second.device_sign_pub)
+        );
+    }
+
+    /// A custody verification that fails at its last write (cred/state.json
+    /// can't be saved) keeps this device's key files: the new ones go, the
+    /// old ones are renamed back, byte for byte, and nothing is left aside.
+    /// The agent is left locked (the keys it held went at the swap; the
+    /// files are what is kept).
+    #[test]
+    fn a_failed_custody_verification_keeps_the_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CredPaths::in_dir(dir.path());
+        let agent = test_agent(&paths);
+        let fake = FakeAstation::new();
+        let (certificate, outcome) =
+            verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        escrow_first(&agent, &fake, &certificate, outcome);
+        let old = old_key_files(&paths);
+        let trust_before = TrustStore::load_from(&paths.trust).unwrap();
+        let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+        let (handshake, certificate) = start(&paths, &fake, keys, 8, 3);
+        let _failing = crate::memory::crypto::fail_writes_to(&paths.trust);
+        assert!(
+            complete_verification(
+                &paths,
+                &agent,
+                ASTATION_ID,
+                handshake.into_keys(),
+                &fake.sign(&certificate.encode()),
+                &state(&fake, EncryptionMode::Off, None, 4),
+                &[],
+            )
+            .is_err()
+        );
+        for (path, bytes) in &old {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{}", path.display());
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(retired(&paths.dir, name).is_empty(), "{name}");
+        }
+        assert!(!paths.device_keys.exists(), "no new plain keys left");
+        assert!(!agent.status().unwrap().unlocked);
+        let trust = TrustStore::load_from(&paths.trust).unwrap();
+        assert_eq!(
+            trust.verified(ASTATION_ID).unwrap().device_pub,
+            trust_before.verified(ASTATION_ID).unwrap().device_pub
+        );
+        assert_eq!(trust.home(), Some(ASTATION_ID));
     }
 
     #[test]

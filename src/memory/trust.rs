@@ -311,6 +311,22 @@ impl TrustStore {
         Some(revoked)
     }
 
+    /// Unlock custody's fresh device keys (plan row 12, the ruling of
+    /// 2026-12-17): the keys every other verification pinned are retired,
+    /// so those verifications, the home, the escrowed storage kid, the
+    /// unanswered escrow note and a revocation (all about the retired keys)
+    /// are forgotten. `astation_id`'s own entry stays until the new
+    /// certificate replaces it, so its epoch floor carries on. Abandoned
+    /// kids stay (a replayed abandon must still never hit a new key), and
+    /// so does custody's state (its records are per generation).
+    pub fn forget_retired_keys(&mut self, astation_id: &str) {
+        self.astations.retain(|id, _| id == astation_id);
+        self.home_astation = None;
+        self.escrowed_storage_kid = None;
+        self.escrow_unanswered = false;
+        self.revoked = None;
+    }
+
     /// The home Astation, or, for a step-1 store whose home was never set,
     /// the first verified Astation by id (used once, to migrate a plain
     /// `device_keys`). A home that is set but no longer verified gives

@@ -524,6 +524,11 @@ impl Verifier {
     /// `host_enc_key` of the revealed key right after it (`key_entry`).
     async fn certificate(&self, peer: &mut Peer, host_trust_gen: u64) -> AstationMessage {
         let reveal = peer.next("verifyReveal").await;
+        self.certificate_with(&reveal, host_trust_gen)
+    }
+
+    /// [`Verifier::certificate`] for the `verifyReveal` already read.
+    fn certificate_with(&self, reveal: &Value, host_trust_gen: u64) -> AstationMessage {
         let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
             reveal["data"]["host_channel_pub"].as_str().unwrap(),
         )
@@ -532,7 +537,7 @@ impl Verifier {
         .unwrap();
         // Astation copies the advertised generation into the add_host.
         assert_eq!(self.advertised, host_trust_gen, "the binding's generation");
-        let (enc_pub, enc_sig) = self.revealed_key(&reveal);
+        let (enc_pub, enc_sig) = self.revealed_key(reveal);
         self.revealed.set(Some(enc_pub));
         self.log
             .borrow_mut()
@@ -1892,6 +1897,96 @@ fn first_pairing(leftover: Option<&str>) {
         let refused = peer.hello().await;
         assert_eq!(refused["op"], "error", "{refused}");
         assert_eq!(refused["revision"], 9);
+        rt.shutdown().await;
+    });
+}
+
+/// Unlock custody's gate (the custody plan's row 12): `atem pair` on a
+/// profile whose earlier pairing left sealed keys (escrowed with that
+/// pairing's home, the agent locked) verifies fresh device keys, never the
+/// old ones; at the pin the old key files are retired (`.retired-<stamp>`)
+/// and the agent holds the new keys, unlocked. No `storageKeyRotate` goes:
+/// the runtime's first custody rotation seals the storage key.
+#[test]
+fn atem_pair_behind_the_custody_gate_draws_fresh_keys_and_escrows_nothing() {
+    local(async {
+        use crate::memory::fake_astation::sealed_device;
+        let dir = Rc::new(short_dir());
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let (keys, _, old) = sealed_device(&profile, "0a1b2c3d");
+        let old_sealed = std::fs::read(&keys.device_keys_sealed).unwrap();
+        let (url, mut peer) = Peer::listen().await;
+        std::fs::write(
+            profile.join("config.toml"),
+            format!(
+                "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
+            ),
+        )
+        .unwrap();
+        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        assert!(!agent.status().unwrap().unlocked, "the old keys, locked");
+        let rt = Runtime::start_full(
+            dir,
+            None,
+            agent.clone(),
+            |_| {},
+            |env| env.with_custody(true),
+        )
+        .await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        grant_a_local_pairing(&mut peer, &mut op).await;
+        let verifier = Verifier::keys(&mut peer, "acct-new").await;
+        let generation = trust_gen(&rt.profile);
+        let reveal = peer.next("verifyReveal").await;
+        assert_ne!(
+            reveal["data"]["device_sign_pub"],
+            STANDARD.encode(old.device_sign_pub()),
+            "fresh keys, not the sealed ones"
+        );
+        let certificate = verifier.certificate_with(&reveal, generation);
+        let (question, _, _) = op.ask().await;
+        op.answer(question, AnswerValue::Yes).await;
+        op.printed("Waiting for your Mac").await;
+        peer.send(&certificate);
+        op.done().await.unwrap();
+        assert!(
+            op.printed
+                .iter()
+                .any(|l| l == crate::runtime::ops::CUSTODY_FIRST_ROTATION),
+            "{:?}",
+            op.printed
+        );
+        assert!(
+            op.printed
+                .iter()
+                .any(|l| l.contains("old keys were retired") && l.contains(".retired-")),
+            "{:?}",
+            op.printed
+        );
+        peer.drain(Duration::from_millis(300)).await;
+        assert!(
+            !peer.seen.iter().any(|m| m["type"] == "storageKeyRotate"),
+            "no escrow"
+        );
+        // The old sealed file, set aside byte for byte; the agent holds the
+        // revealed keys, unlocked, with the plain file kept (custody
+        // pending until the first rotation).
+        let aside: Vec<_> = std::fs::read_dir(&keys.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("device_keys.sealed.retired-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read(keys.dir.join(&aside[0])).unwrap(), old_sealed);
+        let status = agent.status().unwrap();
+        assert!(status.unlocked && !status.escrowed, "{status:?}");
+        assert_eq!(
+            STANDARD.encode(agent.public_keys().unwrap().1),
+            reveal["data"]["device_sign_pub"].as_str().unwrap()
+        );
+        assert!(keys.device_keys.exists(), "the plain file stays");
+        assert!(verified_as(&rt.keys(), "acct-new"));
         rt.shutdown().await;
     });
 }
