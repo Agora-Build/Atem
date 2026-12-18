@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use atem_client_ffi::AtemError;
 use atem_client_ffi::station::{
+    relay_custody_put, relay_custody_put_result, relay_custody_put_result_answers,
     AckLedgerHandle, AckTransition, check_control_snapshot_consistency, relay_control_ack,
     relay_control_ack_refused, relay_control_sync, relay_control_sync_answers,
     relay_control_sync_refused, relay_control_sync_result, relay_decode_host_features,
@@ -1030,6 +1031,12 @@ fn golden_build(op: &str, f: &Value) -> Result<String, AtemError> {
         "control_sync_refused" => relay_control_sync_refused(RelayRefusalCode::Forbidden),
         "membership_fetch_refused" => relay_membership_fetch_refused(RelayRefusalCode::Forbidden),
         "control_ack_refused" => relay_control_ack_refused(RelayRefusalCode::Forbidden),
+        "custody_put" => relay_custody_put(s(&f["request_id"]), f["object"].to_string()),
+        "custody_put_result" => relay_custody_put_result(
+            s(&f["request_id"]),
+            s(&f["outcome"]),
+            f.get("stored").map(Value::to_string),
+        ),
         other => panic!("no export for {other}"),
     }
 }
@@ -1053,6 +1060,13 @@ fn golden_describe(direction: &str, wire: &str) -> Result<Value, AtemError> {
             }
             RelayToStation::ControlAck { ack } => golden_ack_json(&ack),
             RelayToStation::MembershipFetch { after } => json!({"after": after}),
+            RelayToStation::CustodyPut {
+                request_id,
+                object_json,
+            } => json!({
+                "request_id": request_id,
+                "object": serde_json::from_str::<Value>(&object_json).unwrap(),
+            }),
         },
         "to_host" => match relay_decode_to_host(wire.to_owned())? {
             RelayToHost::ControlSyncResult {
@@ -1089,6 +1103,17 @@ fn golden_describe(direction: &str, wire: &str) -> Result<Value, AtemError> {
             | RelayToHost::ControlAckRefused { code } => match code {
                 RelayRefusalCode::Forbidden => json!({"code": "forbidden"}),
             },
+            RelayToHost::CustodyPutResult {
+                request_id,
+                outcome,
+                stored_json,
+            } => {
+                let mut f = json!({"request_id": request_id, "outcome": outcome});
+                if let Some(stored) = stored_json {
+                    f["stored"] = serde_json::from_str::<Value>(&stored).unwrap();
+                }
+                f
+            }
         },
         other => panic!("no reader {other}"),
     })
@@ -1350,6 +1375,96 @@ fn matching_through_the_bindings() {
     ] {
         assert_eq!(code(relay_control_sync_answers(c, r).unwrap_err()), want);
     }
+}
+
+/// Unlock custody's frames, `r9-vectors-station-calls`'s `custody`
+/// section, through the production exports (row 5 exported them): each
+/// golden built byte for byte from its fields and read back to them, the
+/// other side's reader refusing it; exactly the bound read, its object or
+/// stored text kept whole; every invalid variant refused with its code; and
+/// each answer matched to its puts by `request_id`.
+#[test]
+fn custody_goldens_through_the_bindings() {
+    let file = &load("r9-vectors-station-calls")["custody"];
+    let calls = file["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 10);
+    for case in calls {
+        let name = s(&case["name"]);
+        let (op, direction, wire) = (s(&case["op"]), s(&case["direction"]), s(&case["wire"]));
+        let fields = &case["fields"];
+        assert_eq!(golden_build(&op, fields).unwrap(), wire, "{name}: built");
+        assert_eq!(
+            golden_describe(&direction, &wire).unwrap(),
+            *fields,
+            "{name}: decoded"
+        );
+        let other = if direction == "to_station" {
+            "to_host"
+        } else {
+            "to_station"
+        };
+        assert_eq!(
+            code(golden_describe(other, &wire).unwrap_err()),
+            "wrong_message",
+            "{name}"
+        );
+    }
+    for case in file["at_the_bound"].as_array().unwrap() {
+        let name = s(&case["name"]);
+        let wire = golden_wire(case);
+        assert_eq!(wire.len(), 262_144, "{name}");
+        let accepts = &case["accepts"];
+        match relay_decode_to_station(wire.clone()) {
+            Ok(RelayToStation::CustodyPut { object_json, .. }) => {
+                assert_eq!(object_json.len() as u64, accepts["object_bytes"].as_u64().unwrap())
+            }
+            _ => match relay_decode_to_host(wire).unwrap() {
+                RelayToHost::CustodyPutResult {
+                    outcome,
+                    stored_json,
+                    ..
+                } => {
+                    assert_eq!(outcome, s(&accepts["outcome"]), "{name}");
+                    assert_eq!(
+                        stored_json.unwrap().len() as u64,
+                        accepts["stored_bytes"].as_u64().unwrap(),
+                        "{name}"
+                    );
+                }
+                other => panic!("{name}: {other:?}"),
+            },
+        }
+    }
+    let invalid = file["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 34);
+    for case in invalid {
+        let name = s(&case["name"]);
+        let wire = golden_wire(case);
+        let error = golden_describe(&s(&case["reader"]), &wire).unwrap_err();
+        assert_eq!(code(error), s(&case["code"]), "{name}");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for case in file["matching"].as_array().unwrap() {
+        let name = s(&case["name"]);
+        let result = s(&case["result"]);
+        for (put, want) in case["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(case["verdicts"].as_array().unwrap())
+        {
+            let answers = relay_custody_put_result_answers(s(put), result.clone()).unwrap();
+            let got = if answers { "answers" } else { "request_id" };
+            assert_eq!(got, s(want), "{name}");
+            seen.insert(got);
+        }
+    }
+    assert_eq!(seen.len(), 2);
+    let put = s(&calls[0]["wire"]);
+    assert_eq!(
+        code(relay_custody_put_result_answers(put.clone(), put).unwrap_err()),
+        "wrong_message"
+    );
 }
 
 // ------------------------------------------- the replacement feed's snapshot
@@ -1637,31 +1752,79 @@ fn host_features_vectors_through_the_bindings() {
     }
 }
 
-/// Unlock custody's frames (#234) are in the shared core's readers, but the
-/// bindings export them with the rest of custody (plan row 5): until then
-/// each decoder reads them as any other relay message it doesn't take,
-/// `wrong_message`, and no binding type changes.
+/// Unlock custody's frames (#234): the bindings read `custody_put` and
+/// `custody_put_result` (they were `wrong_message` until row 5 exported
+/// them), each object kept as its exact text, and write them back as the
+/// core does; an outcome outside the put's list, or a `stored` where the
+/// outcome carries none, is refused both ways.
 #[test]
-fn custody_frames_wait_for_their_exports() {
-    let put = r#"{"object":{},"op":"custody_put","request_id":"5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d","type":"relay"}"#;
-    let result = r#"{"op":"custody_put_result","outcome":"head_unknown","request_id":"5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d","type":"relay"}"#;
+fn custody_frames_are_read_and_written() {
+    let id = "5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d";
+    let put = format!(r#"{{"object":{{ "b" : 1 ,"a":"x"}},"op":"custody_put","request_id":"{id}","type":"relay"}}"#);
+    let result = format!(r#"{{"op":"custody_put_result","outcome":"head_unknown","request_id":"{id}","type":"relay"}}"#);
     assert_eq!(
-        code(relay_decode_to_station(put.into()).unwrap_err()),
-        "wrong_message"
+        relay_decode_to_station(put.clone()).unwrap(),
+        RelayToStation::CustodyPut {
+            request_id: id.into(),
+            object_json: r#"{ "b" : 1 ,"a":"x"}"#.into(),
+        }
     );
     assert_eq!(
-        code(relay_decode_to_host(result.into()).unwrap_err()),
-        "wrong_message"
+        relay_decode_to_host(result.clone()).unwrap(),
+        RelayToHost::CustodyPutResult {
+            request_id: id.into(),
+            outcome: "head_unknown".into(),
+            stored_json: None,
+        }
     );
     let accept = RelayAccept {
         mailbox: true,
         native_mailbox: true,
     };
     assert_eq!(
-        code(relay_decode_to_host_with(result.into(), accept).unwrap_err()),
-        "wrong_message"
+        relay_decode_to_host_with(result.clone(), accept)
+            .unwrap()
+            .message,
+        relay_decode_to_host(result).unwrap()
     );
-    // The core reads both.
-    assert!(atem_client::control::ToStation::decode(put.as_bytes()).is_ok());
-    assert!(atem_client::control::ToHost::decode(result.as_bytes()).is_ok());
+    // The builders write what the readers read back.
+    let built = relay_custody_put(id.into(), r#"{"b":1,"a":"x"}"#.into()).unwrap();
+    assert_eq!(
+        relay_decode_to_station(built).unwrap(),
+        RelayToStation::CustodyPut {
+            request_id: id.into(),
+            object_json: r#"{"b":1,"a":"x"}"#.into(),
+        }
+    );
+    let stored = r#"{"body":{}}"#;
+    let built = relay_custody_put_result(id.into(), "unchanged".into(), Some(stored.into())).unwrap();
+    assert_eq!(
+        relay_decode_to_host(built).unwrap(),
+        RelayToHost::CustodyPutResult {
+            request_id: id.into(),
+            outcome: "unchanged".into(),
+            stored_json: Some(stored.into()),
+        }
+    );
+    for (outcome, stored) in [
+        ("accepted", None),
+        ("stored", None),
+        ("malformed", Some(stored)),
+        ("not_this_host", Some(stored)),
+        ("unavailable", None),
+    ] {
+        assert_eq!(
+            code(relay_custody_put_result(id.into(), outcome.into(), stored.map(Into::into)).unwrap_err()),
+            "malformed",
+            "{outcome}"
+        );
+    }
+    assert!(relay_custody_put("not-a-uuid".into(), "{}".into()).is_err());
+    assert!(relay_custody_put(id.into(), "[1]".into()).is_err());
+    // A refusal's stored copy is the slot's.
+    let refused = relay_custody_put_result(id.into(), "bad_signature".into(), Some(stored.into())).unwrap();
+    assert!(matches!(
+        relay_decode_to_host(refused).unwrap(),
+        RelayToHost::CustodyPutResult { stored_json: Some(_), .. }
+    ));
 }

@@ -4,8 +4,9 @@
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
-// (fixtures/session/identity-v1.json) and the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json) run through the Kotlin binding
+// (fixtures/session/identity-v1.json), the account Credentials vectors
+// (fixtures/credentials/credentials-v1.json) and the unlock custody vectors
+// (fixtures/custody/custody-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
@@ -45,6 +46,7 @@ fun AtemException.codeOf(): String = when (this) {
     is AtemException.Stored -> code
     is AtemException.Report -> code
     is AtemException.Credential -> code
+    is AtemException.Custody -> code
     is AtemException.BadWelcome -> "bad_welcome"
     is AtemException.Request -> "request"
     is AtemException.State -> "state"
@@ -61,6 +63,7 @@ fun AtemException.detailOf(): String? = when (this) {
     is AtemException.Stored -> detail
     is AtemException.Report -> detail
     is AtemException.Credential -> detail
+    is AtemException.Custody -> detail
     is AtemException.BadWelcome -> check
     is AtemException.Request -> detail
     is AtemException.State -> detail
@@ -3458,6 +3461,436 @@ fun main(args: Array<String>) {
         }
         eq(credTakeoverCounter(7uL), 7uL + (1uL shl 32))
         eq(credCode { credCheckCounter(7uL, 7uL) }.first, "counter_refused")
+    }
+
+    // Unlock custody (#234) over designs/protocol/fixtures/custody/
+    // custody-v1.json, r9-vectors-push-hint's unlock part and
+    // r9-vectors-station-calls' custody section: the custodians at every
+    // head, every object's read and derived values, every read in the two
+    // phases (the JDK's HPKE open between them) and through the provider,
+    // the bridges, the Station's put check and deletions, the request
+    // checks with each refusal's denial, the release logs, the grants and
+    // the host's grant checks, a custodian's grant (purpose UnlockGrant,
+    // finished after the prompt), the frames, the hints and the ops.
+    val cust = Json.parse(File(File(dir, "custody"), "custody-v1.json").readText())
+    val custKeys = cust["inputs"]["keys"]
+    val custChain = cust["chain"].arr().map { Json.write(it["entry"]) }
+    val custLogs = (1..custChain.size).associateWith {
+        MembershipLog.verify(cust["inputs"]["account_id"].s(), cust["inputs"]["genesis_hash"].s(),
+            custChain.subList(0, it), HostClock(1793264500000uL, 1000uL, "boot-1"))
+    }
+    fun custLog(head: Any?) = custLogs.getValue((head as Long).toInt())
+    val custObjects = cust["objects"].arr().associate { it["name"].s() to Json.write(it["object"]) }
+    val custDetails = cust["objects"].arr().associate { it["name"].s() to it["details"] }
+    val custJdk = JdkKeys()
+    for ((name, k) in custKeys.obj()) {
+        if (k["auth_secret"] != null) {
+            if (k["auth_alg"] == "p256") custJdk.addP256(name, unhex(k["auth_secret"].s()), unhex(k["auth_pub"].s()))
+            else custJdk.addEd25519(name, unhex(k["auth_secret"].s()), unhex(k["auth_pub"].s()))
+            custJdk.addX25519("$name/enc", unhex(k["enc_secret"].s()), unhex(k["enc_pub"].s()))
+        }
+    }
+    custJdk.addX25519("E", unhex(custKeys["E"]["secret"].s()), unhex(custKeys["E"]["pub"].s()))
+    fun custodyCode(f: () -> Unit): Triple<String, String, UnlockDenied?> {
+        try {
+            f()
+        } catch (e: AtemException.Custody) {
+            return Triple(e.code, e.detail, e.denied)
+        }
+        throw AssertionError("expected a custody refusal")
+    }
+    fun custFloor(v: Any?): CustodyFloor? = if (v == null) null else
+        CustodyFloor(v["host_trust_gen"].l().toULong(), v["epoch"].l().toULong(), v["body_hash"].s())
+    fun floorJson(f: CustodyFloor) = mapOf("host_trust_gen" to f.hostTrustGen.toLong(), "epoch" to f.epoch.toLong(), "body_hash" to f.bodyHash)
+    fun custRequest(name: String) = cust["requests"].arr().first { it["name"] == name }
+    fun custGrant(name: String) = cust["grants"].arr().first { it["name"] == name }
+    fun grantWire(v: Any?) = unlockGrantFromJson(Json.write(v))
+    val checkNow = 1793264160000uL
+    check("custody: the custodians and standings at every head") {
+        for ((head, log) in custLogs) {
+            eq(log.head().hash, cust["heads"][head.toString()]["hash"], "head $head")
+            val want = cust["custodians"].obj()[head.toString()] ?: continue
+            eq(custodyCustodians(log).map { it.deviceId }, want, "custodians at $head")
+        }
+        eq(custodyStanding(custLogs.getValue(13), "dev-desk"), CustodyStanding.NOT_P256)
+        eq(custodyStanding(custLogs.getValue(13), "dev-newmac"), CustodyStanding.CUSTODIAN)
+        eq(custodyReadLabel(), "astation-custody-read-v1")
+    }
+    check("custody: every object reads with its derived values") {
+        var read = 0
+        for ((name, d) in custDetails) {
+            if (d.obj().isEmpty() || name == "plaintext-31") {
+                eq(custodyCode { custodyParse(custObjects.getValue(name)) }.first, "malformed", name)
+                continue
+            }
+            read++
+            val info = custodyParse(custObjects.getValue(name))
+            eq(info.jcs, d["jcs"], "$name: jcs")
+            eq(hex(signedObjectInfo(custObjects.getValue(name)).signingInput) == d["signing_input"],
+                name != "edited-after-signing" && name != "push-hint-label", "$name: signing input")
+            val sealInfo = hex(custodySealInfo(info.body.rotation, info.body.custodian))
+            eq(sealInfo == d["info"], name != "other-info" && name != "edited-after-signing", "$name: info")
+            eq(custodyKeyCheck(info.body.rotation, unhex(d["storage_key"].s())) == info.body.keyCheck,
+                name != "key-check-other" && name != "edited-after-signing", "$name: key_check")
+            eq(custodySealedHash(info.enc, info.ct) == info.body.sealedHash, name != "sealed-hash-other", "$name: sealed_hash")
+            eq(custodySlotOf(custObjects.getValue(name)), CustodySlot(info.body.rotation.hostId, info.body.custodian.deviceId))
+        }
+        eq(read, 32)
+    }
+    check("custody: every read in two phases and through the provider") {
+        var accepted = 0
+        for (c in cust["reads"].arr()) {
+            val name = c["name"].s()
+            val reader = c["reader"].s()
+            val log = custLog(c["head"])
+            val floor = custFloor(c["floor"])
+            val now = custodianNow(c["custodian_now"].l().toULong(), 0uL)
+            val obj = custObjects.getValue(c["object"].s())
+            val expect = c["expect"]
+            val phased = try {
+                val checked = custodyCheckCopy(log, obj, reader, floor, now)
+                val opened = try {
+                    custJdk.hpkeOpen("$reader/enc", checked.enc(), checked.ct(), checked.info(), ByteArray(0))
+                } catch (e: ProviderException.OpenFailed) {
+                    null
+                }
+                Result.success(checked.finishOpen(opened))
+            } catch (e: AtemException.Custody) {
+                Result.failure<CustodyOpened>(e)
+            }
+            val through = try {
+                Result.success(custodyReadCopy(custJdk, log, obj, reader, floor, now, "$reader/enc"))
+            } catch (e: AtemException.Custody) {
+                Result.failure<CustodyOpened>(e)
+            }
+            for (got in listOf(phased, through)) {
+                val opened = got.getOrNull()
+                if (opened != null) {
+                    eq(expect["outcome"], "accepted", name)
+                    eq(hex(opened.storageKey), expect["storage_key"], name)
+                    eq(floorJson(opened.floor), expect["floor_after"], name)
+                } else {
+                    eq((got.exceptionOrNull() as AtemException.Custody).code, expect["outcome"], name)
+                }
+            }
+            if (phased.isSuccess) accepted++
+        }
+        eq(accepted, 10)
+        val first = cust["reads"][0]
+        eq(custodyCode { custodyReadCopy(custJdk, custLog(first["head"]), custObjects.getValue(first["object"].s()), "dev-mac", null,
+            first["custodian_now"].l().toULong(), "no such key") }.first, "unavailable")
+    }
+    check("custody: every bridge") {
+        val now = cust["reads"][0]["custodian_now"].l().toULong()
+        for (c in cust["bridges"].arr()) {
+            val expect = c["expect"]
+            try {
+                val floor = custodyCheckBridge(custLog(c["head"]), custObjects.getValue(c["object"].s()), c["handing"].s(),
+                    c["receiver"].s(), null, now, unhex(c["storage_key"].s()))
+                eq(expect["outcome"], "accepted", c["name"].s())
+                eq(floorJson(floor), expect["floor_after"], c["name"].s())
+            } catch (e: AtemException.Custody) {
+                eq(e.code, expect["outcome"], c["name"].s())
+            }
+        }
+    }
+    check("custody: every Station sequence, and what the Station keeps") {
+        var puts = 0
+        val outcomes = HashSet<String>()
+        for (seq in cust["station"].arr()) {
+            // The Station's slots hold bytes, as the core takes them.
+            val slots = LinkedHashMap<CustodySlot, ByteArray>()
+            for (step in seq["steps"].arr()) {
+                val log = custLog(step["head"])
+                slots.entries.removeIf { !custodyStationKeeps(it.key, it.value, log) }
+                val obj = custObjects.getValue(step["put"].s())
+                val answer = custodyPutCheck(obj, step["link_host"].s(), log, custodySlotOf(obj)?.let { slots[it] })
+                if (answer.outcome == "stored") slots[answer.slot!!] = obj.toByteArray(Charsets.UTF_8)
+                val expect = step["expect"]
+                val stored = answer.stored?.toString(Charsets.UTF_8)
+                eq(answer.outcome, expect["outcome"], "${seq["name"]} $puts")
+                eq(stored, expect["stored"]?.let { custObjects.getValue(it.s()) }, "${seq["name"]} $puts")
+                val frame = relayCustodyPutAnswer("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer)
+                eq(frame, relayCustodyPutResult("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer.outcome, stored))
+                eq(relayDecodeToHost(frame), RelayToHost.CustodyPutResult("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d", answer.outcome, stored))
+                outcomes.add(answer.outcome)
+                puts++
+            }
+        }
+        eq(puts, 38)
+        eq(outcomes.size, 15)
+        for (c in cust["station_keeps"].arr()) {
+            val obj = custObjects.getValue(c["copy"].s())
+            val slot = custodySlotOf(obj)!!
+            for ((head, kept) in c["kept_at"].obj()) {
+                eq(custodyStationKeeps(slot, obj.toByteArray(Charsets.UTF_8), custLogs.getValue(head.toInt())), kept, "${c["copy"]} at $head")
+            }
+        }
+        // A slot whose bytes aren't UTF-8 counts as empty: the put replaces it.
+        val garbage = byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0x7b, 0x80.toByte())
+        val replaced = custodyPutCheck(custObjects.getValue("e1-dev-mac"), "host-a", custLogs.getValue(6), garbage)
+        eq(replaced.outcome, "stored")
+        eq(replaced.slotUnreadable, true)
+    }
+    check("custody: the custody file's unlock hints") {
+        val at7 = custLogs.getValue(7)
+        val book = PushHintBook()
+        val opens = ArrayList<String>()
+        for (c in cust["unlock_hints"].arr()) {
+            val json = Json.write(c["object"])
+            val created = c["object"]["body"]["created_at"].l().toULong()
+            verifyUnlockHint(json, at7, created, PushVerifier.RELAY)
+            val hint = verifyUnlockHint(json, at7, created, PushVerifier.CLIENT)
+            hint.checkSealed()
+            eq(hex(signedObjectInfo(json).signingInput), c["details"]["signing_input"])
+            eq(hint.unlock().unlockId, c["object"]["body"]["unlock_id"])
+            eq(book.offerUnlock(hint), HintOffer.ACCEPTED)
+            when (val state = hint.state()) {
+                is UnlockHintStateInfo.Open -> {
+                    val plain = hint.open(custJdk, "${state.deviceId}/enc", state.deviceId)
+                    eq("{\"request_hash\":\"${plain.requestHash}\"}", c["details"]["plain_jcs"])
+                    opens.add(state.deviceId)
+                }
+                is UnlockHintStateInfo.Resolved -> {
+                    eq(state.reason, UnlockReason.GRANTED)
+                    eq(book.isUnlockResolved(hint.unlock()), true)
+                }
+            }
+        }
+        eq(opens, custodyCustodians(at7).map { it.deviceId })
+    }
+    check("custody: the requests and every request check (its denial)") {
+        for (r in cust["requests"].arr()) {
+            val statement = unhex(r["statement"].s())
+            eq(unlockRequestHash(statement), r["request_hash"])
+            eq(unlockRequestParse(statement).ticket, "")
+        }
+        for (c in cust["request_checks"].arr()) {
+            val name = c["name"].s()
+            val r = custRequest(c["request"].s())
+            val mode = when (c["mode"].s()) { "prompt" -> UnlockMode.PROMPT; "stale" -> UnlockMode.STALE; else -> UnlockMode.AUTO }
+            val now = custodianNow(c["custodian_wall"].l().toULong(), c["custodian_high_water"].l().toULong())
+            val expect = c["expect"]
+            try {
+                val checked = unlockCheckRequest(custLog(c["head"]), c["custodian"].s(), custObjects.getValue(c["held"].s()),
+                    unhex(r["statement"].s()), unhex(r["signature"].s()), now, mode)
+                val verdict = checked.verdict()
+                eq(when (verdict) {
+                    is UnlockVerdict.Prompt -> "prompt"
+                    is UnlockVerdict.StaleKeyPrompt -> "stale_key_prompt"
+                    is UnlockVerdict.AutoRelease -> "auto_release"
+                }, expect["outcome"], name)
+                eq(checked.confirmations().map { if (it == UnlockConfirmation.FRESH) "fresh" else "stale_key" }, expect["confirmations"], name)
+                if (verdict is UnlockVerdict.StaleKeyPrompt) {
+                    eq(verdict.staleKey.days.toLong(), expect["days"], name)
+                    eq(verdict.staleKey.host, expect["host"], name)
+                    eq(verdict.staleKey.date, expect["date"], name)
+                    eq(verdict.staleKey.text, expect["text"], name)
+                }
+            } catch (e: AtemException.Custody) {
+                eq(e.code, expect["outcome"], name)
+                val denied = e.denied ?: throw AssertionError("$name: a denial")
+                eq(denied.reason, e.detail, name)
+                val held = expect["held"]
+                eq(denied.held, held?.let { UnlockHeldKid(it["storage_kid"].s(), it["epoch"].l().toULong()) }, name)
+                unlockAnswerMessage("aaaaaaaa-0000-4000-8000-0000000000d3", "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+                    UnlockAnswerBody.Denied(denied))
+            }
+        }
+    }
+    check("custody: the release logs") {
+        for (c in cust["release_logs"].arr()) {
+            val log = c["log"].arr().map {
+                UnlockReleased(it["host_trust_gen"].l().toULong(), it["epoch"].l().toULong(), it["storage_kid"].s(),
+                    it["created_at"].l().toULong(), it["released_at"].l().toULong())
+            }
+            val alarm = unlockReleaseAlarm(log, custObjects.getValue(c["read"].s()))
+            val expect = c["expect"]
+            eq(alarm != null, expect["alarm"], c["name"].s())
+            if (alarm != null) {
+                eq(alarm.released, expect["released"], c["name"].s())
+                eq(alarm.text, expect["text"], c["name"].s())
+            }
+        }
+    }
+    check("custody: every grant's wire and statement, and every grant check") {
+        for (g in cust["grants"].arr()) {
+            val name = g["name"].s()
+            val d = g["details"]
+            val wire = grantWire(g["wire"])
+            eq(hex(wire.statement), d["statement"], name)
+            eq(hex(wire.encappedKey), d["encapped_key"], name)
+            eq(Json.parse(unlockGrantToJson(wire)), g["wire"], name)
+            try {
+                eq(unlockGrantParse(wire.statement).sealedHash == d["sealed_hash"], name != "other-sealed-hash", name)
+            } catch (e: AtemException.Custody) {
+                eq(name == "v1" || name == "extra-field", true, name)
+                eq(e.code, "malformed", name)
+            }
+        }
+        for (c in cust["grant_checks"].arr()) {
+            val name = c["name"].s()
+            val expect = c["expect"]
+            try {
+                val checked = unlockCheckGrant(custLog(c["host_head"]), grantWire(custGrant(c["grant"].s())["wire"]),
+                    unhex(custRequest(c["request"].s())["statement"].s()), "acct-test-1", "host-a")
+                val opened = custJdk.hpkeOpen("E", checked.encappedKey(), checked.ciphertext(), checked.info(), ByteArray(0))
+                eq(hex(checked.finishOpen(opened)), expect["storage_key"], name)
+                eq(expect["outcome"], "accepted", name)
+            } catch (e: AtemException.Custody) {
+                eq(e.code, expect["outcome"], name)
+            }
+        }
+    }
+    check("custody: a custodian's grant (purpose UnlockGrant, finished after the prompt)") {
+        val r = custRequest("for-epoch-2")
+        val statement = unhex(r["statement"].s())
+        val at7 = custLogs.getValue(7)
+        val clock = object : CustodianClock {
+            override fun nowMs(): ULong = checkNow
+        }
+        for (custodian in listOf("dev-mac", "dev-phone")) {
+            val checked = unlockCheckRequest(at7, custodian, custObjects.getValue("e2-$custodian"), statement,
+                unhex(r["signature"].s()), checkNow, UnlockMode.PROMPT)
+            val request = UnlockGrantRequest(at7, checked, ByteArray(32) { 0xf2.toByte() }, checkNow, custodian)
+            val sr = request.signRequest()
+            eq(sr.purpose, SigningPurpose.UNLOCK_GRANT, "purpose")
+            eq(sr.freshConfirmation, true, "a fresh confirmation")
+            eq(sr.label, "atem-unlock-grant-v2")
+            eq(hex(sr.input), hex(request.statementBytes()))
+            eq(Json.parse(sr.bodyJson!!)["confirmations"], listOf("fresh"))
+            eq(request.confirmations(), listOf(UnlockConfirmation.FRESH))
+            eq(custodyCode { request.finish(custJdk.sign(sr), listOf(), at7, checkNow) }.first, "confirmations")
+            val (code, _, denied) = custodyCode { request.finish(custJdk.sign(sr), listOf(UnlockConfirmation.FRESH), at7, checkNow + 310000uL) }
+            eq(code, "time")
+            eq(denied?.code, UnlockDeniedCode.TIME)
+            val wire = signUnlockGrant(custJdk, request, listOf(UnlockConfirmation.FRESH), at7, clock)
+            val accepted = unlockCheckGrant(at7, wire, statement, "acct-test-1", "host-a")
+            eq(accepted.signer(), custodian)
+            val opened = custJdk.hpkeOpen("E", accepted.encappedKey(), accepted.ciphertext(), accepted.info(), ByteArray(0))
+            eq(hex(accepted.finishOpen(opened)), "f2".repeat(32))
+            // Built from the vector's ikm_e and finished with its signature.
+            val g = custGrant("by-$custodian")
+            val again = UnlockGrantRequest.withIkm(at7, checked, ByteArray(32) { 0xf2.toByte() }, checkNow, custodian,
+                unhex(g["details"]["ikm_e"].s()))
+            eq(Json.parse(unlockGrantToJson(again.finish(unhex(g["details"]["signature"].s()), listOf(UnlockConfirmation.FRESH),
+                at7, checkNow))), g["wire"])
+        }
+        eq(custJdk.requests.any { it.purpose == SigningPurpose.UNLOCK_GRANT && it.bodyJson != null }, true)
+    }
+    check("custody: the custody_put frames") {
+        val frames = load("r9-vectors-station-calls")["custody"]
+        for (c in frames["calls"].arr()) {
+            val f = c["fields"]
+            val wire = c["wire"].s()
+            if (c["op"] == "custody_put") {
+                eq(relayCustodyPut(f["request_id"].s(), Json.write(f["object"])), wire, c["name"].s())
+                val read = relayDecodeToStation(wire) as RelayToStation.CustodyPut
+                eq(Json.parse(read.objectJson), f["object"], c["name"].s())
+                throwsCode("wrong_message") { relayDecodeToHost(wire) }
+            } else {
+                eq(relayCustodyPutResult(f["request_id"].s(), f["outcome"].s(), f["stored"]?.let { Json.write(it) }), wire, c["name"].s())
+                val read = relayDecodeToHost(wire) as RelayToHost.CustodyPutResult
+                eq(read.outcome, f["outcome"], c["name"].s())
+                eq(read.storedJson?.let { Json.parse(it) }, f["stored"], c["name"].s())
+                throwsCode("wrong_message") { relayDecodeToStation(wire) }
+            }
+        }
+        for (c in frames["invalid"].arr()) {
+            val wire = c["wire"]?.s() ?: (c["wire_fill"]["prefix"].s() + c["wire_fill"]["fill"].s().repeat(c["wire_fill"]["count"].l().toInt()) + c["wire_fill"]["suffix"].s())
+            throwsCode(c["code"].s()) { if (c["reader"] == "to_station") relayDecodeToStation(wire) else relayDecodeToHost(wire) }
+        }
+        for (c in frames["matching"].arr()) {
+            for ((put, want) in c["calls"].arr().zip(c["verdicts"].arr())) {
+                eq(if (relayCustodyPutResultAnswers(put.s(), c["result"].s())) "answers" else "request_id", want, c["name"].s())
+            }
+        }
+    }
+    check("unlock hints: verify, open, acks, refusals, sequences and the other kinds") {
+        val hints = push["unlock_requested"].arr()
+        val details = push["unlock_requested_details"].arr()
+        val nowU = push["verifier_now"].l().toULong()
+        val unlockKeys = JdkKeys()
+        for (device in listOf("dev-mac", "dev-phone")) {
+            unlockKeys.addX25519("$device/enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+        }
+        val acks = ArrayList<String>()
+        for ((i, h) in hints.withIndex()) {
+            val hint = verifyUnlockHint(Json.write(h), logL(), nowU, PushVerifier.CLIENT)
+            verifyUnlockHint(Json.write(h), logL(), nowU, PushVerifier.RELAY)
+            hint.checkSealed()
+            eq(Json.parse(hint.ackJson()), push["unlock_requested_acks"][i])
+            acks.add(hint.ackJson())
+            val state = hint.state()
+            if (state is UnlockHintStateInfo.Open) {
+                val plain = hint.open(unlockKeys, "${state.deviceId}/enc", state.deviceId)
+                eq("{\"request_hash\":\"${plain.requestHash}\"}", details[i]["plain_jcs"])
+                val other = if (state.deviceId == "dev-mac") "dev-phone" else "dev-mac"
+                throwsCode("malformed") { hint.open(unlockKeys, "$other/enc", other) }
+            }
+        }
+        eq(parsePushAck(pushAckMessage(acks)), acks)
+        for (c in push["unlock_requested_invalid_acks"].arr()) throwsCode("malformed") { pushAckMessage(listOf(Json.write(c["ack"]))) }
+        for (c in push["unlock_requested_invalid"].arr()) {
+            for (field in listOf("client", "relay")) {
+                val v = if (field == "client") PushVerifier.CLIENT else PushVerifier.RELAY
+                val at = c["now"].l().toULong()
+                val book = PushHintBook()
+                for (i in c["book"].arr()) book.offerUnlock(verifyUnlockHint(Json.write(hints[(i as Long).toInt()]), logL(), at, v))
+                val got = try {
+                    book.offerUnlock(verifyUnlockHint(Json.write(c["hint"]), logL(), at, v))
+                    "accepted"
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
+                eq(got, c[field], "${c["name"]} ($field)")
+            }
+        }
+        for (seq in push["unlock_requested_sequences"].arr()) {
+            val book = PushHintBook()
+            val verdicts = seq["hints"].arr().map {
+                when (book.offerUnlock(verifyUnlockHint(Json.write(hints[(it as Long).toInt()]), logL(), nowU, PushVerifier.RELAY))) {
+                    HintOffer.ACCEPTED -> "accepted"
+                    HintOffer.IDEMPOTENT -> "idempotent"
+                    HintOffer.IGNORED_AFTER_RESOLVED -> "ignored_after_resolved"
+                }
+            }
+            eq(verdicts, seq["verdicts"], seq["name"].s())
+        }
+        for (c in push["unlock_cross_kind"].arr()) {
+            val source = push[c["from"].s()]
+            val hint = if (c["index"] != null) source[(c["index"] as Long).toInt()] else source
+            throwsCode(c["code"].s()) {
+                if (c["verifier"] == "unlock") verifyUnlockHint(Json.write(hint), logL(), nowU, PushVerifier.CLIENT)
+                else verifyPushHint(Json.write(hint), logL(), nowU, PushVerifier.CLIENT)
+            }
+        }
+    }
+    check("unlock ops: every message read or refused, and the resend digests") {
+        for (c in push["unlock_ops"].arr()) {
+            val message = Json.write(c["message"])
+            val ok = try {
+                when (c["op"].s()) {
+                    "unlock_get" -> unlockGetRead(message)
+                    "unlock_answer" -> unlockAnswerRead(message)
+                    "unlock_pending" -> unlockPendingRead(message)
+                    else -> unlockResultRead(message)
+                }
+                true
+            } catch (e: AtemException) {
+                eq(e.codeOf(), "malformed", c["name"].s())
+                false
+            }
+            eq(ok, c["valid"], c["name"].s())
+        }
+        for (c in push["unlock_same_answers"].arr()) {
+            val a = unlockAnswerRead(Json.write(c["a"]))
+            val b = unlockAnswerRead(c["b_raw"]?.s() ?: Json.write(c["b"]))
+            eq(a.digest, c["a_digest_hex"], c["name"].s())
+            eq(a.digest == b.digest, c["same"], c["name"].s())
+        }
+        eq(unlockAllowed(listOf("host.unlock")), true)
+        eq(unlockAllowed(listOf()), false)
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

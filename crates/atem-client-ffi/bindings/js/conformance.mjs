@@ -4,8 +4,9 @@
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
-// (fixtures/session/identity-v1.json) and the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json) run through the WASM binding
+// (fixtures/session/identity-v1.json), the account Credentials vectors
+// (fixtures/credentials/credentials-v1.json) and the unlock custody vectors
+// (fixtures/custody/custody-v1.json) run through the WASM binding
 // under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
@@ -2981,6 +2982,384 @@ check("credentials: a manager's request and signer (a fresh confirmation)", () =
   }
   eq(String(m.credTakeoverCounter(7n)), String(7n + (1n << 32n)));
   eq(credRefusal(() => m.credCheckCounter(7n, 7n))[0], "counter_refused");
+});
+
+// ------------------------------------------------------- unlock custody
+// Unlock custody (#234) over designs/protocol/fixtures/custody/
+// custody-v1.json, r9-vectors-push-hint's unlock part and
+// r9-vectors-station-calls' custody section: the same checks as Kotlin and
+// Swift. The software store opens (JS has no HPKE of its own: the two
+// phases take the vector's key where a read accepts).
+const cust = JSON.parse(readFileSync(join(fixturesDir, "custody", "custody-v1.json"), "utf8"));
+const custKeys = cust.inputs.keys;
+const custChain = cust.chain.map((c) => str(c.entry));
+const custLogs = {};
+for (let h = 1; h <= custChain.length; h++) {
+  custLogs[h] = m.MembershipLog.verify(cust.inputs.account_id, cust.inputs.genesis_hash, custChain.slice(0, h),
+    { wallMs: 1793264500000, monoMs: 1000, bootId: "boot-1" });
+}
+const custObjects = Object.fromEntries(cust.objects.map((o) => [o.name, str(o.object)]));
+const custDetails = Object.fromEntries(cust.objects.map((o) => [o.name, o.details]));
+const custStore = new m.SoftwareKeyStore();
+for (const [name, k] of Object.entries(custKeys)) {
+  if (k.auth_secret) {
+    if (k.auth_alg === "p256") custStore.insertP256(name, unhex(k.auth_secret));
+    else custStore.insertEd25519(name, unhex(k.auth_secret));
+    custStore.insertX25519(`${name}/enc`, unhex(k.enc_secret));
+  }
+}
+function custody(f) {
+  try {
+    f();
+  } catch (e) {
+    if (e.kind === "custody") return e;
+    throw new Error(`not a custody refusal: ${e.kind}/${e.code}/${e.detail}`);
+  }
+  throw new Error("expected a custody refusal");
+}
+const custFloor = (f) => (f == null ? undefined : { hostTrustGen: f.host_trust_gen, epoch: f.epoch, bodyHash: f.body_hash });
+const floorJson = (f) => ({ host_trust_gen: f.hostTrustGen, epoch: f.epoch, body_hash: f.bodyHash });
+const custRequest = (name) => cust.requests.find((r) => r.name === name);
+const custGrant = (name) => cust.grants.find((g) => g.name === name);
+const CHECK_NOW = 1793264160000;
+check("custody: the custodians and standings at every head", () => {
+  for (const [head, log] of Object.entries(custLogs)) {
+    eq(log.head().hash, cust.heads[head].hash, `head ${head}`);
+    if (!cust.custodians[head]) continue;
+    eq(m.custodyCustodians(log).map((c) => c.deviceId), cust.custodians[head], `custodians at ${head}`);
+  }
+  eq(m.custodyStanding(custLogs[13], "dev-desk"), "not_p256");
+  eq(m.custodyStanding(custLogs[13], "dev-newmac"), "custodian");
+  eq(m.custodyReadLabel(), "astation-custody-read-v1");
+});
+check("custody: every object reads with its derived values", () => {
+  let read = 0;
+  for (const [name, d] of Object.entries(custDetails)) {
+    if (Object.keys(d).length === 0 || name === "plaintext-31") {
+      eq(custody(() => m.custodyParse(custObjects[name])).code, "malformed", name);
+      continue;
+    }
+    read++;
+    const info = m.custodyParse(custObjects[name]);
+    eq(info.jcs, d.jcs, `${name}: jcs`);
+    eq(hex(m.signedObjectInfo(custObjects[name]).signingInput) === d.signing_input,
+      name !== "edited-after-signing" && name !== "push-hint-label", `${name}: signing input`);
+    const { rotation, custodian } = info.body;
+    eq(hex(m.custodySealInfo(rotation, custodian)) === d.info, name !== "other-info" && name !== "edited-after-signing", `${name}: info`);
+    eq(m.custodyKeyCheck(rotation, unhex(d.storage_key)) === info.body.keyCheck,
+      name !== "key-check-other" && name !== "edited-after-signing", `${name}: key_check`);
+    eq(m.custodySealedHash(info.enc, info.ct) === info.body.sealedHash, name !== "sealed-hash-other", `${name}: sealed_hash`);
+    eq(m.custodySlotOf(custObjects[name]), { hostId: rotation.hostId, deviceId: custodian.deviceId });
+  }
+  eq(read, 32);
+});
+check("custody: every read in two phases and through the provider", () => {
+  let accepted = 0;
+  for (const c of cust.reads) {
+    const log = custLogs[c.head];
+    const now = m.custodianNow(c.custodian_now, 0);
+    const object = custObjects[c.object];
+    const outcome = (f) => {
+      try {
+        const opened = f();
+        eq(hex(opened.storageKey), c.expect.storage_key, c.name);
+        eq(floorJson(opened.floor), c.expect.floor_after, c.name);
+        return "accepted";
+      } catch (e) {
+        if (e.kind !== "custody") throw e;
+        return e.code;
+      }
+    };
+    const through = outcome(() => m.custodyReadCopy(custStore, log, object, c.reader, custFloor(c.floor), now, `${c.reader}/enc`));
+    eq(through, c.expect.outcome, c.name);
+    // The two phases: the checks, then what the open gave.
+    const phased = outcome(() => {
+      const checked = m.custodyCheckCopy(log, object, c.reader, custFloor(c.floor), now);
+      return checked.finishOpen(through === "accepted" ? unhex(c.expect.storage_key) : undefined);
+    });
+    eq(phased === c.expect.outcome || (phased === "open_failed" && c.expect.outcome === "key_check_mismatch"), true, `${c.name}: ${phased}`);
+    if (through === "accepted") accepted++;
+  }
+  eq(accepted, 10);
+  const first = cust.reads[0];
+  eq(custody(() => m.custodyReadCopy(custStore, custLogs[first.head], custObjects[first.object], "dev-mac", undefined,
+    first.custodian_now, "no such key")).code, "unavailable");
+});
+check("custody: every bridge", () => {
+  const now = cust.reads[0].custodian_now;
+  for (const c of cust.bridges) {
+    try {
+      const floor = m.custodyCheckBridge(custLogs[c.head], custObjects[c.object], c.handing, c.receiver, undefined, now, unhex(c.storage_key));
+      eq(c.expect.outcome, "accepted", c.name);
+      eq(floorJson(floor), c.expect.floor_after, c.name);
+    } catch (e) {
+      if (e.kind !== "custody") throw e;
+      eq(e.code, c.expect.outcome, c.name);
+    }
+  }
+});
+check("custody: every Station sequence, and what the Station keeps", () => {
+  let puts = 0;
+  const outcomes = new Set();
+  const text = (b) => (b == null ? null : Buffer.from(b).toString("utf8"));
+  for (const seq of cust.station) {
+    // The Station's slots hold bytes, as the core takes them.
+    const slots = new Map();
+    for (const step of seq.steps) {
+      const log = custLogs[step.head];
+      for (const [key, copy] of [...slots]) {
+        const [hostId, deviceId] = JSON.parse(key);
+        if (!m.custodyStationKeeps({ hostId, deviceId }, copy, log)) slots.delete(key);
+      }
+      const object = custObjects[step.put];
+      const slot = m.custodySlotOf(object);
+      const held = slot ? slots.get(str([slot.hostId, slot.deviceId])) : undefined;
+      const answer = m.custodyPutCheck(object, step.link_host, log, held);
+      if (answer.outcome === "stored") slots.set(str([answer.slot.hostId, answer.slot.deviceId]), utf8(object));
+      eq(answer.outcome, step.expect.outcome, `${seq.name} ${puts}`);
+      const stored = text(answer.stored);
+      eq(stored, step.expect.stored === null ? null : custObjects[step.expect.stored], `${seq.name} ${puts}`);
+      const id = "5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d";
+      const frame = m.relayCustodyPutAnswer(id, answer);
+      eq(frame, m.relayCustodyPutResult(id, answer.outcome, stored ?? undefined));
+      const read = m.relayDecodeToHost(frame);
+      eq(read.type, "custody_put_result");
+      eq(read.outcome, answer.outcome);
+      eq(read.storedJson ?? null, stored);
+      outcomes.add(answer.outcome);
+      puts++;
+    }
+  }
+  eq(puts, 38);
+  eq(outcomes.size, 15);
+  for (const c of cust.station_keeps) {
+    const slot = m.custodySlotOf(custObjects[c.copy]);
+    for (const [head, kept] of Object.entries(c.kept_at)) {
+      eq(m.custodyStationKeeps(slot, utf8(custObjects[c.copy]), custLogs[head]), kept, `${c.copy} at ${head}`);
+    }
+  }
+  // A slot whose bytes aren't UTF-8 counts as empty: the put replaces it.
+  const replaced = m.custodyPutCheck(custObjects["e1-dev-mac"], "host-a", custLogs[6], new Uint8Array([0xff, 0xfe, 0x7b, 0x80]));
+  eq([replaced.outcome, replaced.slotUnreadable], ["stored", true]);
+});
+check("custody: the custody file's unlock hints", () => {
+  const at7 = custLogs[7];
+  const book = new m.PushHintBook();
+  const opens = [];
+  for (const c of cust.unlock_hints) {
+    const json = str(c.object);
+    const created = c.object.body.created_at;
+    m.verifyUnlockHint(json, at7, created, "relay");
+    const hint = m.verifyUnlockHint(json, at7, created, "client");
+    hint.checkSealed();
+    eq(hex(m.signedObjectInfo(json).signingInput), c.details.signing_input);
+    eq(hint.unlock().unlockId, c.object.body.unlock_id);
+    eq(book.offerUnlock(hint), "accepted");
+    const state = hint.state();
+    if (state.type === "open") {
+      const plain = hint.open(custStore, `${state.deviceId}/enc`, state.deviceId);
+      eq(`{"request_hash":"${plain.requestHash}"}`, c.details.plain_jcs);
+      opens.push(state.deviceId);
+    } else {
+      eq(state.reason, "granted");
+      eq(book.isUnlockResolved(hint.unlock()), true);
+    }
+  }
+  eq(opens, m.custodyCustodians(at7).map((c) => c.deviceId));
+});
+check("custody: the requests and every request check (its denial)", () => {
+  for (const r of cust.requests) {
+    eq(m.unlockRequestHash(unhex(r.statement)), r.request_hash);
+    const info = m.unlockRequestParse(unhex(r.statement));
+    eq(info.ticket, "");
+    eq(typeof info.time, "bigint");
+  }
+  for (const c of cust.request_checks) {
+    const r = custRequest(c.request);
+    const now = m.custodianNow(c.custodian_wall, c.custodian_high_water);
+    try {
+      const checked = m.unlockCheckRequest(custLogs[c.head], c.custodian, custObjects[c.held], unhex(r.statement), unhex(r.signature), now, c.mode);
+      const verdict = checked.verdict();
+      eq(verdict.type, c.expect.outcome, c.name);
+      eq(checked.confirmations(), c.expect.confirmations, c.name);
+      if (verdict.type === "stale_key_prompt") {
+        eq(verdict.staleKey.days, c.expect.days, c.name);
+        eq(verdict.staleKey.host, c.expect.host, c.name);
+        eq(verdict.staleKey.date, c.expect.date, c.name);
+        eq(verdict.staleKey.text, c.expect.text, c.name);
+      }
+    } catch (e) {
+      if (e.kind !== "custody") throw e;
+      eq(e.code, c.expect.outcome, c.name);
+      eq(e.denied.code, c.expect.outcome, c.name);
+      eq(e.denied.reason, e.detail, c.name);
+      eq(e.denied.held ?? null, c.expect.held ? { storageKid: c.expect.held.storage_kid, epoch: c.expect.held.epoch } : null, c.name);
+      const held = e.denied.held ?? undefined;
+      const denied = { code: e.denied.code, reason: e.denied.reason, ...(held ? { held } : {}) };
+      m.unlockAnswerMessage("aaaaaaaa-0000-4000-8000-0000000000d3", "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b", { type: "denied", denied });
+    }
+  }
+});
+check("custody: the release logs", () => {
+  for (const c of cust.release_logs) {
+    const log = c.log.map((r) => ({ hostTrustGen: r.host_trust_gen, epoch: r.epoch, storageKid: r.storage_kid,
+      createdAt: r.created_at, releasedAt: r.released_at }));
+    const alarm = m.unlockReleaseAlarm(log, custObjects[c.read]);
+    eq(alarm != null, c.expect.alarm, c.name);
+    if (alarm != null) {
+      eq(alarm.released, c.expect.released, c.name);
+      eq(alarm.text, c.expect.text, c.name);
+    }
+  }
+});
+check("custody: every grant's wire and statement, and every grant check", () => {
+  for (const g of cust.grants) {
+    const wire = m.unlockGrantFromJson(str(g.wire));
+    eq(hex(wire.statement), g.details.statement, g.name);
+    eq(m.unlockGrantToJson(wire), m.canonicalJson(str(g.wire)), g.name);
+    try {
+      eq(m.unlockGrantParse(wire.statement).sealedHash === g.details.sealed_hash, g.name !== "other-sealed-hash", g.name);
+    } catch (e) {
+      eq(e.kind === "custody" && e.code === "malformed" && (g.name === "v1" || g.name === "extra-field"), true, g.name);
+    }
+  }
+  for (const c of cust.grant_checks) {
+    try {
+      const checked = m.unlockCheckGrant(custLogs[c.host_head], m.unlockGrantFromJson(str(custGrant(c.grant).wire)),
+        unhex(custRequest(c.request).statement), "acct-test-1", "host-a");
+      // What the open with E gave: the vector's key (JS has no HPKE).
+      eq(hex(checked.finishOpen(unhex(c.expect.storage_key))), c.expect.storage_key, c.name);
+      eq(c.expect.outcome, "accepted", c.name);
+    } catch (e) {
+      if (e.kind !== "custody") throw e;
+      eq(e.code, c.expect.outcome, c.name);
+    }
+  }
+});
+check("custody: a custodian's grant (purpose UnlockGrant, finished after the prompt)", () => {
+  const r = custRequest("for-epoch-2");
+  const at7 = custLogs[7];
+  for (const custodian of ["dev-mac", "dev-phone"]) {
+    const checked = m.unlockCheckRequest(at7, custodian, custObjects[`e2-${custodian}`], unhex(r.statement), unhex(r.signature), CHECK_NOW, "prompt");
+    const key = new Uint8Array(32).fill(0xf2);
+    const request = new m.UnlockGrantRequest(at7, checked, key, CHECK_NOW, custodian);
+    const sr = request.signRequest();
+    eq(sr.purpose, "unlock_grant", "purpose");
+    eq(sr.freshConfirmation, true, "a fresh confirmation");
+    eq(sr.label, "atem-unlock-grant-v2");
+    eq(hex(sr.input), hex(request.statementBytes()));
+    eq(JSON.parse(sr.bodyJson).confirmations, ["fresh"]);
+    eq(request.confirmations(), ["fresh"]);
+    eq(custody(() => m.signUnlockGrant(custStore, request, [], at7, CHECK_NOW)).code, "confirmations");
+    const late = custody(() => m.signUnlockGrant(custStore, request, ["fresh"], at7, CHECK_NOW + 310000));
+    eq(late.code, "time");
+    eq(late.denied.code, "time");
+    const wire = m.signUnlockGrant(custStore, request, ["fresh"], at7, CHECK_NOW);
+    eq(m.unlockCheckGrant(at7, wire, unhex(r.statement), "acct-test-1", "host-a").signer(), custodian);
+    // From the vector's ikm_e: the vector's grant (the store's P-256 is
+    // RFC 6979).
+    const g = custGrant(`by-${custodian}`);
+    const again = m.UnlockGrantRequest.withIkm(at7, checked, key, CHECK_NOW, custodian, unhex(g.details.ikm_e));
+    eq(m.unlockGrantToJson(m.signUnlockGrant(custStore, again, ["fresh"], at7, CHECK_NOW)), m.canonicalJson(str(g.wire)));
+    eq(m.unlockGrantToJson(again.finish(unhex(g.details.signature), ["fresh"], at7, CHECK_NOW)), m.canonicalJson(str(g.wire)));
+  }
+});
+check("custody: the custody_put frames", () => {
+  const frames = load("r9-vectors-station-calls").custody;
+  for (const c of frames.calls) {
+    const f = c.fields;
+    if (c.op === "custody_put") {
+      eq(m.relayCustodyPut(f.request_id, str(f.object)), c.wire, c.name);
+      const read = m.relayDecodeToStation(c.wire);
+      eq(read.type, "custody_put", c.name);
+      eq(JSON.parse(read.objectJson), f.object, c.name);
+      throwsCode(() => m.relayDecodeToHost(c.wire), "wrong_message");
+    } else {
+      eq(m.relayCustodyPutResult(f.request_id, f.outcome, f.stored === undefined ? undefined : str(f.stored)), c.wire, c.name);
+      const read = m.relayDecodeToHost(c.wire);
+      eq(read.outcome, f.outcome, c.name);
+      eq(read.storedJson == null ? null : JSON.parse(read.storedJson), f.stored ?? null, c.name);
+      throwsCode(() => m.relayDecodeToStation(c.wire), "wrong_message");
+    }
+  }
+  for (const c of frames.invalid) {
+    const wire = c.wire ?? c.wire_fill.prefix + c.wire_fill.fill.repeat(c.wire_fill.count) + c.wire_fill.suffix;
+    throwsCode(() => (c.reader === "to_station" ? m.relayDecodeToStation(wire) : m.relayDecodeToHost(wire)), c.code);
+  }
+  for (const c of frames.matching) {
+    c.calls.forEach((put, i) => {
+      eq(m.relayCustodyPutResultAnswers(put, c.result) ? "answers" : "request_id", c.verdicts[i], c.name);
+    });
+  }
+});
+check("unlock hints: verify, open, acks, refusals, sequences and the other kinds", () => {
+  const hints = push.unlock_requested;
+  const nowU = push.verifier_now;
+  const store = new m.SoftwareKeyStore();
+  for (const device of ["dev-mac", "dev-phone"]) store.insertX25519(`${device}/enc`, unhex(push.recipient_secrets[device]));
+  const acks = [];
+  hints.forEach((h, i) => {
+    const hint = m.verifyUnlockHint(str(h), logL(), nowU, "client");
+    m.verifyUnlockHint(str(h), logL(), nowU, "relay");
+    hint.checkSealed();
+    eq(JSON.parse(hint.ackJson()), push.unlock_requested_acks[i]);
+    acks.push(hint.ackJson());
+    const state = hint.state();
+    if (state.type === "open") {
+      const plain = hint.open(store, `${state.deviceId}/enc`, state.deviceId);
+      eq(`{"request_hash":"${plain.requestHash}"}`, push.unlock_requested_details[i].plain_jcs);
+      const other = state.deviceId === "dev-mac" ? "dev-phone" : "dev-mac";
+      throwsCode(() => hint.open(store, `${other}/enc`, other), "malformed");
+    }
+  });
+  eq(m.parsePushAck(m.pushAckMessage(acks)), acks);
+  for (const c of push.unlock_requested_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
+  for (const c of push.unlock_requested_invalid) {
+    for (const field of ["client", "relay"]) {
+      const book = new m.PushHintBook();
+      for (const i of c.book) book.offerUnlock(m.verifyUnlockHint(str(hints[i]), logL(), c.now, field));
+      let got;
+      try {
+        book.offerUnlock(m.verifyUnlockHint(str(c.hint), logL(), c.now, field));
+        got = "accepted";
+      } catch (e) {
+        got = e.code;
+      }
+      eq(got, c[field], `${c.name} (${field})`);
+    }
+  }
+  for (const seq of push.unlock_requested_sequences) {
+    const book = new m.PushHintBook();
+    eq(seq.hints.map((i) => book.offerUnlock(m.verifyUnlockHint(str(hints[i]), logL(), nowU, "relay"))), seq.verdicts, seq.name);
+  }
+  for (const c of push.unlock_cross_kind) {
+    const source = push[c.from];
+    const hint = c.index === undefined ? source : source[c.index];
+    throwsCode(() => (c.verifier === "unlock" ? m.verifyUnlockHint(str(hint), logL(), nowU, "client")
+      : m.verifyPushHint(str(hint), logL(), nowU, "client")), c.code);
+  }
+});
+check("unlock ops: every message read or refused, and the resend digests", () => {
+  const readers = { unlock_get: m.unlockGetRead, unlock_answer: m.unlockAnswerRead, unlock_pending: m.unlockPendingRead,
+    unlock_result: m.unlockResultRead };
+  for (const c of push.unlock_ops) {
+    let ok = true;
+    try {
+      readers[c.op](str(c.message));
+    } catch (e) {
+      eq(e.code, "malformed", c.name);
+      ok = false;
+    }
+    eq(ok, c.valid, c.name);
+  }
+  for (const c of push.unlock_same_answers) {
+    const a = m.unlockAnswerRead(str(c.a));
+    const b = m.unlockAnswerRead(c.b_raw ?? str(c.b));
+    eq(a.digest, c.a_digest_hex, c.name);
+    eq(a.digest === b.digest, c.same, c.name);
+  }
+  eq(m.unlockAllowed(["host.unlock"]), true);
+  eq(m.unlockAllowed([]), false);
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

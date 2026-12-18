@@ -108,7 +108,7 @@ lists: below).
 | `host.interrupt_rollback` (listed wherever `host.delegated` is; **owner decision 2026-12-15, for Astation's agreement**) | `work_interrupt`'s optional `rollback: {task_id}` (a fresh lowercase UUID v4, never the interrupted task's): a task that started gets a rollback task of that id, from the app's principal, which runs next on its session, right after the stopped turn and ahead of the tasks queued there, a done task's too (no Esc then); one that never started gets nothing (`not running`; use `work_cancel`). The answer is what the request without `rollback` answers, and doesn't say whether the rollback task was queued: follow it with `work_query` on its id (missing after an error: send the request again). The same request again is a plain `work_interrupt` (the task's current status), nothing queued twice; another request naming the id is `request_id_reused`; a rollback task can't be rolled back, and a task gets one rollback task (another rollback id for it: `forbidden`, `the task already has a rollback task`). A refusal for the rollback task refuses the whole request, no Esc, `detail` `rollback task refused: <why>`: send the stop alone then. Sent only with both features listed (`host_work_interrupt_rollback_allowed`); an older host refuses it `invalid_request`, nothing done | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve), [task-delete](../task-delete.md) |
 | `host.delegated` (listed by a host that opted in, `[host_senders] enabled = true`, or a debug build's runtime started with its debug-only hook; step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only on a host running host senders) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
 | `host.alerts` (advertised by no release build: only a debug build's runtime started with its debug-only hook lists it) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
-| `host.unlock` (unlock custody, e2e-encryption.md "Unlock custody (#234)"; built in the core, no host lists it yet; the wire agreed with Astation, #234 7777373284) | `unlock_get` → `unlock_pending`, `unlock_answer` → `unlock_result` (session-v1 R9.15), sent only to a host listing the feature, by an unlock custodian (a native manager in effect with a P-256 `auth_key`; the host refuses anyone else `forbidden`). The core's `Attached::send_unlock_get` (with what the custodian opened from its hint: an `unlock_pending` whose request isn't the hinted one is refused, so no app has to check it; a hand-built `unlock_get` through `send_json` is refused) and `send_unlock_answer` track each request until its answer; the bindings' exports, and the `unlock_requested` hint's verifier and opener, are row 5's of the custody build | [session-v1 R9.15](atem-session-v1.md#r915-unlock-custodys-carrier-hostunlock-built-in-the-shared-core-no-host-lists-it-yet), [R9.9](atem-session-v1.md#r99-push-hints-seen-and-the-relays-schedule) |
+| `host.unlock` (unlock custody, e2e-encryption.md "Unlock custody (#234)"; built in the core, no host lists it yet; the wire agreed with Astation, #234 7777373284) | `unlock_get` → `unlock_pending`, `unlock_answer` → `unlock_result` (session-v1 R9.15), sent only to a host listing the feature, by an unlock custodian (a native manager in effect with a P-256 `auth_key`; the host refuses anyone else `forbidden`). The core's `Attached::send_unlock_get` (with what the custodian opened from its hint: an `unlock_pending` whose request isn't the hinted one is refused, so no app has to check it; a hand-built `unlock_get` through `send_json` is refused) and `send_unlock_answer` track each request until its answer; the bindings export both (`ClientConnection::send_unlock_get` with the hint's `UnlockPlain`, `send_unlock_answer`), the messages' readers and builders, and the `unlock_requested` hint's verifier and opener (§2 "Unlock custody (#234)") | [session-v1 R9.15](atem-session-v1.md#r915-unlock-custodys-carrier-hostunlock-built-in-the-shared-core-no-host-lists-it-yet), [R9.9](atem-session-v1.md#r99-push-hints-seen-and-the-relays-schedule) |
 
 These two features' results are host-work results too:
 - `alert_list` answers with an `alerts` result kind, and `work_resolve` with
@@ -212,7 +212,9 @@ Astation #114 comments 7208700195 and 7209301522**: a new file in the
 manifest), `atem-client-<version>-credentials-v1.json` and
 `atem-client-<version>-credentials-device-list-v1.json` (account
 Credentials' formats and the device list their signer classes are judged
-against, §2 "Account Credentials": two new files in the manifest) and the six
+against, §2 "Account Credentials": two new files in the manifest),
+`atem-client-<version>-custody-v1.json` (unlock custody's formats, §2
+"Unlock custody (#234)": a new file in the manifest) and the six
 `atem-client-<version>-r9-control-ack-*.json` (amended for step 4: the
 sixth, `r9-control-ack-reasons`, is O5's, **for Astation's sign-off**) in its SHA-256
 manifest. These are the shared positive/negative request vectors from
@@ -1209,6 +1211,157 @@ checked to verify); `python3 -I scripts/gen-cred-vectors.py --check`
 checks the file independently; the FFI's `no_lock_during_signing.rs`
 checks the synchronous signer.
 
+### Unlock custody (#234)
+
+Built (`atem_client_ffi::custody` and `push`'s unlock hint over the core's
+`atem_client::custody` and `session::unlock`; e2e-encryption.md "Unlock
+custody (#234)", agreed with Astation, #120 7727695614 and #234
+7777373284; W = 7 days, owner decision 2026-12-14; no legacy migration and
+no home Astation's branch, owner decision 2026-12-16). The one definition a
+custodian (the Mac and the phones: any native manager in effect with a
+P-256 `auth_key`), the Station and the host share; Astation calls these,
+with no format, order, window or grant rule of its own. **The bindings make
+and open no HPKE seal for the app** (Astation's change 6): the app opens a
+copy's seal itself with its `enc_key`, between `custody_check_copy` and
+`finish_open`, and a grant's seal to the request's `e_pub` is made inside
+the core by `UnlockGrantRequest`. Hashes are 64 lowercase hex, kids 8
+(storage) or 16 (`enc_kid`) lowercase hex, keys, seals and statements
+bytes; a copy the app holds (`held_json`, `newer_json`) is the custody
+object's JSON as it read it (or as a handoff carried it). Every custody
+judgment is `Custody{code, detail, denied}` (§4): `denied` is set exactly
+when the refusal is a custodian's `unlock_answer` denial, ready to send as
+it is (its `held` for `storage_kid_not_current`; a reason that isn't
+service text replaced by the code); a wire shape a reader refuses is
+`Invalid{malformed}`. All times are ms below 2^53 but a request's `time`
+(Unix seconds; in JS a `bigint`). In JS the enums are strings
+(`"prompt"`, `"stale"`, `"auto"`; `"fresh"`, `"stale_key"`; the
+`denied.code`s, the standings).
+
+**The custody object, for a custodian:**
+
+| call | what it does |
+|---|---|
+| `custody_parse(object_json)` | step 1, the strict read (at most 16 KiB, strict I-JSON, exactly `body`, `sig`, `enc`, `ct`, the body's fields by their rules): `CustodyObjectInfo{body, jcs, body_hash, floor, sig, enc, ct}`, `body` a `CustodyBodyInfo{rotation: CustodyRotation, custodian: CustodyCustodianRef{device_id, enc_kid}, key_check, sealed_hash}`; nothing verified |
+| `custody_seal_info(rotation, custodian)`, `custody_key_check(rotation, storage_key)`, `custody_sealed_hash(enc, ct)` | the seal's HPKE `info` (`atem-custody-seal-v1`, open with an empty AAD), a key's `key_check` (a key whose `key_check` is a verified copy's is its key; the key argument wiped once used), `SHA-256(enc([enc, ct]))` |
+| `custody_custodians(log)`, `custody_standing(log, device_id)` | the custodians at the log's head (`CustodianInfo{device_id, auth_key, enc_key, enc_kid}`), and any device id's `CustodyStanding` (`Custodian`, `NotP256`, `NotManager`, `Service`, `Pending`, `Cancelled`, `Removed`, `Absent`) |
+| `custody_check_copy(log, object_json, reader, floor?, now)` | a custodian's checks 1 to 13 in the design's order (`malformed`, `binding`, `list_behind`: fetch the list at most once a minute per host and read again, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`), with its `floor` for the copy's own host (none before its first read) and its clock: the `CustodyCheckedCopy` handle, whose `info()`, `enc()` and `ct()` the app opens |
+| `checked.finish_open(opened?)` | checks 14 and 15 on what the app's open gave (`None` when the seal didn't open: `open_failed`; a plaintext not 32 bytes: `open_failed`; another key: `key_check_mismatch`): `CustodyOpened{storage_key, host_id, floor, body}`. **When the key store itself fails** (the Secure Enclave or the Keystore errs, is locked, the key is gone), don't call it: nothing is decided, read again later. **`storage_key` crosses the boundary as plain bytes**, which no one can wipe: answer at once, keep it no longer than the app's key store does |
+| `custody_read_copy(provider, log, object_json, reader, floor?, now, enc_key_id)` (Swift, Kotlin; JS with a `SoftwareKeyStore`, tests and tools) | both phases through the provider's `hpke_open`; a provider failure other than `ProviderError.OpenFailed`, or a key that isn't the `enc_key` the list names for `reader`, is `unavailable` (never report the host for it) |
+| `custodian_now(wall, high_water)`, `custody_floor_raise(current?, read)` | a custodian's clock (store the result as the new high-water mark before acting on it), and a floor raised to an accepted read's, never lowered (`CustodyFloorRaise{floor, moved}`; keep a read's key as current only if the floor kept is its floor). A floor is `CustodyFloor{host_trust_gen, epoch, body_hash}`, kept per copy's `host_id`, never per slot asked |
+| `custody_check_bridge(log, object_json, handing, receiver, floor?, now, storage_key)` | the receiving manager's check of a handoff's copy and key: the receiver's new floor; a read's refusals (`not_for_this_device`, `not_a_custodian` for the handing manager then the receiver, `key_check_mismatch`; never `conflict`). The handoff's format is Astation's |
+
+**The Station** (the built-in Station links `atem_client::custody`
+directly; these are the same code): `custody_put_check(object_json,
+link_host, log, slot?)` → `CustodyPutAnswer{outcome, reason, slot?,
+stored?, slot_unreadable}` (`outcome` the wire's: `stored`, `unchanged`,
+`custody_conflict`, `custody_superseded`, or a refusal `malformed`,
+`not_this_host`, `binding`, `head_unknown`, `host_not_current`,
+`host_trust_gen_not_current`, `bad_signature`, `head_mismatch`,
+`not_a_custodian`, `not_for_this_key`, `bad_sealed`; `stored` the slot's
+object after the put, verbatim). The slot's bytes go in, and `stored`
+comes out, **as bytes** (`Data`, `ByteArray`, `Uint8Array`), as the core
+takes them: bytes that aren't UTF-8 are passed as they are and count as
+empty (`slot_unreadable`), never read lossily. `custody_slot_of(object_json)`;
+`custody_station_keeps(slot, copy, log)` (the deletions at a head; `copy`
+the slot's bytes).
+**The read, the judgment and the write are one atomic step per slot** (a
+compare-and-swap, or the slot's row locked), as are the deletions. The
+frames are `relay_decode_to_station`'s `CustodyPut{request_id,
+object_json}` and `relay_decode_to_host`'s `CustodyPutResult{request_id,
+outcome, stored_json?}` (each object kept as its exact text), with
+`relay_custody_put`, `relay_custody_put_answer(request_id, answer)` (the
+frame straight from `custody_put_check`'s answer; `stored` that isn't
+UTF-8 is refused `malformed`, never changed), `relay_custody_put_result`
+and `relay_custody_put_result_answers(put, result)` (§9 "Custody puts"). The
+per-device read's challenge is Astation's format; the core reserves only
+its label, `custody_read_label()` (`astation-custody-read-v1`).
+
+**Unlock, for a custodian:**
+
+| call | what it does |
+|---|---|
+| `unlock_request_parse(statement)`, `unlock_request_hash(statement)`, `unlock_info(account, device_id, storage_kid, request_hash)` | `atem-unlock-request-v1`'s one reader (at most 1 KiB, nine fields by their rules: `Custody{malformed}`), its SHA-256 (what a grant names and a hint seals), and the HPKE `info` of a key released to its `e_pub` |
+| `unlock_check_request(log, custodian, held_json?, statement, signature, now, mode)` | the custodian's checks 1 to 7 before any prompt (`not_a_custodian`, also on a frozen list; `bad_request`; `no_custody`; `bad_request`; `storage_kid_not_current` with `held`; `time`, 300 s; `copy_too_old`, beyond W outside the stale-key path), `mode` `Prompt`, `Stale` (the stale-key path the owner chose) or `Auto` (not built: build step 7's auto-unlock; its `AutoRelease` verdict lists no confirmation, but a grant's `sign_request()` still says `fresh_confirmation: true`): the `CheckedUnlockRequest` handle (`request()`, `statement()`, `request_hash()`, `held()`, `custodian()`, `mode()`, `verdict()`: `Prompt`, `StaleKeyPrompt{stale_key: UnlockStaleKey{days, host, date, text}}` or `AutoRelease`, and `confirmations()`). Each refusal's `denied` is recorded by the host and never ends the unlock |
+| `UnlockGrantRequest(log, checked, storage_key, now, key_id)` | the grant built at the custodian's list and clock, the checks run again (the owner may have taken a while: a verdict that would now ask more, `copy_too_old`; a key that isn't the held copy's, `no_custody`; each with `denied`), the key sealed to `e_pub` with a fresh ephemeral, held as its exact bytes (an immutable handle; the key argument wiped once used). `UnlockGrantRequest.with_ikm` (feature `test-vectors` only) reproduces the vectors |
+| `request.sign_request()` / `statement()` / `statement_bytes()` / `signer()` / `confirmations()` / `verdict()` / `stale_key()` / `encapped_key()` / `ciphertext()` | the `SignRequest` for `key_id`: purpose `UnlockGrant`, `fresh_confirmation: true`, `label` `atem-unlock-grant-v2`, `input` the statement itself, `body_json` `{"type":"atem-unlock-grant-v2","account","signer","device_id","storage_kid","request_hash","sealed_hash","confirmations","stale_key"?}` (§3); the held statement's fields (`UnlockGrantInfo`) and bytes; the confirmations the owner gives, in order; the stale-key facts |
+| `request.finish(signature, confirmed, log, now)` | the grant on the wire (`UnlockGrantWire{statement, signature, encapped_key, ciphertext}`), released only if `confirmed` are exactly the verdict's (`Custody{confirmations}`: the stale-key one is never skipped), the signature (64-byte `r‖s`, either S, normalized to low S) is the custodian's over the held statement (`bad_signature`), and every check holds at **the app's list and clock as they are after the prompt returned** (`Custody{code, denied}`: a host removed, the custodian demoted, a request past 300 s meanwhile) |
+| `sign_unlock_grant(provider, request, confirmed, log, clock)` (Swift, Kotlin; JS `signUnlockGrant(store, request, confirmed, log, now)` with a `SoftwareKeyStore`, tests and tools) | the provider asked (only when `confirmed` are the verdict's), then `log` (the app's live list) and the `CustodianClock` (`now_ms()`: the app's `custodian_now`, its high-water mark stored first) read once it returned, then `finish`: `cancelled` when the owner declines (`ProviderError.Cancelled`: answer nothing, the unlock stays open for the other custodians), `signing_failed` when the provider fails otherwise |
+| `unlock_released(held_json, released_at)`, `unlock_release_alarm(log, newer_json)` | the release log's entry for a release (`UnlockReleased`, kept durably per host), and the alarm a newer copy raises against it (`UnlockReleaseAlarm{host, released, date, text}`, or none): pass only a copy whose read passed checks 2 to 13 |
+| `unlock_check_grant(log, grant, request, account_id, device_id)` | the host's check of a grant for its request in flight, steps 1 to 4 at its committed head (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`): the `UnlockCheckedGrant` handle (`grant()`, `signer()`, `storage_kid()`, `info()`, `encapped_key()`, `ciphertext()`, `finish_open(opened?)`: step 5, `open_failed`); a custodian may check its own grant so |
+| `unlock_grant_parse(statement)`, `unlock_grant_to_json(grant)`, `unlock_grant_from_json(json)` | a grant's statement read strictly (a v1 grant `malformed`), and its wire JSON (`unlock_answer`'s `grant`, the Mac link's `unlockGrant`) written canonically and read strictly |
+
+**The `host.unlock` ops** (session-v1 R9.15): `unlock_allowed(features)`;
+`ClientConnection::send_unlock_get(unlock_id, hinted, now)` (WASM
+`sendUnlockGet`) with the hint's `UnlockPlain{request_hash}` (an
+`unlock_pending` whose request isn't the hinted one fails `on_frame`
+`malformed` and closes the channel: show the owner nothing) and
+`send_unlock_answer(unlock_id, body, now)` with an `UnlockAnswerBody`:
+`Grant{grant}` or `Denied{denied: UnlockDenied{code, reason, revoked?,
+held?}}` (`unlock_denied(code, reason)` checks a reason; "Deny and revoke"
+is `OwnerDenied` with `revoked: true`, then the manager commits
+`remove_host`); both refused (`Request` "host feature not available",
+nothing sealed) without `host.unlock`, and a hand-built `unlock_get`
+through `send_json` is refused. Their answers arrive as `session`
+`Family` events: `unlock_pending_read(message_json)` →
+`UnlockPendingInfo{id, re, unlock_id, request, signature, request_hash}`
+(`unlock_pending_matches(pending, hinted)`), `unlock_result_read` →
+`UnlockResultInfo{id, re, unlock_id, outcome}` (`Accepted`, `Recorded`,
+`Refused`: tell the owner the host couldn't open the key sent, `Ended`);
+refusals as `ClientEvent::Error` (`forbidden`, `stale_target`,
+`invalid_request`, `unsupported_version`). After a lost result send the
+same answer again: the host gives it its first copy's outcome.
+`unlock_get_message`/`unlock_answer_message` build the messages
+themselves; `unlock_get_read`/`unlock_answer_read` (with the resend's
+digest) are the host's readers (feature `host`).
+
+**The `unlock_requested` hint** (session-v1 R9.9's third kind):
+`verify_unlock_hint(hint_json, log, now, verifier)` → `UnlockHint`
+(`unlock()`: `UnlockRef{account_id, genesis_hash, host_id, host_trust_gen,
+unlock_id}`; `state()`: `Open{device_id, enc_kid, sealed_hash}` or
+`Resolved{reason: Granted | Denied | Expired, resolved_at}`; `created_at()`,
+`expires_at()`, `ack_json()`, `json()`, `check_sealed()`; `open(provider,
+enc_key_id, device_id)` → `UnlockPlain`, refused `malformed` for another
+device or `enc_key`, or a resolved hint). `verify_push_hint` refuses this
+kind `malformed` and `verify_unlock_hint` the other two.
+`PushHintBook::offer_unlock(hint)` keeps it (a resolved hint dominates its
+unlock's opens in either order: `IgnoredAfterResolved`; `duplicate`,
+`bad_sealed`) and `is_unlock_resolved(unlock)` closes a prompt; its ack goes
+through `push_ack_message`/`parse_push_ack` unchanged (`device_id` on an
+open only; the Station sends `ack_json` verbatim). One prompt per
+`unlock_id`: a retry is a new unlock, and the host signs a resolved hint
+for both when either ends. The host's builders (`sign_unlock_hint`,
+`sign_unlock_resolved_hint`, `custody_seal_copy`, their `_with_ikm`
+forms) are feature `host`, never in an app build.
+
+Adding `SigningPurpose.UnlockGrant`, the `SignLabelKind`s `Custody` and
+`UnlockGrantV2`, `AtemError.Custody`, `RelayToStation.CustodyPut` and
+`RelayToHost.CustodyPutResult` is a source change for an app that switches
+over them exhaustively; `custody_put` and `custody_put_result` are no
+longer `wrong_message`.
+
+Tests: `custody/custody-v1.json` runs in the core's `tests/custody.rs` and
+`tests/custody_unlock.rs`, the FFI's `tests/custody.rs` (every object,
+read, bridge, Station sequence, `station_keeps` case, request check,
+release log, grant and grant check; the host's builders and the grants'
+`ikm_e` with `host` and `test-vectors`) and thirteen checks in each
+conformance suite (the file's own `unlock_hints` among them);
+`r9-vectors-push-hint`'s `unlock_*` in the core's
+`tests/unlock_carrier.rs`, the FFI's `tests/unlock_hints.rs` and the
+suites; `r9-vectors-station-calls`' `custody` section in the FFI's
+`tests/station.rs` and the suites. `ClientConnection::send_unlock_get` and
+`send_unlock_answer` run against the test host in the FFI's
+`tests/no_lock_during_signing.rs` (refused without `host.unlock`, the
+hinted request, a denial and a grant, a request that isn't the hinted one),
+and their argument conversions in the WASM flows. **The suites skip
+`host_answers` on purpose** (13 cases): they are the host's own reading of
+its Station's answers (`custody::read_answer`, with its write log and the
+keys it holds), which the bindings deliberately don't export; the FFI's
+`tests/custody.rs` writes and reads each one's frames, and the core's
+`tests/custody.rs` runs the readings. The host's own reading of the
+Station's answers (`custody::read_answer`) and its run (`UnlockRun`)
+aren't exported:
+the core's tests run `host_answers` and `unlock_runs`.
+
 ### Control records (delegated host work)
 
 `build_control_record`, `control_record_signing_input`,
@@ -1502,6 +1655,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `SignerReport` | a native manager's signed report of its control-record signing journal (`atem-signer-report`, §2 "A manager's signed signer report"), for a Station recovering from a rollback; the body built by the core from your journal's bodies (show the plan, the origin, the counts, and that the barrier holds this device's stops of the plan until it ends) | fresh |
   | `StationBinding` | a native manager's Station binding proof (`atem-station-binding`, §2 "A manager's Station binding proof"): it decides which Agora.Build account's state controls whether a Station serves this account's hosts; the body is the Station's challenge, checked by the core (show the Station, the action, the R9 account, the Agora.Build account in `subject`, for a transfer the old owner too, and that line) | fresh, every time: never the 5-minute reuse |
   | `Credentials` | a manager's account Credentials statement (`atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, §2 "Account Credentials"), signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()` and what the app knows: the scope, the names, what changes; for a grant, the host and the scope); one confirmation may cover one write's statements | fresh, every time: never a cached approval |
+  | `UnlockGrant` | a custodian's unlock grant (`atem-unlock-grant-v2`, §2 "Unlock custody (#234)"): one host's storage key released to one unlock request, signed over its fields by the custodian's P-256 `auth_key`; `body_json` always present (refuse an `UnlockGrant` request without it): the statement's fields, `confirmations` (`["fresh"]`, or `["fresh","stale_key"]`) and for a copy beyond W `stale_key{days, host, date}`. Ask each confirmation in order and sign only once each was given: the stale-key one is distinct, after the first, states the key's age in days, the host and the date (normative; the wording is the app's: "If <host> was used after <date>, deny and reset it"), never remembered, batched or reused | fresh, every time: never the 5-minute reuse, never in the background or a notification extension |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
   `NativeMail`, `HostSigning`, `ServiceControl` and `VerifierReport`. A control record's purpose comes from
@@ -1556,6 +1710,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Stored{code, detail}` | a stored snapshot didn't load. `MembershipLog::from_stored`: `too_large` (over 16 MiB), `malformed` (not strict JSON, not an object, no `v`, no `account_id`/`genesis_hash`), `unsupported_version` (a `v` other than 1), `account_mismatch`, `genesis_mismatch` (the snapshot's are not the caller's anchors), `stored_invalid` (the shared verifier refused it, or it isn't exactly `stored_json()`'s form); a malformed anchor argument is `Invalid`. `ControlStateHandle::from_json` (§9): `too_large` (over 64 MiB), `malformed` (not strict JSON, not an object, no `v`, an `account_id` or `genesis_hash` missing or not readable: such a header names no list; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `unsupported_version` (a `v` other than 2: amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `account_mismatch`, `genesis_mismatch` (a well-formed header naming another device list: delete the state and start with `new`), `stored_invalid` (the state's own rules refuse it, or it isn't exactly `to_json()`'s form). `control_state_from_parts` (§9; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: new): `too_large` (over 64 MiB in all), `malformed` (a part that isn't strict JSON), `stored_invalid` (a principal given twice; a part of this list its rules refuse, that isn't exactly `part()`'s form, or whose principal is no principal; a part whose device list can't be read); never `account_mismatch` or `genesis_mismatch` (another list's parts are reported in `foreign`) |
 | `Report{code, detail}` | a member's verifier report, its challenge or its build refused: `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `expired` (the verifier's order); the reporter's `origin_mismatch` and `signing_failed` (JS `kind: "report"`; a new variant: a source change for an exhaustive switch). A manager's signer report (§2 "A manager's signed signer report") adds `not_a_manager`, `recovery_mismatch`, `records_mismatch` and `processes_mismatch` (v2, its roster), in its own order. A manager's Station binding proof (§2 "A manager's Station binding proof") uses `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager`, `bad_signature`, `stale_log`, `fork`, `challenge_mismatch`, `expired` in its verifier's order, and its builder adds `origin_mismatch`, `signer_mismatch` and `binding_mismatch` |
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
+| `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -1566,7 +1721,9 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   and can be used from several threads at once: `MembershipLog`,
   `ClientConnection`, `EntryPublisher`, `KBackupWriter`, `RestoreSession`,
   `PushHint`, `PushHintBook`, `RecoveryKitHandle`, `ControlStateHandle`
-  (which never changes: `apply` returns the next state as a new handle).
+  (which never changes: `apply` returns the next state as a new handle),
+  and the immutable handles `CustodyCheckedCopy`, `CheckedUnlockRequest`,
+  `UnlockGrantRequest`, `UnlockCheckedGrant` and `UnlockHint`.
   Records are values.
 - **No binding lock is held while the app's provider runs.** The calls
   that sign (`ClientConnection::on_accept`, `EntryPublisher::sign`,
@@ -1713,7 +1870,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (177 checks in JS, 179 in Kotlin and in Swift: the same 177
+- **Conformance** (192 checks in JS, 194 in Kotlin and in Swift: the same 192
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -1734,6 +1891,22 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (with a Kotlin `AppKeyProvider` on the JDK's crypto: P-256 signing, HPKE
   open), `bindings/js/conformance.mjs`, `bindings/swift/Tests/AtemClientTests/ConformanceTests.swift`
   (with a CryptoKit `AppKeyProvider`).
+- **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
+  the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
+  `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
+  language, of the 192 and 194 above): `custody/custody-v1.json`'s
+  custodians at every head, objects (each derived value; the malformed
+  ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
+  open between them; JS hands the vector's key) and through the provider,
+  bridges, Station sequences with the deletions, request checks with their
+  denials, release logs, grants and grant checks, a custodian's grant
+  (purpose `UnlockGrant`, `finish` after the prompt, the vector's grant from
+  its `ikm_e`), the file's own `unlock_hints` (both verifiers at head 7,
+  opened by their custodians, kept by a book); `r9-vectors-station-calls`'
+  `custody` frames;
+  `r9-vectors-push-hint`'s unlock hints (both verifiers, open, acks, the 34
+  refusals with the book, sequences, other kinds) and ops (every message
+  read or refused, the resend digests).
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
   seven conformance checks per language, of the 170 and 172 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
@@ -2670,3 +2843,26 @@ commit-time recheck (the head current, the signer still holding
 `binding_changed` intent) and exact retries stay the Station's. Its
 cases: `r9-vectors-station-binding`, Astation's three posted examples
 among them.
+
+### Custody puts
+
+A host puts one custody copy per custodian on its Station link
+(`custody_put{request_id, object}`; e2e-encryption.md "Unlock custody
+(#234)", "The Station"), the link's route proof its credential. The
+Station reads the frame with `relay_decode_to_station` (`CustodyPut`, the
+object as its exact text: a frame whose object isn't a strict I-JSON
+object is dropped unanswered), looks up the slot `custody_slot_of` names,
+judges the put with `custody_put_check(object_json, link_host, log,
+slot)` at its own head (`link_host` the host the link proved; `slot` the
+bytes it holds, as they are), writes a `stored` put verbatim, and answers
+`relay_custody_put_answer(request_id, answer)`. The read,
+the judgment and the write are one atomic step per slot (a compare-and-swap,
+or the slot's row locked); at each head it deletes what
+`custody_station_keeps` refuses, against the bytes judged. It serves each
+custodian its own slot by the per-device read, whose challenge
+(`astation-custody-read-v1`, `custody_read_label()`) is Astation's format.
+A slot whose bytes don't read as its copy counts as empty
+(`slot_unreadable`: log it). The built-in Station uses
+`atem_client::custody` directly; the cases are `custody-v1.json`'s
+`station` and `station_keeps`, and `r9-vectors-station-calls`' `custody`
+section for the frames.

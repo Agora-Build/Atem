@@ -5065,7 +5065,9 @@ it has neither `state` nor `session_id`, `process_gen` or `approval_id`:
 custody (#234)", "Unlock requests: the carrier"; **agreed with Astation,
 #120 7727695614**, its ack and a retry's resolutions **agreed with
 Astation, #234 7777373284**; built in the shared core, `atem_client::push`,
-row 4 of the custody build; no host sends it yet, R9.15). A locked host
+row 4 of the custody build, exported by the bindings as
+`verify_unlock_hint`, `UnlockHint` and `PushHintBook::offer_unlock`; no host
+sends it yet, R9.15). A locked host
 asks every unlock custodian at its committed head (a native member in
 effect holding `manage` with a P-256 `auth_key`) to answer one unlock
 request. A third body of the same `type` and label, told apart by `kind`,
@@ -6262,7 +6264,10 @@ carries `re` (and an `id` of its own, as every session message), and a
 refusal is §7's `error{re, code, detail?}`. There is no `request_id`: the
 `unlock_id` is the idempotency key. The shared core has it all
 (`atem_client::session::unlock`, `connect::Attached::send_unlock_get` and
-`send_unlock_answer`, `principal::Need::Unlock`); the host's side is a
+`send_unlock_answer`, `principal::Need::Unlock`), and the bindings export
+it (`ClientConnection::send_unlock_get` with the hint's `UnlockPlain`,
+`send_unlock_answer`, the messages' builders and readers;
+atem-client-bindings.md "Unlock custody (#234)"); the host's side is a
 later row of the custody build.
 
 - **The feature** is `host.unlock`, listed in every welcome on a host with

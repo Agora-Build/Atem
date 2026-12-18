@@ -1369,7 +1369,10 @@ copy's head is older than that removal, until the host rotates.
   notation). For any strict I-JSON object `malformed` is an outcome the
   Station answers; a frame whose object isn't one (a duplicate key, a
   fraction, not an object) is one it drops unanswered. The bindings export
-  them with the rest of custody (row 5). **Atem's readings, for Astation's
+  them with the rest of custody (`relay_decode_to_station`'s `CustodyPut`,
+  `relay_decode_to_host`'s `CustodyPutResult`, `relay_custody_put`,
+  `relay_custody_put_result`; atem-client-bindings.md "Unlock custody
+  (#234)"). **Atem's readings, for Astation's
   agreement** (none is agreed yet; the readings that shape what the
   Station writes, R6, R9, R10 and R11, go to Astation with the source pin):
   - **One atomic step per slot.** `put_check` is a pure judgment of the

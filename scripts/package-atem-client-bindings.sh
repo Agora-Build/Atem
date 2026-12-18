@@ -280,6 +280,12 @@ FILES+=("$CRED_VECTOR")
 CRED_LIST_VECTOR="atem-client-${VERSION}-credentials-device-list-v1.json"
 cp designs/protocol/fixtures/credentials/device-list-v1.json "$OUT/$CRED_LIST_VECTOR"
 FILES+=("$CRED_LIST_VECTOR")
+# Unlock custody's formats (e2e-encryption.md "Unlock custody (#234)"): the
+# custody object, the Station's rule, unlock requests and grants, with
+# their device list.
+CUSTODY_VECTOR="atem-client-${VERSION}-custody-v1.json"
+cp designs/protocol/fixtures/custody/custody-v1.json "$OUT/$CUSTODY_VECTOR"
+FILES+=("$CUSTODY_VECTOR")
 # The Station's acknowledgment fixtures (test 48), for Station builders.
 for fixture in designs/protocol/fixtures/r9-control-ack-*.json; do
   ACK_FIXTURE="atem-client-${VERSION}-$(basename "$fixture")"

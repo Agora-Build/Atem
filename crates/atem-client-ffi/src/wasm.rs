@@ -49,6 +49,7 @@ fn js_error(e: AtemError) -> JsValue {
         AtemError::State { .. } => "state",
         AtemError::Report { .. } => "report",
         AtemError::Credential { .. } => "credential",
+        AtemError::Custody { .. } => "custody",
     };
     set("kind", kind.into());
     set("code", e.code().into());
@@ -74,6 +75,12 @@ fn js_error(e: AtemError) -> JsValue {
             set("next", to_js(next).unwrap_or(JsValue::NULL));
         }
         AtemError::BadWelcome { check } => set("detail", check.as_str().into()),
+        AtemError::Custody { detail, denied, .. } => {
+            set("detail", detail.as_str().into());
+            if let Some(denied) = denied {
+                set("denied", to_js(denied).unwrap_or(JsValue::NULL));
+            }
+        }
         AtemError::Invalid { detail, .. }
         | AtemError::Membership { detail, .. }
         | AtemError::Channel { detail, .. }
@@ -168,6 +175,8 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "cred_manifest" => SignLabelKind::CredManifest,
         "scope_directory" => SignLabelKind::ScopeDirectory,
         "cred_grant" => SignLabelKind::CredGrant,
+        "custody" => SignLabelKind::Custody,
+        "unlock_grant_v2" => SignLabelKind::UnlockGrantV2,
         _ => return Err(bad("unknown label")),
     })
 }
@@ -3509,6 +3518,27 @@ impl PushHintBook {
     pub fn is_resolved(&self, approval: JsValue) -> JsResult<bool> {
         err(self.0.is_resolved(approval_ref(approval)?))
     }
+    /// Offers a verified `unlock_requested` hint (`verifyUnlockHint`).
+    #[wasm_bindgen(js_name = offerUnlock)]
+    pub fn offer_unlock(&self, hint: &UnlockHint) -> JsResult<JsValue> {
+        ok(self.0.offer_unlock(hint.0.clone()))
+    }
+    /// Whether the book holds the resolved hint of `unlock` (`{accountId,
+    /// genesisHash, hostId, hostTrustGen, unlockId}`).
+    #[wasm_bindgen(js_name = isUnlockResolved)]
+    pub fn is_unlock_resolved(&self, unlock: JsValue) -> JsResult<bool> {
+        err(self.0.is_unlock_resolved(io_js(
+            unlock,
+            &[
+                "accountId",
+                "genesisHash",
+                "hostId",
+                "hostTrustGen",
+                "unlockId",
+            ],
+            "unlock",
+        )?))
+    }
     pub fn prune(&self, now_ms: f64) -> JsResult<()> {
         self.0.prune(ms(now_ms)?);
         Ok(())
@@ -3905,6 +3935,33 @@ impl ClientConnection {
     #[wasm_bindgen(js_name = sendJson)]
     pub fn send_json(&self, message_json: String, now_ms: f64) -> JsResult<Vec<u8>> {
         err(self.0.send_json(message_json, ms(now_ms)?))
+    }
+    /// `unlock_get` with what the custodian opened from its hint
+    /// (`{requestHash}`, `UnlockHint.open`): `{id, frame}`; only to a host
+    /// listing `host.unlock`.
+    #[wasm_bindgen(js_name = sendUnlockGet)]
+    pub fn send_unlock_get(
+        &self,
+        unlock_id: String,
+        hinted: JsValue,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_unlock_get(unlock_id, unlock_plain(hinted)?, ms(now_ms)?))
+    }
+    /// `unlock_answer` with `{type: "grant", grant}` or `{type: "denied",
+    /// denied}`: `{id, frame}`; only to a host listing `host.unlock`.
+    #[wasm_bindgen(js_name = sendUnlockAnswer)]
+    pub fn send_unlock_answer(
+        &self,
+        unlock_id: String,
+        body: JsValue,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_unlock_answer(unlock_id, answer_body(body)?, ms(now_ms)?))
     }
 }
 
@@ -4567,5 +4624,807 @@ pub fn accept_result(
         &mail_outbox(outbox)?,
         &*store.0,
         ms(now_ms)?,
+    ))
+}
+
+// ------------------------------------------------------- unlock custody
+
+/// A record of the custody exports from a plain object with exactly the
+/// fields `fields` (a misspelled optional field is refused, never read as
+/// absent).
+fn io_js<T: serde::de::DeserializeOwned>(v: JsValue, fields: &[&str], what: &str) -> JsResult<T> {
+    only_fields(&v, fields, what)?;
+    serde_wasm_bindgen::from_value(v).map_err(|e| bad(&format!("{what}: {e}")))
+}
+
+/// An optional record: `undefined` or `null` is none.
+fn io_js_opt<T: serde::de::DeserializeOwned>(
+    v: JsValue,
+    fields: &[&str],
+    what: &str,
+) -> JsResult<Option<T>> {
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    io_js(v, fields, what).map(Some)
+}
+
+/// A unit enum of the custody exports from its snake_case name.
+fn io_name<T: serde::de::DeserializeOwned>(name: &str, what: &str) -> JsResult<T> {
+    serde_wasm_bindgen::from_value(JsValue::from_str(name))
+        .map_err(|_| bad(&format!("{what}: unknown {name:?}")))
+}
+
+const FLOOR: &[&str] = &["hostTrustGen", "epoch", "bodyHash"];
+const ROTATION: &[&str] = &[
+    "accountId",
+    "genesisHash",
+    "hostId",
+    "hostTrustGen",
+    "unlockAuthPub",
+    "epoch",
+    "storageKid",
+    "prevStorageKid",
+    "createdAt",
+    "signedAtHead",
+];
+const DENIED: &[&str] = &["code", "reason", "revoked", "held"];
+const GRANT: &[&str] = &["statement", "signature", "encappedKey", "ciphertext"];
+
+fn rotation(v: JsValue) -> JsResult<crate::custody::CustodyRotation> {
+    io_js(v, ROTATION, "rotation")
+}
+
+fn floor_opt(v: JsValue) -> JsResult<Option<crate::custody::CustodyFloor>> {
+    io_js_opt(v, FLOOR, "floor")
+}
+
+fn unlock_plain(v: JsValue) -> JsResult<crate::custody::UnlockPlain> {
+    io_js(v, &["requestHash"], "hinted {requestHash}")
+}
+
+fn grant_wire(v: JsValue) -> JsResult<crate::custody::UnlockGrantWire> {
+    io_js(v, GRANT, "grant")
+}
+
+fn denied(v: JsValue) -> JsResult<crate::custody::UnlockDenied> {
+    // `held`'s own fields are both required: a misspelling fails.
+    io_js(v, DENIED, "denied")
+}
+
+/// `{type: "grant", grant}` or `{type: "denied", denied}`.
+fn answer_body(v: JsValue) -> JsResult<crate::custody::UnlockAnswerBody> {
+    use crate::custody::UnlockAnswerBody;
+    use wasm_bindgen::JsCast;
+    const WHAT: &str = "answer {type: grant | denied, grant | denied}";
+    let kind = js_sys::Reflect::get(&v, &JsValue::from_str("type"))
+        .ok()
+        .and_then(|k| k.as_string())
+        .ok_or_else(|| bad(WHAT))?;
+    let field = match kind.as_str() {
+        "grant" => "grant",
+        "denied" => "denied",
+        _ => return Err(bad(WHAT)),
+    };
+    only_fields(&v, &["type", field], WHAT)?;
+    let inner = js_sys::Reflect::get(&v, &JsValue::from_str(field)).map_err(|_| bad(WHAT))?;
+    if inner.dyn_ref::<js_sys::Object>().is_none() {
+        return Err(bad(WHAT));
+    }
+    Ok(match field {
+        "grant" => UnlockAnswerBody::Grant {
+            grant: grant_wire(inner)?,
+        },
+        _ => UnlockAnswerBody::Denied {
+            denied: denied(inner)?,
+        },
+    })
+}
+
+fn confirmed(v: Vec<String>) -> JsResult<Vec<crate::custody::UnlockConfirmation>> {
+    v.iter()
+        .map(|c| io_name(c, "confirmation (fresh or stale_key)"))
+        .collect()
+}
+
+/// The custody object's strict read (`custody_parse`).
+#[wasm_bindgen(js_name = custodyParse)]
+pub fn custody_parse(object_json: String) -> JsResult<JsValue> {
+    ok(crate::custody::custody_parse(object_json))
+}
+
+/// The seal's HPKE `info` (`custody_seal_info`): `rotation` `{accountId,
+/// genesisHash, hostId, hostTrustGen, unlockAuthPub, epoch, storageKid,
+/// prevStorageKid?, createdAt, signedAtHead: {seq, hash}}`, `custodian`
+/// `{deviceId, encKid}`.
+#[wasm_bindgen(js_name = custodySealInfo)]
+pub fn custody_seal_info(rotation_: JsValue, custodian: JsValue) -> JsResult<Vec<u8>> {
+    err(crate::custody::custody_seal_info(
+        rotation(rotation_)?,
+        io_js(custodian, &["deviceId", "encKid"], "custodian")?,
+    ))
+}
+
+/// `key_check` of a 32-byte storage key under a rotation.
+#[wasm_bindgen(js_name = custodyKeyCheck)]
+pub fn custody_key_check(rotation_: JsValue, storage_key: Vec<u8>) -> JsResult<String> {
+    err(crate::custody::custody_key_check(
+        rotation(rotation_)?,
+        storage_key,
+    ))
+}
+
+/// `SHA-256(enc([enc, ct]))`.
+#[wasm_bindgen(js_name = custodySealedHash)]
+pub fn custody_sealed_hash(enc: Vec<u8>, ct: Vec<u8>) -> String {
+    crate::custody::custody_sealed_hash(enc, ct)
+}
+
+/// Every custodian at the log's head.
+#[wasm_bindgen(js_name = custodyCustodians)]
+pub fn custody_custodians(log: &MembershipLog) -> JsResult<JsValue> {
+    to_js(&crate::custody::custody_custodians(log.0.clone()))
+}
+
+/// A device id's standing at the log's head (a string: `custodian`,
+/// `not_p256`, `not_manager`, `service`, `pending`, `cancelled`, `removed`,
+/// `absent`).
+#[wasm_bindgen(js_name = custodyStanding)]
+pub fn custody_standing(log: &MembershipLog, device_id: String) -> JsResult<JsValue> {
+    to_js(&crate::custody::custody_standing(log.0.clone(), device_id))
+}
+
+/// A custodian's clock: the larger of its wall clock and its high-water
+/// mark.
+#[wasm_bindgen(js_name = custodianNow)]
+pub fn custodian_now(wall_ms: f64, high_water_ms: f64) -> JsResult<f64> {
+    Ok(crate::custody::custodian_now(ms(wall_ms)?, ms(high_water_ms)?) as f64)
+}
+
+/// The floor raised to a read's (`custody_floor_raise`): `{floor, moved}`.
+#[wasm_bindgen(js_name = custodyFloorRaise)]
+pub fn custody_floor_raise(current: JsValue, read: JsValue) -> JsResult<JsValue> {
+    ok(crate::custody::custody_floor_raise(
+        floor_opt(current)?,
+        io_js(read, FLOOR, "floor")?,
+    ))
+}
+
+/// A copy that passed a custodian's checks 1 to 13: open its seal, then
+/// `finishOpen`.
+#[wasm_bindgen]
+pub struct CustodyCheckedCopy(Arc<crate::custody::CustodyCheckedCopy>);
+
+#[wasm_bindgen]
+impl CustodyCheckedCopy {
+    pub fn info(&self) -> Vec<u8> {
+        self.0.info()
+    }
+    pub fn enc(&self) -> Vec<u8> {
+        self.0.enc()
+    }
+    pub fn ct(&self) -> Vec<u8> {
+        self.0.ct()
+    }
+    pub fn object(&self) -> JsResult<JsValue> {
+        to_js(&self.0.object())
+    }
+    /// Steps 14 and 15 on what the open gave (`undefined`: it didn't open).
+    #[wasm_bindgen(js_name = finishOpen)]
+    pub fn finish_open(&self, opened: Option<Vec<u8>>) -> JsResult<JsValue> {
+        ok(self.0.finish_open(opened))
+    }
+}
+
+/// A custodian's checks 2 to 13 of a copy (`custody_check_copy`); `floor`
+/// `undefined` before its first read of the host.
+#[wasm_bindgen(js_name = custodyCheckCopy)]
+pub fn custody_check_copy(
+    log: &MembershipLog,
+    object_json: String,
+    reader: String,
+    floor: JsValue,
+    now_ms: f64,
+) -> JsResult<CustodyCheckedCopy> {
+    Ok(CustodyCheckedCopy(err(
+        crate::custody::custody_check_copy(
+            log.0.clone(),
+            object_json,
+            reader,
+            floor_opt(floor)?,
+            ms(now_ms)?,
+        ),
+    )?))
+}
+
+/// A whole read with an X25519 key of a software store (tests and tools: a
+/// custodian's `enc_key` is never a software key).
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = custodyReadCopy)]
+pub fn custody_read_copy(
+    store: &SoftwareKeyStore,
+    log: &MembershipLog,
+    object_json: String,
+    reader: String,
+    floor: JsValue,
+    now_ms: f64,
+    enc_key_id: String,
+) -> JsResult<JsValue> {
+    let floor = floor_opt(floor)?;
+    ok(crate::custody::read_copy_with(
+        &*store.0,
+        &log.0,
+        &object_json,
+        &reader,
+        floor.as_ref(),
+        ms(now_ms)?,
+        &enc_key_id,
+    ))
+}
+
+/// The bridge's check (`custody_check_bridge`): the receiver's new floor.
+#[wasm_bindgen(js_name = custodyCheckBridge)]
+#[allow(clippy::too_many_arguments)]
+pub fn custody_check_bridge(
+    log: &MembershipLog,
+    object_json: String,
+    handing: String,
+    receiver: String,
+    floor: JsValue,
+    now_ms: f64,
+    storage_key: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok(crate::custody::custody_check_bridge(
+        log.0.clone(),
+        object_json,
+        handing,
+        receiver,
+        floor_opt(floor)?,
+        ms(now_ms)?,
+        storage_key,
+    ))
+}
+
+/// The Station's put check (`custody_put_check`), the slot's bytes as a
+/// `Uint8Array`: `{outcome, reason, slot, stored, slotUnreadable}`, `stored`
+/// a `Uint8Array`.
+#[wasm_bindgen(js_name = custodyPutCheck)]
+pub fn custody_put_check(
+    object_json: String,
+    link_host: String,
+    log: &MembershipLog,
+    slot: Option<Vec<u8>>,
+) -> JsResult<JsValue> {
+    to_js(&crate::custody::custody_put_check(
+        object_json,
+        link_host,
+        log.0.clone(),
+        slot,
+    ))
+}
+
+/// The slot a put's object names (`null` when it doesn't read).
+#[wasm_bindgen(js_name = custodySlotOf)]
+pub fn custody_slot_of(object_json: String) -> JsResult<JsValue> {
+    to_js(&crate::custody::custody_slot_of(object_json))
+}
+
+/// Whether the Station keeps a stored copy (its bytes, a `Uint8Array`) at
+/// its head (`custody_station_keeps`); `slot` `{hostId, deviceId}`.
+#[wasm_bindgen(js_name = custodyStationKeeps)]
+pub fn custody_station_keeps(slot: JsValue, copy: Vec<u8>, log: &MembershipLog) -> JsResult<bool> {
+    Ok(crate::custody::custody_station_keeps(
+        io_js(slot, &["hostId", "deviceId"], "slot")?,
+        copy,
+        log.0.clone(),
+    ))
+}
+
+/// The label of the Station's per-device read challenge.
+#[wasm_bindgen(js_name = custodyReadLabel)]
+pub fn custody_read_label() -> String {
+    crate::custody::custody_read_label()
+}
+
+/// `atem-unlock-request-v1`'s one reader: its fields, `time` a `bigint`.
+#[wasm_bindgen(js_name = unlockRequestParse)]
+pub fn unlock_request_parse(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok_big(crate::custody::unlock_request_parse(statement))
+}
+
+/// `SHA-256` of a request's statement.
+#[wasm_bindgen(js_name = unlockRequestHash)]
+pub fn unlock_request_hash(statement: Vec<u8>) -> String {
+    crate::custody::unlock_request_hash(statement)
+}
+
+/// The HPKE `info` of a key released to a request's `e_pub`.
+#[wasm_bindgen(js_name = unlockInfo)]
+pub fn unlock_info(
+    account: String,
+    device_id: String,
+    storage_kid: String,
+    request_hash: String,
+) -> JsResult<Vec<u8>> {
+    err(crate::custody::unlock_info(
+        account,
+        device_id,
+        storage_kid,
+        request_hash,
+    ))
+}
+
+/// A request every check of a custodian passed.
+#[wasm_bindgen]
+pub struct CheckedUnlockRequest(Arc<crate::custody::CheckedUnlockRequest>);
+
+#[wasm_bindgen]
+impl CheckedUnlockRequest {
+    /// The request's fields, `time` a `bigint`.
+    pub fn request(&self) -> JsResult<JsValue> {
+        to_js_big(&self.0.request())
+    }
+    pub fn statement(&self) -> Vec<u8> {
+        self.0.statement()
+    }
+    #[wasm_bindgen(js_name = requestHash)]
+    pub fn request_hash(&self) -> String {
+        self.0.request_hash()
+    }
+    pub fn held(&self) -> JsResult<JsValue> {
+        to_js(&self.0.held())
+    }
+    pub fn custodian(&self) -> String {
+        self.0.custodian()
+    }
+    pub fn mode(&self) -> JsResult<JsValue> {
+        to_js(&self.0.mode())
+    }
+    /// `{type: "prompt"}`, `{type: "stale_key_prompt", staleKey: {days,
+    /// host, date, text}}` or `{type: "auto_release"}`.
+    pub fn verdict(&self) -> JsResult<JsValue> {
+        to_js(&self.0.verdict())
+    }
+    pub fn confirmations(&self) -> JsResult<JsValue> {
+        to_js(&self.0.confirmations())
+    }
+}
+
+/// A custodian's checks of an unlock request (`unlock_check_request`);
+/// `mode` `"prompt"`, `"stale"` or `"auto"`. A refusal throws `kind:
+/// "custody"` with `denied`, the answer to send.
+#[wasm_bindgen(js_name = unlockCheckRequest)]
+#[allow(clippy::too_many_arguments)]
+pub fn unlock_check_request(
+    log: &MembershipLog,
+    custodian: String,
+    held_json: Option<String>,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    now_ms: f64,
+    mode: &str,
+) -> JsResult<CheckedUnlockRequest> {
+    Ok(CheckedUnlockRequest(err(
+        crate::custody::unlock_check_request(
+            log.0.clone(),
+            custodian,
+            held_json,
+            statement,
+            signature,
+            ms(now_ms)?,
+            io_name(mode, "mode (prompt, stale or auto)")?,
+        ),
+    )?))
+}
+
+/// The release log's entry for a release from `heldJson`.
+#[wasm_bindgen(js_name = unlockReleased)]
+pub fn unlock_released(held_json: String, released_at: f64) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_released(held_json, ms(released_at)?))
+}
+
+/// The release log's alarm a newer copy raises (`null` for none); `log` an
+/// array of `{hostTrustGen, epoch, storageKid, createdAt, releasedAt}`.
+#[wasm_bindgen(js_name = unlockReleaseAlarm)]
+pub fn unlock_release_alarm(log: JsValue, newer_json: String) -> JsResult<JsValue> {
+    let entries = js_sys::Array::from(&log)
+        .iter()
+        .map(|e| {
+            io_js(
+                e,
+                &[
+                    "hostTrustGen",
+                    "epoch",
+                    "storageKid",
+                    "createdAt",
+                    "releasedAt",
+                ],
+                "release log entry",
+            )
+        })
+        .collect::<JsResult<Vec<_>>>()?;
+    ok(crate::custody::unlock_release_alarm(entries, newer_json))
+}
+
+/// A grant waiting for its signature (`UnlockGrantRequest`): built at the
+/// custodian's list and clock; a WebCrypto or provider key signs
+/// `signRequest().input` after the owner's confirmations, then `finish`
+/// with the list and clock as they are after the prompt.
+#[wasm_bindgen]
+pub struct UnlockGrantRequest(Arc<crate::custody::UnlockGrantRequest>);
+
+#[wasm_bindgen]
+impl UnlockGrantRequest {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        log: &MembershipLog,
+        checked: &CheckedUnlockRequest,
+        storage_key: Vec<u8>,
+        now_ms: f64,
+        key_id: String,
+    ) -> JsResult<UnlockGrantRequest> {
+        Ok(UnlockGrantRequest(Arc::new(err(
+            crate::custody::UnlockGrantRequest::new_for_js(
+                &log.0,
+                &checked.0,
+                storage_key,
+                ms(now_ms)?,
+                key_id,
+                None,
+            ),
+        )?)))
+    }
+    /// `new` with the HPKE ephemeral `DeriveKeyPair(ikmE)` (vectors only).
+    #[cfg(feature = "test-vectors")]
+    #[wasm_bindgen(js_name = withIkm)]
+    pub fn with_ikm(
+        log: &MembershipLog,
+        checked: &CheckedUnlockRequest,
+        storage_key: Vec<u8>,
+        now_ms: f64,
+        key_id: String,
+        ikm_e: Vec<u8>,
+    ) -> JsResult<UnlockGrantRequest> {
+        Ok(UnlockGrantRequest(Arc::new(err(
+            crate::custody::UnlockGrantRequest::new_for_js(
+                &log.0,
+                &checked.0,
+                storage_key,
+                ms(now_ms)?,
+                key_id,
+                Some(ikm_e),
+            ),
+        )?)))
+    }
+    /// Purpose `unlock_grant`, a fresh confirmation every time; `bodyJson`
+    /// names the confirmations and the stale-key facts.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+    pub fn statement(&self) -> JsResult<JsValue> {
+        to_js(&self.0.statement())
+    }
+    #[wasm_bindgen(js_name = statementBytes)]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        self.0.statement_bytes()
+    }
+    pub fn signer(&self) -> String {
+        self.0.signer()
+    }
+    pub fn confirmations(&self) -> JsResult<JsValue> {
+        to_js(&self.0.confirmations())
+    }
+    pub fn verdict(&self) -> JsResult<JsValue> {
+        to_js(&self.0.verdict())
+    }
+    #[wasm_bindgen(js_name = staleKey)]
+    pub fn stale_key(&self) -> JsResult<JsValue> {
+        to_js(&self.0.stale_key())
+    }
+    #[wasm_bindgen(js_name = encappedKey)]
+    pub fn encapped_key(&self) -> Vec<u8> {
+        self.0.encapped_key()
+    }
+    pub fn ciphertext(&self) -> Vec<u8> {
+        self.0.ciphertext()
+    }
+    /// The grant `{statement, signature, encappedKey, ciphertext}`, released
+    /// only if the owner's `confirmed` (`["fresh"]`, `["fresh",
+    /// "stale_key"]`) are the verdict's, the signature is the custodian's,
+    /// and every check holds at `log` and `nowMs` after the prompt.
+    pub fn finish(
+        &self,
+        signature: Vec<u8>,
+        confirmed_: Vec<String>,
+        log: &MembershipLog,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.finish(
+            signature,
+            confirmed(confirmed_)?,
+            log.0.clone(),
+            ms(now_ms)?,
+        ))
+    }
+}
+
+/// A grant signed at once with a key of a software store (tests and tools:
+/// a custodian's key is never a software key).
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signUnlockGrant)]
+pub fn sign_unlock_grant(
+    store: &SoftwareKeyStore,
+    request: &UnlockGrantRequest,
+    confirmed_: Vec<String>,
+    log: &MembershipLog,
+    now_ms: f64,
+) -> JsResult<JsValue> {
+    ok(request.0.sign_through(
+        &*store.0,
+        &confirmed(confirmed_)?,
+        log.0.clone(),
+        ms(now_ms)?,
+    ))
+}
+
+/// A grant's statement read strictly.
+#[wasm_bindgen(js_name = unlockGrantParse)]
+pub fn unlock_grant_parse(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_grant_parse(statement))
+}
+
+/// A grant `{statement, signature, encappedKey, ciphertext}` as its wire
+/// JSON.
+#[wasm_bindgen(js_name = unlockGrantToJson)]
+pub fn unlock_grant_to_json(grant: JsValue) -> JsResult<String> {
+    err(crate::custody::unlock_grant_to_json(grant_wire(grant)?))
+}
+
+/// A grant's wire JSON read strictly.
+#[wasm_bindgen(js_name = unlockGrantFromJson)]
+pub fn unlock_grant_from_json(json: String) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_grant_from_json(json))
+}
+
+/// A grant that passed the host's checks 1 to 4.
+#[wasm_bindgen]
+pub struct UnlockCheckedGrant(Arc<crate::custody::UnlockCheckedGrant>);
+
+#[wasm_bindgen]
+impl UnlockCheckedGrant {
+    pub fn grant(&self) -> JsResult<JsValue> {
+        to_js(&self.0.grant())
+    }
+    pub fn signer(&self) -> String {
+        self.0.signer()
+    }
+    #[wasm_bindgen(js_name = storageKid)]
+    pub fn storage_kid(&self) -> String {
+        self.0.storage_kid()
+    }
+    pub fn info(&self) -> Vec<u8> {
+        self.0.info()
+    }
+    #[wasm_bindgen(js_name = encappedKey)]
+    pub fn encapped_key(&self) -> Vec<u8> {
+        self.0.encapped_key()
+    }
+    pub fn ciphertext(&self) -> Vec<u8> {
+        self.0.ciphertext()
+    }
+    /// Step 5 on what the open with `E` gave (`undefined`: it didn't open).
+    #[wasm_bindgen(js_name = finishOpen)]
+    pub fn finish_open(&self, opened: Option<Vec<u8>>) -> JsResult<Vec<u8>> {
+        err(self.0.finish_open(opened))
+    }
+}
+
+/// The host's check of a grant for its request in flight
+/// (`unlock_check_grant`).
+#[wasm_bindgen(js_name = unlockCheckGrant)]
+pub fn unlock_check_grant(
+    log: &MembershipLog,
+    grant: JsValue,
+    request: Vec<u8>,
+    account_id: String,
+    device_id: String,
+) -> JsResult<UnlockCheckedGrant> {
+    Ok(UnlockCheckedGrant(err(
+        crate::custody::unlock_check_grant(
+            log.0.clone(),
+            grant_wire(grant)?,
+            request,
+            account_id,
+            device_id,
+        ),
+    )?))
+}
+
+/// Whether a welcome's features list `host.unlock`.
+#[wasm_bindgen(js_name = unlockAllowed)]
+pub fn unlock_allowed(features: Vec<String>) -> bool {
+    crate::custody::unlock_allowed(features)
+}
+
+/// `unlock_get`'s message.
+#[wasm_bindgen(js_name = unlockGetMessage)]
+pub fn unlock_get_message(id: String, unlock_id: String) -> JsResult<String> {
+    err(crate::custody::unlock_get_message(id, unlock_id))
+}
+
+/// `unlock_answer`'s message, `body` `{type: "grant", grant}` or `{type:
+/// "denied", denied}`.
+#[wasm_bindgen(js_name = unlockAnswerMessage)]
+pub fn unlock_answer_message(id: String, unlock_id: String, body: JsValue) -> JsResult<String> {
+    err(crate::custody::unlock_answer_message(
+        id,
+        unlock_id,
+        answer_body(body)?,
+    ))
+}
+
+/// A denial `{code, reason}` (`code` snake_case, `reason` service text).
+#[wasm_bindgen(js_name = unlockDenied)]
+pub fn unlock_denied(code: &str, reason: String) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_denied(
+        io_name(code, "denied code")?,
+        reason,
+    ))
+}
+
+/// An `unlock_pending` read from its message.
+#[wasm_bindgen(js_name = unlockPendingRead)]
+pub fn unlock_pending_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_pending_read(message_json))
+}
+
+/// Whether a pending request is the hinted one.
+#[wasm_bindgen(js_name = unlockPendingMatches)]
+pub fn unlock_pending_matches(pending: JsValue, hinted: JsValue) -> JsResult<bool> {
+    err(crate::custody::unlock_pending_matches(
+        io_js(
+            pending,
+            &[
+                "id",
+                "re",
+                "unlockId",
+                "request",
+                "signature",
+                "requestHash",
+            ],
+            "pending",
+        )?,
+        unlock_plain(hinted)?,
+    ))
+}
+
+/// An `unlock_result` read from its message.
+#[wasm_bindgen(js_name = unlockResultRead)]
+pub fn unlock_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_result_read(message_json))
+}
+
+/// Host role: an `unlock_get` as the host reads it.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = unlockGetRead)]
+pub fn unlock_get_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_get_read(message_json))
+}
+
+/// Host role: an `unlock_answer` as the host reads it, with its digest.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = unlockAnswerRead)]
+pub fn unlock_answer_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::custody::unlock_answer_read(message_json))
+}
+
+/// A verified `unlock_requested` hint.
+#[wasm_bindgen]
+pub struct UnlockHint(Arc<crate::push::UnlockHint>);
+
+/// An `unlock_requested` hint's verification (`verify_unlock_hint`).
+#[wasm_bindgen(js_name = verifyUnlockHint)]
+pub fn verify_unlock_hint(
+    hint_json: String,
+    log: &MembershipLog,
+    now_ms: f64,
+    verifier: &str,
+) -> JsResult<UnlockHint> {
+    let verifier = match verifier {
+        "client" => PushVerifier::Client,
+        "relay" => PushVerifier::Relay,
+        _ => return Err(bad("verifier is client or relay")),
+    };
+    Ok(UnlockHint(err(crate::push::verify_unlock_hint(
+        hint_json,
+        log.0.clone(),
+        ms(now_ms)?,
+        verifier,
+    ))?))
+}
+
+#[wasm_bindgen]
+impl UnlockHint {
+    pub fn unlock(&self) -> JsResult<JsValue> {
+        to_js(&self.0.unlock())
+    }
+    /// `{type: "open", deviceId, encKid, sealedHash}` or `{type:
+    /// "resolved", reason, resolvedAt}`.
+    pub fn state(&self) -> JsResult<JsValue> {
+        to_js(&self.0.state())
+    }
+    #[wasm_bindgen(js_name = createdAt)]
+    pub fn created_at(&self) -> f64 {
+        self.0.created_at() as f64
+    }
+    #[wasm_bindgen(js_name = expiresAt)]
+    pub fn expires_at(&self) -> f64 {
+        self.0.expires_at() as f64
+    }
+    #[wasm_bindgen(js_name = ackJson)]
+    pub fn ack_json(&self) -> String {
+        self.0.ack_json()
+    }
+    pub fn json(&self) -> String {
+        self.0.json()
+    }
+    #[wasm_bindgen(js_name = checkSealed)]
+    pub fn check_sealed(&self) -> JsResult<()> {
+        err(self.0.check_sealed())
+    }
+    /// The request's hash `{requestHash}`, opened with an X25519 key of a
+    /// software store (tests and tools).
+    #[cfg(feature = "software-keys")]
+    pub fn open(
+        &self,
+        store: &SoftwareKeyStore,
+        enc_key_id: String,
+        device_id: String,
+    ) -> JsResult<JsValue> {
+        ok(self.0.open_with(&*store.0, &enc_key_id, &device_id))
+    }
+}
+
+/// `custody_put{request_id, object}` (host → Station).
+#[wasm_bindgen(js_name = relayCustodyPut)]
+pub fn relay_custody_put(request_id: String, object_json: String) -> JsResult<String> {
+    err(crate::station::relay_custody_put(request_id, object_json))
+}
+
+/// `custody_put_result{request_id, outcome, stored?}` (Station → host).
+#[wasm_bindgen(js_name = relayCustodyPutResult)]
+pub fn relay_custody_put_result(
+    request_id: String,
+    outcome: String,
+    stored_json: Option<String>,
+) -> JsResult<String> {
+    err(crate::station::relay_custody_put_result(
+        request_id,
+        outcome,
+        stored_json,
+    ))
+}
+
+/// `custody_put_result` from the Station's answer (`custodyPutCheck`'s
+/// object as it came back).
+#[wasm_bindgen(js_name = relayCustodyPutAnswer)]
+pub fn relay_custody_put_answer(request_id: String, answer: JsValue) -> JsResult<String> {
+    err(crate::station::relay_custody_put_answer(
+        request_id,
+        io_js(
+            answer,
+            &["outcome", "reason", "slot", "stored", "slotUnreadable"],
+            "answer",
+        )?,
+    ))
+}
+
+/// Whether a `custody_put_result` answers a `custody_put` (the same
+/// `request_id`).
+#[wasm_bindgen(js_name = relayCustodyPutResultAnswers)]
+pub fn relay_custody_put_result_answers(put: String, result: String) -> JsResult<bool> {
+    err(crate::station::relay_custody_put_result_answers(
+        put, result,
     ))
 }

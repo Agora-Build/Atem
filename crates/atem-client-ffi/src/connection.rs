@@ -944,6 +944,44 @@ impl ClientConnection {
         self.request(|a| a.send_host_enc_key_new(&request_id, now_ms))
     }
 
+    /// `unlock_get` (feature `host.unlock`; unlock custody, #234): a
+    /// custodian fetches the request of the unlock its `unlock_requested`
+    /// hint named, with what it opened from that hint (`UnlockHint.open`'s
+    /// `UnlockPlain`). Refused (`Request` "host feature not available",
+    /// nothing sealed) to a host that doesn't list `host.unlock`. The answer,
+    /// an `unlock_pending` echoing this request's `id` and `unlock_id`,
+    /// arrives as a `session` `Family` event (`unlock_pending_read`) only
+    /// when its request's SHA-256 is the hint's `request_hash`; another
+    /// request fails `on_frame` `malformed` ("not the hinted request") and
+    /// closes the channel: show the owner nothing. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`.
+    pub fn send_unlock_get(
+        &self,
+        unlock_id: String,
+        hinted: crate::custody::UnlockPlain,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let hinted = crate::custody::plain_of(&hinted)?;
+        self.request(|a| a.send_unlock_get(&unlock_id, &hinted, now_ms))
+    }
+
+    /// `unlock_answer` (feature `host.unlock`): a custodian's grant or
+    /// denial of the unlock `unlock_id`, read as the host reads it before it
+    /// is sealed. The answer, an `unlock_result` echoing this request's `id`
+    /// and `unlock_id`, arrives as a `session` `Family` event
+    /// (`unlock_result_read`). After a lost result send the same answer
+    /// again (a fresh `id`): the host gives it the outcome its first copy
+    /// got.
+    pub fn send_unlock_answer(
+        &self,
+        unlock_id: String,
+        body: crate::custody::UnlockAnswerBody,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let body = crate::custody::body_of(&body)?;
+        self.request(|a| a.send_unlock_answer(&unlock_id, &body, now_ms))
+    }
+
     /// `membership{entries}`: entries carried on the open channel (a new
     /// entry, a veto); the host answers `membership_head`.
     pub fn send_membership(&self, entries: Vec<String>, now_ms: u64) -> Result<Outgoing> {

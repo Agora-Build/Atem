@@ -154,6 +154,28 @@ unit_enum! {
         /// isn't JSON: `body_json` is absent, and the request's
         /// `statement()` shows its fields.
         Credentials,
+        /// A custodian's unlock grant (`atem-unlock-grant-v2`;
+        /// e2e-encryption.md "Unlock custody (#234)", "The grant back"):
+        /// releases one host's storage key to one unlock request, signed by
+        /// the custodian's P-256 `auth_key` over the statement's fields. **A
+        /// fresh confirmation every time**: never the 5-minute reuse, never
+        /// remembered or batched, never in the background or a notification
+        /// extension. `body_json` (always present for this purpose: a
+        /// provider refuses an `UnlockGrant` request without it) is the
+        /// statement's fields and what the owner confirms:
+        /// `{"type":"atem-unlock-grant-v2","account","signer","device_id",
+        /// "storage_kid","request_hash","sealed_hash","confirmations",
+        /// "stale_key"?}`, canonical JSON. `confirmations` lists, in order,
+        /// what the provider asks before it signs: `["fresh"]`, or
+        /// `["fresh","stale_key"]` for a copy beyond W through the stale-key
+        /// path, whose second confirmation is distinct, after the first,
+        /// and states `stale_key`'s facts, which are normative (`days`, the
+        /// key's age in whole days; `host`; `date`, after which a use of the
+        /// host means a copy of its disk is in use: "If `host` was used after
+        /// `date`, deny and reset it"; the wording is the app's). Return the
+        /// signature only once every listed confirmation was given, else
+        /// `ProviderError.Cancelled`.
+        UnlockGrant,
     }
 }
 
@@ -204,6 +226,12 @@ unit_enum! {
         ScopeDirectory,
         /// `atem-cred-grant-v1`: an index or scope grant.
         CredGrant,
+        /// `atem-custody-v1`: a host's custody copy of its storage key
+        /// (unlock custody, #234), signed by its `host_channel_key`.
+        Custody,
+        /// `atem-unlock-grant-v2`: a custodian's unlock grant (a statement
+        /// over fields: its bytes are its own signing input).
+        UnlockGrantV2,
     }
 }
 
@@ -235,8 +263,8 @@ record! {
     }
 }
 
-record! {
-    /// A chain position.
+io_record! {
+    /// A chain position (taken as an argument too: `signed_at_head`).
     pub struct LogHead {
         pub seq: u64,
         pub hash: String,
@@ -1830,6 +1858,12 @@ data_enum! {
         },
         ControlAck { ack: ControlAckInfo },
         MembershipFetch { after: u64 },
+        /// `custody_put` (unlock custody, #234): store `object_json`, a
+        /// host's custody copy for one custodian, its exact text as received
+        /// (judge it with `custody_put_check`; the link's route proof is the
+        /// put's credential). Answer `relay_custody_put_result` with the
+        /// same `request_id`.
+        CustodyPut { request_id: String, object_json: String },
     }
 }
 
@@ -1876,6 +1910,18 @@ data_enum! {
         MembershipFetchRefused { code: RelayRefusalCode },
         /// `control_ack_refused`.
         ControlAckRefused { code: RelayRefusalCode },
+        /// `custody_put_result` (unlock custody, #234): the answer to the
+        /// put `request_id` names. `outcome` is one of the put's
+        /// (`custody_put_check`'s); `stored_json` the object the slot holds
+        /// after the put, its exact text as received (always for `stored`,
+        /// `unchanged`, `custody_conflict` and `custody_superseded`, never
+        /// for `malformed` and `not_this_host`, else when the slot holds a
+        /// copy). The host reads an answer by its outcome and its `stored`.
+        CustodyPutResult {
+            request_id: String,
+            outcome: String,
+            stored_json: Option<String>,
+        },
     }
 }
 
