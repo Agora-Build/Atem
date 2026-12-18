@@ -165,10 +165,36 @@ impl AstationLink for CustodianLink {
 /// A verified host (`fake_astation`'s device) whose committed list makes
 /// the paired Astation a custodian (dev-mac), its agent locked, and that
 /// custodian holding its current file's key.
+/// The in-process agent, its `custody_unlock_finish` held while `hold`
+/// is set (a grant being judged).
+struct Holding {
+    inner: Arc<dyn CredAgentApi>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CredAgentApi for Holding {
+    fn call(
+        &self,
+        request: crate::memory::cred_agent::Request,
+    ) -> Result<crate::memory::cred_agent::Reply> {
+        if matches!(
+            request,
+            crate::memory::cred_agent::Request::CustodyUnlockFinish { .. }
+        ) {
+            while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.inner.call(request)
+    }
+}
+
 struct Rig {
     _dir: tempfile::TempDir,
     paths: CredPaths,
     agent: Arc<dyn CredAgentApi>,
+    /// Holds the agent's judgement of grants while set.
+    hold: Arc<std::sync::atomic::AtomicBool>,
     server: FakeKeyServer,
     unlock_auth_pub: [u8; 32],
     unlocks: Unlocks,
@@ -197,12 +223,17 @@ impl Rig {
         let dir = tempfile::tempdir().unwrap();
         let (paths, server, keys) = sealed_device(dir.path(), KID);
         custodian_list(&paths, &server.astation);
-        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&paths));
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agent: Arc<dyn CredAgentApi> = Arc::new(Holding {
+            inner: Arc::new(test_agent(&paths)),
+            hold: hold.clone(),
+        });
         assert!(!agent.status().unwrap().unlocked);
         Rig {
             _dir: dir,
             paths,
             agent,
+            hold,
             server,
             unlock_auth_pub: keys.unlock_auth_pub(),
             unlocks: Unlocks::new(),
@@ -1225,4 +1256,59 @@ async fn an_r9_refusal_starts_the_retry_on_both_paths() {
         "{:?}",
         out.printed
     );
+}
+
+/// Review I1 on the link path: the link's grant, while the agent judges
+/// it, is counted on the run as the r9 path's are, so an owner's denial
+/// over r9 meanwhile waits; the agent accepts the link's grant, the
+/// command reports the unlock and the held denial gets `ended`.
+#[tokio::test]
+async fn a_link_grant_being_judged_holds_an_r9_denial() {
+    use crate::runtime::custody::unlock::Judged;
+    use atem_client::session::unlock::{
+        AnswerBody, Denied, DeniedCode, UnlockAnswer, UnlockOutcome,
+    };
+    let rig = Rig::new();
+    rig.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let link = CustodianLink::new(rig.custodian(), [Script::Answer]);
+    let run = rig.unlock(link);
+    let deny = async {
+        // The agent goes on whatever happens here, so a failure fails the
+        // test instead of hanging it.
+        struct Release(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _release = Release(rig.hold.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rig.unlocks.out(1) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the link's grant never went out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (_, unlock_id) = r9::run_of(&rig).await;
+        let denied = Denied::new(DeniedCode::OwnerDenied, "no").unwrap();
+        let answer = UnlockAnswer {
+            id: uuid::Uuid::new_v4().to_string(),
+            unlock_id,
+            body: AnswerBody::Denied(denied.clone()),
+        };
+        let judged = rig.unlocks.judge_denied("dev-phone", &answer, &denied);
+        rig.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        judged
+    };
+    let (out, judged) = tokio::join!(run, deny);
+    assert_eq!(judged, Judged::Held);
+    assert_eq!(
+        out.result.unwrap().signer.as_deref(),
+        Some("dev-mac"),
+        "the unlock, never the denial"
+    );
+    let resolved = rig.unlocks.take_resolved();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].outcome, UnlockOutcome::Ended);
 }
