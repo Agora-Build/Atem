@@ -1539,6 +1539,21 @@ pub fn host_work_request_available(message_json: String, features: Vec<String>) 
     crate::host_work::host_work_request_available(message_json, features)
 }
 
+/// Whether a `work_interrupt` refusal's `detail` (`""` when it has none)
+/// refuses only its `rollback` part (`rollback task refused: …`): the stop
+/// alone would be served.
+#[wasm_bindgen(js_name = hostWorkRollbackRefused)]
+pub fn host_work_rollback_refused(detail: String) -> bool {
+    crate::host_work::host_work_rollback_refused(detail)
+}
+
+/// The contract texts of a `work_interrupt` refused for its `rollback`
+/// part: `{prefix, rollbackOfARollback, alreadyRolledBack, hostingPaused}`.
+#[wasm_bindgen(js_name = hostWorkRollbackRefusalTexts)]
+pub fn host_work_rollback_refusal_texts() -> JsResult<JsValue> {
+    to_js(&crate::host_work::host_work_rollback_refusal_texts())
+}
+
 // ------------------------------------------------------------ identity
 
 /// [`crate::identity::atem_id_ok`].

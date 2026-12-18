@@ -3762,6 +3762,26 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkInterruptRollbackAllowed(features: []), false, "none")
         }
 
+        // A work_interrupt refused for its rollback part (host-work-v1
+        // §11.2; agreed with Astation, #120 7808168877): each
+        // rollback_refusals case's verdict is hostWorkRollbackRefused's (the
+        // stop alone would be served), and the host's own reasons are
+        // hostWorkRollbackRefusalTexts' after its prefix.
+        check("host work: rollback refusals") {
+            let refusals = a(requests["rollback_refusals"]).map(o)
+            try eq(refusals.count, 11)
+            for c in refusals {
+                try eq(hostWorkRollbackRefused(detail: s(c["detail"])), c["rollback_refused"] as! Bool, s(c["name"]))
+            }
+            let texts = hostWorkRollbackRefusalTexts()
+            func detail(_ name: String) -> String {
+                s(refusals.first(where: { s($0["name"]) == name })?["detail"])
+            }
+            try eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
+            try eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
+            try eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
+        }
+
         // Session descriptors (session-v1 §4) over
         // designs/protocol/fixtures/session/descriptors-v1.json: each
         // descriptor refused (nil), or read with its optional fields as the

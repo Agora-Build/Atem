@@ -127,20 +127,29 @@ aren't carried.
   requester, any exchange `id`) is a plain `work_interrupt`: the Esc if the
   turn runs and hasn't had one in this run, never a second task, and the
   task's current status, as a `work_enqueue` retry answers.
-- **A rollback task can't be rolled back** (`forbidden`, detail `a rollback
-  task can't be rolled back`): it would stay ahead of its session's queue.
-  A plain `work_interrupt` of one is served.
+- **A rollback task can't be rolled back** (`forbidden`, detail `rollback
+  task refused: a rollback task can't be rolled back`): it would stay ahead
+  of its session's queue. A plain `work_interrupt` of one is served.
 - **One rollback task per task.** A request naming another rollback id for
-  a task that has one is `forbidden`, detail `the task already has a
-  rollback task`, nothing written, no Esc: no sender keeps the head of a
-  session's queue, and a double tap never has the agent undo the same work
-  twice. The first request again stays a retry.
+  a task that has one is `forbidden`, detail `rollback task refused: the
+  task already has a rollback task`, nothing written, no Esc: no sender
+  keeps the head of a session's queue, and a double tap never has the agent
+  undo the same work twice. The first request again stays a retry.
 - **A different request reusing the rollback id** (another task's
   interrupt, another requester, a `work_enqueue` of that id) is
   `request_id_reused`, as for `work_enqueue`.
-- **While hosting is paused** a `work_interrupt` with `rollback` is `busy`:
-  a stop alone is served then (§11.2), and the rollback is a new task. With
-  the session journal halted it is `busy`, as without `rollback`.
+- **While hosting is paused** a `work_interrupt` with `rollback` is `busy`,
+  detail `rollback task refused: hosting is paused`, once the stop's own
+  checks passed: a stop alone is served then (§11.2), and the rollback is a
+  new task. With the session journal halted it is `busy`, as without
+  `rollback`.
+- **The refusal texts are contract** (**agreed with Astation, #120
+  7808168877**; host-work-v1 §11.2): every refusal of the rollback part
+  alone, and only such a refusal, starts with `rollback task refused: `, so
+  one match tells the phone that Stop alone still works, and it offers
+  that. The host's own reasons after the prefix are exactly the three
+  above; vectors `requests-v1.json`'s `rollback_refusals`, the reader
+  `host_work::rollback_refused` (`host_work_rollback_refused`).
 
 **An older host** (no `host.interrupt_rollback`) reads `rollback` as an
 unknown field: its strict reader refuses the request (`invalid_request`), so

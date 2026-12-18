@@ -115,30 +115,32 @@ fn not_running_status(mut status: WorkStatus) -> WorkStatus {
     status
 }
 
-/// The refusal of a rollback of a rollback task (`forbidden`): it would
-/// keep it ahead of its session's queue.
-pub(super) const ROLLBACK_OF_A_ROLLBACK: &str = "a rollback task can't be rolled back";
-
-/// The refusal of a second rollback task of one task (`forbidden`): one per
-/// interrupted task, so no sender keeps the head of a session's queue and a
-/// double tap never has the agent undo the same work twice.
-pub(super) const ALREADY_ROLLED_BACK: &str = "the task already has a rollback task";
-
 /// Why a rollback task found no room: the open records' capacity or the
 /// unfinished tasks' bound (`busy`).
 const HOST_WORK_FULL: &str = "the task queue is full";
 
-/// A refusal of a `work_interrupt` with `rollback` for its rollback task
-/// (`work_enqueue`'s checks): the whole request is refused, nothing
-/// written, no Esc; its detail says so, `rollback task refused: <why>` (the
-/// check's own detail, else its code), so the client knows to send the stop
-/// alone (owner decision 2026-12-15, for Astation's agreement).
+/// A refusal of a `work_interrupt` with `rollback` for its rollback part
+/// (a rollback of a rollback task, a second rollback task, hosting paused,
+/// or `work_enqueue`'s checks of the rollback task): the whole request is
+/// refused, nothing written, no Esc; its detail says so, `rollback task
+/// refused: <why>` (the check's own detail, else its code), so the client
+/// knows to send the stop alone. The prefix and the reasons the host names
+/// itself are the shared core's contract texts (`hw::rollback_refusal`;
+/// agreed with Astation, #120 7808168877).
 fn rollback_refused(e: HostWorkError) -> HostWorkError {
     let why = e.detail.unwrap_or(std::borrow::Cow::Borrowed(e.code));
     HostWorkError {
         code: e.code,
-        detail: Some(format!("rollback task refused: {why}").into()),
+        detail: Some(hw::rollback_refusal(&why).into()),
     }
+}
+
+/// [`rollback_refused`] for one of the reasons the host names itself.
+fn rollback_refused_for(code: &'static str, why: &'static str) -> HostWorkError {
+    rollback_refused(HostWorkError {
+        code,
+        detail: Some(why.into()),
+    })
 }
 
 /// What `work_interrupt`'s checks decided ([`HostBridge::interrupt_plan`]).
@@ -499,12 +501,17 @@ impl HostBridge {
     /// 2026-12-15, for Astation's agreement), after the same checks. The
     /// answer is always what the same request without `rollback` answers;
     /// it doesn't say whether a rollback task was queued (the client asks
-    /// `work_query` of its id):
-    /// - **A rollback task can't be rolled back** (`forbidden`, with that
-    ///   detail), so none stays ahead of its session's queue.
+    /// `work_query` of its id). Every refusal of the rollback part alone
+    /// has the detail `rollback task refused: <why>` (the shared core's
+    /// contract texts, agreed with Astation, #120 7808168877), which tells
+    /// the client the stop alone would be served:
+    /// - **A rollback task can't be rolled back** (`forbidden`, `rollback
+    ///   task refused: a rollback task can't be rolled back`), so none stays
+    ///   ahead of its session's queue.
     /// - **One rollback task per task:** a request naming another rollback
-    ///   id for a task that has one is `forbidden`, `the task already has a
-    ///   rollback task` (the store's `rollback_task_of`).
+    ///   id for a task that has one is `forbidden`, `rollback task refused:
+    ///   the task already has a rollback task` (the store's
+    ///   `rollback_task_of`).
     /// - **The same request again** (a rollback task of that id, from the
     ///   same requester, for this task, of this request's digest) is a
     ///   plain `work_interrupt`: the Esc if the turn runs and hasn't had one
@@ -525,8 +532,9 @@ impl HostBridge {
     ///   stop lands even when the turn isn't shown yet (its prompt just
     ///   pasted) or is being rebound after a restart, and is written again
     ///   if an Esc wrote nothing.
-    /// - **While hosting is paused** it is `busy`: a stop alone is served
-    ///   then, and the rollback is a new task.
+    /// - **While hosting is paused** it is `busy`, `rollback task refused:
+    ///   hosting is paused`, once the stop's own checks passed: a stop alone
+    ///   is served then, and the rollback is a new task.
     pub(super) fn work_interrupt(
         &mut self,
         a: &Sender,
@@ -543,10 +551,6 @@ impl HostBridge {
         // in the request batch: a report it lost could make this a second
         // Esc (Task 27 re-review N2).
         if self.work.error {
-            return Err("busy".into());
-        }
-        // A rollback is a new task: none while hosting is paused.
-        if rollback.is_some() && !self.hosting_enabled() {
             return Err("busy".into());
         }
         // A UUID v5: a host sender's selector task, the owner's alone.
@@ -595,8 +599,10 @@ impl HostBridge {
     /// `rollback` asked of `host` (the request's), each as
     /// [`HostBridge::work_interrupt`] makes them, before anything is
     /// written: the rule (`interrupter`'s code, `busy` while it can't be
-    /// decided yet, ruling T32b), a rollback of a rollback task, the same
-    /// request again (a plain interrupt then), one rollback task per task,
+    /// decided yet, ruling T32b), a rollback while hosting is paused (a
+    /// refusal that can clear: a mailbox row waits), a rollback of a
+    /// rollback task, the same request again (a plain interrupt then), one
+    /// rollback task per task,
     /// the attempt now, a task that never started (answered `not running`,
     /// nothing done: [`Interrupt::NotRunning`]), and the rollback task
     /// checked as a `work_enqueue` of `a` ([`HostBridge::rollback_task`])
@@ -627,14 +633,19 @@ impl HostBridge {
                     Refused::Unchecked | Refused::ProjectPending | Refused::NoList
                 ),
             })?;
+        // A rollback is a new task: none while hosting is paused, when the
+        // stop alone is served (its own checks above passed, so the prefix
+        // tells the client so). It can clear.
+        if rollback.is_some() && !self.hosting_enabled() {
+            return Err(PlanRefused {
+                error: rollback_refused_for("busy", hw::ROLLBACK_HOSTING_PAUSED),
+                transient: true,
+            });
+        }
         // A rollback of a rollback task would keep it ahead of its
         // session's queue for ever.
         if rollback.is_some() && r.rollback_of.is_some() {
-            return Err(HostWorkError {
-                code: "forbidden",
-                detail: Some(ROLLBACK_OF_A_ROLLBACK.into()),
-            }
-            .into());
+            return Err(rollback_refused_for("forbidden", hw::ROLLBACK_OF_A_ROLLBACK).into());
         }
         // The same request again is a plain `work_interrupt`; another
         // rollback of a task that has one is refused (one per task).
@@ -649,11 +660,9 @@ impl HostBridge {
                         .rollback_task_of(&task_id)
                         .map_err(crate::runtime::store_busy::store_busy("rollback task"))?;
                     if existing.is_some() {
-                        return Err(HostWorkError {
-                            code: "forbidden",
-                            detail: Some(ALREADY_ROLLED_BACK.into()),
-                        }
-                        .into());
+                        return Err(
+                            rollback_refused_for("forbidden", hw::ALREADY_ROLLED_BACK).into()
+                        );
                     }
                     Some((rb, digest))
                 }

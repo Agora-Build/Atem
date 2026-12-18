@@ -3768,14 +3768,15 @@ caller's authority):
   client asks `work_query` of the rollback id, and a missing one
   (`forbidden`) after an error or a lost answer is the signal to send the
   request again.
-- **A rollback task can't be rolled back:** `forbidden`, detail `a
-  rollback task can't be rolled back` (it would stay ahead of its
-  session's queue). A plain `work_interrupt` of one is served.
+- **A rollback task can't be rolled back:** `forbidden`, detail
+  `rollback task refused: a rollback task can't be rolled back` (it would
+  stay ahead of its session's queue). A plain `work_interrupt` of one is
+  served.
 - **One rollback task per task:** a request naming another rollback id for
-  a task that has one is `forbidden`, detail `the task already has a
-  rollback task`, nothing written, no Esc (no sender keeps the head of a
-  session's queue; a double tap never undoes the same work twice). The
-  first request again stays a retry.
+  a task that has one is `forbidden`, detail `rollback task refused: the
+  task already has a rollback task`, nothing written, no Esc (no sender
+  keeps the head of a session's queue; a double tap never undoes the same
+  work twice). The first request again stays a retry.
 - **The same request again** (the same interrupted task, rollback id and
   requester, whatever the exchange `id`) is a plain `work_interrupt`: the
   Esc if the turn runs and hasn't had one in this run, never a second
@@ -3845,8 +3846,25 @@ caller's authority):
   once the Esc is handed to the worker, in one transaction with its stop
   intent: its row is the request's record. With the session journal halted
   the request is `busy`, as without `rollback`; **while hosting is paused**
-  it is `busy` too (a stop alone is served then, and the rollback is a new
-  task).
+  it is `busy`, detail `rollback task refused: hosting is paused`, once the
+  stop's own checks passed (a stop alone is served then, and the rollback
+  is a new task).
+- **The refusal texts are contract** (**agreed with Astation, #120
+  7808168877**): every refusal of the rollback part alone, and only such a
+  refusal, has a `detail` starting with `rollback task refused: ` (the
+  prefix, its trailing space included), so one match tells the client the
+  same stop without `rollback` would be served and it offers that; a
+  refusal of the stop itself (the caller's authority, the task, the
+  journal halted, a fault) never has it. After the prefix, the host's own
+  reasons are exactly `a rollback task can't be rolled back` and `the task
+  already has a rollback task` (`forbidden`) and `hosting is paused`
+  (`busy`); any other reason is the rollback task's own check's detail,
+  else its code. The shared core's `host_work::ROLLBACK_REFUSED_PREFIX`,
+  `ROLLBACK_OF_A_ROLLBACK`, `ALREADY_ROLLED_BACK` and
+  `ROLLBACK_HOSTING_PAUSED`, and its reader `host_work::rollback_refused`
+  (the bindings' `host_work_rollback_refused` and
+  `host_work_rollback_refusal_texts`); vectors `requests-v1.json`'s
+  `rollback_refusals`.
 - **An older host** (no `host.interrupt_rollback`) refuses the request at
   its strict reader (`invalid_request`: an unknown field), so nothing
   happens, no Esc either; the client core never sends it there.
@@ -3895,10 +3913,12 @@ variant, `{}`, an extra field, a bare id, `true`, `null` and a duplicate
 `task_id`; its `answers`: the interrupted task's status, `not running`
 included, answers, the rollback task's doesn't; and `gates`, whether a
 host listing a welcome's features takes each named request: its op's
-feature and each gated form's own, `rollback` among them), checked by the
-independent checker and run by the Rust, Swift, Kotlin and JS suites
+feature and each gated form's own, `rollback` among them; and
+`rollback_refusals`, the contract texts of a refusal of the rollback part,
+each with the prefix reader's verdict), checked by the independent checker
+and run by the Rust, Swift, Kotlin and JS suites
 (`host_work_request_valid`, `host_work_result_answers`,
-`host_work_request_available`).
+`host_work_request_available`, `host_work_rollback_refused`).
 
 ### 11.3 `alert_list` (`host.alerts`)
 

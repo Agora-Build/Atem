@@ -1035,6 +1035,19 @@ fn a_rollback_without_interrupt_is_forbidden() {
             forbidden()
         );
         assert!(rollback_record(&rig, &rb).is_none());
+        // While hosting is paused too: the stop's own refusal comes first,
+        // never `rollback task refused: hosting is paused`, which would
+        // tell the client a stop alone is served.
+        let config = std::mem::take(&mut rig.bridge.work.config);
+        rig.bridge.work.config_problem = Some("expected a table".into());
+        assert!(!rig.bridge.hosting_enabled());
+        assert_eq!(
+            ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)),
+            forbidden()
+        );
+        assert!(rollback_record(&rig, &rb).is_none());
+        rig.bridge.work.config = config;
+        rig.bridge.work.config_problem = None;
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 0);
     });
@@ -1042,7 +1055,9 @@ fn a_rollback_without_interrupt_is_forbidden() {
 
 /// Refused whole, nothing written or stored: with the session journal
 /// halted (`busy`, as without `rollback`), and while hosting is paused
-/// (`busy`: a stop alone is served then, a rollback is a new task).
+/// (`busy`, `rollback task refused: hosting is paused`, the contract text
+/// agreed with Astation, #120 7808168877: a stop alone is served then, a
+/// rollback is a new task).
 #[test]
 fn a_rollback_is_refused_whole_when_it_cant_be_queued() {
     local_test(async |root| {
@@ -1058,10 +1073,11 @@ fn a_rollback_is_refused_whole_when_it_cant_be_queued() {
         let config = std::mem::take(&mut rig.bridge.work.config);
         rig.bridge.work.config_problem = Some("expected a table".into());
         assert!(!rig.bridge.hosting_enabled());
-        assert_eq!(
-            ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)),
-            busy()
-        );
+        let paused = ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb));
+        assert_eq!(paused, rollback_refused("busy", "hosting is paused"));
+        assert!(hw::rollback_refused(
+            paused.unwrap_err().detail.as_deref().unwrap()
+        ));
         assert_eq!(pending_write(&rig, &attempt), None);
         assert!(rollback_record(&rig, &rb).is_none());
         rig.bridge.work.config = config;
@@ -1234,8 +1250,9 @@ fn a_rollback_task_runs_next_on_its_session() {
 }
 
 /// A rollback task can't be rolled back (it would stay ahead of its
-/// session's queue): `forbidden`, with that detail, nothing stored. A plain
-/// `work_interrupt` of it is served.
+/// session's queue): `forbidden`, `rollback task refused: a rollback task
+/// can't be rolled back`, nothing stored. A plain `work_interrupt` of it is
+/// served.
 #[test]
 fn a_rollback_task_cant_be_rolled_back() {
     local_test(async |root| {
@@ -1252,10 +1269,7 @@ fn a_rollback_task_cant_be_rolled_back() {
         let rb2 = rollback_id();
         assert_eq!(
             ask(&mut rig, &phone, Q::InterruptRollback(&rb, &rb2)),
-            Err(HostWorkError {
-                code: "forbidden",
-                detail: Some("a rollback task can't be rolled back".into()),
-            })
+            rollback_refused("forbidden", "a rollback task can't be rolled back")
         );
         assert!(rollback_record(&rig, &rb2).is_none());
         assert_eq!(task_count(&rig), tasks);
@@ -1411,8 +1425,9 @@ fn a_rollback_refused_for_its_task_says_so_and_sends_no_esc() {
 }
 
 /// One rollback task per task: a second request naming another rollback
-/// id (a double tap) is `forbidden`, `the task already has a rollback
-/// task`, with no Esc and nothing stored, a running task's as a done one's;
+/// id (a double tap) is `forbidden`, `rollback task refused: the task
+/// already has a rollback task`, with no Esc and nothing stored, a running
+/// task's as a done one's;
 /// the first request again stays a retry (a plain `work_interrupt`).
 #[test]
 fn a_task_gets_one_rollback_task() {
@@ -1421,10 +1436,7 @@ fn a_task_gets_one_rollback_task() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        let already = Err(HostWorkError {
-            code: "forbidden",
-            detail: Some("the task already has a rollback task".into()),
-        });
+        let already = rollback_refused("forbidden", "the task already has a rollback task");
         // A running task, tapped twice.
         let task = phone_task(&mut rig, &phone, "ONE_ROLLBACK", start + HOUR);
         turn_journaled(&mut rig, &task, "ONE_ROLLBACK").await;
