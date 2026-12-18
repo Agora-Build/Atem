@@ -13,12 +13,18 @@
 //! clock (the Station's `not_a_custodian`, excused after a fresh fetch);
 //! the runtime killed at each crash point (the agent's live rotation taken
 //! up and finished); a frozen list (no copies). `atem status`'s `Custody:`
-//! line at each step. The host's clocks are the debug host clock, moved by
-//! the tests.
+//! line at each step. And `atem pair` itself (row 12) through the real
+//! binary on an unpaired profile, the fake Astation running the ceremony:
+//! fresh device keys (an earlier pairing's key files retired, its custody
+//! alarm cleared), no escrow, and the CLI's wait for the first rotation,
+//! complete or custody pending. The host's clocks are the debug host
+//! clock, moved by the tests.
 #![cfg(target_os = "linux")]
 mod support;
 
-use support::custody::{DAY, HOST, OLD_KID, PUT_DEADLINE, Rig, Setup, Via};
+use serde_json::Value;
+use support::astation::{ASTATION, Ceremony, Event};
+use support::custody::{ACCOUNT, DAY, HOST, OLD_KID, PUT_DEADLINE, Rig, Setup, Via};
 use support::r9log::MAC;
 
 const PAD: &str = "dev-pad";
@@ -698,4 +704,211 @@ fn a_rotation_that_cant_complete_is_superseded_after_a_day() {
         begun[1].starts_with("custody epoch 2 (generation 1) begun (keep_alive)"),
         "{begun:?}"
     );
+}
+
+/// The next message of type `kind` the runtime sent the fake Astation, and
+/// its link; the types of the messages before it go to `seen`.
+#[track_caller]
+fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rig.astation.events.recv_timeout(left) {
+            Ok(Event::Message(link, value)) if value["type"] == kind => return (link, value),
+            Ok(Event::Message(_, value)) => {
+                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
+            }
+            Ok(_) => {}
+            Err(_) => panic!("Astation never got {kind} (got {seen:?})"),
+        }
+    }
+}
+
+/// `atem pair` through the real binary on the rig's unpaired profile (the
+/// custody plan's row 12), its runtime behind the custody gate: the
+/// pairing-code link Astation grants, the ceremony on it (the account's
+/// list grown with this host's `add_host` and `host_enc_key`), the codes
+/// confirmed, the certificate sent; then the Station serves the account's
+/// list and requires the proxied proof, and the runtime's next link (the
+/// operation's proves no route, ruling O7) becomes the rig's. The CLI, the
+/// reveal, and the types of what the runtime sent Astation meanwhile.
+fn pair(rig: &mut Rig, ceremony: &mut Ceremony) -> (support::Frontend, Value, Vec<String>) {
+    let mut cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
+    let mut seen = Vec::new();
+    let (link, commit) = astation_saw(rig, "verifyCommit", &mut seen);
+    rig.astation
+        .send(link, ceremony.verify_keys(&commit["data"]).to_string());
+    let (_, reveal) = astation_saw(rig, "verifyReveal", &mut seen);
+    let (certificate, _) = ceremony
+        .device_verified(&reveal["data"], true)
+        .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"));
+    cli.shows("Does the code on your Mac match? Type y or n:");
+    cli.send(b"y\r");
+    rig.astation.send(link, certificate.to_string());
+    std::mem::swap(&mut rig.log, &mut ceremony.log);
+    rig.station().set_log(&rig.log);
+    rig.station().require_proof(ASTATION, HOST);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    rig.link = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rig.astation.events.recv_timeout(left) {
+            Ok(Event::Authenticated(n)) if n > link => break n,
+            Ok(Event::Message(_, value)) => {
+                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
+            }
+            Ok(_) => {}
+            Err(_) => panic!(
+                "the runtime's link never reconnected after the pairing\n{}",
+                cli.written()
+            ),
+        }
+    };
+    (cli, reveal, seen)
+}
+
+/// The CLI wrote `text` (within the CLI's wait and a margin).
+#[track_caller]
+fn cli_wrote(cli: &support::Frontend, text: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !cli.written().contains(text) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the CLI never wrote {text:?}:\n{}",
+            cli.written()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The custody plan's row 12 through the real `atem pair`, behind the
+/// gate, on a profile an earlier pairing (generation 1) left its keys and a
+/// custody alarm on: the ceremony reveals fresh device keys, not the ones
+/// pinned before; at the pin the old key files are retired
+/// (`<name>.retired-<stamp>`, byte for byte) and the CLI says the alarm of
+/// generation 1 is cleared; no `storageKeyRotate` goes. The operation ends;
+/// the runtime's next link proves its route, the first rotation of
+/// generation 2 (`pairing`) is sealed for the Mac and completes, the plain
+/// `device_keys` file goes, and the CLI, which waited for it, says custody
+/// is complete with the runtime's `Custody:` line and exits 0.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
+    let mut rig = Rig::start(Setup::pairing(2));
+    let old = support::custody::write_old_keys(&rig.sandbox, 1, true);
+    let cred = rig.sandbox.config().join("cred");
+    let trust: Value =
+        serde_json::from_slice(&std::fs::read(cred.join("state.json")).unwrap()).unwrap();
+    let old_sign_pub = trust["astations"][ASTATION]["device_sign_pub"].clone();
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    let (mut cli, reveal, seen) = pair(&mut rig, &mut ceremony);
+    assert_ne!(
+        reveal["data"]["device_sign_pub"], old_sign_pub,
+        "fresh keys, not the ones pinned before"
+    );
+    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.heads();
+    rig.until_complete(1);
+    cli_wrote(&cli, "Custody complete");
+    assert!(cli.exits(), "{}", cli.written());
+    let written = cli.written();
+    for line in [
+        "Device verified with Astation",
+        "This device's old keys were retired",
+        "The custody alarm of generation 1 (never_written) is cleared: this pairing is generation 2",
+        "Waiting up to 60 s for the first custody rotation",
+        "Custody: sealed for 1 custodian (epoch 1, generation 2)",
+    ] {
+        assert!(written.contains(line), "{line:?} in:\n{written}");
+    }
+    assert!(
+        !seen.iter().any(|kind| kind == "storageKeyRotate"),
+        "no escrow: {seen:?}"
+    );
+    rig.serve_for(500);
+    while let Ok(event) = rig.astation.events.try_recv() {
+        if let Event::Message(_, value) = event {
+            assert_ne!(value["type"], "storageKeyRotate", "no escrow");
+        }
+    }
+    // The old key files, set aside as they were.
+    for (path, bytes) in &old {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let aside: Vec<String> = std::fs::read_dir(&cred)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{name}.retired-")))
+            .collect();
+        assert_eq!(aside.len(), 1, "{name}: {aside:?}");
+        assert_eq!(
+            &std::fs::read(cred.join(&aside[0])).unwrap(),
+            bytes,
+            "{name}"
+        );
+    }
+    // Custody no longer pending: generation 2's first rotation holds the
+    // current key, the plain file is gone, and the Mac's copy opens it.
+    let status = rig.custody_status();
+    assert_eq!(status["pending"], false, "{status}");
+    assert_eq!(status["last_complete"]["host_trust_gen"], 2, "{status}");
+    assert_ne!(rig.kid_of("device_keys.sealed").as_deref(), Some(OLD_KID));
+    assert!(
+        !rig.plain_keys(),
+        "the plain file goes at the first rotation"
+    );
+    rig.open(MAC);
+    let copy = rig.slot(MAC).expect("the Mac's copy");
+    assert_eq!(
+        copy.body().rotation.prev_storage_kid,
+        None,
+        "a first sealing"
+    );
+}
+
+/// The custody plan's row 12, ruling O7: `atem pair` on a fresh profile
+/// behind the gate, its runtime's next link never served by the Station (no
+/// proof, no `heads`): after 60 s the CLI says custody is pending, with the
+/// runtime's `Custody:` line (waiting for the Station link) and that `atem
+/// status` shows when it completes, and exits 0: the pairing succeeded. The
+/// plain `device_keys` file stays; once the Station serves the link the
+/// first rotation completes, and `atem status` says so.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
+    let mut rig = Rig::start(Setup::pairing(1));
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    let (mut cli, _, seen) = pair(&mut rig, &mut ceremony);
+    cli_wrote(&cli, "Custody pending");
+    assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
+    let written = cli.written();
+    for line in [
+        "Custody: pending: no custodian holds this host's storage key yet",
+        "a rotation waits for the Station link (its route proof and heads)",
+        "`atem status` shows when it completes",
+    ] {
+        assert!(written.contains(line), "{line:?} in:\n{written}");
+    }
+    assert!(!written.contains("old keys were retired"), "none to retire");
+    assert!(!written.contains("custody alarm"), "no alarm");
+    assert!(
+        !seen.iter().any(|kind| kind == "storageKeyRotate"),
+        "{seen:?}"
+    );
+    assert!(
+        rig.plain_keys(),
+        "the plain file stays until the first rotation"
+    );
+    assert_eq!(rig.custody_status()["pending"], true);
+    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.heads();
+    rig.until_complete(1);
+    rig.custody_line("sealed for the Mac", |l| {
+        l == "sealed for 1 custodian (epoch 1, generation 1)"
+    });
+    assert!(!rig.plain_keys());
 }
