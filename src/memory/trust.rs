@@ -68,6 +68,12 @@ pub struct TrustStore {
     /// again. `atem unpair` then sets them aside; `atem pair` verifies new ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoked: Option<RevokedBy>,
+    /// The accounts the verifications `forget_retired_keys` forgot named
+    /// (unlock custody's fresh keys, plan row 12): until the new
+    /// verification is saved, a re-pair of one of them keeps its remembered
+    /// project names (row 12's re-review, M6), across a crash too.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired_accounts: BTreeSet<String>,
     #[serde(default)]
     astations: HashMap<String, AstationTrust>,
     #[serde(default)]
@@ -345,11 +351,28 @@ impl TrustStore {
     /// must still never hit a new key) and custody's state (its records
     /// are per generation).
     pub fn forget_retired_keys(&mut self) {
+        self.retired_accounts.extend(
+            self.astations
+                .values()
+                .map(|entry| entry.data_account.clone())
+                .filter(|account| !account.is_empty()),
+        );
         self.astations.clear();
         self.home_astation = None;
         self.escrowed_storage_kid = None;
         self.escrow_unanswered = false;
         self.revoked = None;
+    }
+
+    /// The accounts `forget_retired_keys` forgot verifications of, since the
+    /// last verification saved under custody's gate.
+    pub fn retired_accounts(&self) -> &BTreeSet<String> {
+        &self.retired_accounts
+    }
+
+    /// The new verification is saved: the retired accounts are done with.
+    pub fn clear_retired_accounts(&mut self) {
+        self.retired_accounts.clear();
     }
 
     /// The home Astation, or, for a step-1 store whose home was never set,

@@ -735,8 +735,10 @@ pub(crate) async fn verify_device<U: OpUi>(
             let failure = code_failure(CodeAnswer::Interrupted).expect("a failure");
             return Err(abandon_verification(client, &paths.trust, astation_id, failure).await);
         }
-        // A rerun is only for the device list: no answer pins none.
-        Some(Err(_)) if ceremony.rerun => {
+        // A rerun is only for the device list: no answer pins none. Under
+        // unlock custody's gate the same: the pairing's fresh keys were
+        // never verified, so it isn't done (the re-review's M9).
+        Some(Err(_)) if ceremony.rerun || ceremony.custody => {
             let secs = ceremony.first_reply.as_secs();
             let failure = VerifyFailure::local(
                 format!("no answer from Astation within {secs} s on atem"),

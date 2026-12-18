@@ -648,6 +648,12 @@ impl CredAgent {
             #[cfg(test)]
             trust_loads: 0,
         };
+        // A retired plain key file a crash left (unlock custody's fresh
+        // keys, plan row 12: its old keys have no pin) is deleted,
+        // overwritten first.
+        for (file, error) in crate::memory::verification::wipe_retired_plain(&agent.paths) {
+            eprintln!("cred agent: {file} couldn't be deleted ({error}); delete it");
+        }
         // An unlock's swap of the current file and .prev that a crash cut
         // short is finished or undone first (custody_grant.rs): no file is
         // lost, and nothing reads the key files before it.

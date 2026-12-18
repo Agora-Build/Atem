@@ -2490,8 +2490,18 @@ until the cutover, `OpEnv::custody`; the plan owner's ruling of
      and this Astation becomes the home.
   4. The retired plain `device_keys` is deleted, overwritten first; the
      retired sealed files stay aside (the coordinator's ruling M3: they
-     can be deleted once the new pairing works).
+     can be deleted once the new pairing works). A retired plain file a
+     crash left before this step is deleted, overwritten first, at the
+     cred agent's next start or the next gated verification (its keys have
+     no pin by then; row 12's re-review, M8).
 
+  The project names remembered for the accounts the forgotten
+  verifications named are kept: a re-pair of the same account keeps them
+  (`TrustStore::retired_accounts`, kept until the new verification is
+  saved; the re-review's M6).
+
+  A `verifyCommit` Astation leaves unanswered is a failure: nothing is
+  pinned and the pairing isn't done (the re-review's M9).
   A crash after step 1 leaves no pin of the old keys anywhere, so
   `custody_begin` finds the device unverified (nothing is sealed in the
   new generation) and an agent restarted from an old plain file finds no
@@ -2502,7 +2512,8 @@ until the cutover, `OpEnv::custody`; the plan owner's ruling of
   draws when it re-seals a plain file at its start, avoid every kid
   custody's records name (`custody::recorded_kids`, read once; at most 64
   draws), so an older generation's record never reads the new file as its
-  own (row 12's review, I2).
+  own (row 12's review, I2); the new sealed file's also avoids the kids of
+  the sealed files on disk, retired ones included (the re-review's M7).
 - **No escrow.** No `storageKeyRotate` goes; the runtime's first custody
   rotation (the trigger `pairing`) seals the storage key to the
   custodians.

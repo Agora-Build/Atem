@@ -577,8 +577,12 @@ pub fn complete_verification(
         Some(fresh) => {
             let storage_key = new_storage_key();
             // Never a kid custody's records name: an older generation's
-            // record would read the new file as its own (plan row 12, I2).
-            let recorded = crate::memory::custody::recorded_kids(paths);
+            // record would read the new file as its own (plan row 12, I2);
+            // nor one a sealed file on disk carries, retired ones included
+            // (the escrowed kid among them, which the forget before the pin
+            // cleared from cred/state.json: the re-review's M7).
+            let mut recorded = crate::memory::custody::recorded_kids(paths);
+            recorded.extend(sealed_kids_on_disk(paths));
             let storage_kid = staged
                 .pick_storage_kid_avoiding("", &recorded, new_storage_kid)
                 .ok_or_else(|| anyhow!("no free storage key id was drawn"))?;
@@ -630,10 +634,13 @@ pub fn complete_verification(
         let first = current.verified(astation_id).is_none();
         // Accounts the Astations verified before this one name: what is
         // stored for them may be theirs, so a first verification keeps it.
-        let named_elsewhere: std::collections::BTreeSet<String> = current
+        // So do the accounts the retired keys' verifications named: a
+        // re-pair of the same account keeps its names (the re-review's M6).
+        let mut named_elsewhere: std::collections::BTreeSet<String> = current
             .verified_entries()
             .map(|entry| entry.data_account.clone())
             .collect();
+        named_elsewhere.extend(current.retired_accounts().iter().cloned());
         current.confirm_since(astation_id, device_verified, checked_epoch)?;
         let newer = current
             .verified(astation_id)
@@ -661,6 +668,9 @@ pub fn complete_verification(
                     &state.account,
                 )?;
             }
+        }
+        if custody {
+            current.clear_retired_accounts();
         }
         current.save_to(&paths.trust)?;
         // Grants are for this verification's state's kid: installed unless
@@ -705,8 +715,9 @@ pub fn complete_verification(
     };
     let mut warnings = Vec::new();
     // Pinned: a retired plain `device_keys` is deleted, overwritten first
-    // (the coordinator's ruling M3): it holds the old keys in plain. The
-    // retired sealed files stay aside.
+    // (the coordinator's ruling M3): it holds the old keys in plain; so is
+    // one an earlier run left (a crash before its wipe: the re-review's
+    // M8). The retired sealed files stay aside.
     let retired_line = custody
         .then(|| retirement_line(paths, &retired, &mut warnings))
         .flatten();
@@ -933,20 +944,17 @@ fn retirement_line(
             .to_string_lossy()
             .into_owned()
     };
+    for (file, error) in wipe_retired_plain(paths) {
+        warnings.push(format!(
+            "the old plain keys couldn't be deleted ({error}); delete {}",
+            paths.dir.join(file).display()
+        ));
+    }
     let mut kept = Vec::new();
     let mut deleted = false;
     for (path, aside) in moved {
-        if *path == paths.device_keys {
-            match wipe_file(aside) {
-                Ok(()) => deleted = true,
-                Err(error) => {
-                    warnings.push(format!(
-                        "the old plain keys couldn't be deleted ({error:#}); delete {}",
-                        aside.display()
-                    ));
-                    kept.push(name_of(path));
-                }
-            }
+        if *path == paths.device_keys && aside.symlink_metadata().is_err() {
+            deleted = true;
         } else {
             kept.push(name_of(path));
         }
@@ -973,6 +981,52 @@ fn retirement_line(
         "This device's old keys were retired for the fresh ones this pairing verified ({}).",
         parts.join("; ")
     ))
+}
+
+/// Deletes every retired plain key file in the cred directory
+/// (`device_keys.retired-<stamp>`, which only custody's fresh keys leave,
+/// `retire_key_files`), each overwritten first: the one a verification just
+/// retired, and one a crash between an earlier retirement and its wipe
+/// left (the re-review's M8). Run once a gated verification's pins are
+/// saved, and at every cred agent start: by then the old keys have no pin
+/// (`forget_old_keys_before_pin`), so nothing needs them. The files that
+/// couldn't be deleted, with why.
+pub(crate) fn wipe_retired_plain(paths: &CredPaths) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(&paths.dir) else {
+        return Vec::new();
+    };
+    let mut failed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_retired_plain = name
+            .strip_prefix("device_keys.retired-")
+            .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()));
+        if is_retired_plain && let Err(error) = wipe_file(&entry.path()) {
+            failed.push((name, format!("{error:#}")));
+        }
+    }
+    failed
+}
+
+/// The storage kids of the sealed key files on disk: the current one, a
+/// rotation's `.next`, `.prev` and `.swap`, and retired ones
+/// (`device_keys.sealed*.retired-<stamp>`). A file that doesn't read names
+/// none.
+fn sealed_kids_on_disk(paths: &CredPaths) -> std::collections::BTreeSet<String> {
+    let Ok(entries) = std::fs::read_dir(&paths.dir) else {
+        return Default::default();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("device_keys.sealed")
+        })
+        .filter_map(|entry| SealedDeviceKeys::load_from(&entry.path()).ok().flatten())
+        .map(|sealed| sealed.storage_kid)
+        .collect()
 }
 
 /// Overwrites `path` with zeros (its length, synced), then removes it and
@@ -2998,6 +3052,165 @@ mod ceremony_tests {
             trust.pick_storage_kid_avoiding("", &recorded, || "0a0b0c0d".into()),
             None
         );
+    }
+
+    /// The project names remembered for the account `acct` (`h1.` hashes
+    /// stay valid under the regranted `K`).
+    fn names_of_acct(paths: &CredPaths) -> usize {
+        crate::memory::project_names::ProjectNames::load_from(&paths.project_names)
+            .unwrap()
+            .len("acct")
+    }
+
+    /// The re-review's M6: a gated re-pair of the same account keeps the
+    /// project names remembered while its earlier pairing verified it,
+    /// though every verification goes before the pin (the forgotten
+    /// accounts are kept until the new verification is saved, across a
+    /// crash too); a re-pair under another account still drops a name
+    /// stored before that account was verified.
+    #[test]
+    fn a_custody_re_pair_of_the_same_account_keeps_its_project_names() {
+        for crash in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (paths, agent, fake, _) = old_device_unlocked(dir.path());
+            crate::memory::project_names::remember(
+                &paths.project_names,
+                "acct",
+                [(
+                    "h1.11112222.aa".to_string(),
+                    "github.com/agora/atem".to_string(),
+                )],
+            )
+            .unwrap();
+            let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+            let (handshake, certificate) = start(&paths, &fake, keys, 8, 3);
+            forget_old_keys_before_pin(&paths, &agent).unwrap();
+            if crash {
+                // A crash right after the pin: the retry is a new ceremony.
+                let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+                let (retry, again) = start(&paths, &fake, keys, 9, 3);
+                forget_old_keys_before_pin(&paths, &agent).unwrap();
+                complete_verification(
+                    &paths,
+                    &agent,
+                    ASTATION_ID,
+                    retry.into_keys(),
+                    &fake.sign(&again.encode()),
+                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &[],
+                )
+                .unwrap();
+            } else {
+                complete_verification(
+                    &paths,
+                    &agent,
+                    ASTATION_ID,
+                    handshake.into_keys(),
+                    &fake.sign(&certificate.encode()),
+                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &[],
+                )
+                .unwrap();
+            }
+            assert_eq!(names_of_acct(&paths), 1, "crash {crash}: kept");
+            let trust = TrustStore::load_from(&paths.trust).unwrap();
+            assert!(trust.retired_accounts().is_empty(), "crash {crash}");
+        }
+    }
+
+    /// The re-review's M7: the new storage kid avoids the kids of the
+    /// sealed files on disk, retired ones included (the escrowed kid the
+    /// forget before the pin cleared from cred/state.json among them).
+    #[test]
+    fn a_custody_storage_kid_never_names_a_sealed_file_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, agent, fake, _) = old_device_unlocked(dir.path());
+        let old_kid = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
+            .unwrap()
+            .unwrap()
+            .storage_kid;
+        let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+        let (handshake, certificate) = start(&paths, &fake, keys, 8, 3);
+        forget_old_keys_before_pin(&paths, &agent).unwrap();
+        assert_eq!(
+            TrustStore::load_from(&paths.trust).unwrap().escrowed_kid(),
+            None
+        );
+        crate::memory::storage_key::force_kids(&[&old_kid, "3a3b3c3d"]);
+        complete_verification(
+            &paths,
+            &agent,
+            ASTATION_ID,
+            handshake.into_keys(),
+            &fake.sign(&certificate.encode()),
+            &state(&fake, EncryptionMode::Off, None, 4),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            SealedDeviceKeys::load_from(&paths.device_keys_sealed)
+                .unwrap()
+                .unwrap()
+                .storage_kid,
+            "3a3b3c3d"
+        );
+    }
+
+    /// The re-review's M8: a crash after the old files were set aside and
+    /// before the retired plain keys were wiped leaves
+    /// `device_keys.retired-<stamp>`; the cred agent's next start deletes
+    /// it (its keys have no pin), and so does the next gated verification
+    /// once its pins are saved.
+    #[test]
+    fn a_retired_plain_file_a_crash_left_is_wiped_at_the_next_start_or_verification() {
+        for at in ["agent", "verification"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (paths, agent, fake, _) = old_device_unlocked(dir.path());
+            let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+            let (handshake, certificate) = start(&paths, &fake, keys, 8, 3);
+            forget_old_keys_before_pin(&paths, &agent).unwrap();
+            crash_at(&paths, "after_retire");
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                complete_verification(
+                    &paths,
+                    &agent,
+                    ASTATION_ID,
+                    handshake.into_keys(),
+                    &fake.sign(&certificate.encode()),
+                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &[],
+                )
+            }));
+            assert!(crashed.is_err());
+            assert_eq!(retired(&paths.dir, "device_keys").len(), 1, "{at}: left");
+            if at == "agent" {
+                drop(test_agent(&paths));
+            } else {
+                // The retry (it retires what the crashed run wrote).
+                drop(agent);
+                let agent = test_agent(&paths);
+                // The agent's start already wiped it: put one back, as if
+                // the agent never restarted.
+                crate::paths::write_test_file(
+                    &paths.dir.join("device_keys.retired-1700000000"),
+                    b"old plain keys",
+                );
+                let keys = ceremony_keys(&paths, &agent, false, true).unwrap();
+                let (handshake, certificate) = start(&paths, &fake, keys, 9, 3);
+                forget_old_keys_before_pin(&paths, &agent).unwrap();
+                complete_verification(
+                    &paths,
+                    &agent,
+                    ASTATION_ID,
+                    handshake.into_keys(),
+                    &fake.sign(&certificate.encode()),
+                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &[],
+                )
+                .unwrap();
+            }
+            assert!(retired(&paths.dir, "device_keys").is_empty(), "{at}: wiped");
+        }
     }
 
     #[test]

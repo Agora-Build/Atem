@@ -2256,6 +2256,57 @@ fn a_crash_after_the_pin_leaves_no_old_key_pinned() {
     });
 }
 
+/// The re-review's M9: behind the custody gate, a verification whose
+/// `verifyCommit` Astation doesn't answer is a failure (nothing pinned, no
+/// wait for a custody rotation), as a rerun's is: never "this device stays
+/// verified with its existing keys".
+#[test]
+fn an_unanswered_verification_behind_the_custody_gate_fails() {
+    local(async {
+        let dir = Rc::new(short_dir());
+        let profile = dir.path().join("profile");
+        paired(&profile);
+        let (url, mut peer) = Peer::listen().await;
+        let keys = CredPaths::in_dir(&profile);
+        let rt = Runtime::start_full(
+            dir,
+            Some(&url),
+            Arc::new(test_agent(&keys)),
+            |_| {},
+            |env| {
+                env.with_custody(true)
+                    .with_first_reply_wait(Duration::from_millis(300))
+            },
+        )
+        .await;
+        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
+        peer.next("verifyCommit").await;
+        let error = op.done().await.unwrap_err();
+        assert_eq!(
+            error,
+            crate::pair_verify::PAIRED_NOT_VERIFIED,
+            "{:?}",
+            op.printed
+        );
+        assert!(
+            op.printed
+                .iter()
+                .any(|l| l.contains("didn't answer the verification")),
+            "{:?}",
+            op.printed
+        );
+        assert!(
+            !op.printed.iter().any(|l| l.contains("stays verified")),
+            "{:?}",
+            op.printed
+        );
+        assert_eq!(op.custody_gen, None);
+        let pairing = crate::paths::ProfilePaths::in_dir(&rt.profile).pairing;
+        assert!(!pairing.membership.exists(), "nothing pinned");
+        rt.shutdown().await;
+    });
+}
+
 /// Where the first printed line containing `needle` is.
 fn line_with(printed: &[String], needle: &str) -> usize {
     printed
