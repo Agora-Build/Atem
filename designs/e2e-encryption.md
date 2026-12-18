@@ -28,12 +28,11 @@ planning (2026-10-09), hardened after an independent security review the
 same day (see "Review findings"). The recovery secret (4) was built as r9's
 Recovery Kit (`crates/atem-client`, Atem v0.8.0; "Recovery kit").
 **Not implemented:** build steps 3, 5, 7 and 8 on the atem side: device-signed
-memory writes and bound associated data, the revocation list, the Station
-calls of the credentials read path (the HTTP wire of the Station's
-`/api/cred/v1` isn't agreed yet), `atem cred add`, auto-unlock and ticket
-rolling (`atem cred unlock|lock|projects` are built, and so is the host's
-credentials read path above its Station calls: the cred agent's credential
-ops, the floor, `atem cred get|list` and `resolve_anthropic`; "Reading").
+memory writes and bound associated data, the revocation list, `atem cred
+add`, auto-unlock and ticket rolling (`atem cred unlock|lock|projects` are
+built, and so is the host's credentials read path with its Station calls
+over HTTP: the cred agent's credential ops, the floor, `atem cred get|list`
+and `resolve_anthropic`; "Reading").
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081):** the
 credential formats are pinned, with vectors, in "Credentials formats (build
 step 5)" and "Test vectors (build step 5)"; the `credentials` launch mode's
@@ -325,7 +324,7 @@ Built: `atem-cred-grant-v1`, `atem-scope-directory-v1`,
 `atem-cred-row-v1`, `atem-cred-manifest-v1` on Atem's read path (their
 formats, signing and verification in the shared core,
 `atem_client::credentials`, agreed for #236; the read path in `src/creds/`,
-its Station calls waiting for the API's wire). **Not implemented:**
+its Station calls over HTTP). **Not implemented:**
 `atem-revoked-v1`,
 `atem-mem-write-v1` and
 `atem-sign-veto-v1` (build steps 3–5; the veto went with the withdrawn
@@ -3520,14 +3519,15 @@ named after it was sealed is sealed again, never sent under that hash.
 step 5)" in the shared core (`atem_client::credentials`, with UniFFI and WASM
 exports), and the host's read path ("Reading", "Commands": `src/creds/`, the
 cred agent's credential ops in `src/memory/cred_keys.rs`, the floor in
-`cred/cred_floors.json`, `atem cred get|list`, `resolve_anthropic`) and the
-wire of its Station calls ("The Station's credentials read API", agreed
-with Astation, #236 7727695169). **Not implemented:** the HTTP binding of
-those calls: Astation builds the Station's side first (its step 4, posted
-when it is on station-dev), and until then atem calls nothing
-(`creds::station::API_PENDING`, exit 1; debug builds read a stand-in,
-`ATEM_TEST_CRED_STATION`); `atem cred add` (build step 8); the
-`credentials` launch mode. The formats, the read rules and the `credentials`
+`cred/cred_floors.json`, `atem cred get|list`, `resolve_anthropic`) and its
+Station calls over HTTP ("The Station's credentials read API", agreed with
+Astation, #236 7727695169; `creds::station::HttpStation`; the Station's
+side on station-dev since Astation #345; debug builds can read a stand-in
+instead, `ATEM_TEST_CRED_STATION`). A value read end to end waits for
+Astation's credential editor (its step 5): until a manager commits a
+directory, `GET device` answers `"directory": null` and a read is exit 3.
+**Not implemented:** `atem cred add` (build step 8); the `credentials`
+launch mode. The formats, the read rules and the `credentials`
 launch mode below were updated for Atem #236 (2026-12-13), and again after
 an independent review of that draft (the "review" findings cited below),
 and are agreed with Astation (#236 7671136081); the owner decided questions 2
@@ -3691,7 +3691,7 @@ no record) runs `atem pair verify` again, and the new ceremony's values are
 carried from then on. Until one or the other, no custodian seals a grant to
 that host, which reads exit 3.
 
-### Reading (`atem cred get`) (built; its Station calls wait for the API's wire)
+### Reading (`atem cred get`) (built, over HTTP)
 
 ```mermaid
 sequenceDiagram
@@ -3854,9 +3854,12 @@ text above leaves a case open, for Astation's confirmation):
   may need (each scope in the directory up to the first this read isn't
   granted: no fetch logged), then the one row it returns; a list asks
   display names only, in the wire of "The Station's credentials read API"
-  below (agreed with Astation, #236 7727695169). Until the Station serves
-  it atem calls nothing and a read stops there with exit 1
-  (`cred_unavailable`, naming the API). The read
+  below (agreed with Astation, #236 7727695169), over HTTP
+  (`creds::station::HttpStation`) on the selected Station: the origin the
+  Station link uses (`station_route::destination`: a saved selection, else
+  `astation_relay_url`; https, or http on a loopback address only, so the
+  session never crosses a network in clear text), with the pairing's
+  session and this device's verified `atem_device_id`. The read
   takes each answer as labelled with what it asked (a manifest by its
   scope, a row by its scope and name) and checks the statement's own fields
   against it, so a manifest of another scope served for this one is the
@@ -3921,9 +3924,11 @@ text above leaves a case open, for Astation's confirmation):
   about an answer) reach stderr only plain: control, format and line or
   paragraph separator characters dropped, each Station text cut at 256
   bytes.
-- **The Station before the unlock:** `get` makes its Station client first;
-  one that can't fetch (no Station API yet) is exit 1 at once, and no
-  unlock is asked for a read that can't succeed.
+- **The Station before the unlock:** `get` and `list` take `GET device`
+  before they ask the cred agent anything; a Station that doesn't answer
+  it with a 200 in the wire is exit 1 at once, and no unlock is asked for
+  a read that can't succeed. The read's own first `GET device` is that
+  answer (no second request).
 - **A local bound:** a read computes at most 1,024 scopes at once (the
   cred agent's bound); `atem cred list --all` on a host that can name more
   projects is exit 1, saying so, never an integrity failure.
@@ -3939,12 +3944,14 @@ text above leaves a case open, for Astation's confirmation):
 The host's two endpoints of the Station's `/api/cred/v1` (`GET device` and
 `POST read`), which Astation builds: Atem's proposal, agreed by Astation
 with five changes (#236 7727695169), each taken below as Atem ruled it.
-The wire is `src/creds/station.rs`'s `wire`. Until the Station serves it
-atem calls nothing (a read stops at the fetch with exit 1). The debug builds' stand-in
-(`creds::station::FileStation`, `ATEM_TEST_CRED_STATION`) serves every
-request in exactly these bodies and reads every answer with the reader an
-HTTP binding will use, so it is the reference: the examples below are
-checked by its tests.
+The wire is `src/creds/station.rs`'s `wire`; `HttpStation` calls it over
+HTTP (Astation serves it on station-dev since Astation #345, a73f73f). The
+debug builds' stand-in (`creds::station::FileStation`,
+`ATEM_TEST_CRED_STATION`) serves every request in exactly these bodies and
+reads every answer with the reader `HttpStation` uses, so it is the
+reference: the examples below are checked by its tests, and the tests
+serve it over HTTP to `HttpStation` too (a fake HTTP Station, its every
+read the same as in process).
 
 **Paths and auth.** On the host's relay base: `GET
 /api/cred/v1/device?id=<atem_device_id>` and `POST
@@ -4119,7 +4126,10 @@ cuts each at its bound before it reaches a terminal.
   with `x-ratelimit-after` and no JSON body. Both are exit 1, and the
   reader shows either plainly (`429 rate_limited`, or `429 rate limited
   (<its plain words>)`), never a parse error;
-- 5xx: the Station's own fault.
+- 5xx: the Station's own fault. A value read the Station can't commit
+  with its fetch log after 8 tries (a serialization conflict) is 503
+  (Astation's choice, #345): the host takes it as any refusal, exit 1
+  (`503 unavailable`), and a read again clears it.
 
 A host takes any answer but 200 as the Station refusing: exit 1
 (`cred_unavailable`), its status and error code (or its plain words) in
@@ -4136,9 +4146,14 @@ manifest-only read (a host with more asks in several), 1,024 names a
 display-name-only read (a manifest's most), one name a value read, 2,048
 grants a `GET device`.
 
-**Fetch log** ("What each side stores", `cred_fetch_log`): one entry per
-row a `value` read serves (device, `name_hmac`, version, time), written in
-the read's own transaction: no log row, no value. None for a `manifests`
+**Fetch log** ("What each side stores", `cred_fetch_log`): an entry for
+each row a `value` read serves, written in the read's own transaction: no
+log row, no value. Astation keeps one entry per (device, scope, name,
+version), with its first fetch, its last fetch and a count, upserted in
+that transaction (Astation's choice, #345; no wire change): it keeps who
+fetched which version and when it first did, and a host that loops on
+`atem cred get` can't grow the table without bound. Entries are kept 365
+days after their last fetch. None for a `manifests`
 or a `names` read, nor for `GET device`. The Station never serves a value
 outside the `value` form. Statements go out as the exact bytes the
 Station checked at upload.
@@ -4158,7 +4173,7 @@ another origin.
 
 atem, read-only (tier 2, gated with `auth::require_pairing`).
 Built: `atem cred get` and `atem cred list`, with the exit codes below
-(their Station calls wait for the API's wire: exit 1 until then), `atem
+(their Station calls over HTTP), `atem
 cred unlock`, `atem cred lock` and `atem cred projects`, and `atem status`
 shows the key state. **Not implemented:** `atem cred add`.
 
@@ -4217,9 +4232,9 @@ Memory names a credential like this: "DialF's OpenAI key is cred `openai`
 (project scope)." References to `atem vault get` change to `atem cred get`
 in `designs/atem-memory.md` and in the comment and test in
 `src/memory/secrets.rs` once `atem cred get` exists. **Not implemented:**
-that change; both still say `atem vault get` (left until `atem cred get`'s
-Station calls work: before that, an agent told to run it would only get
-exit 1).
+that change; both still say `atem vault get` (left until a value can be read
+end to end, once Astation's credential editor writes the first directory:
+until then an agent told to run it would only get exit 3).
 
 ### The `credentials` launch mode
 
@@ -4680,8 +4695,10 @@ Android; owner decision 2026-12-13):**
   certificate's ceremony `host_channel_pub`, `nonce_a` and `nonce_s`.
   Untrusted; a manager seals only to a device key it authenticated
   ("Writing").
-- `cred_fetch_log`: device, `name_hmac`, version, time: one entry per value
-  read, none for manifest-only or display-name-only reads.
+- `cred_fetch_log`: device, scope, `name_hmac`, version, first and last
+  fetch and a count: one entry per (device, scope, name, version) a value
+  read served, kept 365 days after its last fetch (Astation's shape, #345);
+  none for manifest-only or display-name-only reads.
 - No `cred_recovery` table: the Recovery Kit holds `K` only (r9's
   `atem-k-backup-v2`, below), never credential keys (owner decision
   2026-12-13).
