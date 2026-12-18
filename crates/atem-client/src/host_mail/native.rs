@@ -560,6 +560,10 @@ impl NativePlain {
     /// writes it, [`MailboxPut::new`]): the body with its 64-hex
     /// `sealed_hash`, a 64-byte `sig` (P-256 `r‖s` or Ed25519), the
     /// 32-byte `enc` and the `ct` of the plaintext and its 16-byte tag.
+    /// That is the size the Station measures, a put's
+    /// [`MailboxPut::object_bytes`], as built here and as read from the
+    /// phone's HTTPS body (confirmed for Astation, #120 7808168877; the
+    /// test `the_builder_pads_a_task_over_4_kib_and_never_a_stop` ties them).
     pub fn sealed_bytes(&self, fields: &NativeFields) -> Result<Zeroizing<Vec<u8>>> {
         if !matches!(self, NativePlain::Task { .. }) {
             return self.to_bytes();
