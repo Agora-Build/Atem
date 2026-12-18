@@ -219,8 +219,9 @@ io_record! {
     }
 }
 
-record! {
-    /// What the Station's put check decided (`custody_put_check`).
+io_record! {
+    /// What the Station's put check decided (`custody_put_check`); written
+    /// as its frame by `relay_custody_put_answer`.
     pub struct CustodyPutAnswer {
         /// The wire `outcome`: `stored`, `unchanged`, `custody_conflict`,
         /// `custody_superseded`, or a refusal (`malformed`,
@@ -232,9 +233,12 @@ record! {
         /// Where a `stored` put goes; none for `malformed` and
         /// `not_this_host`.
         pub slot: Option<CustodySlot>,
-        /// The object the slot holds after the put, verbatim (the answer's
-        /// `stored`); none when the slot is empty or the put names none.
-        pub stored: Option<String>,
+        /// The object the slot holds after the put, verbatim, as bytes (the
+        /// answer's `stored`): the put's own when `stored`, else the slot's
+        /// (only ever a copy that read as the slot's, so UTF-8 JSON); none
+        /// when the slot is empty or the put names none.
+        #[cfg_attr(feature = "wasm", serde(with = "serde_bytes"))]
+        pub stored: Option<Vec<u8>>,
         /// The slot's bytes didn't read as its copy and counted as empty:
         /// log it.
         pub slot_unreadable: bool,
@@ -703,12 +707,14 @@ fn slot_info(s: &Slot) -> CustodySlot {
 
 /// The Station's check of a host's `custody_put` (e2e-encryption.md "The
 /// Station"): `object_json`, the put's object exactly as received (the
-/// frame's `CustodyPut.object_json`); `link_host`, the host the link's route
-/// proof bound it to; `log`, the Station's own list of the link's account at
-/// its head; `slot`, the object text the Station holds in the slot
-/// `custody_slot_of` names, if any. Write `stored` into the slot when the
-/// outcome is `stored`, and answer `relay_custody_put_result` with the
-/// outcome and `stored`. **The read, this judgment and the write are one
+/// frame's `CustodyPut.object_json`, text by the frame's own rule);
+/// `link_host`, the host the link's route proof bound it to; `log`, the
+/// Station's own list of the link's account at its head; `slot`, the bytes
+/// the Station holds in the slot `custody_slot_of` names, if any, as they
+/// are (bytes that don't read as the slot's copy, UTF-8 or not, count as
+/// empty: `slot_unreadable`). Write `stored` into the slot when the outcome
+/// is `stored`, and answer with `relay_custody_put_answer` (or
+/// `relay_custody_put_result` with the outcome and `stored`). **The read, this judgment and the write are one
 /// atomic step per slot** (a compare-and-swap, or the slot's row locked),
 /// as are the deletions (`custody_station_keeps`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -716,24 +722,37 @@ pub fn custody_put_check(
     object_json: String,
     link_host: String,
     log: Arc<MembershipLog>,
-    slot: Option<String>,
+    slot: Option<Vec<u8>>,
 ) -> CustodyPutAnswer {
     let answer = core::put_check(
         object_json.as_bytes(),
         &link_host,
         &log.lock(),
-        slot.as_deref().map(str::as_bytes),
+        slot.as_deref(),
     );
     CustodyPutAnswer {
         outcome: answer.outcome.as_str().into(),
         reason: answer.reason,
         slot: answer.slot.as_ref().map(slot_info),
-        // The put's or the slot's own text: UTF-8 in, UTF-8 out.
-        stored: answer
-            .stored
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        stored: answer.stored,
         slot_unreadable: answer.slot_unreadable,
     }
+}
+
+/// The core's answer of a `CustodyPutAnswer` (for its frame): the outcome
+/// read by its wire name, `stored` as given.
+pub(crate) fn put_answer_of(a: &CustodyPutAnswer) -> Result<core::PutAnswer> {
+    Ok(core::PutAnswer {
+        outcome: core::Outcome::of_str(&a.outcome)
+            .ok_or_else(|| AtemError::malformed("not a put's outcome"))?,
+        reason: a.reason.clone(),
+        slot: a.slot.as_ref().map(|s| Slot {
+            host_id: s.host_id.clone(),
+            device_id: s.device_id.clone(),
+        }),
+        stored: a.stored.clone(),
+        slot_unreadable: a.slot_unreadable,
+    })
 }
 
 /// The slot a put's object names, to look up before `custody_put_check`;
@@ -745,24 +764,20 @@ pub fn custody_slot_of(object_json: String) -> Option<CustodySlot> {
         .map(slot_info)
 }
 
-/// Whether the Station keeps the object text `copy_json` it holds in `slot`
-/// at its head `log`: the slot's host has an `add_host` in effect, its
+/// Whether the Station keeps the bytes `copy` it holds in `slot` at its
+/// head `log` (as they are, UTF-8 or not): the slot's host has an `add_host` in effect, its
 /// custodian is a custodian, and a copy that reads as the slot's is of its
 /// host's newest generation. Otherwise delete it (in one atomic step with
 /// the slot, against the bytes judged). Bytes that don't read as the slot's
 /// copy are judged by the slot (kept on a live slot: log them).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn custody_station_keeps(
-    slot: CustodySlot,
-    copy_json: String,
-    log: Arc<MembershipLog>,
-) -> bool {
+pub fn custody_station_keeps(slot: CustodySlot, copy: Vec<u8>, log: Arc<MembershipLog>) -> bool {
     core::keeps(
         &Slot {
             host_id: slot.host_id,
             device_id: slot.device_id,
         },
-        copy_json.as_bytes(),
+        &copy,
         &log.lock(),
     )
 }
@@ -878,7 +893,10 @@ io_record! {
 io_unit_enum! {
     /// How the custodian means to release: asking the owner, through the
     /// stale-key confirmation the owner chose for a copy beyond W, or by a
-    /// policy auto-unlock (build step 7's; never beyond W).
+    /// policy auto-unlock (build step 7's; never beyond W). `Auto` isn't
+    /// built yet: its verdict (`AutoRelease`) lists no confirmation, but a
+    /// grant's `sign_request()` still says `fresh_confirmation: true` until
+    /// step 7 defines how a policy release signs.
     pub enum UnlockMode {
         Prompt,
         Stale,
@@ -1530,7 +1548,8 @@ impl UnlockGrantRequest {
     /// itself, `body_json` the statement's fields with the `confirmations`
     /// the provider asks, in order, and for a stale-key prompt the
     /// `stale_key` facts (`days`, `host`, `date`) its second confirmation
-    /// states.
+    /// states. `fresh_confirmation` stays true for an `Auto` verdict too
+    /// (its `confirmations` empty): auto-unlock isn't built (build step 7).
     pub fn sign_request(&self) -> SignRequest {
         SignRequest {
             key_id: self.key_id.clone(),
@@ -1639,9 +1658,10 @@ pub trait CustodianClock: Send + Sync {
 /// and returns the signature only once each was given) only when
 /// `confirmed` are the verdict's; once it returned, `log` (the app's live
 /// list) and `clock` are read, and `finish` runs at them, so a host removed
-/// during the prompt is never released to. `Custody{signing_failed}` when
-/// the provider declines (the owner cancelled) or fails; the rest as
-/// `finish`.
+/// during the prompt is never released to. `Custody{cancelled}` when the
+/// owner declined (`ProviderError.Cancelled`: answer nothing, the unlock
+/// stays open for the other custodians), `Custody{signing_failed}` when the
+/// provider failed otherwise; the rest as `finish`.
 #[cfg(feature = "uniffi")]
 #[uniffi::export]
 pub fn sign_unlock_grant(
@@ -1653,9 +1673,13 @@ pub fn sign_unlock_grant(
 ) -> Result<UnlockGrantWire> {
     request.sign_with(
         |sign_request| {
-            provider
-                .sign(sign_request)
-                .map_err(|e| custody_error("signing_failed", e.to_string()))
+            provider.sign(sign_request).map_err(|e| match e {
+                // The owner declined: answer nothing (no denial).
+                crate::provider::ProviderError::Cancelled { reason } => {
+                    custody_error("cancelled", reason)
+                }
+                other => custody_error("signing_failed", other.to_string()),
+            })
         },
         &confirmed,
         || (log.clone(), clock.now_ms()),

@@ -35,7 +35,8 @@ use atem_client_ffi::log::MembershipLog;
 use atem_client_ffi::provider::{AppKeyProvider, ProviderError};
 use atem_client_ffi::push::{PushHintBook, UnlockHintStateInfo, UnlockReason, verify_unlock_hint};
 use atem_client_ffi::station::{
-    relay_custody_put, relay_custody_put_result, relay_decode_to_host, relay_decode_to_station,
+    relay_custody_put, relay_custody_put_answer, relay_custody_put_result, relay_decode_to_host,
+    relay_decode_to_station,
 };
 use atem_client_ffi::types::{
     HintOffer, HostClock, PublicKeyData, PushVerifier, RelayToHost, RelayToStation, SignRequest,
@@ -652,7 +653,7 @@ fn every_bridge_gives_its_outcome_and_floor() {
 /// put's head the deletions (`custody_station_keeps`), then the put judged
 /// (`custody_put_check`) and a `stored` one written, one step per slot.
 #[derive(Default)]
-struct Slots(BTreeMap<(String, String), String>);
+struct Slots(BTreeMap<(String, String), Vec<u8>>);
 
 impl Slots {
     fn put(&mut self, object: &str, link_host: &str, log: Arc<MembershipLog>) -> CustodyPutAnswer {
@@ -675,8 +676,9 @@ impl Slots {
         let answer = custody_put_check(object.into(), link_host.into(), log, held);
         if answer.outcome == "stored" {
             let slot = answer.slot.clone().unwrap();
-            assert_eq!(answer.stored.as_deref(), Some(object));
-            self.0.insert((slot.host_id, slot.device_id), object.into());
+            assert_eq!(answer.stored.as_deref(), Some(object.as_bytes()));
+            self.0
+                .insert((slot.host_id, slot.device_id), object.as_bytes().to_vec());
         }
         answer
     }
@@ -700,24 +702,29 @@ fn every_station_sequence_gives_each_outcome_and_slot() {
             );
             let expect = &step["expect"];
             assert_eq!(answer.outcome, s(&expect["outcome"]), "{what}: {answer:?}");
+            let stored = answer
+                .stored
+                .as_ref()
+                .map(|b| String::from_utf8(b.clone()).unwrap());
             match &expect["stored"] {
-                Value::Null => assert_eq!(answer.stored, None, "{what}"),
-                name => assert_eq!(answer.stored, Some(rig.json(&s(name))), "{what}"),
+                Value::Null => assert_eq!(stored, None, "{what}"),
+                name => assert_eq!(stored, Some(rig.json(&s(name))), "{what}"),
             }
-            // The answer's frame, written and read back.
+            // The answer's frame, written from the answer itself and from
+            // its parts, and read back.
             let request_id = "5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d";
-            let frame = relay_custody_put_result(
-                request_id.into(),
-                answer.outcome.clone(),
-                answer.stored.clone(),
-            )
-            .unwrap();
+            let frame = relay_custody_put_answer(request_id.into(), answer.clone()).unwrap();
+            assert_eq!(
+                relay_custody_put_result(request_id.into(), answer.outcome.clone(), stored.clone())
+                    .unwrap(),
+                frame
+            );
             assert_eq!(
                 relay_decode_to_host(frame).unwrap(),
                 RelayToHost::CustodyPutResult {
                     request_id: request_id.into(),
                     outcome: answer.outcome.clone(),
-                    stored_json: answer.stored.clone(),
+                    stored_json: stored,
                 },
                 "{what}"
             );
@@ -741,7 +748,7 @@ fn the_station_keeps_a_copy_only_while_it_counts() {
             assert_eq!(
                 custody_station_keeps(
                     slot.clone(),
-                    copy.clone(),
+                    copy.clone().into_bytes(),
                     rig.lists[&head.parse::<u64>().unwrap()].clone()
                 ),
                 kept.as_bool().unwrap(),
@@ -750,6 +757,57 @@ fn the_station_keeps_a_copy_only_while_it_counts() {
             );
         }
     }
+}
+
+/// The Station's slot bytes cross as bytes (the core takes bytes): a slot
+/// that isn't UTF-8 counts as empty (`slot_unreadable`), a put replaces it,
+/// and it is judged by its slot at a head (kept on a live slot, deleted with
+/// its custodian).
+#[test]
+fn a_slot_that_isnt_utf8_counts_as_empty() {
+    let rig = Rig::load();
+    let at6 = rig.lists[&6].clone();
+    let object = rig.json("e1-dev-mac");
+    let garbage = vec![0xff, 0xfe, b'{', 0x80];
+    let answer = custody_put_check(
+        object.clone(),
+        "host-a".into(),
+        at6.clone(),
+        Some(garbage.clone()),
+    );
+    assert_eq!(answer.outcome, "stored");
+    assert!(answer.slot_unreadable);
+    assert_eq!(answer.stored, Some(object.into_bytes()));
+    let slot = CustodySlot {
+        host_id: "host-a".into(),
+        device_id: "dev-mac".into(),
+    };
+    assert!(custody_station_keeps(slot.clone(), garbage.clone(), at6));
+    // dev-phone stopped being a custodian at 8: its slot's bytes go.
+    let phone = CustodySlot {
+        host_id: "host-a".into(),
+        device_id: "dev-phone".into(),
+    };
+    assert!(!custody_station_keeps(
+        phone,
+        garbage,
+        rig.lists[&8].clone()
+    ));
+    // An answer whose stored isn't UTF-8 makes no frame (never lossy).
+    let bad = CustodyPutAnswer {
+        outcome: "unchanged".into(),
+        reason: String::new(),
+        slot: Some(slot),
+        stored: Some(vec![0xff]),
+        slot_unreadable: false,
+    };
+    assert_eq!(
+        code(
+            &relay_custody_put_answer("5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d".into(), bad)
+                .unwrap_err()
+        ),
+        "malformed"
+    );
 }
 
 /// Each host answer's put and answer as frames: written by the bindings,
@@ -1347,16 +1405,23 @@ fn a_grant_is_released_only_if_it_still_holds_after_the_prompt() {
     );
     assert_eq!(code, "no_custody");
     assert!(denied.is_some());
-    // A provider that declines: signing_failed, nothing released.
-    struct Declines;
+    // The owner cancels: `cancelled` (answer nothing); a provider that
+    // fails: `signing_failed`. Nothing released either way.
+    struct Declines(bool);
     impl AppKeyProvider for Declines {
         fn public_key(&self, _: String) -> Result<PublicKeyData, ProviderError> {
             Err(ProviderError::UnknownKey)
         }
         fn sign(&self, _: SignRequest) -> Result<Vec<u8>, ProviderError> {
-            Err(ProviderError::Cancelled {
-                reason: "the owner cancelled".into(),
-            })
+            if self.0 {
+                Err(ProviderError::Cancelled {
+                    reason: "the owner cancelled".into(),
+                })
+            } else {
+                Err(ProviderError::Failed {
+                    reason: "the key store failed".into(),
+                })
+            }
         }
         fn x25519(&self, _: String, _: Vec<u8>) -> Result<Vec<u8>, ProviderError> {
             Err(ProviderError::UnknownKey)
@@ -1372,17 +1437,19 @@ fn a_grant_is_released_only_if_it_still_holds_after_the_prompt() {
             Err(ProviderError::UnknownKey)
         }
     }
-    let (code, _, _) = custody(
-        sign_unlock_grant(
-            Arc::new(Declines),
-            request.clone(),
-            vec![UnlockConfirmation::Fresh],
-            at7.clone(),
-            Arc::new(Fixed(CHECK_NOW)),
-        )
-        .unwrap_err(),
-    );
-    assert_eq!(code, "signing_failed");
+    for (cancels, want) in [(true, "cancelled"), (false, "signing_failed")] {
+        let (code, _, denied) = custody(
+            sign_unlock_grant(
+                Arc::new(Declines(cancels)),
+                request.clone(),
+                vec![UnlockConfirmation::Fresh],
+                at7.clone(),
+                Arc::new(Fixed(CHECK_NOW)),
+            )
+            .unwrap_err(),
+        );
+        assert_eq!((code.as_str(), denied), (want, None));
+    }
     // The clock is read after the provider returned: a host removed (head
     // 10) meanwhile is never released to.
     let (code, _, denied) = custody(
@@ -1638,4 +1705,90 @@ fn the_custody_files_hints() {
         .collect();
     assert_eq!(opens, custodians);
     let _ = &rig.entries;
+}
+
+/// A provider must refuse an `UnlockGrant` sign request without
+/// `body_json` (it couldn't know which confirmations to ask): this test's
+/// provider does, as an app's must. The core's own request always carries
+/// the body (`sign_unlock_grant` succeeds through it); `describe()` of a
+/// bare `atem-unlock-grant-v2` input carries none, and is refused.
+#[test]
+fn a_bodyless_unlock_grant_request_is_refused_by_the_provider() {
+    struct Strict(Arc<Keys>);
+    impl AppKeyProvider for Strict {
+        fn public_key(&self, key_id: String) -> Result<PublicKeyData, ProviderError> {
+            self.0.public_key(key_id)
+        }
+        fn sign(&self, request: SignRequest) -> Result<Vec<u8>, ProviderError> {
+            if request.purpose == SigningPurpose::UnlockGrant {
+                let Some(body) = request.body_json.as_deref() else {
+                    return Err(ProviderError::Cancelled {
+                        reason: "an unlock grant without its confirmations".into(),
+                    });
+                };
+                let body: Value = serde_json::from_str(body).unwrap();
+                assert!(body["confirmations"].is_array());
+            }
+            self.0.sign(request)
+        }
+        fn x25519(&self, key_id: String, peer: Vec<u8>) -> Result<Vec<u8>, ProviderError> {
+            self.0.x25519(key_id, peer)
+        }
+        fn hpke_open(
+            &self,
+            key_id: String,
+            enc: Vec<u8>,
+            ct: Vec<u8>,
+            info: Vec<u8>,
+            aad: Vec<u8>,
+        ) -> Result<Vec<u8>, ProviderError> {
+            self.0.hpke_open(key_id, enc, ct, info, aad)
+        }
+    }
+    let rig = Rig::load();
+    let strict = Arc::new(Strict(rig.keys.clone()));
+    let (statement, signature) = rig.request("for-epoch-2");
+    let at7 = rig.lists[&7].clone();
+    let checked = unlock_check_request(
+        at7.clone(),
+        "dev-mac".into(),
+        Some(rig.json("e2-dev-mac")),
+        statement,
+        signature,
+        CHECK_NOW,
+        UnlockMode::Prompt,
+    )
+    .unwrap();
+    let request = UnlockGrantRequest::new(
+        at7.clone(),
+        checked,
+        EPOCH_2_KEY.to_vec(),
+        CHECK_NOW,
+        "dev-mac".into(),
+    )
+    .unwrap();
+    assert!(
+        sign_unlock_grant(
+            strict.clone(),
+            request.clone(),
+            vec![UnlockConfirmation::Fresh],
+            at7,
+            Arc::new(Fixed(CHECK_NOW)),
+        )
+        .is_ok()
+    );
+    let bytes = request.statement_bytes();
+    let fields = dec(&bytes).unwrap();
+    let bare = atem_client_ffi::provider::sign_request(
+        &KeyId::new("dev-mac"),
+        &SigningInput::fields(SignLabel::UnlockGrantV2, &fields[1..]),
+    );
+    assert_eq!(
+        (bare.purpose, bare.body_json.as_deref()),
+        (SigningPurpose::UnlockGrant, None)
+    );
+    assert!(matches!(
+        strict.sign(bare),
+        Err(ProviderError::Cancelled { .. })
+    ));
 }

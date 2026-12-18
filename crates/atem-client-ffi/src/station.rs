@@ -599,6 +599,19 @@ pub fn relay_custody_put_result(
     Ok(CustodyPutResult::new(request_id, outcome, stored_json).to_text()?)
 }
 
+/// `custody_put_result` from the Station's own answer, as
+/// `custody_put_check` decided it: its outcome and `stored` verbatim
+/// (`Invalid{malformed}` for bytes that aren't UTF-8, never changed, or an
+/// outcome and `stored` the reader wouldn't take together).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_custody_put_answer(
+    request_id: String,
+    answer: crate::custody::CustodyPutAnswer,
+) -> Result<String> {
+    let answer = crate::custody::put_answer_of(&answer)?;
+    Ok(CustodyPutResult::of_answer(request_id, &answer)?.to_text()?)
+}
+
 /// Whether the `custody_put_result` text `result` answers the `custody_put`
 /// text `put`, each read strictly by its own reader (`Invalid{code}` if
 /// either isn't one): the same `request_id` (a fresh one for every put, a

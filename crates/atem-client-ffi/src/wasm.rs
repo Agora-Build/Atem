@@ -4885,14 +4885,15 @@ pub fn custody_check_bridge(
     ))
 }
 
-/// The Station's put check (`custody_put_check`): `{outcome, reason, slot,
-/// stored, slotUnreadable}`.
+/// The Station's put check (`custody_put_check`), the slot's bytes as a
+/// `Uint8Array`: `{outcome, reason, slot, stored, slotUnreadable}`, `stored`
+/// a `Uint8Array`.
 #[wasm_bindgen(js_name = custodyPutCheck)]
 pub fn custody_put_check(
     object_json: String,
     link_host: String,
     log: &MembershipLog,
-    slot: Option<String>,
+    slot: Option<Vec<u8>>,
 ) -> JsResult<JsValue> {
     to_js(&crate::custody::custody_put_check(
         object_json,
@@ -4908,17 +4909,13 @@ pub fn custody_slot_of(object_json: String) -> JsResult<JsValue> {
     to_js(&crate::custody::custody_slot_of(object_json))
 }
 
-/// Whether the Station keeps a stored copy at its head
-/// (`custody_station_keeps`); `slot` `{hostId, deviceId}`.
+/// Whether the Station keeps a stored copy (its bytes, a `Uint8Array`) at
+/// its head (`custody_station_keeps`); `slot` `{hostId, deviceId}`.
 #[wasm_bindgen(js_name = custodyStationKeeps)]
-pub fn custody_station_keeps(
-    slot: JsValue,
-    copy_json: String,
-    log: &MembershipLog,
-) -> JsResult<bool> {
+pub fn custody_station_keeps(slot: JsValue, copy: Vec<u8>, log: &MembershipLog) -> JsResult<bool> {
     Ok(crate::custody::custody_station_keeps(
         io_js(slot, &["hostId", "deviceId"], "slot")?,
-        copy_json,
+        copy,
         log.0.clone(),
     ))
 }
@@ -5406,6 +5403,20 @@ pub fn relay_custody_put_result(
         request_id,
         outcome,
         stored_json,
+    ))
+}
+
+/// `custody_put_result` from the Station's answer (`custodyPutCheck`'s
+/// object as it came back).
+#[wasm_bindgen(js_name = relayCustodyPutAnswer)]
+pub fn relay_custody_put_answer(request_id: String, answer: JsValue) -> JsResult<String> {
+    err(crate::station::relay_custody_put_answer(
+        request_id,
+        io_js(
+            answer,
+            &["outcome", "reason", "slot", "stored", "slotUnreadable"],
+            "answer",
+        )?,
     ))
 }
 

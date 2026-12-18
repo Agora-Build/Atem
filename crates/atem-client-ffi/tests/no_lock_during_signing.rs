@@ -703,3 +703,178 @@ fn send_host_enc_key_new_through_the_binding() {
     }
     assert_eq!(keys[0], keys[1], "the same pending key");
 }
+
+/// `ClientConnection::send_unlock_get` and `send_unlock_answer` (unlock
+/// custody, `host.unlock`) through the binding, over the test host's
+/// stand-in unlock: refused without the feature, nothing sealed; the hint's
+/// `UnlockPlain` (`plain_of`) and an `UnlockAnswerBody` (`body_of`, a denial
+/// and a grant) carried end to end, their answers read with
+/// `unlock_pending_read` and `unlock_result_read`; a body the host's reader
+/// would refuse refused before sealing; and a pending request that isn't
+/// the hinted one refused by `on_frame` (`malformed`). It shares this
+/// file's native handshake (dev-phone, an unlock custodian at log L).
+#[test]
+fn send_unlock_ops_through_the_binding() {
+    use atem_client::session::unlock::UNLOCK_FEATURE;
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::custody::{
+        UnlockAnswerBody, UnlockDeniedCode, UnlockGrantWire, UnlockOutcome, UnlockPlain,
+        unlock_denied, unlock_pending_matches, unlock_pending_read, unlock_result_read,
+    };
+    use atem_client_ffi::types::ClientEvent;
+    use support::host::StandInUnlock;
+    const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+    let request = b"an atem-unlock-request-v1 statement".to_vec();
+    let hinted = UnlockPlain {
+        request_hash: atem_client::Hash32::of(&request).to_hex(),
+    };
+    let attach = |listed: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
+            core.unlock_listed = true;
+            core.unlock_memo.asked(UNLOCK, WALL + 300_000);
+            core.unlocks.insert(
+                UNLOCK.into(),
+                StandInUnlock {
+                    request: request.clone(),
+                    signature: [9; 64],
+                    open: true,
+                },
+            );
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    let denial = || UnlockAnswerBody::Denied {
+        denied: unlock_denied(UnlockDeniedCode::Time, "refused by the custodian".into()).unwrap(),
+    };
+    let grant = || UnlockAnswerBody::Grant {
+        grant: UnlockGrantWire {
+            statement: vec![1; 200],
+            signature: vec![2; 64],
+            encapped_key: vec![3; 32],
+            ciphertext: vec![4; 48],
+        },
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+
+    // Without `host.unlock`: refused, nothing sealed.
+    let (_, _, conn) = attach(false);
+    assert_eq!(
+        request_refused(
+            conn.send_unlock_get(UNLOCK.into(), hinted.clone(), 1_000)
+                .unwrap_err()
+        ),
+        "host feature not available"
+    );
+    assert_eq!(
+        request_refused(
+            conn.send_unlock_answer(UNLOCK.into(), denial(), 1_000)
+                .unwrap_err()
+        ),
+        "host feature not available"
+    );
+
+    // With it: the pending request, then a denial recorded and a grant
+    // accepted, each answer read from its family event.
+    let (mut core, mut host, conn) = attach(true);
+    let mut exchange = |frame: Vec<u8>| {
+        let reply = host.on_frame(&mut core, &frame).frames.remove(0);
+        conn.on_frame(reply, 1_000)
+    };
+    let family = |events: Vec<ClientEvent>, want: &str| {
+        let [ClientEvent::Family { family, op, json }] = events.as_slice() else {
+            panic!("one family event: {events:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        json.clone()
+    };
+    let out = conn
+        .send_unlock_get(UNLOCK.into(), hinted.clone(), 1_000)
+        .unwrap();
+    let pending =
+        unlock_pending_read(family(exchange(out.frame).unwrap(), "unlock_pending")).unwrap();
+    assert_eq!(
+        (pending.re.as_str(), pending.unlock_id.as_str()),
+        (out.id.as_str(), UNLOCK)
+    );
+    assert_eq!(pending.request, request);
+    assert_eq!(pending.signature, vec![9; 64]);
+    assert!(unlock_pending_matches(pending, hinted.clone()).unwrap());
+    for (body, want) in [
+        (denial(), UnlockOutcome::Recorded),
+        (grant(), UnlockOutcome::Accepted),
+    ] {
+        let out = conn.send_unlock_answer(UNLOCK.into(), body, 1_000).unwrap();
+        let result =
+            unlock_result_read(family(exchange(out.frame).unwrap(), "unlock_result")).unwrap();
+        assert_eq!(
+            (result.re.as_str(), result.outcome),
+            (out.id.as_str(), want)
+        );
+    }
+
+    // What the host's reader would refuse is refused before sealing: a
+    // denial's reason that isn't service text, a hinted hash that isn't 64
+    // lowercase hex. The channel carries on.
+    let mut bad = unlock_denied(UnlockDeniedCode::Time, "x".into()).unwrap();
+    bad.reason = "two\nlines".into();
+    assert_eq!(
+        conn.send_unlock_answer(
+            UNLOCK.into(),
+            UnlockAnswerBody::Denied { denied: bad },
+            1_000
+        )
+        .unwrap_err()
+        .code(),
+        "malformed"
+    );
+    let not_hex = UnlockPlain {
+        request_hash: "ab".into(),
+    };
+    assert_eq!(
+        conn.send_unlock_get(UNLOCK.into(), not_hex, 1_000)
+            .unwrap_err()
+            .code(),
+        "malformed"
+    );
+    assert!(!conn.is_closed());
+
+    // The grant ended the unlock: a fetch now is the host's `stale_target`,
+    // an error event naming the request.
+    let out = conn
+        .send_unlock_get(UNLOCK.into(), hinted.clone(), 1_000)
+        .unwrap();
+    let events = exchange(out.frame).unwrap();
+    let [ClientEvent::Error { code, re, .. }] = events.as_slice() else {
+        panic!("one error: {events:?}");
+    };
+    assert_eq!(
+        (code.as_str(), re.as_deref()),
+        ("stale_target", Some(out.id.as_str()))
+    );
+
+    // A pending request that isn't the hinted one: never handed to the app.
+    let (mut core, mut host, conn) = attach(true);
+    let other = UnlockPlain {
+        request_hash: atem_client::Hash32::of(b"another request").to_hex(),
+    };
+    let out = conn.send_unlock_get(UNLOCK.into(), other, 1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.code(), "malformed");
+    assert_eq!(refused.to_string(), "malformed: not the hinted request");
+}
