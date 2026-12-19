@@ -1610,3 +1610,51 @@ fn a_refused_supersession_says_why_it_waits() {
     }
     assert!(!matches!(asked, Some(Job::Begin { .. })), "{asked:?}");
 }
+
+/// `atem pair`'s wait (the custody plan's row 12) reads the driver's
+/// progress: nothing before a full look; pending, with no complete rotation,
+/// at a fresh pairing; then the last complete rotation's generation and
+/// custody no longer pending; and a plain `device_keys` file still on disk
+/// keeps it pending whatever the status says.
+#[test]
+fn progress_says_pending_and_the_last_complete_generation() {
+    use crate::runtime::protocol::CustodyProgress;
+    let f = facts(0, 5, &[MAC]);
+    assert_eq!(Driver::new().progress(), None, "no look yet");
+    let d = looked(status(5, &[MAC], None), &f);
+    assert_eq!(
+        d.progress(),
+        Some(CustodyProgress {
+            pending: true,
+            complete_gen: None
+        })
+    );
+    let done = looked(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))), &f);
+    let progress = done.progress().unwrap();
+    assert_eq!(
+        progress,
+        CustodyProgress {
+            pending: false,
+            complete_gen: Some(1)
+        }
+    );
+    assert!(progress.complete_in(1) && !progress.complete_in(2));
+    let mut plain = Driver::new();
+    assert_eq!(
+        job(&plain.step(&f, &Slots::default())),
+        Some(Job::Look { full: true })
+    );
+    plain.on_done(
+        Done::Look(Look {
+            seen: Seen::Status {
+                unlocked: true,
+                pid: Some(7),
+                custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
+            },
+            plain_keys: true,
+            origin: None,
+        }),
+        &f,
+    );
+    assert!(plain.progress().unwrap().pending, "the plain file");
+}

@@ -11,7 +11,9 @@
 //! routed relay link. The host's state is read from the debug state dump,
 //! the agent's from its own `custody_status`; the host clock is the debug
 //! one, moved by the tests, never waited for.
-use super::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
+use super::astation::{
+    ASTATION, AuthReply, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing,
+};
 use super::delegated::{WAIT, hosting_toml, private, replace};
 use super::host_clock::HostClock;
 use super::r9::write_pin;
@@ -79,6 +81,14 @@ pub struct Setup {
     pub agent: bool,
     /// Native managers besides the Mac (P-256: custodians).
     pub managers: Vec<&'static str>,
+    /// An unpaired profile that `atem pair` pairs (the custody plan's row
+    /// 12): no pairing, keys, pin or link at the start; its `atem_id` is
+    /// `HOST`, Astation grants a pairing's session, and the test runs the
+    /// ceremony and gives the Station the account's list.
+    pub pairing: bool,
+    /// The host trust generation the Station associates the host's links
+    /// with.
+    pub generation: u64,
 }
 
 impl Setup {
@@ -91,6 +101,23 @@ impl Setup {
             hosting: false,
             agent: true,
             managers: Vec::new(),
+            pairing: false,
+            generation: 1,
+        }
+    }
+
+    /// Custody's gate on an unpaired profile `atem pair` pairs in
+    /// `generation` through Astation's local link (`Setup::pairing`).
+    pub fn pairing(generation: u64) -> Setup {
+        Setup {
+            via: Via::Local,
+            hook: Some("host.unlock"),
+            pinned: false,
+            hosting: false,
+            agent: false,
+            managers: Vec::new(),
+            pairing: true,
+            generation,
         }
     }
 }
@@ -115,16 +142,24 @@ pub struct Rig {
 impl Rig {
     pub fn start(setup: Setup) -> Rig {
         let sandbox = Sandbox::new();
-        write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let mut log = TestLog::genesis(ACCOUNT, &secret("custody astation"));
-        log.add_host(HOST, 1, &host_seed());
-        for device in &setup.managers {
-            log.add_native(device, &["control", "manage", "view"]);
+        if setup.pairing {
+            assert_eq!(setup.via, Via::Local, "a pairing rig is local");
+            // Top-level keys first: the sandbox's config opens a table.
+            let path = sandbox.config().join("config.toml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("atem_id = \"{HOST}\"\n{text}")).unwrap();
+        } else {
+            write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
+            log.add_host(HOST, 1, &host_seed());
+            for device in &setup.managers {
+                log.add_native(device, &["control", "manage", "view"]);
+            }
+            if setup.pinned {
+                write_pin(&sandbox.config(), &log, HOST, 1, &host_seed());
+            }
+            write_custody_keys(&sandbox);
         }
-        if setup.pinned {
-            write_pin(&sandbox.config(), &log, HOST, 1, &host_seed());
-        }
-        write_custody_keys(&sandbox);
         if setup.hosting {
             let fake = sandbox.dir.path().join("fake");
             std::fs::create_dir_all(&fake).unwrap();
@@ -143,7 +178,17 @@ impl Rig {
         let head = log.log.head();
         let head = json!({"seq": head.seq, "hash": head.hash.to_hex()});
         let (astation, relay_events) = match setup.via {
-            Via::Local => (FakeAstation::start(), None),
+            Via::Local => {
+                let astation = FakeAstation::start();
+                if setup.pairing {
+                    // `atem pair`'s pairing-code `auth` is granted a session.
+                    *astation.auth.lock().unwrap() = AuthReply::Grant {
+                        session_id: "session-1".into(),
+                        token: "token-1".into(),
+                    };
+                }
+                (astation, None)
+            }
             Via::Routed => {
                 let (relay, events) = FakeAstation::start_relay(move |_| Reply::Ok {
                     host_id: HOST.into(),
@@ -158,7 +203,7 @@ impl Rig {
         };
         // Made before the runtime: it takes the host's calls from the
         // start; its `heads` only when a test says.
-        let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, 1);
+        let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, setup.generation);
         station.silence_heads(true);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
         for dir in ["faults", "membership"] {
@@ -183,7 +228,10 @@ impl Rig {
             rig.unlock();
         }
         rig.runtime = Some(rig.spawn());
-        rig.link = rig.next_link(0);
+        // An unpaired runtime has no link until `atem pair` makes one.
+        if !setup.pairing {
+            rig.link = rig.next_link(0);
+        }
         rig
     }
 
@@ -639,6 +687,38 @@ impl Rig {
         });
         line
     }
+}
+
+/// An earlier pairing's leftovers on an unpaired profile (the custody plan's
+/// row 12): `pairing/trust_gen` at `trust_gen` (`atem unpair` keeps it), a
+/// sealed file under [`OLD_KID`], its unlock-auth key, a `.prev`, the keys'
+/// pins in `cred/state.json`, and, with `alarm`, a custody alarm of that
+/// generation. The key files' paths and bytes.
+pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(PathBuf, Vec<u8>)> {
+    let pairing = super::profile::ProfilePaths::in_dir(&sandbox.config()).pairing;
+    let dir = pairing.record.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(&pairing.trust_gen, format!("{trust_gen}\n")).unwrap();
+    write_custody_keys(sandbox);
+    let cred = super::profile::CredPaths::in_dir(&sandbox.config());
+    if alarm {
+        let mut trust: Value =
+            serde_json::from_slice(&std::fs::read(&cred.trust).unwrap()).unwrap();
+        trust["custody"] = json!({"v": 1, "alarm": {
+            "code": "never_written", "host_trust_gen": trust_gen, "raised_at": 1_700_000_000_000u64}});
+        private(&cred.trust, &trust.to_string());
+    }
+    private(&cred.unlock_auth_key, "old unlock-auth key");
+    private(&cred.device_keys_prev, "old prev");
+    [
+        &cred.device_keys_sealed,
+        &cred.unlock_auth_key,
+        &cred.device_keys_prev,
+    ]
+    .into_iter()
+    .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+    .collect()
 }
 
 /// The profile's custody keys: this device's keys pinned by the verified

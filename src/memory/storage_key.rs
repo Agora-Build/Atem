@@ -32,9 +32,30 @@ pub fn new_storage_key() -> StorageKey {
 
 /// 8 lowercase hex characters, like a `kid`.
 pub fn new_storage_kid() -> String {
+    #[cfg(test)]
+    if let Some(kid) = FORCED_KIDS.with(|forced| forced.borrow_mut().pop_front()) {
+        return kid;
+    }
     let mut bytes = [0u8; 4];
     OsRng.fill_bytes(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_KIDS: std::cell::RefCell<std::collections::VecDeque<String>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Test hook: the next draws of [`new_storage_kid`] on this thread are
+/// `kids`, in order (a forced collision), then random again.
+#[cfg(test)]
+pub(crate) fn force_kids(kids: &[&str]) {
+    FORCED_KIDS.with(|forced| {
+        forced
+            .borrow_mut()
+            .extend(kids.iter().map(|kid| kid.to_string()))
+    });
 }
 
 /// Associated data of the sealed file: which device and which storage key.

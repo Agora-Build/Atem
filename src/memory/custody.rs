@@ -2125,6 +2125,26 @@ pub fn names_kid(paths: &CredPaths, live: Option<&Live>, storage_kid: &str) -> b
     }
 }
 
+/// Every storage kid custody's records name, read once (the state's
+/// rotation, current and kept files and log, the floor's rotation and
+/// current file), for a fresh kid to avoid (the custody plan's row 12, the
+/// review's I2: a sealing whose kid an older generation's record names
+/// would be read as that record's file). A state or floor that doesn't
+/// read names nothing: there is nothing to avoid in it, and custody stops
+/// on it anyway.
+pub fn recorded_kids(paths: &CredPaths) -> BTreeSet<String> {
+    let mut kids = load_state(paths).map(|s| s.kids()).unwrap_or_default();
+    if let Ok(Some(floor)) = load_floor(paths) {
+        kids.extend(
+            [floor.rotation, floor.current]
+                .into_iter()
+                .flatten()
+                .map(|r| r.storage_kid),
+        );
+    }
+    kids
+}
+
 /// Whether custody's records name `storage_kid` (the state's rotation,
 /// current and kept files or log, or the floor's rotation), reading a
 /// state or floor that doesn't read as naming nothing: the opposite of

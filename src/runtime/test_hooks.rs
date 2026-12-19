@@ -62,6 +62,11 @@
 //!   `<dir>/Library/Application Support/ClaudeCode/…`,
 //!   `agent_auth::managed_settings`), so no binary test reads the host's own
 //!   (designs/agent-auth.md §2).
+//! - `ATEM_TEST_CUSTODY_WAIT_MS=<ms>`, read once by `atem pair`'s CLI:
+//!   how long it waits for the runtime's first custody rotation after a
+//!   verification behind unlock custody's gate, in place of 60 s
+//!   (`op_client::CUSTODY_WAIT`; the custody plan's row 12), so the binary
+//!   test of its "custody pending" path is short.
 //! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred get|list`: the
 //!   Station's credentials API answered from `<file>` (`creds::station::
 //!   FileStation`, its requests appended to `<file>.fetches`), since that
@@ -774,6 +779,15 @@ mod imp {
         *CELL.get_or_init(|| std::env::var_os("ATEM_TEST_NO_INIT_LIMIT").is_some())
     }
 
+    pub fn custody_wait_ms() -> Option<u64> {
+        static CELL: OnceLock<Option<u64>> = OnceLock::new();
+        *CELL.get_or_init(|| {
+            std::env::var("ATEM_TEST_CUSTODY_WAIT_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+        })
+    }
+
     pub fn managed_settings_root() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_MANAGED_SETTINGS", &CELL)
@@ -1321,6 +1335,16 @@ pub fn results_held() -> bool {
     return imp::results_held();
     #[cfg(not(debug_assertions))]
     false
+}
+
+/// How long `atem pair`'s CLI waits for the first custody rotation, in
+/// place of its 60 s (`ATEM_TEST_CUSTODY_WAIT_MS`). Release builds: never.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub fn custody_wait() -> Option<std::time::Duration> {
+    #[cfg(debug_assertions)]
+    return imp::custody_wait_ms().map(std::time::Duration::from_millis);
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 /// `init`s aren't rate-limited per link (`ATEM_TEST_NO_INIT_LIMIT`).

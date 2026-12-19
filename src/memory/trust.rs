@@ -68,6 +68,12 @@ pub struct TrustStore {
     /// again. `atem unpair` then sets them aside; `atem pair` verifies new ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoked: Option<RevokedBy>,
+    /// The accounts the verifications `forget_retired_keys` forgot named
+    /// (unlock custody's fresh keys, plan row 12): until the new
+    /// verification is saved, a re-pair of one of them keeps its remembered
+    /// project names (row 12's re-review, M6), across a crash too.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired_accounts: BTreeSet<String>,
     #[serde(default)]
     astations: HashMap<String, AstationTrust>,
     #[serde(default)]
@@ -85,6 +91,11 @@ pub struct TrustStore {
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
+
+/// At most this many draws for a storage kid that avoids every recorded one
+/// (`pick_storage_kid_avoiding`): 2^32 kids, so a run of misses this long
+/// means the draw itself is broken.
+pub const MAX_KID_DRAWS: usize = 64;
 
 /// Whether this device is verified with an Astation (`verification_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +293,24 @@ impl TrustStore {
         }
     }
 
+    /// [`TrustStore::pick_storage_kid`] that also avoids `avoid` (the kids
+    /// custody's records name, `custody::recorded_kids`), drawing at most
+    /// [`MAX_KID_DRAWS`] times; `None` when no draw was free (the caller
+    /// fails rather than loop).
+    pub fn pick_storage_kid_avoiding(
+        &self,
+        current: &str,
+        avoid: &BTreeSet<String>,
+        mut next: impl FnMut() -> String,
+    ) -> Option<String> {
+        (0..MAX_KID_DRAWS).map(|_| next()).find(|kid| {
+            kid != current
+                && self.escrowed_kid() != Some(kid)
+                && !self.was_abandoned(kid)
+                && !avoid.contains(kid)
+        })
+    }
+
     /// Records that `astation_id` revoked this device at `at` (Unix seconds).
     /// The signal is unsigned: see `verification::set_aside_revoked_keys`
     /// for why acting on it is safe.
@@ -309,6 +338,41 @@ impl TrustStore {
         self.escrowed_storage_kid = None;
         self.escrow_unanswered = false;
         Some(revoked)
+    }
+
+    /// Unlock custody's fresh device keys (plan row 12, the ruling of
+    /// 2026-12-17): the keys every verification pinned are about to be
+    /// retired, so every verification, the home, the escrowed storage kid,
+    /// the unanswered escrow note and a revocation (all about those keys)
+    /// are forgotten. Done durably before the new device list is pinned
+    /// (the review's I1), so no crash can leave a pin of the old keys
+    /// beside the new generation's list. Pending entries stay (the
+    /// ceremony's own is one), and so do abandoned kids (a replayed abandon
+    /// must still never hit a new key) and custody's state (its records
+    /// are per generation).
+    pub fn forget_retired_keys(&mut self) {
+        self.retired_accounts.extend(
+            self.astations
+                .values()
+                .map(|entry| entry.data_account.clone())
+                .filter(|account| !account.is_empty()),
+        );
+        self.astations.clear();
+        self.home_astation = None;
+        self.escrowed_storage_kid = None;
+        self.escrow_unanswered = false;
+        self.revoked = None;
+    }
+
+    /// The accounts `forget_retired_keys` forgot verifications of, since the
+    /// last verification saved under custody's gate.
+    pub fn retired_accounts(&self) -> &BTreeSet<String> {
+        &self.retired_accounts
+    }
+
+    /// The new verification is saved: the retired accounts are done with.
+    pub fn clear_retired_accounts(&mut self) {
+        self.retired_accounts.clear();
     }
 
     /// The home Astation, or, for a step-1 store whose home was never set,

@@ -244,6 +244,14 @@ impl HostBridge {
         self.custody_runs() && self.custody.driver.wants_runtime(&self.custody.facts)
     }
 
+    /// Custody's progress as the driver last read the agent, while custody
+    /// runs: what `atem pair` waits for (the custody plan's row 12).
+    pub fn custody_progress(&self) -> Option<crate::runtime::protocol::CustodyProgress> {
+        self.custody_runs()
+            .then(|| self.custody.driver.progress())
+            .flatten()
+    }
+
     /// `atem status`'s `Custody:` line, while custody runs.
     pub fn custody_status(&self) -> Option<String> {
         self.custody_runs()

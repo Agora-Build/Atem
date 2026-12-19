@@ -514,6 +514,32 @@ pub struct RuntimeStatus {
     /// one waits for, an alarm, no custodian.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody: Option<String>,
+    /// Unlock custody's progress as the rotation driver last read the cred
+    /// agent (none: custody doesn't run, or no full look yet): what `atem
+    /// pair` waits for (the custody plan's row 12, ruling O7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_progress: Option<CustodyProgress>,
+}
+
+/// Unlock custody's progress (`RuntimeStatus::custody_progress`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyProgress {
+    /// Custody pending (Astation's item 7, #234 7777373284): no custodian
+    /// holds this host's current storage key yet, or the plain
+    /// `device_keys` file is still on disk.
+    pub pending: bool,
+    /// The host trust generation of the last complete rotation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_gen: Option<u64>,
+}
+
+impl CustodyProgress {
+    /// The first custody rotation of generation `host_trust_gen` (a
+    /// pairing's) is complete: custody no longer pending, its last
+    /// complete rotation that generation's.
+    pub fn complete_in(&self, host_trust_gen: u64) -> bool {
+        !self.pending && self.complete_gen == Some(host_trust_gen)
+    }
 }
 
 /// What `atem status`'s `Delegated:` line shows.
@@ -712,6 +738,14 @@ pub enum RuntimeMsg {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Unlock custody (the custody plan's row 12, ruling O7): the
+        /// operation verified this host under custody's gate, pinning this
+        /// host trust generation. The CLI then waits up to a minute for
+        /// the runtime's first custody rotation in it to complete
+        /// (`RuntimeStatus::custody_progress`): the operation's own link
+        /// never proves a route, so that rotation can only run after it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custody_gen: Option<u64>,
     },
     Error {
         text: String,
@@ -1030,6 +1064,13 @@ mod tests {
                 request_id: "r".into(),
                 ok: false,
                 error: Some("e".into()),
+                custody_gen: None,
+            },
+            RuntimeMsg::Done {
+                request_id: "r".into(),
+                ok: true,
+                error: None,
+                custody_gen: Some(2),
             },
             RuntimeMsg::error("bad", Some("launch")),
             RuntimeMsg::error("bad", None),
