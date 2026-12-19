@@ -57,6 +57,9 @@ jobs:
           # review: a pull request's head, never GitHub's synthetic merge.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
+      # The dependencies' build (~/.cargo and target/, never this
+      # workspace's own crates), from this job's earlier runs.
+      - uses: Swatinem/rust-cache@v2
 
       - name: Package version
         run: |

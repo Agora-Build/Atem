@@ -90,6 +90,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      # The dependencies' build (~/.cargo and target/, never this
+      # workspace's own crates), per job. The packages are built from the
+      # commit's sources either way; a cache only saves recompiling crates.
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -184,6 +188,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
 
       - name: Android NDK (pinned)
         run: |
@@ -244,6 +249,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
 
       - name: Swift conformance (CryptoKit provider through the foreign trait)
         run: ./scripts/check-atem-client-bindings.sh swift

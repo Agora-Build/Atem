@@ -43,6 +43,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The dependencies' build (~/.cargo and target/), per system.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
       - name: Test atem-core and atem-core-ffi
         run: cargo test -p atem-core -p atem-core-ffi
       - name: Build the C library

@@ -50,6 +50,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # The dependencies' build (~/.cargo and target/, never this
+      # workspace's own crates), keyed by target: the two macOS targets run
+      # on one runner image. A pull request's later runs start from its
+      # earlier ones (this workflow doesn't run on main, so its first starts
+      # from nothing). Never in release.yml: a release builds from scratch.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
       - name: Run tests (release build, as the release workflow does)
         if: runner.os != 'Linux'
         run: cargo test --release --target ${{ matrix.target }} --no-fail-fast
@@ -213,6 +222,13 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      # One cache for both shards (the same debug dependencies), saved by
+      # shard 1 only, so the two never race to write it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug-hooks
+          save-if: ${{ matrix.shard == 1 }}
 
       - name: Run the debug-hook tests (debug build, shard ${{ matrix.shard }})
         shell: bash
