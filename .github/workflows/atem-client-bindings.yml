@@ -92,7 +92,8 @@ jobs:
           targets: wasm32-unknown-unknown
       # The dependencies' build (~/.cargo and target/, never this
       # workspace's own crates), per job. The packages are built from the
-      # commit's sources either way; a cache only saves recompiling crates.
+      # commit's sources either way; a cache only saves recompiling their
+      # dependencies.
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-java@v4
         with:
