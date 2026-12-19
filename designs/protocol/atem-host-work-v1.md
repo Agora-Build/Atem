@@ -4166,8 +4166,8 @@ per slot. Types: `atem_client::control::relay` (`CustodyPut`,
 `CustodyPutResult`) and `atem_client::custody` (`put_check`, `keeps`,
 `ReferenceStore`, `read_answer`); vectors in
 [fixtures/r9-vectors-station-calls.json](fixtures/r9-vectors-station-calls.json)'s
-`custody`. **Built behind a debug-only gate** (the custody build's row 7,
-the hook's `host.unlock`, released at its cutover, row 13): on a host
+`custody`. **Built** (the custody build's row 7; in every build since
+its cutover, row 13): on a host
 with a pinned device list the Station link runs for custody in every
 mode, the control feeds off included (plan ruling O8): its device-list
 part (`heads`, then `membership_fetch`, as above: "The host's head") and
