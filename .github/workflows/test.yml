@@ -52,9 +52,11 @@ jobs:
 
       # The dependencies' build (~/.cargo and target/, never this
       # workspace's own crates), keyed by target: the two macOS targets run
-      # on one runner image. A pull request's later runs start from its
-      # earlier ones (this workflow doesn't run on main, so its first starts
-      # from nothing). Never in release.yml: a release builds from scratch.
+      # on one runner image. Saved on pull requests too (the workflows that
+      # also run on main save there only): this workflow doesn't run on main,
+      # so a pull request's first run starts from nothing and its reruns and
+      # later pushes start from its earlier runs. Never in release.yml: a
+      # release builds from scratch.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}

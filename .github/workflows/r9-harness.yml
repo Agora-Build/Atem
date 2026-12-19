@@ -58,8 +58,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       # The dependencies' build (~/.cargo and target/, never this
-      # workspace's own crates), from this job's earlier runs.
+      # workspace's own crates), from main's latest run.
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saved only on main: a pull request restores main's cache (warm
+          # from its first run) and saves none, which keeps the repository's
+          # cache quota for the Test workflow, which runs on pull requests only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Package version
         run: |

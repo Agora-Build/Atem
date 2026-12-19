@@ -77,6 +77,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          # Saved only on main: a pull request restores main's cache (warm
+          # from its first run) and saves none, which keeps the repository's
+          # cache quota for the Test workflow, which runs on pull requests only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Package version
         shell: bash

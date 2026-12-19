@@ -95,6 +95,11 @@ jobs:
       # commit's sources either way; a cache only saves recompiling their
       # dependencies.
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saved only on main: a pull request restores main's cache (warm
+          # from its first run) and saves none, which keeps the repository's
+          # cache quota for the Test workflow, which runs on pull requests only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -190,6 +195,9 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saved only on main, as in the linux job.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Android NDK (pinned)
         run: |
@@ -251,6 +259,9 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saved only on main, as in the linux job.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Swift conformance (CryptoKit provider through the foreign trait)
         run: ./scripts/check-atem-client-bindings.sh swift
