@@ -7972,7 +7972,16 @@ theirs:
 - **When.** While hosting runs, gate open or not (an inbox row holds its
   own sender's starts, so admission never waits for the gate): on the pass
   after a page's commit or a re-judging decided an object, else on host
-  work's 100 ms cadence; while hosting is paused the rows wait. Each inbox
+  work's 100 ms cadence. While hosting is paused (the owner's decision of
+  2026-12-18; built) only the stops that start nothing are decided, on
+  host work's paused cadence once the store was recovered, with no
+  receipt-database fault, as `work_interrupt` is served then (§11.2): a
+  plain `interrupt` and a `cancel`; every other row (a task, a `closed`
+  row, a `complete`, and an `interrupt` with `rollback`, whose rollback
+  task is a new task: a channel's gets `busy`, `rollback task refused:
+  hosting is paused`) waits in the inbox, holding only its sender's
+  starts, and is admitted once hosting resumes
+  (`HostBridge::admit_native_stops`). Each inbox
   row is decided in its own `BEGIN IMMEDIATE` transaction with its
   removal, at most 128 a pass, so no crash comes between a row's admission
   and its removal. A row that can't be decided (a fault, not a verdict)
@@ -8100,9 +8109,10 @@ theirs:
   holding `control` may over a channel (offline-tasks.md §3.5, "Each names
   the sender's own task"; **Atem's reading, agreed with Astation, #120
   7808168877**: its phones stop only tasks in their own list, and another
-  manager still stops a task over a channel; **still for the owner's
-  decision**, an open owner point: whether by mail only the sending phone
-  stops its offline tasks, which Astation recommends). A
+  manager still stops a task over a channel; **the owner's decision
+  (2026-12-18)**, as Astation recommended: by mail only the sending phone
+  stops its offline tasks, `an_only_the_sending_phones_mail_stops_its_tasks`
+  pins it, running or paused). A
   stop's answer goes nowhere:
   the task's own state says what it did.
 - **Early stops:** a stop whose task isn't here yet is kept
@@ -8161,12 +8171,13 @@ Astation answered them, and agreed every reading marked above, on #120
    unconfirmed `work_interrupt` with `rollback` with the same ids
    (offline-tasks.md §3.8); that answer carries the refusal's detail
    (§11.2's contract texts), and the phone then offers the stop alone.
-5. **A mailbox stop waits while hosting is paused** (offline-tasks.md
-   §3.3: the rows wait), though its channel twin, `work_interrupt`, is
-   served then (§11.2). **Open, for the owner.** Astation recommends
-   deciding a plain mailbox `interrupt` at once, as its channel twin is
-   served; a stop and undo would wait for hosting to resume, as a channel
-   request gets `rollback task refused: hosting is paused`.
+5. **A mailbox stop while hosting is paused** (offline-tasks.md §3.3):
+   its channel twin, `work_interrupt`, is served then (§11.2). **The
+   owner's decision (2026-12-18), as Astation recommended; built:** a
+   plain mailbox `interrupt` is decided at once, as its channel twin is
+   served, and so is a `cancel` (a stop that starts nothing); a stop and
+   undo waits for hosting to resume, as a channel request gets `rollback
+   task refused: hosting is paused` ("Admission of natives' objects").
 6. **`heads` at once after a `host_features` announcement**: Astation's
    Station already sends it, for either name, so no echo is needed
    ("Natives' gate").
@@ -8175,10 +8186,12 @@ Astation answered them, and agreed every reading marked above, on #120
    built** ("Natives' gate"): with that notice Atem drops the 35 s grace,
    and a Mac whose Station is down counts as not known.
 
-Also open, for the owner: whether by mail only the sending phone stops
-its offline tasks (Astation recommends yes; "Admission of natives'
-objects", stops), and the production activation of the native-mail
-capability (offline-tasks.md §7.2).
+Decided by the owner (2026-12-18), as Astation recommended: by mail
+only the sending phone stops its offline tasks ("Admission of natives'
+objects", stops), and a mailbox stop that starts nothing is decided
+while hosting is paused (item 5 above). Still open, for the owner: the
+production activation of the native-mail capability (offline-tasks.md
+§7.2).
 
 #### Readings waiting for Astation
 

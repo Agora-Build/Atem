@@ -2137,6 +2137,11 @@ impl HostBridge {
                 // pending intent still run (ruling T26a); host-work
                 // dispatches nothing.
                 if identity.account_id != UNPAIRED {
+                    // The native mailbox's stops that start nothing (the
+                    // owner's decision of 2026-12-18), before the intents
+                    // are carried out: a plain interrupt's stop intent goes
+                    // in this pass.
+                    self.admit_native_stops(cx);
                     self.paused_stops(cx);
                 }
                 // Host senders' statuses owed (the device list's effects

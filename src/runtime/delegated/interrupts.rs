@@ -42,7 +42,10 @@
 //!   another turn follows the session host's queue and its start check,
 //!   which doesn't read the pause (PR 8 review n2). The one
 //!   request served meanwhile is `work_interrupt`, a stop too (ruling
-//!   T27a, `stops_while_paused`). Two residuals:
+//!   T27a, `stops_while_paused`); so are the native mailbox's stops that
+//!   start nothing, a plain `interrupt` and a `cancel`, decided before the
+//!   intents are carried out (the owner's decision of 2026-12-18,
+//!   `admit_native_stops`). Two residuals:
 //!   - a **receipt-database fault** holds the intents in that database
 //!     until the restart it asks for (`atem runtime restart`); recovery's
 //!     step 3 and the first pass's deadline sweep carry them out then;

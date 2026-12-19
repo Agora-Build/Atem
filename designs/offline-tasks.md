@@ -249,7 +249,7 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 |---|---|---|
 | `task` | `{"kind":"task","host":<HostTarget>,"route_id":"…","route_revision":n,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
-| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; still open for the owner, §9) |
+| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; the owner's decision of 2026-12-18 keeps it, §9) |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, agreed with Astation, #120 7808168877): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
 | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete`. Under task-results.md §1.5 it matters only in the publishing window; kept for parity |
 
@@ -624,8 +624,25 @@ While hosting runs, on the pass after a commit decided an object, else on
 host work's 100 ms cadence, gate open or not; each inbox row in its own
 `BEGIN IMMEDIATE` transaction with its removal, at most 128 a pass; a row
 that keeps failing is settled after 8 tries and a minute
-(`admit_pass.rs:58-61`), as host senders' rows. While hosting is paused the
-rows wait.
+(`admit_pass.rs:58-61`), as host senders' rows.
+
+**While hosting is paused** (the owner's decision of 2026-12-18; built): the
+stops that start nothing are decided and carried out at once, on host
+work's paused cadence once the store was recovered, with no
+receipt-database fault, as their channel twin `work_interrupt` is served
+then (host-work-v1 §11.2): a plain `interrupt` (§3.5: the running turn's
+Esc, or the durable stop intent of a turn not shown yet) and a `cancel`
+(by the same principle, a stop that starts nothing: an unstarted task
+cancelled, an attempt waiting `accepted` withdrawn, an early stop kept).
+Every other row waits in the inbox, holding only its sender's starts as
+inbox rows do (§3.7), and is admitted once hosting resumes: a task, a
+refused task's `closed` row, a `complete` (`work_complete` is `busy` while
+paused) and a stop and undo (an `interrupt` with `rollback`: its rollback
+task is a new task; a channel's gets `busy`, `rollback task refused:
+hosting is paused`, §3.8). A stop decided while paused finds a task whose
+`task` row still waits not here yet and is kept as an early stop (§3.5),
+which that task's admission takes: the same outcome as in the inbox's
+order (`admit_native.rs`, `admit_native_stops`).
 
 **A `task`**, in `work_enqueue`'s order (`host_work_bridge.rs:2541-2667`), at
 admission time:
@@ -1229,13 +1246,17 @@ at the put (§2.2), and the reserve's wording (§2.3).
 
 **For the owner** (open):
 1. The production activation of the native-mail capability (§7.2).
-2. Mailbox stops while hosting is paused (question 4 below): Astation
-   recommends deciding a plain mailbox `interrupt` at once, as its
-   channel twin is served; a stop and undo would wait for hosting to
-   resume, as a channel request is refused `busy`.
-3. By mail, only the sending phone stops its offline tasks (reading 4's
-   first item below): Astation recommends yes; any manager can still stop
-   them over a channel.
+
+**Owner decisions (2026-12-18), as Astation recommended; built:**
+1. **Mailbox stops while hosting is paused** (question 4 below): a plain
+   mailbox `interrupt` is decided and carried out at once, as its channel
+   twin is served; a stop and undo waits for hosting to resume, as a
+   channel request is refused `busy` (§3.3, "While hosting is paused"). A
+   `cancel` is served at once by the same principle: a stop that starts
+   nothing.
+2. **By mail, only the sending phone stops its offline tasks** (reading
+   4's first item below; already the host's rule, §3.5): any manager can
+   still stop them over a channel.
 
 **Rows 4 to 8, the host's side: Atem's readings and proposals, agreed
 with Astation (#120 7808168877)** (each marked where it is written; the list is
@@ -1288,7 +1309,7 @@ hasn't seen start, as Delete does, and offers Stop, or Stop and undo,
 once it learns the task started; agreed, the phone resends an
 unconfirmed `work_interrupt` with `rollback` with the same ids on its
 next channel (§3.8), reads the refusal's contract detail and offers the
-stop alone; mailbox stops while paused are the owner's (above).
+stop alone; mailbox stops while paused: the owner decided (above, built).
 
 **Owner decisions (2026-12-14):**
 1. **The target session ended while the host was offline:** the task fails, `not admitted: target session ended`, and the phone offers to send it again. No fallback launch.

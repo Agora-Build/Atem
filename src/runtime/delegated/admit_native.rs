@@ -17,9 +17,23 @@
 //!   as host senders' rows are. A fault inside a reused rule is no verdict
 //!   either (row 6 review, M1): a store that can't be read, a caller rule
 //!   not decidable yet, a list not serving, a rollback task's session whose
-//!   project isn't read yet (`PlanRefused::transient`). While hosting is
-//!   paused the rows wait. A held row is decided again only when something
-//!   it waits on changed or every [`HELD_EVERY_MS`] (M4).
+//!   project isn't read yet (`PlanRefused::transient`). A held row is
+//!   decided again only when something it waits on changed or every
+//!   [`HELD_EVERY_MS`] (M4).
+//! - **While hosting is paused** (the owner's decision of 2026-12-18; a
+//!   stop always wins, ruling T27a): the stops that start nothing are
+//!   decided and carried out at once, as their channel twin
+//!   `work_interrupt` is served then (`stops_while_paused`): a plain
+//!   `interrupt` and a `cancel` ([`served_while_paused`]; a cancel of an
+//!   unstarted task by the same principle: it starts nothing), on host
+//!   work's paused cadence once the store was recovered, with no
+//!   receipt-database fault ([`HostBridge::admit_native_stops`]). Every
+//!   other row waits in the inbox, holding only its sender's starts as
+//!   inbox rows do, and is admitted once hosting resumes: a task, a
+//!   refused task's `closed` row, a `complete` (`work_complete` is `busy`
+//!   while paused), and a stop-and-undo (an `interrupt` with `rollback`:
+//!   its rollback task is a new task; a channel's stop-and-undo gets
+//!   `busy`, `rollback task refused: hosting is paused`).
 //! - **A `task`**, in `work_enqueue`'s order (§3.3), on the committed
 //!   device list and the delegated clock's `D`:
 //!   1. **Duplicate:** a record of its `task_id` with the same principal and
@@ -243,6 +257,20 @@ fn take_early_stops(
     Ok(())
 }
 
+/// Whether `row` is decided while hosting is paused (the owner's decision
+/// of 2026-12-18; the module docs): a stop that starts nothing, a `cancel`
+/// or a plain `interrupt`. A task, a `closed` row, a `complete`, a
+/// stop-and-undo (`interrupt` with `rollback`) and a row whose plaintext no
+/// longer reads wait for hosting to resume.
+fn served_while_paused(row: &NativeRow) -> bool {
+    matches!(
+        row.object,
+        Some(RowObject::Plain(
+            NativePlain::Cancel { .. } | NativePlain::Interrupt { rollback: None, .. }
+        ))
+    )
+}
+
 impl HostBridge {
     /// Each pass while hosting runs, with `host.native_mail` on (and the
     /// store this identity's, the native mailbox's tables made): every
@@ -250,6 +278,25 @@ impl HostBridge {
     /// the inbox holds follow it as it now stands. Debug builds: held while
     /// a test says (`<pty faults>/hold_admission`).
     pub(super) fn admit_native(&mut self, cx: &mut Cx) {
+        self.admit_native_rows(cx, false);
+    }
+
+    /// While hosting is paused (the owner's decision of 2026-12-18; the
+    /// module docs), on host work's paused cadence: the native inbox's
+    /// stops that start nothing decided and carried out, each as while
+    /// hosting runs ([`served_while_paused`]); every other row waits. Only
+    /// once the store was recovered, with no receipt-database fault, as
+    /// `work_interrupt` is served then (`stops_while_paused`).
+    pub(super) fn admit_native_stops(&mut self, cx: &mut Cx) {
+        if self.work.error || !self.work.recovered || self.work.store.is_none() {
+            return;
+        }
+        self.admit_native_rows(cx, true);
+    }
+
+    /// [`HostBridge::admit_native`], or while `paused` only the rows
+    /// [`served_while_paused`].
+    fn admit_native_rows(&mut self, cx: &mut Cx, paused: bool) {
         if !self.mailbox_runs(MailboxKind::Native) || crate::runtime::test_hooks::admission_held() {
             return;
         }
@@ -285,7 +332,7 @@ impl HostBridge {
             if self.work.error {
                 break;
             }
-            if row.held && !held_due {
+            if (row.held && !held_due) || (paused && !served_while_paused(&row)) {
                 continue;
             }
             // A row that can't be decided now stays, holding its sender's
