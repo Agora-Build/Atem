@@ -11,6 +11,7 @@
 //! routed relay link. The host's state is read from the debug state dump,
 //! the agent's from its own `custody_status`; the host clock is the debug
 //! one, moved by the tests, never waited for.
+use super::Sandbox;
 use super::astation::{
     ASTATION, AuthReply, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing,
 };
@@ -19,7 +20,6 @@ use super::host_clock::HostClock;
 use super::r9::write_pin;
 use super::r9log::{MAC, TestLog, secret};
 use super::station::FakeStation;
-use super::{Sandbox, within};
 use atem_client::custody::CustodyObject;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -560,8 +560,16 @@ impl Rig {
 
     // ------------------------------------------------- the cred agent
 
-    /// Starts the cred agent on the sandbox's profile.
+    /// Starts the cred agent on the sandbox's profile and waits for its
+    /// socket, its output kept in `cred-agent.log`: an agent that exits
+    /// without its socket answering fails the test at once, with why.
     pub fn start_agent(&mut self) {
+        let log = self.sandbox.dir.path().join("cred-agent.log");
+        let output = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_atem"))
             .arg("cred-agent")
             .env_clear()
@@ -569,15 +577,29 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
             .spawn()
             .unwrap();
         self.agent = Some(child);
         let socket = super::profile::agent_sock(&self.sandbox.run);
-        within("the cred agent's socket", || {
-            UnixStream::connect(&socket).is_ok()
-        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            // Asked before the socket: an agent that exits because another
+            // one serves the profile leaves that one answering.
+            let exited = self.agent.as_mut().unwrap().try_wait().unwrap();
+            if UnixStream::connect(&socket).is_ok() {
+                return;
+            }
+            assert!(
+                exited.is_none() && Instant::now() < deadline,
+                "the cred agent's socket never answered (the agent {}); its output:\n{}\nthe runtime's state and log:\n{}",
+                exited.map_or("still runs".into(), |status| format!("exited, {status}")),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                self.log_tail()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Stops the cred agent (its keys and its live rotation go with it).

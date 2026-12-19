@@ -1854,9 +1854,17 @@ mod tests {
         let pidfile = std::env::temp_dir().join(format!("atem-pty-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&pidfile);
         let _remove = RemoveOnDrop(pidfile.clone());
+        // A loop of short foreground sleeps, not `wait`: the stop goes out
+        // as soon as the pid file is written, right before the shell's next
+        // command. macOS's bash 3.2 breaks out of `wait` for a trapped
+        // signal only once `wait` has begun; one that lands just before it
+        // stays pending while `wait` blocks for the member's 60 s, so the
+        // agent is killed at the grace instead of exiting (seen on the Intel
+        // macOS runner, as in `stop_lets_the_agent_exit_on_its_own_hangup`).
+        // A foreground sleep ends within 0.1 s, then the trap runs.
         let script = format!(
             "trap 'echo bye; exit 0' HUP; (trap '' HUP; exec sleep 60 {redirect}) & \
-             echo $! > \"$1\"; wait"
+             echo $! > \"$1\"; while :; do sleep 0.1; done"
         );
         let spec = SpawnSpec {
             binary: "sh".into(),

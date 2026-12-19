@@ -1778,8 +1778,18 @@ impl Runner {
     }
 
     /// `client`'s binding for `sid` (fixture ids; translated on the way).
+    /// A lease binding's epoch is the host's current one: read from a
+    /// dump of a pass that began after this call ([`Self::pass_barrier`]).
+    /// The reply that granted the lease went out in an earlier pass's
+    /// flush, before that pass wrote its dump, so the dump read as the
+    /// client has its reply can still be the one before the grant (its
+    /// epoch stale: `stale_lease`, seen on a loaded CI runner).
     fn binding(&mut self, client: &str, sid: &str, lease: bool) -> Value {
         self.subscribe(client);
+        if lease {
+            let current = self.current.clone();
+            self.pass_barrier(&current);
+        }
         let host = self.host();
         let spec = host.spec.clone();
         let session = host
