@@ -111,6 +111,10 @@ impl CredAgentApi for Injected {
     ) -> anyhow::Result<crate::memory::cred_agent::Reply> {
         self.0.call(request)
     }
+
+    fn lock_and_stop(&self) -> anyhow::Result<bool> {
+        self.0.lock_and_stop()
+    }
 }
 
 #[cfg(test)]

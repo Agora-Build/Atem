@@ -283,7 +283,14 @@ fn credentials_line(
     let value = match &status {
         // Custody pending (plan-fixes M4): the first custody rotation holds
         // it next; nothing for the owner to run.
-        Some(status) if status.unlocked && !status.custodian_held && !before_custody => {
+        // Another build's custody isn't known: its status is read for its
+        // build only (review R1).
+        Some(status)
+            if status.unlocked
+                && !status.custodian_held
+                && !status.older_build
+                && !before_custody =>
+        {
             "unlocked (storage key not yet held by custodians)"
         }
         Some(status) if status.unlocked => "unlocked",
@@ -2305,6 +2312,17 @@ pub(crate) mod tests {
         assert_eq!(
             gather_with(&src, Some(&older)).credentials.value,
             "locked (started by another atem build; run atem cred lock, then atem cred unlock)"
+        );
+        // Another build's custody isn't known (review R1: its status is
+        // read for its build only): no "not yet held" for it.
+        let older_unlocked = StubAgent {
+            build: "other".into(),
+            custodian_held: false,
+            ..StubAgent::new(true)
+        };
+        assert_eq!(
+            gather_with(&src, Some(&older_unlocked)).credentials.value,
+            "unlocked (started by another atem build; run atem cred lock, then atem cred unlock)"
         );
         let waiting = StubAgent {
             custodian_held: false,

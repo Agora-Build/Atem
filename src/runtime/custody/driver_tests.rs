@@ -370,11 +370,6 @@ fn the_first_rotation_seals_puts_reads_and_completes() {
     );
 }
 
-/// "When it writes": the keep-alive on `D` (24 hours after the last complete
-/// rotation's `created_at`), a custodian set other than the current key's,
-/// and the host's own `add_host` generation moving, each begin a rotation;
-/// a key held by exactly the committed custodians and made within the day
-/// begins none.
 /// A host paired before custody (the custody plan's row 13; review M4):
 /// whether the look's own reading or the agent's custody status says so,
 /// no rotation ever begins (not even the first, pending one, nor one an
@@ -438,6 +433,11 @@ fn a_host_paired_before_custody_begins_nothing_and_says_to_pair_again() {
     }
 }
 
+/// "When it writes": the keep-alive on `D` (24 hours after the last complete
+/// rotation's `created_at`), a custodian set other than the current key's,
+/// and the host's own `add_host` generation moving, each begin a rotation;
+/// a key held by exactly the committed custodians and made within the day
+/// begins none.
 #[test]
 fn a_rotation_is_due_at_the_keep_alive_a_custodian_change_and_an_add_host() {
     let f = facts(0, 5, &[MAC]);
