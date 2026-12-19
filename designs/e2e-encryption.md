@@ -1870,7 +1870,12 @@ atem-unlock-grant-v2 = enc(label, account, signer, device_id, storage_kid,
     Astation's key still answers `pair verify` and revocations). A
     verification always draws fresh device keys and starts the pairing's
     custody state (an empty `custody` object in `cred/state.json`, written
-    with the pins).
+    with the pins). The cred agent's `status` names `custodian_held` (a
+    previous release's agent: `escrowed`); a client reads another build's
+    `status` for its build only, so a previous release's agent, still
+    running at the cutover, is recognized and handled by the build rules,
+    and `atem pair` and `atem unpair` stop it as `atem cred lock` does
+    (review R1).
   - **A host paired before custody** (verified pins and key files, but no
     custody state and no `cred/custody_floor`): the cred agent refuses it
     custody (`custody_begin`, `custody_unlock_begin`: `before_custody`) and
@@ -4809,13 +4814,19 @@ Android; owner decision 2026-12-13):**
 **atem (`~/.config/atem/cred/`, directory 0700, all files 0600; `CredPaths` in `src/paths.rs` is the one definition):**
 - `device_keys.sealed`: the device key, the device signing key and the
   account keys (`K` and its previous keys, step 2b), encrypted with the
-  current storage key.
+  current storage key, which the device list's custodians hold (unlock
+  custody).
 - `device_keys`: the same keys in plain, only from `atem pair` until its
-  first custody rotation completes (since the cutover; before it, until the
-  home Astation was known to hold the first storage key).
-- `device_keys.sealed.next`: exists only between rotation phases 1 and 3;
-  `device_keys.sealed.prev`: the file a rotation replaced, kept until an
-  unlock proves Astation holds the current key.
+  first custody rotation completes.
+- `device_keys.sealed.next`: exists only during a custody rotation (from
+  its begin to its completion); `device_keys.sealed.prev`: the file a
+  rotation replaced, kept while a custodian may hold only its key ("Who
+  holds which file's key"), deleted after a rotation that followed a
+  custodian's removal or demotion; `device_keys.sealed.swap` only during an
+  unlock's swap of `.prev` back in.
+- `custody_floor`: unlock custody's floor (its highest epoch, latest
+  rotation and alarm), only rising, which a rewritten `state.json` can't
+  lower.
 - `unlock_auth_key`: unsealed Ed25519 key that can only ask for an unlock.
 - `project_names.json`: the readable project key of each `h1.` project
   hash, per account. No secrets.
@@ -4832,8 +4843,9 @@ Android; owner decision 2026-12-13):**
 - `cred/state.json`: pinned Astation keys and generation (and a pending
   replacement, if any), the account epoch floor, highest `blob_version` seen, the current unlock ticket, the
   latest signed account state, scope directory and revocation list, the
-  home Astation that holds the storage key, the last storage kid it is
-  known to hold, and every storage kid the device abandoned. Every
+  home Astation (the one the current keys were verified with), and unlock
+  custody's state (its write log, rotation, who holds which file's key,
+  alarm; started at every pairing's pin). Every
   read-modify-write of it holds an `flock` on `cred/state.lock`, so the cred
   agent and other atem commands never drop each other's changes.
 - `cred/cred_floors.json`: the credentials floor per account (`(counter,
@@ -5641,17 +5653,20 @@ cost a re-pair but never keys or trust.
 
 ### Astation work for step 2a
 
-atem can't unlock against a real Astation until these land. atem doesn't
-need them to ship first: against an Astation without them, verification
-works as in step 1, the first escrow doesn't complete, and the device keeps
-its plain `device_keys` file (re-sealed at each agent start) until it does.
-Such an Astation drops the new message types without a word, so atem
-can't tell it from a slow one: each escrow attempt waits the full 60 s.
-atem then records that the first escrow went unanswered, and `atem cred
-status` says the key is handed over (at the next `atem pair` or `atem cred
-unlock`) once Astation supports it.
-`src/memory/fake_astation.rs` (test-only) implements the same rules and is
-the reference behaviour.
+**Retired at unlock custody's cutover** (plan row 13): this is the v1
+design, kept as the history of what Astation built for step 2a. No Atem
+build sends `storageKey*` or takes an `atem-unlock-grant-v1` any more, and
+nothing in Atem implements these rules: `src/memory/fake_astation.rs` now
+plays the custodian of "Unlock custody (#234)" (its `FakeKeyServer` signs
+`atem-unlock-grant-v2`). What Astation builds today is in "Unlock custody
+(#234)": the custodian's checks, the grant back and the Station's slots.
+
+atem couldn't unlock against a real Astation until these landed. Against an
+Astation without them, verification worked as in step 1, the first escrow
+didn't complete, and the device kept its plain `device_keys` file
+(re-sealed at each agent start) until it did. Such an Astation dropped the
+new message types without a word, so atem couldn't tell it from a slow
+one: each escrow attempt waited the full 60 s.
 
 **Astation (macOS):**
 1. **Storage keys.** Per verified device keep, in the Keychain
