@@ -6210,6 +6210,32 @@ host" below):
   owed dones survive a restart, and none goes for another identity's state;
   while more than 256 dones are owed, no page is asked (a Station that
   never answers dones can't grow them without end);
+- **A retired store's owed dones** (Astation's answer (b) to the owed
+  dones at a re-verify, #120 7808168877; built): a new host identity moves
+  `runtime/host-work.sqlite` aside (`host-work.sqlite.retired-<ms>`) with
+  the dones its mailboxes still owed. The Station accepts a `mailbox_done`
+  (never a `mailbox_sync`) for the same host's mailbox at an earlier
+  generation, in the same account and recovery generation, so the host
+  sends them on its new link (`runtime/delegated/retired_dones.rs`): read
+  from the retired file read-only (only each mailbox's cursor row, the
+  identity it was bound to and its `mailbox_id`, and the dones owed there;
+  never its objects), only for a mailbox bound to this host
+  (`atem_device_id`) at an earlier trust generation in the same account
+  and under the same device-list genesis (the recovery generation as Atem
+  knows it), never across an account change; each mailbox's sent by its
+  client as its own dones are (fresh ids, 35 s retirement, at most 8 live
+  in all, within the link's rule 8 budget), once that link generation's
+  `heads` announced the mailbox and while the store's own owes none and has
+  none live, naming the earlier generation's `mailbox_id`; a
+  `mailbox_done_refused` echoing it holds them alone for the link
+  generation. Each answer is recorded in the current store
+  (`retired_dones_answered`), and a retired store is done with
+  (`retired_stores_done`) once every owed done is answered or 25 hours
+  and a minute after its retirement (an object lives at most 24 hours
+  past its `created_at`, at most 60 s past its put, its put before the
+  retirement, with an hour's margin for the Station's clock): a restart
+  sends only what is still owed and never reads a finished store again. A
+  retired file that can't be read is skipped with one runtime.log line;
 - **Atem's reading, agreed with Astation (2026-11-17, #120 comment
   6938206284):** a reset's durable mark is the cursor itself, the announced mailbox at position 0, written before
   anything is asked for it, with the dones owed to the old mailbox dropped
@@ -8178,8 +8204,10 @@ Astation answered them, and agreed every reading marked above, on #120
    mailboxes keep their rows until expiry, the new generation can't open
    those objects, so deleting them costs nothing, and the phone gets its
    picked-up notice. Atem sends a retired store's owed dones on the new
-   link. **Not built yet** (a separate PR builds it, Atem's and the
-   Station's sides).
+   link. **Built on Atem's side** ("The mailbox calls", rule 5's "A
+   retired store's owed dones"); the fake Station takes such a done, and
+   refuses one on a link of another account. The Station's side is
+   Astation's.
 3. **The phone sends `cancel`, never `interrupt`, for a task it hasn't
    seen start** (offline-tasks.md §3.5, task-delete.md): **confirmed**,
    as its Delete does now. If it later learns the task started, it shows

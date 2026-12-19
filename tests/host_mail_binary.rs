@@ -1977,16 +1977,19 @@ fn end_reverify(rig: &Rig, mut cli: support::Frontend, link: u64) {
 /// on that link: every mailbox call is retired and nothing more is synced
 /// or marked done on that socket, the owed done included (at a `heads` and
 /// past its deadline). Once the operation ends the link reconnects under
-/// the new identity, whose store is new: it owes nothing, reads its own
-/// mailbox (a new one at the Station, the new trust generation's) from 0
-/// and marks done only that mailbox's objects. No done ever names the old
-/// identity's mailbox under the new one.
+/// the new identity, whose store is new: it owes nothing of its own, reads
+/// its own mailbox (a new one at the Station, the new trust generation's)
+/// from 0 and marks that mailbox's objects done. The one done naming the
+/// old identity's mailbox under the new one is the retired store's owed
+/// done (Astation's answer (b), #120 7808168877: the Station takes a done
+/// for the same host's mailbox at an earlier generation), sent while the
+/// new mailbox owes none, and answered once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn an_identity_change_on_the_live_link_sends_no_done_under_the_new_identity() {
+fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_the_new_identity() {
     let mut rig = Rig::start(Via::Relay, Hook::Senders);
     let old_link = rig.link();
     let to = rig.receiver(1);
@@ -2031,22 +2034,39 @@ fn an_identity_change_on_the_live_link_sends_no_done_under_the_new_identity() {
     rig.put(&rig.sender.cancel(&to, rig.log.log.head()));
     rig.station().on_link(new_link);
     rig.announce_paced();
-    rig.serve_until("the new mailbox read", |rig| {
-        rig.cursor() == Some((new.clone(), 1)) && rig.owed().is_empty()
-    });
+    rig.serve_until(
+        "the new mailbox read, the retired store's done taken",
+        |rig| {
+            rig.cursor() == Some((new.clone(), 1))
+                && rig.owed().is_empty()
+                && !rig.station().earlier_dones().is_empty()
+        },
+    );
+    assert_eq!(
+        rig.station().earlier_dones(),
+        [(new_link, old.clone(), 1, true)],
+        "the retired store's owed done, taken once"
+    );
     let dones = rig.dones();
     let named_old: Vec<u64> = dones
         .iter()
         .filter(|(_, d)| d.mailbox_id == old)
         .map(|(link, _)| *link)
         .collect();
-    assert_eq!(named_old, [old_link], "the old mailbox's one done, before");
-    let under_new: Vec<(String, u64)> = dones
+    assert_eq!(
+        named_old,
+        [old_link, new_link],
+        "the old mailbox's done before, and the retired store's"
+    );
+    let mut under_new: Vec<(String, u64)> = dones
         .iter()
         .filter(|(link, _)| *link == new_link)
         .map(|(_, d)| (d.mailbox_id.clone(), d.position))
         .collect();
-    assert_eq!(under_new, [(new.clone(), 1)]);
+    under_new.sort();
+    let mut want = vec![(new.clone(), 1), (old.clone(), 1)];
+    want.sort();
+    assert_eq!(under_new, want, "each once");
     rig.until_mailbox("the new socket's state", |m| {
         m["cursor"]["mailbox_id"] == new.as_str() && m["identity_moved"] == false
     });

@@ -12,9 +12,10 @@ kind agreed in #120 7689760742; agreed with Astation, #120 7808168877.
 to 3's four points and every reading of rows 4 to 8 agreed, with
 Astation's asks taken (the rollback refusal texts made contract,
 host-work-v1 §11.2); its answer to the owed dones at a re-verify, (b),
-and the Station's sign before a channel `open` are agreed and not built
-yet; the refusals' `mailbox_id` echo is built on Atem's side (the shared
-core's reader and builder, the host's routing by it).
+is built on Atem's side (a retired store's owed dones sent on the new
+link, host-work-v1 §11.5), and so is the refusals' `mailbox_id` echo (the
+shared core's reader and builder, the host's routing by it); the
+Station's sign before a channel `open` is agreed and not built yet.
 Built: §8 rows 1 to 3, the object and the mailbox wire in the shared
 core (`native_put_check`, the reference mailbox's native mailbox and
 natives' quotas, `heads.native_mailbox`, `host.native_mail`) with their
@@ -981,7 +982,7 @@ rebuilt for the new `host` has the new digest as well.
   the new generation runs it a second time. The window is a done not yet
   received by the Station when the host verified again: dones go right
   after each page's commit, and a re-verify runs on a live link.
-  **Astation's answer, (b) (#120 7808168877); not built yet:** the
+  **Astation's answer, (b) (#120 7808168877); built on Atem's side:** the
   Station accepts a `mailbox_done` (never a `mailbox_sync`) for the same
   host's mailbox at an earlier generation, in the same account and
   recovery generation, and Atem sends the retired store's owed dones on
@@ -990,7 +991,18 @@ rebuilt for the new `host` has the new digest as well.
   and the phone gets its picked-up notice. (a), a drain before the
   rebind, can't work on Astation's Station: once the new generation is on
   the list the old link fails its binding, gets no mailbox answer and its
-  socket is closed. A separate PR builds it.
+  socket is closed. **As built** (`runtime/delegated/retired_dones.rs`;
+  host-work-v1 §11.5, "A retired store's owed dones"): the host reads a
+  retired file's owed dones read-only (each mailbox's cursor row and the
+  dones owed in its mailbox, nothing else), only for this host at an
+  earlier trust generation in the same account and device-list genesis
+  (never across an account change), and sends them as the mailbox client
+  sends its own (the same limits, within rule 8's link budget), once the
+  current mailbox owes none; each answer is recorded in the current
+  store, so a restart sends only what is still owed, and a retired store
+  is done with once its dones are answered or 25 h after its retirement
+  (every object it owed a done for has expired). A retired file that
+  can't be read is skipped with one runtime.log line.
 
 ## 6. Security
 
@@ -1239,7 +1251,8 @@ answer, #120 7699548079):
    Station never sees that object picked up, and the re-seal rule could run
    a task twice (§5). The window is a done not yet received by the Station
    when the host verified again. **Answered (b)** (#120 7808168877, §5's
-   note); not built yet.
+   note); built on Atem's side (host-work-v1 §11.5, "A retired store's
+   owed dones").
 
 **Rows 1 to 3, Atem's four points of #120 7739830141: agreed** (#120
 7808168877): a task's `pad` (§1.5, §2.3; Astation's Station measures a
@@ -1308,7 +1321,7 @@ the Mac's local proxy carries no mailbox traffic (only the control sync,
 the membership fetch and acks), so `host_features` and the mailbox calls
 are dropped there and rule (b) reads that as none; Astation fixes it
 before offline tasks ship. The questions: (b) for the owed dones (§5's
-note, not built yet); confirmed, the phone sends `cancel` for a task it
+note, built on Atem's side); confirmed, the phone sends `cancel` for a task it
 hasn't seen start, as Delete does, and offers Stop, or Stop and undo,
 once it learns the task started; agreed, the phone resends an
 unconfirmed `work_interrupt` with `rollback` with the same ids on its

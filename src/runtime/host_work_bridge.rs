@@ -442,6 +442,10 @@ pub(super) struct State {
     /// pruned (`delegated/mail_pass.rs`).
     mail: delegated_mail_pass::MailState,
     native_mail: delegated_mail_pass::MailState,
+    /// A retired store's owed mailbox dones, as read for the identity
+    /// whose store is loaded (Astation's answer (b), #120 7808168877;
+    /// `delegated/retired_dones.rs`).
+    retired: delegated_mail_pass::RetiredState,
     /// When the sending host's outbox last pruned its final rows' bytes.
     outbox_pruned_at: Option<Instant>,
     /// How many times the host encryption key file changed in this run (a
@@ -621,6 +625,7 @@ impl State {
             applied_seq: None,
             mail: Default::default(),
             native_mail: Default::default(),
+            retired: Default::default(),
             outbox_pruned_at: None,
             host_keys_changed: 0,
             host_key_checked: None,

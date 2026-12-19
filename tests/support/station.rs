@@ -180,8 +180,15 @@
 //! - `mailbox_done` (rule 5): only on the receiving host's own link (its
 //!   association's mailbox); removes the object, its key freed, and is
 //!   answered the same when nothing is there.
-//! - A call naming another mailbox (another host's, or the host's own from
-//!   before a reset or under its earlier trust generation) is refused
+//! - A `mailbox_done` (never a sync) naming the host's own mailbox (host
+//!   senders' or native) at an earlier trust generation than its link's
+//!   association is served as any done, as Astation's Station does
+//!   (Astation's answer (b) to the owed dones at a re-verify, #120
+//!   7808168877), on a link of the same account; on a link the fake
+//!   associates with another account ([`FakeStation::serve_other_account`])
+//!   it is refused ([`FakeStation::earlier_dones`] lists them).
+//! - Any other call naming another mailbox (another host's, or the host's
+//!   own from before a reset or under its earlier trust generation) is refused
 //!   (`mailbox_sync_refused`, `mailbox_done_refused`); so is every one while
 //!   [`FakeStation::refuse_mailbox`] says. A refusal echoes the refused
 //!   call's `mailbox_id` toward a link that announced `host.native_mail`
@@ -592,6 +599,10 @@ pub struct FakeStation {
     /// Native syncs and dones on a link that hasn't announced
     /// `host.native_mail` since its latest proof verified.
     native_unannounced: u64,
+    /// The dones naming this host's own mailbox at an earlier trust
+    /// generation than their link's association (Astation's answer (b),
+    /// #120 7808168877): `(link, mailbox_id, position, served)`.
+    earlier_dones: Vec<(u64, String, u64, bool)>,
     quota: MailboxQuota,
     refuse_quota: bool,
     /// The mailbox calls refused while on: `mailbox_sync`, `mailbox_done`.
@@ -677,6 +688,7 @@ impl FakeStation {
             native_mailboxes: BTreeMap::new(),
             native_minted: 0,
             native_unannounced: 0,
+            earlier_dones: Vec::new(),
             quota: MailboxQuota::default(),
             refuse_quota: false,
             refusing_mailbox: [false; 2],
@@ -2379,6 +2391,41 @@ impl FakeStation {
             .collect()
     }
 
+    /// The `mailbox_id` of `host_id`'s native mailbox at trust generation
+    /// `host_trust_gen` (minted at its first use).
+    pub fn native_mailbox_id_at(&mut self, host_id: &str, host_trust_gen: u64) -> String {
+        let now = self.now();
+        self.native_mailbox_of(host_id, host_trust_gen, now)
+            .mailbox_id
+            .clone()
+    }
+
+    /// The positions `host_id`'s native mailbox at trust generation
+    /// `host_trust_gen` stores now, ascending.
+    pub fn native_positions_at(&mut self, host_id: &str, host_trust_gen: u64) -> Vec<u64> {
+        let now = self.now();
+        self.native_mailbox_of(host_id, host_trust_gen, now)
+            .stored
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// The dones that named the host's own mailbox at an earlier trust
+    /// generation than their link's association (Astation's answer (b),
+    /// #120 7808168877), as they came: `(link, mailbox_id, position,
+    /// served)` (refused: a link of another account).
+    pub fn earlier_dones(&self) -> &[(u64, String, u64, bool)] {
+        &self.earlier_dones
+    }
+
+    /// The answer to the host's mailbox call `call` on `link`, as the fake
+    /// makes it (the Station's own test of its rules; none: a lost answer,
+    /// or a put).
+    pub fn mailbox_answer(&mut self, link: u64, call: MailboxToStation) -> Option<String> {
+        self.mailbox_reply(link, call)
+    }
+
     /// `mailbox_put` of a native's object as a phone puts it over its
     /// HTTPS carrier (designs/offline-tasks.md §2.2), `bytes` as sent: the
     /// shared core's `native_put_check` on the Station's own device list
@@ -2680,6 +2727,46 @@ impl FakeStation {
                 MailboxToStation::Done(_) => Some(refused(MailboxRefusedCall::Done)),
                 MailboxToStation::Put(_) => None,
             };
+        }
+        // Astation's answer (b) (#120 7808168877): a `mailbox_done` (never a
+        // sync) naming this host's own mailbox, host senders' or native, at
+        // an earlier trust generation than the link's association, in the
+        // link's account: served as any done (the object removed; the same
+        // answer when nothing is there). A link the Station associates with
+        // another account (`serve_other_account`) gets a refusal.
+        if let MailboxToStation::Done(done) = &call {
+            let generation = if link < self.retired_below {
+                self.prior_gen
+            } else {
+                self.host_trust_gen
+            };
+            let other_account = self.other_on;
+            let refusing = self.refusing_mailbox[mailbox_slot(MailboxRefusedCall::Done)];
+            let host_id = self.host_id.clone();
+            let earlier = self
+                .mailboxes
+                .iter_mut()
+                .chain(self.native_mailboxes.iter_mut())
+                .find(|((host, at), mailbox)| {
+                    *host == host_id && *at < generation && mailbox.mailbox_id == done.mailbox_id
+                })
+                .map(|(_, mailbox)| mailbox);
+            if let Some(mailbox) = earlier {
+                let served = !other_account && !refusing;
+                if served {
+                    mailbox.stored.remove(&done.position);
+                }
+                self.earlier_dones
+                    .push((link, done.mailbox_id.clone(), done.position, served));
+                if !served {
+                    return Some(refused(MailboxRefusedCall::Done));
+                }
+                if self.drop_done_results > 0 {
+                    self.drop_done_results -= 1;
+                    return None;
+                }
+                return Some(done_result(done));
+            }
         }
         // The host's own native mailbox, when a call names it (rule 1: the
         // receiving host's own two mailboxes, designs/offline-tasks.md

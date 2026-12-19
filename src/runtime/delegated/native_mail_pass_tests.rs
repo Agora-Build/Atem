@@ -831,6 +831,124 @@ fn a_new_identity_retires_the_native_mailbox_with_the_store() {
     });
 }
 
+/// The native mailbox of this host's earlier trust generation (a retired
+/// store's).
+const NM_OLD: &str = "2d7c4b1e-9a3f-4e5d-8c6b-7a1f2e3d4c5b";
+
+/// A store retired beside the rig's: bound to this host at trust
+/// generation 0 (the rig's is 1), in its account and genesis, its native
+/// mailbox read at [`NM_OLD`] and owing `owed` there. Its file's name.
+fn nm_retired(rig: &LocalRig, root: &Path, owed: &[u64]) -> String {
+    use crate::runtime::delegated::{mailbox_store, native_mail_store};
+    let old = crate::runtime::delegated::sync::HostIdentity {
+        host: HostTarget {
+            account_id: "acct".into(),
+            atem_device_id: "host".into(),
+            host_trust_gen: 0,
+        },
+        genesis: Some(
+            rig.bridge
+                .membership
+                .as_ref()
+                .unwrap()
+                .membership()
+                .genesis_hash(),
+        ),
+        host_key: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.bind(&old.host).unwrap();
+    native_mail_store::prepare(&store).unwrap();
+    mailbox_store::mark_reset_in(
+        &store,
+        crate::runtime::delegated::mailbox::MailboxKind::Native,
+        &old,
+        NM_OLD,
+    )
+    .unwrap();
+    for position in owed {
+        store
+            .db
+            .execute(
+                "INSERT INTO native_mailbox_dones(mailbox_id, position) VALUES(?1, ?2)",
+                rusqlite::params![NM_OLD, position],
+            )
+            .unwrap();
+    }
+    let at = host_now().wall_ms;
+    let path = store.retire(at).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap().to_string();
+    std::fs::copy(&path, root.join("runtime").join(&name)).unwrap();
+    name
+}
+
+/// Astation's answer (b) to the owed dones at a re-verify (#120
+/// 7808168877): a retired store's owed native dones (this host at an
+/// earlier trust generation, in its account and genesis) go on the link,
+/// naming its earlier generation's native mailbox, once the link's `heads`
+/// announced the native mailbox and the current one owes none; each answer
+/// is recorded in the current store, so the store read afresh (a restart)
+/// owes only the rest; once every one is answered the store is done with
+/// and nothing more goes.
+#[test]
+fn a_retired_stores_owed_native_dones_go_and_their_answers_are_recorded() {
+    use crate::runtime::delegated::retired_dones;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = nm_host(&mut rig, root, &os);
+        let file = nm_retired(&rig, root, &[4, 7]);
+        // As at a start: the retired store is there when this identity's
+        // store loads (the rig's loaded before it was made).
+        rig.bridge.work.retired = Default::default();
+        nm_heads(&mut rig, None, Some((NM_MAILBOX, 0)));
+        let (syncs, dones) = mb_out(&mut rig);
+        assert!(dones.is_empty());
+        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
+        mb_tick(&mut rig, &mut host, 1_000);
+        let (_, dones) = nm_out_of(&mb_out(&mut rig), NM_OLD);
+        assert_eq!(nm_positions(&dones), [4, 7]);
+        assert!(
+            nm_out_of(&mb_out(&mut rig), NM_MAILBOX).1.is_empty(),
+            "the current mailbox owes none"
+        );
+        mb_receive(&mut rig, &nm_done_answer(&dones[0]));
+        // Read afresh (a restart): only the done not answered.
+        let (store, identity) = rig
+            .bridge
+            .mail_store_of(crate::runtime::delegated::mailbox::MailboxKind::Native)
+            .expect("the native mailbox's store");
+        let mut logged = Default::default();
+        let read = retired_dones::scan(store, &identity, host_now().wall_ms, &mut logged).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].file, file);
+        assert_eq!(
+            read[0].owed,
+            [retired_dones::RetiredDone {
+                kind: crate::runtime::delegated::mailbox::MailboxKind::Native,
+                mailbox_id: NM_OLD.into(),
+                position: 7,
+            }]
+        );
+        mb_receive(&mut rig, &nm_done_answer(&dones[1]));
+        let (store, identity) = rig
+            .bridge
+            .mail_store_of(crate::runtime::delegated::mailbox::MailboxKind::Native)
+            .unwrap();
+        assert!(
+            retired_dones::scan(store, &identity, host_now().wall_ms, &mut logged)
+                .unwrap()
+                .is_empty(),
+            "done with"
+        );
+        mb_tick(&mut rig, &mut host, 40_000);
+        assert!(mb_out(&mut rig).1.is_empty(), "nothing more goes");
+        let native = rig.bridge.station.as_ref().unwrap().native.dump();
+        assert_eq!(native["retired_owed"], json!([]));
+    });
+}
+
 /// A refusal on a link carrying both mailboxes holds only the client(s)
 /// whose call of its kind is live (review I1): the native mailbox's done
 /// refused while host senders' have none live holds the native dones only,
