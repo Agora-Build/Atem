@@ -39,14 +39,36 @@ running after the CLI has been updated; see the upgrade steps below.
    then use Touch ID in the same window. Either side can finish first. Keep
    the pairing command open until it reports device verification.
 4. If Astation asks you to save a recovery kit, save the complete kit and
-   confirm. Finish any key-escrow/unlock approval requested by the pairing
-   command, then run `atem status`.
+   confirm. The pairing draws fresh device keys, then waits up to a minute
+   for the runtime's first custody rotation, which seals this device's
+   storage key to its custodians (see below): it reports `Custody complete`,
+   or `Custody pending` with what it waits for. Either way the pairing
+   succeeded; run `atem status`.
 
 The status must say the device is verified. **Connected** or **Paired with
 Astation** alone confirms neither device verification nor cred-agent unlock.
 Without saved credentials, shared sign-in has a five-minute grace period
 after disconnection. Saving credentials does not provide offline access to
-the relay or remove the Mac approval required to unlock sealed device keys.
+the relay or remove a custodian's approval required to unlock sealed device
+keys.
+
+### Hosts paired before unlock custody
+
+Unlock custody replaced the home Astation that held each host's storage key,
+with no migration: a host paired before it must pair again. `atem status`
+says:
+
+```
+Custody:        not set up on this host (paired before custody): this host must pair again: `atem unpair`, then `atem pair`
+```
+
+`atem cred unlock` refuses with the same words. Run `atem unpair`, then
+`atem pair`. The new
+pairing draws fresh device keys (the old key files are set aside as
+`<name>.retired-<stamp>`), Astation grants the account key again, so no
+memory, skill or vault data is lost, and the first custody rotation seals
+the new storage key to your custodians. It needs Astation builds with
+unlock custody on your Mac and phones.
 
 ## Unlock and upgrade the cred agent
 
@@ -55,10 +77,17 @@ atem status
 atem cred unlock
 ```
 
-Unlock approval happens on the home Astation Mac, not on the remote Linux
-machine. Keep the unlock command open while you approve Touch ID on the Mac;
-the approval wait is bounded to five minutes. The background cred agent holds
-the unlocked device and account keys, so later CLI commands can exit normally.
+This device's storage key is held by its custodians: every current manager
+of the account's device list with a P-256 key (the Mac, iPhone and Android
+apps alike), each holding a copy sealed to it through your Station. Atem's
+runtime writes those copies after every unlock, when the custodians change,
+and once a day; the `Custody:` line of `atem status` shows who holds it, a
+rotation under way and what it waits for. Unlock approval happens on a
+custodian, not on the remote Linux machine: `atem cred unlock` asks every
+custodian at once and the first approval releases the key. Keep the unlock
+command open while you approve; the approval wait is bounded to five
+minutes. The background cred agent holds the unlocked device and account
+keys, so later CLI commands can exit normally.
 
 A status marked **started by another atem build** means the unlocked agent
 runs a different executable: an older install, or another copy such as a
@@ -71,7 +100,7 @@ atem status
 ```
 
 Lock wipes keys from memory and stops the agent. Unlock starts the current
-agent and requests fresh Mac approval. An older locked agent is replaced
+agent and requests a custodian's fresh approval. An older locked agent is replaced
 automatically; an older unlocked agent is retained until you perform these
 steps. Reports from an older agent may omit original-case labels or lack
 project discovery entirely.
