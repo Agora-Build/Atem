@@ -12,8 +12,9 @@ kind agreed in #120 7689760742; agreed with Astation, #120 7808168877.
 to 3's four points and every reading of rows 4 to 8 agreed, with
 Astation's asks taken (the rollback refusal texts made contract,
 host-work-v1 §11.2); its answer to the owed dones at a re-verify, (b),
-and the refusals' `mailbox_id` echo and the Station's sign before a
-channel `open` are agreed and not built yet.
+and the Station's sign before a channel `open` are agreed and not built
+yet; the refusals' `mailbox_id` echo is built on Atem's side (the shared
+core's reader and builder, the host's routing by it).
 Built: §8 rows 1 to 3, the object and the mailbox wire in the shared
 core (`native_put_check`, the reference mailbox's native mailbox and
 natives' quotas, `heads.native_mailbox`, `host.native_mail`) with their
@@ -44,7 +45,9 @@ message routed to its client (a refusal, which names neither, to the
 client whose call of its kind is live, to both when both or neither have
 one: Atem's reading, agreed with Astation, #120 7808168877, with its
 proposal that both refusals echo the call's `mailbox_id`, agreed as
-echoed only to a host that announced `host.native_mail`, not built yet), its tables under `native_mailbox_` (made only with
+echoed only to a host that announced `host.native_mail` and built on
+Atem's side: a refusal echoing it goes to the client whose mailbox it
+names), its tables under `native_mailbox_` (made only with
 `host.native_mail`), each page committed in one transaction with each
 object's `open_native_envelope` verdict (a refused task carrying
 `NativeClosed` kept as a `closed` inbox row for admission's closed
@@ -1291,8 +1294,9 @@ host", "Natives' gate" and "Admission of natives' objects", and its
 
 Astation's answers (#120 7808168877): readings 1 to 4 agreed, the gate
 fail closed as written. The refusals' `mailbox_id` echo is agreed, echoed
-only to a host that announced `host.native_mail` (not built: Atem's
-readers, exactly `{type, op, code}` today, take the field first). `heads`
+only to a host that announced `host.native_mail` (built on Atem's side: the
+shared core's reader and builder take the optional field, and the host
+routes a refusal to the mailbox it names, host-work-v1 §11.5). `heads`
 at once after an announcement: Astation's Station already sends it, for
 either name, so once its `heads` carries `native_mailbox` it counts at
 once and no echo is needed. The Station's sign before a channel `open` on

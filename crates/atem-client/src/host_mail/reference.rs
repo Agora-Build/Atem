@@ -1235,6 +1235,10 @@ fn stored_answer(put: &MailboxPut, body: &MailBody) -> Value {
     .expect("the reader's own fields")
 }
 
+/// A refusal of `call`, with no `mailbox_id` echo: the reference models no
+/// link's announcement, and the Station echoes the refused call's mailbox
+/// only toward a host that announced `host.native_mail` (agreed with
+/// Astation, #120 7808168877), so its answers are what every reader reads.
 fn refused(next: ReferenceMailbox, call: MailboxRefusedCall) -> MailboxTransition {
     MailboxTransition {
         next,
@@ -1242,6 +1246,7 @@ fn refused(next: ReferenceMailbox, call: MailboxRefusedCall) -> MailboxTransitio
             MailboxCallRefused {
                 call,
                 code: RefusalCode::Forbidden,
+                mailbox_id: None,
             }
             .to_json()
             .expect("a refusal's one field"),

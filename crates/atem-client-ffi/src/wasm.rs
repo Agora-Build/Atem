@@ -2778,8 +2778,10 @@ pub fn relay_mailbox_decode_to_station(message: String) -> JsResult<JsValue> {
 /// "id_reused" | "expired" | "forbidden"}`, `{type: "mailbox_sync_result",
 /// requestId, mailboxId, after, head, through, objects: [{position,
 /// objectJson}]}`, `{type: "mailbox_done_result", requestId, mailboxId,
-/// position}`, `{type: "mailbox_sync_refused", code: "forbidden"}` or
-/// `{type: "mailbox_done_refused", code: "forbidden"}`.
+/// position}`, `{type: "mailbox_sync_refused", code: "forbidden",
+/// mailboxId}` or `{type: "mailbox_done_refused", code: "forbidden",
+/// mailboxId}` (`mailboxId` the refused call's mailbox when the Station
+/// echoes it, else `null`).
 #[wasm_bindgen(js_name = relayMailboxDecodeToHost)]
 pub fn relay_mailbox_decode_to_host(message: String) -> JsResult<JsValue> {
     ok(crate::mailbox::relay_mailbox_decode_to_host(message))

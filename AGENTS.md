@@ -768,10 +768,12 @@ senders' mailbox as is, within rule 8's link budget shared by the two
 while both owe dones, one owing alone all 8; Atem's reading, for Astation's agreement); the Station link routes each mailbox message to
 its client (`MailTo`: a page by the `request_id` its client asked, else by
 its `mailbox_id`, else to both; a done's answer by its `request_id`;
-`mailbox_sync_refused` and `mailbox_done_refused`, which name no request or
-mailbox, to the client whose call of that kind is live on the link, to both
-when both or neither have one: Atem's reading, with its proposal that both
-refusals echo the call's `mailbox_id`). Its tables are host senders'
+`mailbox_sync_refused` and `mailbox_done_refused`, which name no request,
+to the client whose mailbox their echoed `mailbox_id` names (optional,
+agreed with Astation, #120 7808168877: sent only toward a host that
+announced `host.native_mail`), else to the client whose call of that kind is
+live on the link, to both when both or neither have one: Atem's reading).
+Its tables are host senders'
 mailbox's shape under `native_mailbox_`, made only with
 `host.native_mail`; each page commits in one `BEGIN IMMEDIATE`
 transaction with each object's `open_native_envelope` verdict (this host's

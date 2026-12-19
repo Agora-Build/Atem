@@ -183,7 +183,10 @@
 //! - A call naming another mailbox (another host's, or the host's own from
 //!   before a reset or under its earlier trust generation) is refused
 //!   (`mailbox_sync_refused`, `mailbox_done_refused`); so is every one while
-//!   [`FakeStation::refuse_mailbox`] says.
+//!   [`FakeStation::refuse_mailbox`] says. A refusal echoes the refused
+//!   call's `mailbox_id` toward a link that announced `host.native_mail`
+//!   (judged as when the call was sent), as Astation's Station does (#120
+//!   7808168877), and toward no other.
 //! - Switches: [`FakeStation::drop_stored`] and
 //!   [`FakeStation::drop_done_results`] (the next answers lost, their
 //!   effect kept), [`FakeStation::reset_mailbox`] (a new `mailbox_id`) and
@@ -2650,10 +2653,20 @@ impl FakeStation {
     /// lost answer, or a put on this link, which is the receiving host's).
     fn mailbox_reply(&mut self, link: u64, call: MailboxToStation) -> Option<String> {
         let now = self.now();
+        // A refusal echoes the refused call's `mailbox_id` toward a link that
+        // announced `host.native_mail` (judged as when it was sent), as
+        // Astation's Station does (#120 7808168877); never toward another.
+        let named = match &call {
+            MailboxToStation::Sync(sync) => Some(sync.mailbox_id.clone()),
+            MailboxToStation::Done(done) => Some(done.mailbox_id.clone()),
+            MailboxToStation::Put(_) => None,
+        };
+        let echo = named.filter(|_| self.announced_when_sent(link, HOST_NATIVE_MAIL));
         let refused = |call| {
             MailboxCallRefused {
                 call,
                 code: RefusalCode::Forbidden,
+                mailbox_id: echo.clone(),
             }
             .to_json()
             .expect("a refusal")

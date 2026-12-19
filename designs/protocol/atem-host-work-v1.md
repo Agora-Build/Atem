@@ -6819,7 +6819,7 @@ bound of rule 9.
 | `mailbox_sync_result` | Station → host | `request_id`, `mailbox_id` and `after` (the call's, echoed), `head` (the mailbox's last position, 0 for none), `through` (the page's scan boundary, rule 4), `objects: [{position, object}]` (at most one in this version) |
 | `mailbox_done` | host → Station | `request_id`, `mailbox_id`, `position`: the host is through with the object at that position |
 | `mailbox_done_result` | Station → host | `request_id`, `mailbox_id` and `position` (the call's, echoed) |
-| `mailbox_sync_refused`, `mailbox_done_refused` | Station → host | `code`, exactly `forbidden`, as §11.4's refusals |
+| `mailbox_sync_refused`, `mailbox_done_refused` | Station → host | `code`, exactly `forbidden`, as §11.4's refusals; `mailbox_id`, optional: the refused call's, echoed only toward a host that announced `host.native_mail` (agreed with Astation, #120 7808168877; built in the readers) |
 | `host_features` | host → Station | `features`: the names this connection supports (rule 6; `host.senders` and `host.native_mail` are defined, both in one message when both run), unsigned, on a connection whose latest route proof verified |
 | `heads` (§11.4) | Station → host | gains `mailbox: {mailbox_id, head}`: the calling host's own mailbox, on a connection that announced `host.senders` (rule 6) |
 
@@ -7059,8 +7059,12 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
      retires every live mailbox call, and nothing more is put, synced or
      marked done on that socket.
    - **Refusals.** `mailbox_sync_refused` and `mailbox_done_refused` are
-     §11.4's refusals: exactly `code: "forbidden"`, no identifier, naming a
-     call kind, never a request. A `mailbox_sync_refused` retires the live
+     §11.4's refusals: exactly `code: "forbidden"`, naming a call kind,
+     never a request; toward a host that announced `host.native_mail`
+     they also echo the refused call's `mailbox_id` (optional, a lowercase
+     UUID v4, never `null`; Atem's proposal 1, agreed with Astation, #120
+     7808168877), so a host tells which of its mailboxes a refusal is for
+     ("The native mailbox on the receiving host"). A `mailbox_sync_refused` retires the live
      sync and keeps host senders' gate closed until a page asked after it
      (at the first `heads` 30 seconds or more later, or on the next link
      generation), as a `control_sync_refused` does for the feed. A
@@ -7746,17 +7750,29 @@ rules (above) as they are:
   holds its dones for the link generation, a sync refusal closes its part
   until a page asked after the 30 s backoff reads).
   **Atem's proposal, agreed with Astation (#120 7808168877, proposal 1);
-  not built:** both refusals echo the
+  built (Atem's side):** both refusals echo the
   refused call's `mailbox_id` (its caller's own id, which reveals nothing,
   as a put's refusal echoes its put, rule 3), so a host routes each to its
   own mailbox and no refusal crosses over. Astation's condition: the
   Station echoes it only to a host that announced `host.native_mail` on
   that connection, so host senders' older readers never see the field
-  (Astation's refusal builder already has the call). Today's readers
-  (`MailboxCallRefused::decode`, exactly `{type, op, code}`) refuse a
-  refusal carrying it: the reader takes it, on a connection that
-  announced `host.native_mail`, and the host routes by it, in a later
-  PR and SDK pin, before the Station sends it.
+  (Astation's refusal builder already has the call). The shared core's
+  reader and builder take it as an optional field
+  (`MailboxCallRefused{call, code, mailbox_id}`; `MailboxToHost::SyncRefused`
+  and `DoneRefused` carry it; present, a lowercase UUID v4, never `null`;
+  vectors `mailbox_sync_refused_mailbox_id`, `mailbox_done_refused_mailbox_id`
+  and the invalid forms in `r9-vectors-mailbox-calls`; the bindings'
+  `relay_mailbox_decode_to_host` gives it). **What the echo changes on the
+  host** (`MailTo`): a refusal echoing a `mailbox_id` goes to the client
+  whose mailbox it names (announced on the link generation, or read by its
+  store), whatever calls are live; one without it, or naming a mailbox
+  neither client names, keeps the live-call rule above, and the residual
+  remains only for those. Each client takes a refusal as before (a sync
+  refusal retires its live sync, a done refusal every live done of that
+  client). An Atem host of an earlier build refuses a refusal carrying
+  the field (`unknown_field`, its reader's exact `{type, op, code}`), so
+  the Station sends it once the hosts it serves run this build (they
+  upgrade together).
 - **Its tables** (`runtime/host-work.sqlite`, made only with
   `host.native_mail`): host senders' mailbox's shape under a
   `native_mailbox_` prefix, each row's sender a native's `device_id`: the
@@ -8148,8 +8164,10 @@ Astation answered them, and agreed every reading marked above, on #120
 1. **Mailbox refusals echo the call's `mailbox_id`** ("The native
    mailbox on the receiving host", Atem's proposal): **agreed**, echoed
    only to a host that announced `host.native_mail`, so older host-sender
-   readers never see the field. **Not built:** Atem's readers take the
-   field first (a later PR and SDK pin), then the Station sends it.
+   readers never see the field. **Built (Atem's side):** the shared core's
+   reader and builder take the optional field and the host routes a
+   refusal by it ("The native mailbox on the receiving host"); the
+   Station sends it once the hosts it serves run that build.
 2. **Owed dones at a re-verify** (offline-tasks.md §5, Atem's note): a
    done the host still owed at a re-verify goes with its store. Astation
    chose **(b)**; (a) can't work on its Station: once the new generation

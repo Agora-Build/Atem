@@ -538,6 +538,7 @@ fn both_mailboxes_run_apart_on_one_link() {
         let refused = atem_client::host_mail::mailbox::MailboxCallRefused {
             call: atem_client::host_mail::mailbox::MailboxRefusedCall::Sync,
             code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: None,
         }
         .to_json()
         .unwrap()
@@ -759,6 +760,7 @@ fn the_status_counts_the_native_mailboxs_alerts() {
         let refused = atem_client::host_mail::mailbox::MailboxCallRefused {
             call: atem_client::host_mail::mailbox::MailboxRefusedCall::Done,
             code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: None,
         }
         .to_json()
         .unwrap()
@@ -844,6 +846,7 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
         MailboxCallRefused {
             call,
             code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: None,
         }
         .to_json()
         .unwrap()
@@ -937,6 +940,67 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
         let out = mb_out(&mut rig);
         assert_eq!(nm_out_of(&out, NM_MAILBOX).0.len(), 1, "its turn now");
     });
+}
+
+/// Atem's proposal 1, agreed by Astation (#120 7808168877): a refusal that
+/// echoes the refused call's `mailbox_id` holds only the mailbox it names,
+/// whatever calls are live. With both mailboxes' dones live on the link, a
+/// done refusal echoing the native mailbox holds the native dones only
+/// (host senders' done is still live, answered, and their next one goes);
+/// without the echo the same refusal holds both (the live-call rule).
+#[test]
+fn an_echoed_refusal_holds_only_the_mailbox_it_names() {
+    use atem_client::host_mail::mailbox::{MailboxCallRefused, MailboxRefusedCall};
+    let refusal = |mailbox_id: Option<&str>| {
+        MailboxCallRefused {
+            call: MailboxRefusedCall::Done,
+            code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: mailbox_id.map(str::to_owned),
+        }
+        .to_json()
+        .unwrap()
+        .to_string()
+    };
+    let live = |rig: &LocalRig| {
+        let station = rig.bridge.station.as_ref().unwrap();
+        (
+            station.mailbox.live_done_count(),
+            station.native.live_done_count(),
+        )
+    };
+    for echoed in [true, false] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let os = ManualOs::at(host_now().wall_ms);
+            let mut host = nm_both(&mut rig, root, &os);
+            nm_heads(&mut rig, Some((MB_MAILBOX, 1)), Some((NM_MAILBOX, 1)));
+            let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
+            mb_receive(&mut rig, &mb_page(&host_syncs[0], 1, &[json!("junk")]));
+            let out = mb_out(&mut rig);
+            let (_, host_dones) = nm_out_of(&out, MB_MAILBOX);
+            let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX);
+            mb_receive(&mut rig, &mb_page(&native_syncs[0], 1, &[json!("junk")]));
+            mb_out(&mut rig);
+            assert_eq!(live(&rig), (1, 1), "both dones live");
+            mb_receive(&mut rig, &refusal(echoed.then_some(NM_MAILBOX)));
+            if !echoed {
+                assert_eq!(live(&rig), (0, 0), "both held");
+                return;
+            }
+            assert_eq!(live(&rig), (1, 0), "the native dones only");
+            mb_receive(&mut rig, &nm_done_answer(&host_dones[0]));
+            assert!(mb_store(&rig).owed.is_empty(), "host senders' answered");
+            mb_tick(&mut rig, &mut host, 2_000);
+            nm_heads(&mut rig, Some((MB_MAILBOX, 2)), Some((NM_MAILBOX, 1)));
+            let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
+            mb_receive(&mut rig, &mb_page(&host_syncs[0], 2, &[json!("junk 2")]));
+            mb_tick(&mut rig, &mut host, 36_000);
+            let out = mb_out(&mut rig);
+            assert_eq!(nm_positions(&nm_out_of(&out, MB_MAILBOX).1), [2]);
+            assert!(nm_out_of(&out, NM_MAILBOX).1.is_empty(), "the native held");
+            assert_eq!(nm_store(&rig).owed, [1]);
+        });
+    }
 }
 
 /// A put's answer on a host running the native mailbox alone (review

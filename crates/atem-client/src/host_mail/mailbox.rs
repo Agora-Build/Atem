@@ -17,7 +17,7 @@
 //! | `mailbox_sync_result` | Station → host | `request_id`, `mailbox_id`, `after`, `head`, `through`, `objects:[{position, object}]` |
 //! | `mailbox_done` | host → Station | `request_id`, `mailbox_id`, `position` |
 //! | `mailbox_done_result` | Station → host | `request_id`, `mailbox_id`, `position` |
-//! | `mailbox_sync_refused`, `mailbox_done_refused` | Station → host | `code` (`forbidden`) |
+//! | `mailbox_sync_refused`, `mailbox_done_refused` | Station → host | `code` (`forbidden`), `mailbox_id` (optional: the refused call's, echoed) |
 //!
 //! `heads` gains the calling host's `mailbox:{mailbox_id, head}`, read only
 //! where a host turns it on ([`crate::control::Accept`],
@@ -27,7 +27,8 @@
 //! [`MAX_MAILBOX_MESSAGE_BYTES`] (rule 9: these are the relay messages
 //! session-v1 R9.9's drop-unread rule exempts up to 512 KiB), checked before
 //! any parse, then one strict I-JSON parse. Exactly the table's fields, none
-//! `null` or omitted; `request_id` and `mailbox_id` lowercase UUID v4s, `id`
+//! `null` or omitted (but a refusal's optional `mailbox_id`, which may be
+//! omitted, never `null`); `request_id` and `mailbox_id` lowercase UUID v4s, `id`
 //! a UUID v4; `after`, `through` and `head` from 0 and `position` from 1, to
 //! 2^53 − 1; at most [`MAX_PAGE_OBJECTS`] item in `objects`, at a position in
 //! `after + 1 ..= through`; `code` one of its message's codes. Each builder
@@ -63,7 +64,9 @@
 //! account and genesis captured with the call, and which calls are live, are
 //! the caller's. `mailbox_sync_refused` and `mailbox_done_refused` are §11.4's
 //! refusals: exactly `code: "forbidden"`, naming a call kind, never a
-//! request. `mailbox_put_refused` names its put (rule 3).
+//! request, and optionally the refused call's `mailbox_id`, echoed (agreed
+//! with Astation, #120 7808168877: only toward a host that announced
+//! `host.native_mail`). `mailbox_put_refused` names its put (rule 3).
 //!
 //! **Who calls** (rule 1) is the link's verified association: no message
 //! names its caller.
@@ -950,22 +953,44 @@ impl MailboxRefusedCall {
     }
 }
 
-/// `mailbox_sync_refused` or `mailbox_done_refused` `{code}` (Station →
-/// host): §11.4's refusals, exactly `code: "forbidden"`, no identifier. A
-/// sync refusal retires the live sync and keeps host senders' gate closed
-/// until a page asked after it; a done refusal retires every live done on
-/// the link (rule 8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `mailbox_sync_refused` or `mailbox_done_refused` `{code, mailbox_id?}`
+/// (Station → host): §11.4's refusals, exactly `code: "forbidden"`, naming
+/// no request. A sync refusal retires the live sync and keeps host senders'
+/// gate closed until a page asked after it; a done refusal retires every
+/// live done on the link (rule 8).
+///
+/// `mailbox_id`, optional: the refused call's mailbox, echoed (Atem's
+/// proposal 1, agreed by Astation on #120 7808168877: echoed only to a host
+/// that announced `host.native_mail`, so an older host senders' reader never
+/// sees it). Present, it is a lowercase UUID v4, never `null`; it tells the
+/// host which of its mailboxes the refusal is for. Absent, the refusal names
+/// a call kind only, as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxCallRefused {
     pub call: MailboxRefusedCall,
     pub code: RefusalCode,
+    pub mailbox_id: Option<String>,
 }
 
 impl MailboxCallRefused {
-    /// The wire message.
+    const FIELDS: [&'static str; 4] = ["type", "op", "code", "mailbox_id"];
+
+    fn check(&self) -> Result<()> {
+        match &self.mailbox_id {
+            Some(id) => check_uuid(id, "mailbox_id"),
+            None => Ok(()),
+        }
+    }
+
+    /// The wire message, checked as the reader checks it: with the echoed
+    /// `mailbox_id` when there is one.
     pub fn to_json(&self) -> Result<Value> {
+        self.check()?;
         let mut m = message(self.call.op());
         m.insert("code".into(), json!(self.code.code()));
+        if let Some(id) = &self.mailbox_id {
+            m.insert("mailbox_id".into(), json!(id));
+        }
         finish(m)
     }
 
@@ -980,9 +1005,20 @@ impl MailboxCallRefused {
     }
 
     fn read(root: &Value, call: MailboxRefusedCall) -> Result<Self> {
-        let f = Fields::message(root, call.op(), &["type", "op", "code"])?;
+        let f = Fields::message(root, call.op(), &Self::FIELDS)?;
         let code = RefusalCode::from_code(f.text("code")?).ok_or(RelayError::Malformed("code"))?;
-        Ok(MailboxCallRefused { call, code })
+        // Absent, or a text (never `null` or another type).
+        let mailbox_id = match root.get("mailbox_id") {
+            None => None,
+            Some(_) => Some(f.text("mailbox_id")?.to_owned()),
+        };
+        let refused = MailboxCallRefused {
+            call,
+            code,
+            mailbox_id,
+        };
+        refused.check()?;
+        Ok(refused)
     }
 }
 
@@ -1031,10 +1067,19 @@ pub enum MailboxToHost {
     PutRefused(MailboxPutRefused),
     SyncResult(MailboxSyncResult),
     DoneResult(MailboxDoneResult),
-    /// The Station refused this link's `mailbox_sync`.
-    SyncRefused(RefusalCode),
-    /// The Station refused this link's `mailbox_done`.
-    DoneRefused(RefusalCode),
+    /// The Station refused this link's `mailbox_sync`; `mailbox_id`, the
+    /// refused call's mailbox when the Station echoes it
+    /// ([`MailboxCallRefused`]).
+    SyncRefused {
+        code: RefusalCode,
+        mailbox_id: Option<String>,
+    },
+    /// The Station refused this link's `mailbox_done`, with the echoed
+    /// `mailbox_id` when there is one.
+    DoneRefused {
+        code: RefusalCode,
+        mailbox_id: Option<String>,
+    },
 }
 
 impl MailboxToHost {
@@ -1052,8 +1097,14 @@ impl MailboxToHost {
             Some(op::MAILBOX_DONE_RESULT) => MailboxDoneResult::read(root).map(Self::DoneResult),
             Some(op) => match MailboxRefusedCall::of_op(op) {
                 Some(call) => MailboxCallRefused::read(root, call).map(|r| match r.call {
-                    MailboxRefusedCall::Sync => Self::SyncRefused(r.code),
-                    MailboxRefusedCall::Done => Self::DoneRefused(r.code),
+                    MailboxRefusedCall::Sync => Self::SyncRefused {
+                        code: r.code,
+                        mailbox_id: r.mailbox_id,
+                    },
+                    MailboxRefusedCall::Done => Self::DoneRefused {
+                        code: r.code,
+                        mailbox_id: r.mailbox_id,
+                    },
                 }),
                 None => Err(RelayError::WrongMessage),
             },
@@ -1068,14 +1119,16 @@ impl MailboxToHost {
             Self::PutRefused(m) => m.to_json(),
             Self::SyncResult(m) => m.to_json(),
             Self::DoneResult(m) => m.to_json(),
-            Self::SyncRefused(code) => MailboxCallRefused {
+            Self::SyncRefused { code, mailbox_id } => MailboxCallRefused {
                 call: MailboxRefusedCall::Sync,
                 code: *code,
+                mailbox_id: mailbox_id.clone(),
             }
             .to_json(),
-            Self::DoneRefused(code) => MailboxCallRefused {
+            Self::DoneRefused { code, mailbox_id } => MailboxCallRefused {
                 call: MailboxRefusedCall::Done,
                 code: *code,
+                mailbox_id: mailbox_id.clone(),
             }
             .to_json(),
         }
@@ -1190,14 +1243,17 @@ mod tests {
             );
         }
         for call in [MailboxRefusedCall::Sync, MailboxRefusedCall::Done] {
-            out.push(
-                MailboxCallRefused {
-                    call,
-                    code: RefusalCode::Forbidden,
-                }
-                .to_json()
-                .unwrap(),
-            );
+            for mailbox_id in [None, Some(MAILBOX.to_string())] {
+                out.push(
+                    MailboxCallRefused {
+                        call,
+                        code: RefusalCode::Forbidden,
+                        mailbox_id,
+                    }
+                    .to_json()
+                    .unwrap(),
+                );
+            }
         }
         out
     }
@@ -1307,6 +1363,7 @@ mod tests {
         let refused = MailboxCallRefused {
             call: MailboxRefusedCall::Done,
             code: RefusalCode::Forbidden,
+            mailbox_id: None,
         };
         assert_eq!(
             refused.to_json().unwrap(),
@@ -1314,7 +1371,10 @@ mod tests {
         );
         assert_eq!(
             MailboxToHost::decode(&bytes(&refused.to_json().unwrap())).unwrap(),
-            MailboxToHost::DoneRefused(RefusalCode::Forbidden)
+            MailboxToHost::DoneRefused {
+                code: RefusalCode::Forbidden,
+                mailbox_id: None
+            }
         );
         // An empty page read to its head.
         let empty = MailboxSyncResult {
@@ -1394,10 +1454,15 @@ mod tests {
                 }
                 let mut missing = wire.clone();
                 missing.as_object_mut().unwrap().remove(key);
-                assert!(
-                    matches!(read(&missing), Err(RelayError::Malformed(_))),
-                    "{op} without {key}"
-                );
+                // A refusal's echoed `mailbox_id` is optional.
+                if key == "mailbox_id" && MailboxRefusedCall::of_op(&op).is_some() {
+                    assert_eq!(read(&missing), Ok(()), "{op} without {key}");
+                } else {
+                    assert!(
+                        matches!(read(&missing), Err(RelayError::Malformed(_))),
+                        "{op} without {key}"
+                    );
+                }
                 let mut null = wire.clone();
                 null[key] = Value::Null;
                 assert!(
@@ -1562,18 +1627,17 @@ mod tests {
 
     #[test]
     fn sync_and_done_refusals_are_exactly_forbidden() {
-        // As §11.4's refusals: no identifier, a call kind only.
+        // As §11.4's refusals: no request, a call kind only (and at most
+        // the refused call's mailbox, below).
         for call in [MailboxRefusedCall::Sync, MailboxRefusedCall::Done] {
             let wire = MailboxCallRefused {
                 call,
                 code: RefusalCode::Forbidden,
+                mailbox_id: None,
             }
             .to_json()
             .unwrap();
-            for (key, value) in [
-                ("request_id", json!(REQUEST)),
-                ("mailbox_id", json!(MAILBOX)),
-            ] {
+            for (key, value) in [("request_id", json!(REQUEST)), ("position", json!(1))] {
                 let mut named = wire.clone();
                 named[key] = value;
                 assert_eq!(
@@ -1587,6 +1651,66 @@ mod tests {
                 MailboxToHost::decode(&bytes(&other)),
                 Err(RelayError::Malformed(_))
             ));
+        }
+    }
+
+    /// Atem's proposal 1, agreed by Astation (#120 7808168877): a refusal
+    /// may echo the refused call's `mailbox_id` (sent only to a host that
+    /// announced `host.native_mail`). Read and built with it and without
+    /// it; present, a lowercase UUID v4, never `null` or another type; the
+    /// builder checks what the reader checks.
+    #[test]
+    fn refusals_may_echo_the_refused_calls_mailbox() {
+        for call in [MailboxRefusedCall::Sync, MailboxRefusedCall::Done] {
+            let echoed = MailboxCallRefused {
+                call,
+                code: RefusalCode::Forbidden,
+                mailbox_id: Some(MAILBOX.into()),
+            };
+            let wire = echoed.to_json().unwrap();
+            assert_eq!(
+                wire,
+                json!({"type": "relay", "op": call.op(), "code": "forbidden",
+                "mailbox_id": MAILBOX})
+            );
+            assert_eq!(MailboxCallRefused::decode(&bytes(&wire)).unwrap(), echoed);
+            let read = MailboxToHost::decode(&bytes(&wire)).unwrap();
+            let want = match call {
+                MailboxRefusedCall::Sync => MailboxToHost::SyncRefused {
+                    code: RefusalCode::Forbidden,
+                    mailbox_id: Some(MAILBOX.into()),
+                },
+                MailboxRefusedCall::Done => MailboxToHost::DoneRefused {
+                    code: RefusalCode::Forbidden,
+                    mailbox_id: Some(MAILBOX.into()),
+                },
+            };
+            assert_eq!(read, want);
+            assert_eq!(read.to_json().unwrap(), wire);
+            for bad in [
+                json!(null),
+                json!(1),
+                json!(""),
+                json!(MAILBOX.to_uppercase()),
+                json!("not-a-uuid"),
+                // A UUID, but not version 4.
+                json!("9d2f6c1e-3b4a-1c5d-8e6f-7a8b9c0d1e2f"),
+            ] {
+                let mut named = wire.clone();
+                named["mailbox_id"] = bad.clone();
+                assert_eq!(
+                    MailboxToHost::decode(&bytes(&named)),
+                    Err(RelayError::Malformed("mailbox_id")),
+                    "{bad}"
+                );
+            }
+            for bad in ["", "not-a-uuid", "9D2F6C1E-3B4A-4C5D-8E6F-7A8B9C0D1E2F"] {
+                let refused = MailboxCallRefused {
+                    mailbox_id: Some(bad.into()),
+                    ..echoed.clone()
+                };
+                assert_eq!(refused.to_json(), Err(RelayError::Malformed("mailbox_id")));
+            }
         }
     }
 

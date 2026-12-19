@@ -270,11 +270,11 @@ impl HostBridge {
         let check = match message {
             Ok(MailboxToHost::SyncResult(page)) => client.on_page(Ok(page)),
             Err(error) => client.on_page(Err(error)),
-            Ok(MailboxToHost::SyncRefused(_)) => {
+            Ok(MailboxToHost::SyncRefused { .. }) => {
                 client.on_sync_refused();
                 PageCheck::Nothing
             }
-            Ok(MailboxToHost::DoneRefused(_)) => {
+            Ok(MailboxToHost::DoneRefused { .. }) => {
                 client.on_done_refused();
                 PageCheck::Nothing
             }
