@@ -1004,3 +1004,89 @@ fn a_host_paired_before_custody_is_told_to_pair_again() {
     assert!(!ok, "{out}{err}");
     assert!(format!("{out}{err}").contains(TEXT), "{out}{err}");
 }
+
+/// A previous release's cred agent, unlocked, on `run`'s agent socket: it
+/// answers `status` as released agents do (`escrowed`, another build) and
+/// a stopping lock with `done`, then goes (its socket removed); any other
+/// request as an unknown one. The ops it was asked, in order.
+fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{BufRead, BufReader, Write};
+    let socket = support::profile::agent_sock(run);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        socket.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (seen, socket) = (seen.clone(), socket.clone());
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let request: Value = serde_json::from_str(&line).unwrap_or_default();
+                    let op = request["op"].as_str().unwrap_or_default().to_string();
+                    let stops = op == "lock" && request["stop"] == true;
+                    seen.lock().unwrap().push(if stops {
+                        "lock stop".into()
+                    } else {
+                        op.clone()
+                    });
+                    let reply = match op.as_str() {
+                        "status" => {
+                            r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+older"}}"#
+                        }
+                        "lock" => r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#,
+                        _ => {
+                            r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant"}"#
+                        }
+                    };
+                    let _ = writeln!(writer, "{reply}");
+                    if stops {
+                        let _ = std::fs::remove_file(&socket);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    asked
+}
+
+/// Review R1 of the custody plan's row 13, in every build: at the cutover
+/// a host still runs its previous release's cred agent, unlocked, which
+/// answers `status` with `escrowed` (this build's `custodian_held`).
+/// `atem status` shows it as another build's (the other-build note, never
+/// `unknown`), and `atem pair` stops it as `atem cred lock` does (at the
+/// pin's forget) and succeeds: this build's agent takes the new keys, and
+/// the first rotation completes.
+#[test]
+fn atem_pair_stops_a_previous_releases_agent_and_completes() {
+    let mut rig = Rig::start(Setup::pairing(1));
+    let asked = previous_release_agent(&rig.sandbox.run);
+    let (out, err, _) = rig.sandbox.atem(&["status"]);
+    let credentials = out
+        .lines()
+        .find(|l| l.starts_with("Credentials:"))
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        credentials.contains("unlocked (started by another atem build"),
+        "{out}{err}"
+    );
+    assert!(!credentials.contains("unknown"), "{credentials}");
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    let (mut cli, _, _) = pair(&mut rig, &mut ceremony, &[]);
+    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.heads();
+    rig.until_complete(1);
+    cli_wrote(&cli, "Custody complete");
+    assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked.iter().any(|op| op == "lock stop"), "{asked:?}");
+    assert!(!asked.iter().any(|op| op == "load_unlocked"), "{asked:?}");
+    assert!(!rig.plain_keys());
+}

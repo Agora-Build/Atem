@@ -700,10 +700,15 @@ pub fn set_aside_revoked_keys(
         return Ok(None);
     };
     let by = format!(" by Astation {}", revoked.astation_id);
-    if let Some(agent) = agent
-        && agent.status()?.unlocked
-    {
-        return Ok(None);
+    if let Some(agent) = agent {
+        let status = agent.status()?;
+        if status.older_build {
+            // Another build's agent (review R1): stopped as `atem cred
+            // lock` stops it; its keys are set aside below.
+            agent.lock_and_stop()?;
+        } else if status.unlocked {
+            return Ok(None);
+        }
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -958,7 +963,14 @@ pub(crate) fn forget_old_keys_before_pin(
     paths: &CredPaths,
     agent: &dyn CredAgentApi,
 ) -> Result<()> {
-    if agent.status()?.unlocked {
+    let status = agent.status()?;
+    if status.older_build {
+        // Another build's agent (a previous release's, at unlock custody's
+        // cutover; review R1): stopped as `atem cred lock` stops it, which
+        // every build understands; the keys it holds are the ones this
+        // pairing retires, and the next request starts this build's.
+        agent.lock_and_stop()?;
+    } else if status.unlocked {
         agent.lock_keys()?;
     }
     TrustStore::update(&paths.trust, |trust| {
@@ -2617,6 +2629,99 @@ mod ceremony_tests {
             }
             assert!(retired(&paths.dir, "device_keys").is_empty(), "{at}: wiped");
         }
+    }
+
+    /// A cred agent of another build (a previous release's, still running
+    /// at unlock custody's cutover), unlocked: what it was asked.
+    struct OtherBuild {
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl OtherBuild {
+        fn new() -> Self {
+            Self {
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl CredAgentApi for OtherBuild {
+        fn call(
+            &self,
+            request: crate::memory::cred_agent::Request,
+        ) -> Result<crate::memory::cred_agent::Reply> {
+            use crate::memory::cred_agent::{Reply, Request};
+            match request {
+                Request::Status => {
+                    self.asked.lock().unwrap().push("status".into());
+                    Ok(Reply::Status {
+                        unlocked: true,
+                        storage_kid: Some("0a1b2c3d".into()),
+                        custodian_held: false,
+                        build: "0.0.0+older".into(),
+                        frames: None,
+                        creds: None,
+                        custody: None,
+                    })
+                }
+                Request::Lock { stop } => {
+                    self.asked.lock().unwrap().push(format!("lock stop={stop}"));
+                    Ok(Reply::Done)
+                }
+                _ => bail!("an older agent: not in this test"),
+            }
+        }
+    }
+
+    /// Review R1 of the custody plan's row 13: the pin's forget stops a
+    /// running agent of another build as `atem cred lock` does (a previous
+    /// release's agent at the cutover: its keys are the ones this pairing
+    /// retires), then forgets the old pins as for any agent.
+    #[test]
+    fn the_forget_before_the_pin_stops_an_agent_of_another_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CredPaths::in_dir(dir.path());
+        let agent = test_agent(&paths);
+        let fake = FakeAstation::new();
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let older = OtherBuild::new();
+        forget_old_keys_before_pin(&paths, &older).unwrap();
+        assert_eq!(older.asked(), ["status", "lock stop=true"]);
+        assert!(
+            TrustStore::load_from(&paths.trust)
+                .unwrap()
+                .verified_entries()
+                .next()
+                .is_none()
+        );
+    }
+
+    /// Review R1: `atem unpair`'s set-aside stops a running agent of another
+    /// build too, then sets the revoked keys aside as with no agent.
+    #[test]
+    fn the_revoked_set_aside_stops_an_agent_of_another_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CredPaths::in_dir(dir.path());
+        let agent = test_agent(&paths);
+        let fake = FakeAstation::new();
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        first_rotation_done(&paths);
+        TrustStore::update(&paths.trust, |store| {
+            store.record_revoked(ASTATION_ID, 1_700_000_000);
+            Ok(())
+        })
+        .unwrap();
+        let older = OtherBuild::new();
+        let notice = set_aside_revoked_keys(&paths, Some(&older))
+            .unwrap()
+            .expect("set aside");
+        assert!(notice.contains("moved aside"), "{notice}");
+        assert_eq!(older.asked(), ["status", "lock stop=true"]);
+        assert!(!paths.device_keys_sealed.exists());
     }
 
     #[test]

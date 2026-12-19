@@ -741,6 +741,10 @@ impl CredAgentApi for BoundAgent {
     fn call(&self, request: Request) -> Result<Reply> {
         self.captured.apply(|| self.inner.call(request))
     }
+
+    fn lock_and_stop(&self) -> Result<bool> {
+        self.captured.apply(|| self.inner.lock_and_stop())
+    }
 }
 
 #[cfg(test)]

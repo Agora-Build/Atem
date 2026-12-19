@@ -202,6 +202,80 @@ struct ReplyHead {
     kind: Option<String>,
 }
 
+/// A `status` reply read for its build only (review R1 of the custody
+/// plan's row 13): what the build check needs, `unlocked`, `build` and the
+/// frames offered, and nothing a field change of another build could break
+/// (a previous release's agent answers `escrowed` where this one answers
+/// `custodian_held`).
+#[derive(Deserialize)]
+struct BuildResponse {
+    v: u64,
+    ok: bool,
+    #[serde(default)]
+    reply: Option<BuildReply>,
+}
+
+#[derive(Deserialize)]
+struct BuildReply {
+    kind: Option<String>,
+    #[serde(default)]
+    unlocked: bool,
+    #[serde(default)]
+    storage_kid: Option<String>,
+    build: Option<String>,
+    #[serde(default)]
+    frames: Option<u32>,
+}
+
+/// An agent's build, from its `status` reply `line`, read as any build
+/// writes it ([`BuildResponse`]); `None` when `line` isn't one.
+pub(crate) fn decode_build(line: &str) -> Option<AgentBuild> {
+    let response: BuildResponse = serde_json::from_str(line.trim()).ok()?;
+    let reply = response.reply?;
+    if response.v != PROTOCOL_VERSION || !response.ok || reply.kind.as_deref() != Some("status") {
+        return None;
+    }
+    Some(AgentBuild {
+        unlocked: reply.unlocked,
+        storage_kid: reply.storage_kid,
+        build: reply.build?,
+        frames: reply.frames,
+    })
+}
+
+/// What [`decode_build`] reads of a `status` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentBuild {
+    pub unlocked: bool,
+    pub storage_kid: Option<String>,
+    pub build: String,
+    pub frames: Option<u32>,
+}
+
+/// A `status` reply `line`: this build's read whole (`decode_response`),
+/// another build's for its build only (`decode_build`), its other fields
+/// unknown (none held by a custodian, no ops of this build's claimed), so
+/// a field change between builds never makes it unreadable; the caller
+/// sees another build and handles it by the build rules (a locked one is
+/// stopped and replaced, an unlocked one warned about; `atem pair` and
+/// `atem unpair` stop it as `atem cred lock` does).
+fn decode_status(line: &str) -> Result<Reply> {
+    match decode_build(line) {
+        Some(theirs) if theirs.build != crate::memory::cred_agent::build_id() => {
+            Ok(Reply::Status {
+                unlocked: theirs.unlocked,
+                storage_kid: theirs.storage_kid,
+                custodian_held: false,
+                build: theirs.build,
+                frames: theirs.frames,
+                creds: None,
+                custody: None,
+            })
+        }
+        _ => decode_response(line),
+    }
+}
+
 /// The `crypt` reply carries opened plain text: parsed straight from the line.
 #[derive(Deserialize)]
 struct CryptedResponse {
@@ -2231,6 +2305,12 @@ impl CredAgentClient {
     /// `request` on `conn` within `wait`: its reply, `None` without a
     /// readable one.
     fn ask(&self, conn: &mut Conn, request: &Request, wait: Duration) -> Option<Reply> {
+        decode_response(&self.ask_line(conn, request, wait)?).ok()
+    }
+
+    /// `request` on `conn` within `wait`: its reply line, `None` without
+    /// one.
+    fn ask_line(&self, conn: &mut Conn, request: &Request, wait: Duration) -> Option<String> {
         let line = encode_request(request).ok()?;
         conn.stream.set_read_timeout(Some(wait)).ok()?;
         #[cfg(test)]
@@ -2243,7 +2323,7 @@ impl CredAgentClient {
         let _ = conn.stream.set_read_timeout(Some(REPLY_WAIT));
         match answer.reply {
             Received::Line(reply) if answer.in_step => {
-                decode_response(std::str::from_utf8(&reply.0).ok()?).ok()
+                Some(std::str::from_utf8(&reply.0).ok()?.to_string())
             }
             _ => None,
         }
@@ -2259,12 +2339,15 @@ impl CredAgentClient {
         use std::sync::atomic::Ordering;
         #[cfg(test)]
         Traffic::add(&self.traffic.probes);
-        let Some(Reply::Status {
+        // Its build only: another build's status may carry other fields.
+        let Some(AgentBuild {
             unlocked,
             build: theirs,
             frames,
             ..
-        }) = self.ask(&mut conn, &Request::Status, CHECK_WAIT)
+        }) = self
+            .ask_line(&mut conn, &Request::Status, CHECK_WAIT)
+            .and_then(|line| decode_build(&line))
         else {
             return Ok(None);
         };
@@ -2410,6 +2493,12 @@ impl CredAgentApi for CredAgentClient {
 
     fn call(&self, request: Request) -> Result<Reply> {
         let stops = matches!(request, Request::Lock { stop: true });
+        // A status is read for its build first (`decode_status`).
+        let decode = if matches!(request, Request::Status) {
+            decode_status
+        } else {
+            decode_response
+        };
         // A `Crypt` (resendable) is encoded once its connection is known, as
         // a frame where that connection agreed to them; any other request is
         // encoded now.
@@ -2440,12 +2529,12 @@ impl CredAgentApi for CredAgentClient {
             Received::Line(reply) => {
                 let text = std::str::from_utf8(&reply.0)
                     .map_err(|_| anyhow!("the cred agent sent a non-UTF-8 reply"))?;
-                decode_response(text)
+                decode(text)
             }
             Received::Results(results) => Ok(Reply::Crypted { results }),
             Received::Json(body) => std::str::from_utf8(&body)
                 .map_err(|_| anyhow!("the cred agent sent a non-UTF-8 reply"))
-                .and_then(decode_response),
+                .and_then(decode),
             Received::Unreadable => Err(anyhow!("the cred agent sent an unreadable reply")),
         };
         reply.map_err(|error| explain_unknown_request(error, self.older_build_text()))
@@ -2978,6 +3067,27 @@ mod tests {
                 ..
             }
         ));
+        // A previous release's status (`escrowed`, review R1 of the custody
+        // plan's row 13): the whole reply doesn't read here, its build does,
+        // and a status call reads it as another build's.
+        let older = line(
+            r#"{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"b"}"#,
+        );
+        assert!(decode_response(&older).is_err());
+        assert_eq!(
+            decode_build(&older),
+            Some(AgentBuild {
+                unlocked: true,
+                storage_kid: Some("0a1b2c3d".into()),
+                build: "b".into(),
+                frames: None,
+            })
+        );
+        assert!(matches!(
+            decode_status(&older).unwrap(),
+            Reply::Status { unlocked: true, custodian_held: false, creds: None, custody: None, ref build, .. }
+                if build == "b"
+        ));
         // No reply carries K any more.
         assert!(
             decode_response(&line(r#"{"kind":"grant","kid":"ab12cd34","key":"AAAA"}"#)).is_err()
@@ -3047,7 +3157,7 @@ mod tests {
                 loop {
                     if pending.contains(&b'\n') {
                         let _ = stream.write_all(
-                            b"{\"v\":1,\"ok\":true,\"reply\":{\"kind\":\"status\",\"unlocked\":true,\"storage_kid\":null,\"custodian_held\":true}}\n",
+                            b"{\"v\":1,\"ok\":true,\"reply\":{\"kind\":\"status\",\"unlocked\":true,\"storage_kid\":null,\"escrowed\":true}}\n",
                         );
                         break;
                     }
@@ -4088,7 +4198,9 @@ mod tests {
     }
 
     /// A locked agent of another build that never stops when asked.
-    const OTHER_LOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":false,"storage_kid":null,"custodian_held":false,"build":"0.0.0+other"}}"#;
+    /// A previous release's locked agent, as it answers `status` (its
+    /// `escrowed`: this build's `custodian_held`).
+    const OTHER_LOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":false,"storage_kid":null,"escrowed":false,"build":"0.0.0+other"}}"#;
     pub(super) const OTHER_DONE: &str = r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#;
 
     #[test]
