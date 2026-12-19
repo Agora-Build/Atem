@@ -625,12 +625,17 @@ fn replies_on(
 }
 
 /// Task 27 review m1 (ruling T27a): requests queued while hosting was on
-/// reach the work pass where the pause begins. There only `work_interrupt`
-/// is served (a stop); every other host-work request is `busy`, as before.
-/// Through the phone's real r9 channel: a `work_query` and a
-/// `work_interrupt` queued, `runtime.toml` stops loading, one pass.
+/// reach the work pass where the pause begins. There only the stops are
+/// served: `work_interrupt`, and `work_cancel` (the coordinator's ruling of
+/// 2026-12-18, Atem's reading for Astation's agreement: a stop that starts
+/// nothing, as the native mailbox's `cancel` is served then; its checks
+/// unchanged). Every other host-work request is `busy`, as before,
+/// `work_complete` included. Through the phone's real r9 channel: a
+/// `work_query`, a `work_complete`, a `work_interrupt` and a `work_cancel`
+/// of a queued task queued, `runtime.toml` stops loading, one pass; then a
+/// `work_cancel` sent while paused, served too.
 #[test]
-fn the_paused_pass_serves_only_work_interrupt() {
+fn the_paused_pass_serves_only_the_stops() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -639,23 +644,35 @@ fn the_paused_pass_serves_only_work_interrupt() {
         let task = phone_task(&mut rig, &phone, "PAUSED_PASS", start + HOUR);
         turn_journaled(&mut rig, &task, "PAUSED_PASS").await;
         let attempt = stored_record(&rig, &task).status.receipt_id;
+        let behind = "waiting for an earlier task on this session";
+        let queued = phone_task(&mut rig, &phone, "PAUSED_QUEUED", start + HOUR);
+        blocked(&mut rig, &queued, behind).await;
+        let later = phone_task(&mut rig, &phone, "PAUSED_LATER", start + HOUR);
+        blocked(&mut rig, &later, behind).await;
         // The engine lists host work and `host.delegated` (hosting on).
         rig.bridge.r9.set_delegated_features(true, false);
         rig.bridge.r9.enable_host_work(true);
         r9_link_up(&mut rig);
         let mut client = channel(&mut rig, &log, "ph-paused", "dev-phone");
         let host = serde_json::to_value(rig.bridge.work_host()).unwrap();
-        let query = send_on(
+        let mut send =
+            |rig: &mut LocalRig, data: Value| send_on(rig, &mut client, "ph-paused", data);
+        let query = send(
             &mut rig,
-            &mut client,
-            "ph-paused",
             json!({"op": "work_query", "host": host, "task_id": task}),
         );
-        let interrupt = send_on(
+        let complete = send(
             &mut rig,
-            &mut client,
-            "ph-paused",
+            json!({"op": "work_complete", "host": host, "task_id": task,
+                "result": ad_snapshot()}),
+        );
+        let interrupt = send(
+            &mut rig,
             json!({"op": "work_interrupt", "host": host, "task_id": task}),
+        );
+        let cancel = send(
+            &mut rig,
+            json!({"op": "work_cancel", "host": host, "task_id": queued}),
         );
         // `runtime.toml` stops loading before the pass takes them.
         drop(std::mem::take(&mut rig.bridge.work.config));
@@ -663,12 +680,40 @@ fn the_paused_pass_serves_only_work_interrupt() {
         passes(&mut rig, 1);
         let replies = replies_on(&mut rig, &mut client, "ph-paused");
         assert_eq!(replies[&query]["code"], "busy", "{replies:?}");
+        assert_eq!(replies[&complete]["code"], "busy", "{replies:?}");
         assert_eq!(
             replies[&interrupt]["result"]["work"]["state"], "submitted",
             "{replies:?}"
         );
+        assert_eq!(
+            replies[&cancel]["result"]["work"]["state"], "cancelled",
+            "{replies:?}"
+        );
+        assert_eq!(
+            settled(&rig, &queued),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
         assert!(pending_write(&rig, &attempt).is_some(), "the Esc written");
         rig.until(|r| escs(r) == 1).await;
+        // Sent while paused: taken by the engine and served too.
+        assert!(!rig.bridge.hosting_enabled());
+        let cancel = send_on(
+            &mut rig,
+            &mut client,
+            "ph-paused",
+            json!({"op": "work_cancel", "host": host, "task_id": later}),
+        );
+        passes(&mut rig, 1);
+        let replies = replies_on(&mut rig, &mut client, "ph-paused");
+        assert_eq!(
+            replies[&cancel]["result"]["work"]["state"], "cancelled",
+            "{replies:?}"
+        );
+        assert_eq!(
+            settled(&rig, &later),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+        assert!(!input(&rig).contains("PAUSED_QUEUED") && !input(&rig).contains("PAUSED_LATER"));
     });
 }
 

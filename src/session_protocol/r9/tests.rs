@@ -4695,9 +4695,11 @@ mod delegated_work_ops {
     /// (host work off) the engine still takes it and queues it for the
     /// runtime, but only while the runtime says it can serve it
     /// (`enable_host_work_stops`: the hook on, its store recovered, no
-    /// receipt-database fault). Nothing else is taken (`work_resolve`,
-    /// `alert_list`, `work_query` stay `busy`), and no welcome lists more.
-    /// With the hook off, the stops change nothing.
+    /// receipt-database fault). So is `work_cancel` (the ruling of
+    /// 2026-12-18, Atem's reading for Astation's agreement). Nothing else
+    /// is taken (`work_resolve`, `alert_list`, `work_complete`,
+    /// `work_query` stay `busy`), and no welcome lists more. With the hook
+    /// off, the stops change nothing.
     #[test]
     fn work_interrupt_is_taken_while_hosting_is_paused() {
         let take = |rig: &mut Rig, handle: &str, op: &str| {
@@ -4736,12 +4738,37 @@ mod delegated_work_ops {
             })
             .collect();
         assert_eq!(queued, [true], "work_interrupt, once");
+        // `work_cancel`, a stop that starts nothing (the ruling of
+        // 2026-12-18, Atem's reading for Astation's agreement): taken too.
+        take(&mut rig, "ch-phone", "work_cancel");
+        let queued: Vec<_> = rig
+            .engine
+            .take_host_work()
+            .into_iter()
+            .map(|q| {
+                matches!(
+                    q.request,
+                    atem_client::session::host_work::Request::Cancel { .. }
+                )
+            })
+            .collect();
+        assert_eq!(queued, [true], "work_cancel, once");
         for op in ["work_resolve", "alert_list"] {
             assert_eq!(
                 refusal(&mut rig, "ch-phone", op),
                 not_advertised(op),
                 "{op}"
             );
+        }
+        // Every other host-work request `busy`, `work_complete` included.
+        let disabled = || {
+            (
+                "busy".to_string(),
+                Some("agent hosting is disabled or busy".to_string()),
+            )
+        };
+        for op in ["work_complete", "work_query"] {
+            assert_eq!(refusal(&mut rig, "ch-phone", op), disabled(), "{op}");
         }
         assert!(rig.engine.take_host_work().is_empty());
         // A new channel's welcome lists no host-work feature meanwhile.
@@ -4758,6 +4785,13 @@ mod delegated_work_ops {
         assert_eq!(
             refusal(&mut rig, "ch-new", "work_interrupt"),
             not_advertised("work_interrupt")
+        );
+        assert_eq!(
+            refusal(&mut rig, "ch-new", "work_cancel"),
+            (
+                "busy".to_string(),
+                Some("agent hosting is disabled or busy".to_string())
+            )
         );
         assert!(rig.engine.take_host_work().is_empty());
         take(&mut rig, "ch-phone", "work_interrupt");

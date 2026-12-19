@@ -646,7 +646,12 @@ task is a new task; a channel's gets `busy`, `rollback task refused:
 hosting is paused`, §3.8). A stop decided while paused finds a task whose
 `task` row still waits not here yet and is kept as an early stop (§3.5),
 which that task's admission takes: the same outcome as in the inbox's
-order (`admit_native.rs`, `admit_native_stops`).
+order (`admit_native.rs`, `admit_native_stops`). A channel's `work_cancel`
+is served while paused too, by the same principle (the coordinator's
+ruling of 2026-12-18; Atem's reading, for Astation's agreement; host-work-v1
+§11.2, "While hosting is paused"); `work_complete` stays `busy`. Host
+senders' mailbox stops (a `cancel` or `complete` from another host) are
+left as they were: they wait in its inbox while paused.
 
 **A `task`**, in `work_enqueue`'s order (`host_work_bridge.rs:2541-2667`), at
 admission time:

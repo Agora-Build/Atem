@@ -3746,10 +3746,21 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
     nothing, and the host refuses it from such a channel (`busy`,
     `host.delegated is not advertised`). With hosting on, the host judges
     every host-work op by its current features, as before.
+  - **`work_cancel` too (the coordinator's ruling of 2026-12-18; Atem's
+    reading, for Astation's agreement).** A stop that starts nothing, as
+    the native mailbox's `cancel` is decided then (offline-tasks.md §3.3):
+    taken the same way, from a channel whose welcome listed
+    `host.delegated`, while the runtime can serve stops, its checks
+    unchanged (only the paused `busy` goes for it). A queued or blocked
+    task is `cancelled`, an attempt waiting `accepted` withdrawn; a
+    channel welcomed during the pause still gets `busy`. `work_complete`
+    stays `busy` while paused.
   - **What else.** Every other host-work request stays `busy`. The
     session op `control_records` (host senders' later interrupts) is taken
     the same way, from a channel whose welcome listed `host.senders`
-    (§11.1 "Carriage", as built).
+    (§11.1 "Carriage", as built). Host senders' mailbox stops (a `cancel`
+    or `complete` from another host) wait in its inbox while paused, as
+    before, and are admitted once hosting resumes.
   - **Still `busy`:** after a receipt-database fault, before the store is
     recovered (a runtime started while paused), and with a halted session
     journal.
@@ -8023,7 +8034,9 @@ theirs:
   task is a new task: a channel's gets `busy`, `rollback task refused:
   hosting is paused`) waits in the inbox, holding only its sender's
   starts, and is admitted once hosting resumes
-  (`HostBridge::admit_native_stops`). Each inbox
+  (`HostBridge::admit_native_stops`); a channel's `work_cancel` is served
+  then too (§11.2, "While hosting is paused"). Host senders' mailbox
+  stops still wait while paused. Each inbox
   row is decided in its own `BEGIN IMMEDIATE` transaction with its
   removal, at most 128 a pass, so no crash comes between a row's admission
   and its removal. A row that can't be decided (a fault, not a verdict)

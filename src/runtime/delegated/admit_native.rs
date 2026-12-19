@@ -22,8 +22,9 @@
 //!   [`HELD_EVERY_MS`] (M4).
 //! - **While hosting is paused** (the owner's decision of 2026-12-18; a
 //!   stop always wins, ruling T27a): the stops that start nothing are
-//!   decided and carried out at once, as their channel twin
-//!   `work_interrupt` is served then (`stops_while_paused`): a plain
+//!   decided and carried out at once, as their channel twins
+//!   `work_interrupt` and `work_cancel` are served then
+//!   (`stops_while_paused`): a plain
 //!   `interrupt` and a `cancel` ([`served_while_paused`]; a cancel of an
 //!   unstarted task by the same principle: it starts nothing), on host
 //!   work's paused cadence once the store was recovered, with no

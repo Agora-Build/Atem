@@ -467,8 +467,9 @@ const MAX_UNLOCK_CALLS: usize = 64;
 
 pub struct R9Host {
     host_work_enabled: bool,
-    /// While host work is off (hosting paused), `work_interrupt` is still
-    /// taken: a stop (ruling T27a), when the runtime can serve it.
+    /// While host work is off (hosting paused), `work_interrupt` and
+    /// `work_cancel` are still taken: stops (ruling T27a; `work_cancel` by
+    /// the ruling of 2026-12-18), when the runtime can serve them.
     host_work_stops: bool,
     /// `host.delegated`, `host.alerts`, `host.senders` and
     /// `host.native_mail` (the last three only with `delegated`), as the
@@ -810,7 +811,10 @@ impl R9Host {
     /// like the deadline's interrupt, T26a). The runtime says so only while
     /// it can serve it (its store recovered, no receipt-database fault).
     /// Only from a channel whose welcome listed `host.delegated` (one
-    /// welcomed before the pause; Task 27 review I1). `control_records` of
+    /// welcomed before the pause; Task 27 review I1). So is `work_cancel`,
+    /// a stop that starts nothing (the coordinator's ruling of 2026-12-18,
+    /// Atem's reading for Astation's agreement; as the native mailbox's
+    /// `cancel` is served then), its checks unchanged. `control_records` of
     /// `host.senders` is a stop too (host senders' later interrupts): taken
     /// the same way, from a channel whose welcome listed `host.senders`.
     /// Nothing else is taken, and no welcome lists more for it.
@@ -2506,15 +2510,18 @@ impl R9Host {
             // principal outside the op's right still learns `forbidden`),
             // before anything is read.
             let op = data.get("op").and_then(Value::as_str);
-            // A stop always wins: while hosting is paused, `work_interrupt`
-            // and `control_records` (host senders' later interrupts) are
-            // still taken when the runtime can serve them, from a channel
-            // whose welcome listed their feature.
+            // A stop always wins: while hosting is paused, `work_interrupt`,
+            // `work_cancel` (a stop that starts nothing: the coordinator's
+            // ruling of 2026-12-18, Atem's reading for Astation's
+            // agreement) and `control_records` (host senders' later
+            // interrupts) are still taken when the runtime can serve them,
+            // from a channel whose welcome listed their feature
+            // (`host.delegated` for the first two).
             let stop_while_paused = !self.host_work_enabled
                 && self.host_work_stops
                 && self.delegated
                 && match op {
-                    Some("work_interrupt") => self.offered_delegated(att),
+                    Some("work_interrupt" | "work_cancel") => self.offered_delegated(att),
                     Some("control_records") => self.senders && self.offered_senders(att),
                     _ => false,
                 };
