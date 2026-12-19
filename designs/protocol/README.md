@@ -171,7 +171,7 @@ Notes:
   runtime through debug-only hooks in `src/runtime/test_hooks.rs` (clock
   files, PTY and device-list faults, a state dump). Release builds ignore
   them. CI runs them on every pull request (`.github/workflows/test.yml`,
-  the debug-hook step).
+  the `debug-hooks` job's two shards, `scripts/ci-debug-hooks.sh`).
 - What the real runtime can't express is printed with its reason and runs
   in the core runner or atem-client's tests instead. For r8 that is mostly
   scenarios with more than one attachment (the r8 runner opens one native
@@ -237,7 +237,8 @@ for Astation's own router or relay (its fake Astation plays both).
 
 For Astation, who doesn't build Atem, `.github/workflows/r9-harness.yml`
 packages a prebuilt copy with `./scripts/package-atem-r9-harness.sh <ver>
-<out>` on pushes to `main` and on pull requests that touch the sources. The
+<out>` on pushes to `main` that touch the sources, on pull requests that
+touch the harness or its packaging, and on manual runs. The
 workflow artifact `atem-r9-harness-NONPRODUCTION-<version>-linux-x86_64`
 holds the harness binary, an `atem` built for the harness only (never
 install it), the fake agent and `run-harness.sh`, plus a sample transcript,

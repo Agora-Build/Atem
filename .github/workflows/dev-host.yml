@@ -10,6 +10,9 @@ name: dev-host
 # included. Uploaded as workflow artifacts only: no tag, no release, no
 # secret.
 # The ordinary_host dispatch builds release-mode opt-in candidates instead.
+# Built on every push to main that changes what goes in, so main always has
+# a current dev host, and on demand (workflow_dispatch, any branch); a pull
+# request builds one only when it changes the dev host's own files.
 
 on:
   workflow_dispatch:
@@ -18,7 +21,8 @@ on:
         description: Build ordinary host acceptance candidates
         type: boolean
         default: false
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - "scripts/dev-host/**"
       - "scripts/package-dev-host.sh"
@@ -30,6 +34,12 @@ on:
       - "native/**"
       - "Cargo.toml"
       - "Cargo.lock"
+  pull_request:
+    paths:
+      - "scripts/dev-host/**"
+      - "scripts/package-dev-host.sh"
+      - ".github/workflows/dev-host.yml"
+      - "tests/fixtures/approvals/fake-agent.py"
 
 permissions:
   contents: read
@@ -61,6 +71,16 @@ jobs:
           # review: a pull request's head, never GitHub's synthetic merge.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
+      # The dependencies' build (~/.cargo and target/, never this
+      # workspace's own crates), per target. Not in ordinary-host below:
+      # its release-mode candidates build from scratch, as a release does.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          # Saved only on main: a pull request restores main's cache (warm
+          # from its first run) and saves none, which keeps the repository's
+          # cache quota for the Test workflow, which runs on pull requests only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Package version
         shell: bash
