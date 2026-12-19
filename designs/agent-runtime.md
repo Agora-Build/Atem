@@ -330,7 +330,8 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
   unlock is in progress").
 - **Reply routing.** While an operation is active, the handshake and key
   messages (`verifyKeys`, `deviceVerified`, `verifyAbort`, `unlockGrant`,
-  `unlockDenied`, `storageKeyAck`, `storageKeyRejected`, and pairing replies)
+  `unlockDenied`, and pairing replies; the `storageKey*` messages are gone
+  since unlock custody's cutover)
   go to it, not to the general handler. When no operation is active, or after
   it ended (success, refusal, Touch ID timeout, client gone), such messages
   are dropped with a log line; a late `deviceVerified` is never applied.
@@ -346,7 +347,7 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
   operation: the link counts as down only once what it read was handled. So
   a `deviceVerified` followed by the Station's 1013 close (it asks a
   re-verified host to prove its route under the new device list) is applied
-  and the verification succeeds; only its tail (the escrow, `keyRequest`)
+  and the verification succeeds; only its tail (`keyRequest`)
   warns on the closed socket. When that certificate came over the relay, the
   next connect attempt (its local step too) waits until the operation ended
   and the next pass read the list it pinned, at most 10 s, and that 1013

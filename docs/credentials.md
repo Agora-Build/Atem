@@ -59,11 +59,11 @@ with no migration: a host paired before it must pair again. `atem status`
 says:
 
 ```
-Custody:        not set up on this host (paired before custody): this host must pair again: `atem unpair`, then `atem pair`
+Custody:        not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`
 ```
 
-`atem cred unlock` refuses with the same words. Run `atem unpair`, then
-`atem pair`. The new
+`atem cred unlock` refuses with the same words. Let running work finish,
+then run `atem unpair`, then `atem pair`. The new
 pairing draws fresh device keys (the old key files are set aside as
 `<name>.retired-<stamp>`), Astation grants the account key again, so no
 memory, skill or vault data is lost, and the first custody rotation seals
@@ -103,7 +103,9 @@ Lock wipes keys from memory and stops the agent. Unlock starts the current
 agent and requests a custodian's fresh approval. An older locked agent is replaced
 automatically; an older unlocked agent is retained until you perform these
 steps. Reports from an older agent may omit original-case labels or lack
-project discovery entirely.
+project discovery entirely. A host paired before unlock custody doesn't do
+this: its unlock refuses, and `atem status` says only to pair again (see
+"Hosts paired before unlock custody" above).
 
 ## Add a Git project to Astation's picker
 

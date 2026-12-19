@@ -142,16 +142,17 @@ it stops with `This device isn't verified. Run atem pair verify first.` and
 never starts pairing or verification. `atem cred lock` wipes them and stops
 the agent. After upgrading atem, run `atem cred lock` then `atem cred
 unlock` to pick up the new agent (the unlock first updates Atem's runtime,
-which starts the agent, to the new build).
+which starts the agent, to the new build); not on a host paired before
+unlock custody, which pairs again instead (below): its unlock refuses.
 
 #### Upgrading to unlock custody: pair again
 
 Unlock custody replaces the home Astation that held each host's storage key,
 with no migration: every host paired before it must pair again. `atem
-status` says `Custody: not set up on this host (paired before custody): this
-host must pair again: `atem unpair`, then `atem pair``, the runtime's log
-says it at its start, and `atem cred unlock` refuses with the same words.
-Run `atem unpair`, then `atem pair`: the new pairing draws fresh device keys
+status` says `Custody: not set up on this host (paired before custody): let
+running work finish, then `atem unpair`, then `atem pair``, the runtime's
+log says it at its start, and `atem cred unlock` refuses with the same
+words. Let running work finish, then run `atem unpair`, then `atem pair`: the new pairing draws fresh device keys
 (the old key files are set aside), Astation grants the memory key again, so
 no data is lost, and the first custody rotation seals the new storage key to
 your custodians. This needs Astation builds with unlock custody on your Mac
@@ -817,12 +818,13 @@ such an id once, with a line in `runtime.log`, and keeps nothing of it:
 
 - **Pair again.** The host's relay room changed, so Astation no longer
   reaches it: `atem unpair`, then `atem pair`.
-- **If its device keys were sealed under the old id** (the line says so:
-  a host verified with its home Astation before device lists), nothing
-  more: since unlock custody `atem pair` draws fresh device keys, setting
-  the old key files aside as `<name>.retired-<stamp>` (keep them a while:
-  they hold older memory keys older data may need), and the current memory
-  key is granted again.
+- **If its device keys were sealed under the old id** (a host verified
+  with its home Astation before device lists), nothing more: since unlock
+  custody `atem pair` draws fresh device keys, setting the old key files
+  aside as `<name>.retired-<stamp>` (keep them a while: they hold older
+  memory keys older data may need), and the current memory key is granted
+  again. Don't move `~/.config/atem/cred` aside by hand: it also holds the
+  credentials floor, the custody floor and the project names.
 - **Memory facts recorded under the old id are no longer this host's.**
   Editing a Claude memory file harvested under the old id adds a new fact
   and leaves the old one in force (both reach every agent on every
