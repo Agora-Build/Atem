@@ -1,7 +1,10 @@
 name: Test
 
 # The release workflow's test steps, on pull requests and on demand, so a
-# release is never the first time the tests run on macOS.
+# release is never the first time the tests run on macOS. The debug-hook
+# tests run beside them, in their own job of two shards
+# (scripts/ci-debug-hooks.sh), so Linux's release run and its debug build
+# no longer take turns on one runner.
 
 on:
   pull_request:
@@ -143,83 +146,6 @@ jobs:
             exit 1
           fi
 
-      # Every test binary with debug-only `#[ignore]` tests (they need the
-      # test hooks in src/runtime/test_hooks.rs and the r9 host clock, which
-      # release builds leave out, so the release run above ignores them):
-      # run in a debug build, each test named in the log, and the step fails
-      # if any of them is still ignored. Find them with
-      #   grep -rlzP 'cfg_attr\(\s*not\(debug_assertions\),\s*ignore' tests
-      - name: Run the debug-hook tests (debug build)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        shell: bash
-        run: |
-          set -o pipefail
-          bins=(runtime_fixtures_binary runtime_build_binary membership_binary
-                r9_two_hosts_binary r9_revoked_binary r9_multi_device_binary
-                r9_push_binary r9_services_binary worker_binary host_work_binary
-                collab_binary delegated_binary control_feed_binary host_mail_binary
-                native_mail_binary host_senders_binary service_suspended_binary
-                host_features_binary cred_read_binary custody_plumbing_binary
-                cred_agent_binary custody_binary custody_unlock_binary)
-          # Every binary with a debug-only ignore is in the list.
-          for f in $(grep -rlzP 'cfg_attr\(\s*not\(debug_assertions\),\s*ignore' tests); do
-            t=$(basename "$f" .rs)
-            if [[ " ${bins[*]} " != *" $t "* ]]; then
-              echo "::error::$t has debug-only tests; add it to this step"
-              exit 1
-            fi
-          done
-          args=()
-          for t in "${bins[@]}"; do args+=(--test "$t"); done
-          cargo test --no-fail-fast "${args[@]}" -- --format pretty 2>&1 \
-            | tee debug-hook-tests.log
-          ignored=$(grep -E '^test .* \.\.\. ignored' debug-hook-tests.log || true)
-          if [ -n "$ignored" ]; then
-            printf '%s\n' "$ignored"
-            echo "::error::tests were ignored in the debug build"
-            exit 1
-          fi
-          # The atem binary's debug-only unit tests (`#[cfg(debug_assertions)]`,
-          # so the release run above doesn't even build them, or ignored in
-          # release with `cfg_attr(not(debug_assertions), ignore)`), each by
-          # its exact name: the step fails unless every one of them ran and
-          # passed.
-          units=(runtime::host_bridge::tests::the_drive_hook_plays_host_works_side_through_the_bridge
-                 runtime::test_hooks::tests::chat_paste_hook_is_off_without_its_variable
-                 runtime::test_hooks::tests::hook_events_are_not_kept_without_their_variable)
-          # Every such test in src is in the list: a test fn whose attributes
-          # (the lines above it, doc comments included) say either form.
-          # Gate tests one by one: a test in a debug-only module isn't seen.
-          found=$(find src -name '*.rs' -print0 | xargs -0 awk '
-            /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+[A-Za-z0-9_]+/ {
-              if ((attrs ~ /cfg\([[:space:]]*debug_assertions[[:space:]]*\)/ ||
-                   attrs ~ /cfg_attr\([[:space:]]*not\([[:space:]]*debug_assertions[[:space:]]*\)[[:space:]]*,[[:space:]]*ignore/) &&
-                  attrs ~ /#\[(tokio::)?test[]( ]/) {
-                sub(/^.*fn[[:space:]]+/, ""); sub(/[^A-Za-z0-9_].*$/, ""); print
-              }
-              attrs = ""; next
-            }
-            /^[[:space:]]*$/ || /[;{}][[:space:]]*$/ { attrs = ""; next }
-            { attrs = attrs " " $0 }')
-          for n in $found; do
-            if [[ " ${units[*]} " != *"::$n "* ]]; then
-              echo "::error::$n is a debug-only unit test; add it to this step's units"
-              exit 1
-            fi
-          done
-          cargo test --bin atem -- --exact --format pretty "${units[@]}" 2>&1 \
-            | tee debug-unit-tests.log
-          for u in "${units[@]}"; do
-            if ! grep -qxF "test $u ... ok" debug-unit-tests.log; then
-              echo "::error::$u did not run in the debug build"
-              exit 1
-            fi
-          done
-          if ! grep -qE "^test result: ok\. ${#units[@]} passed;" debug-unit-tests.log; then
-            echo "::error::the debug-only unit tests did not all run"
-            exit 1
-          fi
-
       # The delegated clock's time-namespace guard against a real namespace
       # (host-work-v1 §11.6 "one boot", Decision 17): the ignored test
       # `timens_offset_is_seen_in_a_time_namespace` checks that the reading
@@ -251,3 +177,33 @@ jobs:
             echo "::error::the time-namespace test did not run and pass"
             exit 1
           fi
+
+  # Every test binary with debug-only `#[ignore]` tests (they need the test
+  # hooks in src/runtime/test_hooks.rs and the r9 host clock, which release
+  # builds leave out, so the release run above ignores them), and the atem
+  # binary's debug-only unit tests: run in a debug build, each test named in
+  # the log, and a shard fails if any of them is still ignored or a unit
+  # test didn't run. Two shards in parallel with the `test` matrix, balanced
+  # by run time (about 8 minutes each); scripts/ci-debug-hooks.sh holds the
+  # binaries, their shards and the unit tests, and every shard runs its
+  # guards first (every binary with a debug-only ignore is in a shard, each
+  # in exactly one; every debug-only unit test is listed). Run it with
+  # `--dry-run` to see a shard. Find the binaries with
+  #   grep -rlzP 'cfg_attr\(\s*not\(debug_assertions\),\s*ignore' tests
+  debug-hooks:
+    name: Debug-hook tests (shard ${{ matrix.shard }}, x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run the debug-hook tests (debug build, shard ${{ matrix.shard }})
+        shell: bash
+        run: ./scripts/ci-debug-hooks.sh ${{ matrix.shard }}
