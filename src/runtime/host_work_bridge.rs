@@ -442,6 +442,10 @@ pub(super) struct State {
     /// pruned (`delegated/mail_pass.rs`).
     mail: delegated_mail_pass::MailState,
     native_mail: delegated_mail_pass::MailState,
+    /// A retired store's owed mailbox dones, as read for the identity
+    /// whose store is loaded (Astation's answer (b), #120 7808168877;
+    /// `delegated/retired_dones.rs`).
+    retired: delegated_mail_pass::RetiredState,
     /// When the sending host's outbox last pruned its final rows' bytes.
     outbox_pruned_at: Option<Instant>,
     /// How many times the host encryption key file changed in this run (a
@@ -621,6 +625,7 @@ impl State {
             applied_seq: None,
             mail: Default::default(),
             native_mail: Default::default(),
+            retired: Default::default(),
             outbox_pruned_at: None,
             host_keys_changed: 0,
             host_key_checked: None,
@@ -2059,6 +2064,16 @@ impl HostBridge {
         self.work.clock.as_ref()?.status_line()
     }
 
+    /// Whether the store holds `task_id` as a delegated task (a read that
+    /// fails: no).
+    fn delegated_task(&self, task_id: &str) -> bool {
+        self.work
+            .store
+            .as_ref()
+            .and_then(|store| store.work(task_id).ok().flatten())
+            .is_some_and(|r| r.delegated.is_some())
+    }
+
     pub(super) fn work_pass(&mut self, cx: &mut Cx) {
         self.clock_pass();
         // The workspaces' facts read off the pass since the last one, and
@@ -2086,15 +2101,37 @@ impl HostBridge {
         self.host_key_pass();
         let identity = self.work_host();
         // A stop always wins (ruling T27a): while hosting is paused the r9
-        // engine still takes `work_interrupt`, when it can be served.
+        // engine still takes `work_interrupt`, and `work_cancel` (a stop
+        // that starts nothing: the ruling of 2026-12-18, Atem's reading for
+        // Astation's agreement), when they can be served; `work_complete`
+        // and the rest stay `busy`. A `work_cancel` only of a delegated
+        // task (review I1): a v1 task's reads its route, which a
+        // `runtime.toml` that doesn't load can't give, so it keeps the
+        // paused `busy`, a retry, never a `forbidden` that would fence it.
         let stops = self.stops_while_paused(&identity);
         self.r9.enable_host_work_stops(stops);
         // An unverified host has no identity to keep records under yet.
         if !self.hosting_enabled() || identity.account_id == UNPAIRED {
             for request in self.r9.take_host_work() {
-                let reply = if stops && matches!(request.request, hw::Request::WorkInterrupt { .. })
-                {
-                    self.work_request(&request.attachment, &request.request, cx)
+                let served = stops
+                    && match &request.request {
+                        hw::Request::WorkInterrupt { .. } => true,
+                        hw::Request::Cancel { task_id, .. } => self.delegated_task(task_id),
+                        _ => false,
+                    };
+                let reply = if served {
+                    let reply = self.work_request(&request.attachment, &request.request, cx);
+                    // A `work_cancel` it doesn't serve after its existence and
+                    // authority checks (a task the caller may not cancel) is
+                    // `busy`, as an unknown or a v1 task's is while paused:
+                    // nothing tells them apart (§11.2's no-disclosure rule;
+                    // re-review m2).
+                    match (&request.request, reply) {
+                        (hw::Request::Cancel { .. }, Err(e)) if e.code == "forbidden" => {
+                            Err("busy".into())
+                        }
+                        (_, reply) => reply,
+                    }
                 } else {
                     Err("busy".into())
                 };
@@ -2137,6 +2174,11 @@ impl HostBridge {
                 // pending intent still run (ruling T26a); host-work
                 // dispatches nothing.
                 if identity.account_id != UNPAIRED {
+                    // The native mailbox's stops that start nothing (the
+                    // owner's decision of 2026-12-18), before the intents
+                    // are carried out: a plain interrupt's stop intent goes
+                    // in this pass.
+                    self.admit_native_stops(cx);
                     self.paused_stops(cx);
                 }
                 // Host senders' statuses owed (the device list's effects

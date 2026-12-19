@@ -1547,6 +1547,176 @@ fn an_rows_wait_while_hosting_is_paused() {
     });
 }
 
+/// The owner's decision of 2026-12-18: while hosting is paused, the
+/// mailbox's stops that start nothing are decided and carried out at once,
+/// as their channel twin `work_interrupt` is served then: a plain
+/// `interrupt` (the running turn's Esc) and a `cancel` (an unstarted task
+/// cancelled, an attempt waiting `accepted` withdrawn). Every other row
+/// waits in the inbox, the rows behind it decided all the same: a task, a
+/// `complete`, and a stop-and-undo (`interrupt` with `rollback`, whose
+/// rollback task is a new task; a channel's gets `busy`, `rollback task
+/// refused: hosting is paused`). Once hosting resumes they are admitted as
+/// before: the task queued, the rollback task stored for the stopped task.
+#[test]
+fn an_stops_are_decided_while_hosting_is_paused() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let running = phone_task(&mut rig, &phone, "AN_P_RUN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &running, "AN_P_RUN").await;
+        let attempt = stored_record(&rig, &running).status.receipt_id;
+        let behind = "waiting for an earlier task on this session";
+        let queued = phone_task(&mut rig, &phone, "AN_P_QUEUED", start + 3 * HOUR);
+        blocked(&mut rig, &queued, behind).await;
+        let accepted = phone_task(&mut rig, &phone, "AN_P_ACCEPTED", start + 3 * HOUR);
+        blocked(&mut rig, &accepted, behind).await;
+        let waiting = attempt_behind_the_turn(&mut rig, &accepted, "AN_P_ACCEPTED");
+        // Paused: `enabled = false`.
+        rig.bridge.work.config.enabled = false;
+        passes(&mut rig, 1);
+        assert!(!rig.bridge.hosting_enabled());
+        let (task, _) = an_task(&rig, "AN_P_NEW", start + HOUR);
+        an_inbox(&rig, &task, start + HOUR);
+        let rb = rollback_id();
+        an_inbox(&rig, &an_interrupt(&running, Some(&rb)), start + HOUR);
+        let done = NativePlain::Complete {
+            task_id: queued.clone(),
+            result: ad_snapshot(),
+        };
+        an_inbox(&rig, &done, start + HOUR);
+        an_inbox(&rig, &an_cancel(&queued), start + HOUR);
+        let cancel = an_inbox(&rig, &an_cancel(&accepted), start + HOUR);
+        an_inbox(&rig, &an_interrupt(&running, None), start + HOUR);
+        passes(&mut rig, 1);
+        assert_eq!(
+            an_inbox_rows(&rig),
+            3,
+            "the task, the stop-and-undo, the complete"
+        );
+        assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
+        assert_eq!(
+            settled(&rig, &queued),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+        assert_eq!(stored_record(&rig, &accepted).cancel_id, Some(cancel.id));
+        rig.until(|r| stored_record(r, &accepted).status.state == WorkState::Cancelled)
+            .await;
+        assert_eq!(
+            rig.bridge
+                .host
+                .attempt_receipt(&waiting, &accepted)
+                .unwrap()
+                .state,
+            wire::ReceiptState::Rejected
+        );
+        rig.until(|r| escs(r) == 1).await;
+        assert!(
+            an_record(&rig, task.task_id()).is_none(),
+            "no task admitted"
+        );
+        assert!(rollback_record(&rig, &rb).is_none(), "no rollback task");
+        // The stopped turn ends (its task settles once hosting resumes);
+        // still paused, the rows still wait.
+        turn_interrupted(&mut rig, &running).await;
+        passes(&mut rig, 3);
+        assert_eq!(an_inbox_rows(&rig), 3);
+        assert!(rollback_record(&rig, &rb).is_none());
+        // Hosting resumes: admitted as before.
+        rig.bridge.work.config.enabled = true;
+        passes(&mut rig, 1);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert!(an_record(&rig, task.task_id()).is_some(), "the task queued");
+        let r = rollback_record(&rig, &rb).expect("the rollback task stored");
+        assert_eq!(r.rollback_of.unwrap().task_id, running);
+        rig.until(|r| stored_record(r, &running).status.state == WorkState::Failed)
+            .await;
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1, "one Esc in all");
+        assert!(!input(&rig).contains("AN_P_QUEUED") && !input(&rig).contains("AN_P_ACCEPTED"));
+    });
+}
+
+/// The owner's decision of 2026-12-18 (reading 5, agreed with Astation,
+/// #120 7808168877): only the sending phone's mail stops its tasks.
+/// Another native holding `control` (here the tablet) stops nothing of the
+/// phone's by mail, running or paused: its plain `interrupt` writes no
+/// Esc, its stop-and-undo stores no rollback task, its `cancel` cancels
+/// nothing; none is refused (each is removed, changing nothing). It still
+/// stops them over a channel.
+#[test]
+fn an_only_the_sending_phones_mail_stops_its_tasks() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        an_tablet(&mut rig, &mut host);
+        let running = phone_task(&mut rig, &phone, "AN_O_RUN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &running, "AN_O_RUN").await;
+        let queued = phone_task(&mut rig, &phone, "AN_O_QUEUED", start + 3 * HOUR);
+        blocked(
+            &mut rig,
+            &queued,
+            "waiting for an earlier task on this session",
+        )
+        .await;
+        let before = (
+            stored_record(&rig, &running).status,
+            stored_record(&rig, &queued).status,
+        );
+        let tasks = task_count(&rig);
+        for paused in [false, true] {
+            rig.bridge.work.config.enabled = !paused;
+            let rb = rollback_id();
+            let rows = [
+                an_inbox_from(
+                    &rig,
+                    AN_TABLET,
+                    &an_interrupt(&running, Some(&rb)),
+                    start + HOUR,
+                    None,
+                ),
+                an_inbox_from(
+                    &rig,
+                    AN_TABLET,
+                    &an_interrupt(&running, None),
+                    start + HOUR,
+                    None,
+                ),
+                an_inbox_from(&rig, AN_TABLET, &an_cancel(&queued), start + HOUR, None),
+            ];
+            if paused {
+                passes(&mut rig, 1);
+                assert_eq!(an_inbox_rows(&rig), 1, "the stop-and-undo waits");
+                rig.bridge.work.config.enabled = true;
+            }
+            an_admit(&mut rig);
+            assert_eq!(an_inbox_rows(&rig), 0);
+            for row in &rows {
+                assert_eq!(an_refusal(&rig, row), None);
+            }
+            assert!(rollback_record(&rig, &rb).is_none());
+        }
+        settle(&mut rig).await;
+        passes(&mut rig, 2);
+        assert_eq!(escs(&rig), 0, "no Esc");
+        assert_eq!(task_count(&rig), tasks, "no rollback task");
+        assert_eq!(
+            (
+                stored_record(&rig, &running).status,
+                stored_record(&rig, &queued).status,
+            ),
+            before
+        );
+    });
+}
+
 /// §3.8: a host at a newer trust generation answers a request naming the
 /// old `host` `stale_target`: the phone's `work_enqueue` and `work_cancel`
 /// built for generation 0 here, before any other check.
@@ -2194,5 +2364,170 @@ fn an_a_channel_rollback_takes_the_mailboxs_early_cancel() {
             settled(&rig, &rb),
             (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
         );
+    });
+}
+
+/// Review M6, the owner's decision of 2026-12-18: while hosting is paused,
+/// a plain `interrupt` of a turn not shown running yet (its prompt just
+/// pasted) gets its durable stop intent with the row's removal, and the
+/// paused pass carries it out in the same pass (the native mailbox's stops
+/// are decided before the paused intents): once the turn shows, one Esc,
+/// still paused.
+#[test]
+fn an_a_paused_plain_interrupt_of_a_turn_not_shown_keeps_its_stop() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_P_NOT_SHOWN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_P_NOT_SHOWN").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
+        rig.bridge.work.config.enabled = false;
+        passes(&mut rig, 1);
+        assert!(!rig.bridge.hosting_enabled());
+        an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
+        passes(&mut rig, 1);
+        assert_eq!(an_inbox_rows(&rig), 0, "settled at once, paused");
+        let stops = intents(&rig, &task);
+        assert_eq!(stops.len(), 1);
+        assert_eq!(
+            (&stops[0].attempt_id, &stops[0].reason),
+            (&attempt, &IntentReason::Stop)
+        );
+        assert_eq!(pending_write(&rig, &attempt), None, "no Esc yet");
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = true;
+        rig.until(|r| escs(r) == 1).await;
+        assert!(!rig.bridge.hosting_enabled(), "still paused");
+        settle(&mut rig).await;
+        passes(&mut rig, 3);
+        assert_eq!(escs(&rig), 1, "exactly one Esc");
+    });
+}
+
+/// Review M6, the owner's decisions of 2026-12-18 through an early stop:
+/// while paused, the tablet's `cancel` of a task id whose `task` row (the
+/// phone's) still waits is decided as an early stop bound to the tablet;
+/// once hosting resumes the phone's task is admitted and runs as it came,
+/// the tablet's stop never taken by it.
+#[test]
+fn an_only_the_senders_early_stop_while_paused() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        an_tablet(&mut rig, &mut host);
+        rig.bridge.work.config.enabled = false;
+        passes(&mut rig, 1);
+        let (plain, _) = an_task(&rig, "AN_P_EARLY_THEIRS", start + HOUR);
+        let task = plain.task_id().to_owned();
+        an_inbox(&rig, &plain, start + HOUR);
+        an_inbox_from(&rig, AN_TABLET, &an_cancel(&task), start + HOUR, None);
+        passes(&mut rig, 1);
+        assert_eq!(an_inbox_rows(&rig), 1, "the task waits");
+        assert_eq!(
+            an_stops(&rig),
+            [(AN_TABLET.into(), task.clone(), "cancel".into())]
+        );
+        rig.bridge.work.config.enabled = true;
+        passes(&mut rig, 1);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        let state = stored_record(&rig, &task).status.state;
+        assert!(
+            matches!(
+                state,
+                WorkState::Queued | WorkState::Submitting | WorkState::Submitted
+            ),
+            "admitted and on its way, never cancelled: {state:?}"
+        );
+        assert_eq!(
+            an_stops(&rig),
+            [(AN_TABLET.into(), task.clone(), "cancel".into())],
+            "the tablet's own, untaken"
+        );
+    });
+}
+
+/// Review M6: the paused stops are decided only once the store was
+/// recovered and with no receipt-database fault, as `work_interrupt` is
+/// served then (`stops_while_paused`): before, or after a fault, every row
+/// waits.
+#[test]
+fn an_paused_stops_wait_before_recovery_and_after_a_fault() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        let phone = host.s.phone.clone();
+        let queued = phone_task(&mut rig, &phone, "AN_P_WAIT", start + 3 * HOUR);
+        rig.bridge.work.config.enabled = false;
+        passes(&mut rig, 1);
+        an_inbox(&rig, &an_cancel(&queued), start + HOUR);
+        let stops = |rig: &mut LocalRig| {
+            rig.bridge.admit_native_stops(&mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            })
+        };
+        rig.bridge.work.recovered = false;
+        stops(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1, "not recovered");
+        rig.bridge.work.recovered = true;
+        rig.bridge.work.error = true;
+        stops(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1, "a receipt-database fault");
+        rig.bridge.work.error = false;
+        stops(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(
+            settled(&rig, &queued),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+    });
+}
+
+/// Review M2: the paused pass leaves alone what belongs to the rows it
+/// skips: the failure count of a row that waits (its settle bound never
+/// restarts at a pause), and the trigger and cadence of held rows (decided
+/// again once hosting resumes, never up to 10 s late).
+#[test]
+fn an_the_paused_pass_keeps_what_it_skips() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (plain, _) = an_task(&rig, "AN_P_KEEP", start + HOUR);
+        let row = an_inbox(&rig, &plain, start + HOUR);
+        let n: i64 = rig
+            .bridge
+            .work
+            .store
+            .as_ref()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT n FROM native_mailbox_inbox WHERE object_id=?1",
+                [&row.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        rig.bridge.work.config.enabled = false;
+        rig.bridge.work.native_admit_failures.insert(n, (3, 42));
+        rig.bridge.work.native_held_due = true;
+        rig.bridge.work.native_held_at = Some(7);
+        passes(&mut rig, 3);
+        assert_eq!(an_inbox_rows(&rig), 1);
+        assert_eq!(
+            rig.bridge.work.native_admit_failures.get(&n),
+            Some(&(3, 42))
+        );
+        assert!(rig.bridge.work.native_held_due);
+        assert_eq!(rig.bridge.work.native_held_at, Some(7));
     });
 }

@@ -16,6 +16,12 @@
 //! ([`HostBridge::native_mail_gate`], [`HostBridge::publish_native_gate`];
 //! designs/offline-tasks.md §3.7).
 //!
+//! A retired store's owed dones (Astation's answer (b) to the owed dones at
+//! a re-verify, #120 7808168877; [`retired_dones`]) are read once for the
+//! identity whose store is loaded, handed to each running mailbox's client
+//! (`retired_dones_pass`, each pass with the mailboxes' tick), and each
+//! answer recorded in the current store (`retired_done_answered`).
+//!
 //! A mailbox reads and writes only while the store is this identity's (the
 //! control feeds loaded for the committed device list and the host's
 //! identity, the receipt database healthy, a pinned list): another
@@ -26,6 +32,7 @@ use super::*;
 use crate::runtime::delegated::mailbox::{MAX_LIVE_DONES, MailboxClient, MailboxKind, PageCheck};
 use crate::runtime::delegated::mailbox_store::{self, Commit, Judge};
 use crate::runtime::delegated::native_mail_store::{self, NativeCx};
+use crate::runtime::delegated::retired_dones;
 use crate::runtime::delegated::station::{Call, MailTo, NativeKnown, Station};
 use crate::runtime::delegated::sync::HostIdentity;
 use atem_client::control::RelayError;
@@ -92,6 +99,29 @@ pub(super) struct MailState {
     #[cfg(test)]
     pub(super) crash_probe: Vec<(Vec<u64>, Vec<u64>)>,
 }
+
+/// A retired store's owed mailbox dones as the bridge holds them
+/// (Astation's answer (b) to the owed dones at a re-verify, #120
+/// 7808168877; [`retired_dones`]): read once for the identity whose store
+/// is loaded, each running mailbox's handed to its client
+/// ([`MailboxClient::set_retired_owed`]), each answer recorded.
+#[derive(Debug, Default)]
+pub(super) struct RetiredState {
+    /// The identity (its host and device-list genesis) they were read for.
+    for_identity: Option<(HostTarget, Option<atem_client::encoding::Hash32>)>,
+    /// The retired stores with dones still owed.
+    stores: Vec<retired_dones::RetiredStore>,
+    /// The files whose unreadable line went in this run.
+    logged: std::collections::BTreeSet<String>,
+    /// When a read last failed (the record or the directory): read again
+    /// a minute later.
+    failed_at: Option<Instant>,
+}
+
+/// How long after a failed read of the retired stores it is tried again.
+const RETIRED_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+static UNRETIRED: AtomicU64 = AtomicU64::new(0);
 
 /// What a mailbox's lines call it.
 fn noun(kind: MailboxKind) -> &'static str {
@@ -270,17 +300,24 @@ impl HostBridge {
         let check = match message {
             Ok(MailboxToHost::SyncResult(page)) => client.on_page(Ok(page)),
             Err(error) => client.on_page(Err(error)),
-            Ok(MailboxToHost::SyncRefused(_)) => {
+            Ok(MailboxToHost::SyncRefused { .. }) => {
                 client.on_sync_refused();
                 PageCheck::Nothing
             }
-            Ok(MailboxToHost::DoneRefused(_)) => {
-                client.on_done_refused();
+            Ok(MailboxToHost::DoneRefused { mailbox_id, .. }) => {
+                client.on_done_refused(mailbox_id.as_deref());
                 PageCheck::Nothing
             }
             Ok(MailboxToHost::DoneResult(result)) => {
-                if let Some((mailbox_id, position)) = client.on_done_result(result) {
-                    self.mail_done_answered(kind, &mailbox_id, position);
+                // A retired store's by the live call's own mark (review M4).
+                match client.on_done_result(result) {
+                    Some((mailbox_id, position, true)) => {
+                        self.retired_done_answered(kind, &mailbox_id, position)
+                    }
+                    Some((mailbox_id, position, false)) => {
+                        self.mail_done_answered(kind, &mailbox_id, position)
+                    }
+                    None => {}
                 }
                 PageCheck::Nothing
             }
@@ -293,7 +330,8 @@ impl HostBridge {
     }
 
     /// The done of `position` answered: no longer owed (a write that fails
-    /// leaves it owed, sent again: harmless).
+    /// leaves it owed, sent again: harmless). A retired store's is recorded
+    /// in its own record instead ([`HostBridge::retired_done_answered`]).
     fn mail_done_answered(&mut self, kind: MailboxKind, mailbox_id: &str, position: u64) {
         if let Some((store, identity)) = self.mail_store_of(kind)
             && let Err(error) =
@@ -696,6 +734,170 @@ impl HostBridge {
         self.mail_state(kind).pruned_at = Some(std::time::Instant::now());
     }
 
+    /// A retired store's owed dones (Astation's answer (b), #120
+    /// 7808168877; [`retired_dones`]), each pass: read for the identity
+    /// whose store is loaded (once, or a minute after a failed read), a
+    /// store past its bound done with, and each running mailbox's handed to
+    /// its client (none while no store is loaded for this identity).
+    fn retired_dones_pass(&mut self) {
+        // Only a host running the native mailbox (review I2): its links
+        // announce `host.native_mail`, where Astation's Station echoes a
+        // refusal. One without it sends none: those objects expire on the
+        // Station.
+        if !self.mailbox_runs(MailboxKind::Native) {
+            self.retired_hand_over(false);
+            return;
+        }
+        let running: Vec<MailboxKind> = KINDS
+            .into_iter()
+            .filter(|&kind| self.mailbox_runs(kind))
+            .collect();
+        let loaded = running.iter().find_map(|&kind| {
+            self.mail_store_of(kind)
+                .map(|(_, identity)| (kind, identity))
+        });
+        let Some((kind, identity)) = loaded else {
+            self.retired_hand_over(false);
+            return;
+        };
+        let key = (identity.host.clone(), identity.genesis);
+        let wall = host_now().wall_ms;
+        // The delegated clock's `D` (review M3): a wall clock set back
+        // doesn't stretch the bound past `D`'s.
+        let now_d = self.start_view().now_d_ms;
+        if self.work.retired.for_identity.as_ref() != Some(&key)
+            && self
+                .work
+                .retired
+                .failed_at
+                .is_none_or(|at| at.elapsed() >= RETIRED_RETRY_EVERY)
+        {
+            let mut logged = std::mem::take(&mut self.work.retired.logged);
+            let read = self.mail_store_of(kind).map(|(store, identity)| {
+                retired_dones::scan(store, &identity, wall, now_d, &mut logged)
+            });
+            self.work.retired.logged = logged;
+            match read {
+                Some(Ok(stores)) => {
+                    self.work.retired.stores = stores;
+                    self.work.retired.for_identity = Some(key);
+                    self.work.retired.failed_at = None;
+                }
+                Some(Err(error)) => {
+                    self.work.retired.stores.clear();
+                    self.work.retired.failed_at = Some(Instant::now());
+                    log_limited(&UNRETIRED, || {
+                        format!(
+                            "atem runtime: the retired stores' owed mailbox dones not read ({error:#}); tried again in a minute"
+                        )
+                    });
+                }
+                None => {}
+            }
+        }
+        // A store past its bound: every object it owed a done for has
+        // expired.
+        let expired: Vec<String> = self
+            .work
+            .retired
+            .stores
+            .iter()
+            .filter(|s| s.expired(wall, now_d))
+            .map(|s| s.file.clone())
+            .collect();
+        if !expired.is_empty() {
+            self.work
+                .retired
+                .stores
+                .retain(|s| !expired.contains(&s.file));
+            if let Some((store, _)) = self.mail_store_of(kind) {
+                for file in &expired {
+                    if let Err(error) =
+                        retired_dones::finish(store, file, retired_dones::why::EXPIRED)
+                    {
+                        log_limited(&UNRETIRED, || {
+                            format!(
+                                "atem runtime: the retired store {file} not recorded done with ({error:#})"
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        self.retired_hand_over(true);
+    }
+
+    /// Each mailbox client's share of the retired stores' owed dones (none
+    /// for a mailbox that doesn't run, or while `loaded` is false).
+    fn retired_hand_over(&mut self, loaded: bool) {
+        let owed = |kind: MailboxKind, this: &Self| -> Vec<(String, u64)> {
+            if !loaded || !this.mailbox_runs(kind) {
+                return Vec::new();
+            }
+            this.work
+                .retired
+                .stores
+                .iter()
+                .flat_map(|s| s.owed.iter())
+                .filter(|d| d.kind == kind)
+                .map(|d| (d.mailbox_id.clone(), d.position))
+                .collect()
+        };
+        let shares: Vec<(MailboxKind, Vec<(String, u64)>)> = KINDS
+            .into_iter()
+            .map(|kind| (kind, owed(kind, self)))
+            .collect();
+        if let Some(station) = self.station.as_mut() {
+            for (kind, share) in shares {
+                station.client_mut(kind).set_retired_owed(share);
+            }
+        }
+    }
+
+    /// The answered retired store's done `(mailbox_id, position)` of
+    /// mailbox `kind` (the live call's own mark, review M4): recorded
+    /// answered in the current store (a write that fails leaves it
+    /// unrecorded: a restart sends it again, answered the same), and the
+    /// store done with once it owes none.
+    fn retired_done_answered(&mut self, kind: MailboxKind, mailbox_id: &str, position: u64) {
+        let is = |d: &retired_dones::RetiredDone| {
+            d.kind == kind && d.mailbox_id == mailbox_id && d.position == position
+        };
+        let Some(i) = self
+            .work
+            .retired
+            .stores
+            .iter()
+            .position(|s| s.owed.iter().any(is))
+        else {
+            return;
+        };
+        let file = self.work.retired.stores[i].file.clone();
+        self.work.retired.stores[i].owed.retain(|d| !is(d));
+        let done_with = self.work.retired.stores[i].owed.is_empty();
+        if done_with {
+            self.work.retired.stores.remove(i);
+        }
+        if let Some((store, _)) = self.mail_store_of(kind) {
+            let written =
+                retired_dones::answered(store, &file, mailbox_id, position).and_then(|()| {
+                    if done_with {
+                        retired_dones::finish(store, &file, retired_dones::why::ANSWERED)
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = written {
+                log_limited(&UNRETIRED, || {
+                    format!(
+                        "atem runtime: an answered done of the retired store {file} not recorded ({error:#})"
+                    )
+                });
+            }
+        }
+        self.retired_hand_over(true);
+    }
+
     /// The pass's tick, after its messages: each running mailbox's waiting
     /// objects judged again when due, a call unanswered for 35 s retired,
     /// a sync due asked; then the sending host's puts.
@@ -718,6 +920,8 @@ impl HostBridge {
                 station.client_mut(kind).tick(now_mono);
             }
         }
+        // A retired store's owed dones, for the clients' next calls.
+        self.retired_dones_pass();
         self.mail_step();
         // The sending host's puts.
         if self.mailbox_runs(MailboxKind::Host) {
@@ -851,9 +1055,17 @@ impl HostBridge {
             .into_iter()
             .filter(|&kind| self.mailbox_runs(kind))
             .collect();
+        let echoed = self.mailbox_runs(MailboxKind::Native);
         let Some(station) = self.station.as_mut() else {
             return Vec::new();
         };
+        // The link announced `host.native_mail` and the Station took it (its
+        // `heads` carry the native mailbox): refusals are echoed on it, and
+        // only there does a retired store's done go (review I2).
+        let echoed = echoed && station.native.announced().is_some();
+        for &kind in &running {
+            station.client_mut(kind).set_refusals_echoed(echoed);
+        }
         // The link's dones split only while every running mailbox owes some.
         let share = if running.len() > 1
             && running

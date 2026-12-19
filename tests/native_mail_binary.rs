@@ -749,6 +749,84 @@ fn the_fake_station_takes_natives_puts_by_the_shared_check() {
     assert_eq!(station.native_calls_unannounced(), 0);
 }
 
+/// Astation's answer (b) to the owed dones at a re-verify (#120
+/// 7808168877), as the fake Station keeps it: a `mailbox_done` naming the
+/// host's own native mailbox at an earlier trust generation than its
+/// link's association is served (the object removed, the done answered;
+/// the same answer again when nothing is there), on a link of the same
+/// account only (one the fake associates with another account is
+/// refused); never a `mailbox_sync` of it, never a done of another host's
+/// mailbox, nor of a later generation's from an older link.
+#[test]
+fn the_fake_station_takes_a_done_for_an_earlier_generation_of_the_same_host() {
+    use atem_client::host_mail::mailbox::{MailboxDone, MailboxSync, MailboxToHost};
+    let astation = FakeAstation::start();
+    let log = device_list();
+    let mut station = FakeStation::new(&astation, STATION, &log, HOST, 1);
+    let phone = Phone::new(PHONE);
+    let now = support::r9log::host_now().wall_ms;
+    let cancel = |id: String| NativePlain::Cancel { task_id: id };
+    for _ in 0..2 {
+        let object = phone.seal_with_id(&log.log, HOST, &uuid(), &cancel(uuid()), now + HOUR);
+        assert_eq!(Phone::put(&mut station, &object), Put::Stored);
+    }
+    let elsewhere = phone.for_other_host(&log.log, OTHER_HOST, &cancel(uuid()), now + HOUR);
+    assert_eq!(Phone::put(&mut station, &elsewhere), Put::Stored);
+    let old = station.native_mailbox_id_at(HOST, 1);
+    // The host verified again: links from 10 on are trust generation 2's.
+    station.reassociate(2, 10);
+    let new = station.native_mailbox_id_at(HOST, 2);
+    assert_ne!(old, new);
+    let done = |mailbox_id: &str, position: u64| {
+        MailboxToStation::Done(MailboxDone {
+            request_id: uuid(),
+            mailbox_id: mailbox_id.into(),
+            position,
+        })
+    };
+    let read = |answer: Option<String>| MailboxToHost::decode(answer.unwrap().as_bytes()).unwrap();
+    let refused = |answer: Option<String>| {
+        matches!(
+            read(answer),
+            MailboxToHost::DoneRefused { .. } | MailboxToHost::SyncRefused { .. }
+        )
+    };
+    // Another account's link: refused, nothing removed.
+    station.serve_other_account(true);
+    assert!(refused(station.mailbox_answer(10, done(&old, 1))));
+    assert_eq!(station.native_positions_at(HOST, 1), [1, 2]);
+    station.serve_other_account(false);
+    // The same account: served, and the same again.
+    for _ in 0..2 {
+        match read(station.mailbox_answer(10, done(&old, 1))) {
+            MailboxToHost::DoneResult(result) => {
+                assert_eq!(
+                    (result.mailbox_id.as_str(), result.position),
+                    (old.as_str(), 1)
+                )
+            }
+            other => panic!("not served: {other:?}"),
+        }
+    }
+    assert_eq!(station.native_positions_at(HOST, 1), [2]);
+    // Never a sync of it.
+    let sync = MailboxToStation::Sync(MailboxSync {
+        request_id: uuid(),
+        mailbox_id: old.clone(),
+        after: 0,
+    });
+    assert!(refused(station.mailbox_answer(10, sync)));
+    // Never another host's mailbox, nor a later generation's from an older
+    // link.
+    assert_eq!(station.native_positions_at(OTHER_HOST, 1), [1]);
+    let other_host = station.native_mailbox_id_at(OTHER_HOST, 1);
+    assert!(refused(station.mailbox_answer(10, done(&other_host, 1))));
+    assert_eq!(station.native_positions_at(OTHER_HOST, 1), [1]);
+    assert!(refused(station.mailbox_answer(5, done(&new, 1))));
+    let earlier: Vec<bool> = station.earlier_dones().iter().map(|d| d.3).collect();
+    assert_eq!(earlier, [false, true, true]);
+}
+
 // ── A task while the host is down (§3.2, §3.3, §3.6) ──
 
 /// §8 row 8: the phone's task to a session of the host is put while the
@@ -1626,6 +1704,107 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
     assert!(!rig.has_task(tid));
     assert!(rig.inbox().is_empty());
     assert!(!input(&rig).contains("NATIVE_RETIRED"));
+}
+
+/// Astation's answer (b) to the owed dones at a re-verify (#120
+/// 7808168877): the phone's object is read and committed, its done refused
+/// (owed in the store, the object kept on the Station), when `atem pair
+/// verify` moves the host to its next trust generation: the owed done goes
+/// aside with the retired store. The new link, once its `heads` announced
+/// the new native mailbox and that mailbox owes no done, sends the retired
+/// store's owed done, naming the earlier generation's mailbox; the Station
+/// takes it (the same host's mailbox at an earlier generation, in its
+/// account) and drops the object, so the phone gets its picked-up notice.
+/// The answer is recorded in the new store, never in the retired one (read
+/// only): after a restart nothing goes to the old mailbox again.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_reverify_sends_the_retired_stores_owed_done_on_the_new_link() {
+    let mut rig = Rig::start_with(Some(DELEGATED), "hold_admission");
+    rig.online();
+    rig.station().refuse_mailbox(MailboxRefusedCall::Done, true);
+    let object = Phone::new(PHONE).cancel(&rig.log.log, HOST, &uuid());
+    let position = rig.put(&object);
+    let old_mailbox = rig.station().native_mailbox_id();
+    rig.within("committed, its done refused and owed", || {
+        rig.inbox().len() == 1
+            && rig.owed() == [(old_mailbox.clone(), position)]
+            && rig.native()["dones_refused"] == true
+    });
+    let old_link = rig.link();
+    let verify = start_reverify(&rig);
+    finish_reverify(&mut rig);
+    rig.within("the store retired", || !retired_stores(&rig).is_empty());
+    let retired = retired_stores(&rig)[0].clone();
+    let before = std::fs::read(&retired).unwrap();
+    let owed_there: Vec<(String, u64)> = {
+        let db = open_db(&retired).unwrap();
+        let mut q = db
+            .prepare("SELECT mailbox_id, position FROM native_mailbox_dones")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        owed_there,
+        [(old_mailbox.clone(), position)],
+        "retired with the store"
+    );
+    rig.offline();
+    end_reverify(&rig, verify, old_link);
+    rig.station()
+        .refuse_mailbox(MailboxRefusedCall::Done, false);
+    let new_link = rig.next_link(old_link);
+    rig.link.set(new_link);
+    rig.station().reassociate(2, new_link);
+    rig.online();
+    let new_mailbox = rig.station().native_mailbox_id();
+    assert_ne!(new_mailbox, old_mailbox);
+    rig.within("the retired store's done taken", || {
+        rig.station()
+            .earlier_dones()
+            .contains(&(new_link, old_mailbox.clone(), position, true))
+    });
+    assert!(
+        rig.station().native_positions_at(HOST, 1).is_empty(),
+        "the object dropped: the phone's picked-up notice"
+    );
+    rig.within("its answer recorded", || {
+        rig.count("retired_stores_done") == 1 && rig.count("retired_dones_answered") == 1
+    });
+    assert_eq!(
+        std::fs::read(&retired).unwrap(),
+        before,
+        "the retired store read only"
+    );
+    assert!(rig.owed().is_empty());
+    // A restart: the retired store is done with, nothing goes to the old
+    // mailbox again.
+    rig.kill();
+    rig.start_again();
+    rig.gate_open();
+    for _ in 0..2 {
+        let heads = rig.dump()["station"]["heads"].as_u64().unwrap();
+        rig.clock.add_mono(35_000);
+        rig.within("a later heads read", || {
+            rig.dump()["station"]["heads"].as_u64() > Some(heads + 1)
+        });
+    }
+    rig.station().serve(rig.link());
+    assert_eq!(rig.station().earlier_dones().len(), 1, "once");
+    assert!(
+        rig.native_dones()
+            .iter()
+            .filter(|(_, mailbox, _)| *mailbox == old_mailbox)
+            .all(|(link, _, _)| *link == old_link || *link == new_link),
+        "{:?}",
+        rig.native_dones()
+    );
 }
 
 // ── Crashes (§3.2, §3.3) ──

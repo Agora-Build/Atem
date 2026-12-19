@@ -250,10 +250,21 @@ data_enum! {
         },
         /// `mailbox_sync_refused`: the Station refused this link's
         /// `mailbox_sync`. It names a call kind, never a request: it
-        /// retires the live sync and answers nothing.
-        MailboxSyncRefused { code: RelayRefusalCode },
-        /// `mailbox_done_refused`: it retires every live done on the link.
-        MailboxDoneRefused { code: RelayRefusalCode },
+        /// retires the live sync and answers nothing. `mailbox_id`: the
+        /// refused call's mailbox when the Station echoes it (a lowercase
+        /// UUID v4; echoed only toward a host that announced
+        /// `host.native_mail`, #120 7808168877), telling which of the
+        /// host's mailboxes it is for.
+        MailboxSyncRefused {
+            code: RelayRefusalCode,
+            mailbox_id: Option<String>,
+        },
+        /// `mailbox_done_refused`: it retires every live done on the link;
+        /// `mailbox_id` as `MailboxSyncRefused`'s.
+        MailboxDoneRefused {
+            code: RelayRefusalCode,
+            mailbox_id: Option<String>,
+        },
     }
 }
 
@@ -406,7 +417,8 @@ pub fn relay_mailbox_decode_to_station(message: String) -> Result<RelayMailboxTo
 /// answer to a call (`MailboxStored`, `MailboxPutRefused`,
 /// `MailboxSyncResult`, `MailboxDoneResult`) or a refusal
 /// (`MailboxSyncRefused`, `MailboxDoneRefused`: exactly `code: "forbidden"`,
-/// naming no request). A page lists at most one object, at a position in
+/// naming no request, and the refused call's `mailbox_id` when the Station
+/// echoes it). A page lists at most one object, at a position in
 /// `after + 1 ..= through`, each as its exact text, of any JSON type; a page
 /// that isn't strict I-JSON is refused whole. Another relay message is
 /// `Invalid{wrong_message}` (`heads` and Part I's messages:
@@ -445,11 +457,13 @@ pub fn relay_mailbox_decode_to_host(message: String) -> Result<RelayMailboxToHos
             mailbox_id: done.mailbox_id,
             position: done.position,
         },
-        MailboxToHost::SyncRefused(code) => RelayMailboxToHost::MailboxSyncRefused {
+        MailboxToHost::SyncRefused { code, mailbox_id } => RelayMailboxToHost::MailboxSyncRefused {
             code: refusal_code(code),
+            mailbox_id,
         },
-        MailboxToHost::DoneRefused(code) => RelayMailboxToHost::MailboxDoneRefused {
+        MailboxToHost::DoneRefused { code, mailbox_id } => RelayMailboxToHost::MailboxDoneRefused {
             code: refusal_code(code),
+            mailbox_id,
         },
     })
 }

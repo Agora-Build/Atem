@@ -5453,9 +5453,14 @@ def _read_mailbox_done(v):
 
 
 def _read_mailbox_refusal(v):
-    _relay_exact(v, ["type", "op", "code"])
+    # The refused call's mailbox_id, optional: echoed only toward a host
+    # that announced host.native_mail (Atem's proposal 1, agreed by Astation,
+    # #120 7808168877); present, a lowercase UUID v4, never null.
+    _relay_exact(v, ["type", "op", "code", "mailbox_id"])
     if _relay_text(v, "code") != "forbidden":
         raise Refused("malformed")
+    if "mailbox_id" in v:
+        _relay_uuid4(_relay_text(v, "mailbox_id"))
 
 
 MAILBOX_READERS = {

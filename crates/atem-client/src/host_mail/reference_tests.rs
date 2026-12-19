@@ -283,6 +283,7 @@ fn forbidden_sync() -> Value {
     MailboxCallRefused {
         call: MailboxRefusedCall::Sync,
         code: RefusalCode::Forbidden,
+        mailbox_id: None,
     }
     .to_json()
     .unwrap()
@@ -292,6 +293,7 @@ fn forbidden_done() -> Value {
     MailboxCallRefused {
         call: MailboxRefusedCall::Done,
         code: RefusalCode::Forbidden,
+        mailbox_id: None,
     }
     .to_json()
     .unwrap()

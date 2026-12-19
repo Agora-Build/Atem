@@ -203,10 +203,16 @@ fn to_host(wire: &str) -> Result<Value, AtemError> {
             mailbox_id,
             position,
         } => json!({"request_id": request_id, "mailbox_id": mailbox_id, "position": position}),
-        RelayMailboxToHost::MailboxSyncRefused { code }
-        | RelayMailboxToHost::MailboxDoneRefused { code } => match code {
-            RelayRefusalCode::Forbidden => json!({"code": "forbidden"}),
-        },
+        RelayMailboxToHost::MailboxSyncRefused { code, mailbox_id }
+        | RelayMailboxToHost::MailboxDoneRefused { code, mailbox_id } => {
+            let code = match code {
+                RelayRefusalCode::Forbidden => "forbidden",
+            };
+            match mailbox_id {
+                Some(id) => json!({"code": code, "mailbox_id": id}),
+                None => json!({"code": code}),
+            }
+        }
     })
 }
 

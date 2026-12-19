@@ -12,8 +12,10 @@ kind agreed in #120 7689760742; agreed with Astation, #120 7808168877.
 to 3's four points and every reading of rows 4 to 8 agreed, with
 Astation's asks taken (the rollback refusal texts made contract,
 host-work-v1 §11.2); its answer to the owed dones at a re-verify, (b),
-and the refusals' `mailbox_id` echo and the Station's sign before a
-channel `open` are agreed and not built yet.
+is built on Atem's side (a retired store's owed dones sent on the new
+link, host-work-v1 §11.5), and so is the refusals' `mailbox_id` echo (the
+shared core's reader and builder, the host's routing by it); the
+Station's sign before a channel `open` is agreed and not built yet.
 Built: §8 rows 1 to 3, the object and the mailbox wire in the shared
 core (`native_put_check`, the reference mailbox's native mailbox and
 natives' quotas, `heads.native_mailbox`, `host.native_mail`) with their
@@ -44,7 +46,9 @@ message routed to its client (a refusal, which names neither, to the
 client whose call of its kind is live, to both when both or neither have
 one: Atem's reading, agreed with Astation, #120 7808168877, with its
 proposal that both refusals echo the call's `mailbox_id`, agreed as
-echoed only to a host that announced `host.native_mail`, not built yet), its tables under `native_mailbox_` (made only with
+echoed only to a host that announced `host.native_mail` and built on
+Atem's side: a refusal echoing it goes to the client whose mailbox it
+names), its tables under `native_mailbox_` (made only with
 `host.native_mail`), each page committed in one transaction with each
 object's `open_native_envelope` verdict (a refused task carrying
 `NativeClosed` kept as a `closed` inbox row for admission's closed
@@ -249,7 +253,7 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 |---|---|---|
 | `task` | `{"kind":"task","host":<HostTarget>,"route_id":"…","route_revision":n,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
-| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; still open for the owner, §9) |
+| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; the owner's decision of 2026-12-18 keeps it, §9) |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, agreed with Astation, #120 7808168877): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
 | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete`. Under task-results.md §1.5 it matters only in the publishing window; kept for parity |
 
@@ -624,8 +628,32 @@ While hosting runs, on the pass after a commit decided an object, else on
 host work's 100 ms cadence, gate open or not; each inbox row in its own
 `BEGIN IMMEDIATE` transaction with its removal, at most 128 a pass; a row
 that keeps failing is settled after 8 tries and a minute
-(`admit_pass.rs:58-61`), as host senders' rows. While hosting is paused the
-rows wait.
+(`admit_pass.rs:58-61`), as host senders' rows.
+
+**While hosting is paused** (the owner's decision of 2026-12-18; built): the
+stops that start nothing are decided and carried out at once, on host
+work's paused cadence once the store was recovered, with no
+receipt-database fault, as their channel twin `work_interrupt` is served
+then (host-work-v1 §11.2): a plain `interrupt` (§3.5: the running turn's
+Esc, or the durable stop intent of a turn not shown yet) and a `cancel`
+(by the same principle, a stop that starts nothing: an unstarted task
+cancelled, an attempt waiting `accepted` withdrawn, an early stop kept).
+Every other row waits in the inbox, holding only its sender's starts as
+inbox rows do (§3.7), and is admitted once hosting resumes: a task, a
+refused task's `closed` row, a `complete` (`work_complete` is `busy` while
+paused) and a stop and undo (an `interrupt` with `rollback`: its rollback
+task is a new task; a channel's gets `busy`, `rollback task refused:
+hosting is paused`, §3.8). A stop decided while paused finds a task whose
+`task` row still waits not here yet and is kept as an early stop (§3.5),
+which that task's admission takes: the same outcome as in the inbox's
+order (`admit_native.rs`, `admit_native_stops`). A channel's `work_cancel`
+of a delegated task is served while paused too, by the same principle (the
+coordinator's ruling of 2026-12-18; Atem's reading, for Astation's
+agreement; host-work-v1 §11.2, "While hosting is paused"); a v1 task's, and
+`work_complete`, stay `busy`. Held stops (waiting for room among their
+sender's early stops) wait too. Host
+senders' mailbox stops (a `cancel` or `complete` from another host) are
+left as they were: they wait in its inbox while paused.
 
 **A `task`**, in `work_enqueue`'s order (`host_work_bridge.rs:2541-2667`), at
 admission time:
@@ -961,7 +989,7 @@ rebuilt for the new `host` has the new digest as well.
   the new generation runs it a second time. The window is a done not yet
   received by the Station when the host verified again: dones go right
   after each page's commit, and a re-verify runs on a live link.
-  **Astation's answer, (b) (#120 7808168877); not built yet:** the
+  **Astation's answer, (b) (#120 7808168877); built on Atem's side:** the
   Station accepts a `mailbox_done` (never a `mailbox_sync`) for the same
   host's mailbox at an earlier generation, in the same account and
   recovery generation, and Atem sends the retired store's owed dones on
@@ -970,7 +998,23 @@ rebuilt for the new `host` has the new digest as well.
   and the phone gets its picked-up notice. (a), a drain before the
   rebind, can't work on Astation's Station: once the new generation is on
   the list the old link fails its binding, gets no mailbox answer and its
-  socket is closed. A separate PR builds it.
+  socket is closed. **As built** (`runtime/delegated/retired_dones.rs`;
+  host-work-v1 §11.5, "A retired store's owed dones"): the host reads a
+  retired file's owed dones read-only (each mailbox's cursor row and the
+  dones owed in its mailbox, nothing else), only for this host at an
+  earlier trust generation in the same account and device-list genesis
+  (never across an account change), and sends them as the mailbox client
+  sends its own (the same limits, within rule 8's link budget), once the
+  current mailbox owes none, only on a link that announced
+  `host.native_mail` (where Astation echoes a refusal; a refusal of them
+  holds only them), three times freely then at most every 10 minutes; a
+  host without the native mailbox sends none (those objects expire on the
+  Station). Each answer is recorded in the current store, so a restart
+  sends only what is still owed, and a retired store is done with once
+  its dones are answered or 25 h after its retirement, on the wall clock
+  and on `D` from its first read (every object it owed a done for has
+  expired). A retired file that can't be read is skipped with one
+  runtime.log line.
 
 ## 6. Security
 
@@ -1219,7 +1263,8 @@ answer, #120 7699548079):
    Station never sees that object picked up, and the re-seal rule could run
    a task twice (§5). The window is a done not yet received by the Station
    when the host verified again. **Answered (b)** (#120 7808168877, §5's
-   note); not built yet.
+   note); built on Atem's side (host-work-v1 §11.5, "A retired store's
+   owed dones").
 
 **Rows 1 to 3, Atem's four points of #120 7739830141: agreed** (#120
 7808168877): a task's `pad` (§1.5, §2.3; Astation's Station measures a
@@ -1229,13 +1274,17 @@ at the put (§2.2), and the reserve's wording (§2.3).
 
 **For the owner** (open):
 1. The production activation of the native-mail capability (§7.2).
-2. Mailbox stops while hosting is paused (question 4 below): Astation
-   recommends deciding a plain mailbox `interrupt` at once, as its
-   channel twin is served; a stop and undo would wait for hosting to
-   resume, as a channel request is refused `busy`.
-3. By mail, only the sending phone stops its offline tasks (reading 4's
-   first item below): Astation recommends yes; any manager can still stop
-   them over a channel.
+
+**Owner decisions (2026-12-18), as Astation recommended; built:**
+1. **Mailbox stops while hosting is paused** (question 4 below): a plain
+   mailbox `interrupt` is decided and carried out at once, as its channel
+   twin is served; a stop and undo waits for hosting to resume, as a
+   channel request is refused `busy` (§3.3, "While hosting is paused"). A
+   `cancel` is served at once by the same principle: a stop that starts
+   nothing.
+2. **By mail, only the sending phone stops its offline tasks** (reading
+   4's first item below; already the host's rule, §3.5): any manager can
+   still stop them over a channel.
 
 **Rows 4 to 8, the host's side: Atem's readings and proposals, agreed
 with Astation (#120 7808168877)** (each marked where it is written; the list is
@@ -1270,8 +1319,9 @@ host", "Natives' gate" and "Admission of natives' objects", and its
 
 Astation's answers (#120 7808168877): readings 1 to 4 agreed, the gate
 fail closed as written. The refusals' `mailbox_id` echo is agreed, echoed
-only to a host that announced `host.native_mail` (not built: Atem's
-readers, exactly `{type, op, code}` today, take the field first). `heads`
+only to a host that announced `host.native_mail` (built on Atem's side: the
+shared core's reader and builder take the optional field, and the host
+routes a refusal to the mailbox it names, host-work-v1 §11.5). `heads`
 at once after an announcement: Astation's Station already sends it, for
 either name, so once its `heads` carries `native_mailbox` it counts at
 once and no echo is needed. The Station's sign before a channel `open` on
@@ -1283,12 +1333,12 @@ the Mac's local proxy carries no mailbox traffic (only the control sync,
 the membership fetch and acks), so `host_features` and the mailbox calls
 are dropped there and rule (b) reads that as none; Astation fixes it
 before offline tasks ship. The questions: (b) for the owed dones (§5's
-note, not built yet); confirmed, the phone sends `cancel` for a task it
+note, built on Atem's side); confirmed, the phone sends `cancel` for a task it
 hasn't seen start, as Delete does, and offers Stop, or Stop and undo,
 once it learns the task started; agreed, the phone resends an
 unconfirmed `work_interrupt` with `rollback` with the same ids on its
 next channel (§3.8), reads the refusal's contract detail and offers the
-stop alone; mailbox stops while paused are the owner's (above).
+stop alone; mailbox stops while paused: the owner decided (above, built).
 
 **Owner decisions (2026-12-14):**
 1. **The target session ended while the host was offline:** the task fails, `not admitted: target session ended`, and the phone offers to send it again. No fallback launch.

@@ -40,9 +40,16 @@
 //!   deadline is withdrawn and its task expires (`expired before
 //!   submission`), paused or not. An attempt already `accepted` behind
 //!   another turn follows the session host's queue and its start check,
-//!   which doesn't read the pause (PR 8 review n2). The one
-//!   request served meanwhile is `work_interrupt`, a stop too (ruling
-//!   T27a, `stops_while_paused`). Two residuals:
+//!   which doesn't read the pause (PR 8 review n2). The requests
+//!   served meanwhile are `work_interrupt`, a stop too (ruling T27a,
+//!   `stops_while_paused`), and a delegated task's `work_cancel`, a stop
+//!   that starts nothing (the ruling of 2026-12-18, Atem's reading for
+//!   Astation's agreement; a v1 task's, whose rule reads its route, and
+//!   `work_complete` stay `busy`); so are the native mailbox's stops that
+//!   start nothing, a plain `interrupt` and a `cancel`, decided before the
+//!   intents are carried out (the owner's decision of 2026-12-18,
+//!   `admit_native_stops`). Host senders' mailbox stops wait. Two
+//!   residuals:
 //!   - a **receipt-database fault** holds the intents in that database
 //!     until the restart it asks for (`atem runtime restart`); recovery's
 //!     step 3 and the first pass's deadline sweep carry them out then;
@@ -232,11 +239,12 @@ impl HostBridge {
     }
 
     /// Whether a stop requested while hosting is paused (`work_interrupt`,
-    /// ruling T27a) is served now: `host.delegated` on, the store open,
-    /// recovered and without a receipt-database fault, on a paired host.
-    /// The r9 engine takes `work_interrupt` while paused only then
-    /// (`R9Host::enable_host_work_stops`), and the paused pass hands it to
-    /// the bridge; everything else stays `busy` until hosting is back.
+    /// ruling T27a; `work_cancel`, the ruling of 2026-12-18) is served
+    /// now: `host.delegated` on, the store open, recovered and without a
+    /// receipt-database fault, on a paired host. The r9 engine takes them
+    /// while paused only then (`R9Host::enable_host_work_stops`), and the
+    /// paused pass hands them to the bridge; everything else stays `busy`
+    /// until hosting is back.
     pub(super) fn stops_while_paused(&self, identity: &HostTarget) -> bool {
         self.features.delegated
             && identity.account_id != UNPAIRED

@@ -538,6 +538,7 @@ fn both_mailboxes_run_apart_on_one_link() {
         let refused = atem_client::host_mail::mailbox::MailboxCallRefused {
             call: atem_client::host_mail::mailbox::MailboxRefusedCall::Sync,
             code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: None,
         }
         .to_json()
         .unwrap()
@@ -759,6 +760,7 @@ fn the_status_counts_the_native_mailboxs_alerts() {
         let refused = atem_client::host_mail::mailbox::MailboxCallRefused {
             call: atem_client::host_mail::mailbox::MailboxRefusedCall::Done,
             code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: None,
         }
         .to_json()
         .unwrap()
@@ -829,6 +831,243 @@ fn a_new_identity_retires_the_native_mailbox_with_the_store() {
     });
 }
 
+/// The native mailbox of this host's earlier trust generation (a retired
+/// store's).
+const NM_OLD: &str = "2d7c4b1e-9a3f-4e5d-8c6b-7a1f2e3d4c5b";
+
+/// A store retired beside the rig's: bound to this host at trust
+/// generation 0 (the rig's is 1), in its account and genesis, its native
+/// mailbox read at [`NM_OLD`] and owing `owed` there. Its file's name.
+fn nm_retired(rig: &LocalRig, root: &Path, owed: &[u64]) -> String {
+    nm_retired_of(
+        rig,
+        root,
+        crate::runtime::delegated::mailbox::MailboxKind::Native,
+        owed,
+    )
+}
+
+/// [`nm_retired`] of the mailbox `kind` (host senders' at [`NM_OLD`] too).
+fn nm_retired_of(
+    rig: &LocalRig,
+    root: &Path,
+    kind: crate::runtime::delegated::mailbox::MailboxKind,
+    owed: &[u64],
+) -> String {
+    use crate::runtime::delegated::mailbox::MailboxKind;
+    use crate::runtime::delegated::{mailbox_store, native_mail_store};
+    let old = crate::runtime::delegated::sync::HostIdentity {
+        host: HostTarget {
+            account_id: "acct".into(),
+            atem_device_id: "host".into(),
+            host_trust_gen: 0,
+        },
+        genesis: Some(
+            rig.bridge
+                .membership
+                .as_ref()
+                .unwrap()
+                .membership()
+                .genesis_hash(),
+        ),
+        host_key: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.bind(&old.host).unwrap();
+    let table = match kind {
+        MailboxKind::Native => {
+            native_mail_store::prepare(&store).unwrap();
+            "native_mailbox_dones"
+        }
+        MailboxKind::Host => {
+            mailbox_store::prepare(&store).unwrap();
+            "mailbox_dones"
+        }
+    };
+    mailbox_store::mark_reset_in(&store, kind, &old, NM_OLD).unwrap();
+    for position in owed {
+        store
+            .db
+            .execute(
+                &format!("INSERT INTO {table}(mailbox_id, position) VALUES(?1, ?2)"),
+                rusqlite::params![NM_OLD, position],
+            )
+            .unwrap();
+    }
+    let at = host_now().wall_ms;
+    let path = store.retire(at).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap().to_string();
+    std::fs::copy(&path, root.join("runtime").join(&name)).unwrap();
+    name
+}
+
+/// Review I2: a host that doesn't run the native mailbox (host senders'
+/// alone) sends no retired store's done: its links don't announce
+/// `host.native_mail`, the only links where Astation's Station echoes a
+/// refusal; those objects expire on the Station. Nothing is read.
+#[test]
+fn a_host_without_native_mail_sends_no_retired_done() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = mb_host(&mut rig, root, &os);
+        nm_retired_of(
+            &rig,
+            root,
+            crate::runtime::delegated::mailbox::MailboxKind::Host,
+            &[4],
+        );
+        rig.bridge.work.retired = Default::default();
+        mb_heads(&mut rig, MB_MAILBOX, 0);
+        let (syncs, _) = mb_out(&mut rig);
+        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
+        mb_tick(&mut rig, &mut host, 1_000);
+        assert!(mb_out(&mut rig).1.is_empty(), "no done goes");
+        let host_client = rig.bridge.station.as_ref().unwrap().mailbox.dump();
+        assert_eq!(host_client["retired_owed"], json!([]));
+        assert_eq!(host_client["refusals_echoed"], false);
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        assert!(
+            store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name='retired_stores_done'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap()
+                == 0,
+            "never read"
+        );
+    });
+}
+
+/// Review I2, on a link carrying both mailboxes (it announced
+/// `host.native_mail`, so refusals are echoed): host senders' retired
+/// store's dones go there; a refusal with no echo while they are live and
+/// the native mailbox's own done is live too holds only the retired ones,
+/// the native mailbox's done answered and its next ones going.
+#[test]
+fn an_unechoed_refusal_holds_only_the_retired_dones() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = nm_both(&mut rig, root, &os);
+        nm_retired_of(
+            &rig,
+            root,
+            crate::runtime::delegated::mailbox::MailboxKind::Host,
+            &[4, 5],
+        );
+        rig.bridge.work.retired = Default::default();
+        nm_heads(&mut rig, Some((MB_MAILBOX, 0)), Some((NM_MAILBOX, 0)));
+        let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
+        mb_receive(&mut rig, &mb_page(&host_syncs[0], 0, &[]));
+        mb_tick(&mut rig, &mut host, 1_000);
+        let out = mb_out(&mut rig);
+        let old = nm_out_of(&out, NM_OLD).1;
+        assert_eq!(
+            nm_positions(&old),
+            [4, 5],
+            "the retired ones on the echoing link"
+        );
+        // The native mailbox's own done live too.
+        let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX);
+        mb_receive(&mut rig, &mb_page(&native_syncs[0], 1, &[json!("junk")]));
+        let (_, native_dones) = nm_out_of(&mb_out(&mut rig), NM_MAILBOX);
+        assert_eq!(nm_positions(&native_dones), [1]);
+        let refusal = atem_client::host_mail::mailbox::MailboxCallRefused {
+            call: atem_client::host_mail::mailbox::MailboxRefusedCall::Done,
+            code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: None,
+        }
+        .to_json()
+        .unwrap()
+        .to_string();
+        mb_receive(&mut rig, &refusal);
+        let station = rig.bridge.station.as_ref().unwrap();
+        assert_eq!(station.mailbox.live_done_count(), 0, "the retired held");
+        assert_eq!(station.mailbox.dump()["dones_refused"], false);
+        assert_eq!(station.native.live_done_count(), 1, "its own stays live");
+        assert_eq!(station.native.dump()["dones_refused"], false);
+        mb_receive(&mut rig, &nm_done_answer(&native_dones[0]));
+        assert!(nm_store(&rig).owed.is_empty());
+        mb_tick(&mut rig, &mut host, 40_000);
+        assert!(
+            nm_out_of(&mb_out(&mut rig), NM_OLD).1.is_empty(),
+            "held for the link generation"
+        );
+    });
+}
+
+/// Astation's answer (b) to the owed dones at a re-verify (#120
+/// 7808168877): a retired store's owed native dones (this host at an
+/// earlier trust generation, in its account and genesis) go on the link,
+/// naming its earlier generation's native mailbox, once the link's `heads`
+/// announced the native mailbox and the current one owes none; each answer
+/// is recorded in the current store, so the store read afresh (a restart)
+/// owes only the rest; once every one is answered the store is done with
+/// and nothing more goes.
+#[test]
+fn a_retired_stores_owed_native_dones_go_and_their_answers_are_recorded() {
+    use crate::runtime::delegated::retired_dones;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = nm_host(&mut rig, root, &os);
+        let file = nm_retired(&rig, root, &[4, 7]);
+        // As at a start: the retired store is there when this identity's
+        // store loads (the rig's loaded before it was made).
+        rig.bridge.work.retired = Default::default();
+        nm_heads(&mut rig, None, Some((NM_MAILBOX, 0)));
+        let (syncs, dones) = mb_out(&mut rig);
+        assert!(dones.is_empty());
+        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
+        mb_tick(&mut rig, &mut host, 1_000);
+        let (_, dones) = nm_out_of(&mb_out(&mut rig), NM_OLD);
+        assert_eq!(nm_positions(&dones), [4, 7]);
+        assert!(
+            nm_out_of(&mb_out(&mut rig), NM_MAILBOX).1.is_empty(),
+            "the current mailbox owes none"
+        );
+        mb_receive(&mut rig, &nm_done_answer(&dones[0]));
+        // Read afresh (a restart): only the done not answered.
+        let (store, identity) = rig
+            .bridge
+            .mail_store_of(crate::runtime::delegated::mailbox::MailboxKind::Native)
+            .expect("the native mailbox's store");
+        let mut logged = Default::default();
+        let read =
+            retired_dones::scan(store, &identity, host_now().wall_ms, None, &mut logged).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].file, file);
+        assert_eq!(
+            read[0].owed,
+            [retired_dones::RetiredDone {
+                kind: crate::runtime::delegated::mailbox::MailboxKind::Native,
+                mailbox_id: NM_OLD.into(),
+                position: 7,
+            }]
+        );
+        mb_receive(&mut rig, &nm_done_answer(&dones[1]));
+        let (store, identity) = rig
+            .bridge
+            .mail_store_of(crate::runtime::delegated::mailbox::MailboxKind::Native)
+            .unwrap();
+        assert!(
+            retired_dones::scan(store, &identity, host_now().wall_ms, None, &mut logged)
+                .unwrap()
+                .is_empty(),
+            "done with"
+        );
+        mb_tick(&mut rig, &mut host, 40_000);
+        assert!(mb_out(&mut rig).1.is_empty(), "nothing more goes");
+        let native = rig.bridge.station.as_ref().unwrap().native.dump();
+        assert_eq!(native["retired_owed"], json!([]));
+    });
+}
+
 /// A refusal on a link carrying both mailboxes holds only the client(s)
 /// whose call of its kind is live (review I1): the native mailbox's done
 /// refused while host senders' have none live holds the native dones only,
@@ -844,6 +1083,7 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
         MailboxCallRefused {
             call,
             code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: None,
         }
         .to_json()
         .unwrap()
@@ -937,6 +1177,67 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
         let out = mb_out(&mut rig);
         assert_eq!(nm_out_of(&out, NM_MAILBOX).0.len(), 1, "its turn now");
     });
+}
+
+/// Atem's proposal 1, agreed by Astation (#120 7808168877): a refusal that
+/// echoes the refused call's `mailbox_id` holds only the mailbox it names,
+/// whatever calls are live. With both mailboxes' dones live on the link, a
+/// done refusal echoing the native mailbox holds the native dones only
+/// (host senders' done is still live, answered, and their next one goes);
+/// without the echo the same refusal holds both (the live-call rule).
+#[test]
+fn an_echoed_refusal_holds_only_the_mailbox_it_names() {
+    use atem_client::host_mail::mailbox::{MailboxCallRefused, MailboxRefusedCall};
+    let refusal = |mailbox_id: Option<&str>| {
+        MailboxCallRefused {
+            call: MailboxRefusedCall::Done,
+            code: atem_client::control::RefusalCode::Forbidden,
+            mailbox_id: mailbox_id.map(str::to_owned),
+        }
+        .to_json()
+        .unwrap()
+        .to_string()
+    };
+    let live = |rig: &LocalRig| {
+        let station = rig.bridge.station.as_ref().unwrap();
+        (
+            station.mailbox.live_done_count(),
+            station.native.live_done_count(),
+        )
+    };
+    for echoed in [true, false] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let os = ManualOs::at(host_now().wall_ms);
+            let mut host = nm_both(&mut rig, root, &os);
+            nm_heads(&mut rig, Some((MB_MAILBOX, 1)), Some((NM_MAILBOX, 1)));
+            let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
+            mb_receive(&mut rig, &mb_page(&host_syncs[0], 1, &[json!("junk")]));
+            let out = mb_out(&mut rig);
+            let (_, host_dones) = nm_out_of(&out, MB_MAILBOX);
+            let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX);
+            mb_receive(&mut rig, &mb_page(&native_syncs[0], 1, &[json!("junk")]));
+            mb_out(&mut rig);
+            assert_eq!(live(&rig), (1, 1), "both dones live");
+            mb_receive(&mut rig, &refusal(echoed.then_some(NM_MAILBOX)));
+            if !echoed {
+                assert_eq!(live(&rig), (0, 0), "both held");
+                return;
+            }
+            assert_eq!(live(&rig), (1, 0), "the native dones only");
+            mb_receive(&mut rig, &nm_done_answer(&host_dones[0]));
+            assert!(mb_store(&rig).owed.is_empty(), "host senders' answered");
+            mb_tick(&mut rig, &mut host, 2_000);
+            nm_heads(&mut rig, Some((MB_MAILBOX, 2)), Some((NM_MAILBOX, 1)));
+            let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
+            mb_receive(&mut rig, &mb_page(&host_syncs[0], 2, &[json!("junk 2")]));
+            mb_tick(&mut rig, &mut host, 36_000);
+            let out = mb_out(&mut rig);
+            assert_eq!(nm_positions(&nm_out_of(&out, MB_MAILBOX).1), [2]);
+            assert!(nm_out_of(&out, NM_MAILBOX).1.is_empty(), "the native held");
+            assert_eq!(nm_store(&rig).owed, [1]);
+        });
+    }
 }
 
 /// A put's answer on a host running the native mailbox alone (review
