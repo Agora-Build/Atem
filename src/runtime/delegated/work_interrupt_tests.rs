@@ -631,9 +631,13 @@ fn replies_on(
 /// nothing, as the native mailbox's `cancel` is served then; its checks
 /// unchanged). Every other host-work request is `busy`, as before,
 /// `work_complete` included. Through the phone's real r9 channel: a
-/// `work_query`, a `work_complete`, a `work_interrupt` and a `work_cancel`
-/// of a queued task queued, `runtime.toml` stops loading, one pass; then a
-/// `work_cancel` sent while paused, served too.
+/// `work_query`, a `work_complete`, a `work_interrupt` and `work_cancel`s
+/// of a queued task, of one whose attempt waits `accepted` and of a v1 task
+/// queued, `runtime.toml` stops loading, one pass; then a `work_cancel`
+/// sent while paused, served too. Only a delegated task's `work_cancel` is
+/// served while paused (review I1): a v1 task's reads its route, which a
+/// `runtime.toml` that doesn't load can't give, so it keeps the paused
+/// `busy` (a retry, never a fence) and is served once hosting is back.
 #[test]
 fn the_paused_pass_serves_only_the_stops() {
     local_test(async |root| {
@@ -649,6 +653,18 @@ fn the_paused_pass_serves_only_the_stops() {
         blocked(&mut rig, &queued, behind).await;
         let later = phone_task(&mut rig, &phone, "PAUSED_LATER", start + HOUR);
         blocked(&mut rig, &later, behind).await;
+        // Its attempt waits `accepted` behind the turn: it would start when
+        // the turn ends, paused or not.
+        let accepted = phone_task(&mut rig, &phone, "PAUSED_ACCEPTED", start + HOUR);
+        blocked(&mut rig, &accepted, behind).await;
+        let waiting = attempt_behind_the_turn(&mut rig, &accepted, "PAUSED_ACCEPTED");
+        // A v1 task (enqueued with the hook off): its cancel reads its
+        // route, which a `runtime.toml` that doesn't load can't give.
+        rig.bridge.features = HostFeatures::default();
+        let v1 = phone_task(&mut rig, &phone, "PAUSED_V1", start + HOUR);
+        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
+        assert_eq!(stored_record(&rig, &v1).delegated, None);
+        blocked(&mut rig, &v1, behind).await;
         // The engine lists host work and `host.delegated` (hosting on).
         rig.bridge.r9.set_delegated_features(true, false);
         rig.bridge.r9.enable_host_work(true);
@@ -674,8 +690,16 @@ fn the_paused_pass_serves_only_the_stops() {
             &mut rig,
             json!({"op": "work_cancel", "host": host, "task_id": queued}),
         );
+        let cancel_accepted = send(
+            &mut rig,
+            json!({"op": "work_cancel", "host": host, "task_id": accepted}),
+        );
+        let cancel_v1 = send(
+            &mut rig,
+            json!({"op": "work_cancel", "host": host, "task_id": v1}),
+        );
         // `runtime.toml` stops loading before the pass takes them.
-        drop(std::mem::take(&mut rig.bridge.work.config));
+        let config = std::mem::take(&mut rig.bridge.work.config);
         rig.bridge.work.config_problem = Some("expected a table".into());
         passes(&mut rig, 1);
         let replies = replies_on(&mut rig, &mut client, "ph-paused");
@@ -693,6 +717,24 @@ fn the_paused_pass_serves_only_the_stops() {
             settled(&rig, &queued),
             (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
         );
+        // The attempt waiting `accepted` withdrawn at once.
+        assert_eq!(
+            replies[&cancel_accepted]["result"]["work"]["state"], "cancelled",
+            "{replies:?}"
+        );
+        assert_eq!(
+            rig.bridge
+                .host
+                .attempt_receipt(&waiting, &accepted)
+                .unwrap()
+                .state,
+            wire::ReceiptState::Rejected
+        );
+        // A v1 task's cancel keeps the paused `busy` (review I1: a final
+        // `forbidden` from a route the paused file can't give would fence
+        // it), the task as it was.
+        assert_eq!(replies[&cancel_v1]["code"], "busy", "{replies:?}");
+        assert_eq!(settled(&rig, &v1), (WorkState::Blocked, behind.into()));
         assert!(pending_write(&rig, &attempt).is_some(), "the Esc written");
         rig.until(|r| escs(r) == 1).await;
         // Sent while paused: taken by the engine and served too.
@@ -714,6 +756,22 @@ fn the_paused_pass_serves_only_the_stops() {
             (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
         );
         assert!(!input(&rig).contains("PAUSED_QUEUED") && !input(&rig).contains("PAUSED_LATER"));
+        // Hosting resumes: the v1 task's cancel is served as before.
+        rig.bridge.work.config_problem = None;
+        rig.bridge.work.config = config;
+        let cancel_v1 = send_on(
+            &mut rig,
+            &mut client,
+            "ph-paused",
+            json!({"op": "work_cancel", "host": host, "task_id": v1}),
+        );
+        passes(&mut rig, 1);
+        let replies = replies_on(&mut rig, &mut client, "ph-paused");
+        assert_eq!(
+            replies[&cancel_v1]["result"]["work"]["state"], "cancelled",
+            "{replies:?}"
+        );
+        assert!(!input(&rig).contains("PAUSED_ACCEPTED") && !input(&rig).contains("PAUSED_V1"));
     });
 }
 

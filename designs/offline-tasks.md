@@ -647,9 +647,11 @@ hosting is paused`, §3.8). A stop decided while paused finds a task whose
 `task` row still waits not here yet and is kept as an early stop (§3.5),
 which that task's admission takes: the same outcome as in the inbox's
 order (`admit_native.rs`, `admit_native_stops`). A channel's `work_cancel`
-is served while paused too, by the same principle (the coordinator's
-ruling of 2026-12-18; Atem's reading, for Astation's agreement; host-work-v1
-§11.2, "While hosting is paused"); `work_complete` stays `busy`. Host
+of a delegated task is served while paused too, by the same principle (the
+coordinator's ruling of 2026-12-18; Atem's reading, for Astation's
+agreement; host-work-v1 §11.2, "While hosting is paused"); a v1 task's, and
+`work_complete`, stay `busy`. Held stops (waiting for room among their
+sender's early stops) wait too. Host
 senders' mailbox stops (a `cancel` or `complete` from another host) are
 left as they were: they wait in its inbox while paused.
 
@@ -1003,11 +1005,16 @@ rebuilt for the new `host` has the new digest as well.
   earlier trust generation in the same account and device-list genesis
   (never across an account change), and sends them as the mailbox client
   sends its own (the same limits, within rule 8's link budget), once the
-  current mailbox owes none; each answer is recorded in the current
-  store, so a restart sends only what is still owed, and a retired store
-  is done with once its dones are answered or 25 h after its retirement
-  (every object it owed a done for has expired). A retired file that
-  can't be read is skipped with one runtime.log line.
+  current mailbox owes none, only on a link that announced
+  `host.native_mail` (where Astation echoes a refusal; a refusal of them
+  holds only them), three times freely then at most every 10 minutes; a
+  host without the native mailbox sends none (those objects expire on the
+  Station). Each answer is recorded in the current store, so a restart
+  sends only what is still owed, and a retired store is done with once
+  its dones are answered or 25 h after its retirement, on the wall clock
+  and on `D` from its first read (every object it owed a done for has
+  expired). A retired file that can't be read is skipped with one
+  runtime.log line.
 
 ## 6. Security
 

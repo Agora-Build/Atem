@@ -309,8 +309,15 @@ impl HostBridge {
                 PageCheck::Nothing
             }
             Ok(MailboxToHost::DoneResult(result)) => {
-                if let Some((mailbox_id, position)) = client.on_done_result(result) {
-                    self.mail_done_answered(kind, &mailbox_id, position);
+                // A retired store's by the live call's own mark (review M4).
+                match client.on_done_result(result) {
+                    Some((mailbox_id, position, true)) => {
+                        self.retired_done_answered(kind, &mailbox_id, position)
+                    }
+                    Some((mailbox_id, position, false)) => {
+                        self.mail_done_answered(kind, &mailbox_id, position)
+                    }
+                    None => {}
                 }
                 PageCheck::Nothing
             }
@@ -324,11 +331,8 @@ impl HostBridge {
 
     /// The done of `position` answered: no longer owed (a write that fails
     /// leaves it owed, sent again: harmless). A retired store's is recorded
-    /// in its own record ([`HostBridge::retired_done_answered`]).
+    /// in its own record instead ([`HostBridge::retired_done_answered`]).
     fn mail_done_answered(&mut self, kind: MailboxKind, mailbox_id: &str, position: u64) {
-        if self.retired_done_answered(kind, mailbox_id, position) {
-            return;
-        }
         if let Some((store, identity)) = self.mail_store_of(kind)
             && let Err(error) =
                 mailbox_store::done_answered_in(store, kind, &identity, mailbox_id, position)
@@ -736,6 +740,14 @@ impl HostBridge {
     /// store past its bound done with, and each running mailbox's handed to
     /// its client (none while no store is loaded for this identity).
     fn retired_dones_pass(&mut self) {
+        // Only a host running the native mailbox (review I2): its links
+        // announce `host.native_mail`, where Astation's Station echoes a
+        // refusal. One without it sends none: those objects expire on the
+        // Station.
+        if !self.mailbox_runs(MailboxKind::Native) {
+            self.retired_hand_over(false);
+            return;
+        }
         let running: Vec<MailboxKind> = KINDS
             .into_iter()
             .filter(|&kind| self.mailbox_runs(kind))
@@ -750,6 +762,9 @@ impl HostBridge {
         };
         let key = (identity.host.clone(), identity.genesis);
         let wall = host_now().wall_ms;
+        // The delegated clock's `D` (review M3): a wall clock set back
+        // doesn't stretch the bound past `D`'s.
+        let now_d = self.start_view().now_d_ms;
         if self.work.retired.for_identity.as_ref() != Some(&key)
             && self
                 .work
@@ -758,9 +773,9 @@ impl HostBridge {
                 .is_none_or(|at| at.elapsed() >= RETIRED_RETRY_EVERY)
         {
             let mut logged = std::mem::take(&mut self.work.retired.logged);
-            let read = self
-                .mail_store_of(kind)
-                .map(|(store, identity)| retired_dones::scan(store, &identity, wall, &mut logged));
+            let read = self.mail_store_of(kind).map(|(store, identity)| {
+                retired_dones::scan(store, &identity, wall, now_d, &mut logged)
+            });
             self.work.retired.logged = logged;
             match read {
                 Some(Ok(stores)) => {
@@ -787,7 +802,7 @@ impl HostBridge {
             .retired
             .stores
             .iter()
-            .filter(|s| s.until_ms <= wall)
+            .filter(|s| s.expired(wall, now_d))
             .map(|s| s.file.clone())
             .collect();
         if !expired.is_empty() {
@@ -839,16 +854,12 @@ impl HostBridge {
         }
     }
 
-    /// Whether the answered done `(mailbox_id, position)` of mailbox `kind`
-    /// is a retired store's: then recorded answered in the current store
-    /// (a write that fails leaves it unrecorded: a restart sends it again,
-    /// answered the same), and the store done with once it owes none.
-    fn retired_done_answered(
-        &mut self,
-        kind: MailboxKind,
-        mailbox_id: &str,
-        position: u64,
-    ) -> bool {
+    /// The answered retired store's done `(mailbox_id, position)` of
+    /// mailbox `kind` (the live call's own mark, review M4): recorded
+    /// answered in the current store (a write that fails leaves it
+    /// unrecorded: a restart sends it again, answered the same), and the
+    /// store done with once it owes none.
+    fn retired_done_answered(&mut self, kind: MailboxKind, mailbox_id: &str, position: u64) {
         let is = |d: &retired_dones::RetiredDone| {
             d.kind == kind && d.mailbox_id == mailbox_id && d.position == position
         };
@@ -859,7 +870,7 @@ impl HostBridge {
             .iter()
             .position(|s| s.owed.iter().any(is))
         else {
-            return false;
+            return;
         };
         let file = self.work.retired.stores[i].file.clone();
         self.work.retired.stores[i].owed.retain(|d| !is(d));
@@ -885,7 +896,6 @@ impl HostBridge {
             }
         }
         self.retired_hand_over(true);
-        true
     }
 
     /// The pass's tick, after its messages: each running mailbox's waiting
@@ -1045,9 +1055,17 @@ impl HostBridge {
             .into_iter()
             .filter(|&kind| self.mailbox_runs(kind))
             .collect();
+        let echoed = self.mailbox_runs(MailboxKind::Native);
         let Some(station) = self.station.as_mut() else {
             return Vec::new();
         };
+        // The link announced `host.native_mail` and the Station took it (its
+        // `heads` carry the native mailbox): refusals are echoed on it, and
+        // only there does a retired store's done go (review I2).
+        let echoed = echoed && station.native.announced().is_some();
+        for &kind in &running {
+            station.client_mut(kind).set_refusals_echoed(echoed);
+        }
         // The link's dones split only while every running mailbox owes some.
         let share = if running.len() > 1
             && running

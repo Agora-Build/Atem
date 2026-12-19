@@ -182,7 +182,10 @@ pub enum Inbound {
 ///   `host.native_mail`): with both live (or neither), a refusal meant for
 ///   one holds the other too, a done refusal its dones for the link
 ///   generation (**Atem's reading**, agreed with Astation, #120
-///   7808168877).
+///   7808168877). On a link whose refusals are echoed (it announced
+///   `host.native_mail`), a `mailbox_done_refused` with no echo while a
+///   retired store's done is live goes to the client(s) with one, and
+///   holds only those (review I2: never the current mailbox's dones).
 /// - A put's answer: host senders' puts client's (only they put).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailTo {
@@ -1008,7 +1011,16 @@ impl Station {
         match message {
             Ok(MailboxToHost::SyncRefused { mailbox_id, .. }) => echoed(mailbox_id)
                 .unwrap_or_else(|| refused(self.native.live_sync(), self.mailbox.live_sync())),
+            // On a link whose refusals are echoed, one with no echo while a
+            // retired store's done is live is about those (review I2).
             Ok(MailboxToHost::DoneRefused { mailbox_id, .. }) => echoed(mailbox_id)
+                .or_else(|| {
+                    let (native, host) = (
+                        self.native.retired_dones_live(),
+                        self.mailbox.retired_dones_live(),
+                    );
+                    (native || host).then(|| refused(native, host))
+                })
                 .unwrap_or_else(|| refused(self.native.live_dones(), self.mailbox.live_dones())),
             Ok(MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_)) => MailTo::Host,
             Ok(MailboxToHost::SyncResult(page)) => {

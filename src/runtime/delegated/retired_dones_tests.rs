@@ -102,13 +102,14 @@ fn a_retired_stores_owed_dones_are_read_from_its_cursors_mailboxes() {
     let now = identity("acct", 2, 9);
     let store = current(dir.path(), &now);
     let mut logged = BTreeSet::new();
-    let found = scan(&store, &now, AT + 1_000, &mut logged).unwrap();
+    let found = scan(&store, &now, AT + 1_000, None, &mut logged).unwrap();
     let file = path.file_name().unwrap().to_str().unwrap().to_string();
     assert_eq!(
         found,
         [RetiredStore {
             file: file.clone(),
             until_ms: AT + RETIRED_DONES_FOR_MS,
+            until_d: None,
             owed: vec![
                 done(MailboxKind::Host, MAILBOX, 3),
                 done(MailboxKind::Host, MAILBOX, 5),
@@ -136,18 +137,18 @@ fn answered_dones_are_recorded_and_an_answered_store_is_done_with() {
     prepare(&store).unwrap();
     answered(&store, &file, MAILBOX, 3).unwrap();
     answered(&store, &file, MAILBOX, 3).unwrap();
-    let found = scan(&store, &now, AT + 1_000, &mut logged).unwrap();
+    let found = scan(&store, &now, AT + 1_000, None, &mut logged).unwrap();
     assert_eq!(found[0].owed, [done(MailboxKind::Native, NATIVE, 2)]);
     answered(&store, &file, NATIVE, 2).unwrap();
     assert!(
-        scan(&store, &now, AT + 1_000, &mut logged)
+        scan(&store, &now, AT + 1_000, None, &mut logged)
             .unwrap()
             .is_empty()
     );
     assert_eq!(why_of(&store, &file).as_deref(), Some(why::ANSWERED));
     std::fs::write(&path, b"not a database").unwrap();
     assert!(
-        scan(&store, &now, AT + 1_000, &mut logged)
+        scan(&store, &now, AT + 1_000, None, &mut logged)
             .unwrap()
             .is_empty()
     );
@@ -194,7 +195,7 @@ fn only_this_hosts_earlier_generation_in_its_account_and_genesis() {
     let store = current(dir.path(), &now);
     let mut logged = BTreeSet::new();
     assert!(
-        scan(&store, &now, AT + 1_000, &mut logged)
+        scan(&store, &now, AT + 1_000, None, &mut logged)
             .unwrap()
             .is_empty()
     );
@@ -213,8 +214,17 @@ fn a_store_past_its_bound_is_done_with() {
     let store = current(dir.path(), &now);
     let mut logged = BTreeSet::new();
     let until = AT + RETIRED_DONES_FOR_MS;
-    assert_eq!(scan(&store, &now, until - 1, &mut logged).unwrap().len(), 1);
-    assert!(scan(&store, &now, until, &mut logged).unwrap().is_empty());
+    assert_eq!(
+        scan(&store, &now, until - 1, None, &mut logged)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        scan(&store, &now, until, None, &mut logged)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(why_of(&store, &file).as_deref(), Some(why::EXPIRED));
     const { assert!(RETIRED_DONES_FOR_MS > 24 * 60 * 60 * 1000) };
 }
@@ -239,16 +249,102 @@ fn an_unreadable_retired_store_is_skipped() {
     }
     let mut logged = BTreeSet::new();
     assert!(
-        scan(&store, &now, AT + 1_000, &mut logged)
+        scan(&store, &now, AT + 1_000, None, &mut logged)
             .unwrap()
             .is_empty()
     );
     assert_eq!(logged, BTreeSet::from([bad.clone()]));
     assert_eq!(why_of(&store, &bad), None, "read again next time");
     assert!(
-        scan(&store, &now, AT + 1_000, &mut logged)
+        scan(&store, &now, AT + 1_000, None, &mut logged)
             .unwrap()
             .is_empty()
     );
     assert_eq!(logged.len(), 1);
+}
+
+/// Review M3: the bound runs on the delegated clock's `D` as well, from
+/// the store's first read (recorded in the current store): a wall clock
+/// set back, which never reaches the file's own bound, can't stretch it
+/// past `D`'s.
+#[test]
+fn the_bound_runs_on_d_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = retired(dir.path(), &identity("acct", 1, 9), &[3], &[]);
+    let file = path.file_name().unwrap().to_str().unwrap().to_string();
+    let now = identity("acct", 2, 9);
+    let store = current(dir.path(), &now);
+    let mut logged = BTreeSet::new();
+    // The wall clock set back ten days: its own bound far off.
+    let wall = AT - 10 * 24 * 60 * 60 * 1000;
+    let d0 = 5_000_000;
+    let found = scan(&store, &now, wall, Some(d0), &mut logged).unwrap();
+    assert_eq!(found[0].until_d, Some(d0 + RETIRED_DONES_FOR_MS));
+    assert!(!found[0].expired(wall, Some(d0 + RETIRED_DONES_FOR_MS - 1)));
+    assert!(found[0].expired(wall, Some(d0 + RETIRED_DONES_FOR_MS)));
+    // The first read stays the one recorded: a later read keeps it.
+    let found = scan(&store, &now, wall, Some(d0 + 1_000), &mut logged).unwrap();
+    assert_eq!(found[0].until_d, Some(d0 + RETIRED_DONES_FOR_MS));
+    assert!(
+        scan(
+            &store,
+            &now,
+            wall,
+            Some(d0 + RETIRED_DONES_FOR_MS),
+            &mut logged
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(why_of(&store, &file).as_deref(), Some(why::EXPIRED));
+}
+
+/// Review M5: a file retired with a hot journal can't be rolled back
+/// read-only, and `immutable=1` would read the uncommitted transaction's
+/// pages: it is skipped with its one line, not done with. Each mailbox's
+/// tables are read on their own: one that can't be read (here its dones'
+/// table gone) skips only its own dones, with a line of its own, and the
+/// store isn't done with for owing none.
+#[test]
+fn a_hot_journal_skips_the_file_and_a_bad_table_skips_only_its_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = identity("acct", 2, 9);
+    let store = current(dir.path(), &now);
+    let hot = tempfile::tempdir().unwrap();
+    crate::runtime::host_work::hot_journal_store(hot.path());
+    let name = format!("host-work.sqlite.retired-{AT}");
+    std::fs::copy(hot.path().join("host-work.sqlite"), dir.path().join(&name)).unwrap();
+    std::fs::copy(
+        hot.path().join("host-work.sqlite-journal"),
+        dir.path().join(format!("{name}-journal")),
+    )
+    .unwrap();
+    let mut logged = BTreeSet::new();
+    assert!(
+        scan(&store, &now, AT + 1_000, None, &mut logged)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(logged, BTreeSet::from([name.clone()]));
+    assert_eq!(why_of(&store, &name), None);
+    // One mailbox's tables unreadable: the other's dones read.
+    let other = tempfile::tempdir().unwrap();
+    let path = retired(other.path(), &identity("acct", 1, 9), &[3], &[2]);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE native_mailbox_dones").unwrap();
+    drop(db);
+    let file = path.file_name().unwrap().to_str().unwrap().to_string();
+    let store = current(other.path(), &now);
+    let mut logged = BTreeSet::new();
+    let found = scan(&store, &now, AT + 1_000, None, &mut logged).unwrap();
+    assert_eq!(found[0].owed, [done(MailboxKind::Host, MAILBOX, 3)]);
+    assert_eq!(logged, BTreeSet::from([format!("{file} Native")]));
+    // Its own dones answered: not done with, the other's unknown.
+    answered(&store, &file, MAILBOX, 3).unwrap();
+    assert!(
+        scan(&store, &now, AT + 1_000, None, &mut logged)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(why_of(&store, &file), None);
 }

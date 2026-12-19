@@ -3751,10 +3751,14 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
     the native mailbox's `cancel` is decided then (offline-tasks.md §3.3):
     taken the same way, from a channel whose welcome listed
     `host.delegated`, while the runtime can serve stops, its checks
-    unchanged (only the paused `busy` goes for it). A queued or blocked
-    task is `cancelled`, an attempt waiting `accepted` withdrawn; a
-    channel welcomed during the pause still gets `busy`. `work_complete`
-    stays `busy` while paused.
+    unchanged (only the paused `busy` goes for it), **only for a delegated
+    task** (the ruling on review I1): a queued or blocked one is
+    `cancelled`, an attempt waiting `accepted` withdrawn. A v1 task's
+    (an uncovered service's, a browser grant's) keeps the paused `busy`:
+    its rule reads its route, which a `runtime.toml` that doesn't load
+    can't give, and a `forbidden` from that would fence it (a file that
+    doesn't load pauses, never fences). A channel welcomed during the
+    pause still gets `busy`. `work_complete` stays `busy` while paused.
   - **What else.** Every other host-work request stays `busy`. The
     session op `control_records` (host senders' later interrupts) is taken
     the same way, from a channel whose welcome listed `host.senders`
@@ -6233,20 +6237,33 @@ host" below):
   never its objects), only for a mailbox bound to this host
   (`atem_device_id`) at an earlier trust generation in the same account
   and under the same device-list genesis (the recovery generation as Atem
-  knows it), never across an account change; each mailbox's sent by its
-  client as its own dones are (fresh ids, 35 s retirement, at most 8 live
-  in all, within the link's rule 8 budget), once that link generation's
-  `heads` announced the mailbox and while the store's own owes none and has
-  none live, naming the earlier generation's `mailbox_id`; a
-  `mailbox_done_refused` echoing it holds them alone for the link
-  generation. Each answer is recorded in the current store
-  (`retired_dones_answered`), and a retired store is done with
-  (`retired_stores_done`) once every owed done is answered or 25 hours
-  and a minute after its retirement (an object lives at most 24 hours
-  past its `created_at`, at most 60 s past its put, its put before the
-  retirement, with an hour's margin for the Station's clock): a restart
-  sends only what is still owed and never reads a finished store again. A
-  retired file that can't be read is skipped with one runtime.log line;
+  knows it), never across an account change; sent only by a host running
+  the native mailbox and only on a link that announced `host.native_mail`
+  and whose `heads` carry the native mailbox, the one kind of link where
+  Astation's Station echoes a refusal's `mailbox_id` (the ruling on
+  review I2: a host senders'-alone host sends none, those objects expire
+  on the Station); each mailbox's sent by its client as its own dones are
+  (fresh ids, 35 s retirement, at most 8 live in all, within the link's
+  rule 8 budget, counted toward it only while they can go), once that
+  link generation's `heads` announced the mailbox and while the store's
+  own owes none and has none live, naming the earlier generation's
+  `mailbox_id`; three times freely, then at most every 10 minutes; a
+  `mailbox_done_refused` echoing it, or one with no echo while one of
+  them is live, holds them alone for the link generation, never the
+  current mailbox's dones. Each answer, known by the live call's own mark,
+  is recorded in the current store (`retired_dones_answered`), and a
+  retired store is done with (`retired_stores_done`) once every owed done
+  is answered or 25 hours and a minute after its retirement (an object
+  lives at most 24 hours past its `created_at`, at most 60 s past its put,
+  its put before the retirement, with an hour's margin for the Station's
+  clock), on the wall clock and on the delegated clock's `D` from its
+  first read, whichever ends first (a wall clock set back can't stretch
+  it): a restart sends only what is still owed and never reads a
+  finished store again. A retired file that can't be read is skipped with
+  one runtime.log line (one retired with a hot journal is: read-only
+  can't roll it back, and `immutable=1` would read the uncommitted
+  pages); one mailbox's tables that can't be read skip only that
+  mailbox's dones;
 - **Atem's reading, agreed with Astation (2026-11-17, #120 comment
   6938206284):** a reset's durable mark is the cursor itself, the announced mailbox at position 0, written before
   anything is asked for it, with the dones owed to the old mailbox dropped
@@ -8035,8 +8052,8 @@ theirs:
   hosting is paused`) waits in the inbox, holding only its sender's
   starts, and is admitted once hosting resumes
   (`HostBridge::admit_native_stops`); a channel's `work_cancel` is served
-  then too (§11.2, "While hosting is paused"). Host senders' mailbox
-  stops still wait while paused. Each inbox
+  then too, a delegated task's (§11.2, "While hosting is paused"). Host
+  senders' mailbox stops still wait while paused. Each inbox
   row is decided in its own `BEGIN IMMEDIATE` transaction with its
   removal, at most 128 a pass, so no crash comes between a row's admission
   and its removal. A row that can't be decided (a fault, not a verdict)

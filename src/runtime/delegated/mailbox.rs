@@ -58,13 +58,18 @@
 //!   [`MailboxClient::set_retired_owed`]): the dones a store moved aside at
 //!   a new host identity still owed, naming this host's mailbox at an
 //!   earlier trust generation, go as the store's own do (fresh ids, 35 s
-//!   retirement, at most [`MAX_LIVE_DONES`] live in all), once this link
+//!   retirement, at most [`MAX_LIVE_DONES`] live in all), only on a link
+//!   whose refusals are echoed (it announced `host.native_mail`:
+//!   [`MailboxClient::set_refusals_echoed`]; review I2), once this link
 //!   generation's `heads` announced this mailbox and while the store's own
-//!   owes none and has none live (so a refusal of one never holds the
-//!   current mailbox's dones), never naming the mailbox announced as
-//!   current. A `mailbox_done_refused` echoing their mailbox holds them
-//!   alone for the link generation; one without the echo holds every done,
-//!   as any refusal.
+//!   owes none and has none live, never naming the mailbox announced as
+//!   current; each [`RETIRED_TRIES`] times freely, then at most every
+//!   [`RETIRED_BACKOFF_MS`] (review M3). They count toward the link's
+//!   budget only while they can go (review M1). A `mailbox_done_refused`
+//!   echoing their mailbox, or one with no echo while one of them is live,
+//!   holds them alone for the link generation, never the current
+//!   mailbox's dones. An answer says whose by the live call's own mark
+//!   (review M4).
 //! - **A rewind** (ruling R31): an object the store left on the Station for
 //!   want of room is read again once room frees: the store's cursor is
 //!   rewound to just before it, the live call retired and the re-read asked
@@ -243,6 +248,14 @@ pub const MAX_OWED_DONES: u64 = 256;
 /// The most dones live per link generation (rule 8).
 pub const MAX_LIVE_DONES: usize = 8;
 
+/// A retired store's done is sent this many times freely (each 35 s
+/// unanswered, or on a new link generation) ...
+pub const RETIRED_TRIES: u32 = 3;
+
+/// ... then at most once every 10 minutes (review M3: a Station that never
+/// answers them isn't asked every 35 s for the whole bound).
+pub const RETIRED_BACKOFF_MS: u64 = 10 * 60 * 1000;
+
 /// The host's side of its own mailbox on its Station link (the module
 /// docs give the rules).
 #[derive(Debug, Default)]
@@ -287,8 +300,20 @@ pub struct MailboxClient {
     /// answered.
     retired_owed: Vec<(String, u64)>,
     /// A refusal echoing a retired store's mailbox on this link
-    /// generation: none of those dones goes again on it.
+    /// generation, or one with no echo while a retired done was live:
+    /// none of those dones goes again on it.
     retired_refused: bool,
+    /// The link announced `host.native_mail` and the Station took it (its
+    /// `heads` carry the native mailbox on this link generation): the one
+    /// kind of link where Astation's Station echoes a refusal's
+    /// `mailbox_id` (#120 7808168877). Set by the bridge
+    /// ([`MailboxClient::set_refusals_echoed`]); a retired store's dones go
+    /// only there (review I2).
+    refusals_echoed: bool,
+    /// Each retired store's done's sends in this run: how many, and when
+    /// the last went (the monotonic clock): after [`RETIRED_TRIES`] sends,
+    /// at most one every [`RETIRED_BACKOFF_MS`] (review M3).
+    retired_sends: std::collections::HashMap<(String, u64), (u32, u64)>,
     resync: Option<Resync>,
     epoch: u64,
     refused_at: Option<u64>,
@@ -405,7 +430,41 @@ impl MailboxClient {
     pub fn owes_dones(&self) -> bool {
         !self.dones.is_empty()
             || self.observed.as_ref().is_some_and(|o| o.owed_count > 0)
-            || !self.retired_owed.is_empty()
+            || (self.retired_may_go() && self.retired_due().next().is_some())
+    }
+
+    /// Whether this link generation may carry a retired store's dones: an
+    /// echoing link (`refusals_echoed`), its mailbox announced, no refusal
+    /// holding them or every done, no identity change, suspension or reset
+    /// (review M1: only then do they count toward the link's budget).
+    fn retired_may_go(&self) -> bool {
+        self.refusals_echoed
+            && !self.retired_refused
+            && self.link_gen.is_some()
+            && !self.moved
+            && !self.suspended
+            && !self.dones_refused
+            && !self.reset
+            && self.announced.is_some()
+    }
+
+    /// The retired store's dones that may go now by the resend backoff
+    /// (review M3): sent fewer than [`RETIRED_TRIES`] times, or the last
+    /// [`RETIRED_BACKOFF_MS`] ago or more.
+    fn retired_due(&self) -> impl Iterator<Item = &(String, u64)> {
+        self.retired_owed.iter().filter(|key| {
+            self.retired_sends.get(*key).is_none_or(|(tries, last)| {
+                *tries < RETIRED_TRIES || self.now >= last.saturating_add(RETIRED_BACKOFF_MS)
+            })
+        })
+    }
+
+    /// Whether the link announced `host.native_mail` and the Station took
+    /// it (its `heads` carry the native mailbox), the bridge's reading each
+    /// pass: refusals are echoed there, and only there do a retired
+    /// store's dones go (review I2).
+    pub fn set_refusals_echoed(&mut self, echoed: bool) {
+        self.refusals_echoed = echoed;
     }
 
     /// A retired store's owed dones of this mailbox (`(mailbox_id,
@@ -415,6 +474,7 @@ impl MailboxClient {
     /// announced this mailbox and while the store's own owes none and has
     /// none live, never naming the mailbox announced as current.
     pub fn set_retired_owed(&mut self, owed: Vec<(String, u64)>) {
+        self.retired_sends.retain(|key, _| owed.contains(key));
         self.retired_owed = owed;
     }
 
@@ -422,6 +482,13 @@ impl MailboxClient {
     /// `mailbox_done_refused` on the link may answer it.
     pub fn live_dones(&self) -> bool {
         !self.dones.is_empty()
+    }
+
+    /// Whether a retired store's done of this client is live on a link
+    /// whose refusals are echoed: a `mailbox_done_refused` with no echo
+    /// there is about it (review I2).
+    pub fn retired_dones_live(&self) -> bool {
+        self.refusals_echoed && self.dones.iter().any(|d| d.retired_store)
     }
 
     /// Whether `mailbox_id` is this client's mailbox: the one announced on
@@ -468,6 +535,7 @@ impl MailboxClient {
         self.refused_at = None;
         self.dones_refused = false;
         self.retired_refused = false;
+        self.refusals_echoed = false;
         self.dones_held_by_suspension = false;
         self.suspension_hold = false;
         if now.map(|(_, socket)| socket) != self.socket {
@@ -722,15 +790,21 @@ impl MailboxClient {
     /// retired; the position it frees (`(mailbox_id, position)`), for the
     /// bridge to remove from the dones owed. Anything else changes nothing
     /// (an unsolicited one counted, no Station fault).
-    pub fn on_done_result(&mut self, result: MailboxDoneResult) -> Option<(String, u64)> {
+    pub fn on_done_result(&mut self, result: MailboxDoneResult) -> Option<(String, u64, bool)> {
         let live = self
             .dones
             .iter()
             .find(|d| d.call.request_id == result.request_id);
         match live {
             Some(done) if result.answers(&done.call).is_ok() => {
-                let freed = (done.call.mailbox_id.clone(), done.call.position);
+                // Whose it was by the live call itself (review M4).
+                let freed = (
+                    done.call.mailbox_id.clone(),
+                    done.call.position,
+                    done.retired_store,
+                );
                 self.retire_done(&result.request_id);
+                self.retired_sends.remove(&(freed.0.clone(), freed.1));
                 self.dones_answered += 1;
                 Some(freed)
             }
@@ -749,10 +823,14 @@ impl MailboxClient {
     /// alone: they are retired and held for the link generation, the
     /// current mailbox's going on.
     pub fn on_done_refused(&mut self, mailbox_id: Option<&str>) {
-        if let Some(id) = mailbox_id
-            && self.retired_store_mailbox(id)
-            && !self.current(id)
-        {
+        // Echoing a retired store's mailbox; or, on an echoing link, with no
+        // echo while a retired done is live (review I2: so the current
+        // mailbox's dones are never held for a retired one's).
+        let retired = match mailbox_id {
+            Some(id) => self.retired_store_mailbox(id) && !self.current(id),
+            None => self.retired_dones_live(),
+        };
+        if retired {
             self.refusals += 1;
             self.alert(Alert::DoneRefused, REFUSED_RETIRED_DONE.into());
             self.retired_refused = true;
@@ -872,33 +950,40 @@ impl MailboxClient {
             }
         }
         // A retired store's owed dones (Astation's answer (b), #120
-        // 7808168877), once the store's own owes none and has none live, so
-        // a refusal of one (a Station that refuses it without the echo)
-        // never holds the current mailbox's; never to the current mailbox.
+        // 7808168877), only on an echoing link (review I2), once the
+        // store's own owes none and has none live, within the resend
+        // backoff (review M3); never to the current mailbox.
         let own_clear = observed.owed_count == 0 && self.dones.iter().all(|d| d.retired_store);
-        if own_clear && !self.retired_refused {
-            for (mailbox_id, position) in &self.retired_owed {
+        if own_clear && self.retired_may_go() {
+            let announced_id = announced.mailbox_id.clone();
+            let due: Vec<(String, u64)> = self.retired_due().cloned().collect();
+            for (mailbox_id, position) in due {
                 if self.dones.len() >= max {
                     break;
                 }
-                if *mailbox_id == announced.mailbox_id
+                if mailbox_id == announced_id
                     || self
                         .dones
                         .iter()
-                        .any(|d| d.call.mailbox_id == *mailbox_id && d.call.position == *position)
+                        .any(|d| d.call.mailbox_id == mailbox_id && d.call.position == position)
                 {
                     continue;
                 }
                 let call = MailboxDone {
                     request_id: fresh_request_id(),
                     mailbox_id: mailbox_id.clone(),
-                    position: *position,
+                    position,
                 };
                 self.dones.push(DoneAsk {
                     call: call.clone(),
                     sent_at: self.now,
                     retired_store: true,
                 });
+                let sends = self
+                    .retired_sends
+                    .entry((mailbox_id, position))
+                    .or_default();
+                *sends = (sends.0 + 1, self.now);
                 self.dones_sent += 1;
                 out.dones.push(call);
             }
@@ -1085,6 +1170,7 @@ impl MailboxClient {
             "dones_refused": self.dones_refused,
             "retired_owed": self.retired_owed.iter().map(|(id, at)| json!({"mailbox_id": id, "position": at})).collect::<Vec<_>>(),
             "retired_refused": self.retired_refused,
+            "refusals_echoed": self.refusals_echoed,
             "unsolicited": self.unsolicited,
             "identity_moved": self.moved,
             "suspended": self.suspended,

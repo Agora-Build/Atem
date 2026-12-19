@@ -262,7 +262,8 @@ fn take_early_stops(
 /// of 2026-12-18; the module docs): a stop that starts nothing, a `cancel`
 /// or a plain `interrupt`. A task, a `closed` row, a `complete`, a
 /// stop-and-undo (`interrupt` with `rollback`) and a row whose plaintext no
-/// longer reads wait for hosting to resume.
+/// longer reads wait for hosting to resume; so does a held stop (one
+/// waiting for room among its sender's early stops: review M2).
 fn served_while_paused(row: &NativeRow) -> bool {
     matches!(
         row.object,
@@ -317,16 +318,22 @@ impl HostBridge {
         let mut decided = false;
         let mut failed = Vec::new();
         // Held rows only when something they wait on may have changed, or
-        // at their own slower cadence (M4).
+        // at their own slower cadence (M4). While paused held rows wait
+        // too, and the trigger and cadence are left for hosting's resumption
+        // (review M2).
         let now = self.clock.now();
-        let held_due = std::mem::take(&mut self.work.native_held_due)
-            || self
-                .work
-                .native_held_at
-                .is_none_or(|at| now.saturating_sub(at) >= HELD_EVERY_MS);
+        let held_due = !paused
+            && (std::mem::take(&mut self.work.native_held_due)
+                || self
+                    .work
+                    .native_held_at
+                    .is_none_or(|at| now.saturating_sub(at) >= HELD_EVERY_MS));
         if held_due {
             self.work.native_held_at = Some(now);
         }
+        // The rows this pass leaves alone keep their failure counts (review
+        // M2): a pause never restarts a failing row's settle bound.
+        let mut skipped = std::collections::HashSet::new();
         for row in rows {
             // A receipt-database fault meanwhile pauses hosting until the
             // restart: the rest wait.
@@ -334,6 +341,7 @@ impl HostBridge {
                 break;
             }
             if (row.held && !held_due) || (paused && !served_while_paused(&row)) {
+                skipped.insert(row.n);
                 continue;
             }
             // A row that can't be decided now stays, holding its sender's
@@ -362,6 +370,9 @@ impl HostBridge {
         // is settled, so it never holds its sender's starts for good; a
         // count goes once its row no longer fails.
         let mut counts = std::mem::take(&mut self.work.native_admit_failures);
+        self.work
+            .native_admit_failures
+            .extend(counts.extract_if(|n, _| skipped.contains(n)));
         for (row, error) in failed {
             let (tries, first) = counts.remove(&row.n).unwrap_or((0, now));
             let tries = tries + 1;

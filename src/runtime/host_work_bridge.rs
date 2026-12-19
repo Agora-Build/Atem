@@ -2064,6 +2064,16 @@ impl HostBridge {
         self.work.clock.as_ref()?.status_line()
     }
 
+    /// Whether the store holds `task_id` as a delegated task (a read that
+    /// fails: no).
+    fn delegated_task(&self, task_id: &str) -> bool {
+        self.work
+            .store
+            .as_ref()
+            .and_then(|store| store.work(task_id).ok().flatten())
+            .is_some_and(|r| r.delegated.is_some())
+    }
+
     pub(super) fn work_pass(&mut self, cx: &mut Cx) {
         self.clock_pass();
         // The workspaces' facts read off the pass since the last one, and
@@ -2094,17 +2104,22 @@ impl HostBridge {
         // engine still takes `work_interrupt`, and `work_cancel` (a stop
         // that starts nothing: the ruling of 2026-12-18, Atem's reading for
         // Astation's agreement), when they can be served; `work_complete`
-        // and the rest stay `busy`.
+        // and the rest stay `busy`. A `work_cancel` only of a delegated
+        // task (review I1): a v1 task's reads its route, which a
+        // `runtime.toml` that doesn't load can't give, so it keeps the
+        // paused `busy`, a retry, never a `forbidden` that would fence it.
         let stops = self.stops_while_paused(&identity);
         self.r9.enable_host_work_stops(stops);
         // An unverified host has no identity to keep records under yet.
         if !self.hosting_enabled() || identity.account_id == UNPAIRED {
             for request in self.r9.take_host_work() {
-                let reply = if stops
-                    && matches!(
-                        request.request,
-                        hw::Request::WorkInterrupt { .. } | hw::Request::Cancel { .. }
-                    ) {
+                let served = stops
+                    && match &request.request {
+                        hw::Request::WorkInterrupt { .. } => true,
+                        hw::Request::Cancel { task_id, .. } => self.delegated_task(task_id),
+                        _ => false,
+                    };
+                let reply = if served {
                     self.work_request(&request.attachment, &request.request, cx)
                 } else {
                     Err("busy".into())

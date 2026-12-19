@@ -814,7 +814,8 @@ impl R9Host {
     /// welcomed before the pause; Task 27 review I1). So is `work_cancel`,
     /// a stop that starts nothing (the coordinator's ruling of 2026-12-18,
     /// Atem's reading for Astation's agreement; as the native mailbox's
-    /// `cancel` is served then), its checks unchanged. `control_records` of
+    /// `cancel` is served then), its checks unchanged; the runtime serves
+    /// it only for a delegated task, a v1 task's `busy`. `control_records` of
     /// `host.senders` is a stop too (host senders' later interrupts): taken
     /// the same way, from a channel whose welcome listed `host.senders`.
     /// Nothing else is taken, and no welcome lists more for it.

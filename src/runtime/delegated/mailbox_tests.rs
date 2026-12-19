@@ -392,7 +392,7 @@ fn dones_go_after_their_commit_and_again_until_answered() {
     assert_eq!(c.on_done_result(never), None);
     assert_eq!(
         c.on_done_result(answer(&live[0])),
-        Some((MAILBOX.to_string(), 1))
+        Some((MAILBOX.to_string(), 1, false))
     );
     assert_eq!(c.on_done_result(answer(&live[0])), None, "retired");
     // The bridge removed it from the store.
@@ -423,24 +423,25 @@ fn dones_go_after_their_commit_and_again_until_answered() {
 /// Astation's answer (b) to the owed dones at a re-verify (#120
 /// 7808168877): a retired store's owed dones (the bridge's,
 /// `set_retired_owed`) go on the new link as the store's own do, naming
-/// their earlier generation's mailbox, in the same budget: only once this
-/// link generation's `heads` announced this mailbox, and only while the
-/// current mailbox owes no done and has none live (a refusal of one never
-/// holds the current mailbox's dones); at most 8 live in all; one answered
-/// is freed for the bridge; one unanswered for 35 s goes again with a
-/// fresh id. A refusal echoing their mailbox holds them alone for the link
-/// generation, the current mailbox's dones going on; one without the echo
-/// holds every done, as any refusal; the next link generation sends them
-/// again. Their mailbox is the client's to route by.
+/// their earlier generation's mailbox, in the same budget: only on a link
+/// whose refusals are echoed (it announced `host.native_mail`; review I2),
+/// only once this link generation's `heads` announced this mailbox, and
+/// only while the current mailbox owes no done and has none live; at most
+/// 8 live in all; one answered is freed for the bridge with its mark
+/// (review M4); one unanswered for 35 s goes again with a fresh id. A
+/// refusal echoing their mailbox holds them alone for the link
+/// generation, the current mailbox's dones going on; the next link
+/// generation sends them again. Their mailbox is the client's to route by.
 #[test]
 fn a_retired_stores_owed_dones_go_in_the_same_budget() {
     const OLD: &str = "6a1e9c3d-2b4f-4a8e-9d7c-5b3a1f2e4d6c";
     let retired =
         |from: u64| -> Vec<(String, u64)> { (from..=9).map(|p| (OLD.to_string(), p)).collect() };
     let mut c = client(10 * SEC, Some((MAILBOX, 12)));
+    c.set_refusals_echoed(true);
     owing(&mut c, (MAILBOX, 12), [1, 2]);
     c.set_retired_owed(retired(1));
-    assert!(c.owes_dones() && c.names(OLD));
+    assert!(c.names(OLD));
     assert!(c.take_outgoing().dones.is_empty(), "no heads yet");
     c.on_heads(head(MAILBOX, 12));
     let live = c.take_outgoing().dones;
@@ -448,7 +449,10 @@ fn a_retired_stores_owed_dones_go_in_the_same_budget() {
     assert!(live.iter().all(|d| d.mailbox_id == MAILBOX));
     assert!(c.take_outgoing().dones.is_empty(), "while its own are live");
     for done in &live {
-        assert!(c.on_done_result(answer(done)).is_some());
+        assert_eq!(
+            c.on_done_result(answer(done)),
+            Some((MAILBOX.to_string(), done.position, false))
+        );
     }
     owing(&mut c, (MAILBOX, 12), []);
     let old = c.take_outgoing().dones;
@@ -456,7 +460,8 @@ fn a_retired_stores_owed_dones_go_in_the_same_budget() {
     assert!(old.iter().all(|d| d.mailbox_id == OLD));
     assert_eq!(
         c.on_done_result(answer(&old[0])),
-        Some((OLD.to_string(), 1))
+        Some((OLD.to_string(), 1, true)),
+        "a retired store's, by the live call's mark"
     );
     c.set_retired_owed(retired(2));
     assert_eq!(positions(&c.take_outgoing().dones), [9]);
@@ -481,22 +486,99 @@ fn a_retired_stores_owed_dones_go_in_the_same_budget() {
         c.take_outgoing().dones.is_empty(),
         "held for the link generation"
     );
-    // The next link generation: again; a refusal without the echo holds
-    // every done.
+    // The next link generation (its echo read again): again.
     c.on_link(Some(&link(2, 1)));
+    c.set_refusals_echoed(true);
     c.on_heads(head(MAILBOX, 12));
     assert_eq!(
         positions(&c.take_outgoing().dones),
         (2..=9).collect::<Vec<_>>()
     );
-    c.on_done_refused(None);
-    owing(&mut c, (MAILBOX, 12), [12]);
-    assert!(c.take_outgoing().dones.is_empty(), "every done held");
     // Never to the mailbox the link announces as current.
     let mut c = client(10 * SEC, Some((MAILBOX, 12)));
+    c.set_refusals_echoed(true);
     c.set_retired_owed(vec![(MAILBOX.to_string(), 3)]);
     c.on_heads(head(MAILBOX, 12));
     assert!(c.take_outgoing().dones.is_empty());
+}
+
+/// Review I2: a retired store's dones go only on a link whose refusals are
+/// echoed (it announced `host.native_mail` and the Station took it): on
+/// any other none goes, and they count nothing toward the link's budget
+/// (review M1). On an echoing link, a refusal with no echo while a retired
+/// done is live holds only the retired ones, whatever own dones are live:
+/// the current mailbox's live done stays live (answered, or sent again
+/// after 35 s) and its next ones go.
+#[test]
+fn a_retired_stores_dones_go_only_where_refusals_are_echoed() {
+    const OLD: &str = "6a1e9c3d-2b4f-4a8e-9d7c-5b3a1f2e4d6c";
+    let mut c = client(10 * SEC, Some((MAILBOX, 12)));
+    c.set_retired_owed(vec![(OLD.to_string(), 1), (OLD.to_string(), 2)]);
+    c.on_heads(head(MAILBOX, 12));
+    assert!(!c.owes_dones(), "nothing that can go");
+    assert!(c.take_outgoing().dones.is_empty(), "no echo: none goes");
+    c.set_refusals_echoed(true);
+    assert!(c.owes_dones());
+    let old = c.take_outgoing().dones;
+    assert_eq!(positions(&old), [1, 2]);
+    // Its own done after them: both live.
+    owing(&mut c, (MAILBOX, 12), [7]);
+    let own = c.take_outgoing().dones;
+    assert_eq!(positions(&own), [7]);
+    assert_eq!(c.live_done_count(), 3);
+    // No echo, on an echoing link, a retired done live: only they held.
+    c.on_done_refused(None);
+    assert_eq!(c.live_done_positions(), [7], "its own stays live");
+    assert_eq!(
+        c.on_done_result(answer(&own[0])),
+        Some((MAILBOX.to_string(), 7, false))
+    );
+    owing(&mut c, (MAILBOX, 12), [8]);
+    let next = c.take_outgoing().dones;
+    assert_eq!(positions(&next), [8], "its own go on");
+    assert!(c.on_done_result(answer(&next[0])).is_some());
+    owing(&mut c, (MAILBOX, 12), []);
+    assert!(
+        c.take_outgoing().dones.is_empty(),
+        "the retired held for the link generation"
+    );
+    assert!(!c.owes_dones());
+    // With no retired done live, a refusal with no echo holds every done,
+    // as any refusal.
+    c.on_link(Some(&link(2, 1)));
+    c.set_refusals_echoed(true);
+    c.set_retired_owed(Vec::new());
+    c.on_heads(head(MAILBOX, 12));
+    owing(&mut c, (MAILBOX, 12), [9]);
+    assert_eq!(positions(&c.take_outgoing().dones), [9]);
+    c.on_done_refused(None);
+    owing(&mut c, (MAILBOX, 12), [9, 10]);
+    assert!(c.take_outgoing().dones.is_empty(), "every done held");
+}
+
+/// Review M3: a retired store's done goes freely [`RETIRED_TRIES`] times
+/// (each 35 s unanswered, or on a new link generation), then at most once
+/// every [`RETIRED_BACKOFF_MS`]: a Station that never answers them isn't
+/// asked every 35 s for the whole bound.
+#[test]
+fn a_retired_stores_unanswered_dones_back_off() {
+    const OLD: &str = "6a1e9c3d-2b4f-4a8e-9d7c-5b3a1f2e4d6c";
+    let mut c = client(10 * SEC, Some((MAILBOX, 12)));
+    c.set_refusals_echoed(true);
+    c.set_retired_owed(vec![(OLD.to_string(), 1)]);
+    c.on_heads(head(MAILBOX, 12));
+    let mut now = 10 * SEC;
+    for _ in 0..RETIRED_TRIES {
+        assert_eq!(positions(&c.take_outgoing().dones), [1]);
+        now += 35 * SEC;
+        c.tick(now);
+    }
+    assert!(c.take_outgoing().dones.is_empty(), "backed off");
+    assert!(!c.owes_dones(), "nothing that can go counts");
+    c.tick(now + RETIRED_BACKOFF_MS - 35 * SEC - 1);
+    assert!(c.take_outgoing().dones.is_empty());
+    c.tick(now + RETIRED_BACKOFF_MS);
+    assert_eq!(positions(&c.take_outgoing().dones), [1], "ten minutes on");
 }
 
 /// Rule 8, "An identity change": every live mailbox call is retired
@@ -828,7 +910,7 @@ fn the_native_mailbox_client_keeps_every_rule() {
     assert!(c.asked_done(&live[0].request_id));
     assert_eq!(
         c.on_done_result(answer(&live[0])),
-        Some((MAILBOX.to_string(), 1))
+        Some((MAILBOX.to_string(), 1, false))
     );
     // Its inbox's senders: natives, by device.
     c.observe(Some(Observed {

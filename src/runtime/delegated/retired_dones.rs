@@ -12,6 +12,15 @@
 //! its new link, as the mailbox client sends its own (the same limits,
 //! within rule 8's link budget: `MailboxClient::set_retired_owed`).
 //!
+//! - **Where** (review I2): only a host running the native mailbox sends
+//!   them, and only on a link that announced `host.native_mail` and whose
+//!   `heads` carry the native mailbox, the one kind of link where
+//!   Astation's Station echoes a refusal's `mailbox_id`. There a refusal
+//!   of them (echoed, or with no echo while one is live) holds only them,
+//!   never the current mailbox's dones. A host without the native mailbox
+//!   (host senders' alone) sends none: those objects expire on the
+//!   Station.
+//!
 //! - **What is read** ([`scan`]), each retired file read-only, and of it
 //!   only each mailbox's cursor row (the identity it was bound to and its
 //!   `mailbox_id`) and the dones it owed in that mailbox: never its
@@ -27,8 +36,12 @@
 //!   `MAX_CREATED_AHEAD_MS` past its put. [`RETIRED_DONES_FOR_MS`] after
 //!   the retirement (the file's `<ms>`, on the host's wall clock, with an
 //!   hour's margin for the Station's clock) every one has expired: its
-//!   dones are dropped and the store is done with. So is a store whose
-//!   owed dones are all answered.
+//!   dones are dropped and the store is done with. The same bound runs on
+//!   the delegated clock's `D` from the store's first read, recorded
+//!   (`retired_stores_seen`; review M3), so a wall clock set back can't
+//!   stretch it. So is a store whose owed dones are all answered. Each
+//!   done is sent freely a few times, then at most every 10 minutes (the
+//!   client's backoff).
 //! - **Recorded** in the current store, never the retired file (which stays
 //!   as it was moved aside): each answered done (`retired_dones_answered`)
 //!   and each store done with (`retired_stores_done`: answered, expired,
@@ -38,7 +51,11 @@
 //!   and what it still owes sent again, within the same bound (the
 //!   Station answers a done the same when nothing is there).
 //! - **A file that can't be read** is skipped, with one runtime.log line
-//!   (per file and run).
+//!   (per file and run); a file retired with a hot journal is one
+//!   ([`read_owed`]: read-only can't roll it back, and `immutable=1` would
+//!   read the uncommitted pages). Each mailbox's tables are read on their
+//!   own: one that can't be read skips only its own dones, with a line of
+//!   its own (review M5).
 use crate::runtime::delegated::mailbox::MailboxKind;
 use crate::runtime::delegated::mailbox_store::Tables;
 use crate::runtime::delegated::sync::HostIdentity;
@@ -74,6 +91,8 @@ const TABLES: &str = "
         PRIMARY KEY(file, mailbox_id, position)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS retired_stores_done (
         file TEXT PRIMARY KEY, why TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS retired_stores_seen (
+        file TEXT PRIMARY KEY, first_d INTEGER NOT NULL) WITHOUT ROWID;
 ";
 
 /// One owed done of a retired store.
@@ -92,7 +111,19 @@ pub struct RetiredStore {
     /// When its dones are dropped, on the host's wall clock (ms): its
     /// retirement plus [`RETIRED_DONES_FOR_MS`].
     pub until_ms: u64,
+    /// And on the delegated clock's `D` (review M3): when it was first
+    /// read, plus [`RETIRED_DONES_FOR_MS`] (none: `D` couldn't be read
+    /// then); a wall clock set back can't stretch the bound past it.
+    pub until_d: Option<u64>,
     pub owed: Vec<RetiredDone>,
+}
+
+impl RetiredStore {
+    /// Whether its bound passed: on the wall clock (`wall_ms`), or on `D`
+    /// (`now_d`), whichever comes first.
+    pub fn expired(&self, wall_ms: u64, now_d: Option<u64>) -> bool {
+        wall_ms >= self.until_ms || self.until_d.zip(now_d).is_some_and(|(until, d)| d >= until)
+    }
 }
 
 /// Why a retired store is done with.
@@ -129,6 +160,25 @@ pub fn finish(store: &Store, file: &str, why: &str) -> Result<()> {
         params![file, why],
     )?;
     Ok(())
+}
+
+/// When `file` was first read, on `D` (recorded at the first read that
+/// had a reading of `D`, `now_d`): none without one.
+fn first_seen(store: &Store, file: &str, now_d: Option<u64>) -> Result<Option<u64>> {
+    if let Some(d) = now_d {
+        store.db.execute(
+            "INSERT OR IGNORE INTO retired_stores_seen(file, first_d) VALUES(?1, ?2)",
+            params![file, d],
+        )?;
+    }
+    Ok(store
+        .db
+        .query_row(
+            "SELECT first_d FROM retired_stores_seen WHERE file=?1",
+            [file],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// Whether `file` is done with.
@@ -190,65 +240,108 @@ pub fn eligible(stored: &Value, now: &HostIdentity) -> bool {
 
 /// The owed dones of the retired store at `path`, read-only: of each
 /// mailbox whose cursor row is [`eligible`] for `now`, the dones owed in
-/// that cursor's mailbox. Nothing else of the file is read.
-fn read_owed(path: &Path, now: &HostIdentity) -> Result<Vec<RetiredDone>> {
+/// that cursor's mailbox. Nothing else of the file is read. Each mailbox's
+/// tables are read on their own (review M5): one that can't be read is
+/// among the failures, the other's dones read all the same. An error: the
+/// file itself can't be read.
+///
+/// Opened read-only (`SQLITE_OPEN_READ_ONLY`), which can't roll back a hot
+/// journal: a file retired with one is refused whole ("attempt to write a
+/// readonly database") and skipped. `immutable=1` would open it, but it
+/// skips the journal and reads the pages of the transaction the journal
+/// would roll back (review M5, tried: the uncommitted rows read back), so
+/// it could owe dones the store never committed; it isn't used. A store is
+/// retired closed, its earlier hot journals rolled back when it was
+/// opened, so this is a crash's rare residual.
+fn read_owed(path: &Path, now: &HostIdentity) -> Result<(Vec<RetiredDone>, Vec<KindFailed>)> {
     let db = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    // The file read at all (a hot journal, or bytes that aren't a
+    // database, fail here).
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })?;
     let mut owed = Vec::new();
+    let mut failed = Vec::new();
     for kind in KINDS {
-        let t = Tables::of(kind);
-        let made: bool = db.query_row(
-            &t.sql(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
-                AND name='{p}cursor')",
-            ),
+        match read_kind(&db, kind, now) {
+            Ok(dones) => owed.extend(dones),
+            Err(error) => failed.push((kind, error)),
+        }
+    }
+    Ok((owed, failed))
+}
+
+/// A mailbox's tables that couldn't be read, and why.
+type KindFailed = (MailboxKind, anyhow::Error);
+
+/// [`read_owed`] of the mailbox `kind`'s tables.
+fn read_kind(db: &Connection, kind: MailboxKind, now: &HostIdentity) -> Result<Vec<RetiredDone>> {
+    let t = Tables::of(kind);
+    let made: bool = db.query_row(
+        &t.sql(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+            AND name='{p}cursor')",
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    if !made {
+        return Ok(Vec::new());
+    }
+    let cursor: Option<(String, String)> = db
+        .query_row(
+            &t.sql("SELECT identity, mailbox_id FROM {p}cursor WHERE one=1"),
             [],
-            |r| r.get(0),
-        )?;
-        if !made {
-            continue;
-        }
-        let cursor: Option<(String, String)> = db
-            .query_row(
-                &t.sql("SELECT identity, mailbox_id FROM {p}cursor WHERE one=1"),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((identity, mailbox_id)) = cursor else {
-            continue;
-        };
-        let identity: Value = serde_json::from_str(&identity).context("its mailbox identity")?;
-        if !eligible(&identity, now) {
-            continue;
-        }
-        let mut q = db.prepare(
-            &t.sql("SELECT position FROM {p}dones WHERE mailbox_id=?1 ORDER BY position"),
-        )?;
-        let positions = q
-            .query_map([&mailbox_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<u64>>>()?;
-        owed.extend(positions.into_iter().map(|position| RetiredDone {
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((identity, mailbox_id)) = cursor else {
+        return Ok(Vec::new());
+    };
+    let identity: Value = serde_json::from_str(&identity).context("its mailbox identity")?;
+    if !eligible(&identity, now) {
+        return Ok(Vec::new());
+    }
+    let mut q =
+        db.prepare(&t.sql("SELECT position FROM {p}dones WHERE mailbox_id=?1 ORDER BY position"))?;
+    let positions = q
+        .query_map([&mailbox_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<u64>>>()?;
+    Ok(positions
+        .into_iter()
+        .map(|position| RetiredDone {
             kind,
             mailbox_id: mailbox_id.clone(),
             position,
-        }));
+        })
+        .collect())
+}
+
+/// The name a mailbox's tables go by in a line.
+fn noun(kind: MailboxKind) -> &'static str {
+    match kind {
+        MailboxKind::Host => "host senders' mailbox",
+        MailboxKind::Native => "the native mailbox",
     }
-    Ok(owed)
 }
 
 /// The retired stores beside `store` with dones still owed to this host's
 /// mailboxes (`now`, its identity), at `wall_ms` on the host's wall clock
-/// (the module docs): a store past its bound, or owing none, is recorded
-/// done with; one that can't be read is skipped, with one runtime.log line
-/// the first time in this run (`logged`, by file). An error: the record
-/// can't be read or written, or the directory listed (nothing returned).
+/// and `now_d` on the delegated clock (the module docs): a store past its
+/// bound, or owing none, is recorded done with; one that can't be read is
+/// skipped, and one mailbox's tables that can't be read are, with one
+/// runtime.log line each the first time in this run (`logged`); a store
+/// with such a mailbox is never done with for owing none. An error: the
+/// record can't be read or written, or the directory listed (nothing
+/// returned).
 pub fn scan(
     store: &Store,
     now: &HostIdentity,
     wall_ms: u64,
+    now_d: Option<u64>,
     logged: &mut BTreeSet<String>,
 ) -> Result<Vec<RetiredStore>> {
     prepare(store)?;
@@ -258,12 +351,20 @@ pub fn scan(
             continue;
         }
         let until_ms = at_ms.saturating_add(RETIRED_DONES_FOR_MS);
-        if wall_ms >= until_ms {
+        let until_d =
+            first_seen(store, &file, now_d)?.map(|d| d.saturating_add(RETIRED_DONES_FOR_MS));
+        let bound = RetiredStore {
+            file: file.clone(),
+            until_ms,
+            until_d,
+            owed: Vec::new(),
+        };
+        if bound.expired(wall_ms, now_d) {
             finish(store, &file, why::EXPIRED)?;
             continue;
         }
-        let owed = match read_owed(&store.state.join(&file), now) {
-            Ok(owed) => owed,
+        let (owed, failed) = match read_owed(&store.state.join(&file), now) {
+            Ok(read) => read,
             Err(error) => {
                 if logged.insert(file.clone()) {
                     eprintln!(
@@ -273,25 +374,31 @@ pub fn scan(
                 continue;
             }
         };
+        for (kind, error) in &failed {
+            if logged.insert(format!("{file} {kind:?}")) {
+                eprintln!(
+                    "atem runtime: {} of the retired store {file} can't be read ({error:#}); its owed dones are skipped",
+                    noun(*kind)
+                );
+            }
+        }
         let answered = answered_of(store, &file)?;
         let owed: Vec<RetiredDone> = owed
             .into_iter()
             .filter(|d| !answered.contains(&(d.mailbox_id.clone(), d.position)))
             .collect();
         if owed.is_empty() {
-            let why = if answered.is_empty() {
-                why::NONE_OWED
-            } else {
-                why::ANSWERED
-            };
-            finish(store, &file, why)?;
+            if failed.is_empty() {
+                let why = if answered.is_empty() {
+                    why::NONE_OWED
+                } else {
+                    why::ANSWERED
+                };
+                finish(store, &file, why)?;
+            }
             continue;
         }
-        stores.push(RetiredStore {
-            file,
-            until_ms,
-            owed,
-        });
+        stores.push(RetiredStore { owed, ..bound });
     }
     Ok(stores)
 }
