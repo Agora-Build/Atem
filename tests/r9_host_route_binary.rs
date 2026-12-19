@@ -31,6 +31,8 @@
 //!   fresh challenge on the same socket 65 s after it is answered, even
 //!   with Astation authenticating the link meanwhile; its `ok` is taken,
 //!   with no reconnect.
+//! - a local Astation other than the paired one (its `loopback` challenge)
+//!   gets no proof, and the same connect attempt goes to the relay.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -1061,6 +1063,123 @@ fn a_local_link_never_reconnects_for_a_pin() {
     let _ = runtime.wait();
     assert!(reconnected.is_none(), "{text}");
     assert!(!text.contains("reconnecting to prove"), "{text}");
+}
+
+/// A local Astation that challenges every connection over `loopback` as
+/// `astation_id` (its bootstrap proof names no pairing), on its own thread;
+/// each frame Atem sends it is reported.
+fn loopback_astation(astation_id: &'static str) -> (String, mpsc::Receiver<Value>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let (url_tx, url_rx) = mpsc::channel();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            url_tx
+                .send(format!("ws://{}/ws", listener.local_addr().unwrap()))
+                .unwrap();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = seen_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
+                        "data": {"astation_id": astation_id, "challenge": "c".repeat(64),
+                                 "transport": "loopback", "protocol": "2"}}});
+                    if socket.send(Message::Text(challenge.to_string())).await.is_err() {
+                        return;
+                    }
+                    while let Some(Ok(frame)) = socket.next().await {
+                        if let Message::Text(text) = frame
+                            && let Ok(value) = serde_json::from_str::<Value>(&text)
+                        {
+                            let _ = seen.send(value);
+                        }
+                    }
+                });
+            }
+        });
+    });
+    let url = url_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    (url, seen_rx)
+}
+
+/// A host paired with another Astation than the local one (a phone's
+/// pairing, on a machine running the Mac app; found answering Astation,
+/// #120 7808168234): the local Astation's loopback challenge is refused
+/// before any proof, with one runtime.log line, and the same connect
+/// attempt goes on to the paired Astation's relay room, well before the
+/// 30 s retry; the local Astation never gets an `auth`.
+#[test]
+fn a_local_astation_other_than_the_paired_one_is_refused_for_the_relay() {
+    let sandbox = Sandbox::new();
+    write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
+    let host_seed = secret("route host seed");
+    let mut log = TestLog::genesis(ACCOUNT, &secret("route astation"));
+    log.add_host(HOST, 1, &host_seed);
+    log.add_native("dev-phone", &["control", "view"]);
+    write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
+    let (local, local_seen) = loopback_astation("astation-mac");
+    let head = head_json(&log);
+    let (relay, _seen) = FakeAstation::start_relay(move |n| astation_only(n, head.clone()));
+    let output = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
+    let started = Instant::now();
+    let mut runtime = Command::new(env!("CARGO_BIN_EXE_atem"))
+        .arg("runtime")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &sandbox.home)
+        .env("XDG_RUNTIME_DIR", &sandbox.run)
+        .env("ASTATION_WS", &local)
+        .env("ASTATION_RELAY_URL", &relay.url)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .spawn()
+        .unwrap();
+    let runtime_log =
+        || std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap_or_default();
+    let authenticated = loop {
+        match relay.events.recv_timeout(Duration::from_secs(1)) {
+            Ok(Event::Authenticated(n)) => break Some(n),
+            Ok(_) => {}
+            Err(_) if started.elapsed() > RETRY - Duration::from_secs(5) => break None,
+            Err(_) => {}
+        }
+    };
+    let line =
+        format!("the local Astation is astation-mac, not the paired {ASTATION}: using the relay");
+    within("the refusal's line", || runtime_log().contains(&line));
+    let status = || {
+        let (out, err, _) = sandbox.atem(&["status"]);
+        format!("{out}{err}")
+    };
+    within("the relay link", || {
+        status().contains("connected via relay (")
+    });
+    let text = runtime_log();
+    let _ = runtime.kill();
+    let _ = runtime.wait();
+    assert_eq!(
+        authenticated,
+        Some(1),
+        "the relay in the same attempt: {text}"
+    );
+    assert_eq!(text.matches(&line).count(), 1, "{text}");
+    let frames: Vec<Value> = local_seen.try_iter().collect();
+    assert!(
+        frames.iter().all(|f| f["data"]["status"] != "auth"),
+        "no proof to the local Astation: {frames:?}"
+    );
 }
 
 /// Fix round 1 (H1): the first enrollment through the real `atem pair`

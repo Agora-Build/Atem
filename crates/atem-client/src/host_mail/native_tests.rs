@@ -757,6 +757,18 @@ fn wire_len(object: &SignedObject) -> u64 {
     object.to_json().to_string().len() as u64
 }
 
+/// The object's size as the Station measures a put's (`object_bytes()`),
+/// checked the same for a put built here (`MailboxPut::new`) and for one read
+/// from the phone's HTTPS body, which `relay_mailbox_put` writes as JCS.
+fn put_object_len(object: &SignedObject) -> u64 {
+    use crate::host_mail::mailbox::MailboxPut;
+    let built = MailboxPut::new(ID3, object.clone());
+    let body = crate::canonical::jcs(&built.to_json().unwrap()).unwrap();
+    let read = MailboxPut::decode(body.as_bytes()).unwrap();
+    assert_eq!(read.object_bytes().len(), built.object_bytes().len());
+    built.object_bytes().len() as u64
+}
+
 /// The bytes sealed in `object`, opened with host B's key.
 fn sealed_plaintext(w: &World, object: &SignedObject) -> Vec<u8> {
     let body = NativeBody::from_object(object).unwrap();
@@ -829,6 +841,21 @@ fn the_builder_pads_a_task_over_4_kib_and_never_a_stop() {
         };
         let less = (size as i64 + delta(shorter(pad.len() - 1))) as u64;
         assert!(less <= reserved, "{len}: {less}");
+        // Measured as the Station measures it (Astation's ask, #120
+        // 7808168877, §2 item 1): a put's `object_bytes()`, the object as
+        // the put carries it, both as built here and as the Station reads
+        // the phone's HTTPS body (`relay_mailbox_put`'s JCS): the padded
+        // object over 4 KiB, the same object with one space fewer at most.
+        assert_eq!(put_object_len(&object), size, "{len}");
+        assert!(put_object_len(&object) > reserved, "{len}");
+        let mut fewer = value.clone();
+        match pad.len() - 1 {
+            0 => drop(fewer.as_object_mut().unwrap().remove("pad")),
+            n => fewer["pad"] = json!(" ".repeat(n)),
+        }
+        let fewer = w.seal_raw(&g, crate::canonical::jcs(&fewer).unwrap().as_bytes());
+        assert_eq!(put_object_len(&fewer), less, "{len}");
+        assert!(put_object_len(&fewer) <= reserved, "{len}");
         // The sealed bytes are what `sealed_bytes` writes, and the host
         // reads the task without its pad.
         assert_eq!(sealed, plain.sealed_bytes(&g).unwrap().to_vec());

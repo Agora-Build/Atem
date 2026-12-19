@@ -35,7 +35,12 @@
 //!   for an app deciding whether to offer "stop and roll back";
 //! - [`host_work_request_available`] is `send_json`'s whole feature check
 //!   of a request (its op's feature and each gated form's own), run over
-//!   the vectors' `gates`.
+//!   the vectors' `gates`;
+//! - [`host_work_rollback_refused`] reads a `work_interrupt` refusal's
+//!   `detail`: whether only its `rollback` part was refused, so the stop
+//!   alone would be served, with the contract texts in
+//!   [`host_work_rollback_refusal_texts`] (agreed with Astation, #120
+//!   7808168877), run over the vectors' `rollback_refusals`.
 
 use atem_client::session::host_work::{Request, Response};
 
@@ -131,4 +136,45 @@ pub fn host_work_interrupt_rollback_allowed(features: Vec<String>) -> bool {
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn host_work_request_available(message_json: String, features: Vec<String>) -> bool {
     Request::decode(message_json.as_bytes()).is_ok_and(|request| request.available_in(&features))
+}
+
+record! {
+    /// The contract texts of a `work_interrupt` refused for its `rollback`
+    /// part (host-work-v1 §11.2; agreed with Astation, #120 7808168877):
+    /// every such refusal's `detail` is `prefix` then why, one of the three
+    /// reasons below or the rollback task's own check's detail (else its
+    /// code: `rollback task refused: forbidden`).
+    pub struct RollbackRefusalTexts {
+        /// `rollback task refused: `.
+        pub prefix: String,
+        /// `a rollback task can't be rolled back` (`forbidden`).
+        pub rollback_of_a_rollback: String,
+        /// `the task already has a rollback task` (`forbidden`).
+        pub already_rolled_back: String,
+        /// `hosting is paused` (`busy`).
+        pub hosting_paused: String,
+    }
+}
+
+/// The contract texts of a `work_interrupt` refused for its `rollback`
+/// part, for an app that shows a reason of its own for one of them.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn host_work_rollback_refusal_texts() -> RollbackRefusalTexts {
+    use atem_client::session::host_work as hw;
+    RollbackRefusalTexts {
+        prefix: hw::ROLLBACK_REFUSED_PREFIX.into(),
+        rollback_of_a_rollback: hw::ROLLBACK_OF_A_ROLLBACK.into(),
+        already_rolled_back: hw::ALREADY_ROLLED_BACK.into(),
+        hosting_paused: hw::ROLLBACK_HOSTING_PAUSED.into(),
+    }
+}
+
+/// Whether `detail`, a `work_interrupt` refusal's (`""` when it has none),
+/// refuses only its `rollback` part: it starts with `rollback task
+/// refused: `, exactly. Then the same stop without `rollback` would be
+/// served, so the app offers the stop alone. False for a refusal of the
+/// stop itself.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn host_work_rollback_refused(detail: String) -> bool {
+    atem_client::session::host_work::rollback_refused(&detail)
 }

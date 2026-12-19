@@ -55243,9 +55243,88 @@
     },
     {
       "name": "native_behind_its_caught_up_channel",
-      "case": "A native's task behind its own caught-up channel, the gate's feed or device-list part closed, the native mailbox's part closed: the channel stands in for those parts, so only the mailbox holds it (Atem's reading, for Astation's agreement)",
+      "case": "A native's task behind its own caught-up channel, the gate's feed or device-list part closed, the native mailbox's part closed: the channel stands in for those parts, so only the mailbox holds it (Atem's reading, agreed with Astation, #120 7808168877)",
       "state": "blocked",
       "detail": "waiting for the Station's mailbox"
+    }
+  ],
+  "rollback_refusals": [
+    {
+      "name": "rollback_of_a_rollback",
+      "case": "A work_interrupt with rollback of a task that is itself a rollback task",
+      "code": "forbidden",
+      "detail": "rollback task refused: a rollback task can't be rolled back",
+      "rollback_refused": true
+    },
+    {
+      "name": "already_rolled_back",
+      "case": "A work_interrupt with rollback naming another rollback id for a task that already has a rollback task (another device's, or a double tap under a new id)",
+      "code": "forbidden",
+      "detail": "rollback task refused: the task already has a rollback task",
+      "rollback_refused": true
+    },
+    {
+      "name": "hosting_paused",
+      "case": "A work_interrupt with rollback while hosting is paused (a stop alone is served then; a rollback task is a new task)",
+      "code": "busy",
+      "detail": "rollback task refused: hosting is paused",
+      "rollback_refused": true
+    },
+    {
+      "name": "rollback_task_forbidden",
+      "case": "The rollback task refused by a work_enqueue check with no detail of its own (the route's consent, the requester's scope, the session gone): its code",
+      "code": "forbidden",
+      "detail": "rollback task refused: forbidden",
+      "rollback_refused": true
+    },
+    {
+      "name": "too_many_unresolved_outcomes",
+      "case": "The rollback task refused by the unresolved-outcomes limit",
+      "code": "busy",
+      "detail": "rollback task refused: too many unresolved outcomes",
+      "rollback_refused": true
+    },
+    {
+      "name": "queue_full",
+      "case": "No room in the queue for the rollback task",
+      "code": "busy",
+      "detail": "rollback task refused: the task queue is full",
+      "rollback_refused": true
+    },
+    {
+      "name": "stop_refused_journal_halted",
+      "case": "The stop itself refused, with or without rollback: the session journal halted",
+      "code": "busy",
+      "detail": "journal halted; restart Atem",
+      "rollback_refused": false
+    },
+    {
+      "name": "stop_refused_without_detail",
+      "case": "The stop itself refused with no detail (a caller who may not stop the task, a task it can't see, a store that can't be read), read as the empty string",
+      "code": "forbidden",
+      "detail": "",
+      "rollback_refused": false
+    },
+    {
+      "name": "a_reason_without_the_prefix",
+      "case": "A rollback part's reason alone, without the prefix: not the contract text",
+      "code": "forbidden",
+      "detail": "the task already has a rollback task",
+      "rollback_refused": false
+    },
+    {
+      "name": "the_prefix_in_another_case",
+      "case": "The prefix capitalized: the match is exact",
+      "code": "forbidden",
+      "detail": "Rollback task refused: forbidden",
+      "rollback_refused": false
+    },
+    {
+      "name": "the_prefix_without_its_space",
+      "case": "The prefix without its trailing space: the match is exact",
+      "code": "forbidden",
+      "detail": "rollback task refused:forbidden",
+      "rollback_refused": false
     }
   ]
 }

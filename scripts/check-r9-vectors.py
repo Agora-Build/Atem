@@ -66,7 +66,10 @@ them: designs/task-results.md §1.2) and `reply` results and of its
 task's status as its turn ends (designs/task-results.md §1.4, §1.12),
 each read as a status; its `wait_details`, the contract texts of a
 delegated task's wait at the start check (designs/offline-tasks.md §3.7,
-§7.3: `waiting for the Station's mailbox`), each read as a status; and of its
+§7.3: `waiting for the Station's mailbox`), each read as a status; its
+`rollback_refusals`, the contract texts of a `work_interrupt` refused for
+its `rollback` part (host-work-v1 §11.2; #120 7808168877), each with the
+prefix reader's verdict; and of its
 `host_routes` requests, `routes` results and their correlation (agreed
 with Astation, #120 comment 7370905131), the workspace form's too
 (`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'
@@ -8393,8 +8396,8 @@ WAIT_DETAILS = [
     ("native_own_inbox_row", "blocked", "waiting for the Station's mailbox"),
     ("native_station_part_closed_too", "blocked", "revocations not yet checked"),
     ("host_sender_mailbox_part", "blocked", "revocations not yet checked"),
-    # Atem's reading, for Astation's agreement: a caught-up channel stands
-    # in for the feed and device-list parts.
+    # Atem's reading, agreed with Astation (#120 7808168877): a caught-up
+    # channel stands in for the feed and device-list parts.
     ("native_behind_its_caught_up_channel", "blocked", "waiting for the Station's mailbox"),
 ]
 
@@ -8419,6 +8422,70 @@ def check_host_work_wait_details(file, data, report):
             status = {"task_id": task_id, "receipt_id": "55555555-5555-4555-8555-555555555555",
                       "state": state, "detail": detail, "result": None}
             case.check(work_status_ok(status), f"{name}: its status ({state}) reads")
+
+
+# ------------------------------- host-work/requests-v1 (rollback refusals)
+
+# The contract texts of a `work_interrupt` refused for its `rollback` part
+# (host-work-v1 §11.2, "`rollback`"; agreed with Astation, #120
+# 7808168877): the prefix, then why. A detail starting with the prefix
+# tells a client that the same stop alone would be served.
+ROLLBACK_REFUSED_PREFIX = "rollback task refused: "
+ROLLBACK_REASONS = [
+    "a rollback task can't be rolled back",
+    "the task already has a rollback task",
+    "hosting is paused",
+]
+# (case name, code, detail, whether the reader takes it as a rollback
+# refusal): the host's rollback refusals, then the stop's own and near
+# misses.
+ROLLBACK_REFUSALS = [
+    ("rollback_of_a_rollback", "forbidden", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[0], True),
+    ("already_rolled_back", "forbidden", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[1], True),
+    ("hosting_paused", "busy", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[2], True),
+    ("rollback_task_forbidden", "forbidden", ROLLBACK_REFUSED_PREFIX + "forbidden", True),
+    ("too_many_unresolved_outcomes", "busy", ROLLBACK_REFUSED_PREFIX + "too many unresolved outcomes", True),
+    ("queue_full", "busy", ROLLBACK_REFUSED_PREFIX + "the task queue is full", True),
+    ("stop_refused_journal_halted", "busy", "journal halted; restart Atem", False),
+    ("stop_refused_without_detail", "forbidden", "", False),
+    ("a_reason_without_the_prefix", "forbidden", ROLLBACK_REASONS[1], False),
+    ("the_prefix_in_another_case", "forbidden", "Rollback task refused: forbidden", False),
+    ("the_prefix_without_its_space", "forbidden", "rollback task refused:forbidden", False),
+]
+
+
+def rollback_refused(detail):
+    """Whether a `work_interrupt` refusal's `detail` refuses only its
+    `rollback` part: it starts with the prefix, exactly."""
+    return detail.startswith(ROLLBACK_REFUSED_PREFIX)
+
+
+def check_host_work_rollback_refusals(file, data, report):
+    """host-work/requests-v1's `rollback_refusals` (host-work-v1 §11.2):
+    the contract texts, case to code, detail and verdict, exactly these;
+    the verdict this checker's own reader gives; and each a session
+    error's detail (at most 512 bytes, no control character)."""
+    with report.case(file, "rollback refusals") as case:
+        cases = data.get("rollback_refusals")
+        if not case.check(isinstance(cases, list) and all(isinstance(c, dict) for c in cases), "a list of cases"):
+            return
+        got = [(c.get("name"), c.get("code"), c.get("detail"), c.get("rollback_refused")) for c in cases]
+        case.equal(got, ROLLBACK_REFUSALS, "§11.2's contract texts, case to code, detail and verdict")
+        case.check(
+            all(
+                set(c) == {"name", "case", "code", "detail", "rollback_refused"}
+                and isinstance(c.get("case"), str) and c["case"]
+                for c in cases
+            ),
+            "each case named, described and nothing else",
+        )
+        for name, code, detail, verdict in ROLLBACK_REFUSALS:
+            case.equal(rollback_refused(detail), verdict, f"{name}: the reader's verdict")
+            case.check(code in ("busy", "forbidden"), f"{name}: a host-work error code")
+            case.check(
+                len(detail.encode()) <= 512 and not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in detail),
+                f"{name}: a session error's detail",
+            )
 
 
 # ------------------------------------------ host-work/requests-v1 (routes)
@@ -9948,6 +10015,7 @@ def main(argv):
     check_host_work_task_requests(requests, requests_data, report)
     check_host_work_turn_end_details(requests, requests_data, report)
     check_host_work_wait_details(requests, requests_data, report)
+    check_host_work_rollback_refusals(requests, requests_data, report)
     check_host_work_routes(requests, requests_data, report)
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)

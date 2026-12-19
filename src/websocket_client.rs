@@ -34,6 +34,46 @@ pub(crate) enum GrantSave {
     UpdateBound,
 }
 
+/// One runtime.log line per text an hour: the connect loop retries every
+/// 30 s, so a local Astation other than the paired one would otherwise
+/// write a line each time.
+const OTHER_LOCAL_LINE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// The runtime.log line of a local Astation other than the paired one,
+/// which the connect path refuses for the relay ([`OTHER_LOCAL_LINE_EVERY`]).
+/// The local id is the peer's, so it is written bounded and escaped.
+fn note_other_local_astation(local: &str, paired: &str) {
+    static LAST: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+    let local: String = local.chars().take(128).collect();
+    let line = format!(
+        "atem runtime: the local Astation is {}, not the paired {}: using the relay",
+        local.escape_debug(),
+        paired.escape_debug()
+    );
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if line_due(&mut last, &line, std::time::Instant::now()) {
+        eprintln!("{line}");
+    }
+}
+
+/// Whether `line` is due at `now` after `last` (the last line written and
+/// when): another text at once, the same one again an hour later.
+fn line_due(
+    last: &mut Option<(String, std::time::Instant)>,
+    line: &str,
+    now: std::time::Instant,
+) -> bool {
+    if let Some((text, at)) = last.as_ref()
+        && text == line
+        && now.saturating_duration_since(*at) < OTHER_LOCAL_LINE_EVERY
+    {
+        return false;
+    }
+    *last = Some((line.to_owned(), now));
+    true
+}
+
 /// A validated `auth_required` challenge (protocol v2).
 struct AuthChallenge {
     astation_id: String,
@@ -2276,6 +2316,26 @@ impl AstationClient {
         // goes out: a reply that arrives after `atem unpair`/`atem pair`
         // can't adopt the later binding or refresh its session.
         self.capture = Some(crate::pairing::Captured::now(&self.profile_sources()?)?);
+        // A loopback challenge is answered with the same-user bootstrap
+        // proof, which names no pairing: a host paired with another Astation
+        // (a phone's pairing, on a machine that runs the Mac app) takes no
+        // local link from this one, before any proof goes out, so its
+        // connect goes on to its paired Astation's relay room in the same
+        // attempt (found answering Astation, #120 7808168234). First pairing
+        // (no binding) is unchanged: `atem pair` needs the local Astation.
+        if challenge.transport == "loopback"
+            && let Some(paired) = self
+                .capture
+                .as_ref()
+                .and_then(|capture| capture.state.binding.as_ref())
+                .map(|binding| binding.astation_id.clone())
+            && paired != astation_id
+        {
+            note_other_local_astation(&astation_id, &paired);
+            return Err(anyhow!(
+                "the local Astation is not the paired one ({paired}): using the relay"
+            ));
+        }
 
         if let Some((proof, session)) = self.auth_proof(&challenge)? {
             if let Some(capture) = self.capture.as_mut() {
@@ -4407,40 +4467,149 @@ mod tests {
         );
     }
 
-    /// The local route answers only for the paired Astation (the room it is
-    /// made for): a local link that another Astation authenticated (here
-    /// over the loopback bootstrap proof, which names any Astation id, so
-    /// the link authenticates fine) gives no proof for the pairing's room.
+    /// A test local Astation that sends `texts`, then returns every frame
+    /// Atem sent (JSON, `null` for one that isn't) until the socket closed.
+    async fn frames_peer(
+        texts: Vec<String>,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for text in texts {
+                if socket.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+            let mut frames = Vec::new();
+            while let Ok(Some(Ok(frame))) = tokio::time::timeout(WAIT, socket.next()).await {
+                match frame {
+                    Message::Text(text) => {
+                        frames.push(serde_json::from_str(&text).unwrap_or_default())
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            frames
+        });
+        (format!("ws://{address}"), server)
+    }
+
+    /// A paired host's local step takes only its paired Astation (found
+    /// answering Astation, #120 7808168234): a loopback challenge from
+    /// another one (the Mac app, on a host a phone paired) is refused before
+    /// any proof, though the loopback bootstrap proof names any Astation id
+    /// and a token is there, so the connect loop goes on to the paired
+    /// Astation's relay room; the error carries no session advice. Nothing
+    /// is answered on that socket: no `auth`, and no route proof for the
+    /// pairing's room (the control feeds on). A background connect and a
+    /// pairing one alike.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_local_link_another_astation_authenticated_gives_no_proof() {
+    async fn a_paired_hosts_local_step_refuses_another_astation() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route;
-        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
-        log.add_host("host-1", 1, &secret("ws host"));
-        let handle = route::new_handle();
-        route::set(&handle, route_ready(&log, "ws host"));
-        let state = tempfile::tempdir().unwrap();
-        let _profile = crate::test_profile::use_dir(state.path());
-        let mut client = local_client(state.path()).with_local_host_route(handle, "mac-local");
-        with_bootstrap_token(state.path(), &mut client);
-        let challenge = || {
-            atem_client::host_route::HostChallenge::new("mac-local")
+        for pairing in [false, true] {
+            let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+            log.add_host("host-1", 1, &secret("ws host"));
+            let handle = route::new_handle();
+            route::set(&handle, route_ready(&log, "ws host"));
+            let state = tempfile::tempdir().unwrap();
+            let _profile = crate::test_profile::use_dir(state.path());
+            let mut client = local_client(state.path()).with_local_host_route(handle, "mac-local");
+            with_bootstrap_token(state.path(), &mut client);
+            let challenge = atem_client::host_route::HostChallenge::new("mac-local")
                 .to_json()
-                .to_string()
-        };
-        let (url, server) = proxying_astation(vec![
-            Step::Send(auth_required_over("mac-other", &"a".repeat(64), "loopback")),
-            Step::Auth,
-            Step::Send(authenticated_text()),
-            Step::Send(challenge()),
-            Step::Send(challenge()),
-        ])
-        .await;
+                .to_string();
+            let (url, server) = frames_peer(vec![
+                auth_required_over("mac-other", &"a".repeat(64), "loopback"),
+                authenticated_text(),
+                challenge,
+            ])
+            .await;
+            let result = if pairing {
+                client.connect(&url).await
+            } else {
+                client.connect_without_pairing(&url).await
+            };
+            let error = result.expect_err("refused");
+            assert!(error.to_string().contains("mac-local"), "{error}");
+            assert!(
+                error.downcast_ref::<SessionError>().is_none(),
+                "no advice: {error}"
+            );
+            let frames = server.await.unwrap();
+            assert!(
+                frames
+                    .iter()
+                    .all(|f| f["data"]["status"] != "auth" && f["op"] != "host_route"),
+                "pairing {pairing}: {frames:?}"
+            );
+        }
+    }
+
+    /// The paired Astation's loopback challenge is answered as before, and
+    /// a profile with no binding (first pairing, an unfinished one) still
+    /// takes any local Astation: `atem pair` needs it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_local_step_takes_the_paired_astation_or_any_before_pairing() {
+        let (state, mut client) = isolated_client("atem-test-local-paired");
+        let _profile = crate::test_profile::use_dir(state.path());
+        with_bootstrap_token(state.path(), &mut client);
+        crate::pairing::tests::bound_profile(state.path(), "mac-local");
+        let (url, server) = granting_peer("mac-local", "loopback").await;
         client.connect_without_pairing(&url).await.unwrap();
-        assert_eq!(client.connected_astation_id(), Some("mac-other"), "authenticated");
-        play_app(&mut client, &server).await;
-        assert_eq!(server.await.unwrap(), Vec::<String>::new(), "no proof");
+        assert_eq!(client.connected_astation_id(), Some("mac-local"));
+        drop(client);
+        server.await.unwrap();
+        for unbound in [false, true] {
+            let (state, mut client) = isolated_client("atem-test-local-unpaired");
+            let _profile = crate::test_profile::use_dir(state.path());
+            with_bootstrap_token(state.path(), &mut client);
+            if unbound {
+                crate::pairing::tests::set_session(
+                    state.path(),
+                    "mac-local",
+                    "stale",
+                    "stale-token",
+                );
+            }
+            let (url, server) = granting_peer("mac-other", "loopback").await;
+            client.connect_without_pairing(&url).await.unwrap();
+            assert_eq!(
+                client.connected_astation_id(),
+                Some("mac-other"),
+                "unbound {unbound}"
+            );
+            drop(client);
+            server.await.unwrap();
+        }
+    }
+
+    /// The refusal's runtime.log line: once per text an hour (the connect
+    /// loop retries every 30 s), another text at once.
+    #[test]
+    fn the_other_local_astation_line_is_rate_limited() {
+        let start = std::time::Instant::now();
+        let mut last = None;
+        assert!(line_due(&mut last, "a", start));
+        assert!(!line_due(&mut last, "a", start + Duration::from_secs(30)));
+        assert!(!line_due(
+            &mut last,
+            "a",
+            start + OTHER_LOCAL_LINE_EVERY - Duration::from_secs(1)
+        ));
+        assert!(line_due(&mut last, "b", start + Duration::from_secs(60)));
+        assert!(line_due(&mut last, "a", start + Duration::from_secs(90)));
+        assert!(!line_due(&mut last, "a", start + Duration::from_secs(120)));
+        assert!(line_due(
+            &mut last,
+            "a",
+            start + Duration::from_secs(90) + OTHER_LOCAL_LINE_EVERY
+        ));
     }
 
     /// host-work-v1 §11.4 "An identity change" on a local link: once the

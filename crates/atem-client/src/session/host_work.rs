@@ -94,6 +94,37 @@ pub const DELEGATED_FEATURE: &str = "host.delegated";
 /// `rollback` only when both are listed ([`interrupt_rollback_allowed`]).
 /// The agent does any rollback: the host touches no file.
 pub const INTERRUPT_ROLLBACK_FEATURE: &str = "host.interrupt_rollback";
+/// What starts the `detail` of every refusal of a `work_interrupt` with
+/// `rollback` that is its rollback part's (contract texts, agreed with
+/// Astation, #120 7808168877): the stop's own checks passed, so the same
+/// stop without `rollback` would be served ([`rollback_refused`]). Then
+/// why: [`ROLLBACK_OF_A_ROLLBACK`], [`ALREADY_ROLLED_BACK`],
+/// [`ROLLBACK_HOSTING_PAUSED`], or the rollback task's own check's detail
+/// (else its code), as a `work_enqueue` of it would be refused.
+pub const ROLLBACK_REFUSED_PREFIX: &str = "rollback task refused: ";
+/// Why, after [`ROLLBACK_REFUSED_PREFIX`] (`forbidden`): the task is itself
+/// a rollback task, which would stay ahead of its session's queue.
+pub const ROLLBACK_OF_A_ROLLBACK: &str = "a rollback task can't be rolled back";
+/// Why, after [`ROLLBACK_REFUSED_PREFIX`] (`forbidden`): the task already
+/// has a rollback task of another id (one per task).
+pub const ALREADY_ROLLED_BACK: &str = "the task already has a rollback task";
+/// Why, after [`ROLLBACK_REFUSED_PREFIX`] (`busy`): hosting is paused, when
+/// a stop alone is served and a rollback task, a new task, isn't.
+pub const ROLLBACK_HOSTING_PAUSED: &str = "hosting is paused";
+
+/// Whether `detail`, a `work_interrupt` refusal's, refuses only its
+/// `rollback` ([`ROLLBACK_REFUSED_PREFIX`]): the same stop alone would be
+/// served, so a client offers it. False for a refusal of the stop itself
+/// (no such prefix, or no detail at all: pass `""`).
+pub fn rollback_refused(detail: &str) -> bool {
+    detail.starts_with(ROLLBACK_REFUSED_PREFIX)
+}
+
+/// The `detail` of a refusal of a `work_interrupt`'s rollback part for
+/// `why` ([`ROLLBACK_REFUSED_PREFIX`], then `why`).
+pub fn rollback_refusal(why: &str) -> String {
+    format!("{ROLLBACK_REFUSED_PREFIX}{why}")
+}
 /// `alert_list`: the host's alerts. Planned: no host advertises it yet.
 pub const ALERTS_FEATURE: &str = "host.alerts";
 /// Host senders (`control_records`, the op that exists only for them; and
@@ -5679,6 +5710,74 @@ mod tests {
                 work_answer(&query, status).unwrap().answers(&query),
                 "{case}"
             );
+        }
+    }
+
+    /// The contract texts of a `work_interrupt` refused for its `rollback`
+    /// part (`requests-v1.json`'s `rollback_refusals`, host-work-v1 §11.2;
+    /// agreed with Astation, #120 7808168877): each case's verdict is
+    /// [`rollback_refused`]'s, the host's own texts are the prefix and these
+    /// constants ([`rollback_refusal`]), and every detail fits a session
+    /// error's.
+    #[test]
+    fn the_rollback_refusals_are_the_contract_texts() {
+        assert_eq!(ROLLBACK_REFUSED_PREFIX, "rollback task refused: ");
+        assert_eq!(
+            ROLLBACK_OF_A_ROLLBACK,
+            "a rollback task can't be rolled back"
+        );
+        assert_eq!(ALREADY_ROLLED_BACK, "the task already has a rollback task");
+        assert_eq!(ROLLBACK_HOSTING_PAUSED, "hosting is paused");
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
+        ))
+        .unwrap();
+        let cases = fixtures["rollback_refusals"].as_array().unwrap();
+        assert_eq!(cases.len(), 11);
+        let detail_of = |name: &str| {
+            cases.iter().find(|c| c["name"] == name).unwrap()["detail"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            detail_of("rollback_of_a_rollback"),
+            rollback_refusal(ROLLBACK_OF_A_ROLLBACK)
+        );
+        assert_eq!(
+            detail_of("already_rolled_back"),
+            rollback_refusal(ALREADY_ROLLED_BACK)
+        );
+        assert_eq!(
+            detail_of("hosting_paused"),
+            rollback_refusal(ROLLBACK_HOSTING_PAUSED)
+        );
+        for case in cases {
+            let detail = case["detail"].as_str().unwrap();
+            assert_eq!(
+                rollback_refused(detail),
+                case["rollback_refused"].as_bool().unwrap(),
+                "{case}"
+            );
+            assert!(
+                matches!(case["code"].as_str(), Some("busy" | "forbidden")),
+                "{case}"
+            );
+            assert!(
+                detail.len() <= super::super::wire::MAX_DETAIL_BYTES,
+                "{case}"
+            );
+            assert!(!detail.chars().any(char::is_control), "{case}");
+        }
+        // Every reason the host gives reads as a rollback refusal.
+        for why in [
+            ROLLBACK_OF_A_ROLLBACK,
+            ALREADY_ROLLED_BACK,
+            ROLLBACK_HOSTING_PAUSED,
+            "forbidden",
+        ] {
+            assert!(rollback_refused(&rollback_refusal(why)), "{why}");
+            assert!(!rollback_refused(why), "{why}");
         }
     }
 

@@ -3164,6 +3164,24 @@ fun main(args: Array<String>) {
         eq(hostWorkInterruptRollbackAllowed(listOf()), false, "none")
     }
 
+    // A work_interrupt refused for its rollback part (host-work-v1 §11.2;
+    // agreed with Astation, #120 7808168877): each rollback_refusals case's
+    // verdict is hostWorkRollbackRefused's (the stop alone would be served),
+    // and the host's own reasons are hostWorkRollbackRefusalTexts' after its
+    // prefix.
+    check("host work: rollback refusals") {
+        val refusals = requests["rollback_refusals"].arr()
+        eq(refusals.size, 11)
+        for (c in refusals) {
+            eq(hostWorkRollbackRefused(c["detail"].s()), c["rollback_refused"] as Boolean, c["name"].s())
+        }
+        val texts = hostWorkRollbackRefusalTexts()
+        fun detail(name: String) = refusals.first { it["name"] == name }["detail"].s()
+        eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
+        eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
+        eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
+    }
+
     // --------------------------------------------------- session descriptors
     // designs/protocol/fixtures/session/descriptors-v1.json (session-v1 §4):
     // each descriptor refused (null), or read with its optional fields as

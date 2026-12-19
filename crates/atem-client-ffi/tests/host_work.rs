@@ -757,3 +757,40 @@ fn every_gate_case_reads_as_the_vectors_say() {
         );
     }
 }
+
+/// A `work_interrupt` refused for its `rollback` part (host-work-v1 §11.2;
+/// agreed with Astation, #120 7808168877), through the bindings' exports:
+/// every `rollback_refusals` case's verdict is `host_work_rollback_refused`'s,
+/// and the host's own reasons are `host_work_rollback_refusal_texts`' after
+/// its prefix.
+#[test]
+fn an_app_reads_a_rollback_refusal() {
+    use atem_client_ffi::host_work::{
+        host_work_rollback_refusal_texts, host_work_rollback_refused,
+    };
+    let file = vectors();
+    let cases = file["rollback_refusals"].as_array().unwrap();
+    assert_eq!(cases.len(), 11);
+    for case in cases {
+        assert_eq!(
+            host_work_rollback_refused(case["detail"].as_str().unwrap().into()),
+            case["rollback_refused"].as_bool().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+    let texts = host_work_rollback_refusal_texts();
+    let detail = |name: &str| {
+        cases.iter().find(|c| c["name"] == name).unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (name, why) in [
+        ("rollback_of_a_rollback", &texts.rollback_of_a_rollback),
+        ("already_rolled_back", &texts.already_rolled_back),
+        ("hosting_paused", &texts.hosting_paused),
+    ] {
+        assert_eq!(detail(name), format!("{}{why}", texts.prefix), "{name}");
+    }
+}

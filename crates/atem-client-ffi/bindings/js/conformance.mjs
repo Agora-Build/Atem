@@ -2704,6 +2704,22 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
   eq(m.hostWorkInterruptRollbackAllowed([]), false, "none");
 });
 
+// A work_interrupt refused for its rollback part (host-work-v1 §11.2;
+// agreed with Astation, #120 7808168877): each rollback_refusals case's
+// verdict is hostWorkRollbackRefused's (the stop alone would be served), and
+// the host's own reasons are hostWorkRollbackRefusalTexts' after its prefix.
+check("host work: rollback refusals", () => {
+  eq(requests.rollback_refusals.length, 11);
+  for (const c of requests.rollback_refusals) {
+    eq(m.hostWorkRollbackRefused(c.detail), c.rollback_refused, c.name);
+  }
+  const texts = m.hostWorkRollbackRefusalTexts();
+  const detail = (name) => requests.rollback_refusals.find((c) => c.name === name).detail;
+  eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback");
+  eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back");
+  eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused");
+});
+
 // ------------------------------------------------------ session descriptors
 // designs/protocol/fixtures/session/descriptors-v1.json (session-v1 §4): each
 // descriptor refused (null), or read with its optional fields as the case

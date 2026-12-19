@@ -2,7 +2,9 @@
 
 Status: owner decisions 2026-12-15. The wire (`work_interrupt`'s
 `rollback`, feature `host.interrupt_rollback`) and the rollback wording are
-**owner decision 2026-12-15, for Astation's agreement**. Built on branch
+**owner decision 2026-12-15, agreed with Astation, #120 7808168877**
+(readings 1 to 5; reading 4's refusal texts made contract at Astation's
+ask, §3). Built on branch
 `feat/interrupt-rollback`. Replaces the design agreed in #120 7689759379
 (withdrawn, §6) and the two-call composition #263 first proposed.
 
@@ -57,7 +59,7 @@ delegated task, the caller's authority). Then, with `rollback`:
 - **A task that started and is still running:** the Esc, as today. The
   rollback task is queued to the **same session** and runs **next**: right
   after the stopped turn, ahead of the tasks already queued there
-  (**owner decision 2026-12-15, for Astation's agreement**; the one
+  (**owner decision 2026-12-15, agreed with Astation, #120 7808168877**; the one
   exception to FIFO per session, host-work-v1 §4 "Dispatch"). While the
   turn isn't shown running yet (its prompt just pasted) or is being rebound
   after a restart, a durable interrupt intent (reason `stop`) is stored
@@ -85,7 +87,7 @@ says "if any".
 | Route | `direct` for a native member holding `control` (designs/task-results.md §2.2: it needs no route); else the interrupted task's own route at its current revision |
 | Target | The interrupted task's session and process generation |
 | Workflow | The interrupted task's |
-| Deadline | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own deadline never cuts a rollback off half done (**Atem's choice, for Astation's agreement**: the request names none) |
+| Deadline | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own deadline never cuts a rollback off half done (**Atem's choice, agreed with Astation, #120 7808168877**: the request names none) |
 | Context, attachments | None |
 | Its record | `rollback_of`: the interrupted task's id. Its stored prompt is only Atem's instruction, untagged (for the chat's task mark, and for a build that doesn't know `rollback_of`), never a copy rendered with a tag |
 | Order | Next on its session: after the turn it follows, ahead of the tasks queued there. Behind an interrupted task of unknown outcome it waits, as any task does, until that task's deadline or its `work_resolve` |
@@ -127,20 +129,29 @@ aren't carried.
   requester, any exchange `id`) is a plain `work_interrupt`: the Esc if the
   turn runs and hasn't had one in this run, never a second task, and the
   task's current status, as a `work_enqueue` retry answers.
-- **A rollback task can't be rolled back** (`forbidden`, detail `a rollback
-  task can't be rolled back`): it would stay ahead of its session's queue.
-  A plain `work_interrupt` of one is served.
+- **A rollback task can't be rolled back** (`forbidden`, detail `rollback
+  task refused: a rollback task can't be rolled back`): it would stay ahead
+  of its session's queue. A plain `work_interrupt` of one is served.
 - **One rollback task per task.** A request naming another rollback id for
-  a task that has one is `forbidden`, detail `the task already has a
-  rollback task`, nothing written, no Esc: no sender keeps the head of a
-  session's queue, and a double tap never has the agent undo the same work
-  twice. The first request again stays a retry.
+  a task that has one is `forbidden`, detail `rollback task refused: the
+  task already has a rollback task`, nothing written, no Esc: no sender
+  keeps the head of a session's queue, and a double tap never has the agent
+  undo the same work twice. The first request again stays a retry.
 - **A different request reusing the rollback id** (another task's
   interrupt, another requester, a `work_enqueue` of that id) is
   `request_id_reused`, as for `work_enqueue`.
-- **While hosting is paused** a `work_interrupt` with `rollback` is `busy`:
-  a stop alone is served then (§11.2), and the rollback is a new task. With
-  the session journal halted it is `busy`, as without `rollback`.
+- **While hosting is paused** a `work_interrupt` with `rollback` is `busy`,
+  detail `rollback task refused: hosting is paused`, once the stop's own
+  checks passed: a stop alone is served then (§11.2), and the rollback is a
+  new task. With the session journal halted it is `busy`, as without
+  `rollback`.
+- **The refusal texts are contract** (**agreed with Astation, #120
+  7808168877**; host-work-v1 §11.2): every refusal of the rollback part
+  alone, and only such a refusal, starts with `rollback task refused: `, so
+  one match tells the phone that Stop alone still works, and it offers
+  that. The host's own reasons after the prefix are exactly the three
+  above; vectors `requests-v1.json`'s `rollback_refusals`, the reader
+  `host_work::rollback_refused` (`host_work_rollback_refused`).
 
 **An older host** (no `host.interrupt_rollback`) reads `rollback` as an
 unknown field: its strict reader refuses the request (`invalid_request`), so
@@ -181,6 +192,16 @@ before an older build runs on it.
   `rollback` when the user chose it, for a running or a done one.
 - Shows the outcome: the stopped task's state, then the rollback task's
   state (`work_query`) and the reply the agent submitted (`reply_query`).
+- **As Astation plans it (#120 7808168877):** the phone saves the rollback
+  id with its task before sending, so a lost answer is resent with the
+  same id (a retry, never `the task already has a rollback task`). A stop
+  shows the task **Stopped** (`failed`, `turn interrupted`); stop and undo
+  shows **Stopped** with an **Undo** row under it (Queued, Undoing, Undo
+  finished, or Undo failed), never "rolled back", since only the agent
+  knows; a done task offers Undo only, while its session runs; an
+  unstarted task Delete (`work_cancel`). It asks `work_query` of the
+  rollback id, since the answer doesn't say whether an undo was queued,
+  and offers the stop alone on a `rollback task refused: ` detail (§3).
 
 ## 6. Withdrawn
 
