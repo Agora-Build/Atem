@@ -665,6 +665,23 @@ fn the_paused_pass_serves_only_the_stops() {
         rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
         assert_eq!(stored_record(&rig, &v1).delegated, None);
         blocked(&mut rig, &v1, behind).await;
+        // Another principal's delegated task (the phone, its owner, only
+        // reads it): no answer may tell it from a task the host doesn't
+        // have (§11.2's no-disclosure rule; re-review m2).
+        let theirs = phone_task(&mut rig, &phone, "PAUSED_THEIRS", start + HOUR);
+        blocked(&mut rig, &theirs, behind).await;
+        {
+            let mut r = stored_record(&rig, &theirs);
+            r.principal = "member:dev-other".into();
+            r.delegated.as_mut().unwrap().principal = "member:dev-other".into();
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .save_work(&r)
+                .unwrap();
+        }
         // The engine lists host work and `host.delegated` (hosting on).
         rig.bridge.r9.set_delegated_features(true, false);
         rig.bridge.r9.enable_host_work(true);
@@ -697,6 +714,15 @@ fn the_paused_pass_serves_only_the_stops() {
         let cancel_v1 = send(
             &mut rig,
             json!({"op": "work_cancel", "host": host, "task_id": v1}),
+        );
+        let cancel_theirs = send(
+            &mut rig,
+            json!({"op": "work_cancel", "host": host, "task_id": theirs}),
+        );
+        let cancel_unknown = send(
+            &mut rig,
+            json!({"op": "work_cancel", "host": host,
+                "task_id": uuid::Uuid::new_v4().to_string()}),
         );
         // `runtime.toml` stops loading before the pass takes them.
         let config = std::mem::take(&mut rig.bridge.work.config);
@@ -735,6 +761,25 @@ fn the_paused_pass_serves_only_the_stops() {
         // it), the task as it was.
         assert_eq!(replies[&cancel_v1]["code"], "busy", "{replies:?}");
         assert_eq!(settled(&rig, &v1), (WorkState::Blocked, behind.into()));
+        // Another principal's task and an unknown id: the same answer.
+        let answer = |id: &str| {
+            let mut reply = replies[id].clone();
+            for key in ["id", "re"] {
+                reply.as_object_mut().unwrap().remove(key);
+            }
+            reply
+        };
+        assert_eq!(
+            answer(&cancel_theirs),
+            answer(&cancel_unknown),
+            "{replies:?}"
+        );
+        assert_eq!(answer(&cancel_unknown)["code"], "busy");
+        assert_ne!(
+            settled(&rig, &theirs).0,
+            WorkState::Cancelled,
+            "not cancelled"
+        );
         assert!(pending_write(&rig, &attempt).is_some(), "the Esc written");
         rig.until(|r| escs(r) == 1).await;
         // Sent while paused: taken by the engine and served too.

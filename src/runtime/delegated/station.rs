@@ -185,7 +185,10 @@ pub enum Inbound {
 ///   7808168877). On a link whose refusals are echoed (it announced
 ///   `host.native_mail`), a `mailbox_done_refused` with no echo while a
 ///   retired store's done is live goes to the client(s) with one, and
-///   holds only those (review I2: never the current mailbox's dones).
+///   holds only those (review I2: never the current mailbox's dones). An
+///   unechoed refusal of the current mailbox's own done arriving then holds
+///   only the retired dones too, at the cost of one extra 35 s round for
+///   the own done (re-review m1).
 /// - A put's answer: host senders' puts client's (only they put).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailTo {
@@ -1012,7 +1015,10 @@ impl Station {
             Ok(MailboxToHost::SyncRefused { mailbox_id, .. }) => echoed(mailbox_id)
                 .unwrap_or_else(|| refused(self.native.live_sync(), self.mailbox.live_sync())),
             // On a link whose refusals are echoed, one with no echo while a
-            // retired store's done is live is about those (review I2).
+            // retired store's done is live is about those (review I2). One
+            // that was in fact the current mailbox's own done's holds only
+            // the retired dones: the own done, unanswered, goes again after
+            // 35 s (one extra round, re-review m1).
             Ok(MailboxToHost::DoneRefused { mailbox_id, .. }) => echoed(mailbox_id)
                 .or_else(|| {
                     let (native, host) = (

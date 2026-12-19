@@ -3757,8 +3757,12 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
     (an uncovered service's, a browser grant's) keeps the paused `busy`:
     its rule reads its route, which a `runtime.toml` that doesn't load
     can't give, and a `forbidden` from that would fence it (a file that
-    doesn't load pauses, never fences). A channel welcomed during the
-    pause still gets `busy`. `work_complete` stays `busy` while paused.
+    doesn't load pauses, never fences). So does one the caller may not
+    cancel (another principal's task, the owner's of a delegated task):
+    after its existence and authority checks it gets `busy`, as an unknown
+    id does, so nothing tells them apart (the no-disclosure rule above).
+    A channel welcomed during the pause still gets `busy`. `work_complete`
+    stays `busy` while paused.
   - **What else.** Every other host-work request stays `busy`. The
     session op `control_records` (host senders' later interrupts) is taken
     the same way, from a channel whose welcome listed `host.senders`

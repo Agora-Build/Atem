@@ -2120,7 +2120,18 @@ impl HostBridge {
                         _ => false,
                     };
                 let reply = if served {
-                    self.work_request(&request.attachment, &request.request, cx)
+                    let reply = self.work_request(&request.attachment, &request.request, cx);
+                    // A `work_cancel` it doesn't serve after its existence and
+                    // authority checks (a task the caller may not cancel) is
+                    // `busy`, as an unknown or a v1 task's is while paused:
+                    // nothing tells them apart (§11.2's no-disclosure rule;
+                    // re-review m2).
+                    match (&request.request, reply) {
+                        (hw::Request::Cancel { .. }, Err(e)) if e.code == "forbidden" => {
+                            Err("busy".into())
+                        }
+                        (_, reply) => reply,
+                    }
                 } else {
                     Err("busy".into())
                 };
