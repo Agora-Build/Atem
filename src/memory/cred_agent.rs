@@ -1,12 +1,13 @@
 //! The cred agent: this device's unlocked keys, in memory only, like
-//! ssh-agent. It never talks to the network: the CLI carries its requests
-//! to Astation and Astation's answers back. Keys are wiped on `Lock` and
-//! when the process exits. See designs/e2e-encryption.md "Keys on disk (atem)".
-use anyhow::{Context, Result, anyhow, bail};
+//! ssh-agent. It never talks to the network: the runtime carries its
+//! requests to the custodians and the Station, and their answers back (unlock
+//! custody, `custody.rs`, `custody_grant.rs`; v1's unlock through the home
+//! Astation and its storage-key escrow are retired at the cutover). Keys are
+//! wiped on `Lock` and when the process exits. See designs/e2e-encryption.md
+//! "Keys on disk (atem)" and "Unlock custody (#234)".
+use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, SignedModes};
@@ -14,20 +15,16 @@ use crate::memory::cred_keys::{
     CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredNameRow, CredScope, Holder,
     LIST_UNAVAILABLE,
 };
-use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
 use crate::memory::crypto::EncryptionMode;
 use crate::memory::custody;
 use crate::memory::custody_grant;
-use crate::memory::grant::{GrantWire, hpke_open, hpke_seal, open_grant as open_sealed_grant};
-use crate::memory::statements::{
-    SignedWire, StorageAbandon, StorageConfirm, StorageRotate, UnlockRequest, sealed_hash,
-    storage_key_info, unlock_info,
-};
+use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
+use crate::memory::grant::{GrantWire, open_grant as open_sealed_grant};
+use crate::memory::statements::{SignedWire, UnlockRequest};
 use crate::memory::storage_key::{
-    CheckedGrant, SealedDeviceKeys, StorageKey, StorageRotation, UnlockGrantWire,
-    check_storage_ack, check_unlock_grant, new_storage_key, new_storage_kid, promote_next,
+    SealedDeviceKeys, StorageKey, UnlockGrantWire, new_storage_key, new_storage_kid,
 };
-use crate::memory::trust::{AstationTrust, TrustStore};
+use crate::memory::trust::TrustStore;
 use crate::memory::verification::{
     NewestStates, effective_state, effective_state_with, newest_states,
 };
@@ -105,23 +102,7 @@ pub fn build_id() -> &'static str {
 }
 
 /// Appended to key-file errors, which never stop the agent (it starts locked).
-pub const RESET: &str = "To set this device up again: move ~/.config/atem/cred into a backup folder (don't delete it: its device_keys.sealed holds the memory encryption key and its older keys, which older data may need), then run `atem unpair` and `atem pair`. Astation grants the current memory key again; older keys come back only from that backup.";
-
-/// A device verified under an `atem_id` outside the id rule (a non-ASCII
-/// one an older build made) can't ask for its keys: its request would name
-/// a device id no reader takes, its own read-back included (the one strict
-/// `UnlockRequest::parse`; atem_id is ASCII only, owner decision
-/// 2026-12-16). Said with the way out, the device-key reset, rather than
-/// a bare `malformed`.
-fn unlockable_device_id(device_id: &str) -> Result<()> {
-    if atem_client::membership::entry::id_ok(device_id) {
-        return Ok(());
-    }
-    bail!(
-        "this device was verified under the id \"{}\", which isn't ASCII, so its keys can't be unlocked. {RESET}",
-        device_id.escape_debug()
-    )
-}
+pub const RESET: &str = "To set this device up again: run `atem unpair`, then `atem pair`. The new pairing draws fresh device keys and sets these key files aside as <name>.retired-<stamp> (keep them a while: they hold older memory keys, which older data may need); Astation grants the current memory key again.";
 
 /// What the agent serves. Only the same user can reach it (agent_socket.rs).
 /// Fields that carry secrets are `Zeroizing`.
@@ -138,8 +119,9 @@ pub enum Request {
         astation_id: String,
         current_project: Option<String>,
     },
-    /// Keys handed over at the first verification (same-user socket): the
-    /// agent holds them unlocked until Astation has their storage key.
+    /// Keys handed over at a verification (same-user socket): the agent
+    /// holds them unlocked until the first custody rotation seals their
+    /// storage key to the custodians.
     LoadUnlocked {
         device_id: String,
         device: Zeroizing<String>,
@@ -156,12 +138,6 @@ pub enum Request {
         astation_id: String,
         grant: GrantWire,
     },
-    /// Verification only: opens a grant against pins not saved yet, to
-    /// check it, and drops `K`.
-    CheckGrant {
-        grant: GrantWire,
-        trust: AstationTrust,
-    },
     /// Field operations with the account's `K` (account_keys.rs), in order.
     Crypt {
         astation_id: String,
@@ -177,34 +153,6 @@ pub enum Request {
         state_epoch: u64,
         mode: String,
         kid: String,
-    },
-    /// Starts an unlock through the home Astation: a single-use X25519 key.
-    BeginUnlock {
-        astation_id: String,
-    },
-    /// Astation's answer to the request built from the challenge.
-    FinishUnlock {
-        astation_id: String,
-        request: String,
-        grant: UnlockGrantWire,
-    },
-    /// Rotation phase 1: a new storage key for the home Astation.
-    BeginRotation {
-        astation_id: String,
-    },
-    /// The rotation in progress (phase 1 done, not yet confirmed), unchanged,
-    /// so the CLI can resend it: Astation accepts an identical resend.
-    PendingRotation,
-    /// Rotation phase 3, after Astation's signed acknowledgement.
-    ConfirmRotation {
-        astation_id: String,
-        ack: SignedWire,
-    },
-    /// Gives up a pending key Astation holds for a rotation this device no
-    /// longer has a file for.
-    AbandonPending {
-        astation_id: String,
-        storage_kid: String,
     },
     /// Account Credentials (e2e-encryption.md "Reading" step 3; #236
     /// question 6): `scope_hmac` of each scope and, in each, `name_hmac` of
@@ -282,6 +230,14 @@ pub enum Request {
         request: String,
         grant: UnlockGrantWire,
     },
+    /// The unlock these requests (the host's own statements, base64) belong
+    /// to ended otherwise (denied, expired, cancelled): their `E`s are
+    /// dropped before the end is reported, so a grant for one of them after
+    /// it finds no unlock in flight (custody_grant.rs; the custody plan's
+    /// row 13).
+    CustodyUnlockEnd {
+        requests: Vec<String>,
+    },
     /// Wipes the keys. With `stop` (`atem cred lock`), the agent then stops
     /// listening, lets requests in flight finish (briefly) and exits; an
     /// agent from before the field ignores it and only wipes.
@@ -300,7 +256,7 @@ pub enum Reply {
     Status {
         unlocked: bool,
         storage_kid: Option<String>,
-        escrowed: bool,
+        custodian_held: bool,
         /// The agent's `build_id`.
         build: String,
         /// The binary frames the agent reads on this connection
@@ -326,9 +282,6 @@ pub enum Reply {
     GrantInstalled {
         kid: String,
     },
-    GrantChecked {
-        kid: String,
-    },
     Crypted {
         results: Vec<CryptOut>,
     },
@@ -337,29 +290,6 @@ pub enum Reply {
     },
     MigrationComplete {
         completion: SignedWire,
-    },
-    UnlockChallenge {
-        e_pub: String,
-        nonce: String,
-        storage_kid: String,
-        device_id: String,
-        account: String,
-    },
-    Unlocked {
-        storage_kid: String,
-    },
-    Rotation {
-        rotation: StorageRotation,
-    },
-    PendingRotation {
-        rotation: Option<StorageRotation>,
-    },
-    Confirmed {
-        storage_kid: String,
-        confirm: SignedWire,
-    },
-    Abandoned {
-        abandon: SignedWire,
     },
     CredHmacs {
         scopes: Vec<CredHmacs>,
@@ -395,8 +325,11 @@ pub struct AgentStatus {
     pub unlocked: bool,
     /// The storage key the keys are sealed under (the file's, while locked).
     pub storage_kid: Option<String>,
-    /// Whether the home Astation holds that storage key.
-    pub escrowed: bool,
+    /// Whether a custodian holds that storage key (the agent unlocked with
+    /// a custodian's grant, or completed a custody rotation since: row 8's
+    /// R42); false while unlocked from a fresh pairing's keys (custody
+    /// pending) and while locked.
+    pub custodian_held: bool,
     /// The agent was started by another atem build than this one.
     pub older_build: bool,
     /// The agent's build.
@@ -415,36 +348,19 @@ struct Unlocked {
     device_id: String,
     storage_kid: String,
     storage_key: StorageKey,
-    escrowed: bool,
-    /// Opened with the `.prev` file: Astation may not hold the current key,
-    /// so no rotation until an unlock opens the current file.
+    /// A custodian holds `storage_key` ([`AgentStatus::custodian_held`]).
+    custodian_held: bool,
+    /// Opened with a `.prev` file custody doesn't record: the current file
+    /// may hold keys it lacks, so no rotation until an unlock opens the
+    /// current file.
     via_prev: bool,
     /// `accounts` dropped retired keys the sealed file still carries (a
     /// best-effort re-seal failed): the next call writes the file again.
     unsaved: bool,
 }
 
-/// The single-use key of an unlock in progress. `StaticSecret` zeroizes on drop.
-struct PendingUnlock {
-    astation_id: String,
-    /// The storage key the challenge named; the request must name the same.
-    storage_kid: String,
-    e_secret: StaticSecret,
-    e_pub: [u8; 32],
-    nonce: [u8; 32],
-}
-
-/// A storage key sent to Astation and not yet acknowledged.
-struct PendingRotation {
-    storage_kid: String,
-    storage_key: StorageKey,
-    /// The first escrow of the current key: nothing to rename.
-    initial: bool,
-    /// What phase 1 returned, for an identical resend.
-    wire: StorageRotation,
-}
-
-/// What the CLI needs to build and sign an unlock request.
+/// What the runtime needs to build and sign an unlock request
+/// (`custody_unlock_begin`'s challenge).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnlockChallenge {
     pub e_pub: [u8; 32],
@@ -454,8 +370,9 @@ pub struct UnlockChallenge {
     pub account: String,
 }
 
-/// The CLI's half: the `atem-unlock-request-v1` statement for `challenge`,
-/// signed by the unlock-auth key. Auto-unlock tickets come in build step 7.
+/// The runtime's half: the `atem-unlock-request-v1` statement for
+/// `challenge`, signed by the unlock-auth key. Auto-unlock tickets come in
+/// build step 7.
 pub fn build_unlock_request(
     challenge: &UnlockChallenge,
     boot_id: &str,
@@ -479,16 +396,14 @@ pub fn build_unlock_request(
 pub struct CredAgent {
     paths: CredPaths,
     unlocked: Option<Unlocked>,
-    pending_unlock: Option<PendingUnlock>,
-    pending_rotation: Option<PendingRotation>,
     /// Credential keys opened from grants, until a lock (cred_keys.rs).
     creds: CredKeyring,
     /// Unlock custody's running rotation: its storage key lives only here
     /// (custody.rs), until it completes, is abandoned or a lock.
     custody: Option<custody::Live>,
     /// Unlock custody's unlock in flight: each request's `E`
-    /// (custody_grant.rs), until a grant opens the file, a new unlock or a
-    /// lock.
+    /// (custody_grant.rs), until a grant opens the file, the unlock ends
+    /// otherwise (`custody_unlock_end`), a new unlock or a lock.
     custody_unlock: custody_grant::Unlocking,
     /// Unlock custody: an unlock since the last complete rotation (set at
     /// every unlock, cleared at a completion and a lock; in memory, as a
@@ -588,30 +503,10 @@ fn modes_of(newest: &NewestStates) -> SignedModes {
         .collect()
 }
 
-/// Opens a sealed device-keys file only when its header names the device and
-/// the storage key the caller expects; anything else fails closed.
-pub(crate) fn open_sealed_checked(
-    sealed: &SealedDeviceKeys,
-    device_id: &str,
-    storage_kid: &str,
-    storage_key: &[u8; 32],
-    unlock_auth: UnlockAuthKey,
-) -> Result<(DeviceKeys, AccountKeys)> {
-    if sealed.device_id != device_id {
-        bail!("device_keys.sealed belongs to another device");
-    }
-    if sealed.storage_kid != storage_kid {
-        bail!(
-            "device_keys.sealed is under storage key {}, not {storage_kid}",
-            sealed.storage_kid
-        );
-    }
-    sealed.open_with_accounts(storage_key, unlock_auth)
-}
-
 impl CredAgent {
     /// An agent for the key files in `paths`: locked, unless a plain
-    /// `device_keys` file is migrated (then unlocked, not yet escrowed).
+    /// `device_keys` file is sealed (then unlocked, its storage key not yet
+    /// held by a custodian: custody pending).
     /// First it sweeps the temps crashed writers left beside those files.
     /// A migration or key-file error never stops the agent: it starts locked
     /// and logs the error and how to start over.
@@ -633,8 +528,6 @@ impl CredAgent {
         let mut agent = Self {
             paths,
             unlocked: None,
-            pending_unlock: None,
-            pending_rotation: None,
             creds: CredKeyring::default(),
             custody: None,
             custody_unlock: custody_grant::Unlocking::default(),
@@ -823,34 +716,10 @@ impl CredAgent {
             Request::InstallGrant { astation_id, grant } => {
                 self.install_grant(&astation_id, &grant)
             }
-            Request::CheckGrant { grant, trust } => {
-                let opened = open_sealed_grant(&trust, &self.unlocked()?.keys, &grant)?;
-                Ok(Reply::GrantChecked { kid: opened.kid })
-            }
             Request::Crypt { astation_id, ops } => self.crypt(&astation_id, ops),
             Request::HeldKid { astation_id } => self.held_kid(&astation_id),
             Request::MigrationComplete { astation_id, state_epoch, mode, kid } =>
                 self.migration_complete(&astation_id, state_epoch, &mode, &kid),
-            Request::BeginUnlock { astation_id } => self.begin_unlock(&astation_id),
-            Request::FinishUnlock {
-                astation_id,
-                request,
-                grant,
-            } => self.finish_unlock(&astation_id, &request, &grant),
-            Request::BeginRotation { astation_id } => self.begin_rotation(&astation_id),
-            Request::PendingRotation => Ok(Reply::PendingRotation {
-                rotation: self
-                    .pending_rotation
-                    .as_ref()
-                    .map(|pending| pending.wire.clone()),
-            }),
-            Request::ConfirmRotation { astation_id, ack } => {
-                self.confirm_rotation(&astation_id, &ack)
-            }
-            Request::AbandonPending {
-                astation_id,
-                storage_kid,
-            } => self.abandon_pending(&astation_id, &storage_kid),
             Request::CredHmacs {
                 grant,
                 scopes,
@@ -878,12 +747,10 @@ impl CredAgent {
                 supersede,
             } => {
                 let keys = self.unlocked.as_ref().map(custody_keys);
-                let v1_pending = self.pending_rotation.is_some();
                 custody::begin(
                     &self.paths,
                     keys,
                     &mut self.custody,
-                    v1_pending,
                     created_at,
                     reason,
                     supersede,
@@ -929,7 +796,7 @@ impl CredAgent {
                     .expect("custody::complete needs the keys");
                 unlocked.storage_kid = kid;
                 unlocked.storage_key = key;
-                unlocked.escrowed = true;
+                unlocked.custodian_held = true;
                 unlocked.via_prev = false;
                 Ok(Reply::CustodyCompleted(completed))
             }
@@ -962,8 +829,6 @@ impl CredAgent {
                     &request,
                     &grant,
                 )?;
-                // A single-use key of the v1 flow has nothing left to open.
-                self.pending_unlock = None;
                 self.unlocked = Some(Unlocked {
                     keys: opened.keys,
                     accounts: opened.accounts,
@@ -972,14 +837,18 @@ impl CredAgent {
                     storage_key: opened.storage_key,
                     // A custodian holds the key it was opened with (R42:
                     // "held outside the host"; no escrow field is written).
-                    escrowed: true,
+                    custodian_held: true,
                     via_prev: opened.unlocked.via_prev,
                     unsaved: false,
                 });
                 self.prune_retired();
                 Ok(Reply::CustodyUnlocked(opened.unlocked))
             }
-            // Always allowed: until Astation holds the storage key, the plain
+            Request::CustodyUnlockEnd { requests } => {
+                custody_grant::end(&mut self.custody_unlock, &requests);
+                Ok(Reply::Done)
+            }
+            // Always allowed: until a custody rotation completes, the plain
             // device_keys file stays on disk and is re-sealed at the next start.
             Request::Lock { .. } => {
                 self.wipe();
@@ -991,8 +860,6 @@ impl CredAgent {
     /// Drops every secret; their types zeroize on drop.
     fn wipe(&mut self) {
         self.unlocked = None;
-        self.pending_unlock = None;
-        self.pending_rotation = None;
         self.custody = None;
         self.custody_unlock.clear();
         self.trust_cache = None;
@@ -1039,11 +906,11 @@ impl CredAgent {
             Some(unlocked) => Reply::Status {
                 unlocked: true,
                 storage_kid: Some(unlocked.storage_kid.clone()),
-                escrowed: unlocked.escrowed,
+                custodian_held: unlocked.custodian_held,
                 build: build_id().to_string(),
                 frames: None,
                 creds: Some(CREDS_VERSION),
-                custody: custody::served().then_some(custody::CUSTODY_VERSION),
+                custody: Some(custody::CUSTODY_VERSION),
             },
             None => Reply::Status {
                 unlocked: false,
@@ -1052,11 +919,11 @@ impl CredAgent {
                     .into_iter()
                     .find_map(|path| SealedDeviceKeys::load_from(path).ok().flatten())
                     .map(|sealed| sealed.storage_kid),
-                escrowed: false,
+                custodian_held: false,
                 build: build_id().to_string(),
                 frames: None,
                 creds: Some(CREDS_VERSION),
-                custody: custody::served().then_some(custody::CUSTODY_VERSION),
+                custody: Some(custody::CUSTODY_VERSION),
             },
         }
     }
@@ -1083,16 +950,14 @@ impl CredAgent {
             *decode32(unlock_auth, "unlock-auth key")?,
         );
         let storage_key = decode32(storage_key, "storage key")?;
-        self.pending_unlock = None;
         self.custody_unlock.clear();
-        self.pending_rotation = None;
         self.unlocked = Some(Unlocked {
             keys,
             accounts: AccountKeys::default(),
             device_id,
             storage_kid,
             storage_key,
-            escrowed: false,
+            custodian_held: false,
             via_prev: false,
             unsaved: false,
         });
@@ -1240,8 +1105,8 @@ impl CredAgent {
     }
 
     /// Writes the sealed file this agent holds the storage key for (and a
-    /// pending rotation's `.next`) again, with `accounts`, under the storage
-    /// keys they already use (temp file, fsync, rename). Only a file whose
+    /// running custody rotation's `.next`) again, with `accounts`, under the
+    /// storage keys they already use (temp file, fsync, rename). Only a file whose
     /// header names the storage kid the agent holds is ever rewritten:
     /// another kid there means another run changed it, and that file is
     /// left alone. A crash leaves the old or the new file, both opened by
@@ -1268,30 +1133,9 @@ impl CredAgent {
                 unlocked.storage_kid
             );
         }
-        // A rotation in progress promotes .next: it must carry the same keys.
-        // Written first, so a failure leaves the current file as it was.
-        if let Some(pending) = &self.pending_rotation
-            && !pending.initial
-        {
-            if let Some(next) = SealedDeviceKeys::load_from(&self.paths.device_keys_next)?
-                && (next.device_id != unlocked.device_id || next.storage_kid != pending.storage_kid)
-            {
-                bail!(
-                    "device_keys.sealed.next is under storage key {}, not the pending rotation's ({})",
-                    next.storage_kid,
-                    pending.storage_kid
-                );
-            }
-            SealedDeviceKeys::seal_with(
-                &unlocked.keys,
-                accounts,
-                &unlocked.device_id,
-                &pending.storage_kid,
-                &pending.storage_key,
-            )?
-            .save_to(&self.paths.device_keys_next)?;
-        }
-        // Unlock custody's running rotation promotes .next too.
+        // Unlock custody's running rotation promotes .next: it must carry
+        // the same keys. Written first, so a failure leaves the current
+        // file as it was.
         if let Some(live) = &self.custody {
             if let Some(next) = SealedDeviceKeys::load_from(&self.paths.device_keys_next)?
                 && (next.device_id != unlocked.device_id || next.storage_kid != live.storage_kid())
@@ -1322,412 +1166,14 @@ impl CredAgent {
         Ok(())
     }
 
-    /// The pins of the home Astation, which must be `astation_id`.
-    fn home(&self, astation_id: &str) -> Result<AstationTrust> {
-        let store = TrustStore::load_from(&self.paths.trust)?;
-        let home = store.home().ok_or_else(|| {
-            anyhow!("this device has no home Astation yet; run `atem pair verify` to verify it")
-        })?;
-        if home != astation_id {
-            bail!(
-                "this device's keys unlock through its home Astation ({home}), not {astation_id}"
-            );
-        }
-        store
-            .verified(home)
-            .cloned()
-            .ok_or_else(|| anyhow!("the home Astation's pins are missing; run `atem pair verify`"))
-    }
-
-    fn begin_unlock(&mut self, astation_id: &str) -> Result<Reply> {
-        if self.unlocked.is_some() {
-            bail!("this device's keys are already unlocked");
-        }
-        let trust = self.home(astation_id)?;
-        unlockable_device_id(&trust.device_id)?;
-        // The current file decides: only when it is absent (between a
-        // promotion's renames) may a spare be named. Any error reading it
-        // fails closed, so a transient error can't make a request name a
-        // stale .next kid. A damaged spare doesn't matter if a later one reads.
-        let mut sealed = SealedDeviceKeys::load_from(&self.paths.device_keys_sealed)?;
-        let mut spare_error = None;
-        for path in [&self.paths.device_keys_next, &self.paths.device_keys_prev] {
-            if sealed.is_some() {
-                break;
-            }
-            match SealedDeviceKeys::load_from(path) {
-                Ok(file) => sealed = file,
-                Err(error) => spare_error = spare_error.or(Some(error)),
-            }
-        }
-        let sealed = match (sealed, spare_error) {
-            (Some(file), _) => file,
-            (None, Some(error)) => return Err(error),
-            (None, None) => {
-                bail!("this device has no sealed keys; run `atem pair verify` to verify it")
-            }
-        };
-        if sealed.device_id != trust.device_id {
-            bail!("device_keys.sealed belongs to another device id");
-        }
-        let e_secret = StaticSecret::random_from_rng(OsRng);
-        let e_pub = PublicKey::from(&e_secret).to_bytes();
-        let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
-        self.pending_unlock = Some(PendingUnlock {
-            astation_id: astation_id.into(),
-            storage_kid: sealed.storage_kid.clone(),
-            e_secret,
-            e_pub,
-            nonce,
-        });
-        Ok(Reply::UnlockChallenge {
-            e_pub: STANDARD.encode(e_pub),
-            nonce: STANDARD.encode(nonce),
-            storage_kid: sealed.storage_kid,
-            device_id: trust.device_id,
-            account: trust.data_account,
-        })
-    }
-
-    fn finish_unlock(
-        &mut self,
-        astation_id: &str,
-        request: &str,
-        grant: &UnlockGrantWire,
-    ) -> Result<Reply> {
-        // Single use: E is gone after this call, whatever the outcome.
-        let pending = self
-            .pending_unlock
-            .take()
-            .ok_or_else(|| anyhow!("no unlock is in progress; run `atem cred unlock` again"))?;
-        if self.unlocked.is_some() {
-            bail!("this device's keys are already unlocked");
-        }
-        if pending.astation_id != astation_id {
-            bail!("the unlock reply came from a different Astation");
-        }
-        let trust = self.home(astation_id)?;
-        let request_bytes = STANDARD
-            .decode(request)
-            .context("unlock request is not base64")?;
-        let sent = UnlockRequest::parse(&request_bytes)?;
-        if sent.e_pub != pending.e_pub || sent.nonce != pending.nonce {
-            bail!("the unlock reply answers a different request");
-        }
-        if sent.storage_kid != pending.storage_kid {
-            bail!("the unlock request names a different storage key than the challenge");
-        }
-        if sent.account != trust.data_account || sent.device_id != trust.device_id {
-            bail!("the unlock request names another account or device");
-        }
-        let CheckedGrant {
-            grant: granted,
-            request_hash,
-            encapped,
-            ciphertext,
-        } = check_unlock_grant(&trust, &request_bytes, grant)?;
-        let info = unlock_info(
-            &granted.account,
-            &granted.device_id,
-            &granted.storage_kid,
-            &request_hash,
-        );
-        // E's private key is dropped as soon as the storage key is open.
-        let plain = {
-            let e_secret = Zeroizing::new(pending.e_secret.to_bytes());
-            drop(pending);
-            hpke_open(&e_secret, &encapped, &ciphertext, &info)
-                .context("the storage key could not be opened")?
-        };
-        let storage_key: StorageKey = Zeroizing::new(
-            plain
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow!("storage key has the wrong length"))?,
-        );
-        drop(plain);
-        let (sealed, source) = self.sealed_with_kid(&granted.storage_kid)?;
-        let unlock_auth = UnlockAuthKey::load_from(&self.paths.unlock_auth_key)?
-            .ok_or_else(|| anyhow!("unlock_auth_key is missing. {RESET}"))?;
-        let (keys, accounts) = open_sealed_checked(
-            &sealed,
-            &trust.device_id,
-            &granted.storage_kid,
-            &storage_key,
-            unlock_auth,
-        )?;
-        if STANDARD.encode(keys.device_pub()) != trust.device_pub
-            || STANDARD.encode(keys.device_sign_pub()) != trust.device_sign_pub
-        {
-            bail!("the sealed keys aren't this device's pinned keys");
-        }
-        // A lone .prev that Astation just released becomes current again.
-        let source = match source {
-            SealedFile::Prev if !exists(&self.paths.device_keys_sealed)? => {
-                promote_next(&self.paths.device_keys_prev, &self.paths.device_keys_sealed)?;
-                SealedFile::Current
-            }
-            other => other,
-        };
-        match source {
-            // Astation released the key a crashed rotation left pending.
-            SealedFile::Next => promote_keeping_prev(&self.paths)?,
-            // Astation holds the current key, so the file it replaced can go.
-            SealedFile::Current => match std::fs::remove_file(&self.paths.device_keys_prev) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error.into());
-                }
-                _ => {}
-            },
-            SealedFile::Prev => {}
-        }
-        if source != SealedFile::Prev {
-            // The unlock proves Astation holds the key the current file is
-            // now sealed under: record it (`atem status` reads it).
-            TrustStore::update(&self.paths.trust, |store| {
-                store.set_escrowed_kid(&granted.storage_kid);
-                Ok(())
-            })?;
-            // A pending first escrow is settled, so the plain file goes.
-            if source == SealedFile::Current {
-                remove_plain_keys(&self.paths)?;
-            }
-        }
-        // Unlock custody's single-use keys have nothing left to open.
-        self.custody_unlock.clear();
-        self.unlocked = Some(Unlocked {
-            keys,
-            accounts,
-            device_id: trust.device_id,
-            storage_kid: granted.storage_kid.clone(),
-            storage_key,
-            escrowed: true,
-            via_prev: source == SealedFile::Prev,
-            unsaved: false,
-        });
-        self.prune_retired();
-        Ok(Reply::Unlocked {
-            storage_kid: granted.storage_kid,
-        })
-    }
-
-    fn begin_rotation(&mut self, astation_id: &str) -> Result<Reply> {
-        if self.pending_rotation.is_some() {
-            bail!(
-                "a storage-key rotation is already in progress; `atem cred unlock` resends it to Astation"
-            );
-        }
-        let unlocked = self.unlocked.as_ref().ok_or_else(|| anyhow!(LOCKED))?;
-        let trust = self.home(astation_id)?;
-        if unlocked.device_id != trust.device_id {
-            bail!("the unlocked keys belong to another device id");
-        }
-        if unlocked.via_prev {
-            bail!("unlocked with the previous storage key; lock and unlock again before rotating");
-        }
-        // A .next with no rotation in memory is a rotation that died after
-        // Astation may have stored its key: that pending key must be abandoned first.
-        if let Some(stale) = SealedDeviceKeys::load_from(&self.paths.device_keys_next)? {
-            bail!(
-                "device_keys.sealed.next (storage key {}) is left from an interrupted rotation that Astation may hold as pending; `atem cred unlock` abandons that key with Astation, then rotates",
-                stale.storage_kid
-            );
-        }
-        let initial = !unlocked.escrowed;
-        let (old_kid, new_kid, new_key) = if initial {
-            (
-                String::new(),
-                unlocked.storage_kid.clone(),
-                unlocked.storage_key.clone(),
-            )
-        } else {
-            // Never a kid this device abandoned: a replayed abandon could drop it.
-            let kid = TrustStore::load_from(&self.paths.trust)?
-                .pick_storage_kid(&unlocked.storage_kid, new_storage_kid);
-            let key = new_storage_key();
-            // Phase 1: the re-sealed file (with the account keys) waits
-            // beside the current one.
-            SealedDeviceKeys::seal_with(
-                &unlocked.keys,
-                &unlocked.accounts,
-                &unlocked.device_id,
-                &kid,
-                &key,
-            )?
-            .save_to(&self.paths.device_keys_next)?;
-            (unlocked.storage_kid.clone(), kid, key)
-        };
-        let enc_pub = decode32(&trust.astation_enc_pub, "Astation encryption key")?;
-        let (encapped, ciphertext) = hpke_seal(
-            &enc_pub,
-            &storage_key_info(&trust.data_account, &unlocked.device_id, &new_kid),
-            new_key.as_slice(),
-        )?;
-        let statement = StorageRotate {
-            account: trust.data_account.clone(),
-            device_id: unlocked.device_id.clone(),
-            old_storage_kid: old_kid,
-            new_storage_kid: new_kid.clone(),
-            sealed_hash: sealed_hash(&encapped, &ciphertext),
-        }
-        .encode();
-        let rotation = StorageRotation {
-            rotate: unlocked.keys.sign_statement(&statement),
-            encapped_key: STANDARD.encode(encapped),
-            ciphertext: STANDARD.encode(ciphertext),
-        };
-        self.pending_rotation = Some(PendingRotation {
-            storage_kid: new_kid,
-            storage_key: new_key,
-            initial,
-            wire: rotation.clone(),
-        });
-        Ok(Reply::Rotation { rotation })
-    }
-
-    fn confirm_rotation(&mut self, astation_id: &str, ack: &SignedWire) -> Result<Reply> {
-        let trust = self.home(astation_id)?;
-        // Nothing is consumed until the ack checks out: a forged or stale ack
-        // must not cancel the rotation Astation is really holding.
-        let pending = self
-            .pending_rotation
-            .as_ref()
-            .ok_or_else(|| anyhow!("no storage-key rotation is in progress"))?;
-        check_storage_ack(&trust, &pending.storage_kid, ack)?;
-        let unlocked = self.unlocked.as_ref().ok_or_else(|| anyhow!(LOCKED))?;
-        if !pending.initial {
-            let next = SealedDeviceKeys::load_from(&self.paths.device_keys_next)?
-                .ok_or_else(|| anyhow!("device_keys.sealed.next is missing"))?;
-            if next.storage_kid != pending.storage_kid || next.device_id != trust.device_id {
-                bail!("device_keys.sealed.next is not the file this rotation wrote");
-            }
-        }
-        // Astation holds the key now: record which one.
-        TrustStore::update(&self.paths.trust, |store| {
-            store.set_escrowed_kid(&pending.storage_kid);
-            Ok(())
-        })?;
-        if pending.initial {
-            // Only now does the plain device_keys file go.
-            remove_plain_keys(&self.paths)?;
-        } else {
-            // Phase 3: the new file becomes current. The old one stays as
-            // .prev until an unlock shows Astation really holds the new key.
-            promote_keeping_prev(&self.paths)?;
-        }
-        let confirm = unlocked.keys.sign_statement(
-            &StorageConfirm {
-                account: trust.data_account,
-                device_id: trust.device_id,
-                storage_kid: pending.storage_kid.clone(),
-            }
-            .encode(),
-        );
-        let pending = self.pending_rotation.take().expect("checked above");
-        let first_escrow = pending.initial;
-        let unlocked = self.unlocked.as_mut().expect("checked above");
-        unlocked.storage_kid = pending.storage_kid.clone();
-        unlocked.storage_key = pending.storage_key;
-        unlocked.escrowed = true;
-        if first_escrow {
-            self.prune_retired();
-        }
-        Ok(Reply::Confirmed {
-            storage_kid: pending.storage_kid,
-            confirm,
-        })
-    }
-
-    /// Signs `atem-storage-abandon-v1` for a pending key Astation may hold.
-    /// Only when no rotation in memory and no sealed file carries that kid:
-    /// otherwise the device could strand itself. A stale `.next` with that
-    /// kid is deleted durably first.
-    fn abandon_pending(&mut self, astation_id: &str, storage_kid: &str) -> Result<Reply> {
-        let unlocked = self.unlocked.as_ref().ok_or_else(|| anyhow!(LOCKED))?;
-        let trust = self.home(astation_id)?;
-        if !crate::memory::crypto::valid_kid(storage_kid) {
-            bail!("storage key id must be 8 lowercase hex characters");
-        }
-        // Custodians may hold a custody kid's key: its file is never given up.
-        if custody::names_kid(&self.paths, self.custody.as_ref(), storage_kid) {
-            bail!("storage key {storage_kid} is unlock custody's; it is never abandoned");
-        }
-        if let Some(rotation) = &self.pending_rotation
-            && rotation.storage_kid == storage_kid
-        {
-            bail!("a rotation to storage key {storage_kid} is in progress here");
-        }
-        let next = SealedDeviceKeys::load_from(&self.paths.device_keys_next)?;
-        if let Some(next) = &next
-            && next.storage_kid == storage_kid
-            && self.pending_rotation.is_none()
-        {
-            std::fs::remove_file(&self.paths.device_keys_next)?;
-            #[cfg(unix)]
-            std::fs::File::open(
-                self.paths
-                    .device_keys_next
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or(std::path::Path::new(".")),
-            )?
-            .sync_all()?;
-        }
-        for path in [
-            &self.paths.device_keys_sealed,
-            &self.paths.device_keys_next,
-            &self.paths.device_keys_prev,
-        ] {
-            if let Some(sealed) = SealedDeviceKeys::load_from(path)?
-                && sealed.storage_kid == storage_kid
-            {
-                bail!("a sealed file still carries storage key {storage_kid}");
-            }
-        }
-        // Recorded before it is signed, so the kid is never picked again.
-        TrustStore::update(&self.paths.trust, |store| {
-            store.record_abandoned(storage_kid);
-            Ok(())
-        })?;
-        let abandon = unlocked.keys.sign_statement(
-            &StorageAbandon {
-                account: trust.data_account,
-                device_id: trust.device_id,
-                storage_kid: storage_kid.into(),
-            }
-            .encode(),
-        );
-        Ok(Reply::Abandoned { abandon })
-    }
-
-    /// The sealed file the released key belongs to: the current one, the
-    /// `.next` a rotation left when it crashed after Astation stored the key,
-    /// or the `.prev` a promotion kept when Astation turned out to hold only
-    /// the older key.
-    fn sealed_with_kid(&self, storage_kid: &str) -> Result<(SealedDeviceKeys, SealedFile)> {
-        for (path, which) in [
-            (&self.paths.device_keys_sealed, SealedFile::Current),
-            (&self.paths.device_keys_next, SealedFile::Next),
-            (&self.paths.device_keys_prev, SealedFile::Prev),
-        ] {
-            if let Some(sealed) = SealedDeviceKeys::load_from(path)?
-                && sealed.storage_kid == storage_kid
-            {
-                return Ok((sealed, which));
-            }
-        }
-        bail!("no sealed keys on disk match the storage key Astation released ({storage_kid})")
-    }
-
-    /// A plain `device_keys` file (a step-1 device's, or a fresh device's
-    /// before its first escrow) is authoritative whenever it exists: it stays
-    /// until Astation is known to hold the storage key. Seal it under a new
-    /// storage key (overwriting any earlier sealed file, e.g. from a crashed
-    /// migration or an agent that stopped before the escrow), split out the
-    /// unlock-auth key, record the home Astation. The keys stay unlocked here
-    /// until the CLI sends the storage key to the home Astation (`atem pair`
-    /// or `atem cred unlock`).
+    /// A plain `device_keys` file (a fresh pairing's, before its first
+    /// custody rotation completes, ruling O15) is authoritative whenever it
+    /// exists: it stays until a custody rotation seals the storage key to
+    /// the custodians (`custody::complete` deletes it). Seal it under a new
+    /// storage key (overwriting any earlier sealed file, e.g. from an agent
+    /// that stopped before that rotation), split out the unlock-auth key,
+    /// record the home Astation. The keys stay unlocked here until the
+    /// runtime's first custody rotation completes.
     fn migrate_plain_keys(&mut self) -> Result<()> {
         self.migrate_inner()
             .map_err(|error| anyhow!("{error:#}. {RESET}"))
@@ -1740,15 +1186,6 @@ impl CredAgent {
         // The whole migration reads and writes cred/state.json under its lock.
         let _trust_lock = TrustStore::lock(&self.paths.trust)?;
         let mut trust = TrustStore::load_from(&self.paths.trust)?;
-        // A crash after the first escrow was recorded but before the plain
-        // file went: the sealed file is already escrowed, so just delete it.
-        if let Some(escrowed) = trust.escrowed_kid()
-            && let Some(sealed) = SealedDeviceKeys::load_from(&self.paths.device_keys_sealed)?
-            && sealed.storage_kid == escrowed
-        {
-            remove_plain_keys(&self.paths)?;
-            return Ok(());
-        }
         let Some(home) = trust.home_or_first_verified() else {
             if trust.home_is_set() {
                 eprintln!(
@@ -1771,7 +1208,7 @@ impl CredAgent {
         }
         let storage_key = new_storage_key();
         // The sealed file this overwrites may be from an earlier start whose
-        // key went to Astation unsettled: never reuse its kid.
+        // key went to a custodian unsettled: never reuse its kid.
         let earlier = SealedDeviceKeys::load_from(&self.paths.device_keys_sealed)
             .ok()
             .flatten()
@@ -1799,9 +1236,9 @@ impl CredAgent {
             .save_to(&self.paths.unlock_auth_key)?;
         trust.set_home(&home);
         trust.save_to(&self.paths.trust)?;
-        // The plain file stays until Astation confirms the first escrow.
+        // The plain file stays until the first custody rotation completes.
         eprintln!(
-            "cred agent: sealed device_keys under storage key {storage_kid}; run `atem cred unlock` to hand it to Astation {home}"
+            "cred agent: sealed device_keys under storage key {storage_kid} (Astation {home}); the runtime's first custody rotation seals it to the custodians"
         );
         self.unlocked = Some(Unlocked {
             keys,
@@ -1809,45 +1246,11 @@ impl CredAgent {
             device_id: entry.device_id,
             storage_kid,
             storage_key,
-            escrowed: false,
+            custodian_held: false,
             via_prev: false,
             unsaved: false,
         });
         Ok(())
-    }
-}
-
-/// Which sealed file a released storage key opened.
-#[derive(PartialEq, Eq)]
-enum SealedFile {
-    Current,
-    Next,
-    Prev,
-}
-
-/// Renames the current sealed file to `.prev`, then `.next` over it. A crash
-/// between the renames leaves `.prev` + `.next`, which unlock also accepts.
-fn promote_keeping_prev(paths: &CredPaths) -> Result<()> {
-    if paths.device_keys_sealed.exists() {
-        std::fs::rename(&paths.device_keys_sealed, &paths.device_keys_prev)?;
-    }
-    promote_next(&paths.device_keys_next, &paths.device_keys_sealed)
-}
-
-/// Whether anything (even a dangling symlink) is at `path`.
-fn exists(path: &std::path::Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Deletes the plain `device_keys` file (absent is fine).
-fn remove_plain_keys(paths: &CredPaths) -> Result<()> {
-    match std::fs::remove_file(&paths.device_keys) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
     }
 }
 
@@ -1921,7 +1324,7 @@ pub trait CredAgentApi: Send + Sync {
             Reply::Status {
                 unlocked,
                 storage_kid,
-                escrowed,
+                custodian_held,
                 build,
                 creds,
                 custody,
@@ -1929,7 +1332,7 @@ pub trait CredAgentApi: Send + Sync {
             } => Ok(AgentStatus {
                 unlocked,
                 storage_kid,
-                escrowed,
+                custodian_held,
                 older_build: build != build_id(),
                 build,
                 creds: creds == Some(CREDS_VERSION),
@@ -2000,90 +1403,6 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
-    fn begin_unlock(&self, astation_id: &str) -> Result<UnlockChallenge> {
-        match self.call(Request::BeginUnlock {
-            astation_id: astation_id.into(),
-        })? {
-            Reply::UnlockChallenge {
-                e_pub,
-                nonce,
-                storage_kid,
-                device_id,
-                account,
-            } => Ok(UnlockChallenge {
-                e_pub: *decode32(&e_pub, "unlock key")?,
-                nonce: *decode32(&nonce, "unlock nonce")?,
-                storage_kid,
-                device_id,
-                account,
-            }),
-            _ => unexpected(),
-        }
-    }
-
-    /// Returns the storage key id Astation released.
-    fn finish_unlock(
-        &self,
-        astation_id: &str,
-        request: &str,
-        grant: &UnlockGrantWire,
-    ) -> Result<String> {
-        match self.call(Request::FinishUnlock {
-            astation_id: astation_id.into(),
-            request: request.into(),
-            grant: grant.clone(),
-        })? {
-            Reply::Unlocked { storage_kid } => Ok(storage_kid),
-            _ => unexpected(),
-        }
-    }
-
-    fn begin_rotation(&self, astation_id: &str) -> Result<StorageRotation> {
-        match self.call(Request::BeginRotation {
-            astation_id: astation_id.into(),
-        })? {
-            Reply::Rotation { rotation } => Ok(rotation),
-            _ => unexpected(),
-        }
-    }
-
-    /// The rotation in progress, to resend unchanged; `None` when there is none.
-    fn pending_rotation(&self) -> Result<Option<StorageRotation>> {
-        match self.call(Request::PendingRotation)? {
-            Reply::PendingRotation { rotation } => Ok(rotation),
-            _ => unexpected(),
-        }
-    }
-
-    /// The signed abandon for a pending key id (see `CredAgent::abandon_pending`).
-    fn abandon_pending(&self, astation_id: &str, storage_kid: &str) -> Result<SignedWire> {
-        match self.call(Request::AbandonPending {
-            astation_id: astation_id.into(),
-            storage_kid: storage_kid.into(),
-        })? {
-            Reply::Abandoned { abandon } => Ok(abandon),
-            _ => unexpected(),
-        }
-    }
-
-    /// Returns the new storage key id and the signed confirmation to send.
-    fn confirm_rotation(
-        &self,
-        astation_id: &str,
-        ack: &SignedWire,
-    ) -> Result<(String, SignedWire)> {
-        match self.call(Request::ConfirmRotation {
-            astation_id: astation_id.into(),
-            ack: ack.clone(),
-        })? {
-            Reply::Confirmed {
-                storage_kid,
-                confirm,
-            } => Ok((storage_kid, confirm)),
-            _ => unexpected(),
-        }
-    }
-
     fn load_unlocked(
         &self,
         device_id: &str,
@@ -2113,17 +1432,6 @@ pub trait CredAgentApi: Send + Sync {
             grant: grant.clone(),
         })? {
             Reply::GrantInstalled { kid } => Ok(kid),
-            _ => unexpected(),
-        }
-    }
-
-    /// Checks a grant against pins not saved yet (verification); its kid.
-    fn check_grant(&self, grant: &GrantWire, trust: &AstationTrust) -> Result<String> {
-        match self.call(Request::CheckGrant {
-            grant: grant.clone(),
-            trust: trust.clone(),
-        })? {
-            Reply::GrantChecked { kid } => Ok(kid),
             _ => unexpected(),
         }
     }
@@ -2297,6 +1605,17 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
+    /// Unlock custody: the unlock `requests` (statements sent, base64)
+    /// belong to ended otherwise; their `E`s go (custody_grant.rs).
+    fn custody_unlock_end(&self, requests: &[String]) -> Result<()> {
+        match self.call(Request::CustodyUnlockEnd {
+            requests: requests.to_vec(),
+        })? {
+            Reply::Done => Ok(()),
+            _ => unexpected(),
+        }
+    }
+
     /// Wipes the unlocked keys. (Not `lock`: `Mutex::lock` would shadow it.)
     fn lock_keys(&self) -> Result<()> {
         match self.call(Request::Lock { stop: false })? {
@@ -2431,6 +1750,26 @@ pub fn look(paths: &CredPaths, timeout: std::time::Duration) -> AgentLook {
     Some(found.map(|status| (status, pid)))
 }
 
+/// The running agent's own `custody_status` (`atem status`'s `Custody:`
+/// line when the runtime gives none), asked within `timeout` of an agent
+/// that already runs (never started); `None` when none answers it.
+pub fn look_custody(paths: &CredPaths, timeout: std::time::Duration) -> Option<custody::Status> {
+    let client = crate::memory::agent_socket::CredAgentClient::for_paths(
+        paths,
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        None,
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let status = match client.probe() {
+            Ok(true) => client.custody_status().ok(),
+            _ => None,
+        };
+        let _ = tx.send(status);
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
 /// The running agent, without starting one.
 pub fn running_agent() -> Option<Box<dyn CredAgentApi>> {
     #[cfg(test)]
@@ -2493,9 +1832,7 @@ pub(crate) fn test_agent(paths: &CredPaths) -> std::sync::Mutex<CredAgent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::fake_astation::{
-        ACCOUNT, ASTATION_ID, DEVICE_ID, migrated_device, pin, sealed_device,
-    };
+    use crate::memory::fake_astation::{ACCOUNT, ASTATION_ID, DEVICE_ID, pin, sealed_device};
     use crate::memory::grant::seal_k_grant;
     use crate::memory::statements::FakeAstation;
     use std::sync::Mutex;
@@ -2594,7 +1931,7 @@ mod tests {
             )
             .unwrap();
         let status = agent.status().unwrap();
-        assert!(status.unlocked && !status.escrowed);
+        assert!(status.unlocked && !status.custodian_held);
         assert_eq!(
             agent.public_keys().unwrap(),
             (keys.device_pub(), keys.device_sign_pub())
@@ -2647,9 +1984,9 @@ mod tests {
     }
 
     #[test]
-    fn lock_is_always_allowed_even_before_the_first_escrow() {
-        // A fresh device keeps its plain device_keys file until the first
-        // escrow is confirmed, so locking never loses the only copy.
+    fn lock_is_always_allowed_even_before_the_first_custody_rotation() {
+        // A fresh pairing keeps its plain device_keys file until its first
+        // custody rotation, so locking never loses the only copy.
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
         let keys = DeviceKeys::generate();
@@ -2663,7 +2000,7 @@ mod tests {
         agent
             .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
             .unwrap();
-        assert!(!agent.status().unwrap().escrowed);
+        assert!(!agent.status().unwrap().custodian_held);
         agent.lock_keys().unwrap();
         assert!(!agent.status().unwrap().unlocked);
     }
@@ -2697,12 +2034,12 @@ mod tests {
         let agent = agent(&paths);
         let status = agent.status().unwrap();
         assert!(
-            status.unlocked && !status.escrowed,
-            "migrated keys wait for their first escrow"
+            status.unlocked && !status.custodian_held,
+            "migrated keys wait for their first custody rotation"
         );
         assert!(
             paths.device_keys.exists(),
-            "the plain file stays until the first escrow is confirmed"
+            "the plain file stays until the first custody rotation"
         );
         let sealed = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
             .unwrap()
@@ -2804,1092 +2141,146 @@ mod tests {
         assert!(!agent.status().unwrap().unlocked);
     }
 
-    #[test]
-    fn a_sealed_file_for_another_device_or_key_is_refused() {
-        let keys = DeviceKeys::generate();
-        let key = new_storage_key();
-        let sealed = SealedDeviceKeys::seal(&keys, DEVICE_ID, "0a1b2c3d", &key).unwrap();
-        let auth = || keys.unlock_auth_key();
-        assert!(open_sealed_checked(&sealed, DEVICE_ID, "0a1b2c3d", &key, auth()).is_ok());
-        let message = error_of(open_sealed_checked(
-            &sealed,
-            "dev-2",
-            "0a1b2c3d",
-            &key,
-            auth(),
-        ));
-        assert!(message.contains("another device"), "{message}");
-        let message = error_of(open_sealed_checked(
-            &sealed,
-            DEVICE_ID,
-            "ffffffff",
-            &key,
-            auth(),
-        ));
-        assert!(message.contains("storage key"), "{message}");
-    }
+    use crate::memory::fake_astation::{FakeKeyServer, unlock_with};
+    use crate::memory::statements::SignedWire;
 
-    use crate::memory::encoding::dec;
-    use crate::memory::fake_astation::FakeKeyServer;
-    use crate::memory::statements::{SignedWire, UnlockGrant, UnlockRequest};
-
-    /// What the CLI does: take a challenge, sign the request.
-    fn request(
-        agent: &Mutex<CredAgent>,
-        paths: &CredPaths,
-        time: u64,
-    ) -> (UnlockChallenge, SignedWire) {
-        let challenge = agent.begin_unlock(ASTATION_ID).unwrap();
+    /// A custody unlock's request as the runtime builds it (the agent's
+    /// challenge, signed by the unlock-auth key).
+    fn ask(agent: &Mutex<CredAgent>, paths: &CredPaths) -> SignedWire {
+        let (challenge, _) = agent.custody_unlock_begin(None).unwrap();
         let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)
             .unwrap()
             .unwrap();
-        let request = build_unlock_request(&challenge, "boot-1", time, &unlock_auth);
-        (challenge, request)
+        build_unlock_request(&challenge, "boot-1", 1_760_000_000, &unlock_auth)
     }
 
-    /// A whole unlock against `server`: the one helper every test shares.
-    use crate::memory::fake_astation::unlock_with as unlock;
+    /// The grant the custodian releases for `request`.
+    fn grant(server: &FakeKeyServer, request: &SignedWire) -> UnlockGrantWire {
+        server.grant_unlock(request).unwrap()
+    }
 
+    /// Unlock custody's unlock opens the sealed keys with a custodian's
+    /// grant, held by a custodian from then on (`custodian_held`).
     #[test]
-    fn unlock_opens_the_sealed_keys() {
+    fn a_custodians_grant_unlocks_the_sealed_keys() {
         let dir = tempfile::tempdir().unwrap();
         let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
         let agent = agent(&paths);
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), "0a1b2c3d");
+        assert_eq!(unlock_with(&agent, &server, &paths).unwrap(), "0a1b2c3d");
         let status = agent.status().unwrap();
-        assert!(status.unlocked && status.escrowed);
+        assert!(status.unlocked && status.custodian_held, "{status:?}");
         assert_eq!(
             agent.public_keys().unwrap(),
             (keys.device_pub(), keys.device_sign_pub())
         );
-        assert!(error_of(agent.begin_unlock(ASTATION_ID)).contains("already unlocked"));
     }
 
-    /// A device verified under a non-ASCII atem_id (older builds) is told
-    /// the device-key reset instead of a bare `malformed`.
+    /// `custody_unlock_end` (the custody plan's row 13; row 11's review,
+    /// I1): the run's `E`s go, so a grant for one of its requests after
+    /// the end finds no unlock in flight and the keys stay locked; a
+    /// request not in flight (said again, or another) is no error.
     #[test]
-    fn a_device_verified_under_a_non_ascii_id_is_told_the_reset() {
-        assert!(unlockable_device_id(DEVICE_ID).is_ok());
-        let error = unlockable_device_id("私のパソコン端末-e29b-550e8400").unwrap_err();
+    fn an_unlock_ended_otherwise_drops_its_single_use_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
+        let agent = agent(&paths);
+        let request = ask(&agent, &paths);
+        assert_eq!(agent.lock().unwrap().custody_unlocks(), 1);
+        agent
+            .custody_unlock_end(std::slice::from_ref(&request.statement))
+            .unwrap();
+        assert_eq!(agent.lock().unwrap().custody_unlocks(), 0);
+        let error = agent
+            .custody_unlock_finish(&request.statement, &grant(&server, &request))
+            .unwrap_err();
         assert_eq!(
-            error.to_string(),
-            format!(
-                "this device was verified under the id \"私のパソコン端末-e29b-550e8400\", which isn't ASCII, so its keys can't be unlocked. {RESET}"
+            error.downcast_ref::<Coded>().map(|c| c.code.as_str()),
+            Some(custody_grant::NO_UNLOCK),
+            "{error:#}"
+        );
+        assert!(!agent.status().unwrap().unlocked);
+        agent
+            .custody_unlock_end(&[request.statement.clone(), "not base64".into()])
+            .unwrap();
+        // Another unlock's request stays in flight while one it isn't ends.
+        let first = ask(&agent, &paths);
+        let other = SignedWire {
+            statement: STANDARD.encode(b"another request"),
+            signature: first.signature.clone(),
+        };
+        agent.custody_unlock_end(&[other.statement]).unwrap();
+        assert_eq!(agent.lock().unwrap().custody_unlocks(), 1);
+        agent
+            .custody_unlock_finish(&first.statement, &grant(&server, &first))
+            .unwrap();
+        assert!(agent.status().unwrap().unlocked);
+    }
+
+    /// A host paired before custody (the custody plan's row 13: keys and a
+    /// verified Astation's pins, no custody state): the agent writes no
+    /// copy and asks no unlock for it (`before_custody`, with the text that
+    /// says to pair again), and its status says so; while unlocked (a plain
+    /// file's keys) it keeps working.
+    #[test]
+    fn a_host_paired_before_custody_is_refused_custody_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _server, keys) = sealed_device(dir.path(), "0a1b2c3d");
+        // As a pairing before the cutover left it: no custody state.
+        TrustStore::update(&paths.trust, |trust| {
+            trust.clear_custody_for_test();
+            Ok(())
+        })
+        .unwrap();
+        assert!(custody::paired_before_custody(&paths));
+        let agent = agent(&paths);
+        let code = |error: anyhow::Error| {
+            error
+                .downcast_ref::<Coded>()
+                .map(|c| (c.code.clone(), c.text.clone()))
+        };
+        let refused = code(agent.custody_unlock_begin(None).unwrap_err()).unwrap();
+        assert_eq!(
+            refused,
+            (
+                custody::BEFORE_CUSTODY.into(),
+                custody::BEFORE_CUSTODY_TEXT.into()
             )
         );
-    }
-
-    #[test]
-    fn the_challenge_names_this_device_and_a_fresh_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let first = agent.begin_unlock(ASTATION_ID).unwrap();
-        assert_eq!(
-            (
-                first.account.as_str(),
-                first.device_id.as_str(),
-                first.storage_kid.as_str()
-            ),
-            (ACCOUNT, DEVICE_ID, "0a1b2c3d")
-        );
-        let second = agent.begin_unlock(ASTATION_ID).unwrap();
-        assert_ne!(first.e_pub, second.e_pub);
-        assert_ne!(first.nonce, second.nonce);
-        let (_, signed) = request(&agent, &paths, 7);
-        let parsed =
-            UnlockRequest::parse(&STANDARD.decode(&signed.statement).unwrap())
-                .unwrap();
-        assert_eq!(
-            (parsed.boot_id.as_str(), parsed.ticket.as_str(), parsed.time),
-            ("boot-1", "", 7)
-        );
-    }
-
-    #[test]
-    fn a_relay_swapped_e_pub_is_refused_on_both_sides() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (challenge, honest) = request(&agent, &paths, 1);
-        let relay_key = x25519_dalek::PublicKey::from(
-            &x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
-        )
-        .to_bytes();
-        // The relay swaps in its own e_pub: Astation's unlock-auth check fails.
-        let mut swapped =
-            UnlockRequest::parse(&STANDARD.decode(&honest.statement).unwrap())
-                .unwrap();
-        swapped.e_pub = relay_key;
-        let forged = SignedWire {
-            statement: STANDARD.encode(swapped.encode()),
-            signature: honest.signature.clone(),
-        };
-        assert!(server.grant_unlock(&forged).is_err());
-        // Even a validly signed request for another e_pub doesn't unlock this agent.
-        let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)
-            .unwrap()
-            .unwrap();
-        let other = UnlockChallenge {
-            e_pub: relay_key,
-            ..challenge
-        };
-        let relay_request = build_unlock_request(&other, "boot-1", 1, &unlock_auth);
-        let grant = server.grant_unlock(&relay_request).unwrap();
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &relay_request.statement, &grant))
-                .contains("different request")
-        );
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[test]
-    fn a_replayed_grant_for_an_old_request_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (_, old_request) = request(&agent, &paths, 1);
-        let old_grant = server.grant_unlock(&old_request).unwrap();
-        agent
-            .finish_unlock(ASTATION_ID, &old_request.statement, &old_grant)
-            .unwrap();
-        agent.lock_keys().unwrap();
-
-        // After a lock (or reboot) the relay replays the recorded exchange.
-        let (_, new_request) = request(&agent, &paths, 2);
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &old_request.statement, &old_grant))
-                .contains("different request")
-        );
-        // E is single use: the failed attempt consumed it.
-        let new_grant = server.grant_unlock(&new_request).unwrap();
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &new_request.statement, &new_grant))
-                .contains("no unlock is in progress")
-        );
-        // A fresh request paired with the old grant: the request hash differs.
-        let (_, fresh) = request(&agent, &paths, 3);
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &fresh.statement, &old_grant))
-                .contains("different request")
-        );
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[test]
-    fn a_grant_signed_by_anyone_else_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (_, request) = request(&agent, &paths, 1);
-        let forged = server
-            .unlock_grant(&FakeAstation::new(), &request, "0a1b2c3d")
-            .unwrap();
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &request.statement, &forged))
-                .contains("signature")
-        );
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[test]
-    fn a_tampered_seal_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (_, request) = request(&agent, &paths, 1);
-        let mut grant = server.grant_unlock(&request).unwrap();
-        let mut ciphertext = STANDARD.decode(&grant.ciphertext).unwrap();
-        ciphertext[0] ^= 1;
-        grant.ciphertext = STANDARD.encode(ciphertext);
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &request.statement, &grant))
-                .contains("does not match what Astation signed")
-        );
-    }
-
-    #[test]
-    fn only_the_home_astation_unlocks() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        assert!(error_of(agent.begin_unlock("astation-2")).contains("home Astation"));
-    }
-
-    #[test]
-    fn a_device_without_a_verified_home_cannot_unlock() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        std::fs::remove_file(&paths.trust).unwrap();
-        let agent = agent(&paths);
-        assert!(error_of(agent.begin_unlock(ASTATION_ID)).contains("no home Astation"));
-    }
-
-    /// Re-signs the honest grant with one statement field changed.
-    fn tampered_grant(
-        server: &FakeKeyServer,
-        request: &SignedWire,
-        change: impl Fn(&mut UnlockGrant),
-    ) -> crate::memory::storage_key::UnlockGrantWire {
-        let honest = server.grant_unlock(request).unwrap();
-        let bytes = STANDARD.decode(&honest.grant.statement).unwrap();
-        let mut statement = UnlockGrant::parse(&dec(&bytes).unwrap()).unwrap();
-        change(&mut statement);
-        crate::memory::storage_key::UnlockGrantWire {
-            grant: server.astation.sign(&statement.encode()),
-            ..honest
-        }
-    }
-
-    #[test]
-    fn a_grant_with_any_wrong_field_leaves_the_agent_locked() {
-        type Change = Box<dyn Fn(&mut UnlockGrant)>;
-        let cases: Vec<(&str, Change, &str)> = vec![
-            (
-                "account",
-                Box::new(|g| g.account = "other".into()),
-                "different account",
-            ),
-            (
-                "sign_gen",
-                Box::new(|g| g.sign_gen = 9),
-                "signing-key generation",
-            ),
-            (
-                "device_id",
-                Box::new(|g| g.device_id = "dev-2".into()),
-                "different device",
-            ),
-            (
-                "storage_kid",
-                Box::new(|g| g.storage_kid = "ffffffff".into()),
-                "different storage key",
-            ),
-            (
-                "bad storage_kid",
-                Box::new(|g| g.storage_kid = "NOPE".into()),
-                "invalid storage key id",
-            ),
-            (
-                "request_hash",
-                Box::new(|g| g.request_hash = [0; 32]),
-                "different request",
-            ),
-        ];
-        for (name, change, expected) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-            let agent = agent(&paths);
-            let (_, request) = request(&agent, &paths, 1);
-            let grant = tampered_grant(&server, &request, change);
-            let message = error_of(agent.finish_unlock(ASTATION_ID, &request.statement, &grant));
-            assert!(message.contains(expected), "{name}: {message}");
-            assert!(!agent.status().unwrap().unlocked, "{name}");
-            // E was consumed.
-            assert!(
-                error_of(agent.finish_unlock(ASTATION_ID, &request.statement, &grant))
-                    .contains("no unlock is in progress"),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_sealed_file_for_another_device_is_refused_after_the_release() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (_, request) = request(&agent, &paths, 1);
-        let grant = server.grant_unlock(&request).unwrap();
-        // The file is swapped for one naming another device, under the same key.
-        let storage_key = server.storage_keys["0a1b2c3d"];
-        SealedDeviceKeys::seal(&keys, "dev-2", "0a1b2c3d", &Zeroizing::new(storage_key))
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        let message = error_of(agent.finish_unlock(ASTATION_ID, &request.statement, &grant));
-        assert!(message.contains("another device"), "{message}");
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    use crate::memory::statements::{StorageAck, StorageRotate, verify_device};
-
-    #[test]
-    fn the_first_escrow_sends_the_current_storage_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        // As after a first verification: the agent has the key, Astation doesn't.
-        let storage_key = [9u8; 32];
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "0a1b2c3d", &storage_key)
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        server.storage_keys.clear();
-        let agent = agent(&paths);
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
-            .unwrap();
-
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let statement = StorageRotate::parse(
-            &verify_device(&keys.device_sign_pub(), &rotation.rotate).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            (
-                statement.old_storage_kid.as_str(),
-                statement.new_storage_kid.as_str()
-            ),
-            ("", "0a1b2c3d")
-        );
-        assert!(
-            !paths.device_keys_next.exists(),
-            "the first escrow re-seals nothing"
-        );
-        let ack = server.accept_rotation(&rotation).unwrap();
-        assert_eq!(server.pending, Some(("0a1b2c3d".to_string(), storage_key)));
-        let (kid, confirm) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert_eq!(kid, "0a1b2c3d");
-        server.confirm(&confirm).unwrap();
-        assert!(agent.status().unwrap().escrowed);
-
-        agent.lock_keys().unwrap();
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), "0a1b2c3d");
-    }
-
-    #[test]
-    fn rotation_after_unlock_replaces_the_storage_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let old_key = server.storage_keys["0a1b2c3d"];
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let next = SealedDeviceKeys::load_from(&paths.device_keys_next)
-            .unwrap()
-            .expect("phase 1 writes .next");
-        assert_ne!(next.storage_kid, "0a1b2c3d");
-        assert_eq!(
-            SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-                .unwrap()
-                .unwrap()
-                .storage_kid,
-            "0a1b2c3d",
-            "the current file stays until Astation acks"
-        );
-        let ack = server.accept_rotation(&rotation).unwrap();
-        let (kid, confirm) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert_eq!(kid, next.storage_kid);
-        assert!(!paths.device_keys_next.exists());
-        let current = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.storage_kid, kid);
-        server.confirm(&confirm).unwrap();
-        assert_eq!(server.storage_keys.keys().collect::<Vec<_>>(), vec![&kid]);
-        assert_eq!(
-            TrustStore::load_from(&paths.trust).unwrap().escrowed_kid(),
-            Some(kid.as_str()),
-            "every confirmed rotation updates the recorded kid"
-        );
-
-        // A stolen copy of the old storage key no longer opens the file.
-        let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)
-            .unwrap()
-            .unwrap();
-        assert!(current.open(&Zeroizing::new(old_key), unlock_auth).is_err());
-        agent.lock_keys().unwrap();
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), kid);
-    }
-
-    #[test]
-    fn the_pending_rotation_is_returned_unchanged_for_a_resend() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        assert_eq!(agent.pending_rotation().unwrap(), None);
-        unlock(&agent, &server, &paths).unwrap();
-        assert_eq!(agent.pending_rotation().unwrap(), None);
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        // The same payload every time: Astation accepts an identical resend.
-        assert_eq!(agent.pending_rotation().unwrap(), Some(rotation.clone()));
-        assert_eq!(agent.pending_rotation().unwrap(), Some(rotation.clone()));
-        server.accept_rotation(&rotation).unwrap();
-        let resent = agent.pending_rotation().unwrap().unwrap();
-        let ack = server.accept_rotation(&resent).unwrap();
-        agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert_eq!(agent.pending_rotation().unwrap(), None);
-    }
-
-    #[test]
-    fn a_crash_between_ack_and_confirm_unlocks_only_the_key_the_request_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        {
-            let agent = agent(&paths);
-            unlock(&agent, &server, &paths).unwrap();
-            let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-            server.accept_rotation(&rotation).unwrap();
-            // The process dies here: no phase 3.
-        }
-        let new_kid = server.pending.as_ref().unwrap().0.clone();
-        let agent = agent(&paths);
-        assert!(!agent.status().unwrap().unlocked);
-        // The request names the current file's key: a grant releasing the
-        // pending key instead is refused, even though .next carries it.
-        let (_, request) = request(&agent, &paths, 5);
-        let grant = server
-            .unlock_grant(&server.astation, &request, &new_kid)
-            .unwrap();
-        let error = error_of(agent.finish_unlock(ASTATION_ID, &request.statement, &grant));
-        assert!(error.contains("different storage key"), "{error}");
-        assert!(!agent.status().unwrap().unlocked);
-        assert!(paths.device_keys_next.exists(), "nothing promoted");
-        // Astation releases the key the request names: the current file opens.
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), "0a1b2c3d");
-        assert_eq!(
-            agent.public_keys().unwrap(),
-            (keys.device_pub(), keys.device_sign_pub())
-        );
-        assert_eq!(
-            SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-                .unwrap()
-                .unwrap()
-                .storage_kid,
-            "0a1b2c3d"
-        );
-    }
-
-    #[test]
-    fn a_forged_or_mismatched_ack_promotes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        agent.begin_rotation(ASTATION_ID).unwrap();
-        let new_kid = SealedDeviceKeys::load_from(&paths.device_keys_next)
-            .unwrap()
-            .unwrap()
-            .storage_kid;
-        let ack = |kid: &str| StorageAck {
-            account: ACCOUNT.into(),
-            sign_gen: 1,
-            device_id: DEVICE_ID.into(),
-            storage_kid: kid.into(),
-        };
-        let forged = FakeAstation::new().sign(&ack(&new_kid).encode());
-        assert!(error_of(agent.confirm_rotation(ASTATION_ID, &forged)).contains("signature"));
-
-        let wrong = server.astation.sign(&ack("ffffffff").encode());
-        assert!(
-            error_of(agent.confirm_rotation(ASTATION_ID, &wrong)).contains("different storage key")
-        );
-        assert_eq!(
-            SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-                .unwrap()
-                .unwrap()
-                .storage_kid,
-            "0a1b2c3d"
-        );
-        assert!(paths.device_keys_next.exists());
-        assert_eq!(
-            agent.status().unwrap().storage_kid.as_deref(),
-            Some("0a1b2c3d")
-        );
-    }
-
-    #[test]
-    fn rotation_needs_unlocked_keys_and_the_home_astation() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        assert!(error_of(agent.begin_rotation(ASTATION_ID)).contains("locked"));
-        unlock(&agent, &server, &paths).unwrap();
-        assert!(error_of(agent.begin_rotation("astation-2")).contains("home Astation"));
-    }
-
-    #[test]
-    fn the_plain_file_goes_only_after_astation_confirms_the_first_escrow() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _, agent) = migrated_device(dir.path());
-        let kid = agent.status().unwrap().storage_kid.unwrap();
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        assert!(
-            paths.device_keys.exists(),
-            "kept while the rotation is open"
-        );
-        let ack = server.accept_rotation(&rotation).unwrap();
-        assert!(paths.device_keys.exists(), "kept until the ack is verified");
-        assert_eq!(
-            TrustStore::load_from(&paths.trust).unwrap().escrowed_kid(),
-            None
-        );
-        let (confirmed, confirm) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert_eq!(confirmed, kid);
-        server.confirm(&confirm).unwrap();
-        assert_eq!(
-            TrustStore::load_from(&paths.trust).unwrap().escrowed_kid(),
-            Some(kid.as_str())
-        );
-        assert!(!paths.device_keys.exists());
-        assert!(paths.device_keys_sealed.exists());
-    }
-
-    #[test]
-    fn a_crash_after_the_escrow_is_recorded_keeps_the_sealed_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, keys, first) = migrated_device(dir.path());
-        let kid = first.status().unwrap().storage_kid.unwrap();
-        let sealed_before = std::fs::read(&paths.device_keys_sealed).unwrap();
-        let rotation = first.begin_rotation(ASTATION_ID).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        first.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        // The crash: the kid is recorded, but the plain file is still there.
-        keys.save_to(&paths.device_keys).unwrap();
-        drop(first);
-
-        let restarted = agent(&paths);
-        assert!(!paths.device_keys.exists(), "the plain file is deleted");
-        assert_eq!(
-            std::fs::read(&paths.device_keys_sealed).unwrap(),
-            sealed_before,
-            "the sealed file is never re-sealed under a fresh key"
-        );
-        let status = restarted.status().unwrap();
-        assert!(!status.unlocked, "it waits for a Touch ID unlock");
-        assert_eq!(status.storage_kid.as_deref(), Some(kid.as_str()));
-        assert_eq!(unlock(&restarted, &server, &paths).unwrap(), kid);
-    }
-
-    #[test]
-    fn a_plain_file_with_a_different_sealed_kid_is_still_re_sealed() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _, _, first) = migrated_device(dir.path());
-        drop(first);
-        let mut trust = TrustStore::load_from(&paths.trust).unwrap();
-        trust.set_escrowed_kid("deadbeef");
-        trust.save_to(&paths.trust).unwrap();
-        let before = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-            .unwrap()
-            .unwrap()
-            .storage_kid;
-        let again = agent(&paths);
-        assert!(again.status().unwrap().unlocked);
-        assert!(paths.device_keys.exists());
-        let after = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-            .unwrap()
-            .unwrap()
-            .storage_kid;
-        assert_ne!(
-            after, before,
-            "the sealed file was rewritten under a fresh key"
-        );
-        assert_eq!(
-            again.status().unwrap().storage_kid.as_deref(),
-            Some(after.as_str())
-        );
-    }
-
-    #[test]
-    fn a_second_begin_unlock_invalidates_the_first_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (_, first) = request(&agent, &paths, 1);
-        let (_, _second) = request(&agent, &paths, 2);
-        let grant = server.grant_unlock(&first).unwrap();
-        let message = error_of(agent.finish_unlock(ASTATION_ID, &first.statement, &grant));
-        assert!(message.contains("different request"), "{message}");
-        assert!(!agent.status().unwrap().unlocked);
-        // E was consumed by the failed attempt.
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &first.statement, &grant))
-                .contains("no unlock is in progress")
-        );
-    }
-
-    #[test]
-    fn loading_keys_cancels_a_pending_unlock() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (_, signed) = request(&agent, &paths, 1);
-        let grant = server.grant_unlock(&signed).unwrap();
+        let status = agent.custody_status().unwrap();
+        assert!(status.before_custody && status.pending, "{status:?}");
+        // Unlocked from a plain file (it keeps working): no rotation.
         agent
             .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &[9; 32])
             .unwrap();
-        assert!(
-            error_of(agent.finish_unlock(ASTATION_ID, &signed.statement, &grant))
-                .contains("no unlock is in progress")
-        );
+        let refused = code(agent.custody_begin(1, custody::Reason::Unlock).unwrap_err()).unwrap();
+        assert_eq!(refused.0, custody::BEFORE_CUSTODY);
+        assert!(agent.public_keys().is_ok());
+        // A pairing since the cutover starts the custody state: no longer.
+        TrustStore::update(&paths.trust, |trust| {
+            custody::start_state(trust);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!custody::paired_before_custody(&paths));
+        assert!(!agent.custody_status().unwrap().before_custody);
     }
 
+    /// Every request but `status` and `custody_status` that v1's unlock and
+    /// escrow had is gone (the custody plan's row 13): an agent reads one as
+    /// a request it doesn't know.
     #[test]
-    fn finishing_an_unlock_refuses_when_already_unlocked() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let (_, signed) = request(&agent, &paths, 1);
-        let grant = server.grant_unlock(&signed).unwrap();
-        // Unlocked by some other path while the request was out.
-        agent.lock().unwrap().unlocked = Some(Unlocked {
-            keys,
-            accounts: AccountKeys::default(),
-            device_id: DEVICE_ID.into(),
-            storage_kid: "0a1b2c3d".into(),
-            storage_key: Zeroizing::new([9; 32]),
-            escrowed: false,
-            via_prev: false,
-            unsaved: false,
-        });
-        let message = error_of(agent.finish_unlock(ASTATION_ID, &signed.statement, &grant));
-        assert!(message.contains("already unlocked"), "{message}");
-        assert!(
-            agent.lock().unwrap().pending_unlock.is_none(),
-            "E is consumed"
-        );
-        assert!(
-            !agent.status().unwrap().escrowed,
-            "the held keys are untouched"
-        );
-    }
-
-    #[test]
-    fn a_request_naming_another_storage_key_than_the_challenge_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        server.storage_keys.insert("ffffffff".into(), [1; 32]);
-        let agent = agent(&paths);
-        let mut challenge = agent.begin_unlock(ASTATION_ID).unwrap();
-        challenge.storage_kid = "ffffffff".into();
-        let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)
-            .unwrap()
-            .unwrap();
-        let signed = build_unlock_request(&challenge, "boot-1", 1, &unlock_auth);
-        let grant = server.grant_unlock(&signed).unwrap();
-        let message = error_of(agent.finish_unlock(ASTATION_ID, &signed.statement, &grant));
-        assert!(message.contains("different storage key"), "{message}");
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[test]
-    fn a_replayed_old_rotate_between_ack_and_confirm_cannot_strand_the_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        // A relay replays an older device-signed rotate from the same key.
-        let old =
-            crate::memory::fake_astation::captured_rotation(&server, &keys, "0a1b2c3d", "4e5f6a7b");
-        assert!(
-            server.accept_rotation(&old).is_err(),
-            "a pending key is a commitment"
-        );
-        let (kid, confirm) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        server.confirm(&confirm).unwrap();
-        drop(agent);
-        let restarted = self::agent(&paths);
-        assert_eq!(unlock(&restarted, &server, &paths).unwrap(), kid);
-        assert_eq!(
-            restarted.public_keys().unwrap(),
-            (keys.device_pub(), keys.device_sign_pub())
-        );
-    }
-
-    #[test]
-    fn a_second_rotation_is_refused_while_one_is_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        agent.begin_rotation(ASTATION_ID).unwrap();
-        let next = std::fs::read(&paths.device_keys_next).unwrap();
-        let message = error_of(agent.begin_rotation(ASTATION_ID));
-        assert!(
-            message.contains("in progress") && message.contains("atem cred unlock"),
-            "{message}"
-        );
-        assert!(
-            !message.contains("lock the agent"),
-            "locking strands nothing it needs: {message}"
-        );
-        assert_eq!(std::fs::read(&paths.device_keys_next).unwrap(), next);
-    }
-
-    #[test]
-    fn a_lost_confirm_is_settled_by_the_next_unlock() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        let (kid, _lost_confirm) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        drop(agent);
-
-        let restarted = self::agent(&paths);
-        let (_, request) = request(&restarted, &paths, 9);
-        let grant = server.grant_unlock_confirming(&request).unwrap();
-        assert_eq!(
-            restarted
-                .finish_unlock(ASTATION_ID, &request.statement, &grant)
-                .unwrap(),
-            kid
-        );
-        assert!(server.pending.is_none());
-        assert_eq!(server.storage_keys.keys().collect::<Vec<_>>(), vec![&kid]);
-        // A later rotation goes through.
-        let rotation = restarted.begin_rotation(ASTATION_ID).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        let (newer, confirm) = restarted.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        server.confirm(&confirm).unwrap();
-        assert_ne!(newer, kid);
-    }
-
-    #[test]
-    fn a_forged_ack_does_not_consume_the_pending_rotation() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let kid = SealedDeviceKeys::load_from(&paths.device_keys_next)
-            .unwrap()
-            .unwrap()
-            .storage_kid;
-        let forged = FakeAstation::new().sign(
-            &StorageAck {
-                account: ACCOUNT.into(),
-                sign_gen: 1,
-                device_id: DEVICE_ID.into(),
-                storage_kid: kid.clone(),
-            }
-            .encode(),
-        );
-        assert!(error_of(agent.confirm_rotation(ASTATION_ID, &forged)).contains("signature"));
-        // The real ack still completes it.
-        let ack = server.accept_rotation(&rotation).unwrap();
-        assert_eq!(agent.confirm_rotation(ASTATION_ID, &ack).unwrap().0, kid);
-    }
-
-    #[test]
-    fn the_next_file_must_match_the_pending_rotation_before_it_is_promoted() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "ffffffff", &new_storage_key())
-            .unwrap()
-            .save_to(&paths.device_keys_next)
-            .unwrap();
-        assert!(error_of(agent.confirm_rotation(ASTATION_ID, &ack)).contains(".next"));
-        assert_eq!(
-            SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-                .unwrap()
-                .unwrap()
-                .storage_kid,
-            "0a1b2c3d"
-        );
-        assert!(!paths.device_keys_prev.exists());
-    }
-
-    #[test]
-    fn the_previous_file_goes_only_after_an_unlock_confirms_the_new_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        let (kid, _lost) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert_eq!(
-            SealedDeviceKeys::load_from(&paths.device_keys_prev)
-                .unwrap()
-                .expect("promotion keeps the replaced file")
-                .storage_kid,
-            "0a1b2c3d"
-        );
-        drop(agent);
-
-        // A release of the old key for a request naming the new one proves
-        // nothing and opens nothing: the .prev stays.
-        let restarted = self::agent(&paths);
-        let (_, request) = request(&restarted, &paths, 1);
-        let grant = server
-            .unlock_grant(&server.astation, &request, "0a1b2c3d")
-            .unwrap();
-        let error = error_of(restarted.finish_unlock(ASTATION_ID, &request.statement, &grant));
-        assert!(error.contains("different storage key"), "{error}");
-        assert!(paths.device_keys_prev.exists());
-
-        // An unlock that releases the current kid proves Astation holds it.
-        let (_, request) = self::request(&restarted, &paths, 2);
-        let grant = server.grant_unlock_confirming(&request).unwrap();
-        assert_eq!(
-            restarted
-                .finish_unlock(ASTATION_ID, &request.statement, &grant)
-                .unwrap(),
-            kid
-        );
-        assert!(!paths.device_keys_prev.exists());
-    }
-
-    /// A device whose rotation C was acked by Astation and then lost: the
-    /// agent restarted and unlocked on the still-current file A.
-    fn device_with_a_stale_rotation(
-        dir: &std::path::Path,
-    ) -> (CredPaths, FakeKeyServer, DeviceKeys, Mutex<CredAgent>, String) {
-        let (paths, mut server, keys) = sealed_device(dir, "0a1b2c3d");
-        let stale = {
-            let agent = agent(&paths);
-            unlock(&agent, &server, &paths).unwrap();
-            let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-            server.accept_rotation(&rotation).unwrap();
-            // The process dies here: Astation holds C pending, the agent never promoted.
-            server.pending.as_ref().unwrap().0.clone()
-        };
-        let restarted = agent(&paths);
-        unlock(&restarted, &server, &paths).unwrap();
-        (paths, server, keys, restarted, stale)
-    }
-
-    #[test]
-    fn an_abandon_clears_a_stale_pending_key_so_a_new_rotation_proceeds() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _, agent, stale) = device_with_a_stale_rotation(dir.path());
-        let message = error_of(agent.begin_rotation(ASTATION_ID));
-        assert!(
-            message.contains("abandon")
-                && message.contains(&stale)
-                && message.contains("atem cred unlock"),
-            "{message}"
-        );
-        assert!(
-            paths.device_keys_next.exists(),
-            "begin_rotation deletes nothing"
-        );
-
-        let abandon = agent.abandon_pending(ASTATION_ID, &stale).unwrap();
-        assert!(
-            !paths.device_keys_next.exists(),
-            "the stale .next is deleted first"
-        );
-        server.accept_abandon(&abandon).unwrap();
-        assert!(server.pending.is_none());
-
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        let (kid, confirm) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert_ne!(kid, stale);
-        server.confirm(&confirm).unwrap();
-        // A replayed abandon is a no-op, even against a later pending key.
-        let again = agent.begin_rotation(ASTATION_ID).unwrap();
-        server.accept_rotation(&again).unwrap();
-        let pending = server.pending.clone();
-        server.accept_abandon(&abandon).unwrap();
-        assert_eq!(server.pending, pending);
-        // The abandoned kid can never come back.
-        assert!(server.acked.contains(&stale));
-    }
-
-    #[test]
-    fn every_abandoned_kid_is_recorded_so_it_is_never_picked_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _server, _, agent, stale) = device_with_a_stale_rotation(dir.path());
-        agent.abandon_pending(ASTATION_ID, &stale).unwrap();
-        agent.abandon_pending(ASTATION_ID, "ffffffff").unwrap();
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert!(trust.was_abandoned(&stale));
-        assert!(trust.was_abandoned("ffffffff"));
-        // A refused abandon records nothing.
-        let _ = agent.abandon_pending(ASTATION_ID, "0a1b2c3d");
-        assert!(
-            !TrustStore::load_from(&paths.trust)
-                .unwrap()
-                .was_abandoned("0a1b2c3d")
-        );
-    }
-
-    #[test]
-    fn the_agent_refuses_to_abandon_a_kid_it_still_has_a_file_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock(&agent, &server, &paths).unwrap();
-        // The current file.
-        assert!(error_of(agent.abandon_pending(ASTATION_ID, "0a1b2c3d")).contains("sealed file"));
-        // A rotation in memory.
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        let next = SealedDeviceKeys::load_from(&paths.device_keys_next)
-            .unwrap()
-            .unwrap()
-            .storage_kid;
-        assert!(error_of(agent.abandon_pending(ASTATION_ID, &next)).contains("in progress"));
-        // The .prev a promotion kept.
-        let ack = server.accept_rotation(&rotation).unwrap();
-        agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert!(paths.device_keys_prev.exists());
-        assert!(error_of(agent.abandon_pending(ASTATION_ID, "0a1b2c3d")).contains("sealed file"));
-        assert!(error_of(agent.abandon_pending(ASTATION_ID, &next)).contains("sealed file"));
-        assert!(error_of(agent.abandon_pending(ASTATION_ID, "NOPE")).contains("lowercase hex"));
-        assert!(
-            error_of(agent.abandon_pending("astation-2", "ffffffff")).contains("home Astation")
-        );
-    }
-
-    #[test]
-    fn an_unlock_on_the_current_file_settles_the_first_escrow() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _, agent) = migrated_device(dir.path());
-        let kid = agent.status().unwrap().storage_kid.unwrap();
-        let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-        server.accept_rotation(&rotation).unwrap();
-        // The agent never sees the ack (a lost reply); Astation holds the key pending.
-        agent.lock_keys().unwrap();
-        assert!(paths.device_keys.exists());
-        let (_, request) = request(&agent, &paths, 3);
-        let grant = server.grant_unlock_confirming(&request).unwrap();
-        assert_eq!(
-            agent
-                .finish_unlock(ASTATION_ID, &request.statement, &grant)
-                .unwrap(),
-            kid
-        );
-        assert_eq!(
-            TrustStore::load_from(&paths.trust).unwrap().escrowed_kid(),
-            Some(kid.as_str())
-        );
-        assert!(
-            !paths.device_keys.exists(),
-            "the unlock proves Astation holds the key"
-        );
-    }
-
-    #[test]
-    fn a_first_escrow_lost_before_the_trust_save_is_abandoned_and_redone() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _, first) = migrated_device(dir.path());
-        let k0 = first.status().unwrap().storage_kid.unwrap();
-        let rotation = first.begin_rotation(ASTATION_ID).unwrap();
-        server.accept_rotation(&rotation).unwrap();
-        drop(first); // crash before the ack was handled: nothing recorded
-
-        let restarted = agent(&paths);
-        let k1 = restarted.status().unwrap().storage_kid.unwrap();
-        assert_ne!(k0, k1, "the re-seal used a fresh key");
-        let rotation = restarted.begin_rotation(ASTATION_ID).unwrap();
-        assert!(
-            server.accept_rotation(&rotation).is_err(),
-            "k0 is still pending"
-        );
-        // No file carries k0 any more, so the agent can give it up (the
-        // in-memory rotation is for k1).
-        let abandon = restarted.abandon_pending(ASTATION_ID, &k0).unwrap();
-        server.accept_abandon(&abandon).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        let (kid, confirm) = restarted.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        assert_eq!(kid, k1);
-        server.confirm(&confirm).unwrap();
-        assert!(!paths.device_keys.exists());
-    }
-
-    #[test]
-    fn an_unlock_of_a_lone_previous_file_makes_it_current() {
-        // Only .prev is left (e.g. the current file was lost): the request
-        // names its kid, and once Astation releases that key the file is
-        // current again, so the next start and rotation use it.
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        std::fs::rename(&paths.device_keys_sealed, &paths.device_keys_prev).unwrap();
-        let agent = agent(&paths);
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), "0a1b2c3d");
-        assert_eq!(
-            agent.public_keys().unwrap(),
-            (keys.device_pub(), keys.device_sign_pub())
-        );
-        assert!(!paths.device_keys_prev.exists());
-        assert_eq!(
-            SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-                .unwrap()
-                .expect("the previous file is current again")
-                .storage_kid,
-            "0a1b2c3d"
-        );
-        assert!(agent.begin_rotation(ASTATION_ID).is_ok());
-    }
-
-    #[test]
-    fn an_unlock_that_opened_the_previous_file_blocks_rotation_until_the_current_opens() {
-        // A current file that appears during an unlock naming .prev is kept,
-        // and the keys unlocked from .prev may not rotate.
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        std::fs::rename(&paths.device_keys_sealed, &paths.device_keys_prev).unwrap();
-        let agent = agent(&paths);
-        let (_, request) = request(&agent, &paths, 1);
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "4e5f6a7b", &new_storage_key())
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        let grant = server.grant_unlock(&request).unwrap();
-        agent
-            .finish_unlock(ASTATION_ID, &request.statement, &grant)
-            .unwrap();
-        assert!(error_of(agent.begin_rotation(ASTATION_ID)).contains("previous"));
-        assert_eq!(
-            SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-                .unwrap()
-                .unwrap()
-                .storage_kid,
-            "4e5f6a7b"
-        );
-    }
-
-    #[test]
-    fn a_missing_current_file_or_a_damaged_spare_does_not_stop_unlock_or_status() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        crate::paths::write_test_file(&paths.device_keys_next, b"not json");
-        crate::paths::write_test_file(&paths.device_keys_prev, b"not json");
-        let agent = agent(&paths);
-        assert!(
-            agent.begin_unlock(ASTATION_ID).is_ok(),
-            "stops at the readable current file"
-        );
-        assert_eq!(unlock(&agent, &server, &paths).unwrap(), "0a1b2c3d");
-
-        // Between a promotion's two renames the current file is missing.
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        std::fs::remove_file(&paths.device_keys_sealed).unwrap();
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "4e5f6a7b", &new_storage_key())
-            .unwrap()
-            .save_to(&paths.device_keys_next)
-            .unwrap();
-        let agent = self::agent(&paths);
-        assert_eq!(
-            agent.status().unwrap().storage_kid.as_deref(),
-            Some("4e5f6a7b")
-        );
-    }
-
-    #[test]
-    fn an_unreadable_current_file_fails_the_unlock_instead_of_naming_a_spare() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "4e5f6a7b", &new_storage_key())
-            .unwrap()
-            .save_to(&paths.device_keys_next)
-            .unwrap();
-        crate::paths::write_test_file(&paths.device_keys_sealed, b"not json");
-        let agent = agent(&paths);
-        let message = error_of(agent.begin_unlock(ASTATION_ID));
-        assert!(message.contains("unreadable"), "{message}");
-        assert!(agent.lock().unwrap().pending_unlock.is_none());
+    fn v1s_unlock_and_escrow_requests_are_gone() {
+        for op in [
+            "begin_unlock",
+            "finish_unlock",
+            "begin_rotation",
+            "pending_rotation",
+            "confirm_rotation",
+            "abandon_pending",
+            "check_grant",
+        ] {
+            let line = format!(r#"{{"op":"{op}","v":2,"astation_id":"a"}}"#);
+            assert!(serde_json::from_str::<Request>(&line).is_err(), "{op}");
+        }
     }
 }

@@ -1008,7 +1008,14 @@ fn with_the_hook_off_no_acknowledgment_is_kept_or_sent() {
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         passes(&mut rig, 2);
         assert!(acks_in(&sent.texts()).is_empty());
-        assert!(rig.bridge.station.is_none());
+        // Only unlock custody's Station link (a pinned list; every build
+        // since the cutover): no feed on it.
+        assert!(
+            rig.bridge
+                .station
+                .as_ref()
+                .is_none_or(|s| s.dump()["feeds"] == false)
+        );
         assert_eq!(db(&rig), 0);
     });
 }

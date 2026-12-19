@@ -6,7 +6,7 @@
 //! promoted mid-unlock and the relay's acknowledgments told to the shared
 //! record, then the custodians' `unlock_get` and `unlock_answer` answered
 //! (a grant's `unlock_result` once the cred agent judged it, off the pass).
-//! While custody doesn't run (its gate off, no list pinned) the welcome
+//! While custody doesn't run (no list pinned) the welcome
 //! doesn't list `host.unlock` and no call reaches here; an operation's run
 //! then has the Astation link alone.
 use super::*;

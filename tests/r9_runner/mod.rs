@@ -401,9 +401,57 @@ struct Rt {
     /// A `disk` mode's undo: the file's bytes before the faulted write.
     snapshot: Option<(PathBuf, Option<Vec<u8>>)>,
     restarts: u32,
+    /// The runtime's reconnects of its local link to prove its route
+    /// ([`ROUTE_RECONNECT`]) this harness followed, over all its runs.
+    reconnects: usize,
+    /// When the last `welcome` that reconciled a held list came (the
+    /// route reconnect follows it).
+    last_welcome: Option<Instant>,
 }
 
+/// The runtime.log line of the local link's reconnect to prove its route
+/// (unlock custody, every pinned host since its cutover: once a held list
+/// is reconciled or a list pinned, a local link that proved no route
+/// reconnects once; `App::route_reconnect_due`).
+const ROUTE_RECONNECT: &str = "local link reconnecting to prove its route through Astation's proxy";
+
+/// How long a connect after a reconciling `welcome` waits for the route
+/// reconnect's line: the reconnect waits for the welcome's flush and the
+/// end of every admission, so it may come late under load.
+const RECONNECT_WAIT: Duration = Duration::from_secs(20);
+
 impl Rt {
+    /// Follows the runtime's reconnect of its local link to prove its route
+    /// (unlock custody, every pinned host since its cutover): a held list a
+    /// client reconciled has the link the harness speaks on dropped once,
+    /// after that client's `welcome` went out and its admission ended (no
+    /// challenge ever comes in this harness, so the route never proved);
+    /// the next connect goes on the new link. Waits for the reconnect's own
+    /// runtime.log line ([`ROUTE_RECONNECT`], written before the drop), up
+    /// to [`RECONNECT_WAIT`], then for the new link. Earlier channels ended
+    /// with the old link.
+    fn follow_route_reconnect(&mut self) {
+        if self.last_welcome.take().is_none() {
+            return;
+        }
+        let deadline = Instant::now() + RECONNECT_WAIT;
+        loop {
+            let seen = self.logs().matches(ROUTE_RECONNECT).count();
+            if seen > self.reconnects {
+                self.reconnects = seen;
+                self.wait_link();
+                for chan in self.chans.values_mut() {
+                    chan.closed.get_or_insert(Some("link_down".into()));
+                }
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn config(&self) -> PathBuf {
         self.sandbox.config()
     }
@@ -1115,6 +1163,8 @@ impl Runner {
                 approvals_closed: HashMap::new(),
                 snapshot: None,
                 restarts: 0,
+                reconnects: 0,
+                last_welcome: None,
             };
             rt.write_clocks();
             rt.start_runtime();
@@ -1298,6 +1348,7 @@ impl Runner {
         if let Some(host) = step.get("host") {
             self.current = host.as_str().unwrap().to_owned();
         }
+        self.host().follow_route_reconnect();
         if !self.host().in_log {
             return self.connect_outside_log(&client, step);
         }
@@ -1437,6 +1488,7 @@ impl Runner {
             chan.channel = Some(channel);
             chan.finish = Some(finish.clone());
         }
+        let held = host.state()["membership"]["held"] == true;
         host.send_frame(&handle, &finish);
         let first = host.next_on(&handle, WAIT);
         if self.crashed_now() {
@@ -1446,6 +1498,7 @@ impl Runner {
         let ids = host.ids.clone();
         let chan = host.chans.get_mut(&client).unwrap();
         let mut mine = Vec::new();
+        let mut welcomed = false;
         match first {
             None => panic!("{name}: {client}: no reply to finish"),
             Some(Out::Close(reason)) => {
@@ -1467,6 +1520,7 @@ impl Runner {
                                 let mut value = record_value(&plain);
                                 replace_strings(&mut value, &ids, false);
                                 if value["op"] == "welcome" {
+                                    welcomed = true;
                                     chan.attachment =
                                         value["attachment_gen"].as_str().map(str::to_owned);
                                     chan.controller =
@@ -1481,6 +1535,10 @@ impl Runner {
                     }
                 }
             }
+        }
+        if welcomed && held {
+            // A reconciliation: the link's reconnect may follow.
+            self.host().last_welcome = Some(Instant::now());
         }
         for m in mine {
             self.deliver(&client, m);
@@ -1733,6 +1791,12 @@ impl Runner {
         host.ids.retain(|(f, _)| f != runtime_gen);
         host.chans.clear();
         host.out.clear();
+        // A link the stopped runtime authenticated (its route reconnect's
+        // included) is never the new runtime's.
+        host.poll();
+        host.link = host.authenticated;
+        host.reconnects = host.logs().matches(ROUTE_RECONNECT).count();
+        host.last_welcome = None;
         host.start_runtime();
         let sessions: Vec<String> = host.sessions.iter().map(|s| s.real_id.clone()).collect();
         for sid in sessions {

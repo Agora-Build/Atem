@@ -202,6 +202,80 @@ struct ReplyHead {
     kind: Option<String>,
 }
 
+/// A `status` reply read for its build only (review R1 of the custody
+/// plan's row 13): what the build check needs, `unlocked`, `build` and the
+/// frames offered, and nothing a field change of another build could break
+/// (a previous release's agent answers `escrowed` where this one answers
+/// `custodian_held`).
+#[derive(Deserialize)]
+struct BuildResponse {
+    v: u64,
+    ok: bool,
+    #[serde(default)]
+    reply: Option<BuildReply>,
+}
+
+#[derive(Deserialize)]
+struct BuildReply {
+    kind: Option<String>,
+    #[serde(default)]
+    unlocked: bool,
+    #[serde(default)]
+    storage_kid: Option<String>,
+    build: Option<String>,
+    #[serde(default)]
+    frames: Option<u32>,
+}
+
+/// An agent's build, from its `status` reply `line`, read as any build
+/// writes it ([`BuildResponse`]); `None` when `line` isn't one.
+pub(crate) fn decode_build(line: &str) -> Option<AgentBuild> {
+    let response: BuildResponse = serde_json::from_str(line.trim()).ok()?;
+    let reply = response.reply?;
+    if response.v != PROTOCOL_VERSION || !response.ok || reply.kind.as_deref() != Some("status") {
+        return None;
+    }
+    Some(AgentBuild {
+        unlocked: reply.unlocked,
+        storage_kid: reply.storage_kid,
+        build: reply.build?,
+        frames: reply.frames,
+    })
+}
+
+/// What [`decode_build`] reads of a `status` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentBuild {
+    pub unlocked: bool,
+    pub storage_kid: Option<String>,
+    pub build: String,
+    pub frames: Option<u32>,
+}
+
+/// A `status` reply `line`: this build's read whole (`decode_response`),
+/// another build's for its build only (`decode_build`), its other fields
+/// unknown (none held by a custodian, no ops of this build's claimed), so
+/// a field change between builds never makes it unreadable; the caller
+/// sees another build and handles it by the build rules (a locked one is
+/// stopped and replaced, an unlocked one warned about; `atem pair` and
+/// `atem unpair` stop it as `atem cred lock` does).
+fn decode_status(line: &str) -> Result<Reply> {
+    match decode_build(line) {
+        Some(theirs) if theirs.build != crate::memory::cred_agent::build_id() => {
+            Ok(Reply::Status {
+                unlocked: theirs.unlocked,
+                storage_kid: theirs.storage_kid,
+                custodian_held: false,
+                build: theirs.build,
+                frames: theirs.frames,
+                creds: None,
+                custody: None,
+            })
+        }
+        _ => decode_response(line),
+    }
+}
+
 /// The `crypt` reply carries opened plain text: parsed straight from the line.
 #[derive(Deserialize)]
 struct CryptedResponse {
@@ -229,7 +303,7 @@ struct CredValueReply {
 /// What to do about a running agent of another protocol version.
 fn version_mismatch(version: u64) -> anyhow::Error {
     anyhow!(
-        "the running cred agent speaks protocol v{version}, this atem speaks v{PROTOCOL_VERSION}; check `atem status` first (a storage key not yet held by Astation needs `atem cred unlock` from the atem that started the agent), then stop it with `pkill -u \"$USER\" -f 'atem cred-agent'` (its keys stay sealed on disk) and retry"
+        "the running cred agent speaks protocol v{version}, this atem speaks v{PROTOCOL_VERSION}; stop it with `pkill -u \"$USER\" -f 'atem cred-agent'` (its keys stay on disk: sealed, and in the plain device_keys file too while custody is pending) and retry"
     )
 }
 
@@ -1690,8 +1764,6 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::PublicKeys
         | Request::Crypt { .. }
         | Request::HeldKid { .. }
-        | Request::PendingRotation
-        | Request::CheckGrant { .. }
         | Request::MigrationComplete { .. }
         // Credential ops leave the agent as it was (an opened key kept or
         // not changes no answer).
@@ -1704,20 +1776,16 @@ pub(crate) fn resendable(request: &Request) -> bool {
         // or the key files (a seal for a custodian that joined, an answer's
         // alarm or epoch).
         Request::CustodyBegin { .. }
-        // An unlock's requests draw an `E`, or spend it.
+        // An unlock's requests draw an `E`, spend it, or drop it.
         | Request::CustodyUnlockBegin { .. }
         | Request::CustodyUnlockFinish { .. }
+        | Request::CustodyUnlockEnd { .. }
         | Request::CustodySealFor { .. }
         | Request::CustodyAnswer { .. }
         | Request::CustodyComplete { .. }
         | Request::CredentialProjects { .. }
         | Request::LoadUnlocked { .. }
         | Request::InstallGrant { .. }
-        | Request::BeginUnlock { .. }
-        | Request::FinishUnlock { .. }
-        | Request::BeginRotation { .. }
-        | Request::ConfirmRotation { .. }
-        | Request::AbandonPending { .. }
         | Request::Lock { .. } => false,
     }
 }
@@ -2237,6 +2305,12 @@ impl CredAgentClient {
     /// `request` on `conn` within `wait`: its reply, `None` without a
     /// readable one.
     fn ask(&self, conn: &mut Conn, request: &Request, wait: Duration) -> Option<Reply> {
+        decode_response(&self.ask_line(conn, request, wait)?).ok()
+    }
+
+    /// `request` on `conn` within `wait`: its reply line, `None` without
+    /// one.
+    fn ask_line(&self, conn: &mut Conn, request: &Request, wait: Duration) -> Option<String> {
         let line = encode_request(request).ok()?;
         conn.stream.set_read_timeout(Some(wait)).ok()?;
         #[cfg(test)]
@@ -2249,7 +2323,7 @@ impl CredAgentClient {
         let _ = conn.stream.set_read_timeout(Some(REPLY_WAIT));
         match answer.reply {
             Received::Line(reply) if answer.in_step => {
-                decode_response(std::str::from_utf8(&reply.0).ok()?).ok()
+                Some(std::str::from_utf8(&reply.0).ok()?.to_string())
             }
             _ => None,
         }
@@ -2265,12 +2339,15 @@ impl CredAgentClient {
         use std::sync::atomic::Ordering;
         #[cfg(test)]
         Traffic::add(&self.traffic.probes);
-        let Some(Reply::Status {
+        // Its build only: another build's status may carry other fields.
+        let Some(AgentBuild {
             unlocked,
             build: theirs,
             frames,
             ..
-        }) = self.ask(&mut conn, &Request::Status, CHECK_WAIT)
+        }) = self
+            .ask_line(&mut conn, &Request::Status, CHECK_WAIT)
+            .and_then(|line| decode_build(&line))
         else {
             return Ok(None);
         };
@@ -2416,6 +2493,12 @@ impl CredAgentApi for CredAgentClient {
 
     fn call(&self, request: Request) -> Result<Reply> {
         let stops = matches!(request, Request::Lock { stop: true });
+        // A status is read for its build first (`decode_status`).
+        let decode = if matches!(request, Request::Status) {
+            decode_status
+        } else {
+            decode_response
+        };
         // A `Crypt` (resendable) is encoded once its connection is known, as
         // a frame where that connection agreed to them; any other request is
         // encoded now.
@@ -2446,12 +2529,12 @@ impl CredAgentApi for CredAgentClient {
             Received::Line(reply) => {
                 let text = std::str::from_utf8(&reply.0)
                     .map_err(|_| anyhow!("the cred agent sent a non-UTF-8 reply"))?;
-                decode_response(text)
+                decode(text)
             }
             Received::Results(results) => Ok(Reply::Crypted { results }),
             Received::Json(body) => std::str::from_utf8(&body)
                 .map_err(|_| anyhow!("the cred agent sent a non-UTF-8 reply"))
-                .and_then(decode_response),
+                .and_then(decode),
             Received::Unreadable => Err(anyhow!("the cred agent sent an unreadable reply")),
         };
         reply.map_err(|error| explain_unknown_request(error, self.older_build_text()))
@@ -2643,12 +2726,10 @@ mod tests {
         // A step-2a agent (v1) left running after an upgrade.
         let older_agent = decode_response(r#"{"v":1,"ok":true,"reply":{"kind":"done"}}"#);
         let hint = format!("{:#}", older_agent.err().unwrap());
-        // Check first that Astation holds the storage key, then stop it.
-        let (status, pkill) = (
-            hint.find("atem status").expect(&hint),
-            hint.find("pkill").expect(&hint),
-        );
-        assert!(status < pkill, "{hint}");
+        // Stop it: its keys stay on disk (no escrow to check first since
+        // unlock custody's cutover).
+        assert!(hint.contains("pkill"), "{hint}");
+        assert!(hint.contains("keys stay on disk"), "{hint}");
         let refused = decode_response(
             r#"{"v":2,"ok":false,"error":"unsupported cred agent protocol version 3"}"#,
         );
@@ -2760,28 +2841,22 @@ mod tests {
             error_of(local.public_keys())
         );
         assert_eq!(
-            error_of(client.begin_unlock("a")),
-            error_of(local.begin_unlock("a"))
+            error_of(client.custody_unlock_begin(None)),
+            error_of(local.custody_unlock_begin(None))
         );
         assert_eq!(
-            error_of(client.finish_unlock("a", "AA==", &grant())),
-            error_of(local.finish_unlock("a", "AA==", &grant()))
+            error_of(client.custody_unlock_finish("AA==", &grant())),
+            error_of(local.custody_unlock_finish("AA==", &grant()))
         );
         assert_eq!(
-            error_of(client.begin_rotation("a")),
-            error_of(local.begin_rotation("a"))
+            error_of(client.custody_begin(1, crate::memory::custody::Reason::Unlock)),
+            error_of(local.custody_begin(1, crate::memory::custody::Reason::Unlock))
         );
-        assert_eq!(
-            error_of(client.confirm_rotation("a", &signed())),
-            error_of(local.confirm_rotation("a", &signed()))
-        );
-        assert_eq!(
-            error_of(client.abandon_pending("a", "abcd1234")),
-            error_of(local.abandon_pending("a", "abcd1234"))
-        );
-        assert_eq!(client.pending_rotation().unwrap(), None);
+        client.custody_unlock_end(&["AA==".into()]).unwrap();
+        local.custody_unlock_end(&["AA==".into()]).unwrap();
+        let _ = signed;
         // None of them was rejected for its shape.
-        let shape = error_of(client.begin_rotation("a"));
+        let shape = error_of(client.custody_unlock_finish("AA==", &grant()));
         assert!(
             !shape.contains("malformed") && !shape.contains("protocol version"),
             "{shape}"
@@ -2798,21 +2873,19 @@ mod tests {
         let requests = vec![
             Request::Status,
             Request::PublicKeys,
-            Request::BeginUnlock {
-                astation_id: "a".into(),
+            Request::CustodyUnlockBegin { retry_kid: None },
+            Request::CustodyUnlockFinish {
+                request: "AA==".into(),
+                grant: crate::memory::storage_key::UnlockGrantWire {
+                    grant: signed,
+                    encapped_key: "AA==".into(),
+                    ciphertext: "AA==".into(),
+                },
             },
-            Request::BeginRotation {
-                astation_id: "a".into(),
+            Request::CustodyUnlockEnd {
+                requests: vec!["AA==".into()],
             },
-            Request::PendingRotation,
-            Request::ConfirmRotation {
-                astation_id: "a".into(),
-                ack: signed,
-            },
-            Request::AbandonPending {
-                astation_id: "a".into(),
-                storage_kid: "abcd1234".into(),
-            },
+            Request::CustodyStatus,
             Request::Lock { stop: false },
             Request::Lock { stop: true },
         ];
@@ -2986,13 +3059,34 @@ mod tests {
         ));
         assert!(matches!(
             decode_response(&line(
-                r#"{"kind":"status","unlocked":false,"storage_kid":null,"escrowed":false,"build":"b"}"#
+                r#"{"kind":"status","unlocked":false,"storage_kid":null,"custodian_held":false,"build":"b"}"#
             ))
             .unwrap(),
             Reply::Status {
                 unlocked: false,
                 ..
             }
+        ));
+        // A previous release's status (`escrowed`, review R1 of the custody
+        // plan's row 13): the whole reply doesn't read here, its build does,
+        // and a status call reads it as another build's.
+        let older = line(
+            r#"{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"b"}"#,
+        );
+        assert!(decode_response(&older).is_err());
+        assert_eq!(
+            decode_build(&older),
+            Some(AgentBuild {
+                unlocked: true,
+                storage_kid: Some("0a1b2c3d".into()),
+                build: "b".into(),
+                frames: None,
+            })
+        );
+        assert!(matches!(
+            decode_status(&older).unwrap(),
+            Reply::Status { unlocked: true, custodian_held: false, creds: None, custody: None, ref build, .. }
+                if build == "b"
         ));
         // No reply carries K any more.
         assert!(
@@ -3005,7 +3099,6 @@ mod tests {
         use crate::memory::grant::GrantWire;
         use crate::memory::statements::SignedWire;
         use crate::memory::storage_key::UnlockGrantWire;
-        use crate::memory::trust::AstationTrust;
         let signed = || SignedWire {
             statement: "AA==".into(),
             signature: "AA==".into(),
@@ -3014,22 +3107,6 @@ mod tests {
             signed: signed(),
             encapped_key: "AA==".into(),
             ciphertext: "AA==".into(),
-        };
-        let trust = AstationTrust {
-            device_id: "dev".into(),
-            data_account: "acct".into(),
-            sign_gen: 3,
-            astation_sign_pub: "AA==".into(),
-            astation_enc_pub: "AA==".into(),
-            recovery_sign_pub: "AA==".into(),
-            device_pub: "AA==".into(),
-            device_sign_pub: "AA==".into(),
-            unlock_auth_pub: "AA==".into(),
-            safety_code: "code".into(),
-            transcript: "t".into(),
-            epoch_floor: 1,
-            account_state: Some(signed()),
-            account_epoch: 2,
         };
         vec![
             Request::LoadUnlocked {
@@ -3044,12 +3121,7 @@ mod tests {
                 astation_id: "a".into(),
                 grant: grant(),
             },
-            Request::CheckGrant {
-                grant: grant(),
-                trust,
-            },
-            Request::FinishUnlock {
-                astation_id: "a".into(),
+            Request::CustodyUnlockFinish {
                 request: "AA==".into(),
                 grant: UnlockGrantWire {
                     grant: signed(),
@@ -4126,6 +4198,8 @@ mod tests {
     }
 
     /// A locked agent of another build that never stops when asked.
+    /// A previous release's locked agent, as it answers `status` (its
+    /// `escrowed`: this build's `custodian_held`).
     const OTHER_LOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":false,"storage_kid":null,"escrowed":false,"build":"0.0.0+other"}}"#;
     pub(super) const OTHER_DONE: &str = r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#;
 

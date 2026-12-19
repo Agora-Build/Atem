@@ -47,7 +47,7 @@ pub(crate) trait OpUi: Send + Sync {
     fn ask(&self, kind: AskKind, text: &str) -> impl Future<Output = Option<AnswerValue>> + Send;
     /// Completes once the CLI went away.
     fn gone(&self) -> impl Future<Output = ()> + Send;
-    /// The operation verified this host under unlock custody's gate in
+    /// The operation verified this host (unlock custody) in
     /// `host_trust_gen`: its `done` tells the CLI to wait for the runtime's
     /// first custody rotation there (the custody plan's row 12, ruling O7).
     fn custody_pending(&self, host_trust_gen: u64);
@@ -173,11 +173,6 @@ pub struct OpEnv {
     /// How long a verification waits for Astation's answer to
     /// `verifyCommit` (`pair_verify::FIRST_REPLY_TIMEOUT`).
     pub first_reply_wait: Duration,
-    /// Unlock custody's gate (`HostFeatures::custody`: the debug hook's
-    /// `host.unlock` until the cutover): `atem cred unlock` asks every
-    /// custodian at the committed head, for a v2 grant only (plan rows 10
-    /// and 11).
-    pub custody: bool,
     /// The unlock record `atem cred unlock` shares with the bridge's r9
     /// carrier (unlock custody, #234; `runtime::custody::unlock`).
     pub unlocks: crate::runtime::custody::unlock::Unlocks,
@@ -191,15 +186,8 @@ impl OpEnv {
             agent: Arc::new(|| Ok(default_agent())),
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
-            custody: false,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
         }
-    }
-
-    /// With unlock custody's gate as `custody` says.
-    pub fn with_custody(mut self, custody: bool) -> Self {
-        self.custody = custody;
-        self
     }
 
     /// The profile `src` and the cred agent `agent`.
@@ -210,7 +198,6 @@ impl OpEnv {
             agent: Arc::new(move || Ok(agent.clone())),
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
-            custody: false,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
         }
     }
@@ -237,7 +224,6 @@ impl OpEnv {
             agent: Arc::new(|| Err(anyhow!("this runtime runs no Astation operations"))),
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
-            custody: false,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
         }
     }
@@ -437,30 +423,6 @@ async fn link_routing(
     }
 }
 
-/// An `AstationLink` over a link handle whose output goes to the CLI.
-pub(crate) struct UiLink<'a, U: OpUi> {
-    pub client: &'a mut AstationClient,
-    pub ui: &'a U,
-}
-
-impl<U: OpUi> AstationLink for UiLink<'_, U> {
-    async fn send(&mut self, message: AstationMessage) -> Result<()> {
-        self.client.send_message(message).await
-    }
-
-    async fn recv(&mut self) -> Option<AstationMessage> {
-        self.client.recv_message_async().await
-    }
-
-    async fn apply_encryption(&mut self, message: &AstationMessage) -> Result<Option<String>> {
-        self.client.handle_encryption_message(message).await
-    }
-
-    fn print(&mut self, level: PrintLevel, text: &str) {
-        self.ui.print(level, text);
-    }
-}
-
 /// Applies the encryption messages held during the operation and any still
 /// queued for it (they were routed to it), against the pins it set.
 async fn settle_encryption<U: OpUi>(view: &mut AstationClient, ui: &U) {
@@ -499,59 +461,19 @@ async fn pair_verify<U: OpUi>(
     env: &OpEnv,
 ) -> Result<()> {
     let src = env.sources()?;
-    let (astation_id, rerun) = match crate::status::verify_start(&src)? {
+    let astation_id = match crate::status::verify_start(&src)? {
         crate::status::VerifyStart::AlreadyVerified(message) => {
             ui.print(PrintLevel::Info, &message);
             return Ok(());
         }
-        crate::status::VerifyStart::Verify { astation_id, rerun } => (astation_id, rerun),
+        crate::status::VerifyStart::Verify { astation_id } => astation_id,
     };
-    // A device verified before device lists were pinned verifies again to
-    // pin one (#128): first what starting does; a failure keeps its
-    // earlier verification. Under unlock custody's gate a rerun is only
-    // ever the retry of a re-pair whose ceremony failed or was cancelled
-    // (`atem unpair` keeps cred/state.json), which draws fresh keys like
-    // any verification (plan row 12, the review's C1): no legacy note.
-    let legacy_rerun = rerun && !env.custody;
-    if legacy_rerun {
-        for line in crate::pair_verify::RERUN_NOTE {
-            ui.print(PrintLevel::Info, line);
-        }
-    }
-    // The keys to verify with must be usable before anything moves: no
-    // link asked for, no rebind (sealed keys need the cred agent unlocked;
-    // a rerun never makes fresh keys; under unlock custody's gate every
-    // verification draws fresh ones).
+    // Every verification draws fresh keys (unlock custody, the custody
+    // plan's rows 12 and 13): a device verified before device lists were
+    // pinned, or a re-pair's retry after its ceremony failed or was
+    // cancelled (`atem unpair` keeps cred/state.json), verifies like any
+    // other, so nothing of its key files is needed first.
     let agent = env.agent()?;
-    let custody = env.custody;
-    let check_keys = || {
-        let (paths, agent) = (src.paths.cred.clone(), agent.clone());
-        guard(
-            ui,
-            blocking(move || {
-                crate::memory::verification::check_keys_for_verification(
-                    &paths,
-                    agent.as_ref(),
-                    rerun,
-                    custody,
-                )
-            }),
-        )
-    };
-    check_keys().await?;
-    // A rerun goes on only once confirmed: nothing has moved yet. The keys
-    // are checked again after the answer, which can come any time later.
-    if legacy_rerun {
-        let answer = ui
-            .ask(AskKind::Text, crate::pair_verify::RERUN_QUESTION)
-            .await;
-        if !rerun_confirmed(answer)? {
-            ui.print(PrintLevel::Info, crate::pair_verify::RERUN_CANCELLED);
-            return Ok(());
-        }
-        check_keys().await?;
-    }
-    let had_list = crate::session_protocol::membership::has_device_list_files(&src.paths.pairing);
     let mut view = guard(
         ui,
         link_to(calls, env, &astation_id, "the paired Astation", true),
@@ -578,9 +500,7 @@ async fn pair_verify<U: OpUi>(
         &format!("Verifying this device with Astation {astation_id}..."),
     );
     let ceremony = Ceremony {
-        rerun,
         first_reply: env.first_reply_wait,
-        custody: env.custody,
     };
     let verification = verify_device(
         &mut view,
@@ -591,60 +511,25 @@ async fn pair_verify<U: OpUi>(
         ceremony,
     )
     .await;
-    // A rerun that failed with device-list files left behind (a pin that
-    // couldn't be taken back) can't be run again (`verify_start` now finds
-    // a list): only a new pairing settles it. A first verification keeps
-    // its line: running it again pins over the leftovers.
-    let failed = if !legacy_rerun {
-        crate::pair_verify::PAIRED_NOT_VERIFIED
-    } else if verification.is_err()
-        && !had_list
-        && crate::session_protocol::membership::has_device_list_files(&src.paths.pairing)
-    {
-        crate::pair_verify::PIN_LEFT
-    } else {
-        crate::pair_verify::VERIFIED_NO_LIST
-    };
-    conclude_verification(&mut view, ui, verification, failed).await
+    conclude_verification(
+        &mut view,
+        ui,
+        verification,
+        crate::pair_verify::PAIRED_NOT_VERIFIED,
+    )
+    .await
 }
 
-/// A rerun's confirmation (`RERUN_QUESTION`): `y` (or `yes`) goes on,
-/// anything else cancels it; no terminal to ask on, no answer or a CLI
-/// gone refuses it. Nothing has moved either way.
-pub(super) fn rerun_confirmed(answer: Option<AnswerValue>) -> Result<bool> {
-    match answer {
-        Some(AnswerValue::Yes) => Ok(true),
-        Some(AnswerValue::Text(text)) => Ok(matches!(
-            text.trim().to_ascii_lowercase().as_str(),
-            "y" | "yes"
-        )),
-        Some(AnswerValue::No) => Ok(false),
-        Some(AnswerValue::NoTerminal(detail)) => bail!(
-            "Verifying again needs a terminal to confirm ({detail}); run `atem pair verify` in an interactive terminal. Nothing changed."
-        ),
-        Some(AnswerValue::Unanswered(detail)) => {
-            bail!("There was no answer to continue ({detail}). Nothing changed.")
-        }
-        None => bail!("{INTERRUPTED}. Nothing changed."),
-    }
-}
-
-/// How a verification's ceremony runs.
+/// How a verification's ceremony runs. Every verification draws fresh
+/// device keys (unlock custody, the custody plan's rows 12 and 13),
+/// retiring this device's key files at the pin, and escrows nothing: the
+/// runtime's first custody rotation seals the storage key to the
+/// custodians once the operation ended, which its CLI waits for.
 #[derive(Clone, Copy)]
 pub(crate) struct Ceremony {
-    /// A device verified before device lists were pinned verifying again:
-    /// Astation not answering `verifyCommit` is a failure (nothing pinned),
-    /// never "doesn't support device verification".
-    pub rerun: bool,
-    /// How long Astation has to answer `verifyCommit`.
+    /// How long Astation has to answer `verifyCommit`: none answering is a
+    /// failure (nothing pinned).
     pub first_reply: Duration,
-    /// Unlock custody's gate (`OpEnv::custody`; the custody plan's row
-    /// 12): the verification draws fresh device keys, a rerun included
-    /// (`verification::ceremony_keys`), retiring this device's key files at
-    /// the pin, and escrows nothing with the home Astation; the runtime's
-    /// first custody rotation seals the storage key to the custodians
-    /// once the operation ended, which its CLI waits for.
-    pub custody: bool,
 }
 
 /// `verifyAbort` reason when this host's record of frozen device lists
@@ -676,16 +561,17 @@ pub(crate) async fn verify_device<U: OpUi>(
     ui: &U,
     ceremony: Ceremony,
 ) -> Result<()> {
+    use crate::memory::device_keys::DeviceKeys;
     use crate::memory::trust::TrustStore;
-    use crate::memory::verification::{AstationKeys, Handshake, ceremony_keys};
+    use crate::memory::verification::{AstationKeys, Handshake};
     use crate::pair_verify::{
         TOUCH_ID_TIMEOUT, abandon_verification, await_device_verified, code_failure,
         next_verify_message, request_key_after_verification,
     };
 
     // The pairing this verification runs under: every cred-agent request,
-    // the pending pin, Astation's certificate and the escrow apply only while
-    // it is current.
+    // the pending pin and Astation's certificate apply only while it is
+    // current.
     let capture = client
         .capture()
         .cloned()
@@ -694,21 +580,10 @@ pub(crate) async fn verify_device<U: OpUi>(
     // The device id is this atem's relay identity (`atem_id`): Astation checks it
     // equals the id the connection authenticated as.
     let device_id = client.device_atem_id();
-    let agent: Arc<dyn CredAgentApi> = Arc::new(crate::pairing::BoundAgent::new(
-        capture.clone(),
-        raw_agent.clone(),
-    )?);
-    let keys = {
-        let (paths, agent) = (paths.clone(), agent.clone());
-        // Revoked keys are never set aside here (`atem unpair` does that):
-        // verification never replaces the keys an Astation trusts, but
-        // under unlock custody's gate, where every pairing's verification
-        // draws fresh keys and retires the old ones at the pin. Outside it
-        // a rerun never makes fresh keys (`ceremony_keys`).
-        blocking(move || ceremony_keys(&paths, agent.as_ref(), ceremony.rerun, ceremony.custody))
-            .await?
-    };
-    let handshake = Handshake::start(keys);
+    // Every verification draws fresh device keys (unlock custody, the
+    // custody plan's rows 12 and 13: the ruling of 2026-12-17), whatever key
+    // files this device has: they are retired at the pin.
+    let handshake = Handshake::start(DeviceKeys::generate());
     // r9 (§R9.2): the binding's generation, captured with the commitment
     // for this attempt (the capture never changes; a new pairing voids it).
     let host_trust_gen = capture.bound_to(astation_id)?.host_trust_gen;
@@ -735,10 +610,10 @@ pub(crate) async fn verify_device<U: OpUi>(
             let failure = code_failure(CodeAnswer::Interrupted).expect("a failure");
             return Err(abandon_verification(client, &paths.trust, astation_id, failure).await);
         }
-        // A rerun is only for the device list: no answer pins none. Under
-        // unlock custody's gate the same: the pairing's fresh keys were
-        // never verified, so it isn't done (the re-review's M9).
-        Some(Err(_)) if ceremony.rerun || ceremony.custody => {
+        // No answer pins nothing: the fresh keys were never verified, so
+        // the pairing isn't done (the custody plan's row 12, the
+        // re-review's M9).
+        Some(Err(_)) => {
             let secs = ceremony.first_reply.as_secs();
             let failure = VerifyFailure::local(
                 format!("no answer from Astation within {secs} s on atem"),
@@ -747,18 +622,6 @@ pub(crate) async fn verify_device<U: OpUi>(
                 ),
             );
             return Err(abandon_verification(client, &paths.trust, astation_id, failure).await);
-        }
-        Some(Err(_)) => {
-            let text = if TrustStore::load_from(&paths.trust)?
-                .verified(astation_id)
-                .is_some()
-            {
-                "This Astation doesn't support device verification yet. Pairing is saved; this device stays verified with its existing keys."
-            } else {
-                "This Astation doesn't support device verification yet. Pairing is saved; encrypted sync stays off on this device."
-            };
-            ui.print(PrintLevel::Info, text);
-            return Ok(());
         }
         Some(Ok(result)) => match result? {
             AstationMessage::VerifyKeys {
@@ -995,19 +858,15 @@ pub(crate) async fn verify_device<U: OpUi>(
     if let Some(retired) = &outcome.retired {
         ui.print(PrintLevel::Info, retired);
     }
-    if ceremony.custody {
-        // No escrow (the custody plan's row 12): the runtime's first custody
-        // rotation seals the storage key to the custodians once this
-        // operation ended (its link never proves a route, ruling O7); the
-        // plain device_keys file stays until it completes (O15).
-        if let Some(line) = custody_alarm_cleared(&raw_agent, host_trust_gen).await {
-            ui.print(PrintLevel::Info, &line);
-        }
-        ui.print(PrintLevel::Info, CUSTODY_FIRST_ROTATION);
-        ui.custody_pending(host_trust_gen);
-    } else {
-        escrow_after_verification(client, &agent, paths, astation_id, outcome.escrow, ui).await;
+    // No escrow (the custody plan's rows 12 and 13): the runtime's first
+    // custody rotation seals the storage key to the custodians once this
+    // operation ended (its link never proves a route, ruling O7); the plain
+    // device_keys file stays until it completes (O15).
+    if let Some(line) = custody_alarm_cleared(&raw_agent, host_trust_gen).await {
+        ui.print(PrintLevel::Info, &line);
     }
+    ui.print(PrintLevel::Info, CUSTODY_FIRST_ROTATION);
+    ui.custody_pending(host_trust_gen);
     if outcome.key_needed {
         match request_key_after_verification(client, STANDARD.encode(reveal.device_pub)).await {
             None => ui.print(PrintLevel::Info, "Encryption key requested from Astation"),
@@ -1017,8 +876,8 @@ pub(crate) async fn verify_device<U: OpUi>(
     Ok(())
 }
 
-/// What `atem pair` says after a verification under unlock custody's gate
-/// (the custody plan's row 12): what happens to the storage key next.
+/// What `atem pair` says after a verification (unlock custody, the custody
+/// plan's row 12): what happens to the storage key next.
 pub(crate) const CUSTODY_FIRST_ROTATION: &str = "This device's storage key goes to its custodians with the runtime's first custody rotation; until it completes, custody is pending.";
 
 /// The line saying the cred agent's custody alarm is cleared by this
@@ -1038,47 +897,6 @@ async fn custody_alarm_cleared(
             alarm.host_trust_gen, alarm.code
         )
     })
-}
-
-/// The first escrow after a verification outside unlock custody's gate, in
-/// this run. Until Astation holds the storage key the plain device_keys
-/// file stays on disk.
-async fn escrow_after_verification<U: OpUi>(
-    client: &mut AstationClient,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    astation_id: &str,
-    escrow: Option<crate::memory::storage_key::StorageRotation>,
-    ui: &U,
-) {
-    use crate::memory::unlock::PairEscrow;
-    let escrowed = {
-        let mut link = UiLink {
-            client: &mut *client,
-            ui,
-        };
-        crate::memory::unlock::pair_escrow(&mut link, agent, paths, astation_id, escrow).await
-    };
-    match escrowed {
-        Ok(PairEscrow::Escrowed(storage_kid)) => ui.print(
-            PrintLevel::Info,
-            &format!("Astation holds this device's storage key ({storage_kid})."),
-        ),
-        Ok(PairEscrow::HeldByHome(home)) => ui.print(
-            PrintLevel::Info,
-            &format!(
-                "This device's storage key is held via your home Astation {home}; nothing to do."
-            ),
-        ),
-        Ok(PairEscrow::Nothing) => {}
-        Err(error) => ui.print(
-            PrintLevel::Warn,
-            &format!(
-                "⚠️  {}",
-                crate::memory::unlock::escrow_failure_message(&error)
-            ),
-        ),
-    }
 }
 
 // ── atem pair (first pairing) ──
@@ -1203,9 +1021,7 @@ async fn pair<U: OpUi>(
     // A failed verification is shown, then makes the result a failure; the
     // pairing stays saved.
     let ceremony = Ceremony {
-        rerun: false,
         first_reply: env.first_reply_wait,
-        custody: env.custody,
     };
     let verification = verify_device(
         &mut view,
@@ -1371,73 +1187,17 @@ async fn cred_unlock<U: OpUi>(
     calls: &mpsc::UnboundedSender<OpCall>,
     env: &OpEnv,
 ) -> Result<()> {
-    use crate::memory::trust::TrustStore;
-    use crate::memory::unlock::{
-        already_unlocked, migration_pending, unlock_and_rotate, unlock_home,
-    };
     let src = env.sources()?;
-    let paths = &src.paths.cred;
-    let home = unlock_home(&src)?;
-    if env.custody {
-        return cred_unlock_custody(ui, calls, env, &src, &home).await;
-    }
-    let agent = env.agent()?;
-    let nothing_to_do = {
-        let (agent, paths, home) = (agent.clone(), paths.clone(), home.clone());
-        blocking(move || already_unlocked(agent.as_ref(), &paths, &home)).await?
+    // A host paired before custody is told to pair again here, first
+    // (`unlock_home`).
+    let home = {
+        let src = src.clone();
+        blocking(move || crate::memory::unlock::unlock_home(&src)).await?
     };
-    if let Some(message) = nothing_to_do {
-        ui.print(PrintLevel::Info, &message);
-        if migration_pending(&TrustStore::load_from(&paths.trust)?, &home)? {
-            ui.print(
-                PrintLevel::Info,
-                "Finishing the encryption migration with Astation…",
-            );
-            let view = link_to(calls, env, &home, "this device's home Astation", true).await?;
-            match view.finish_pending_migration(&home).await {
-                Ok(Some(status)) => ui.print(PrintLevel::Info, &shown(&status)),
-                Ok(None) => {}
-                Err(error) => ui.print(
-                    PrintLevel::Warn,
-                    &format!("⚠️  {}", shown(&format!("{error:#}"))),
-                ),
-            }
-        }
-        return Ok(());
-    }
-    let mut view = link_to(calls, env, &home, "this device's home Astation", true).await?;
-    // Every cred-agent request from here on (finishing the unlock, rotation,
-    // escrow) runs only while the pairing the link authenticated under is
-    // current: a grant or ack arriving after `atem unpair` is dropped.
-    let capture = view
-        .capture()
-        .cloned()
-        .ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?;
-    let agent: Arc<dyn CredAgentApi> = Arc::new(crate::pairing::BoundAgent::new(capture, agent)?);
-    {
-        let mut link = UiLink {
-            client: &mut view,
-            ui,
-        };
-        unlock_and_rotate(
-            &mut link,
-            &agent,
-            paths,
-            &home,
-            crate::memory::unlock::UNLOCK_TIMEOUT,
-        )
-        .await?;
-    }
-    settle_encryption(&mut view, ui).await;
-    // The report sent on connect was skipped (the keys were still locked);
-    // send it now. Best effort, like on connect.
-    let _ = view
-        .report_credential_projects_with(None, env.agent()?)
-        .await;
-    Ok(())
+    cred_unlock_custody(ui, calls, env, &src, &home).await
 }
 
-/// `atem cred unlock` behind unlock custody's gate (plan rows 10 and 11;
+/// `atem cred unlock` (unlock custody, plan rows 10, 11 and 13;
 /// e2e-encryption.md "Unlock custody (#234)", "`atem cred unlock`"): every
 /// custodian at the host's committed head is asked at once
 /// (`custody_unlock::unlock`): through the hints and r9 (the bridge's

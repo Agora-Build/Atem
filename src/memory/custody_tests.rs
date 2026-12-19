@@ -24,7 +24,7 @@ use crate::memory::cred_agent::{CredAgent, CredAgentApi, test_agent};
 use crate::memory::cred_keys::Coded;
 use crate::memory::custody::{self, Copies, CopyWire, Phase, Reason};
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
-use crate::memory::fake_astation::{ASTATION_ID, pin_device};
+use crate::memory::fake_astation::{ASTATION_ID, pin_device, start_custody};
 use crate::memory::statements::FakeAstation;
 use crate::memory::storage_key::SealedDeviceKeys;
 use crate::paths::{CredPaths, PairingPaths, ProfilePaths};
@@ -137,6 +137,9 @@ impl Host {
         let keys = DeviceKeys::from_secrets([0x11; 32], [0x12; 32], unhex32(s(seed)));
         let astation = FakeAstation::new();
         pin_device(&cred, ASTATION_ID, &astation, &keys, true, ACCOUNT, host_id);
+        // As a pairing since the cutover leaves it (the custody plan's row
+        // 13): its custody state started.
+        start_custody(&cred);
         SealedDeviceKeys::seal(&keys, host_id, kid, &key)
             .unwrap()
             .save_to(&cred.device_keys_sealed)
@@ -358,12 +361,11 @@ fn the_committed_head_names_a_frozen_or_held_list() {
 
 // --------------------------------------------------------------- the gate
 
-/// This build serves custody and says so (`"custody": 1`); a locked agent
-/// refuses every request but `custody_status`, which reads the list.
+/// Every build serves custody and says so (`"custody": 1`); a locked
+/// agent refuses every request but `custody_status`, which reads the list.
 #[test]
 fn a_locked_agent_refuses_custody_but_its_status() {
     let mut host = Host::new("host-a", 7);
-    assert!(custody::served());
     assert!(host.agent.status().unwrap().custody);
     host.restart();
     assert!(!host.agent.status().unwrap().unlocked);
@@ -514,7 +516,7 @@ fn a_rotation_completes_once_every_custodian_is_done() {
     assert!(!host.cred.device_keys.exists());
     assert!(!host.agent.custody_status().unwrap().pending);
     let status = host.agent.status().unwrap();
-    assert!(status.unlocked && status.escrowed);
+    assert!(status.unlocked && status.custodian_held);
     assert_eq!(
         status.storage_kid.as_deref(),
         Some(copies.storage_kid.as_str())
@@ -637,12 +639,6 @@ fn a_rotation_is_refused_unless_it_may_write() {
         Some("99999999")
     );
     std::fs::remove_file(&host.cred.device_keys_next).unwrap();
-    // The home flow's storage-key rotation pending in this agent.
-    host.agent.begin_rotation(ASTATION_ID).unwrap();
-    assert_eq!(
-        code(host.agent.custody_begin(T, Reason::Unlock)),
-        custody::NEXT_IN_THE_WAY
-    );
     unchanged(&host);
 }
 
@@ -662,6 +658,7 @@ fn a_rotation_needs_this_accounts_list_the_current_file_and_no_other_running() {
         "acct-other",
         "host-a",
     );
+    start_custody(&other.cred);
     assert_eq!(
         code(other.agent.custody_begin(T, Reason::Unlock)),
         custody::NOT_VERIFIED
@@ -1293,28 +1290,6 @@ fn a_key_installed_during_a_rotation_reaches_next() {
         .open_with_accounts(&key, unlock_auth)
         .unwrap();
     assert_eq!(accounts.current_kid(ACCOUNT), Some("0123abcd"));
-}
-
-/// The home flow's abandon never names a kid custody wrote: its file stays.
-#[test]
-fn the_home_flows_abandon_never_names_a_custody_kid() {
-    let host = Host::new("host-a", 7);
-    let mut store = ReferenceStore::default();
-    let (first, _) = host.rotate(&mut store, 7);
-    let second = host.agent.custody_begin(T + 1, Reason::KeepAlive).unwrap();
-    for kid in [&first.storage_kid, &second.storage_kid] {
-        let error =
-            crate::memory::cred_agent::error_of(host.agent.abandon_pending(ASTATION_ID, kid));
-        assert!(error.contains("custody"), "{error}");
-    }
-    assert_eq!(
-        host.files(),
-        (
-            Some(first.storage_kid),
-            Some(second.storage_kid),
-            Some(OLD_KID.into())
-        )
-    );
 }
 
 // -------------------------------------------------------- across a crash
@@ -1949,38 +1924,6 @@ fn a_lost_custody_state_never_pulls_the_epoch_back() {
     host.agent.custody_complete(vec![]).unwrap();
     let status = host.agent.custody_status().unwrap();
     assert!(!status.log_lost && status.lost_at.is_none());
-}
-
-/// Review M1: a build that doesn't serve custody (a release build until the
-/// cutover) refuses every custody request `custody_off`, and its status
-/// says no `"custody"`.
-#[test]
-fn a_build_that_doesnt_serve_custody_refuses_it() {
-    let host = Host::new("host-a", 7);
-    let _off = custody::serve_off();
-    assert!(!custody::served());
-    assert!(!host.agent.status().unwrap().custody);
-    assert_eq!(
-        code(host.agent.custody_begin(T, Reason::Unlock)),
-        custody::CUSTODY_OFF
-    );
-    assert_eq!(
-        code(host.agent.custody_seal_for("dev-mac")),
-        custody::CUSTODY_OFF
-    );
-    assert_eq!(
-        code(
-            host.agent
-                .custody_answer("dev-mac", 1, OLD_KID, "stored", None)
-        ),
-        custody::CUSTODY_OFF
-    );
-    assert_eq!(
-        code(host.agent.custody_complete(vec![])),
-        custody::CUSTODY_OFF
-    );
-    assert_eq!(code(host.agent.custody_status()), custody::CUSTODY_OFF);
-    assert!(host.state().rotation.is_none());
 }
 
 /// Review M3: every field of the custody state is read within its bound;

@@ -771,7 +771,7 @@ fn the_agent_a_read_uses() {
                 Request::Status => Ok(Reply::Status {
                     unlocked: true,
                     storage_kid: None,
-                    escrowed: true,
+                    custodian_held: true,
                     build: "0.0.0+older".into(),
                     frames: None,
                     creds: None,

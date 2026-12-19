@@ -73,6 +73,7 @@ fn status(head: u64, custodians: &[&str], last: Option<HeldFile>) -> Box<Status>
         log_lost: false,
         lost_at: None,
         plain_keys: false,
+        before_custody: false,
         unlock_owed: false,
     })
 }
@@ -127,6 +128,7 @@ fn look_of(seen: Seen) -> Done {
     Done::Look(Look {
         seen,
         plain_keys: false,
+        before_custody: false,
         origin: None,
     })
 }
@@ -366,6 +368,69 @@ fn the_first_rotation_seals_puts_reads_and_completes() {
         d.status_line(&f),
         "sealed for 2 custodians (epoch 1, generation 1)"
     );
+}
+
+/// A host paired before custody (the custody plan's row 13; review M4):
+/// whether the look's own reading or the agent's custody status says so,
+/// no rotation ever begins (not even the first, pending one, nor one an
+/// unlock owes), and the `Custody:` line is the advice to pair again.
+#[test]
+fn a_host_paired_before_custody_begins_nothing_and_says_to_pair_again() {
+    let f = facts(0, 5, &[MAC]);
+    for (by_look, by_status) in [(true, false), (false, true), (true, true)] {
+        let mut st = status(5, &[MAC], None);
+        st.before_custody = by_status;
+        st.unlock_owed = true;
+        let mut d = Driver::new();
+        assert_eq!(
+            job(&d.step(&f, &Slots::default())),
+            Some(Job::Look { full: true })
+        );
+        d.on_done(
+            Done::Look(Look {
+                seen: Seen::Status {
+                    unlocked: true,
+                    pid: Some(7),
+                    custody: Some(Ok(st)),
+                },
+                plain_keys: true,
+                before_custody: by_look,
+                origin: None,
+            }),
+            &f,
+        );
+        for mono in [0, 60_000, 25 * 3_600_000] {
+            let g = facts(mono, 5, &[MAC]);
+            let asked = job(&d.step(&g, &Slots::default()));
+            assert!(
+                !matches!(asked, Some(Job::Begin { .. })),
+                "{by_look} {by_status} at {mono}: {asked:?}"
+            );
+            if matches!(asked, Some(Job::Look { .. })) {
+                let mut st = status(5, &[MAC], None);
+                st.before_custody = by_status;
+                d.on_done(
+                    Done::Look(Look {
+                        seen: Seen::Status {
+                            unlocked: true,
+                            pid: Some(7),
+                            custody: Some(Ok(st)),
+                        },
+                        plain_keys: true,
+                        before_custody: by_look,
+                        origin: None,
+                    }),
+                    &g,
+                );
+            }
+        }
+        assert_eq!(
+            d.status_line(&f),
+            crate::memory::custody::BEFORE_CUSTODY_LINE,
+            "{by_look} {by_status}"
+        );
+        assert_eq!(d.dump()["before_custody"], true);
+    }
 }
 
 /// "When it writes": the keep-alive on `D` (24 hours after the last complete
@@ -1134,6 +1199,7 @@ fn custody_pending_shows_whatever_the_agent() {
         Done::Look(Look {
             seen: Seen::Absent,
             plain_keys: true,
+            before_custody: false,
             origin: None,
         }),
         &f,
@@ -1150,6 +1216,7 @@ fn custody_pending_shows_whatever_the_agent() {
                 custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
             },
             plain_keys: true,
+            before_custody: false,
             origin: None,
         }),
         &f,
@@ -1379,6 +1446,7 @@ fn a_new_station_origin_begins_a_rotation() {
                 custody: Some(Ok(status(5, &[MAC], file.clone()))),
             },
             plain_keys: false,
+            before_custody: false,
             origin: origin.map(str::to_string),
         })
     };
@@ -1652,6 +1720,7 @@ fn progress_says_pending_and_the_last_complete_generation() {
                 custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
             },
             plain_keys: true,
+            before_custody: false,
             origin: None,
         }),
         &f,

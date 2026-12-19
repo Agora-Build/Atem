@@ -37,8 +37,7 @@ SHARD_1=(runtime_fixtures_binary service_suspended_binary r9_push_binary
          r9_services_binary custody_unlock_binary r9_two_hosts_binary membership_binary
          worker_binary runtime_build_binary)
 SHARD_2=(control_feed_binary host_work_binary delegated_binary custody_binary collab_binary
-         r9_revoked_binary cred_read_binary host_senders_binary cred_agent_binary
-         custody_plumbing_binary)
+         r9_revoked_binary cred_read_binary host_senders_binary custody_plumbing_binary)
 SHARDS=2
 
 # The atem binary's debug-only unit tests (`#[cfg(debug_assertions)]`, so the release run

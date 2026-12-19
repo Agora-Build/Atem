@@ -100,22 +100,15 @@ loses, for the release notes:
 - **Its pairing.** Its relay room changed, so Astation no longer reaches
   it: pair again (`atem unpair`, then `atem pair`).
 - **Its device keys, if they are sealed under the old id** (a host verified
-  with its home Astation before device lists). `atem unpair` keeps them,
-  and their unlock asks under the old id, which no reader takes now (the
-  one strict `UnlockRequest::parse`), so plain re-pairing dead-ends. The
-  way out is the device-key reset (`cred_agent::RESET`'s steps): move
-  `~/.config/atem/cred` into a backup folder (don't delete it: it holds
-  older memory keys older data may need), then `atem unpair`, then `atem
-  pair`, which verifies afresh and gets the current memory key granted
-  again. The runtime.log line says so when it finds a sealed key file
-  naming the old id (`identity::sealed_under`): `… Its relay room changed,
-  and its device keys are sealed under the old id, so pairing again needs
-  the device-key reset: move ~/.config/atem/cred into a backup folder
-  (don't delete it), then atem unpair, then atem pair`; when a key file
-  doesn't read, it names the reset as a condition. The cred agent refuses
-  an unlock for a device verified under a non-ASCII id with the same steps
-  (`cred_agent::unlockable_device_id`). The old certificate's pins and the
-  keys sealed under the old id are lost.
+  with its home Astation before device lists). Pairing again is all it
+  takes: since unlock custody's cutover every pairing draws fresh device
+  keys and sets the old key files aside as `<name>.retired-<stamp>` (keep
+  them a while: they hold older memory keys older data may need), and the
+  current memory key is granted again (moving `~/.config/atem/cred` aside
+  by hand, the reset this design first named, would also lose the
+  credentials floor, the custody floor and the project names). The
+  runtime.log line names no reset. The old certificate's pins and the keys
+  sealed under the old id are lost.
 - **Its ownership of its Memory facts**, which Atem records by `atem_id`
   (`source_machine`, the harvest's origins, machine scope):
   - facts harvested from Claude's memory files under the old id are no

@@ -84,7 +84,14 @@ Either side can finish first. atem reads that `y` from the terminal itself,
 never from piped input or keys typed earlier, so run `atem pair` in an
 interactive terminal. If verification fails, the pairing stays saved, Astation
 is told, and `atem pair` exits nonzero; run `atem pair verify` to retry. A connected or SSO-paired session alone does not
-mean the device is verified; check `atem status`. With `--save`
+mean the device is verified; check `atem status`. Every verification draws
+fresh device keys: key files an earlier pairing left are set aside as
+`<name>.retired-<stamp>` once the new ones are pinned (delete them once the
+pairing works), and Astation grants the memory key again. Then `atem pair`
+waits up to a minute for the runtime's first custody rotation, which seals
+this device's storage key to its custodians (see "Device keys" below):
+`Custody complete`, or `Custody pending` with what it waits for; either way
+the pairing succeeded, and `atem status` shows when custody completes. With `--save`
 the login Astation shares keeps working when Astation disconnects; without it
 it stops 5 minutes after the disconnect (atem asks when `--save` isn't given).
 While it may be used, Agora API calls (`atem project list`) use it; otherwise
@@ -96,8 +103,7 @@ device: atem pair verify · Replace the pairing: atem unpair, then atem pair`):
 it never pairs again or changes keys, trust or sessions. `atem pair verify`
 verifies the existing pairing on the runtime's Astation link, does nothing when the
 device is already verified (unless it was verified before device lists were
-pinned: then, once you confirm, it verifies again to pin one, and `atem
-status` says so), and
+pinned: then it verifies again, with fresh keys, to pin one), and
 refuses after a revocation (run `atem unpair`,
 which sets the revoked keys aside, then `atem pair`). `atem status` reads
 local files and asks an already running cred agent and `atem runtime` (each
@@ -117,19 +123,40 @@ serves none until `atem pair verify` pins one.
 ### Device keys (`atem cred`)
 
 ```bash
-atem cred unlock                        # Unlock this device's keys (approve with Touch ID on your Mac)
+atem cred unlock                        # Unlock this device's keys (approve on any custodian: your Mac, iPhone or Android)
 atem cred lock                          # Wipe unlocked keys and stop the cred agent
 atem cred projects                      # Send known Git projects to Astation's credential picker (keys must be unlocked)
 ```
 
-This device's keys are sealed on disk under a storage key that only the paired
-Mac (the home Astation) holds. `atem cred unlock` asks the Mac for it (Touch
-ID) and starts a background `atem cred-agent` that holds the keys in memory;
-on a device no Astation verified it stops with `This device isn't verified.
-Run atem pair verify first.` and never starts pairing or verification.
-`atem cred lock` wipes them and stops the agent. After upgrading atem, run
-`atem cred lock` then `atem cred unlock` to pick up the new agent (the unlock
-first updates Atem's runtime, which starts the agent, to the new build).
+This device's keys are sealed on disk under a storage key held by its
+custodians: every current manager of the account's device list with a
+P-256 key (the Mac, iPhone and Android apps alike), each holding a copy
+sealed to it through your Station (unlock custody). Atem's runtime writes
+those copies after every unlock, when the custodians change, and once a
+day; `atem status` shows it on its `Custody:` line (custody pending until
+the first rotation after `atem pair`, who holds the key, a rotation under
+way and what it waits for). `atem cred unlock` asks every custodian at once
+(the owner approves on one of them) and starts a background `atem
+cred-agent` that holds the keys in memory; on a device no Astation verified
+it stops with `This device isn't verified. Run atem pair verify first.` and
+never starts pairing or verification. `atem cred lock` wipes them and stops
+the agent. After upgrading atem, run `atem cred lock` then `atem cred
+unlock` to pick up the new agent (the unlock first updates Atem's runtime,
+which starts the agent, to the new build); not on a host paired before
+unlock custody, which pairs again instead (below): its unlock refuses.
+
+#### Upgrading to unlock custody: pair again
+
+Unlock custody replaces the home Astation that held each host's storage key,
+with no migration: every host paired before it must pair again. `atem
+status` says `Custody: not set up on this host (paired before custody): let
+running work finish, then `atem unpair`, then `atem pair``, the runtime's
+log says it at its start, and `atem cred unlock` refuses with the same
+words. Let running work finish, then run `atem unpair`, then `atem pair`: the new pairing draws fresh device keys
+(the old key files are set aside), Astation grants the memory key again, so
+no data is lost, and the first custody rotation seals the new storage key to
+your custodians. This needs Astation builds with unlock custody on your Mac
+and phones.
 
 `atem cred projects` sends this repo's Git remote, and the project names atem
 remembers, to Astation's credential picker, encrypted to your Mac. An
@@ -791,13 +818,13 @@ such an id once, with a line in `runtime.log`, and keeps nothing of it:
 
 - **Pair again.** The host's relay room changed, so Astation no longer
   reaches it: `atem unpair`, then `atem pair`.
-- **If its device keys were sealed under the old id** (the line says so:
-  a host verified with its home Astation before device lists), plain
-  re-pairing can't unlock them. Reset the device keys first: move
-  `~/.config/atem/cred` into a backup folder (don't delete it: it holds
-  older memory keys older data may need), then `atem unpair`, then `atem
-  pair`. The current memory key is granted again; the keys sealed under the
-  old id are lost.
+- **If its device keys were sealed under the old id** (a host verified
+  with its home Astation before device lists), nothing more: since unlock
+  custody `atem pair` draws fresh device keys, setting the old key files
+  aside as `<name>.retired-<stamp>` (keep them a while: they hold older
+  memory keys older data may need), and the current memory key is granted
+  again. Don't move `~/.config/atem/cred` aside by hand: it also holds the
+  credentials floor, the custody floor and the project names.
 - **Memory facts recorded under the old id are no longer this host's.**
   Editing a Claude memory file harvested under the old id adds a new fact
   and leaves the old one in force (both reach every agent on every
@@ -836,17 +863,18 @@ Files in `~/.config/atem/cred/`:
 
 | File | Contents | Encryption |
 |------|----------|------------|
-| `device_keys.sealed` | This device's keys (device, signing and account keys). `.next` exists only during a storage-key rotation, `.prev` until the next unlock | XChaCha20-Poly1305 under a storage key held only by the home Astation |
-| `device_keys` | The same keys in plain form, only until the home Astation first holds the storage key; then deleted | None (chmod 0600) |
-| `unlock_auth_key` | Key that signs unlock requests (it can only ask Astation) | None (chmod 0600) |
-| `state.json` (+ `state.lock`) | Verified Astation keys, safety code, signed encryption state, home Astation (no secrets) | None (chmod 0600) |
+| `device_keys.sealed` | This device's keys (device, signing and account keys). `.next` exists only during a custody rotation, `.prev` while a custodian may hold the key of the file a rotation replaced | XChaCha20-Poly1305 under a storage key the device list's custodians hold (unlock custody) |
+| `device_keys` | The same keys in plain form, only from `atem pair` until its first custody rotation completes; then deleted | None (chmod 0600) |
+| `unlock_auth_key` | Key that signs unlock requests (it can only ask the custodians) | None (chmod 0600) |
+| `state.json` (+ `state.lock`) | Verified Astation keys, safety code, signed encryption state, home Astation, unlock custody's state (its write log, rotations, an alarm; no secrets) | None (chmod 0600) |
+| `custody_floor` | Unlock custody's floor: its highest epoch, latest rotation and alarm, which a rewritten `state.json` can't lower | None (chmod 0600) |
 | `project_names.json` (+ `.lock`) | Account-scoped project hash-to-key mappings and known original-case display labels (no credential values) | None (chmod 0600) |
 | `agent.lock`, `agent.socket`, `agent.log` | The cred agent's lock (with its pid), its socket path and its output | None (chmod 0600) |
 | `agent.sock` (+ `.lock`) | The cred agent's socket when `$XDG_RUNTIME_DIR` is unset; otherwise `$XDG_RUNTIME_DIR/atem/cred-agent.sock` | Socket 0600, same user only |
 
-Revoked keys set aside by `atem unpair` stay in `cred/` as `<name>.revoked-<stamp>`.
+Revoked keys set aside by `atem unpair` stay in `cred/` as `<name>.revoked-<stamp>`; the key files a pairing's fresh keys replaced, as `<name>.retired-<stamp>` (a plain `device_keys` among them is overwritten and deleted).
 
-Machine-bound files can't be decrypted on another machine. `device_keys.sealed` opens only with a storage key from your Mac.
+Machine-bound files can't be decrypted on another machine. `device_keys.sealed` opens only with a storage key a custodian releases.
 
 ### Config file
 

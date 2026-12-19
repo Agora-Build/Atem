@@ -1009,10 +1009,14 @@ fn a_running_astation_operation_delays_the_reconnect() {
     rig.reconnected_to_prove();
 }
 
-/// Task 12 (d): a local (loopback) Astation link never answers challenges
-/// and never reconnects for a pin.
+/// Task 12 (d), as unlock custody's cutover left it (the custody plan's rows
+/// 7 and 13): a local (loopback) Astation link that connected before its
+/// host pinned a list has no route; once the list is pinned it reconnects
+/// once, in every build, so the new link proves its route through
+/// Astation's proxy (unlock custody's puts need it). It used to never
+/// reconnect for a pin.
 #[test]
-fn a_local_link_never_reconnects_for_a_pin() {
+fn a_local_link_reconnects_once_for_a_pin() {
     let sandbox = Sandbox::new();
     write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
     let host_seed = secret("route host seed");
@@ -1049,20 +1053,27 @@ fn a_local_link_never_reconnects_for_a_pin() {
         runtime_log().contains("device list: opened at seq")
     });
     let until = Instant::now() + Duration::from_secs(4);
-    let mut reconnected = None;
+    let mut reconnected = Vec::new();
     while let Ok(event) = astation
         .events
         .recv_timeout(until.saturating_duration_since(Instant::now()))
     {
         if let Event::Authenticated(n) = event {
-            reconnected = Some(n);
+            reconnected.push(n);
         }
     }
     let text = runtime_log();
     let _ = runtime.kill();
     let _ = runtime.wait();
-    assert!(reconnected.is_none(), "{text}");
-    assert!(!text.contains("reconnecting to prove"), "{text}");
+    assert_eq!(reconnected.len(), 1, "once: {reconnected:?}\n{text}");
+    assert_eq!(
+        text.matches(
+            "local link reconnecting to prove its route through Astation's proxy (unlock custody)"
+        )
+        .count(),
+        1,
+        "{text}"
+    );
 }
 
 /// A local Astation that challenges every connection over `loopback` as
