@@ -373,11 +373,11 @@ terminal session with an app-server conversation.
    the user, 2026-10-16).
    **Owner decision 2026-12-07: a native app on any platform can be a manager,
    exactly as the Mac.** An Astation app on iOS or Android can be the first
-   Astation (genesis), the home Astation that holds the storage-key escrow and
-   approves `atem cred unlock` (superseded when unlock custody is built: every
-   current P-256 manager is a custodian that holds the key and approves the
-   unlock, e2e-encryption.md "Unlock custody (#234)", agreed with Astation,
-   #120 7727695614), and a
+   Astation (genesis), an unlock custodian that holds the storage key and
+   approves `atem cred unlock` (unlock custody, built and in every build
+   since its cutover: every current P-256 manager is a custodian,
+   e2e-encryption.md "Unlock custody (#234)", agreed with Astation, #120
+   7727695614; the home Astation's escrow is retired), and a
    manager that pairs and verifies hosts
    (`atem pair`, `atem pair verify`, with its own biometric confirmation),
    signs device-list entries and makes Station binding proofs. A phone-only
