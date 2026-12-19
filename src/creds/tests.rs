@@ -16,9 +16,10 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::cmd::{self, Choice, Local};
+use super::fake_http::{Answer, FakeHttp, Length};
 use super::read::{Failure, Reader};
 use super::scenario::{self, Account};
-use super::station::FileStation;
+use super::station::{CredStation, FileStation, HttpStation};
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
 use crate::memory::cred_keys::{CredNameRow, CredScope};
 use crate::memory::grant::GrantWire;
@@ -78,7 +79,7 @@ impl Host {
 
     fn reader<'a>(
         &'a self,
-        station: &'a FileStation,
+        station: &'a dyn CredStation,
         device: &'a atem_client::credentials::Device,
     ) -> Reader<'a> {
         Reader {
@@ -1604,4 +1605,445 @@ fn the_wire_as_agreed() {
         (failure.exit, failure.detail.as_str()),
         (1, "the Station: GET device refused: 429 rate_limited")
     );
+}
+
+/// The stand-in served over HTTP (the tests' fake HTTP Station): each
+/// request recorded as the stand-in records its own calls and answered in
+/// its exact bodies; a document that says it is unreachable closes each
+/// connection unanswered.
+fn over_http(station: FileStation) -> (Arc<FileStation>, FakeHttp) {
+    let station = Arc::new(station);
+    let serving = station.clone();
+    let http = FakeHttp::start(move |asked| {
+        let content_type = asked.header("content-type").unwrap_or("");
+        serving
+            .http(&asked.method, &asked.path, content_type, &asked.body)
+            .map(|(status, body)| Answer::json(status, body))
+    });
+    (station, http)
+}
+
+/// The host `dev-1` on the session `sess-1`, asking the Station at `base`.
+fn http_station(base: &str) -> HttpStation {
+    HttpStation::new(base, "dev-1", "sess-1").unwrap()
+}
+
+/// What a read gave, comparable: the value found, or the whole failure.
+fn outcome(got: Result<super::read::Found, Failure>) -> String {
+    match got {
+        Ok(found) => format!(
+            "found {:?} v{} {:?}",
+            found.scope,
+            found.version,
+            found.value.as_str()
+        ),
+        Err(failure) => format!("{failure:?}"),
+    }
+}
+
+/// One read the HTTP Station and the stand-in both serve: its document,
+/// its order, the credential, and the floor it starts from.
+struct HttpCase {
+    name: String,
+    doc: Value,
+    order: Vec<Scope>,
+    credential: String,
+    floor: Option<Value>,
+}
+
+/// Every vector read, a listing, the index-key rotation and each write
+/// between a read's requests give over HTTP exactly what the stand-in
+/// gives in process: the same value or failure, the same requests in the
+/// same order (a `GET device` again included) and the same floor.
+#[test]
+fn the_vectors_over_http_are_the_stand_ins() {
+    let v = scenario::vectors();
+    let account = Account::new();
+    let device = scenario::device();
+    let mut reads: Vec<HttpCase> = Vec::new();
+    for case in v["cred_get"].as_array().unwrap() {
+        reads.push(HttpCase {
+            name: s(&case["case"]).into(),
+            doc: scenario::case_doc(&account, &v, case),
+            order: case_order(case),
+            credential: s(&case["name"]).into(),
+            floor: None,
+        });
+    }
+    for case in v["reads"].as_array().unwrap() {
+        reads.push(HttpCase {
+            name: s(&case["case"]).into(),
+            doc: scenario::read_case_doc(&v, case),
+            order: Scope::read_order(Some(s(&v["inputs"]["project_key"]))).unwrap(),
+            credential: "ANTHROPIC_API_KEY".into(),
+            floor: Some(case["floor"].clone()),
+        });
+    }
+    let dialf = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    for granted in [true, false] {
+        reads.push(HttpCase {
+            name: format!("index-key rotation, granted {granted}"),
+            doc: scenario::rotation_doc(&account, granted),
+            order: dialf.clone(),
+            credential: "OPENAI_API_KEY".into(),
+            floor: None,
+        });
+    }
+    for race in [
+        scenario::Race::Write,
+        scenario::Race::Delete,
+        scenario::Race::KidRotation,
+        scenario::Race::StaleRow,
+    ] {
+        reads.push(HttpCase {
+            name: format!("{race:?}"),
+            doc: scenario::race_doc(&account, race, "OPENAI_API_KEY"),
+            order: dialf.clone(),
+            credential: "OPENAI_API_KEY".into(),
+            floor: None,
+        });
+    }
+    assert_eq!(reads.len(), 11 + 13 + 2 + 4);
+    for HttpCase {
+        name,
+        doc,
+        order,
+        credential,
+        floor,
+    } in reads
+    {
+        let device = if floor.is_some() {
+            &device
+        } else {
+            &account.device
+        };
+        let direct = Host::new();
+        let remote = Host::new();
+        if let Some(floor) = &floor {
+            direct.set_floor(floor);
+            remote.set_floor(floor);
+        }
+        let station = FileStation::new(doc.clone());
+        let want = outcome(direct.reader(&station, device).get(&order, &credential));
+        let (served, http) = over_http(FileStation::new(doc));
+        let client = http_station(&http.base);
+        let got = outcome(remote.reader(&client, device).get(&order, &credential));
+        assert_eq!(got, want, "{name}");
+        assert_eq!(served.fetches(), station.fetches(), "{name}");
+        let kept = |host: &Host| {
+            super::floors::kept(&host.paths.cred, "acct-1")
+                .unwrap()
+                .map(floor_json)
+        };
+        assert_eq!(kept(&remote), kept(&direct), "{name}");
+    }
+
+    // The launch's resolution and a listing.
+    for case in v["resolve_anthropic"].as_array().unwrap() {
+        let name = s(&case["case"]);
+        let doc = scenario::case_doc(&account, &v, case);
+        let direct = Host::new();
+        let station = FileStation::new(doc.clone());
+        let want = format!(
+            "{:?}",
+            direct
+                .reader(&station, &account.device)
+                .resolve_anthropic(&case_order(case))
+                .map(|r| (r.credential.to_string(), r))
+        );
+        let remote = Host::new();
+        let (served, http) = over_http(FileStation::new(doc));
+        let client = http_station(&http.base);
+        let got = format!(
+            "{:?}",
+            remote
+                .reader(&client, &account.device)
+                .resolve_anthropic(&case_order(case))
+                .map(|r| (r.credential.to_string(), r))
+        );
+        assert_eq!(got, want, "{name}");
+        assert_eq!(served.fetches(), station.fetches(), "{name}");
+    }
+    let doc = scenario::case_doc(&account, &v, &v["resolve_anthropic"][0]);
+    let station = FileStation::new(doc.clone());
+    let want = Host::new()
+        .reader(&station, &account.device)
+        .list(&dialf)
+        .unwrap();
+    let (served, http) = over_http(FileStation::new(doc));
+    let got = Host::new()
+        .reader(&http_station(&http.base), &account.device)
+        .list(&dialf)
+        .unwrap();
+    assert_eq!(got, want);
+    assert!(!got.is_empty());
+    assert_eq!(served.fetches(), station.fetches());
+    assert!(served.fetches().iter().all(|f| !f.starts_with("row ")));
+}
+
+/// Over HTTP each request is the agreed wire: `GET device` with no body,
+/// `POST read` with `Content-Type: application/json` and a body the
+/// Station's own reader takes, each on `?id=<atem_device_id>`
+/// (percent-encoded) with `Authorization: session <id>`; the Station
+/// refuses another `Content-Type` (400 `invalid_request`). The Station's
+/// address is an https origin, or http on a loopback address only.
+#[test]
+fn over_http_each_request_is_the_wire() {
+    use super::station::wire;
+    let account = Account::new();
+    let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+    let found = Host::new()
+        .reader(&http_station(&http.base), &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap();
+    assert_eq!(found.value.as_str(), "sk-o");
+    let asked = http.asked();
+    assert_eq!(
+        asked
+            .iter()
+            .map(|a| (a.method.as_str(), a.path.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("GET", wire::DEVICE_PATH),
+            ("POST", wire::READ_PATH),
+            ("POST", wire::READ_PATH)
+        ]
+    );
+    for a in &asked {
+        assert_eq!(a.query, "id=dev-1");
+        assert_eq!(a.header("authorization"), Some("session sess-1"));
+        if a.method == "GET" {
+            assert!(a.body.is_empty());
+            assert_eq!(a.header("content-type"), None);
+        } else {
+            assert_eq!(a.header("content-type"), Some(wire::CONTENT_TYPE));
+            wire::parse_request(&a.body).unwrap();
+        }
+    }
+    // `?id=` percent-encoded, as `wire::url` builds it.
+    let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+    let client = HttpStation::new(&http.base, "dev 1/a&b", "sess-1").unwrap();
+    let _ = client.device();
+    assert_eq!(http.asked()[0].query, "id=dev%201%2Fa%26b");
+    // Another `Content-Type`: 400, as the Station answers it.
+    let h = "ab".repeat(32);
+    let body = format!(r#"{{"v": 1, "form": "manifests", "scopes": ["{h}"]}}"#);
+    let raw = |content_type: &str| {
+        use std::io::{Read, Write};
+        let mut socket =
+            std::net::TcpStream::connect(http.base.trim_start_matches("http://")).unwrap();
+        write!(
+            socket,
+            "POST {}?id=dev-1 HTTP/1.1\r\nHost: x\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+            wire::READ_PATH,
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let refused = raw("text/plain");
+    assert!(refused.starts_with("HTTP/1.1 400 "), "{refused}");
+    assert!(refused.contains("invalid_request"), "{refused}");
+    assert!(raw("application/json").starts_with("HTTP/1.1 200 "));
+    // The Station's address.
+    for base in [
+        "https://station.example",
+        "https://station.example/",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
+    ] {
+        assert!(HttpStation::new(base, "dev-1", "s").is_ok(), "{base}");
+    }
+    for base in [
+        "http://station.example",
+        "https://station.example/relay",
+        "https://user@station.example",
+        "ftp://station.example",
+        "station.example",
+    ] {
+        let refused = HttpStation::new(base, "dev-1", "s").err().unwrap();
+        assert!(
+            refused.to_string().contains("isn't an https origin"),
+            "{base}"
+        );
+    }
+}
+
+/// Over HTTP any answer but a 200 is the Station refusing: exit 1
+/// (`cred_unavailable`), its status and code or plain words in the detail,
+/// nothing retried (Astation's 503 after a serialization conflict
+/// included); so too an answer over the bound (a `Content-Length` above
+/// it, or a body without one once it passes it), a redirect (never
+/// followed), an answer that isn't the wire, no answer at all, and no
+/// Station listening. `"directory": null` is exit 3.
+#[test]
+fn over_http_every_refusal_is_exit_1() {
+    use super::station::wire;
+    let account = Account::new();
+    let elsewhere = FakeHttp::start(|_| Some(Answer::json(200, r#"{"v":1}"#)));
+    let osc52 = "\u{1b}]52;c;cm0gLXJmIH4=\u{7}";
+    let over = wire::MAX_RESPONSE_BYTES as u64 + 1;
+    let cases: Vec<(Option<Answer>, String)> = vec![
+        (
+            Some(Answer::json(
+                400,
+                r#"{"error":"invalid_request","detail":"a body of type \"text/plain\""}"#,
+            )),
+            r#"GET device refused: 400 invalid_request (a body of type "text/plain")"#.into(),
+        ),
+        (
+            Some(Answer::json(401, r#"{"error":"unauthorized"}"#)),
+            "GET device refused: 401 unauthorized".into(),
+        ),
+        (
+            Some(Answer::json(
+                403,
+                r#"{"error":"forbidden","detail":"this session names no host yet"}"#,
+            )),
+            "GET device refused: 403 forbidden (this session names no host yet)".into(),
+        ),
+        (
+            Some(Answer::new(404, "Not Found").header("Content-Type", "text/plain")),
+            "GET device refused: 404 no error body (Not Found)".into(),
+        ),
+        (
+            Some(Answer::json(429, r#"{"error":"rate_limited"}"#).header("Retry-After", "30")),
+            "GET device refused: 429 rate_limited".into(),
+        ),
+        (
+            Some(
+                Answer::new(429, "Too Many Requests\n")
+                    .header("Content-Type", "text/plain")
+                    .header("x-ratelimit-after", "12"),
+            ),
+            "GET device refused: 429 rate limited (Too Many Requests)".into(),
+        ),
+        (
+            Some(Answer::new(429, format!("{osc52}slow down\u{202e}"))),
+            "GET device refused: 429 rate limited (]52;c;cm0gLXJmIH4=slow down)".into(),
+        ),
+        (
+            Some(Answer::new(429, vec![0xff, 0xfe, 0x00])),
+            "GET device refused: 429 rate limited (\u{fffd}\u{fffd})".into(),
+        ),
+        (
+            Some(Answer::json(
+                503,
+                r#"{"error":"unavailable","detail":"serialization conflict"}"#,
+            )),
+            "GET device refused: 503 unavailable (serialization conflict)".into(),
+        ),
+        (
+            Some(Answer::new(503, "")),
+            "GET device refused: 503 unavailable".into(),
+        ),
+        (
+            Some(Answer::new(500, "")),
+            "GET device refused: 500 no error body".into(),
+        ),
+        (
+            Some(Answer::json(200, r#"{"v":1}"#).length(Length::Claim(over))),
+            format!("over {} bytes", wire::MAX_RESPONSE_BYTES),
+        ),
+        (
+            Some(Answer::new(200, vec![b' '; over as usize]).length(Length::Close)),
+            format!("over {} bytes", wire::MAX_RESPONSE_BYTES),
+        ),
+        (
+            Some(Answer::new(302, "").header(
+                "Location",
+                &format!("{}/api/cred/v1/device", elsewhere.base),
+            )),
+            "GET device refused: 302 (a redirect, never followed)".into(),
+        ),
+        (
+            Some(Answer::new(200, "<html>portal</html>").header("Content-Type", "text/html")),
+            "GET device: an answer that isn't strict JSON".into(),
+        ),
+        (
+            Some(Answer::json(200, r#"{"v":2,"directory":null,"grants":[]}"#)),
+            "GET device: an answer of another version than 1".into(),
+        ),
+        (None, "GET device (http://127.0.0.1:".into()),
+    ];
+    for (answer, words) in cases {
+        let http = FakeHttp::start(move |_| answer.clone());
+        let failure = Host::new()
+            .reader(&http_station(&http.base), &account.device)
+            .get(&[Scope::Global], "OPENAI_API_KEY")
+            .unwrap_err();
+        assert_eq!(
+            (failure.exit, failure.code.as_str()),
+            (1, "cred_unavailable"),
+            "{words}: {failure:?}"
+        );
+        assert!(failure.detail.contains(&words), "{words}: {failure:?}");
+        assert!(
+            !failure.detail.chars().any(|c| c.is_control()),
+            "{failure:?}"
+        );
+        // Nothing retried.
+        assert_eq!(http.asked().len(), 1, "{words}");
+    }
+    assert!(elsewhere.asked().is_empty(), "a redirect followed");
+    // No answer at all, and no Station listening.
+    let hangup = FakeHttp::start(|_| None);
+    let failure = Host::new()
+        .reader(&http_station(&hangup.base), &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(failure.exit, 1);
+    assert!(
+        failure.detail.contains("no answer from the Station"),
+        "{failure:?}"
+    );
+    let failure = Host::new()
+        .reader(&http_station("http://127.0.0.1:1"), &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(failure.exit, 1);
+    assert!(
+        failure.detail.starts_with(
+            "the Station: GET device (http://127.0.0.1:1/api/cred/v1/device): no answer from the Station ("
+        ),
+        "{failure:?}"
+    );
+
+    // A value read the Station answers 503 (a serialization conflict it
+    // couldn't retry away): exit 1, nothing asked again.
+    let station = Arc::new(FileStation::new(found_in_project(&account)));
+    let serving = station.clone();
+    let http = FakeHttp::start(move |asked| {
+        if asked.method == "POST" && String::from_utf8_lossy(&asked.body).contains(r#""value""#) {
+            return Some(Answer::json(503, r#"{"error":"unavailable"}"#));
+        }
+        let content_type = asked.header("content-type").unwrap_or("");
+        serving
+            .http(&asked.method, &asked.path, content_type, &asked.body)
+            .map(|(status, body)| Answer::json(status, body))
+    });
+    let failure = Host::new()
+        .reader(&http_station(&http.base), &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(
+        (failure.exit, failure.detail.as_str()),
+        (1, "the Station: POST read refused: 503 unavailable")
+    );
+    assert_eq!(http.asked().len(), 3);
+
+    // No directory yet (Astation's answer until a manager commits one):
+    // exit 3, "no credentials grant yet".
+    let http =
+        FakeHttp::start(|_| Some(Answer::json(200, r#"{"v":1,"directory":null,"grants":[]}"#)));
+    let failure = Host::new()
+        .reader(&http_station(&http.base), &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(failure.exit, 3, "{failure:?}");
+    assert!(failure.detail.contains("no credentials grant yet"));
+    let message = cmd::message(&failure, Some("OPENAI_API_KEY"));
+    assert!(message.starts_with("no grant: "), "{message}");
 }

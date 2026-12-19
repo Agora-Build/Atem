@@ -135,9 +135,21 @@ first updates Atem's runtime, which starts the agent, to the new build).
 remembers, to Astation's credential picker, encrypted to your Mac. An
 unlocked atem also sends it on its own whenever it connects to Astation (the
 TUI, `atem pair`, and right after `atem cred unlock`), so you need
-`atem cred projects` only to send it right away from another repo. Retrieving
-values from Astation's local Credentials store (`atem cred get/list`) is not
-available yet; it is designed in `designs/e2e-encryption.md`.
+`atem cred projects` only to send it right away from another repo.
+
+```sh
+atem cred get OPENAI_API_KEY            # A credential's value on stdout: this project's, else global
+atem cred get OPENAI_API_KEY --global   # Global only (--project <key|short-name> for another project)
+atem cred list [--all]                  # Names, scopes and versions, never values
+```
+
+`atem cred get` and `atem cred list` read the account's credentials from your
+Station (`/api/cred/v1`), each value encrypted end to end and opened only by
+this device's unlocked keys. Until a manager has saved credentials in
+Astation's Credentials editor the Station holds none, and a read exits 3 ("no
+credentials grant yet"). Exit codes and the rest are in
+[pairing, unlocking and project suggestions](docs/credentials.md) and
+`designs/e2e-encryption.md`.
 
 Updated clients and cred agents retain the remote's original capitalization,
 such as `github.com/Agora-Build/Atem`; project identity and duplicate checks

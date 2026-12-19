@@ -141,11 +141,11 @@ by account-data encryption. See the [encryption design](../designs/e2e-encryptio
 ## Current availability
 
 `atem status` and `atem cred unlock`, `lock` and `projects` are implemented.
-`atem cred get NAME` and `atem cred list` are built on Atem's side (design:
+`atem cred get NAME` and `atem cred list` are implemented (design:
 [e2e-encryption.md](../designs/e2e-encryption.md), "Credentials", "Reading"
-and "Commands"), but they can't fetch anything yet: the Station's credentials
-API they call (`/api/cred/v1`, agreed with Astation) isn't served yet, so today they stop with
-exit 1 after the local checks. Once it is:
+and "Commands"). They read from the Station your host is paired through
+(`/api/cred/v1`, agreed with Astation), over HTTPS, with the pairing's
+session:
 
 ```sh
 atem cred get OPENAI_API_KEY                 # the current project's value, else global
@@ -160,7 +160,13 @@ code says what happened: 0 found, 2 not found, 3 this device has no grant for a 
 reaches (it never falls back to global then), 4 the keys are locked (from a
 terminal outside an agent session it asks for the unlock first), 5 the host
 isn't paired, verified or has no usable device list, 6 an integrity failure,
-1 anything else (the Station unreachable, say). **Not implemented:**
+1 anything else (the Station unreachable or refusing, say). Until a manager
+has saved credentials in Astation's Credentials editor the Station holds
+none, and a read exits 3 ("no credentials grant yet"). A Station that
+refuses is exit 1 with its words: `403 forbidden (this session names no host
+yet)` until Astation binds the pairing's session to this host (when a
+manager's app next connects), a rate limit (`429`), or `503` (a read again
+clears it). **Not implemented:**
 `atem cred add` and the `credentials` launch mode. Use Astation's editor on the
 Mac to add, update, copy or delete values with Touch ID. Memory and skills must
 contain credential names only; the shared-notes vault is separate from this

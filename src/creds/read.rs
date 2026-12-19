@@ -84,7 +84,8 @@ impl Failure {
         Self::new(1, UNAVAILABLE, detail)
     }
 
-    fn station(error: StationError) -> Self {
+    /// Exit 1: the Station's own failure, in its plain words.
+    pub fn station(error: StationError) -> Self {
         Self::unavailable(format!("the Station: {error}"))
     }
 

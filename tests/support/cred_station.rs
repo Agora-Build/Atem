@@ -2,14 +2,18 @@
 //! vectors' reads (`scenario`, the crate's own `src/creds/scenario.rs`,
 //! made with the shared core's builders), served to `atem cred get|list`
 //! through the debug builds' stand-in (`ATEM_TEST_CRED_STATION`, whose
-//! requests are appended to `<file>.fetches`), and a host profile set up
-//! for them: paired, verified as the vectors' device `dev-1`, the vectors'
-//! device list pinned, and a real `atem cred-agent` unlocked with `dev-1`'s
-//! keys.
+//! requests are appended to `<file>.fetches`) or over HTTP by a fake
+//! Station (`station_over_http`, on the crate's own fake HTTP server,
+//! `src/creds/fake_http.rs`), and a host profile set up for them: paired,
+//! verified as the vectors' device `dev-1`, the vectors' device list
+//! pinned, and a real `atem cred-agent` unlocked with `dev-1`'s keys.
 #![allow(dead_code)]
 
 #[path = "../../src/creds/scenario.rs"]
 pub mod scenario;
+
+#[path = "../../src/creds/fake_http.rs"]
+pub mod fake_http;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -239,4 +243,181 @@ pub fn run(
         },
         fetched,
     )
+}
+
+/// The stand-in's document (`ATEM_TEST_CRED_STATION`'s: `device`,
+/// `manifests`, `rows`, `refuse`) served over HTTP as the stand-in serves
+/// it, in the agreed wire's bodies: the n-th `GET device` answers
+/// `device[n]` (the last again past the end); a `POST read` its form's
+/// manifests or rows held (a `names` read without values), what isn't held
+/// left out; `refuse` answers every request with its status and error; a
+/// `POST read` whose `Content-Type` isn't JSON is 400 `invalid_request`.
+pub fn station_over_http(doc: Value) -> fake_http::FakeHttp {
+    let devices = std::sync::atomic::AtomicUsize::new(0);
+    fake_http::FakeHttp::start(move |asked| Some(serve_doc(&doc, &devices, asked)))
+}
+
+fn refusal(status: u16, code: &str, detail: Option<&str>) -> fake_http::Answer {
+    let mut body = json!({"error": code});
+    if let Some(detail) = detail {
+        body["detail"] = json!(detail);
+    }
+    fake_http::Answer::json(status, body.to_string())
+}
+
+fn serve_doc(
+    doc: &Value,
+    devices: &std::sync::atomic::AtomicUsize,
+    asked: &fake_http::Asked,
+) -> fake_http::Answer {
+    if let Some(refuse) = doc.get("refuse") {
+        return refusal(
+            refuse["status"].as_u64().unwrap_or(403) as u16,
+            refuse["error"].as_str().unwrap_or("forbidden"),
+            refuse["detail"].as_str(),
+        );
+    }
+    match (asked.method.as_str(), asked.path.as_str()) {
+        ("GET", "/api/cred/v1/device") => {
+            let n = devices.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answers = doc["device"].as_array().cloned().unwrap_or_default();
+            match answers.get(n).or(answers.last()) {
+                Some(answer) => fake_http::Answer::json(200, answer.to_string()),
+                None => refusal(503, "unavailable", None),
+            }
+        }
+        ("POST", "/api/cred/v1/read") => {
+            let json_body = asked.header("content-type").is_some_and(|t| {
+                t.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
+            if !json_body {
+                return refusal(400, "invalid_request", Some("not application/json"));
+            }
+            let Ok(request) = serde_json::from_slice::<Value>(&asked.body) else {
+                return refusal(400, "invalid_request", Some("not JSON"));
+            };
+            let hex = |v: &Value| v.as_str().unwrap_or("").to_string();
+            let mut answer = json!({"v": 1});
+            let mut served = serde_json::Map::new();
+            match request["form"].as_str() {
+                Some("manifests") => {
+                    for scope in request["scopes"].as_array().into_iter().flatten() {
+                        if let Some(m) = doc["manifests"].get(hex(scope)) {
+                            served.insert(hex(scope), m.clone());
+                        }
+                    }
+                    if !served.is_empty() {
+                        answer["manifests"] = Value::Object(served);
+                    }
+                }
+                Some(form @ ("names" | "value")) => {
+                    let scope = hex(&request["scope"]);
+                    let names: Vec<Value> = match form {
+                        "names" => request["names"].as_array().cloned().unwrap_or_default(),
+                        _ => vec![request["name"].clone()],
+                    };
+                    for name in names {
+                        if let Some(row) = doc["rows"].get(&scope).and_then(|r| r.get(hex(&name))) {
+                            let mut row = row.clone();
+                            if form == "names" {
+                                row.as_object_mut().unwrap().remove("value");
+                            }
+                            served.insert(hex(&name), row);
+                        }
+                    }
+                    if !served.is_empty() {
+                        answer["rows"] = Value::Object(served);
+                    }
+                }
+                _ => return refusal(400, "invalid_request", Some("an unknown form")),
+            }
+            fake_http::Answer::json(200, answer.to_string())
+        }
+        _ => refusal(404, "not_found", None),
+    }
+}
+
+/// The requests a fake HTTP Station got, as the stand-in records them
+/// (`device`, `manifests <hex>,…`, `row <scope> <name>`, `names <scope>
+/// <n>`).
+pub fn lines(asked: &[fake_http::Asked]) -> Vec<String> {
+    asked
+        .iter()
+        .map(|a| {
+            if a.method == "GET" {
+                return "device".to_string();
+            }
+            let request: Value = serde_json::from_slice(&a.body).unwrap_or(Value::Null);
+            let hex = |v: &Value| v.as_str().unwrap_or("").to_string();
+            match request["form"].as_str() {
+                Some("manifests") => format!(
+                    "manifests {}",
+                    request["scopes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(hex)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                Some("value") => {
+                    format!("row {} {}", hex(&request["scope"]), hex(&request["name"]))
+                }
+                Some("names") => format!(
+                    "names {} {}",
+                    hex(&request["scope"]),
+                    request["names"].as_array().unwrap().len()
+                ),
+                _ => "refused".to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `atem <args>` in `cwd` asking the Station at `base` over HTTP (its
+/// `astation_relay_url`; no stand-in), no terminal.
+pub fn run_http(sandbox: &Sandbox, args: &[&str], cwd: &Path, base: &str) -> Ran {
+    let output = Command::new(super::atem_bin())
+        .args(args)
+        .env_clear()
+        .envs(sandbox.env())
+        .env("ASTATION_RELAY_URL", base)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    sandbox.track();
+    Ran {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// `atem <args>` in `cwd` with the Station's answers `doc` served over
+/// HTTP (`station_over_http`); and the requests the Station got, as the
+/// stand-in records them, each checked to carry the agreed wire's session
+/// and `?id=`.
+pub fn run_over_http(
+    sandbox: &Sandbox,
+    args: &[&str],
+    cwd: &Path,
+    doc: &Value,
+) -> (Ran, Vec<String>) {
+    let http = station_over_http(doc.clone());
+    let ran = run_http(sandbox, args, cwd, &http.base);
+    let asked = http.asked();
+    for a in &asked {
+        assert_eq!(a.query, "id=dev-1", "{a:?}");
+        assert_eq!(
+            a.header("authorization"),
+            Some("session session-1"),
+            "{a:?}"
+        );
+    }
+    (ran, lines(&asked))
 }

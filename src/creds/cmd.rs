@@ -15,8 +15,8 @@
 //!
 //! The value goes to stdout only (a newline after it only when stdout is a
 //! terminal); every message to stderr. Nothing here logs a value or keeps
-//! it on disk. The Station is reached first: a read that can't fetch asks
-//! for no unlock.
+//! it on disk. The Station is reached first: `GET device` is taken before
+//! the agent is asked, so a read that can't fetch asks for no unlock.
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -29,9 +29,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::Exit;
 use super::read::{Failure, LaunchRefusal, Previewed, Reader, Resolved, scope_words};
-use super::station::CredStation;
+use super::station::{CredStation, DeviceView, HttpStation, NameView, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::CRED_LOCKED;
+use crate::memory::statements::SignedWire;
 use crate::memory::trust::TrustStore;
 
 /// Which scopes a command reads.
@@ -59,10 +60,9 @@ fn not_ready(detail: impl Into<String>) -> Failure {
     Failure::new(5, "cred_unavailable", detail)
 }
 
-/// Step 1: the pairing, this device verified with the paired Astation, and
-/// the committed device list (exit 5, naming what is missing).
-pub fn local(src: &crate::profile::Sources) -> Result<Local, Failure> {
-    let paired = crate::auth::pairing_session_in(src).map_err(|_| {
+/// The pairing and its valid session (exit 5 without one).
+fn paired(src: &crate::profile::Sources) -> Result<crate::auth::PairedSession, Failure> {
+    crate::auth::pairing_session_in(src).map_err(|_| {
         not_ready(crate::auth::pairing_gate_message_for(
             "atem cred",
             crate::records::PairingRecord::load(&src.paths.pairing)
@@ -70,7 +70,13 @@ pub fn local(src: &crate::profile::Sources) -> Result<Local, Failure> {
                 .flatten()
                 .is_some(),
         ))
-    })?;
+    })
+}
+
+/// Step 1: the pairing, this device verified with the paired Astation, and
+/// the committed device list (exit 5, naming what is missing).
+pub fn local(src: &crate::profile::Sources) -> Result<Local, Failure> {
+    let paired = paired(src)?;
     let trust = TrustStore::load_from(&src.paths.cred.trust)
         .map_err(|e| not_ready(format!("this device's verification can't be read: {e:#}")))?;
     if let Some(revoked) = trust.revoked()
@@ -227,19 +233,75 @@ pub fn ready(agent: Option<Arc<dyn CredAgentApi>>) -> Result<Arc<dyn CredAgentAp
     Ok(agent)
 }
 
-/// The Station: in debug builds its stand-in when `ATEM_TEST_CRED_STATION`
-/// names one; otherwise not yet reachable (`station::API_PENDING`, exit 1).
-fn station() -> Result<Box<dyn CredStation + Send>, Failure> {
+/// The Station a read asks: the selected Station over HTTP
+/// (`HttpStation`), at the origin the Station link uses
+/// (`station_route::destination`: a saved selection, else
+/// `astation_relay_url`), on the pairing's session, as this device
+/// (`?id=`, its verified `atem_device_id`). In debug builds its stand-in
+/// instead when `ATEM_TEST_CRED_STATION` names one. Blocking (it reads the
+/// profile's files).
+fn station(
+    src: &crate::profile::Sources,
+    local: &Local,
+) -> Result<Box<dyn CredStation + Send>, Failure> {
     #[cfg(debug_assertions)]
     if let Some(path) = crate::runtime::test_hooks::cred_station() {
         return super::station::FileStation::open(&path)
             .map(|s| Box::new(s) as Box<dyn CredStation + Send>)
-            .map_err(|e| Failure::unavailable(format!("the Station: {e}")));
+            .map_err(Failure::station);
     }
-    Err(Failure::unavailable(format!(
-        "the Station: {}",
-        super::station::API_PENDING
-    )))
+    let paired = paired(src)?;
+    // The relay `atem_id` the selection was made for (none stored: no
+    // selection can be this host's, so `astation_relay_url`).
+    let atem_id = src.config.atem_id.clone().unwrap_or_default();
+    let (base, _) = crate::station_route::destination(src, &atem_id).map_err(|e| {
+        Failure::station(StationError::new(format!(
+            "the selected Station can't be read ({e:#})"
+        )))
+    })?;
+    HttpStation::new(&base, &local.device.device_id, &paired.session_id)
+        .map(|s| Box::new(s) as Box<dyn CredStation + Send>)
+        .map_err(Failure::station)
+}
+
+/// A Station whose first `GET device` was taken before the cred agent was
+/// asked (`prepare`): the read's own first `GET device` is that answer,
+/// every later request the Station's.
+struct Probed {
+    station: Box<dyn CredStation + Send>,
+    first: std::sync::Mutex<Option<DeviceView>>,
+}
+
+impl CredStation for Probed {
+    fn device(&self) -> Result<DeviceView, StationError> {
+        if let Some(first) = self.first.lock().ok().and_then(|mut f| f.take()) {
+            return Ok(first);
+        }
+        self.station.device()
+    }
+
+    fn manifests(
+        &self,
+        scopes: &[atem_client::encoding::Hash32],
+    ) -> Result<std::collections::BTreeMap<[u8; 32], SignedWire>, StationError> {
+        self.station.manifests(scopes)
+    }
+
+    fn row(
+        &self,
+        scope: &atem_client::encoding::Hash32,
+        name: &atem_client::encoding::Hash32,
+    ) -> Result<Option<RowView>, StationError> {
+        self.station.row(scope, name)
+    }
+
+    fn names(
+        &self,
+        scope: &atem_client::encoding::Hash32,
+        names: &[atem_client::encoding::Hash32],
+    ) -> Result<std::collections::BTreeMap<[u8; 32], NameView>, StationError> {
+        self.station.names(scope, names)
+    }
 }
 
 /// Whether `get` may ask for an unlock here: stdin and stdout are
@@ -317,19 +379,25 @@ type Prepared = (
 async fn prepare(choice: Choice, ask_unlock: bool) -> Result<Prepared, Failure> {
     let src = crate::profile::Sources::current()
         .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
-    let (local, order) = {
+    let (local, order, station) = {
         let src = src.clone();
         off_runtime(move || {
             let local = local(&src)?;
             let cwd = std::env::current_dir().ok();
             let order = order(&choice, &local, cwd.as_deref())?;
-            Ok((local, order))
+            // The Station before the agent: its `GET device` now, so a read
+            // that can't fetch (no answer, a refusal) never asks for an
+            // unlock (exit 1, nothing asked).
+            let station = station(&src, &local)?;
+            let first = station.device().map_err(Failure::station)?;
+            let station: Box<dyn CredStation + Send> = Box::new(Probed {
+                station,
+                first: std::sync::Mutex::new(Some(first)),
+            });
+            Ok((local, order, station))
         })
         .await?
     };
-    // The Station before the agent: a read that can't fetch never asks
-    // for an unlock (no Station API yet: exit 1, nothing asked).
-    let station = station()?;
     let agent = match off_runtime(|| ready(running_agent())).await {
         Err(failure) if failure.exit == 4 && ask_unlock && may_ask_unlock() => {
             unlock(&src).await?;
@@ -481,7 +549,7 @@ fn launch_reader<T>(
             format!("the launch's project key: {}", r.reason),
         ))
     })?;
-    let station = station()?;
+    let station = station(src, &local)?;
     let agent = ready(running_agent())?;
     read(
         &Reader {
