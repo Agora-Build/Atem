@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio::net::TcpListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -151,9 +151,68 @@ where
     if !login.agora_tokens_are_identity(sso_url) {
         anyhow::bail!("The Agora connection of this login expired. Run 'atem login'.");
     }
-    let refreshed = refresh_token(&tokens.refresh_token, sso_url)
-        .await
-        .map_err(|e| anyhow::anyhow!("Session expired. Run 'atem login' or re-pair. ({e})"))?;
+    refresh_own(paths, sso_url, tokens.refresh_token.clone()).await
+}
+
+/// Takes an exclusive `flock` on `login.enc.lock` (off the async threads),
+/// held until the returned file is dropped.
+async fn lock_login(login: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = std::path::PathBuf::from(format!("{}.lock", login.display()));
+    tokio::task::spawn_blocking(move || {
+        if let Some(dir) = lock_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        // SAFETY: flock on a descriptor this function owns; released on close.
+        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(anyhow::anyhow!(error).context(format!("locking {}", lock_path.display())));
+            }
+        }
+        Ok(lock)
+    })
+    .await?
+}
+
+/// Refreshes the own login (whose refresh token `sent` this process read).
+/// Agora SSO's refresh token is single use, so processes on this machine
+/// refresh one at a time under `login.enc.lock`; one that finds the file
+/// already holds fresh tokens (another process refreshed) uses them. A
+/// failed refresh is also forgiven when the file's refresh token changed
+/// meanwhile and its tokens are fresh (a process on another path, or one
+/// that got in before the lock).
+async fn refresh_own(paths: &crate::paths::ProfilePaths, sso_url: &str, sent: String) -> Result<String> {
+    use crate::records::Login;
+    let _lock = lock_login(&paths.login).await?;
+    let Some(current) = Login::load(&paths.login)? else {
+        anyhow::bail!("Logged out while the session was refreshed. Run 'atem login'.");
+    };
+    let held = current.agora_tokens(sso_url)?.clone();
+    if held.refresh_token != sent && !held.needs_refresh() {
+        return Ok(held.access_token);
+    }
+    let refreshed = match refresh_token(&held.refresh_token, sso_url).await {
+        Ok(refreshed) => refreshed,
+        Err(e) => {
+            if let Some(now) = Login::load(&paths.login)? {
+                let tokens = now.agora_tokens(sso_url)?;
+                if tokens.refresh_token != held.refresh_token && !tokens.needs_refresh() {
+                    return Ok(tokens.access_token.clone());
+                }
+            }
+            return Err(anyhow::anyhow!("Session expired. Run 'atem login' or re-pair. ({e})"));
+        }
+    };
     let Some(mut current) = Login::load(&paths.login)? else {
         anyhow::bail!("Logged out while the session was refreshed. Run 'atem login'.");
     };
@@ -760,6 +819,101 @@ mod tests {
         });
         assert!(result.unwrap_err().to_string().contains("Logged out"));
         assert!(!paths.login.exists(), "the stale copy re-added the login");
+    }
+
+    /// A fake SSO answering each request from `replies` (status, body) in
+    /// order; counts the requests and records each refresh token sent.
+    async fn fake_sso(
+        replies: Vec<(u16, &'static str)>,
+        on_first: impl FnOnce() + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let mut on_first = Some(on_first);
+            for (status, body) in replies {
+                let accepted = tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else { break };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).contains("fresh-refresh").to_string());
+                if let Some(f) = on_first.take() {
+                    f();
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            seen
+        });
+        (url, handle)
+    }
+
+    const FRESH: &str = r#"{"access_token":"fresh","refresh_token":"fresh-refresh","expires_in":3600}"#;
+    const SPENT: &str = r#"{"error":"invalid_grant"}"#;
+
+    #[test]
+    fn a_refresh_lost_to_another_process_uses_its_saved_login() {
+        let (_dir, paths) = profile();
+        own_login(&paths, now() + 10);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let token = rt.block_on(async {
+            let login = paths.login.clone();
+            // Another process refreshes and saves while this one's request is out.
+            let other = move || {
+                crate::records::Login::from_sso(
+                    "https://sso2.agora.io",
+                    Some("me".into()),
+                    tokens("other", now() + 3600),
+                )
+                .save(&login)
+                .unwrap();
+            };
+            let (url, server) = fake_sso(vec![(400, SPENT)], other).await;
+            let token = valid_token_with(&paths, None, &url, never_astation).await.unwrap();
+            server.await.unwrap();
+            token
+        });
+        assert_eq!(token, "other");
+    }
+
+    #[test]
+    fn a_real_refresh_failure_still_errors() {
+        let (_dir, paths) = profile();
+        own_login(&paths, now() + 10);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt.block_on(async {
+            let (url, server) = fake_sso(vec![(400, SPENT)], || {}).await;
+            let err = valid_token_with(&paths, None, &url, never_astation).await.unwrap_err();
+            server.await.unwrap();
+            err
+        });
+        assert!(err.to_string().contains("Session expired"));
+        let login = crate::records::Login::load(&paths.login).unwrap().unwrap();
+        assert_eq!(login.tokens.access_token, "sso-access", "nothing was saved");
+    }
+
+    #[test]
+    fn two_concurrent_refreshes_send_one_request() {
+        let (_dir, paths) = profile();
+        own_login(&paths, now() + 10);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (a, b, seen) = rt.block_on(async {
+            // The second request, if sent, is answered as spent.
+            let (url, server) = fake_sso(vec![(200, FRESH), (400, SPENT)], || {}).await;
+            let (a, b) = tokio::join!(
+                valid_token_with(&paths, None, &url, never_astation),
+                valid_token_with(&paths, None, &url, never_astation),
+            );
+            (a.unwrap(), b.unwrap(), server.await.unwrap())
+        });
+        assert_eq!((a.as_str(), b.as_str()), ("fresh", "fresh"));
+        assert_eq!(seen.len(), 1, "the refresh token was sent twice");
     }
 
     #[test]
