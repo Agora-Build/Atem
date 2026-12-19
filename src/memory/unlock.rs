@@ -244,8 +244,13 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
 }
 
 /// The home Astation `atem cred unlock` unlocks with: never pairs or
-/// verifies, so an unverified device stops here, offline.
+/// verifies, so an unverified device stops here, offline. A host paired
+/// before unlock custody (the custody plan's row 13) is told to pair again
+/// first, whatever its home (review M8: never the reset text).
 pub(crate) fn unlock_home(src: &crate::profile::Sources) -> Result<String> {
+    if crate::memory::custody::paired_before_custody(&src.paths.cred) {
+        bail!(crate::memory::custody::BEFORE_CUSTODY_TEXT);
+    }
     let trust = TrustStore::load_from(&src.paths.cred.trust)?;
     match (trust.home(), trust.recorded_home()) {
         (Some(home), _) => Ok(home.to_string()),
@@ -527,11 +532,15 @@ mod tests {
         assert!(link.printed.is_empty(), "{:?}", link.printed);
     }
 
+    /// Pairing again is the reset: every pairing draws fresh device keys
+    /// and sets the old key files aside (unlock custody), so nothing in
+    /// cred/ is moved by hand (that would lose its floors and project
+    /// names).
     #[test]
-    fn the_reset_names_every_key_file_and_the_trust_state() {
+    fn the_reset_is_pairing_again() {
         assert_eq!(
             RESET,
-            "To set this device up again: move ~/.config/atem/cred into a backup folder (don't delete it: its device_keys.sealed holds the memory encryption key and its older keys, which older data may need), then run `atem unpair` and `atem pair`. Astation grants the current memory key again; older keys come back only from that backup."
+            "To set this device up again: run `atem unpair`, then `atem pair`. The new pairing draws fresh device keys and sets these key files aside as <name>.retired-<stamp> (keep them a while: they hold older memory keys, which older data may need); Astation grants the current memory key again."
         );
     }
 

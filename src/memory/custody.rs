@@ -1008,10 +1008,10 @@ fn crash_point(point: &'static str) -> Result<()> {
 /// ([`paired_before_custody`]; the custody plan's row 13, owner decision
 /// 2026-12-16: no migration, every existing host pairs again with fresh
 /// device keys, and `K` is granted again).
-pub const BEFORE_CUSTODY_LINE: &str = "not set up on this host (paired before custody): this host must pair again: `atem unpair`, then `atem pair`";
+pub const BEFORE_CUSTODY_LINE: &str = "not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
 
 /// The same, said alone: the runtime's start line and a refused unlock.
-pub const BEFORE_CUSTODY_TEXT: &str = "custody: not set up on this host (paired before custody): this host must pair again: `atem unpair`, then `atem pair`";
+pub const BEFORE_CUSTODY_TEXT: &str = "custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
 
 /// Starts this device's custody state, as every pairing's verification does
 /// at the pin since the cutover (an empty one; one already there, of an

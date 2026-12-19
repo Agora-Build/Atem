@@ -405,7 +405,7 @@ struct Rt {
     /// ([`ROUTE_RECONNECT`]) this harness followed, over all its runs.
     reconnects: usize,
     /// When the last `welcome` that reconciled a held list came (the
-    /// reconnect follows it within a pass or two).
+    /// route reconnect follows it).
     last_welcome: Option<Instant>,
 }
 
@@ -415,26 +415,40 @@ struct Rt {
 /// reconnects once; `App::route_reconnect_due`).
 const ROUTE_RECONNECT: &str = "local link reconnecting to prove its route through Astation's proxy";
 
+/// How long a connect after a reconciling `welcome` waits for the route
+/// reconnect's line: the reconnect waits for the welcome's flush and the
+/// end of every admission, so it may come late under load.
+const RECONNECT_WAIT: Duration = Duration::from_secs(20);
+
 impl Rt {
     /// Follows the runtime's reconnect of its local link to prove its route
     /// (unlock custody, every pinned host since its cutover): a held list a
-    /// client reconciled (or a list pinned) has the link the harness speaks
-    /// on dropped once, a pass or two after that client's `welcome`; the
-    /// next connect goes on the new link. Earlier channels ended with the
-    /// old link.
+    /// client reconciled has the link the harness speaks on dropped once,
+    /// after that client's `welcome` went out and its admission ended (no
+    /// challenge ever comes in this harness, so the route never proved);
+    /// the next connect goes on the new link. Waits for the reconnect's own
+    /// runtime.log line ([`ROUTE_RECONNECT`], written before the drop), up
+    /// to [`RECONNECT_WAIT`], then for the new link. Earlier channels ended
+    /// with the old link.
     fn follow_route_reconnect(&mut self) {
-        if let Some(at) = self.last_welcome.take() {
-            std::thread::sleep(
-                (at + Duration::from_millis(400)).saturating_duration_since(Instant::now()),
-            );
+        if self.last_welcome.take().is_none() {
+            return;
         }
-        let seen = self.logs().matches(ROUTE_RECONNECT).count();
-        if seen > self.reconnects {
-            self.reconnects = seen;
-            self.wait_link();
-            for chan in self.chans.values_mut() {
-                chan.closed.get_or_insert(Some("link_down".into()));
+        let deadline = Instant::now() + RECONNECT_WAIT;
+        loop {
+            let seen = self.logs().matches(ROUTE_RECONNECT).count();
+            if seen > self.reconnects {
+                self.reconnects = seen;
+                self.wait_link();
+                for chan in self.chans.values_mut() {
+                    chan.closed.get_or_insert(Some("link_down".into()));
+                }
+                return;
             }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 

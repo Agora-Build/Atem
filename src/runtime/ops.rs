@@ -1188,7 +1188,12 @@ async fn cred_unlock<U: OpUi>(
     env: &OpEnv,
 ) -> Result<()> {
     let src = env.sources()?;
-    let home = crate::memory::unlock::unlock_home(&src)?;
+    // A host paired before custody is told to pair again here, first
+    // (`unlock_home`).
+    let home = {
+        let src = src.clone();
+        blocking(move || crate::memory::unlock::unlock_home(&src)).await?
+    };
     cred_unlock_custody(ui, calls, env, &src, &home).await
 }
 
@@ -1215,14 +1220,6 @@ async fn cred_unlock_custody<U: OpUi>(
     use crate::memory::unlock::{migration_pending, request_missing_key};
     use crate::memory::verification::key_needed;
     let paths = &src.paths.cred;
-    // Paired before custody (the custody plan's row 13): no custodian holds
-    // its storage key, and nothing keeps it going: it must pair again.
-    {
-        let paths = paths.clone();
-        if blocking(move || Ok(crate::memory::custody::paired_before_custody(&paths))).await? {
-            bail!(crate::memory::custody::BEFORE_CUSTODY_TEXT);
-        }
-    }
     let agent = env.agent()?;
     let nothing_to_do = {
         let (agent, paths, home) = (agent.clone(), paths.clone(), home.to_string());

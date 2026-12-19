@@ -270,7 +270,12 @@ fn credentials_line(
             return (Line::new(line), Vec::new());
         }
     };
+    // A host paired before custody (the custody plan's row 13) gets only
+    // its `Custody:` line's advice to pair again (review M7): another
+    // build's agent, or a reset, would end at the same refusal.
+    let before_custody = crate::memory::custody::paired_before_custody(keys);
     let older = match status.as_ref().is_some_and(|status| status.older_build) {
+        _ if before_custody => "",
         true if runtime_differs => OLDER_RUNTIME_NOTE,
         true => OLDER_BUILD_NOTE,
         false => "",
@@ -278,7 +283,7 @@ fn credentials_line(
     let value = match &status {
         // Custody pending (plan-fixes M4): the first custody rotation holds
         // it next; nothing for the owner to run.
-        Some(status) if status.unlocked && !status.escrowed => {
+        Some(status) if status.unlocked && !status.custodian_held && !before_custody => {
             "unlocked (storage key not yet held by custodians)"
         }
         Some(status) if status.unlocked => "unlocked",
@@ -288,8 +293,12 @@ fn credentials_line(
                 .and_then(|trust| crate::memory::unlock::key_file_problem(keys, &trust));
             if let Some(problem) = problem {
                 let line = format!("broken ({problem}){older}");
-                let reset = crate::memory::cred_agent::RESET.to_string();
-                return (Line::new(line), vec![reset]);
+                let notes = if before_custody {
+                    Vec::new()
+                } else {
+                    vec![crate::memory::cred_agent::RESET.to_string()]
+                };
+                return (Line::new(line), notes);
             }
             if crate::memory::verification::has_device_keys(keys) {
                 // No running agent holds them unlocked: locked.
@@ -988,7 +997,7 @@ pub(crate) mod tests {
     /// A running cred agent that answers `Status` as told.
     struct StubAgent {
         unlocked: bool,
-        escrowed: bool,
+        custodian_held: bool,
         build: String,
     }
 
@@ -996,7 +1005,7 @@ pub(crate) mod tests {
         fn new(unlocked: bool) -> Self {
             Self {
                 unlocked,
-                escrowed: true,
+                custodian_held: true,
                 build: crate::memory::cred_agent::build_id().to_string(),
             }
         }
@@ -1008,7 +1017,7 @@ pub(crate) mod tests {
                 Request::Status => Ok(Reply::Status {
                     unlocked: self.unlocked,
                     storage_kid: Some("0a1b2c3d".into()),
-                    escrowed: self.escrowed,
+                    custodian_held: self.custodian_held,
                     build: self.build.clone(),
                     frames: None,
                     creds: None,
@@ -1039,7 +1048,9 @@ pub(crate) mod tests {
     }
 
     /// Writes `cred/state.json`: verified with `verified` (if any), revoked
-    /// by `revoked` (if any).
+    /// by `revoked` (if any), as a pairing since unlock custody's cutover
+    /// leaves it (its custody state started at the pin; a host paired
+    /// before custody: [`forget_custody`]).
     fn write_trust(dir: &Path, verified: Option<&str>, revoked: Option<&str>) {
         let mut astations = serde_json::Map::new();
         if let Some(id) = verified {
@@ -1052,6 +1063,7 @@ pub(crate) mod tests {
             "version": 1,
             "home_astation": verified,
             "astations": astations,
+            "custody": {"v": 1},
         });
         if let Some(id) = revoked {
             store["revoked"] = serde_json::json!({"astation_id": id, "at": 1_700_000_000u64});
@@ -1060,6 +1072,16 @@ pub(crate) mod tests {
             &crate::paths::CredPaths::in_dir(dir).trust,
             store.to_string(),
         );
+    }
+
+    /// `cred/state.json` with no custody state: a host paired before unlock
+    /// custody (the custody plan's row 13).
+    fn forget_custody(dir: &Path) {
+        let path = crate::paths::CredPaths::in_dir(dir).trust;
+        let mut store: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        store.as_object_mut().unwrap().remove("custody");
+        crate::paths::write_test_file(&path, store.to_string());
     }
 
     /// Paired and bound with `astation_id` (generation 1); the login it
@@ -2166,7 +2188,7 @@ pub(crate) mod tests {
         let before = crate::memory::custody::BEFORE_CUSTODY_LINE;
         assert_eq!(
             before,
-            "not set up on this host (paired before custody): this host must pair again: `atem unpair`, then `atem pair`"
+            "not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`"
         );
         assert_eq!(
             crate::memory::custody::BEFORE_CUSTODY_TEXT,
@@ -2175,6 +2197,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
         write_trust(dir.path(), Some(ASTATION), None);
+        forget_custody(dir.path());
         write_device_keys(dir.path());
         write_unlock_auth_key(dir.path());
         let src = Sources::in_dir(dir.path());
@@ -2200,6 +2223,44 @@ pub(crate) mod tests {
         }
         pin_list_for(dir.path(), "account", "device");
         assert_eq!(report(dir.path()).custody, Some(Line::new(before)));
+        // Only the advice to pair again (review M7): no "atem cred lock,
+        // then atem cred unlock" for another build's agent, which would end
+        // at the same refusal, and no reset note for broken key files.
+        let older = StubAgent {
+            build: "other".into(),
+            ..StubAgent::new(true)
+        };
+        let report_older = gather_with(&src, Some(&older));
+        assert_eq!(report_older.custody, Some(Line::new(before)));
+        assert!(
+            !report_older.credentials.value.contains("atem cred"),
+            "{}",
+            report_older.credentials.value
+        );
+        assert!(
+            !report_older.notes.iter().any(|n| n.contains("atem cred")),
+            "{:?}",
+            report_older.notes
+        );
+        let cred = crate::paths::CredPaths::in_dir(dir.path());
+        std::fs::remove_file(&cred.device_keys).unwrap();
+        crate::paths::write_test_file(&cred.device_keys_sealed, b"{");
+        let broken = report(dir.path());
+        assert!(
+            broken.credentials.value.starts_with("broken ("),
+            "{}",
+            broken.credentials.value
+        );
+        assert!(
+            !broken
+                .notes
+                .iter()
+                .any(|n| n == crate::memory::cred_agent::RESET),
+            "{:?}",
+            broken.notes
+        );
+        std::fs::remove_file(&cred.device_keys_sealed).unwrap();
+        write_device_keys(dir.path());
         // Since the cutover a pairing starts its custody state: custody
         // pending until its first rotation (the plain keys on disk).
         crate::memory::fake_astation::start_custody(&crate::paths::CredPaths::in_dir(dir.path()));
@@ -2246,7 +2307,7 @@ pub(crate) mod tests {
             "locked (started by another atem build; run atem cred lock, then atem cred unlock)"
         );
         let waiting = StubAgent {
-            escrowed: false,
+            custodian_held: false,
             ..StubAgent::new(true)
         };
         assert_eq!(

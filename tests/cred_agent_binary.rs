@@ -653,7 +653,7 @@ fn the_real_agent_refuses_custody_on_a_host_paired_before_it() {
     let text = refused["error"].as_str().unwrap_or_default().to_string()
         + refused["text"].as_str().unwrap_or_default();
     assert!(
-        text.contains("custody: not set up on this host (paired before custody): this host must pair again: `atem unpair`, then `atem pair`"),
+        text.contains("custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`"),
         "{refused}"
     );
     let status = ask(serde_json::json!({"op": "custody_status", "v": 2}));

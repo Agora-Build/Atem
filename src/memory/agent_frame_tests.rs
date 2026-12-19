@@ -262,7 +262,7 @@ enum ReleasedReply {
         #[allow(dead_code)]
         storage_kid: Option<String>,
         #[allow(dead_code)]
-        escrowed: bool,
+        custodian_held: bool,
         build: String,
     },
 }
@@ -775,7 +775,7 @@ fn start_frame_scripted_agent(
     make_private(socket.parent().unwrap());
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let status = format!(
-        r#"{{"v":2,"ok":true,"reply":{{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"{}","frames":1}}}}"#,
+        r#"{{"v":2,"ok":true,"reply":{{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","custodian_held":true,"build":"{}","frames":1}}}}"#,
         build_id()
     );
     let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -102,7 +102,7 @@ pub fn build_id() -> &'static str {
 }
 
 /// Appended to key-file errors, which never stop the agent (it starts locked).
-pub const RESET: &str = "To set this device up again: move ~/.config/atem/cred into a backup folder (don't delete it: its device_keys.sealed holds the memory encryption key and its older keys, which older data may need), then run `atem unpair` and `atem pair`. Astation grants the current memory key again; older keys come back only from that backup.";
+pub const RESET: &str = "To set this device up again: run `atem unpair`, then `atem pair`. The new pairing draws fresh device keys and sets these key files aside as <name>.retired-<stamp> (keep them a while: they hold older memory keys, which older data may need); Astation grants the current memory key again.";
 
 /// What the agent serves. Only the same user can reach it (agent_socket.rs).
 /// Fields that carry secrets are `Zeroizing`.
@@ -256,7 +256,7 @@ pub enum Reply {
     Status {
         unlocked: bool,
         storage_kid: Option<String>,
-        escrowed: bool,
+        custodian_held: bool,
         /// The agent's `build_id`.
         build: String,
         /// The binary frames the agent reads on this connection
@@ -329,7 +329,7 @@ pub struct AgentStatus {
     /// a custodian's grant, or completed a custody rotation since: row 8's
     /// R42); false while unlocked from a fresh pairing's keys (custody
     /// pending) and while locked.
-    pub escrowed: bool,
+    pub custodian_held: bool,
     /// The agent was started by another atem build than this one.
     pub older_build: bool,
     /// The agent's build.
@@ -348,8 +348,8 @@ struct Unlocked {
     device_id: String,
     storage_kid: String,
     storage_key: StorageKey,
-    /// A custodian holds `storage_key` ([`AgentStatus::escrowed`]).
-    escrowed: bool,
+    /// A custodian holds `storage_key` ([`AgentStatus::custodian_held`]).
+    custodian_held: bool,
     /// Opened with a `.prev` file custody doesn't record: the current file
     /// may hold keys it lacks, so no rotation until an unlock opens the
     /// current file.
@@ -796,7 +796,7 @@ impl CredAgent {
                     .expect("custody::complete needs the keys");
                 unlocked.storage_kid = kid;
                 unlocked.storage_key = key;
-                unlocked.escrowed = true;
+                unlocked.custodian_held = true;
                 unlocked.via_prev = false;
                 Ok(Reply::CustodyCompleted(completed))
             }
@@ -837,7 +837,7 @@ impl CredAgent {
                     storage_key: opened.storage_key,
                     // A custodian holds the key it was opened with (R42:
                     // "held outside the host"; no escrow field is written).
-                    escrowed: true,
+                    custodian_held: true,
                     via_prev: opened.unlocked.via_prev,
                     unsaved: false,
                 });
@@ -906,7 +906,7 @@ impl CredAgent {
             Some(unlocked) => Reply::Status {
                 unlocked: true,
                 storage_kid: Some(unlocked.storage_kid.clone()),
-                escrowed: unlocked.escrowed,
+                custodian_held: unlocked.custodian_held,
                 build: build_id().to_string(),
                 frames: None,
                 creds: Some(CREDS_VERSION),
@@ -919,7 +919,7 @@ impl CredAgent {
                     .into_iter()
                     .find_map(|path| SealedDeviceKeys::load_from(path).ok().flatten())
                     .map(|sealed| sealed.storage_kid),
-                escrowed: false,
+                custodian_held: false,
                 build: build_id().to_string(),
                 frames: None,
                 creds: Some(CREDS_VERSION),
@@ -957,7 +957,7 @@ impl CredAgent {
             device_id,
             storage_kid,
             storage_key,
-            escrowed: false,
+            custodian_held: false,
             via_prev: false,
             unsaved: false,
         });
@@ -1246,7 +1246,7 @@ impl CredAgent {
             device_id: entry.device_id,
             storage_kid,
             storage_key,
-            escrowed: false,
+            custodian_held: false,
             via_prev: false,
             unsaved: false,
         });
@@ -1324,7 +1324,7 @@ pub trait CredAgentApi: Send + Sync {
             Reply::Status {
                 unlocked,
                 storage_kid,
-                escrowed,
+                custodian_held,
                 build,
                 creds,
                 custody,
@@ -1332,7 +1332,7 @@ pub trait CredAgentApi: Send + Sync {
             } => Ok(AgentStatus {
                 unlocked,
                 storage_kid,
-                escrowed,
+                custodian_held,
                 older_build: build != build_id(),
                 build,
                 creds: creds == Some(CREDS_VERSION),
@@ -1931,7 +1931,7 @@ mod tests {
             )
             .unwrap();
         let status = agent.status().unwrap();
-        assert!(status.unlocked && !status.escrowed);
+        assert!(status.unlocked && !status.custodian_held);
         assert_eq!(
             agent.public_keys().unwrap(),
             (keys.device_pub(), keys.device_sign_pub())
@@ -2000,7 +2000,7 @@ mod tests {
         agent
             .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
             .unwrap();
-        assert!(!agent.status().unwrap().escrowed);
+        assert!(!agent.status().unwrap().custodian_held);
         agent.lock_keys().unwrap();
         assert!(!agent.status().unwrap().unlocked);
     }
@@ -2034,7 +2034,7 @@ mod tests {
         let agent = agent(&paths);
         let status = agent.status().unwrap();
         assert!(
-            status.unlocked && !status.escrowed,
+            status.unlocked && !status.custodian_held,
             "migrated keys wait for their first custody rotation"
         );
         assert!(
@@ -2160,7 +2160,7 @@ mod tests {
     }
 
     /// Unlock custody's unlock opens the sealed keys with a custodian's
-    /// grant, held by a custodian from then on (`escrowed`).
+    /// grant, held by a custodian from then on (`custodian_held`).
     #[test]
     fn a_custodians_grant_unlocks_the_sealed_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -2168,7 +2168,7 @@ mod tests {
         let agent = agent(&paths);
         assert_eq!(unlock_with(&agent, &server, &paths).unwrap(), "0a1b2c3d");
         let status = agent.status().unwrap();
-        assert!(status.unlocked && status.escrowed, "{status:?}");
+        assert!(status.unlocked && status.custodian_held, "{status:?}");
         assert_eq!(
             agent.public_keys().unwrap(),
             (keys.device_pub(), keys.device_sign_pub())

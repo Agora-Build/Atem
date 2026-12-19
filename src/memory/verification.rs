@@ -675,13 +675,16 @@ pub(crate) fn has_device_keys(paths: &CredPaths) -> bool {
     .any(|path| path.symlink_metadata().is_ok())
 }
 
-/// When the home Astation revoked this device (recorded by `atem cred
-/// unlock`) and the cred agent (`agent`, the running one; `None` when none
-/// runs) is locked, its keys can never unlock again (`atem unpair` calls this):
-/// renames every key file to `<name>.revoked-<stamp>` (never deletes),
-/// forgets that Astation's verification and the home. The next `atem pair`
-/// verifies with fresh keys (as every verification does). Returns the line
-/// to print, or `None` when nothing was revoked.
+/// When an Astation revoked this device (recorded by `atem cred unlock`;
+/// any one: since unlock custody the keys have no other home than the
+/// Astation they were verified with, review M9) and the cred agent
+/// (`agent`, the running one; `None` when none runs) is locked, its keys
+/// are done with (`atem unpair` calls this): renames every key file to
+/// `<name>.revoked-<stamp>` (never deletes) and forgets every pin of them
+/// (`TrustStore::forget_retired_keys`: verifications, the home, the
+/// revocation). The next `atem pair` verifies with fresh keys (as every
+/// verification does). Returns the line to print, or `None` when nothing
+/// was revoked.
 ///
 /// The revocation signal is unsigned (it arrives over the relay). Acting on
 /// it only renames the old files aside and re-verifies with a fresh safety
@@ -696,9 +699,7 @@ pub fn set_aside_revoked_keys(
     let Some(revoked) = trust.revoked() else {
         return Ok(None);
     };
-    if trust.recorded_home() != Some(revoked.astation_id.as_str()) {
-        return Ok(None);
-    }
+    let by = format!(" by Astation {}", revoked.astation_id);
     if let Some(agent) = agent
         && agent.status()?.unlocked
     {
@@ -725,10 +726,10 @@ pub fn set_aside_revoked_keys(
             .with_context(|| format!("couldn't move {} aside", path.display()))?;
         moved.push(name.into_owned());
     }
-    let revoked = TrustStore::update(&paths.trust, |store| Ok(store.forget_revoked_keys()))?;
-    let by = revoked.map_or_else(String::new, |revoked| {
-        format!(" by Astation {}", revoked.astation_id)
-    });
+    TrustStore::update(&paths.trust, |store| {
+        store.forget_retired_keys();
+        Ok(())
+    })?;
     let dir = paths
         .trust
         .parent()
@@ -1852,7 +1853,7 @@ mod ceremony_tests {
         );
         let status = agent.status().unwrap();
         assert!(
-            status.unlocked && !status.escrowed,
+            status.unlocked && !status.custodian_held,
             "no custodian holds the storage key yet"
         );
         assert_eq!(status.storage_kid, Some(sealed.storage_kid.clone()));
@@ -1922,7 +1923,7 @@ mod ceremony_tests {
         drop(agent);
         let restarted = test_agent(&paths);
         let status = restarted.status().unwrap();
-        assert!(status.unlocked && !status.escrowed, "{status:?}");
+        assert!(status.unlocked && !status.custodian_held, "{status:?}");
         assert_ne!(status.storage_kid.as_deref(), Some(first_kid.as_str()));
         assert_eq!(
             restarted.public_keys().unwrap(),
@@ -2045,7 +2046,7 @@ mod ceremony_tests {
             .collect()
     }
 
-    /// The key files a device verified and escrowed with Astation has, plus
+    /// The key files a device verified and sealed for its custodians has, plus
     /// a rotation's `.prev` left behind: each path and its bytes.
     fn old_key_files(paths: &CredPaths) -> Vec<(std::path::PathBuf, Vec<u8>)> {
         std::fs::write(&paths.device_keys_prev, b"old prev").unwrap();
@@ -2146,7 +2147,7 @@ mod ceremony_tests {
         let plain = DeviceKeys::load_from(&paths.device_keys).unwrap().unwrap();
         assert_eq!(plain.device_sign_pub(), certificate.device_sign_pub);
         let status = agent.status().unwrap();
-        assert!(status.unlocked && !status.escrowed, "{status:?}");
+        assert!(status.unlocked && !status.custodian_held, "{status:?}");
         assert_eq!(status.storage_kid, Some(sealed.storage_kid.clone()));
         assert_eq!(
             agent.public_keys().unwrap(),
@@ -2185,7 +2186,7 @@ mod ceremony_tests {
     }
 
     /// Custody's fresh keys with another Astation than the one this
-    /// device's keys were verified and escrowed with: the home moves to it
+    /// device's keys were verified with: the home moves to it
     /// (the old one's verification of the retired keys is forgotten), where
     /// fresh keys without custody never verify under another home.
     #[test]
@@ -2263,7 +2264,7 @@ mod ceremony_tests {
         assert_eq!(trust.home(), Some(ASTATION_ID));
     }
 
-    /// A device verified, escrowed and unlocked with its old keys, with a
+    /// A device verified, sealed for its custodians and unlocked with its old keys, with a
     /// plain file of them on disk too (a restarted agent would re-seal and
     /// unlock them under any pin naming them): its paths, agent and
     /// Astation.
@@ -2529,8 +2530,7 @@ mod ceremony_tests {
     }
 
     /// The re-review's M7: the new storage kid avoids the kids of the
-    /// sealed files on disk, retired ones included (the escrowed kid the
-    /// forget before the pin cleared from cred/state.json among them).
+    /// sealed files on disk, retired ones included.
     #[test]
     fn a_custody_storage_kid_never_names_a_sealed_file_on_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -2632,19 +2632,10 @@ mod ceremony_tests {
             set_aside_revoked_keys(&paths, Some(&rebooted)).unwrap(),
             None
         );
-        // Revoked by an Astation that isn't the home: nothing moves either.
+        // Revoked by an Astation that isn't the home (no home rule since
+        // unlock custody, review M9): an unlocked agent keeps its keys...
         TrustStore::update(&paths.trust, |store| {
             store.record_revoked("astation-2", 1_700_000_000);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            set_aside_revoked_keys(&paths, Some(&rebooted)).unwrap(),
-            None
-        );
-        // An unlocked agent verifies with the keys it holds, as before.
-        TrustStore::update(&paths.trust, |store| {
-            store.record_revoked(ASTATION_ID, 1_700_000_000);
             Ok(())
         })
         .unwrap();
@@ -2656,6 +2647,15 @@ mod ceremony_tests {
                 .verified(ASTATION_ID)
                 .is_some()
         );
+        // ...and a locked one's are set aside, with every pin of them.
+        let notice = set_aside_revoked_keys(&paths, Some(&rebooted))
+            .unwrap()
+            .expect("set aside");
+        assert!(notice.contains("by Astation astation-2"), "{notice}");
+        assert!(!paths.device_keys_sealed.exists());
+        let trust = TrustStore::load_from(&paths.trust).unwrap();
+        assert!(trust.verified_entries().next().is_none());
+        assert!(trust.revoked().is_none() && trust.recorded_home().is_none());
     }
 
     #[test]

@@ -521,7 +521,7 @@ fn a_lock_between_two_requests_on_one_connection_is_seen() {
 }
 
 /// An unlocked agent of another build.
-const OTHER_UNLOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+other"}}"#;
+const OTHER_UNLOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","custodian_held":true,"build":"0.0.0+other"}}"#;
 
 #[test]
 fn an_agent_restarted_as_another_build_is_checked_on_the_new_connection() {
@@ -595,7 +595,7 @@ fn start_one_reply_agent(dir: &Path) -> (PathBuf, Arc<Mutex<Vec<String>>>) {
     make_private(socket.parent().unwrap());
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let status = format!(
-        r#"{{"v":2,"ok":true,"reply":{{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"{}"}}}}"#,
+        r#"{{"v":2,"ok":true,"reply":{{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","custodian_held":true,"build":"{}"}}}}"#,
         build_id()
     );
     let read = Arc::new(Mutex::new(Vec::new()));
