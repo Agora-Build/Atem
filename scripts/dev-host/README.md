@@ -5,8 +5,10 @@ physical run of host senders (`designs/delegated-host-work.md` Part II, host-wor
 one isolated Atem host on Genie (Linux x86_64, the receiving host) and one on Truck (macOS
 arm64, the sending host), both relay-only to the dev Station, each driving a scripted fake
 agent. CI builds both from one commit, with no tag and no release
-(`.github/workflows/dev-host.yml`, `scripts/package-dev-host.sh`). In the repository this
-file is `scripts/dev-host/README.md`; in the artifact it is `$ROOT/README.md`.
+(`.github/workflows/dev-host.yml`, `scripts/package-dev-host.sh`): on main, at each push that
+changes what goes in, or by a manual run on any branch (a pull request builds them only when
+it changes the dev host's own files). In the repository this file is
+`scripts/dev-host/README.md`; in the artifact it is `$ROOT/README.md`.
 
 **Non-production.** Never install this build on a real profile or use it for real work.
 
@@ -51,7 +53,9 @@ unpacks into the host's ROOT:
 ## Install (each host)
 
 1. Download the host's artifact, for example with
-   `gh run download <run id> -R Agora-Build/Atem -n <artifact name> -D <dir>`, and check it:
+   `gh run download <run id> -R Agora-Build/Atem -n <artifact name> -D <dir>` (main's latest
+   run: `gh run list -R Agora-Build/Atem -w dev-host -b main -L 1`; another branch's: run
+   `gh workflow run dev-host.yml -R Agora-Build/Atem --ref <branch>` first), and check it:
    ```sh
    cd <dir> && sha256sum -c <name>-SHA256SUMS.txt      # macOS: shasum -a 256 -c …
    ```

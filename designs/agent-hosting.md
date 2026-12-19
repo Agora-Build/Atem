@@ -1192,7 +1192,10 @@ host-work-v1 §11.5). Each host is set up as above, plus:
 
 (CI builds ready-made, NON-PRODUCTION debug artifacts for Genie and Truck
 from one commit: `scripts/dev-host/README.md`, `scripts/package-dev-host.sh`,
-`.github/workflows/dev-host.yml`.)
+`.github/workflows/dev-host.yml`. They come from main, built on each push
+that changes what goes in, or from a manual run of the workflow on any
+branch; a pull request builds them only when it changes the dev host's own
+files.)
 
 1. **The hook** in each host's `env.sh`:
    `ATEM_TEST_HOST_FEATURES=host.delegated,host.senders` (add `host.alerts`

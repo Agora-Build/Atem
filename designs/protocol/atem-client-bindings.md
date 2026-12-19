@@ -1808,17 +1808,17 @@ conformance builds add `software-keys,test-vectors,host`.
 
 ### Getting the packages (CI artifacts)
 
-Every run of `.github/workflows/atem-client-bindings.yml` (pushes to main,
-pull requests touching the crates, fixtures or these scripts, and manual
-runs) uploads the production packages as workflow artifacts. They are
-built with the default features only (`wasm` alone for JS): no
-`software-keys`, `test-vectors` or `host` code is in them. Nothing is
-published to a registry. Every package is built from the commit under
-review: a pull request's **head** commit (the workflow checks it out
-explicitly, never GitHub's synthetic merge of the PR into main), or the
-pushed commit on main. `<version>` is the crate version and that commit's
-first 12 hex digits (`0.1.0-5e14c29c8f6a`). CI fails unless every package's
-pin names exactly that commit with `tree_dirty: false`.
+Every run of `.github/workflows/atem-client-bindings.yml` (pushes to main
+and pull requests touching atem-client, atem-client-ffi, the fixtures or
+these scripts, and manual runs) uploads the production packages as
+workflow artifacts. They are built with the default features only (`wasm`
+alone for JS): no `software-keys`, `test-vectors` or `host` code is in
+them. Nothing is published to a registry. Every package is built from the
+commit under review: a pull request's **head** commit (the workflow checks
+it out explicitly, never GitHub's synthetic merge of the PR into main), or
+the pushed commit on main. `<version>` is the crate version and that
+commit's first 12 hex digits (`0.1.0-5e14c29c8f6a`). CI fails unless every
+package's pin names exactly that commit with `tree_dirty: false`.
 
 | artifact | built on | files |
 |---|---|---|
