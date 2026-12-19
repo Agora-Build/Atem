@@ -8,6 +8,16 @@ name: Test
 
 on:
   pull_request:
+    # Docs only: a pull request that changes nothing else runs no tests.
+    # Not designs/: tests read design documents (src/creds/tests.rs reads
+    # designs/e2e-encryption.md, the r9 runners the fixtures under
+    # designs/protocol/).
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "npm/README.md"
+      - "AGENTS.md"
+      - "CLAUDE.md"
   workflow_dispatch:
 
 concurrency:

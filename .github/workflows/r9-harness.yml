@@ -24,18 +24,13 @@ on:
       - "scripts/package-atem-r9-harness.sh"
       - "scripts/atem-client-source-pin.sh"
       - ".github/workflows/r9-harness.yml"
+  # On a pull request, only when the harness or its packaging changes: the
+  # harness's test itself runs in the Test workflow's release run on every
+  # pull request. The push to main above keeps the artifact current.
   pull_request:
     paths:
-      - "src/**"
-      - "crates/atem-client/**"
-      - "crates/atem-core/**"
-      - "build.rs"
-      - "native/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
       - "tests/r9_harness.rs"
       - "tests/support/**"
-      - "tests/fixtures/approvals/fake-agent.py"
       - "scripts/package-atem-r9-harness.sh"
       - "scripts/atem-client-source-pin.sh"
       - ".github/workflows/r9-harness.yml"

@@ -10,6 +10,9 @@ name: dev-host
 # included. Uploaded as workflow artifacts only: no tag, no release, no
 # secret.
 # The ordinary_host dispatch builds release-mode opt-in candidates instead.
+# Built on every push to main that changes what goes in, so main always has
+# a current dev host, and on demand (workflow_dispatch, any branch); a pull
+# request builds one only when it changes the dev host's own files.
 
 on:
   workflow_dispatch:
@@ -18,7 +21,8 @@ on:
         description: Build ordinary host acceptance candidates
         type: boolean
         default: false
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - "scripts/dev-host/**"
       - "scripts/package-dev-host.sh"
@@ -30,6 +34,12 @@ on:
       - "native/**"
       - "Cargo.toml"
       - "Cargo.lock"
+  pull_request:
+    paths:
+      - "scripts/dev-host/**"
+      - "scripts/package-dev-host.sh"
+      - ".github/workflows/dev-host.yml"
+      - "tests/fixtures/approvals/fake-agent.py"
 
 permissions:
   contents: read

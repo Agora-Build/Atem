@@ -1,10 +1,16 @@
 name: atem-core
 
+# atem-core and its C ABI (crates/atem-core, crates/atem-core-ffi), on the
+# three desktop systems: run only when they (or the workspace's manifests,
+# their scripts or this file) change. Nothing else in the workspace depends
+# on them but the atem binary, whose tests the Test workflow runs.
+
 on:
   push:
     branches: [main]
     paths:
-      - "crates/**"
+      - "crates/atem-core/**"
+      - "crates/atem-core-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/check-atem-core-ffi.sh"
@@ -12,12 +18,19 @@ on:
       - ".github/workflows/atem-core.yml"
   pull_request:
     paths:
-      - "crates/**"
+      - "crates/atem-core/**"
+      - "crates/atem-core-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/check-atem-core-ffi.sh"
       - "scripts/package-atem-core-macos.sh"
       - ".github/workflows/atem-core.yml"
+
+# A pull request's newer push cancels its older run; every push to main
+# runs (its group is the run's own).
+concurrency:
+  group: atem-core-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:

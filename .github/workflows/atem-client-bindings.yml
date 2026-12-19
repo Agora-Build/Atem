@@ -10,15 +10,21 @@ name: atem-client-bindings
 # x86_64) with their Kotlin (designs/protocol/atem-client-bindings.md §7).
 # The prebuilt r9 harness is r9-harness.yml.
 # Nothing is published to a registry; no secret is used.
+# Runs when atem-client or its bindings change (neither depends on
+# atem-core), with what they read: the workspace's manifests, the shared
+# fixtures, the independent vector checker (atem-client's tests compare its
+# Unicode tables with the core's) and the binding scripts.
 
 on:
   push:
     branches: [main]
     paths:
-      - "crates/**"
+      - "crates/atem-client/**"
+      - "crates/atem-client-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "designs/protocol/fixtures/**"
+      - "scripts/check-r9-vectors.py"
       - "scripts/check-atem-client-bindings.sh"
       - "scripts/package-atem-client-apple.sh"
       - "scripts/check-atem-client-apple.sh"
@@ -29,10 +35,12 @@ on:
       - ".github/workflows/atem-client-bindings.yml"
   pull_request:
     paths:
-      - "crates/**"
+      - "crates/atem-client/**"
+      - "crates/atem-client-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "designs/protocol/fixtures/**"
+      - "scripts/check-r9-vectors.py"
       - "scripts/check-atem-client-bindings.sh"
       - "scripts/package-atem-client-apple.sh"
       - "scripts/check-atem-client-apple.sh"
