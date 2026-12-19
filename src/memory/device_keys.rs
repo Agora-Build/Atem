@@ -28,26 +28,6 @@ pub trait PublicKeys {
     fn unlock_auth_pub(&self) -> [u8; 32];
 }
 
-/// Public keys of a device whose secrets stay sealed (or in the cred agent).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DevicePublics {
-    pub device_pub: [u8; 32],
-    pub device_sign_pub: [u8; 32],
-    pub unlock_auth_pub: [u8; 32],
-}
-
-impl PublicKeys for DevicePublics {
-    fn device_pub(&self) -> [u8; 32] {
-        self.device_pub
-    }
-    fn device_sign_pub(&self) -> [u8; 32] {
-        self.device_sign_pub
-    }
-    fn unlock_auth_pub(&self) -> [u8; 32] {
-        self.unlock_auth_pub
-    }
-}
-
 impl PublicKeys for DeviceKeys {
     fn device_pub(&self) -> [u8; 32] {
         DeviceKeys::device_pub(self)
@@ -245,9 +225,9 @@ impl DeviceKeys {
     }
 
     /// The plain `device_keys` file (0600, written atomically): a fresh
-    /// device's keys until Astation is known to hold the storage key, like a
-    /// step-1 device's. The cred agent re-seals it at each start while it
-    /// exists and deletes it at the first confirmed escrow (cred_agent.rs).
+    /// pairing's keys until a custodian holds the storage key (its first
+    /// custody rotation, which deletes it). The cred agent re-seals it at
+    /// each start while it exists (cred_agent.rs).
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let (device, device_sign, unlock_auth) = self.secret_parts();
         let (device, device_sign, unlock_auth) = (

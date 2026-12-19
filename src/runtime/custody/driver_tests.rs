@@ -73,6 +73,7 @@ fn status(head: u64, custodians: &[&str], last: Option<HeldFile>) -> Box<Status>
         log_lost: false,
         lost_at: None,
         plain_keys: false,
+        before_custody: false,
         unlock_owed: false,
     })
 }
@@ -127,6 +128,7 @@ fn look_of(seen: Seen) -> Done {
     Done::Look(Look {
         seen,
         plain_keys: false,
+        before_custody: false,
         origin: None,
     })
 }
@@ -1134,6 +1136,7 @@ fn custody_pending_shows_whatever_the_agent() {
         Done::Look(Look {
             seen: Seen::Absent,
             plain_keys: true,
+            before_custody: false,
             origin: None,
         }),
         &f,
@@ -1150,6 +1153,7 @@ fn custody_pending_shows_whatever_the_agent() {
                 custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
             },
             plain_keys: true,
+            before_custody: false,
             origin: None,
         }),
         &f,
@@ -1379,6 +1383,7 @@ fn a_new_station_origin_begins_a_rotation() {
                 custody: Some(Ok(status(5, &[MAC], file.clone()))),
             },
             plain_keys: false,
+            before_custody: false,
             origin: origin.map(str::to_string),
         })
     };
@@ -1652,6 +1657,7 @@ fn progress_says_pending_and_the_last_complete_generation() {
                 custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
             },
             plain_keys: true,
+            before_custody: false,
             origin: None,
         }),
         &f,

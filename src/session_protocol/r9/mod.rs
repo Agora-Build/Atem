@@ -485,10 +485,6 @@ pub struct R9Host {
     /// opted-out host whose store keeps a control state), whatever the
     /// welcome lists.
     station: bool,
-    /// Unlock custody's plumbing (#234, `HostFeatures::custody`): the
-    /// Station's answers to the host's custody puts go to the Station link
-    /// too ([`is_custody_message_to_host`]), feeds or not.
-    custody: bool,
     /// Unlock custody's carrier (`host.unlock`, session-v1 R9.15): custody
     /// runs on this host (its gate, a pinned list), as the runtime says
     /// each pass ([`R9Host::set_unlock_feature`]).
@@ -699,8 +695,8 @@ pub(crate) fn is_station_message(op: &str) -> bool {
 
 /// Unlock custody's message the Station sends a host (e2e-encryption.md
 /// "Unlock custody (#234)", "The Station"): the answer to its put, never
-/// the host's own `custody_put`. The Station link takes it only while
-/// custody's plumbing runs ([`R9Host::set_custody_feature`]).
+/// the host's own `custody_put`. The Station link takes it in every build
+/// since the cutover ([`R9Host::relay_message_stamped`]).
 pub(crate) fn is_custody_message_to_host(op: &str) -> bool {
     op == atem_client::control::relay::op::CUSTODY_PUT_RESULT
 }
@@ -866,14 +862,6 @@ impl R9Host {
     /// has it without `delegated`.
     pub fn set_station_feature(&mut self, station: bool) {
         self.station = station;
-    }
-
-    /// The runtime's unlock custody plumbing (#234, `HostFeatures::custody`,
-    /// the debug hook's `host.unlock` until the cutover): the Station's
-    /// answers to its custody puts are taken for its Station link, which
-    /// runs for custody without the control feeds.
-    pub fn set_custody_feature(&mut self, custody: bool) {
-        self.custody = custody;
     }
 
     /// Whether the welcome lists `host.unlock` and the unlock ops are
@@ -1100,7 +1088,6 @@ impl R9Host {
             senders: false,
             native_mail: false,
             station: false,
-            custody: false,
             unlock: false,
             unlock_calls: VecDeque::new(),
             unlock_hinted: Vec::new(),
@@ -3548,54 +3535,39 @@ impl R9Host {
     /// link judges it at its place on the socket (designs/offline-tasks.md
     /// §3.7; [`R9Host::take_station_stamped`]).
     pub fn relay_message_stamped(&mut self, text: &str, stamp: Option<route::RouteContact>) {
-        // With the control feeds on (`host.delegated`, or an opted-out host
-        // that keeps a control state), the `op` alone is peeked with no
-        // whole-value parse: a Station page that isn't strict JSON elsewhere
-        // (a lone surrogate) still reaches the Station link, whose strict
-        // reader refuses it as a Station fault (host-work-v1 §11.4; Task 30
-        // review 5); one the peek can't read (a duplicate `op` key, a page
-        // cut short) by its top-level names, scanned (`peek`, Task 33 review
-        // m2). With them off (as on main: ruling T33c, N1) a relay message
-        // is read exactly as main reads it: a whole-value parse, its last
-        // `op` winning.
-        if self.delegated || self.station || self.custody {
-            #[derive(serde::Deserialize)]
-            struct Peek {
-                op: Option<String>,
-            }
-            // With a mailbox of the host's own too (`host.senders`, or
-            // `host.native_mail`: designs/offline-tasks.md §2.4), the
-            // Station's mailbox messages to this host (host-work-v1 §11.5);
-            // with unlock custody's plumbing, its put answers (#234).
-            let mailboxes = self.senders || self.native_mail;
-            let custody = self.custody;
-            let is_station = |op: &str| {
-                is_station_message(op)
-                    || (mailboxes && is_mailbox_message_to_host(op))
-                    || (custody && is_custody_message_to_host(op))
-            };
-            let station = match serde_json::from_str::<Peek>(text) {
-                Ok(Peek { op }) => op.as_deref().is_some_and(is_station),
-                Err(_) => peek::relay_op(text, is_station),
-            };
-            if station {
-                // At most the App's relay messages of a pass (`RELAY_LIMIT`).
-                self.station_inbox.push((text.to_owned(), stamp));
-                return;
-            }
+        // The `op` alone is peeked with no whole-value parse (the host's
+        // Station link runs in every build since unlock custody's cutover,
+        // #234): a Station page that isn't strict JSON elsewhere (a lone
+        // surrogate) still reaches the Station link, whose strict reader
+        // refuses it as a Station fault (host-work-v1 §11.4; Task 30 review
+        // 5); one the peek can't read (a duplicate `op` key, a page cut
+        // short) by its top-level names, scanned (`peek`, Task 33 review
+        // m2). The Station's custody put answers among them (#234); with a
+        // mailbox of the host's own (`host.senders`, or `host.native_mail`:
+        // designs/offline-tasks.md §2.4), its mailbox messages to this host
+        // too (host-work-v1 §11.5).
+        #[derive(serde::Deserialize)]
+        struct Peek {
+            op: Option<String>,
         }
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return;
+        let mailboxes = self.senders || self.native_mail;
+        let is_station = |op: &str| {
+            is_station_message(op)
+                || is_custody_message_to_host(op)
+                || (mailboxes && is_mailbox_message_to_host(op))
         };
-        if value
-            .get("op")
-            .and_then(Value::as_str)
-            .is_some_and(is_station_message)
-        {
+        let station = match serde_json::from_str::<Peek>(text) {
+            Ok(Peek { op }) => op.as_deref().is_some_and(is_station),
+            Err(_) => peek::relay_op(text, is_station),
+        };
+        if station {
             // At most the App's relay messages of a pass (`RELAY_LIMIT`).
             self.station_inbox.push((text.to_owned(), stamp));
             return;
         }
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
         let matched = self.push.ack(&value);
         if matched == 0 && value.get("op").and_then(Value::as_str) == Some("push_ack") {
             self.input_log.log(self.last_mono, || {

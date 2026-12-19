@@ -195,14 +195,14 @@ pub(crate) async fn run_with(
 }
 
 /// How long `atem pair` waits for the runtime's first custody rotation
-/// after a verification under unlock custody's gate (the custody plan's row
-/// 12, ruling O7).
+/// after a verification (unlock custody, the custody plan's row 12, ruling
+/// O7).
 pub const CUSTODY_WAIT: Duration = Duration::from_secs(60);
 /// How often it asks the runtime meanwhile.
 const CUSTODY_POLL: Duration = Duration::from_millis(500);
 
-/// After a verification under unlock custody's gate (`Done::custody_gen`,
-/// the custody plan's row 12, ruling O7): the operation ended (its link
+/// After a verification (`Done::custody_gen`; unlock custody, the custody
+/// plan's row 12, ruling O7): the operation ended (its link
 /// never proves a route), so the runtime's first custody rotation runs
 /// now. Waits up to `wait` for the runtime to report it complete in
 /// `host_trust_gen` (`CustodyProgress::complete_in`), then says so, or

@@ -3,16 +3,14 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::memory::account_keys::CryptOp;
+use crate::memory::cred_agent::{CredAgentApi, error_of, holds_k, test_agent};
 use crate::memory::crypto::{EncryptionMode, fail_writes_to};
-use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::fake_astation::{
-    ACCOUNT, ASTATION_ID, DEVICE_ID, UnlockedDevice, migrated_device, pin_as,
-    sealed_account_keys, sealed_device, set_state, set_state_as, unlock_with,
+    ACCOUNT, ASTATION_ID, DEVICE_ID, UnlockedDevice, pin_as, sealed_device, set_state,
+    set_state_as, unlock_with,
 };
 use crate::memory::grant::seal_k_grant;
-use crate::memory::cred_agent::{CredAgentApi, build_unlock_request, error_of, holds_k, test_agent};
 use crate::memory::statements::FakeAstation;
-use crate::memory::storage_key::{SealedDeviceKeys, new_storage_key};
 use crate::memory::trust::TrustStore;
 
 use crate::memory::project_names::ProjectNames;
@@ -228,47 +226,6 @@ fn a_failed_prune_write_does_not_fail_crypt_or_held_kid() {
 }
 
 #[test]
-fn k_survives_a_storage_key_rotation() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::On, A, [42; 32]);
-    let rotation = device.agent.begin_rotation(ASTATION_ID).unwrap();
-    let ack = device.server.accept_rotation(&rotation).unwrap();
-    let (new_kid, confirm) = device.agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-    device.server.confirm(&confirm).unwrap();
-    // The promoted file is under the new storage key and carries K.
-    let current = SealedDeviceKeys::load_from(&device.paths.device_keys_sealed)
-        .unwrap()
-        .unwrap();
-    assert_eq!(current.storage_kid, new_kid);
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(A));
-    relock(&device);
-    assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
-}
-
-#[test]
-fn k_installed_mid_rotation_also_reaches_the_next_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.state(EncryptionMode::On, Some(A));
-    // Phase 1 wrote .next before K arrived.
-    let rotation = device.agent.begin_rotation(ASTATION_ID).unwrap();
-    device
-        .agent
-        .install_grant(ASTATION_ID, &device.grant(A, [42; 32]))
-        .unwrap();
-    let ack = device.server.accept_rotation(&rotation).unwrap();
-    let (_, confirm) = device.agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-    device.server.confirm(&confirm).unwrap();
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(A));
-    relock(&device);
-    assert!(
-        holds_k(device.agent.as_ref(), ASTATION_ID),
-        "the promoted file carries K"
-    );
-}
-
-#[test]
 fn off_drops_k_and_on_drops_previous_keys() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
@@ -315,27 +272,6 @@ fn an_off_state_that_arrived_while_locked_is_applied_at_unlock() {
 }
 
 #[test]
-fn check_grant_opens_against_given_pins_and_stores_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.state(EncryptionMode::On, Some(A));
-    let entry = TrustStore::load_from(&device.paths.trust)
-        .unwrap()
-        .verified(ASTATION_ID)
-        .unwrap()
-        .clone();
-    assert_eq!(
-        device
-            .agent
-            .check_grant(&device.grant(A, [1; 32]), &entry)
-            .unwrap(),
-        A
-    );
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
-    assert!(device.sealed_accounts().is_empty());
-}
-
-#[test]
 fn an_unlock_of_a_lone_previous_file_keeps_k() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
@@ -350,88 +286,6 @@ fn an_unlock_of_a_lone_previous_file_keeps_k() {
     assert!(!device.paths.device_keys_prev.exists(), "promoted");
     assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(A));
     assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
-}
-
-#[test]
-fn unlocked_via_the_previous_file_k_goes_there_and_never_into_a_foreign_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.agent.lock_keys().unwrap();
-    std::fs::rename(
-        &device.paths.device_keys_sealed,
-        &device.paths.device_keys_prev,
-    )
-    .unwrap();
-    // A current file under a storage key the agent will not hold appears
-    // during the unlock.
-    let challenge = device.agent.begin_unlock(ASTATION_ID).unwrap();
-    let unlock_auth = UnlockAuthKey::load_from(&device.paths.unlock_auth_key)
-        .unwrap()
-        .unwrap();
-    let request = build_unlock_request(&challenge, "boot-1", 1, &unlock_auth);
-    SealedDeviceKeys::seal_with(
-        &device.keys,
-        &Default::default(),
-        DEVICE_ID,
-        "4e5f6a7b",
-        &new_storage_key(),
-    )
-    .unwrap()
-    .save_to(&device.paths.device_keys_sealed)
-    .unwrap();
-    let foreign = std::fs::read(&device.paths.device_keys_sealed).unwrap();
-    let grant = device.server.grant_unlock(&request).unwrap();
-    device
-        .agent
-        .finish_unlock(ASTATION_ID, &request.statement, &grant)
-        .unwrap();
-    device.set_key(EncryptionMode::On, A, [42; 32]);
-    assert_eq!(
-        std::fs::read(&device.paths.device_keys_sealed).unwrap(),
-        foreign
-    );
-    let prev = sealed_account_keys(
-        &device.server,
-        &device.paths,
-        &device.paths.device_keys_prev,
-    );
-    assert_eq!(prev.current_kid(ACCOUNT), Some(A));
-}
-
-#[test]
-fn the_first_escrow_and_a_crash_after_it_keep_k() {
-    let dir = tempfile::tempdir().unwrap();
-    let (paths, mut server, keys, agent) = migrated_device(dir.path());
-    set_state(&paths, &server.astation, EncryptionMode::On, Some(A), 2);
-    let grant = seal_k_grant(
-        &server.astation,
-        ACCOUNT,
-        DEVICE_ID,
-        keys.device_pub(),
-        A,
-        [42; 32],
-    );
-    // Installed before Astation holds the storage key.
-    agent.install_grant(ASTATION_ID, &grant).unwrap();
-    let rotation = agent.begin_rotation(ASTATION_ID).unwrap();
-    let ack = server.accept_rotation(&rotation).unwrap();
-    let (_, confirm) = agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-    server.confirm(&confirm).unwrap();
-    assert_eq!(
-        sealed_account_keys(&server, &paths, &paths.device_keys_sealed).current_kid(ACCOUNT),
-        Some(A)
-    );
-    agent.lock_keys().unwrap();
-    unlock_with(&agent, &server, &paths).unwrap();
-    assert!(holds_k(&agent, ASTATION_ID));
-    // A crash after the escrow was recorded left the plain file: the next
-    // start keeps the escrowed sealed file, and K with it.
-    drop(agent);
-    keys.save_to(&paths.device_keys).unwrap();
-    let agent = test_agent(&paths);
-    assert!(!paths.device_keys.exists());
-    unlock_with(&agent, &server, &paths).unwrap();
-    assert!(holds_k(&agent, ASTATION_ID));
 }
 
 #[test]
@@ -497,48 +351,6 @@ fn a_failed_prune_write_is_logged_once_until_it_succeeds() {
         device.agent.held_kid(ASTATION_ID).unwrap();
     }
     assert_eq!(logged(&device), 2);
-}
-
-#[test]
-fn a_failed_current_file_write_mid_rotation_installs_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.state(EncryptionMode::On, Some(A));
-    let rotation = device.agent.begin_rotation(ASTATION_ID).unwrap();
-    let before = std::fs::read(&device.paths.device_keys_sealed).unwrap();
-    {
-        // .next is written first and succeeds; the current file fails.
-        let _failing = fail_writes_to(&device.paths.device_keys_sealed);
-        assert!(
-            device
-                .agent
-                .install_grant(ASTATION_ID, &device.grant(A, [42; 32]))
-                .is_err()
-        );
-    }
-    assert!(
-        !holds_k(device.agent.as_ref(), ASTATION_ID),
-        "memory has no K"
-    );
-    assert_eq!(
-        std::fs::read(&device.paths.device_keys_sealed).unwrap(),
-        before,
-        "the current file is unchanged"
-    );
-    let ack = device.server.accept_rotation(&rotation).unwrap();
-    let (_, confirm) = device.agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-    device.server.confirm(&confirm).unwrap();
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
-    // .next was written before the current file failed: the promoted file
-    // already carries K (harmless: the signed state names it).
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(A));
-    // The grant comes again (keyRequest) and installs.
-    device
-        .agent
-        .install_grant(ASTATION_ID, &device.grant(A, [42; 32]))
-        .unwrap();
-    assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(A));
 }
 
 #[test]

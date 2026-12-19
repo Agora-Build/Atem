@@ -1,8 +1,8 @@
 //! Unlock custody on the host (e2e-encryption.md "Unlock custody (#234)";
-//! the custody build plan, plans/custody/plan.md). Behind the debug-only
-//! gate `HostFeatures::custody` (the hook's `host.unlock`) until the
-//! cutover (row 13), and only on a host with a pinned device list
-//! (`HostBridge::custody_runs`).
+//! the custody build plan, plans/custody/plan.md). In every build since
+//! the cutover (row 13), on a host with a pinned device list
+//! (`HostBridge::custody_runs`); on a host paired before custody the
+//! driver begins nothing and says to pair again.
 //!
 //! Row 7 (this host's plumbing): the custody puts on the Station link
 //! ([`puts`]), which runs without the control feeds when custody runs
@@ -70,7 +70,7 @@ impl Custody {
         self.running = true;
     }
 
-    /// Custody stopped (its gate off, its list unpinned): the driver starts
+    /// Custody stopped (its list unpinned): the driver starts
     /// afresh the next time, and the replies of its requests out now are
     /// never read.
     pub fn stop(&mut self) {

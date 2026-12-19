@@ -508,7 +508,7 @@ pub struct RuntimeStatus {
     pub host_key: bool,
     /// Unlock custody's line (e2e-encryption.md "Unlock custody (#234)";
     /// the custody plan's row 9, `HostBridge::custody_status`): only while
-    /// custody runs (its debug-only gate until the cutover, a pinned list):
+    /// custody runs (a pinned list; every build since the cutover):
     /// custody pending until the first rotation completes (Astation's item
     /// 7, #234 7777373284), who holds the key, a rotation under way, what
     /// one waits for, an alarm, no custodian.
@@ -739,7 +739,7 @@ pub enum RuntimeMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         /// Unlock custody (the custody plan's row 12, ruling O7): the
-        /// operation verified this host under custody's gate, pinning this
+        /// operation verified this host, pinning this
         /// host trust generation. The CLI then waits up to a minute for
         /// the runtime's first custody rotation in it to complete
         /// (`RuntimeStatus::custody_progress`): the operation's own link

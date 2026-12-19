@@ -1,6 +1,7 @@
-// Unlock custody's plumbing in the bridge (#234, the custody plan's row 7),
-// on the local rig: what runs with its gate (`HostFeatures::custody`) and a
-// pinned device list, not opted in to delegated work, and what doesn't.
+// Unlock custody's plumbing in the bridge (#234, the custody plan's row 7;
+// in every build since the cutover, row 13), on the local rig: what runs on
+// a host with a pinned device list, not opted in to delegated work, and
+// what doesn't.
 // Included into the host-work bridge's local tests (`include!`), beside
 // the rig. The transport is the binary test's
 // (`tests/custody_plumbing_binary.rs`).
@@ -10,12 +11,10 @@ use crate::runtime::test_hooks::HostFeatures;
 use crate::session_protocol::membership::r9log::{MAC, secret};
 use crate::session_protocol::r9::route::RouteContact;
 
-/// The gate alone: no control feeds, nothing delegated.
+/// Custody alone (in every build since the cutover): no control feeds,
+/// nothing delegated.
 fn custody_alone() -> HostFeatures {
-    HostFeatures {
-        custody: true,
-        ..HostFeatures::default()
-    }
+    HostFeatures::default()
 }
 
 /// One pass of the rig's broker.
@@ -47,34 +46,32 @@ fn calls(sent: &mut crate::websocket_client::SentForTest) -> Vec<Value> {
         .collect()
 }
 
-/// The custody plan's row 7: custody runs with its gate on a host with a
-/// pinned device list (`custody_runs`), and with neither alone; the
-/// control feeds or delegated work never turn it on.
+/// The custody plan's rows 7 and 13: custody runs on a host with a pinned
+/// device list (`custody_runs`), whatever it runs besides, and on no other
+/// (the rig's stand-in for a pinned list, with no list to seal for, runs
+/// none).
 #[test]
-fn custody_runs_only_with_its_gate_and_a_pinned_list() {
+fn custody_runs_with_a_pinned_list() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        rig.bridge.list_pinned_in_test = false;
-        assert!(!rig.bridge.custody_runs(), "neither");
-        rig.bridge.features = custody_alone();
+        assert!(rig.bridge.list_pinned(), "the stand-in");
         assert!(!rig.bridge.custody_runs(), "no list pinned");
         pin_phone_log(&mut rig, root);
-        assert!(rig.bridge.custody_runs(), "the gate and a pinned list");
+        assert!(rig.bridge.custody_runs(), "a pinned list");
         rig.bridge.features = HostFeatures::parse("host.delegated,host.senders").unwrap();
-        assert!(!rig.bridge.custody_runs(), "delegated work isn't custody");
+        assert!(rig.bridge.custody_runs(), "beside delegated work too");
     });
 }
 
 /// The custody plan's row 7(b) (e2e-encryption.md "A rotation", "Build
 /// change"): the delegated clock `D` is built whenever custody runs: the
 /// host-work store opens for it with agent hosting off, and the clock
-/// writes its row, with no control table made. With the gate off, as on
-/// main: no store opened with hosting off, no clock.
+/// writes its row, with no control table made. With no list pinned, no
+/// store opened with hosting off, no clock.
 #[test]
 fn the_delegated_clock_is_built_whenever_custody_runs() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        pin_phone_log(&mut rig, root);
         // A host with agent hosting off (no `runtime.toml` here) and no
         // store open yet.
         let fresh = |rig: &mut LocalRig| {
@@ -88,9 +85,10 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
         rig.bridge.work_config();
         assert!(!rig.bridge.hosting_enabled());
         rig.bridge.ensure_clock();
-        assert!(rig.bridge.work.store.is_none(), "the gate off: as main");
+        assert!(rig.bridge.work.store.is_none(), "no list pinned: none");
         assert!(rig.bridge.work.clock.is_none());
 
+        pin_phone_log(&mut rig, root);
         rig.bridge.features = custody_alone();
         fresh(&mut rig);
         rig.bridge.work_config();
@@ -121,16 +119,14 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
 /// fetch goes at a `heads` naming a newer list head, a custody copy is put
 /// once the `heads` came, and its answer reaches the custody client; no
 /// `control_sync` goes for the feed the `heads` names, a page it never
-/// asked for is ignored, and nothing reaches the start view. With the gate
-/// off there is no Station link, as on main.
+/// asked for is ignored, and nothing reaches the start view. With no list
+/// pinned there is no Station link.
 #[test]
 fn the_station_link_runs_for_custody_without_the_control_feeds() {
     use atem_client::control::{CustodyPutResult, FeedHead, Heads};
     use atem_client::custody::Outcome;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (mut log, _) = pin_phone_log(&mut rig, root);
-        let copy = log.custody_copy("host", 1, &secret("delegated host"), MAC, 1);
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
@@ -138,11 +134,12 @@ fn the_station_link_runs_for_custody_without_the_control_feeds() {
         assert_eq!(rig.bridge.r9_link, Some(7));
         assert!(
             rig.bridge.station.is_none(),
-            "the gate off: no Station link"
+            "no list pinned: no Station link"
         );
 
+        let (mut log, _) = pin_phone_log(&mut rig, root);
+        let copy = log.custody_copy("host", 1, &secret("delegated host"), MAC, 1);
         rig.bridge.features = custody_alone();
-        rig.bridge.r9.set_custody_feature(true);
         pass(&mut rig);
         let station = rig.bridge.station.as_mut().expect("a Station link");
         assert!(station.custody_on());
@@ -210,7 +207,6 @@ fn an_answer_read_in_its_puts_deadline_pass_counts() {
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         rig.bridge.features = custody_alone();
-        rig.bridge.r9.set_custody_feature(true);
         pass(&mut rig);
         rig.bridge
             .station
@@ -310,15 +306,16 @@ const OLD_KID: &str = "0a1b2c3d";
 const OLD_KEY: [u8; 32] = [0x23; 32];
 
 /// The rig's host ("host" in "acct", `pin_phone_log`'s list: the Mac its
-/// one custodian) verified with this device's keys pinned, its sealed file
-/// under `OLD_KID`, and an in-process cred agent unlocked with that file's
-/// key, given to the rotation driver.
+/// one custodian) verified with this device's keys pinned and its custody
+/// state started (as every pairing since the cutover leaves it), its
+/// sealed file under `OLD_KID`, and an in-process cred agent unlocked with
+/// that file's key, given to the rotation driver.
 fn custody_agent(
     rig: &mut LocalRig,
     root: &Path,
 ) -> Arc<std::sync::Mutex<crate::memory::cred_agent::CredAgent>> {
     use crate::memory::device_keys::DeviceKeys;
-    use crate::memory::fake_astation::{ASTATION_ID, pin_device};
+    use crate::memory::fake_astation::{ASTATION_ID, pin_device, start_custody};
     use crate::memory::statements::FakeAstation;
     use crate::memory::storage_key::SealedDeviceKeys;
     let cred = crate::paths::CredPaths::in_dir(&root.join("profile"));
@@ -332,6 +329,7 @@ fn custody_agent(
         "acct",
         "host",
     );
+    start_custody(&cred);
     SealedDeviceKeys::seal(&keys, "host", OLD_KID, &OLD_KEY)
         .unwrap()
         .save_to(&cred.device_keys_sealed)
@@ -396,7 +394,6 @@ fn the_driver_rotates_through_the_agent_and_the_station() {
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         rig.bridge.features = custody_alone();
-        rig.bridge.r9.set_custody_feature(true);
         rig.bridge.work.store = None;
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
@@ -491,7 +488,6 @@ fn a_fresh_driver_takes_up_the_agents_live_rotation() {
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         rig.bridge.features = custody_alone();
-        rig.bridge.r9.set_custody_feature(true);
         rig.bridge.work.store = None;
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();

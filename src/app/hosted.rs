@@ -344,15 +344,15 @@ impl App {
     /// reconciled the list), a relay link that proved no route (it answered
     /// no challenge then, or it is an operation's link, which never does)
     /// is dropped and reconnected at once, so the new link answers the
-    /// relay's challenge and is routed. With unlock custody's plumbing on
-    /// (#234, plan row 7(a)), so is a local link opened without the route
+    /// relay's challenge and is routed. For unlock custody (#234, plan row
+    /// 7(a); in every build since the cutover), so is a local link opened
+    /// without the route
     /// its proxied proof needs (no list was pinned then), or with it but
     /// never proved on its socket (the Station's challenge came while the
     /// list was held or frozen, and Astation's proxy sends no fresh one
     /// unprompted; row 7's review, M5), once `local_route_proof` says the
     /// host answers that proof now: the new link answers the Station's
-    /// challenge Astation's proxy forwards. With the control feeds alone a
-    /// local link is never reconnected so, as before. Only
+    /// challenge Astation's proxy forwards. Only
     /// while the host can still answer one (else the event is dropped,
     /// logged). Once per event: any other local link, a link that already
     /// proved, or no link at all (the next connect proves) ends it too.
@@ -364,8 +364,7 @@ impl App {
             return false;
         }
         self.route_reconnect = None;
-        let local = self.host_features.custody
-            && self.local_route_proof
+        let local = self.local_route_proof
             && (self.astation_client.local_route_missing()
                 || self.astation_client.local_route_unproved());
         if !self.r9_link_up() || !(self.astation_client.route_unproved() || local) {
@@ -777,8 +776,8 @@ mod tests {
     /// its list was pinned has no route; once a list is pinned (the route
     /// state now serving, `local_route_proof` set again by the broker) it
     /// is reconnected once, as a relay link that proved no route is, so the
-    /// new link answers the Station's challenge. Never with custody off
-    /// (the control feeds' local link, as before), nor while the list isn't
+    /// new link answers the Station's challenge (in every build since the
+    /// cutover, the control feeds on or not). Never while the list isn't
     /// pinned, nor for a local link that has its route.
     #[test]
     fn a_custody_hosts_local_link_without_its_route_reconnects_once_a_list_is_pinned() {
@@ -800,12 +799,11 @@ mod tests {
                 "custody route host",
             ))),
         };
-        let linked = |custody: bool, controls: bool, pinned: bool| {
+        let linked = |controls: bool, pinned: bool| {
             let mut app = App::new();
             app.hosted = Some(Hosted::default());
             app.astation_client.set_via_for_test(LinkVia::Local);
             app.astation_connected = true;
-            app.host_features.custody = custody;
             app.host_features.controls = controls;
             app.local_route_proof = crate::app::local_route_proof_for(app.host_features, pinned);
             route::set(&app.host_route, ready.clone());
@@ -813,35 +811,42 @@ mod tests {
             app
         };
         // Custody, a list pinned since the link connected: reconnected once.
-        let mut app = linked(true, false, true);
+        let mut app = linked(false, true);
         assert!(app.route_reconnect_due(false, false));
         assert!(!app.astation_connected);
         assert!(app.astation_reconnect_at.is_some());
         assert!(app.route_reconnect.is_none(), "consumed");
         // An operation running holds it, as for a relay link.
-        let mut app = linked(true, false, true);
+        let mut app = linked(false, true);
         assert!(!app.route_reconnect_due(true, false));
         assert!(app.route_reconnect.is_some() && app.astation_connected);
-        for (custody, controls, pinned, why) in [
-            (false, false, true, "custody off"),
-            (false, true, true, "the control feeds alone, as before"),
-            (true, false, false, "no list pinned"),
+        // The control feeds on too: the same reconnect.
+        let mut app = linked(true, true);
+        assert!(app.route_reconnect_due(false, false));
+        assert!(!app.astation_connected);
+        for (controls, pinned, why) in [
+            (false, false, "no list pinned"),
+            (true, false, "the control feeds alone, no list pinned"),
         ] {
-            let mut app = linked(custody, controls, pinned);
+            let mut app = linked(controls, pinned);
+            if !pinned {
+                // No pinned list, no route to prove.
+                route::set(&app.host_route, RouteState::Off("no device list"));
+            }
             assert!(!app.route_reconnect_due(false, false), "{why}");
             assert!(app.astation_connected, "{why}");
             assert!(app.route_reconnect.is_none(), "{why}: consumed");
         }
         // Row 7's review, M5: a local link that has its route but never
         // proved (the challenge came while the list was held or frozen, and
-        // no fresh one followed): reconnected once too, with custody on.
-        let mut app = linked(true, false, true);
+        // no fresh one followed): reconnected once too.
+        let mut app = linked(false, true);
         let handle = app.host_route.clone();
         app.astation_client.local_route_for_test(handle, "room");
         assert!(app.route_reconnect_due(false, false));
         assert!(!app.astation_connected);
         // One that proved: kept.
-        let mut app = linked(true, false, true);
+        let mut app = linked(false, true);
         let handle = app.host_route.clone();
         app.astation_client.local_route_for_test(handle, "room");
         let _sent = app.astation_client.capture_sent_for_test();
@@ -852,13 +857,12 @@ mod tests {
             .local_route_message(&challenge, Instant::now());
         assert!(!app.route_reconnect_due(false, false));
         assert!(app.astation_connected);
-        // With the control feeds alone a never-proved local link is kept,
-        // as before (the pre-existing case, unchanged without the gate).
-        let mut app = linked(false, true, true);
+        // With the control feeds on too: custody's rule, the same.
+        let mut app = linked(true, true);
         let handle = app.host_route.clone();
         app.astation_client.local_route_for_test(handle, "room");
-        assert!(!app.route_reconnect_due(false, false));
-        assert!(app.astation_connected);
+        assert!(app.route_reconnect_due(false, false));
+        assert!(!app.astation_connected);
     }
 
     /// §R9.7b review: an operation's relay link (no challenge state) counts

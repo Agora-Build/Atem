@@ -618,24 +618,6 @@ impl Runtime {
         Self::start_with(dir, peer_url, agent, |_| {}).await
     }
 
-    /// [`Runtime::start`], with a verification waiting `first_reply` for
-    /// Astation's answer to `verifyCommit` (15 s in production).
-    async fn start_waiting(
-        dir: Rc<tempfile::TempDir>,
-        peer_url: Option<&str>,
-        agent: Arc<dyn CredAgentApi>,
-        first_reply: Duration,
-    ) -> Self {
-        Self::start_full(
-            dir,
-            peer_url,
-            agent,
-            |_| {},
-            |env| env.with_first_reply_wait(first_reply),
-        )
-        .await
-    }
-
     /// [`Runtime::start`], with `configure` applied to the App before it is
     /// served.
     async fn start_with(
@@ -970,12 +952,6 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Mac").await;
         peer.send(&certificate);
-        // The first escrow: refused here (the storage key stays on the device).
-        peer.next("storageKeyRotate").await;
-        peer.send(&AstationMessage::StorageKeyRejected {
-            reason: "not now".into(),
-            pending_kid: None,
-        });
         op.done().await.unwrap();
         assert!(
             op.printed.iter().any(|l| l.contains("Device verified")),
@@ -1333,11 +1309,6 @@ fn the_reconnect_after_a_reverify_proves_its_route_with_the_new_key() {
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Mac").await;
         peer.send(&certificate);
-        peer.next("storageKeyRotate").await;
-        peer.send(&AstationMessage::StorageKeyRejected {
-            reason: "not now".into(),
-            pending_kid: None,
-        });
         op.done().await.unwrap();
         let old_head = verifier.log.borrow().log.head();
         rt.shutdown().await;
@@ -1462,23 +1433,29 @@ fn a_reply_without_an_operation_is_dropped() {
     });
 }
 
+/// `atem cred unlock` on the runtime's link: the paired Astation, a
+/// custodian at the committed head, releases the key with its
+/// `atem-unlock-grant-v2`; no rotation or escrow follows on the link (the
+/// runtime's driver rotates to the custodians); the sessions stay attached.
 #[test]
 fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
     use crate::memory::fake_astation::sealed_device;
-    use crate::memory::storage_key::StorageRotation;
     local(async {
         let dir = Rc::new(short_dir());
         let profile = dir.path().join("profile");
         paired(&profile);
-        let (keys, mut server, _) = sealed_device(&profile, "0a1b2c3d");
+        let (keys, server, _) = sealed_device(&profile, "0a1b2c3d");
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
-        // Verified, with its device list pinned: Astation views the session
-        // through the Mac's r9 channel.
-        let log = pin_list(
+        // Verified, with its device list pinned (the paired Astation its
+        // custodian): Astation views the session through the Mac's r9
+        // channel.
+        let log = crate::runtime::test_r9::pin_list_by(
             &crate::paths::ProfilePaths::in_dir(&profile),
             crate::memory::fake_astation::ACCOUNT,
             crate::memory::fake_astation::DEVICE_ID,
             trust_gen(&profile),
+            &server.astation.sign_secret_bytes(),
+            |_| {},
         );
         let (url, mut peer) = Peer::listen().await;
         let rt = Runtime::start(dir, Some(&url), agent.clone()).await;
@@ -1498,27 +1475,14 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
 
         let mut op = Op::start(rt.client().await, OpKind::CredUnlock, OpOptions::default()).await;
         let request = peer.next("unlockRequest").await;
-        // Unlock custody's gate off: today's v1 request, no `unlock_id`.
-        assert!(request["data"].get("unlock_id").is_none(), "{request}");
-        let grant = server
-            .grant_unlock_confirming(&SignedWire {
-                statement: request["data"]["request"].as_str().unwrap().into(),
-                signature: request["data"]["signature"].as_str().unwrap().into(),
-            })
-            .unwrap();
+        // Unlock custody: every request names its unlock.
+        assert!(request["data"]["unlock_id"].is_string(), "{request}");
+        let grant = server.grant_unlock(&signed_request(&request)).unwrap();
         peer.send(&AstationMessage::UnlockGrant {
             grant: grant.grant,
             encapped_key: grant.encapped_key,
             ciphertext: grant.ciphertext,
         });
-        let rotate = peer.next("storageKeyRotate").await;
-        let rotation: StorageRotation = serde_json::from_value(rotate["data"].clone()).unwrap();
-        let ack = server.accept_rotation(&rotation).unwrap();
-        peer.send(&AstationMessage::StorageKeyAck { ack });
-        let confirm = peer.next("storageKeyConfirm").await;
-        server
-            .confirm(&serde_json::from_value(confirm["data"]["confirm"].clone()).unwrap())
-            .unwrap();
         op.done().await.unwrap();
         assert!(
             op.printed.iter().any(|l| l.contains("Unlocked")),
@@ -1527,7 +1491,13 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
         );
         let status = agent.status().unwrap();
         assert!(status.unlocked && status.escrowed);
-        assert_ne!(status.storage_kid.as_deref(), Some("0a1b2c3d"), "rotated");
+        assert_eq!(status.storage_kid.as_deref(), Some("0a1b2c3d"));
+        assert!(
+            !peer.seen.iter().any(|m| m["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("storageKey"))),
+            "no v1 rotation or escrow"
+        );
 
         // The viewer and the local frontend are still attached.
         frontend
@@ -1542,9 +1512,9 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
     });
 }
 
-/// Unlock custody's gate on (plan row 10): a verified device whose
-/// committed list makes the paired Astation a custodian (dev-mac), its cred
-/// agent locked; the runtime with its operations' custody gate on.
+/// Unlock custody (plan row 10): a verified device whose committed list
+/// makes the paired Astation a custodian (dev-mac), its cred agent locked;
+/// the runtime.
 struct Custody {
     rt: Runtime,
     peer: Peer,
@@ -1572,14 +1542,7 @@ impl Custody {
             |_| {},
         );
         let (url, peer) = Peer::listen().await;
-        let rt = Runtime::start_full(
-            dir,
-            Some(&url),
-            agent.clone(),
-            |_| {},
-            |env| env.with_custody(true),
-        )
-        .await;
+        let rt = Runtime::start_full(dir, Some(&url), agent.clone(), |_| {}, |env| env).await;
         Custody {
             rt,
             peer,
@@ -1609,12 +1572,12 @@ fn signed_request(request: &Value) -> SignedWire {
     }
 }
 
-/// Behind unlock custody's gate the runtime's `atem cred unlock` asks the
+/// Unlock custody: the runtime's `atem cred unlock` asks the
 /// paired Astation as a custodian (`unlockRequest` with `unlock_id`) and
 /// unlocks with its `atem-unlock-grant-v2`; no v1 rotation follows (the
 /// rotation to the custodians is the runtime's driver's).
 #[test]
-fn cred_unlock_behind_the_custody_gate_takes_a_custodians_v2_grant() {
+fn cred_unlock_takes_a_custodians_v2_grant() {
     local(async {
         let mut c = Custody::start().await;
         let custodian = c.custodian("0a1b2c3d", c.key);
@@ -1659,7 +1622,7 @@ fn cred_unlock_behind_the_custody_gate_takes_a_custodians_v2_grant() {
 /// The owner's "Deny and revoke" on the link ends the unlock and is
 /// recorded as today (plan ruling O16).
 #[test]
-fn cred_unlock_behind_the_custody_gate_ends_at_the_owners_denial() {
+fn cred_unlock_ends_at_the_owners_denial() {
     local(async {
         let mut c = Custody::start().await;
         let mut op = Op::start(
@@ -1692,7 +1655,7 @@ fn cred_unlock_behind_the_custody_gate_ends_at_the_owners_denial() {
 /// `storage_kid_not_current` (recorded, shown); the unlock asks again once
 /// for that kid with a new `unlock_id`, and that grant unlocks.
 #[test]
-fn cred_unlock_behind_the_custody_gate_retries_for_a_held_kid() {
+fn cred_unlock_retries_for_a_held_kid() {
     use crate::memory::storage_key::SealedDeviceKeys;
     local(async {
         let mut c = Custody::start().await;
@@ -1873,20 +1836,15 @@ fn first_pairing(leftover: Option<&str>) {
         // token-free design); the verification below establishes trust.
         // Verification on the same connection, now the runtime's link.
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
-        let certificate = verifier
-            .certificate(&mut peer, trust_gen(&rt.profile))
-            .await;
+        let generation = trust_gen(&rt.profile);
+        let certificate = verifier.certificate(&mut peer, generation).await;
         let (question, _, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Mac").await;
         peer.send(&certificate);
-        peer.next("storageKeyRotate").await;
-        peer.send(&AstationMessage::StorageKeyRejected {
-            reason: "not now".into(),
-            pending_kid: None,
-        });
         op.done().await.unwrap();
-        assert_eq!(op.custody_gen, None, "the custody gate off: no wait");
+        // Custody in every build: the CLI waits for the first rotation.
+        assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
         assert!(op.printed.iter().any(|l| l == "Paired with Astation."));
         assert!(
             !peer.seen.iter().any(|m| m["type"] == "pairing"),
@@ -1914,16 +1872,15 @@ fn first_pairing(leftover: Option<&str>) {
             "the pairing saved the granted session"
         );
         assert!(verified_as(&rt.keys(), "acct-new"));
-        // The pairing pinned a device list: the link's r8 hello is refused
-        // (no compatibility; r9 clients come through the channel).
-        let refused = peer.hello().await;
-        assert_eq!(refused["op"], "error", "{refused}");
-        assert_eq!(refused["revision"], 9);
+        // The pairing pinned a device list: custody runs (every build since
+        // the cutover), so the local link, which proved no route, reconnects
+        // once to prove it through Astation's proxy.
+        assert!(peer.drain(WAIT).await, "the local link reconnects");
         rt.shutdown().await;
     });
 }
 
-/// Unlock custody's gate (the custody plan's row 12): `atem pair` on a
+/// Unlock custody (the custody plan's row 12): `atem pair` on a
 /// profile whose earlier pairing left sealed keys (escrowed with that
 /// pairing's home, the agent locked) verifies fresh device keys, never the
 /// old ones; at the pin the old key files are retired (`.retired-<stamp>`)
@@ -1931,7 +1888,7 @@ fn first_pairing(leftover: Option<&str>) {
 /// `done` names the pairing's generation for the CLI's wait for the
 /// runtime's first custody rotation.
 #[test]
-fn atem_pair_behind_the_custody_gate_draws_fresh_keys_and_escrows_nothing() {
+fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
     local(async {
         use crate::memory::fake_astation::sealed_device;
         let dir = Rc::new(short_dir());
@@ -1949,14 +1906,7 @@ fn atem_pair_behind_the_custody_gate_draws_fresh_keys_and_escrows_nothing() {
         .unwrap();
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         assert!(!agent.status().unwrap().unlocked, "the old keys, locked");
-        let rt = Runtime::start_full(
-            dir,
-            None,
-            agent.clone(),
-            |_| {},
-            |env| env.with_custody(true),
-        )
-        .await;
+        let rt = Runtime::start_full(dir, None, agent.clone(), |_| {}, |env| env).await;
         let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
@@ -2015,11 +1965,87 @@ fn atem_pair_behind_the_custody_gate_draws_fresh_keys_and_escrows_nothing() {
     });
 }
 
+/// The cutover (the custody plan's row 13): a host paired before custody
+/// (verified pins and sealed keys, no custody state, no floor; `atem
+/// unpair` ran, as its `Custody:` line says) pairs again with `atem pair`:
+/// fresh device keys, the old files retired, the pairing's custody state
+/// started at the pin, so it is a host paired before custody no more, and
+/// custody is pending until the runtime's first rotation.
+#[test]
+fn a_host_paired_before_custody_pairs_again_with_fresh_keys() {
+    local(async {
+        use crate::memory::custody::paired_before_custody;
+        use crate::memory::fake_astation::sealed_device;
+        use crate::memory::trust::TrustStore;
+        let dir = Rc::new(short_dir());
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let (keys, _, old) = sealed_device(&profile, "0a1b2c3d");
+        // Paired before custody: no custody state; `atem unpair` removed
+        // the pairing and its device list.
+        TrustStore::update(&keys.trust, |trust| {
+            trust.clear_custody_for_test();
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_file(
+            crate::paths::ProfilePaths::in_dir(&profile)
+                .pairing
+                .membership,
+        )
+        .unwrap();
+        assert!(paired_before_custody(&keys));
+        let (url, mut peer) = Peer::listen().await;
+        std::fs::write(
+            profile.join("config.toml"),
+            format!(
+                "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
+            ),
+        )
+        .unwrap();
+        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        let before = agent.custody_status().unwrap();
+        assert!(before.before_custody, "{before:?}");
+        let rt = Runtime::start_full(dir, None, agent.clone(), |_| {}, |env| env).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        grant_a_local_pairing(&mut peer, &mut op).await;
+        let verifier = Verifier::keys(&mut peer, "acct-new").await;
+        let generation = trust_gen(&rt.profile);
+        let reveal = peer.next("verifyReveal").await;
+        assert_ne!(
+            reveal["data"]["device_sign_pub"],
+            STANDARD.encode(old.device_sign_pub()),
+            "fresh keys"
+        );
+        let certificate = verifier.certificate_with(&reveal, generation);
+        let (question, _, _) = op.ask().await;
+        op.answer(question, AnswerValue::Yes).await;
+        peer.send(&certificate);
+        op.done().await.unwrap();
+        assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
+        assert!(!named(&keys.dir, "device_keys.sealed.retired-").is_empty());
+        assert!(!paired_before_custody(&keys), "custody's state started");
+        assert!(
+            TrustStore::load_from(&keys.trust)
+                .unwrap()
+                .custody()
+                .is_some()
+        );
+        let after = agent.custody_status().unwrap();
+        assert!(!after.before_custody && after.pending, "{after:?}");
+        assert_eq!(
+            STANDARD.encode(agent.public_keys().unwrap().1),
+            reveal["data"]["device_sign_pub"].as_str().unwrap()
+        );
+        rt.shutdown().await;
+    });
+}
+
 /// A profile whose earlier pairing with `ASTATION` left its keys: sealed,
 /// pinned by `ASTATION` in cred/state.json (`atem unpair` keeps it), a plain
 /// file of them too, and the agent unlocked with them (it sealed the plain
-/// file at its start); no pairing record. Unlock custody's gate on, the
-/// local Astation the peer. The old keys.
+/// file at its start); no pairing record and no device list. The local
+/// Astation the peer. The old keys.
 async fn custody_re_pair_profile() -> (
     Runtime,
     Peer,
@@ -2032,6 +2058,13 @@ async fn custody_re_pair_profile() -> (
     let profile = dir.path().join("profile");
     std::fs::create_dir_all(&profile).unwrap();
     let (keys, server, old) = sealed_device(&profile, "0a1b2c3d");
+    // `atem unpair` removed the device list.
+    std::fs::remove_file(
+        crate::paths::ProfilePaths::in_dir(&profile)
+            .pairing
+            .membership,
+    )
+    .unwrap();
     let (url, peer) = Peer::listen().await;
     std::fs::write(
         profile.join("config.toml"),
@@ -2051,14 +2084,7 @@ async fn custody_re_pair_profile() -> (
         .unwrap();
     old.save_to(&keys.device_keys).unwrap();
     assert_eq!(agent.public_keys().unwrap().1, old.device_sign_pub());
-    let rt = Runtime::start_full(
-        dir,
-        None,
-        agent.clone(),
-        |_| {},
-        |env| env.with_custody(true),
-    )
-    .await;
+    let rt = Runtime::start_full(dir, None, agent.clone(), |_| {}, |env| env).await;
     (rt, peer, agent, keys, old)
 }
 
@@ -2071,7 +2097,7 @@ fn named(dir: &Path, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// The review's C1, behind the custody gate: an `atem pair` with the same
+/// The review's C1: an `atem pair` with the same
 /// Astation that the user cancels at the codes leaves cred/state.json's old
 /// verification (as `atem unpair` does), so the `atem pair verify` that
 /// follows is a rerun; it still draws fresh keys (no legacy rerun note or
@@ -2080,7 +2106,7 @@ fn named(dir: &Path, prefix: &str) -> Vec<String> {
 /// their pin and the agent's unlocked old keys stay until then. Under
 /// encryption `on` `K` is asked for again with the new device key.
 #[test]
-fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys_under_the_custody_gate() {
+fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
     local(async {
         let (rt, mut peer, agent, keys, old) = custody_re_pair_profile().await;
         let old_sealed = std::fs::read(&keys.device_keys_sealed).unwrap();
@@ -2163,7 +2189,7 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys_under_the_custody_gate(
 /// leftovers): fresh keys, the old files retired at the pin, no escrow,
 /// `done` naming the pinned generation.
 #[test]
-fn pair_verify_behind_the_custody_gate_draws_fresh_keys() {
+fn pair_verify_draws_fresh_keys() {
     local(async {
         use crate::memory::fake_astation::sealed_device;
         let dir = Rc::new(short_dir());
@@ -2174,14 +2200,7 @@ fn pair_verify_behind_the_custody_gate_draws_fresh_keys() {
         let old_sealed = std::fs::read(&keys.device_keys_sealed).unwrap();
         let (url, mut peer) = Peer::listen().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
-        let rt = Runtime::start_full(
-            dir,
-            Some(&url),
-            agent.clone(),
-            |_| {},
-            |env| env.with_custody(true),
-        )
-        .await;
+        let rt = Runtime::start_full(dir, Some(&url), agent.clone(), |_| {}, |env| env).await;
         let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let generation = trust_gen(&rt.profile);
@@ -2209,7 +2228,7 @@ fn pair_verify_behind_the_custody_gate_draws_fresh_keys() {
     });
 }
 
-/// The review's I1 at the pin, behind the custody gate: a crash right after
+/// The review's I1 at the pin: a crash right after
 /// the new generation's list is pinned, before the keys are swapped,
 /// leaves no pin of the old keys (they went, with the agent's hold on
 /// them, before the pin): the list is pinned, `custody_begin` would find
@@ -2256,12 +2275,12 @@ fn a_crash_after_the_pin_leaves_no_old_key_pinned() {
     });
 }
 
-/// The re-review's M9: behind the custody gate, a verification whose
+/// The re-review's M9: a verification whose
 /// `verifyCommit` Astation doesn't answer is a failure (nothing pinned, no
 /// wait for a custody rotation), as a rerun's is: never "this device stays
 /// verified with its existing keys".
 #[test]
-fn an_unanswered_verification_behind_the_custody_gate_fails() {
+fn an_unanswered_verification_fails() {
     local(async {
         let dir = Rc::new(short_dir());
         let profile = dir.path().join("profile");
@@ -2273,10 +2292,7 @@ fn an_unanswered_verification_behind_the_custody_gate_fails() {
             Some(&url),
             Arc::new(test_agent(&keys)),
             |_| {},
-            |env| {
-                env.with_custody(true)
-                    .with_first_reply_wait(Duration::from_millis(300))
-            },
+            |env| env.with_first_reply_wait(Duration::from_millis(300)),
         )
         .await;
         let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
@@ -3415,6 +3431,57 @@ fn the_plaintext_transport_policy_is_refused_with_no_effect() {
     });
 }
 
+/// v1's storage-key escrow messages are gone since unlock custody's cutover
+/// (the custody plan's row 13; no compatibility, the owner's decision of
+/// 2026-12-19): each is an unknown message the reader drops, unanswered;
+/// nothing in cred/ changes, and the link stays.
+#[test]
+fn the_storage_key_messages_have_no_effect() {
+    local(async {
+        let profile = crate::config::AtemConfig::config_dir();
+        paired(&profile);
+        let (keys, _, _) = crate::memory::fake_astation::sealed_device(&profile, "0a1b2c3d");
+        let files = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_file())
+                .map(|p| {
+                    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, std::fs::read(&p).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let (mut app, mut peer) = linked_app(&profile, local_via()).await;
+        let before = files(&keys.dir);
+        let signed = json!({"statement": "AA==", "signature": "AA=="});
+        let messages = [
+            json!({"type": "storageKeyRotate", "data": {"rotate": signed, "encapped_key": "AA==", "ciphertext": "AA=="}}),
+            json!({"type": "storageKeyAck", "data": {"ack": signed}}),
+            json!({"type": "storageKeyRejected", "data": {"reason": "no", "pending_kid": "0a1b2c3d"}}),
+            json!({"type": "storageKeyConfirm", "data": {"confirm": signed}}),
+            json!({"type": "storageKeyAbandon", "data": {"abandon": signed}}),
+        ];
+        for message in &messages {
+            peer.to_atem.send(message.to_string()).unwrap();
+        }
+        for _ in 0..10 {
+            app.process_astation_messages().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        peer.drain(Duration::from_millis(200)).await;
+        assert!(
+            !peer.seen.iter().any(|m| m["type"] == "session"),
+            "unanswered: {:#?}",
+            peer.seen
+        );
+        assert_eq!(files(&keys.dir), before, "nothing in cred/ changed");
+        assert!(app.astation_connected);
+    });
+}
+
 /// The connect loop skips the local `astation_ws` while the host policy
 /// says relay only, also in a new App (a restarted runtime); with the relay
 /// unreachable it fails without trying local and retries in 30 s (no spin).
@@ -3810,11 +3877,6 @@ fn a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry() {
             op.answer(question, AnswerValue::Yes).await;
             op.printed("Waiting for your Mac").await;
             peer.send(&certificate);
-            peer.next("storageKeyRotate").await;
-            peer.send(&AstationMessage::StorageKeyRejected {
-                reason: "not now".into(),
-                pending_kid: None,
-            });
             op.done().await.unwrap();
             assert!(verified_as(&rt.keys(), "acct-op"), "{key_entry}");
             let pairing = crate::paths::ProfilePaths::in_dir(&rt.profile).pairing;
@@ -4405,11 +4467,6 @@ async fn verified_without_a_list(dir: &Rc<tempfile::TempDir>) -> (Arc<dyn CredAg
     op.answer(question, AnswerValue::Yes).await;
     op.printed("Waiting for your Mac").await;
     peer.send(&certificate);
-    peer.next("storageKeyRotate").await;
-    peer.send(&AstationMessage::StorageKeyRejected {
-        reason: "not now".into(),
-        pending_kid: None,
-    });
     op.done().await.unwrap();
     rt.shutdown().await;
     let _ = std::fs::remove_file(dir.path().join("rt.sock"));
@@ -4429,29 +4486,15 @@ fn verify_start_of(profile: &Path) -> crate::status::VerifyStart {
     crate::status::verify_start(&crate::profile::Sources::in_dir(profile)).unwrap()
 }
 
-/// Starts `atem pair verify` on a rerun up to its question, before
-/// anything moves: the note (why, and what starting does) printed first,
-/// then `Continue? [y/N]`, asked as text from the CLI's terminal.
-async fn rerun_until_continue(rt: &Runtime) -> (Op, u64) {
-    let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
-    let (question, kind, text) = op.ask().await;
-    assert_eq!(kind, AskKind::Text);
-    assert_eq!(text, crate::pair_verify::RERUN_QUESTION);
-    assert_eq!(
-        op.printed,
-        crate::pair_verify::RERUN_NOTE.map(String::from).to_vec(),
-        "the note, before the question"
-    );
-    (op, question)
-}
-
 /// Owner decision 2026-11-08 (#128): a host verified before device lists
-/// were pinned has none, and `atem pair verify` runs the ceremony again
-/// (its note says why and what starting does; nothing moves until `y`) in
+/// were pinned has none, and `atem pair verify` runs the ceremony again in
 /// the next host trust generation, pinning the list the certificate
-/// carries. The same Astation's pin is updated (a new safety code) over
-/// the same device keys, the pairing and its session stay, and the Mac is
-/// admitted through an r9 channel on the same link once the list is pinned.
+/// carries. Like every verification since unlock custody's cutover (the
+/// custody plan's rows 12 and 13) it draws fresh device keys, with no note
+/// or question first. The same Astation's pin is updated (a new safety
+/// code) over the fresh keys, the pairing and its session stay, and the
+/// Mac is admitted through an r9 channel on the same link once the list is
+/// pinned.
 #[test]
 fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
     local(async {
@@ -4466,7 +4509,6 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
             verify_start_of(&profile),
             crate::status::VerifyStart::Verify {
                 astation_id: ASTATION.into(),
-                rerun: true,
             }
         );
         let (url, mut peer) = Peer::listen().await;
@@ -4474,12 +4516,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         let mut frontend = rt.client().await;
         let agent_session = rt.attached_session(&mut frontend).await;
 
-        let (mut op, question) = rerun_until_continue(&rt).await;
-        // Nothing moved before the answer.
-        peer.drain(Duration::from_millis(200)).await;
-        assert!(!peer.seen.iter().any(|m| m["type"] == "verifyCommit"));
-        assert_eq!(trust_gen(&profile), start);
-        op.answer(question, AnswerValue::Text("y".into())).await;
+        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
         let verifier = verifier.again(&mut peer).await;
         assert_eq!(verifier.advertised, start + 1, "the next trust generation");
         assert_eq!(trust_gen(&profile), start + 1, "durable first");
@@ -4488,18 +4525,10 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Mac").await;
         peer.send(&certificate);
-        // The first escrow Astation refused is offered again, as after
-        // any verification of a device whose storage key it doesn't hold.
-        peer.next("storageKeyRotate").await;
-        peer.send(&AstationMessage::StorageKeyRejected {
-            reason: "not now".into(),
-            pending_kid: None,
-        });
         op.done().await.unwrap();
         assert!(
-            line_with(&op.printed, crate::pair_verify::RERUN_NOTE[0])
-                < line_with(&op.printed, "Verifying this device"),
-            "the note first: {:?}",
+            !op.printed.iter().any(|l| l.contains("before device lists")),
+            "no note: {:?}",
             op.printed
         );
 
@@ -4512,15 +4541,14 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         let head = verifier.log.borrow().log.head().seq;
         assert_eq!(text, format!("pinned at seq {head}"));
         // The same Astation's pin, updated: a new safety code (the one
-        // shown) over the same device keys.
+        // shown) over fresh device keys.
         let after = pin_of(&keys);
         assert_ne!(after.safety_code, before.safety_code, "a new safety code");
         line_with(&op.printed, &format!("Safety code:  {}", after.safety_code));
-        assert_eq!(
-            device_keys_of(&after),
-            device_keys_of(&before),
-            "the same keys"
-        );
+        let (old, new) = (device_keys_of(&before), device_keys_of(&after));
+        for (old, new) in old.iter().zip(&new) {
+            assert_ne!(old, new, "fresh keys");
+        }
         assert_eq!(after.data_account, "acct-op");
         assert!(!pending(&keys), "no pending pin");
         // The pairing and its session stay, in the next generation.
@@ -4555,436 +4583,6 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         let mut viewer = Viewer::open(&mut peer, &log, ATEM_ID, "mac-1").await;
         assert_eq!(viewer.attached.welcome().host_trust_gen, start + 1);
         viewer.list_until(&mut peer, &agent_session.id).await;
-        rt.shutdown().await;
-    });
-}
-
-/// The rerun's confirmation comes before anything moves: anything but `y`
-/// cancels it, and no terminal to ask on (or no answer) refuses it, as the
-/// ceremony does. Either way nothing changed: no rebind, no `verifyCommit`,
-/// the verification as it was, and no list.
-#[test]
-fn a_rerun_is_confirmed_before_anything_moves() {
-    // Every other answer: `rerun_reads_only_y_as_yes`.
-    let answers = [
-        (AnswerValue::Text("n".into()), None),
-        (
-            AnswerValue::NoTerminal("couldn't open /dev/tty".into()),
-            Some("needs a terminal to confirm"),
-        ),
-        (
-            AnswerValue::Unanswered("the terminal closed before you answered".into()),
-            Some("no answer"),
-        ),
-    ];
-    for (answer, refused) in answers {
-        local(async {
-            let dir = Rc::new(short_dir());
-            let (agent, _) = verified_without_a_list(&dir).await;
-            let profile = dir.path().join("profile");
-            let keys = CredPaths::in_dir(&profile);
-            let before = serde_json::to_value(pin_of(&keys)).unwrap();
-            let start = trust_gen(&profile);
-            let (url, mut peer) = Peer::listen().await;
-            let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-            let (mut op, question) = rerun_until_continue(&rt).await;
-            op.answer(question, answer.clone()).await;
-            let result = op.done().await;
-            match refused {
-                None => {
-                    result.unwrap_or_else(|e| panic!("{answer:?}: {e}"));
-                    line_with(&op.printed, crate::pair_verify::RERUN_CANCELLED);
-                }
-                Some(text) => {
-                    let error = result.unwrap_err();
-                    assert!(error.contains(text), "{answer:?}: {error}");
-                    assert!(error.contains("Nothing changed"), "{answer:?}: {error}");
-                }
-            }
-            // The link is still served (its r8 hello refused, no list): what
-            // the rerun sent came before that answer.
-            let refused = peer.hello().await;
-            assert_eq!(
-                refused["detail"],
-                crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
-                "{answer:?}: {refused}"
-            );
-            assert!(
-                !peer.seen.iter().any(|m| m["type"] == "verifyCommit"),
-                "{answer:?}"
-            );
-            assert_eq!(trust_gen(&profile), start, "{answer:?}: no rebind");
-            assert_eq!(serde_json::to_value(pin_of(&keys)).unwrap(), before);
-            let pairing = crate::paths::ProfilePaths::in_dir(&profile).pairing;
-            assert!(!crate::session_protocol::membership::has_device_list_files(
-                &pairing
-            ));
-            rt.shutdown().await;
-        });
-    }
-}
-
-/// `Continue? [y/N]`: only `y` (or `yes`, any case, spaces around) goes
-/// on; anything else (an empty line, a typo) cancels; no terminal, no
-/// answer or a CLI gone refuses, saying nothing changed.
-#[test]
-fn rerun_reads_only_y_as_yes() {
-    use crate::runtime::ops::rerun_confirmed;
-    let text = |t: &str| Some(AnswerValue::Text(t.into()));
-    for yes in ["y", "Y", "yes", " YES "] {
-        assert!(rerun_confirmed(text(yes)).unwrap(), "{yes:?}");
-    }
-    assert!(rerun_confirmed(Some(AnswerValue::Yes)).unwrap());
-    for no in ["", "n", "no", "yy", "sure"] {
-        assert!(!rerun_confirmed(text(no)).unwrap(), "{no:?}");
-    }
-    assert!(!rerun_confirmed(Some(AnswerValue::No)).unwrap());
-    for refused in [
-        Some(AnswerValue::NoTerminal("x".into())),
-        Some(AnswerValue::Unanswered("x".into())),
-        None,
-    ] {
-        let error = rerun_confirmed(refused.clone()).unwrap_err().to_string();
-        assert!(error.ends_with("Nothing changed."), "{refused:?}: {error}");
-    }
-}
-
-/// A rerun that is cancelled (the codes refused) or fails after its pin (a
-/// certificate for another attempt: the pin is taken back) keeps the old
-/// verification and pins nothing: `atem pair
-/// verify` can run again, and its last line says the device stays
-/// verified.
-#[test]
-fn a_cancelled_or_failed_rerun_keeps_the_old_verification_and_no_list() {
-    for refuse in [true, false] {
-        local(async {
-            let dir = Rc::new(short_dir());
-            let (agent, verifier) = verified_without_a_list(&dir).await;
-            let profile = dir.path().join("profile");
-            let keys = CredPaths::in_dir(&profile);
-            let before = pin_of(&keys);
-            let start = trust_gen(&profile);
-            let session = record(&profile).session.unwrap().session_id;
-            let (url, mut peer) = Peer::listen().await;
-            let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-            let (mut op, question) = rerun_until_continue(&rt).await;
-            op.answer(question, AnswerValue::Text("y".into())).await;
-            let verifier = verifier.again(&mut peer).await;
-            let certificate = verifier.certificate(&mut peer, start + 1).await;
-            let (question, _, _) = op.ask().await;
-            let reason = if refuse {
-                op.answer(question, AnswerValue::No).await;
-                "codes didn't match on atem"
-            } else {
-                op.answer(question, AnswerValue::Yes).await;
-                op.printed("Waiting for your Mac").await;
-                peer.send(&another_attempts(&verifier, &peer, certificate));
-                "different verification attempt"
-            };
-            let abort = peer.next("verifyAbort").await;
-            assert!(
-                abort["data"]["reason"].as_str().unwrap().contains(reason),
-                "refuse {refuse}: {abort}"
-            );
-            let error = op.done().await.unwrap_err();
-            assert_eq!(
-                error,
-                crate::pair_verify::VERIFIED_NO_LIST,
-                "refuse {refuse}"
-            );
-            // The old verification, no list, no pending pin.
-            let after = pin_of(&keys);
-            assert_eq!(after.safety_code, before.safety_code, "refuse {refuse}");
-            assert_eq!(device_keys_of(&after), device_keys_of(&before));
-            assert!(!pending(&keys), "refuse {refuse}");
-            let pairing = crate::paths::ProfilePaths::in_dir(&profile).pairing;
-            assert!(
-                !crate::session_protocol::membership::has_device_list_files(&pairing),
-                "refuse {refuse}: nothing pinned"
-            );
-            // The pairing and its session stay (the rebind is kept, as
-            // after any aborted ceremony); the rerun can run again.
-            assert_eq!(record(&profile).session.unwrap().session_id, session);
-            assert_eq!(trust_gen(&profile), start + 1);
-            assert!(matches!(
-                verify_start_of(&profile),
-                crate::status::VerifyStart::Verify { rerun: true, .. }
-            ));
-            // The link is still served: its r8 hello refused, no list.
-            let refused = peer.hello().await;
-            assert_eq!(
-                refused["detail"],
-                crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
-                "refuse {refuse}: {refused}"
-            );
-            rt.shutdown().await;
-        });
-    }
-}
-
-/// `certificate` re-signed by Astation for another attempt (its transcript
-/// zero): it names this ceremony's keys and its list this host's key, so
-/// it is refused only after the pin, which is taken back.
-fn another_attempts(
-    verifier: &Verifier,
-    peer: &Peer,
-    certificate: AstationMessage,
-) -> AstationMessage {
-    let reveal = peer
-        .seen
-        .iter()
-        .rev()
-        .find(|m| m["type"] == "verifyReveal")
-        .unwrap()
-        .clone();
-    let AstationMessage::DeviceVerified {
-        account_state,
-        grants,
-        membership,
-        ..
-    } = certificate
-    else {
-        unreachable!()
-    };
-    let key = |name: &str| -> [u8; 32] {
-        STANDARD
-            .decode(reveal["data"][name].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap()
-    };
-    let other = DeviceVerified {
-        account: verifier.account.clone(),
-        sign_gen: 1,
-        device_id: verifier.device_id.clone(),
-        device_pub: key("device_pub"),
-        device_sign_pub: key("device_sign_pub"),
-        unlock_auth_pub: key("unlock_auth_pub"),
-        transcript: [0; 32],
-        epoch: 1,
-    };
-    AstationMessage::DeviceVerified {
-        device_verified: verifier.fake.sign(&other.encode()),
-        account_state,
-        grants,
-        membership,
-    }
-}
-
-/// Astation never answering a rerun's `verifyCommit` is a failure (the
-/// rerun is only for the list, which an Astation that doesn't verify can't
-/// give): `verifyAbort`, the reason, the last line `VERIFIED_NO_LIST`, a
-/// nonzero exit, nothing pinned, the old verification kept. Never "This
-/// Astation doesn't support device verification yet".
-#[test]
-fn a_rerun_astation_never_answers_fails_and_pins_nothing() {
-    local(async {
-        let dir = Rc::new(short_dir());
-        let (agent, _) = verified_without_a_list(&dir).await;
-        let profile = dir.path().join("profile");
-        let keys = CredPaths::in_dir(&profile);
-        let before = pin_of(&keys);
-        let (url, mut peer) = Peer::listen().await;
-        let rt =
-            Runtime::start_waiting(dir.clone(), Some(&url), agent, Duration::from_secs(1)).await;
-        let (mut op, question) = rerun_until_continue(&rt).await;
-        op.answer(question, AnswerValue::Text("y".into())).await;
-        peer.next("verifyCommit").await;
-        // Never answered.
-        let abort = peer.next("verifyAbort").await;
-        assert!(
-            abort["data"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("no answer from Astation"),
-            "{abort}"
-        );
-        let error = op.done().await.unwrap_err();
-        assert_eq!(error, crate::pair_verify::VERIFIED_NO_LIST);
-        line_with(
-            &op.printed,
-            "Astation didn't answer the verification within 1 s",
-        );
-        assert!(
-            !op.printed
-                .iter()
-                .any(|l| l.contains("doesn't support device verification")),
-            "{:?}",
-            op.printed
-        );
-        let pairing = crate::paths::ProfilePaths::in_dir(&profile).pairing;
-        assert!(!crate::session_protocol::membership::has_device_list_files(
-            &pairing
-        ));
-        assert_eq!(pin_of(&keys).safety_code, before.safety_code);
-        assert!(!pending(&keys));
-        rt.shutdown().await;
-    });
-}
-
-/// A failed rerun that leaves device-list files behind (a pin that couldn't
-/// be taken back) leaves the host's list unconfirmed: the last line says to
-/// pair it again, never to run `atem pair verify` again (which would now
-/// answer `Already verified`).
-#[test]
-fn a_failed_rerun_whose_pin_stays_says_to_re_pair() {
-    local(async {
-        let dir = Rc::new(short_dir());
-        let (agent, verifier) = verified_without_a_list(&dir).await;
-        let profile = dir.path().join("profile");
-        let start = trust_gen(&profile);
-        let (url, mut peer) = Peer::listen().await;
-        let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-        let (mut op, question) = rerun_until_continue(&rt).await;
-        op.answer(question, AnswerValue::Text("y".into())).await;
-        let verifier = verifier.again(&mut peer).await;
-        let _certificate = verifier.certificate(&mut peer, start + 1).await;
-        let (question, _, _) = op.ask().await;
-        // What a pin that couldn't be taken back leaves.
-        let pairing = crate::paths::ProfilePaths::in_dir(&profile).pairing;
-        crate::paths::write_test_file(&pairing.host_channel_key, b"{}");
-        op.answer(question, AnswerValue::No).await;
-        peer.next("verifyAbort").await;
-        let error = op.done().await.unwrap_err();
-        assert_eq!(error, crate::pair_verify::PIN_LEFT);
-        assert!(error.contains("`atem unpair`, then `atem pair`"), "{error}");
-        rt.shutdown().await;
-    });
-}
-
-/// A verified device verifies with its sealed keys, which only an
-/// unlocked cred agent reveals. Locked (Astation holds the storage key, so
-/// no plain key file is left, and the agent restarted), the rerun is
-/// refused before anything moves: no question, no link asked, no rebind,
-/// no `verifyCommit`, saying to run `atem cred unlock` first.
-#[test]
-fn a_rerun_with_locked_keys_is_refused_before_anything_moves() {
-    local(async {
-        let dir = Rc::new(short_dir());
-        let (_, _) = verified_without_a_list(&dir).await;
-        let profile = dir.path().join("profile");
-        let keys = CredPaths::in_dir(&profile);
-        std::fs::remove_file(&keys.device_keys).unwrap();
-        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
-        assert!(
-            !agent.status().unwrap().unlocked,
-            "a restarted agent is locked"
-        );
-        let before = serde_json::to_value(pin_of(&keys)).unwrap();
-        let start = trust_gen(&profile);
-        let (url, mut peer) = Peer::listen().await;
-        let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
-        let error = op.done().await.unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "{}, then `atem pair verify`",
-                crate::memory::cred_agent::LOCKED
-            )
-        );
-        line_with(&op.printed, crate::pair_verify::RERUN_NOTE[0]);
-        assert!(
-            !op.printed
-                .iter()
-                .any(|l| l.contains("Verifying this device")),
-            "{:?}",
-            op.printed
-        );
-        peer.drain(Duration::from_millis(300)).await;
-        assert!(
-            !peer.seen.iter().any(|m| m["type"] == "verifyCommit"),
-            "{:#?}",
-            peer.seen
-        );
-        assert_eq!(trust_gen(&profile), start, "no rebind");
-        assert_eq!(serde_json::to_value(pin_of(&keys)).unwrap(), before);
-        let pairing = crate::paths::ProfilePaths::in_dir(&profile).pairing;
-        assert!(!crate::session_protocol::membership::has_device_list_files(
-            &pairing
-        ));
-        rt.shutdown().await;
-    });
-}
-
-/// The keys check runs for a first verification too: a device verified
-/// with another Astation only, its sealed keys locked, is refused before
-/// anything moves (no note, no question, no rebind, no `verifyCommit`).
-#[test]
-fn a_first_verification_with_locked_keys_is_refused_before_anything_moves() {
-    local(async {
-        let dir = Rc::new(short_dir());
-        let (_, _) = verified_without_a_list(&dir).await;
-        let profile = dir.path().join("profile");
-        let keys = CredPaths::in_dir(&profile);
-        // The verification (and the home) are another Astation's.
-        let mut trust: Value =
-            serde_json::from_str(&std::fs::read_to_string(&keys.trust).unwrap()).unwrap();
-        let entry = trust["astations"]
-            .as_object_mut()
-            .unwrap()
-            .remove(ASTATION)
-            .unwrap();
-        trust["astations"]["astation-9"] = entry;
-        trust["home_astation"] = json!("astation-9");
-        std::fs::write(&keys.trust, trust.to_string()).unwrap();
-        std::fs::remove_file(&keys.device_keys).unwrap();
-        assert_eq!(
-            verify_start_of(&profile),
-            crate::status::VerifyStart::Verify {
-                astation_id: ASTATION.into(),
-                rerun: false,
-            }
-        );
-        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
-        let start = trust_gen(&profile);
-        let (url, mut peer) = Peer::listen().await;
-        let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-        let mut op = Op::start(rt.client().await, OpKind::PairVerify, OpOptions::default()).await;
-        let error = op.done().await.unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "{}, then `atem pair verify`",
-                crate::memory::cred_agent::LOCKED
-            )
-        );
-        assert!(op.printed.is_empty(), "{:?}", op.printed);
-        peer.drain(Duration::from_millis(300)).await;
-        assert!(!peer.seen.iter().any(|m| m["type"] == "verifyCommit"));
-        assert_eq!(trust_gen(&profile), start, "no rebind");
-        rt.shutdown().await;
-    });
-}
-
-/// "A rerun never makes fresh keys" holds after the question too: key
-/// files gone while the user answers are found by the check run again after
-/// the answer, so the rerun is refused with the reset steps before the
-/// rebind (and `verify_device` would refuse fresh keys for a rerun anyway,
-/// `ceremony_keys`).
-#[test]
-fn a_rerun_whose_keys_go_during_the_question_is_refused_before_the_rebind() {
-    local(async {
-        let dir = Rc::new(short_dir());
-        let (agent, _) = verified_without_a_list(&dir).await;
-        let profile = dir.path().join("profile");
-        let keys = CredPaths::in_dir(&profile);
-        let before = serde_json::to_value(pin_of(&keys)).unwrap();
-        let start = trust_gen(&profile);
-        let (url, mut peer) = Peer::listen().await;
-        let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-        let (mut op, question) = rerun_until_continue(&rt).await;
-        for file in [&keys.device_keys, &keys.device_keys_sealed] {
-            std::fs::remove_file(file).unwrap();
-        }
-        op.answer(question, AnswerValue::Text("y".into())).await;
-        let error = op.done().await.unwrap_err();
-        assert!(error.contains("key files are broken"), "{error}");
-        assert!(error.ends_with(crate::memory::cred_agent::RESET), "{error}");
-        peer.drain(Duration::from_millis(300)).await;
-        assert!(!peer.seen.iter().any(|m| m["type"] == "verifyCommit"));
-        assert_eq!(trust_gen(&profile), start, "no rebind");
-        assert_eq!(serde_json::to_value(pin_of(&keys)).unwrap(), before);
         rt.shutdown().await;
     });
 }

@@ -135,24 +135,20 @@ pub(crate) fn session_family(text: &str) -> Option<&'static str> {
 }
 
 /// A relay message for Atem (`{"type":"relay",…}`, atem-session-v1.md
-/// §R9.9: the relay's `push_ack`), from its `type`.
+/// §R9.9: the relay's `push_ack`), from its `type`, as the runtime's link
+/// reads it (`with_runtime_host_features`).
 #[cfg(test)]
 fn is_relay_message(text: &str) -> bool {
     let features = crate::runtime::test_hooks::host_features();
-    is_relay_message_with(
-        text,
-        features.controls || features.custody,
-        features.mailboxes(),
-        features.custody,
-    )
+    is_relay_message_with(text, true, features.mailboxes())
 }
 
 /// Classify relay messages using this link's Station setting
-/// (`station_messages`: the runtime's `HostFeatures::controls`, or unlock
-/// custody's plumbing, which runs a Station link too), whether a mailbox of
-/// the runtime's own runs (`mailboxes`: `HostFeatures::mailboxes`), and
-/// whether custody's does (`custody`: `HostFeatures::custody`, #234).
-fn is_relay_message_with(text: &str, station_messages: bool, mailboxes: bool, custody: bool) -> bool {
+/// (`station_messages`: the runtime's link, whose Station link runs for
+/// unlock custody in every build since the cutover, #234, and for the
+/// control feeds), and whether a mailbox of the runtime's own runs
+/// (`mailboxes`: `HostFeatures::mailboxes`).
+fn is_relay_message_with(text: &str, station_messages: bool, mailboxes: bool) -> bool {
     #[derive(Deserialize)]
     struct Peek {
         #[serde(rename = "type")]
@@ -161,21 +157,19 @@ fn is_relay_message_with(text: &str, station_messages: bool, mailboxes: bool, cu
     match serde_json::from_str::<Peek>(text) {
         Ok(peek) => peek.kind.is_some_and(|kind| kind == "relay"),
         // One the peek can't read (a duplicate key, a message cut short) is
-        // a relay message only with the control feeds on, and only when its
-        // top-level names say it is a Station's to this host (with a mailbox
-        // of the host's own running, a mailbox message to it too): it goes
-        // to the Station link, whose strict reader answers it as a Station
-        // fault (host-work-v1 §11.4, §11.5; Task 33 review m2). Otherwise,
-        // and with the feeds off (as on main: ruling T33c, N1), it is
-        // dropped unread.
+        // a relay message only on the runtime's link, and only when its
+        // top-level names say it is a Station's to this host (a custody
+        // answer among them; with a mailbox of the host's own running, a
+        // mailbox message to it too): it goes to the Station link, whose
+        // strict reader answers it as a Station fault (host-work-v1 §11.4,
+        // §11.5; Task 33 review m2). Otherwise it is dropped unread.
         Err(_) => {
             station_messages
                 && crate::session_protocol::r9::peek::relay_op(text, |op| {
                     crate::session_protocol::r9::is_station_message(op)
+                        || crate::session_protocol::r9::is_custody_message_to_host(op)
                         || (mailboxes
                             && crate::session_protocol::r9::is_mailbox_message_to_host(op))
-                        || (custody
-                            && crate::session_protocol::r9::is_custody_message_to_host(op))
                 })
         }
     }
@@ -278,7 +272,8 @@ pub enum AstationMessage {
 
     /// An op removed in atem-session r6 (`REMOVED_OPS`) or the plaintext
     /// relay-only messages (`REMOVED_POLICY_OPS`): answered with an `error`
-    /// `unsupported_version` (its `detail`, `removed_op_detail`) and no effect.
+    /// `unsupported_version` (its `detail`, `removed_op_detail`) and no
+    /// effect.
     #[serde(skip)]
     RemovedOp { detail: String },
 
@@ -582,24 +577,22 @@ pub enum AstationMessage {
     /// its Ed25519 signature by this device's unlock-auth key. Unlock
     /// custody (#234; Astation's answer on #234 7777373284, item 1):
     /// `unlock_id` (a UUID v4) names the unlock, so Astation shows one
-    /// prompt for it and answers with `atem-unlock-grant-v2` as a custodian;
-    /// without it, today's v1 unlock (until the cutover retires it).
+    /// prompt for it and answers with `atem-unlock-grant-v2` as a custodian.
     #[serde(rename = "unlockRequest")]
     UnlockRequest {
         request: String,
         signature: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unlock_id: Option<String>,
+        unlock_id: String,
     },
 
     /// Astation → Atem: after Touch ID, the storage key sealed to the
-    /// request's `e_pub`, with a signed `atem-unlock-grant-v1`, or, to a
-    /// request with `unlock_id`, `atem-unlock-grant-v2` (the same shape).
+    /// request's `e_pub`, with a custodian's signed `atem-unlock-grant-v2`
+    /// (a v1 grant is read as no grant at all: `custody_unlock`).
     #[serde(rename = "unlockGrant")]
     UnlockGrant { grant: crate::memory::statements::SignedWire, encapped_key: String, ciphertext: String },
 
     /// Astation → Atem: the unlock was denied. `revoked` is set when the
-    /// user chose Deny and revoke (older Astations only say so in `reason`).
+    /// user chose Deny and revoke.
     /// Unlock custody (#234, item 1 of Astation's answer): `code`, the
     /// custodian's `denied.code` (only `owner_denied` ends an unlock; one the
     /// shared core doesn't know ends nothing), and `held`, `{storage_kid,
@@ -620,36 +613,6 @@ pub enum AstationMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unlock_id: Option<serde_json::Value>,
     },
-
-    /// Atem → Astation: a storage key sealed to Astation's encryption key,
-    /// with a device-signed `atem-storage-rotate-v1`.
-    #[serde(rename = "storageKeyRotate")]
-    StorageKeyRotate { rotate: crate::memory::statements::SignedWire, encapped_key: String, ciphertext: String },
-
-    /// Astation → Atem: the storage key is stored as pending (`atem-storage-ack-v1`).
-    #[serde(rename = "storageKeyAck")]
-    StorageKeyAck { ack: crate::memory::statements::SignedWire },
-
-    /// Astation → Atem: the rotate was refused. `pending_kid` names the
-    /// pending key Astation is committed to when that is the reason; the
-    /// device may give it up with `storageKeyAbandon` and send the rotate again.
-    #[serde(rename = "storageKeyRejected")]
-    StorageKeyRejected {
-        reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pending_kid: Option<String>,
-    },
-
-    /// Atem → Astation: this device switched to the new storage key
-    /// (device-signed `atem-storage-confirm-v1`); Astation drops the old one.
-    #[serde(rename = "storageKeyConfirm")]
-    StorageKeyConfirm { confirm: crate::memory::statements::SignedWire },
-
-    /// Atem → Astation: a device-signed `atem-storage-abandon-v1`; Astation
-    /// drops its pending key only if it is exactly the one named (the kid
-    /// stays acked, so it is never reused). A replay is a no-op.
-    #[serde(rename = "storageKeyAbandon")]
-    StorageKeyAbandon { abandon: crate::memory::statements::SignedWire },
 
     #[serde(rename = "encryptionMigrationComplete")]
     EncryptionMigrationComplete { mode: String, kid: String, completion: crate::memory::statements::SignedWire },
@@ -799,14 +762,12 @@ pub struct AstationClient {
     /// `host.senders` or `host.native_mail`): a mailbox message keeps its
     /// own bound (host-work-v1 §11.5 rule 9; designs/offline-tasks.md §2.4).
     mailbox_bound: bool,
-    /// The runtime's control feeds (`HostFeatures::controls`), or unlock
-    /// custody's plumbing (`HostFeatures::custody`, which runs a Station
-    /// link too): a Station's message to this host that the peek can't read
-    /// still reaches the Station link (`is_relay_message_with`).
+    /// The runtime's link (its Station link runs for unlock custody in
+    /// every build since the cutover, #234, and for the control feeds): a
+    /// Station's message to this host that the peek can't read, a custody
+    /// answer among them, still reaches the Station link
+    /// (`is_relay_message_with`).
     station_messages: bool,
-    /// Unlock custody's plumbing (`HostFeatures::custody`, #234): a
-    /// custody answer the peek can't read reaches the Station link too.
-    custody_messages: bool,
 }
 
 /// A relay link's connect the Station refused with `service_suspended`
@@ -975,7 +936,6 @@ impl AstationClient {
             announce: Vec::new(),
             mailbox_bound: false,
             station_messages: false,
-            custody_messages: false,
         }
     }
 
@@ -985,8 +945,7 @@ impl AstationClient {
     ) -> Self {
         self.announce = features.announced();
         self.mailbox_bound = features.mailboxes();
-        self.station_messages = features.controls || features.custody;
-        self.custody_messages = features.custody;
+        self.station_messages = true;
         self
     }
 
@@ -1748,7 +1707,6 @@ impl AstationClient {
         let announce = self.announce.clone();
         let mailbox_bound = self.mailbox_bound;
         let station_messages = self.station_messages;
-        let custody_messages = self.custody_messages;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
         // The peer's close code, once the reader read its close frame.
@@ -1827,7 +1785,7 @@ impl AstationClient {
                             // mailbox message keeps 512 KiB (host-work-v1
                             // §11.5 rule 9).
                             None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
-                                && is_relay_message_with(&text, station_messages, mailbox_bound, custody_messages)
+                                && is_relay_message_with(&text, station_messages, mailbox_bound)
                                 && text.len() > crate::app::hosted::relay_bound_with(&text, mailbox_bound) => {
                                 Some(AstationMessage::RelayTooLarge(text.len()))
                             }
@@ -1889,7 +1847,7 @@ impl AstationClient {
                             // socket's own queue before anything the App
                             // sends once it hears of the verdict (#120
                             // 7428460136).
-                            None if is_relay_message_with(&text, station_messages, mailbox_bound, custody_messages) => match route.as_mut().map(|route| {
+                            None if is_relay_message_with(&text, station_messages, mailbox_bound) => match route.as_mut().map(|route| {
                                 let verdict = route.on_reply(&text);
                                 if let Some(features) = route.announcement(verdict.as_ref(), &announce)
                                     && route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None }).is_ok()
@@ -3551,48 +3509,40 @@ mod tests {
             "]".repeat(300)
         );
         assert!(is_relay_message(&deep));
-        // With the control feeds on (`station_messages`), a Station page cut
+        // On the runtime's link (`station_messages`), a Station page cut
         // short (or with a duplicate key) still goes to the Station link;
-        // another relay message that doesn't read doesn't. With them off (as
-        // on main, and on a host that isn't opted in and keeps nothing:
-        // ruling T33c, N1) neither does: dropped unread, as main drops them,
-        // taking no relay slot.
+        // another relay message that doesn't read doesn't. On any other link
+        // (ruling T33c, N1) neither does: dropped unread, taking no relay
+        // slot.
         let cut = r#"{"type":"relay","op":"control_sync_result","records":[{"#;
         let twice = r#"{"type":"relay","type":"relay","op":"heads","feeds":[]}"#;
         let ack = r#"{"type":"relay","type":"relay","op":"push_ack","acks":[]}"#;
-        assert!(is_relay_message_with(cut, true, false, false));
-        assert!(is_relay_message_with(twice, true, false, false));
-        assert!(!is_relay_message_with(ack, true, false, false));
+        assert!(is_relay_message_with(cut, true, false));
+        assert!(is_relay_message_with(twice, true, false));
+        assert!(!is_relay_message_with(ack, true, false));
         for text in [cut, twice, ack] {
-            assert!(!is_relay_message_with(text, false, false, false), "{text}");
+            assert!(!is_relay_message_with(text, false, false), "{text}");
         }
         // A mailbox page that doesn't read reaches the Station link (a
         // Station fault there) only while a mailbox of the host's own runs
         // (host senders' or the native one: offline-tasks.md §3.2).
         let page = r#"{"type":"relay","type":"relay","op":"mailbox_sync_result","objects":[]}"#;
-        assert!(is_relay_message_with(page, true, true, false));
-        assert!(!is_relay_message_with(page, true, false, false));
-        assert!(!is_relay_message_with(page, false, true, false));
+        assert!(is_relay_message_with(page, true, true));
+        assert!(!is_relay_message_with(page, true, false));
+        assert!(!is_relay_message_with(page, false, true));
         // Unlock custody (#234; row 7's review, M4): its answer that
-        // doesn't read reaches the Station link only with custody's
-        // plumbing on, which also runs that link (so a Station message that
-        // doesn't read does too, feeds or not: `with_runtime_host_features`).
+        // doesn't read reaches the Station link on the runtime's link,
+        // whose Station link custody runs in every build since the cutover
+        // (`with_runtime_host_features`), the control feeds on or not.
         let answer = r#"{"type":"relay","type":"relay","op":"custody_put_result","outcome":"stored"}"#;
-        assert!(is_relay_message_with(answer, true, false, true));
-        assert!(!is_relay_message_with(answer, true, false, false));
-        assert!(!is_relay_message_with(answer, false, false, false));
-        let custody = AstationClient::new().with_runtime_host_features(
-            crate::runtime::test_hooks::HostFeatures {
-                custody: true,
-                ..Default::default()
-            },
-        );
-        assert!(custody.station_messages && custody.custody_messages);
-        let plain = AstationClient::new()
+        assert!(is_relay_message_with(answer, true, false));
+        assert!(!is_relay_message_with(answer, false, false));
+        let runtime = AstationClient::new()
             .with_runtime_host_features(crate::runtime::test_hooks::HostFeatures::default());
-        assert!(!plain.station_messages && !plain.custody_messages);
+        assert!(runtime.station_messages);
+        assert!(!AstationClient::new().station_messages);
         assert!(!crate::runtime::test_hooks::host_features().delegated);
-        assert!(!is_relay_message(cut), "the hook off in tests");
+        assert!(is_relay_message(cut), "the runtime's link reads it");
         assert!(!is_relay_message(&format!(r#"{{"type":"session","x":{}1{}}}"#, "[".repeat(300), "]".repeat(300))));
         assert_eq!(session_family(r#"{"type":"relay","op":"push_ack"}"#), None);
     }
@@ -6760,6 +6710,13 @@ mod tests {
         let old: AstationMessage =
             serde_json::from_str(r#"{"type":"unlockDenied","data":{"reason":"no"}}"#).unwrap();
         assert!(matches!(old, AstationMessage::UnlockDenied { ref reason, revoked: false, code: None, held: None, unlock_id: None } if reason == "no"));
+        // An unlockRequest without its unlock_id isn't one.
+        assert!(
+            serde_json::from_str::<AstationMessage>(
+                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g"}}"#
+            )
+            .is_err()
+        );
         let new: AstationMessage = serde_json::from_str(
             r#"{"type":"unlockDenied","data":{"reason":"no","revoked":true}}"#,
         )
@@ -6772,22 +6729,21 @@ mod tests {
     }
 
     /// Unlock custody (#234; Astation's answer on #234 7777373284, item 1):
-    /// on the Astation link `unlockRequest` gains `unlock_id`, and
-    /// `unlockDenied` gains `code` and `held`. Each is absent from today's
-    /// v1 messages, which read and write as before; `held` is kept as it
-    /// came, for the core's strict reader (`HeldKid::from_json`), so a
-    /// malformed one never drops the denial unread.
+    /// on the Astation link `unlockRequest` carries `unlock_id`, and
+    /// `unlockDenied` `code` and `held`; `held` is kept as it came, for the
+    /// core's strict reader (`HeldKid::from_json`), so a malformed one never
+    /// drops the denial unread.
     #[test]
     fn the_custody_fields_of_the_unlock_messages_read_and_write() {
         let request = AstationMessage::UnlockRequest {
             request: "r".into(),
             signature: "g".into(),
-            unlock_id: Some("6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f".into()),
+            unlock_id: "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f".into(),
         };
         let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"}}"#;
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
         let parsed: AstationMessage = serde_json::from_str(json).unwrap();
-        assert!(matches!(parsed, AstationMessage::UnlockRequest { unlock_id: Some(ref id), .. } if id == "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"));
+        assert!(matches!(parsed, AstationMessage::UnlockRequest { ref unlock_id, .. } if unlock_id == "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"));
         let denied = AstationMessage::UnlockDenied {
             reason: "not current".into(),
             revoked: false,
@@ -6800,8 +6756,7 @@ mod tests {
         let parsed: AstationMessage = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
         // A malformed `held`, an unknown code, or a code or `unlock_id` of
-        // another type is still a denial, read (and the v1 path's denial with
-        // them too).
+        // another type is still a denial, read.
         let odd: AstationMessage = serde_json::from_str(
             r#"{"type":"unlockDenied","data":{"reason":"x","revoked":true,"code":"later","held":7}}"#,
         )
@@ -6822,51 +6777,45 @@ mod tests {
     }
 
     #[test]
-    fn unlock_and_storage_messages_round_trip() {
+    fn unlock_messages_round_trip() {
         use crate::memory::statements::SignedWire;
         let signed = SignedWire { statement: "s".into(), signature: "g".into() };
         let messages = vec![
             (
-                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: None },
-                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g"}}"#,
+                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: "u".into() },
+                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"u"}}"#,
             ),
             (
-                AstationMessage::UnlockGrant { grant: signed.clone(), encapped_key: "e".into(), ciphertext: "c".into() },
+                AstationMessage::UnlockGrant { grant: signed, encapped_key: "e".into(), ciphertext: "c".into() },
                 r#"{"type":"unlockGrant","data":{"grant":{"statement":"s","signature":"g"},"encapped_key":"e","ciphertext":"c"}}"#,
             ),
             (
                 AstationMessage::UnlockDenied { reason: "no".into(), revoked: false, code: None, held: None, unlock_id: None },
                 r#"{"type":"unlockDenied","data":{"reason":"no"}}"#,
             ),
-            (
-                AstationMessage::StorageKeyRotate { rotate: signed.clone(), encapped_key: "e".into(), ciphertext: "c".into() },
-                r#"{"type":"storageKeyRotate","data":{"rotate":{"statement":"s","signature":"g"},"encapped_key":"e","ciphertext":"c"}}"#,
-            ),
-            (
-                AstationMessage::StorageKeyAck { ack: signed.clone() },
-                r#"{"type":"storageKeyAck","data":{"ack":{"statement":"s","signature":"g"}}}"#,
-            ),
-            (
-                AstationMessage::StorageKeyRejected { reason: "pending".into(), pending_kid: Some("4e5f6a7b".into()) },
-                r#"{"type":"storageKeyRejected","data":{"reason":"pending","pending_kid":"4e5f6a7b"}}"#,
-            ),
-            (
-                AstationMessage::StorageKeyRejected { reason: "bad".into(), pending_kid: None },
-                r#"{"type":"storageKeyRejected","data":{"reason":"bad"}}"#,
-            ),
-            (
-                AstationMessage::StorageKeyConfirm { confirm: signed.clone() },
-                r#"{"type":"storageKeyConfirm","data":{"confirm":{"statement":"s","signature":"g"}}}"#,
-            ),
-            (
-                AstationMessage::StorageKeyAbandon { abandon: signed },
-                r#"{"type":"storageKeyAbandon","data":{"abandon":{"statement":"s","signature":"g"}}}"#,
-            ),
         ];
         for (message, json) in messages {
             assert_eq!(serde_json::to_string(&message).unwrap(), json);
             let parsed: AstationMessage = serde_json::from_str(json).unwrap();
             assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+    }
+
+    /// v1's storage-key escrow is gone since unlock custody's cutover (#234;
+    /// the owner's decision of 2026-12-19: no compatibility): a
+    /// `storageKey*` message is an unknown message, read by no type and no
+    /// removed op, so the reader drops it.
+    #[test]
+    fn the_storage_key_messages_are_unknown() {
+        for wire in [
+            r#"{"type":"storageKeyRotate","data":{"rotate":{"statement":"s","signature":"g"},"encapped_key":"e","ciphertext":"c"}}"#,
+            r#"{"type":"storageKeyAck","data":{"ack":{"statement":"s","signature":"g"}}}"#,
+            r#"{"type":"storageKeyRejected","data":{"reason":"pending","pending_kid":"4e5f6a7b"}}"#,
+            r#"{"type":"storageKeyConfirm","data":{"confirm":{"statement":"s","signature":"g"}}}"#,
+            r#"{"type":"storageKeyAbandon","data":{"abandon":{"statement":"s","signature":"g"}}}"#,
+        ] {
+            assert!(serde_json::from_str::<AstationMessage>(wire).is_err(), "{wire}");
+            assert_eq!(removed_op_detail(wire), None, "{wire}");
         }
     }
 

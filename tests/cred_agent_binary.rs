@@ -173,7 +173,7 @@ fn the_real_agent_answers_several_requests_on_one_connection() {
     let mut replies = std::io::BufReader::new(&stream);
     for request in [
         "{\"op\":\"status\",\"v\":2}\n",
-        "{\"op\":\"pending_rotation\",\"v\":2}\n",
+        "{\"op\":\"custody_status\",\"v\":2}\n",
         "{\"op\":\"status\",\"v\":2}\n",
     ] {
         (&stream).write_all(request.as_bytes()).unwrap();
@@ -252,7 +252,7 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
     // JSON lines still go on the same connection.
     line.clear();
     (&stream)
-        .write_all(b"{\"op\":\"pending_rotation\",\"v\":2}\n")
+        .write_all(b"{\"op\":\"custody_status\",\"v\":2}\n")
         .unwrap();
     replies.read_line(&mut line).unwrap();
     assert!(line.contains("\"ok\":true"), "{line}");
@@ -296,9 +296,6 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
 /// locked agent refuses a rotation with the locked code, and answers
 /// `custody_status` (an unverified profile: no list to read).
 #[test]
-// Custody is served by a debug build's agent only until the cutover
-// (`custody::served()`); a release agent answers `custody_off`.
-#[cfg_attr(not(debug_assertions), ignore)]
 fn the_real_agent_serves_custody_and_refuses_it_while_locked() {
     use std::io::BufRead;
     let dir = tempfile::Builder::new()
@@ -360,7 +357,9 @@ const KB_KEYS: ([u8; 32], [u8; 32], [u8; 32]) = ([0x61; 32], [0x62; 32], [0x63; 
 
 /// A host `host-kb` on a temp HOME: its committed list (a test account's)
 /// holds one custodian, dev-mac (`secret("kb mac")`); its keys
-/// ([`KB_KEYS`]) pinned by a verified Astation in cred/state.json; its
+/// ([`KB_KEYS`]) pinned by a verified Astation in cred/state.json, its
+/// custody state started (as every pairing since the cutover leaves it;
+/// [`KbHost::before_custody`]: none, as a pairing before it left it); its
 /// current sealed file's header under `0a1b2c3d` (custody reads only its
 /// kid).
 struct KbHost {
@@ -371,6 +370,16 @@ struct KbHost {
 
 impl KbHost {
     fn new(dir: &std::path::Path) -> KbHost {
+        KbHost::with_custody(dir, true)
+    }
+
+    /// A host paired before unlock custody (the custody plan's row 13):
+    /// the same, with no custody state.
+    fn before_custody(dir: &std::path::Path) -> KbHost {
+        KbHost::with_custody(dir, false)
+    }
+
+    fn with_custody(dir: &std::path::Path, custody: bool) -> KbHost {
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD;
         let (home, runtime) = (dir.join("home"), dir.join("run"));
@@ -414,6 +423,10 @@ impl KbHost {
             }},
             "pending": {}
         });
+        let mut trust = trust;
+        if custody {
+            trust["custody"] = serde_json::json!({"v": 1});
+        }
         private(&cred.trust, &trust.to_string());
         // The current sealed file's header (custody reads only its kid).
         private(
@@ -460,9 +473,6 @@ impl KbHost {
 /// `custody_begin`, `custody_status`, `custody_answer` and
 /// `custody_complete` as the JSON lines the runtime will read.
 #[test]
-// Custody is served by a debug build's agent only until the cutover
-// (`custody::served()`); a release agent answers `custody_off`.
-#[cfg_attr(not(debug_assertions), ignore)]
 fn the_real_agent_begins_a_custody_rotation_over_its_socket() {
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -549,9 +559,6 @@ fn the_real_agent_begins_a_custody_rotation_over_its_socket() {
 /// unlock in flight (its `E` kept), a request not in flight is `no_unlock`,
 /// and a retry needs a file carrying its kid.
 #[test]
-// Custody is served by a debug build's agent only until the cutover
-// (`custody::served()`); a release agent answers `custody_off`.
-#[cfg_attr(not(debug_assertions), ignore)]
 fn the_real_agent_begins_a_custody_unlock_over_its_socket() {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -614,7 +621,43 @@ fn the_real_agent_begins_a_custody_unlock_over_its_socket() {
         "op": "custody_unlock_begin", "v": 2, "retry_kid": "4e5f6a7b"
     }));
     assert_eq!(refused["code"], "no_file", "{refused}");
+    // The unlock ends otherwise (the custody plan's row 13): its `E` goes,
+    // and a grant for its request after that finds no unlock in flight.
+    let ended = ask(serde_json::json!({
+        "op": "custody_unlock_end", "v": 2, "requests": [in_flight.clone()]
+    }));
+    assert_eq!(ended["ok"], true, "{ended}");
+    let refused = finish(&mut ask, in_flight.clone());
+    assert_eq!(refused["code"], "no_unlock", "{refused}");
     // A dropped connection never resends it: each draws or spends an E.
     let status = ask(serde_json::json!({"op": "status", "v": 2}));
     assert_eq!(status["reply"]["unlocked"], false, "{status}");
+}
+
+/// A host paired before unlock custody (the custody plan's row 13: its
+/// keys pinned, no custody state) over the real socket: the agent asks no
+/// unlock for it and writes no copy (`before_custody`, with the text that
+/// says to pair again), and its `custody_status` says so, locked or not.
+#[test]
+fn the_real_agent_refuses_custody_on_a_host_paired_before_it() {
+    let dir = tempfile::Builder::new()
+        .prefix("atem-kb")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let kb = KbHost::before_custody(dir.path());
+    let _agent = agent_process(&kb.home, &kb.runtime);
+    let mut ask = kb.asker();
+    let refused = ask(serde_json::json!({"op": "custody_unlock_begin", "v": 2}));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["code"], "before_custody", "{refused}");
+    let text = refused["error"].as_str().unwrap_or_default().to_string()
+        + refused["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("custody: not set up on this host (paired before custody): this host must pair again: `atem unpair`, then `atem pair`"),
+        "{refused}"
+    );
+    let status = ask(serde_json::json!({"op": "custody_status", "v": 2}));
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["reply"]["before_custody"], true, "{status}");
+    assert_eq!(status["reply"]["pending"], true, "{status}");
 }

@@ -44,8 +44,6 @@ fn operation_only(message: &AstationMessage) -> bool {
             | AstationMessage::VerifyAbort { .. }
             | AstationMessage::UnlockGrant { .. }
             | AstationMessage::UnlockDenied { .. }
-            | AstationMessage::StorageKeyAck { .. }
-            | AstationMessage::StorageKeyRejected { .. }
     )
 }
 

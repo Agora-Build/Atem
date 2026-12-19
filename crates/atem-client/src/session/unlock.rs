@@ -105,8 +105,7 @@ pub use crate::custody::unlock::{DeniedCode, HeldKid, UNLOCK_TTL_MS};
 
 /// The feature a host lists in its welcome when it serves these ops
 /// (e2e-encryption.md: "listed in every welcome on a host with a pinned
-/// list"; Atem's host lists it behind its debug-only custody gate until the
-/// cutover).
+/// list"; Atem's host does, in every build since the custody cutover).
 pub const UNLOCK_FEATURE: &str = "host.unlock";
 
 /// A denial's `reason` is at most this many bytes of UTF-8.

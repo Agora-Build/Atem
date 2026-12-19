@@ -140,9 +140,9 @@ pub struct CredPaths {
     /// (`creds::floors`), under `state.lock`; a file older builds never
     /// touch, so their rewrites of `state.json` can't drop it.
     pub cred_floors: PathBuf,
-    /// The plain file (a step-1 device's, or a fresh device's until its
-    /// first escrow); the cred agent seals it into `device_keys_sealed` and
-    /// deletes it once Astation is known to hold the storage key.
+    /// The plain file (a fresh pairing's until its first custody rotation);
+    /// the cred agent seals it into `device_keys_sealed` at each start, and
+    /// it is deleted once a custodian holds the storage key.
     pub device_keys: PathBuf,
     pub device_keys_sealed: PathBuf,
     /// Written in rotation phase 1, renamed over `device_keys_sealed` in phase 3.
