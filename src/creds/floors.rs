@@ -205,7 +205,7 @@ mod tests {
         crate::paths::write_test_file(&paths.trust, json!({"version": 1}).to_string());
         TrustStore::update(&paths.trust, |store| {
             store.record_revoked("astation-1", 1);
-            store.forget_revoked_keys();
+            store.forget_retired_keys();
             Ok(())
         })
         .unwrap();

@@ -1490,7 +1490,7 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
             op.printed
         );
         let status = agent.status().unwrap();
-        assert!(status.unlocked && status.escrowed);
+        assert!(status.unlocked && status.custodian_held);
         assert_eq!(status.storage_kid.as_deref(), Some("0a1b2c3d"));
         assert!(
             !peer.seen.iter().any(|m| m["type"]
@@ -1527,12 +1527,27 @@ struct Custody {
 
 impl Custody {
     async fn start() -> Custody {
+        Self::start_prepared(|_, _, _, _| {}).await
+    }
+
+    /// [`Custody::start`], with `prepare` run on the profile's key files,
+    /// its agent, the custodian's keys and the device's keys before the
+    /// runtime starts.
+    async fn start_prepared(
+        prepare: impl FnOnce(
+            &CredPaths,
+            &Arc<dyn CredAgentApi>,
+            &crate::memory::fake_astation::FakeKeyServer,
+            &crate::memory::device_keys::DeviceKeys,
+        ),
+    ) -> Custody {
         use crate::memory::fake_astation::{ACCOUNT, DEVICE_ID, sealed_device};
         let dir = Rc::new(short_dir());
         let profile = dir.path().join("profile");
         paired(&profile);
         let (keys, server, device) = sealed_device(&profile, "0a1b2c3d");
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        prepare(&keys, &agent, &server, &device);
         crate::runtime::test_r9::pin_list_by(
             &crate::paths::ProfilePaths::in_dir(&profile),
             ACCOUNT,
@@ -1561,6 +1576,64 @@ impl Custody {
             self.device.unlock_auth_pub(),
         )
         .holding(kid, key, 1)
+    }
+}
+
+/// The cutover (the custody plan's row 13): `atem cred unlock` on a host
+/// paired before custody (keys and pins, no custody state) fails with the
+/// text to pair again, before anything else: its keys locked or unlocked,
+/// its recorded home verified or not (never the reset text, review M8);
+/// nothing goes on the link.
+#[test]
+fn cred_unlock_on_a_host_paired_before_custody_says_to_pair_again() {
+    use crate::memory::trust::TrustStore;
+    for (unlocked, stale_home) in [(false, false), (true, false), (false, true)] {
+        local(async move {
+            let mut c = Custody::start_prepared(|keys, agent, server, device| {
+                TrustStore::update(&keys.trust, |trust| {
+                    trust.clear_custody_for_test();
+                    Ok(())
+                })
+                .unwrap();
+                if stale_home {
+                    let mut raw: Value =
+                        serde_json::from_slice(&std::fs::read(&keys.trust).unwrap()).unwrap();
+                    raw["home_astation"] = json!("astation-gone");
+                    crate::paths::write_test_file(&keys.trust, raw.to_string());
+                }
+                if unlocked {
+                    agent
+                        .load_unlocked(
+                            crate::memory::fake_astation::DEVICE_ID,
+                            device,
+                            "0a1b2c3d",
+                            &server.storage_keys["0a1b2c3d"],
+                        )
+                        .unwrap();
+                }
+                assert!(crate::memory::custody::paired_before_custody(keys));
+            })
+            .await;
+            let mut op = Op::start(
+                c.rt.client().await,
+                OpKind::CredUnlock,
+                OpOptions::default(),
+            )
+            .await;
+            let error = op.done().await.unwrap_err();
+            assert_eq!(
+                error,
+                crate::memory::custody::BEFORE_CUSTODY_TEXT,
+                "unlocked {unlocked}, stale home {stale_home}"
+            );
+            c.peer.drain(Duration::from_millis(200)).await;
+            assert!(
+                !c.peer.seen.iter().any(|m| m["type"] == "unlockRequest"),
+                "{:?}",
+                c.peer.seen
+            );
+            c.rt.shutdown().await;
+        });
     }
 }
 
@@ -1604,7 +1677,7 @@ fn cred_unlock_takes_a_custodians_v2_grant() {
             op.printed
         );
         let status = c.agent.status().unwrap();
-        assert!(status.unlocked && status.escrowed);
+        assert!(status.unlocked && status.custodian_held);
         assert_eq!(
             status.storage_kid.as_deref(),
             Some("0a1b2c3d"),
@@ -1881,8 +1954,8 @@ fn first_pairing(leftover: Option<&str>) {
 }
 
 /// Unlock custody (the custody plan's row 12): `atem pair` on a
-/// profile whose earlier pairing left sealed keys (escrowed with that
-/// pairing's home, the agent locked) verifies fresh device keys, never the
+/// profile whose earlier pairing left sealed keys (held by that
+/// pairing's custodians, the agent locked) verifies fresh device keys, never the
 /// old ones; at the pin the old key files are retired (`.retired-<stamp>`)
 /// and the agent holds the new keys, unlocked. No `storageKeyRotate` goes:
 /// `done` names the pairing's generation for the CLI's wait for the
@@ -1954,7 +2027,7 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
         assert_eq!(aside.len(), 1, "{aside:?}");
         assert_eq!(std::fs::read(keys.dir.join(&aside[0])).unwrap(), old_sealed);
         let status = agent.status().unwrap();
-        assert!(status.unlocked && !status.escrowed, "{status:?}");
+        assert!(status.unlocked && !status.custodian_held, "{status:?}");
         assert_eq!(
             STANDARD.encode(agent.public_keys().unwrap().1),
             reveal["data"]["device_sign_pub"].as_str().unwrap()
@@ -2672,8 +2745,8 @@ fn routing_is_by_operation_and_link() {
     assert!(rx.try_recv().is_err());
 }
 
-/// A device whose account is migrating to encryption (K held, unlocked and
-/// escrowed), its relay data in a stub relay, paired with `ASTATION`.
+/// A device whose account is migrating to encryption (K held, unlocked, its
+/// storage key held by a custodian), its relay data in a stub relay, paired with `ASTATION`.
 async fn migrating_device(
     profile: &Path,
 ) -> (

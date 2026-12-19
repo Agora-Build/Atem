@@ -1441,13 +1441,8 @@ fn unpair_profile(
     if let Ok(trust) = crate::memory::trust::TrustStore::load_from(&src.paths.cred.trust)
         && let Some(revoked) = trust.revoked()
     {
-        let why = if trust.recorded_home() != Some(revoked.astation_id.as_str()) {
-            "it isn't this device's home Astation"
-        } else {
-            "the cred agent holds them unlocked; run `atem cred lock`, then `atem unpair` again"
-        };
         notices.push(format!(
-            "Astation {}'s revocation of this device is still recorded and its keys were not set aside ({why}).",
+            "Astation {}'s revocation of this device is still recorded and its keys were not set aside (the cred agent holds them unlocked; run `atem cred lock`, then `atem unpair` again).",
             revoked.astation_id
         ));
     }
@@ -2641,6 +2636,47 @@ mod tests {
 
     #[test]
     fn unpair_says_when_a_revocation_stays_recorded() {
+        use crate::memory::cred_agent::{CredAgentApi, Reply, Request};
+        /// A cred agent holding the keys unlocked.
+        struct Unlocked;
+        impl CredAgentApi for Unlocked {
+            fn call(&self, request: Request) -> anyhow::Result<Reply> {
+                match request {
+                    Request::Status => Ok(Reply::Status {
+                        unlocked: true,
+                        storage_kid: Some("0a1b2c3d".into()),
+                        custodian_held: true,
+                        build: crate::memory::cred_agent::build_id().to_string(),
+                        frames: None,
+                        creds: None,
+                        custody: None,
+                    }),
+                    _ => anyhow::bail!("not in this test"),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        paired_profile(dir.path());
+        trust_file(dir.path(), false);
+        let src = crate::profile::Sources::in_dir(dir.path());
+        crate::memory::trust::TrustStore::update(&src.paths.cred.trust, |trust| {
+            trust.record_revoked("astation-9", 1_700_000_000);
+            Ok(())
+        })
+        .unwrap();
+        let notices = unpair_profile(&src, Some(&Unlocked)).unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("Astation astation-9's revocation of this device is still recorded"), "{notices:?}");
+        assert!(notices[0].contains("the cred agent holds them unlocked"), "{notices:?}");
+        assert!(crate::paths::CredPaths::in_dir(dir.path()).device_keys_sealed.exists());
+        assert_eq!(crate::status::pairing(&src), None);
+    }
+
+    /// Whoever revoked this device (no home rule since unlock custody,
+    /// review M9): with no agent holding the keys, `atem unpair` sets them
+    /// aside.
+    #[test]
+    fn unpair_sets_aside_the_keys_whoever_revoked_them() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         trust_file(dir.path(), false);
@@ -2652,8 +2688,8 @@ mod tests {
         .unwrap();
         let notices = unpair_profile(&src, None).unwrap();
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains("Astation astation-9's revocation of this device is still recorded"), "{notices:?}");
-        assert!(crate::paths::CredPaths::in_dir(dir.path()).device_keys_sealed.exists());
+        assert!(notices[0].contains("revoked by Astation astation-9"), "{notices:?}");
+        assert!(!crate::paths::CredPaths::in_dir(dir.path()).device_keys_sealed.exists());
         assert_eq!(crate::status::pairing(&src), None);
     }
 

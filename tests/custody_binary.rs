@@ -938,3 +938,69 @@ fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
     });
     assert!(!rig.plain_keys());
 }
+
+/// Review M5: unlock custody end to end in every build (no debug hook: the
+/// host's clock is the OS's in a release build, and everything is read from
+/// the files, the agent and `atem status`): `atem pair` on an unpaired
+/// profile, the Station serving the runtime's next link, the first
+/// rotation completes within the CLI's wait, which says so; the plain
+/// `device_keys` file goes, and `atem status`'s `Custody:` line names the
+/// custodian. No `storageKeyRotate` goes.
+#[test]
+fn atem_pair_completes_its_first_rotation_in_every_build() {
+    let mut rig = Rig::start(Setup::pairing(1));
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    let (mut cli, _, seen) = pair(&mut rig, &mut ceremony, &[]);
+    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.heads();
+    rig.until_complete(1);
+    cli_wrote(&cli, "Custody complete");
+    assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
+    assert!(
+        !rig.plain_keys(),
+        "the plain file goes at the first rotation"
+    );
+    assert_eq!(rig.custody_status()["pending"], false);
+    rig.custody_line("sealed for the Mac", |l| {
+        l == "sealed for 1 custodian (epoch 1, generation 1)"
+    });
+    assert!(
+        !seen.iter().any(|kind| kind == "storageKeyRotate"),
+        "{seen:?}"
+    );
+}
+
+/// Review M4, the custody plan's row 13, in every build: a host paired
+/// before custody (keys and pins, no custody state) running the real
+/// runtime and cred agent. runtime.log says to pair again once, at the
+/// start; no rotation begins, its link proved and the Station's heads
+/// read; `atem status`'s `Custody:` line says to pair again; and `atem cred
+/// unlock` refuses with that text, its agent unlocked.
+#[test]
+fn a_host_paired_before_custody_is_told_to_pair_again() {
+    const TEXT: &str = "custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
+    let rig = Rig::start(Setup {
+        before_custody: true,
+        ..Setup::custody(Via::Local)
+    });
+    rig.serve_until("the start line", |rig| rig.runtime_log().contains(TEXT));
+    rig.prove_local(&[]);
+    rig.heads();
+    rig.serve_for(3_000);
+    assert_eq!(
+        rig.runtime_log()
+            .matches(&format!("atem runtime: {TEXT}"))
+            .count(),
+        1,
+        "{}",
+        rig.runtime_log()
+    );
+    assert!(rig.begun().is_empty(), "{:?}", rig.custody_lines());
+    assert_eq!(
+        rig.status_custody().as_deref(),
+        Some(&TEXT["custody: ".len()..])
+    );
+    let (out, err, ok) = rig.sandbox.atem(&["cred", "unlock"]);
+    assert!(!ok, "{out}{err}");
+    assert!(format!("{out}{err}").contains(TEXT), "{out}{err}");
+}

@@ -518,7 +518,7 @@ fn an_older_agent_is_exit_1() {
                 let mut writer = stream.try_clone().unwrap();
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
                     let reply = if line.contains("\"status\"") {
-                        r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+older"}}"#
+                        r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","custodian_held":true,"build":"0.0.0+older"}}"#
                     } else {
                         r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant `cred_hmacs`"}"#
                     };

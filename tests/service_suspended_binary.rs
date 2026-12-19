@@ -660,8 +660,10 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
 /// open link gets the notice and the Station leaves the link open. The
 /// host drops it 10 s later (not before), the next connect waits the usual
 /// 30 s and is refused at its proof; the Relay line shows the text, there
-/// is no Control feeds line, and the host makes no Station call. Restored,
-/// the next connect is routed and the text is gone.
+/// is no Control feeds line, and the host makes no control feed call
+/// (unlock custody's own, its device-list fetch and custody puts, aside:
+/// every pinned host since its cutover, the custody plan's row 13).
+/// Restored, the next connect is routed and the text is gone.
 #[test]
 fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
     let rig = Rig::start(Via::Routed, false);
@@ -703,9 +705,24 @@ fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retri
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
     let status = rig.status();
     assert!(!status.contains("Control feeds:"), "{status}");
+    let calls: Vec<ToStation> = rig
+        .station()
+        .sent()
+        .iter()
+        .filter_map(|b| ToStation::decode(b.as_bytes()).ok())
+        .collect();
     assert!(
-        rig.station().sent().is_empty(),
-        "no Station call with the hook off"
+        calls
+            .iter()
+            .all(|c| matches!(c, ToStation::MembershipFetch(_) | ToStation::CustodyPut(_))),
+        "no control feed call with the hook off: {calls:?}"
+    );
+    assert!(
+        rig.station()
+            .sent()
+            .iter()
+            .all(|b| !b.contains("\"control_")),
+        "no control feed call with the hook off"
     );
     assert_eq!(rig.kept(), kept, "no trust or state change");
     rig.station().restore();

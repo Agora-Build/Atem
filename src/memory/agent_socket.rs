@@ -229,7 +229,7 @@ struct CredValueReply {
 /// What to do about a running agent of another protocol version.
 fn version_mismatch(version: u64) -> anyhow::Error {
     anyhow!(
-        "the running cred agent speaks protocol v{version}, this atem speaks v{PROTOCOL_VERSION}; check `atem status` first (a storage key not yet held by Astation needs `atem cred unlock` from the atem that started the agent), then stop it with `pkill -u \"$USER\" -f 'atem cred-agent'` (its keys stay sealed on disk) and retry"
+        "the running cred agent speaks protocol v{version}, this atem speaks v{PROTOCOL_VERSION}; stop it with `pkill -u \"$USER\" -f 'atem cred-agent'` (its keys stay on disk: sealed, and in the plain device_keys file too while custody is pending) and retry"
     )
 }
 
@@ -2637,12 +2637,10 @@ mod tests {
         // A step-2a agent (v1) left running after an upgrade.
         let older_agent = decode_response(r#"{"v":1,"ok":true,"reply":{"kind":"done"}}"#);
         let hint = format!("{:#}", older_agent.err().unwrap());
-        // Check first that Astation holds the storage key, then stop it.
-        let (status, pkill) = (
-            hint.find("atem status").expect(&hint),
-            hint.find("pkill").expect(&hint),
-        );
-        assert!(status < pkill, "{hint}");
+        // Stop it: its keys stay on disk (no escrow to check first since
+        // unlock custody's cutover).
+        assert!(hint.contains("pkill"), "{hint}");
+        assert!(hint.contains("keys stay on disk"), "{hint}");
         let refused = decode_response(
             r#"{"v":2,"ok":false,"error":"unsupported cred agent protocol version 3"}"#,
         );
@@ -2972,7 +2970,7 @@ mod tests {
         ));
         assert!(matches!(
             decode_response(&line(
-                r#"{"kind":"status","unlocked":false,"storage_kid":null,"escrowed":false,"build":"b"}"#
+                r#"{"kind":"status","unlocked":false,"storage_kid":null,"custodian_held":false,"build":"b"}"#
             ))
             .unwrap(),
             Reply::Status {
@@ -3049,7 +3047,7 @@ mod tests {
                 loop {
                     if pending.contains(&b'\n') {
                         let _ = stream.write_all(
-                            b"{\"v\":1,\"ok\":true,\"reply\":{\"kind\":\"status\",\"unlocked\":true,\"storage_kid\":null,\"escrowed\":true}}\n",
+                            b"{\"v\":1,\"ok\":true,\"reply\":{\"kind\":\"status\",\"unlocked\":true,\"storage_kid\":null,\"custodian_held\":true}}\n",
                         );
                         break;
                     }
@@ -4090,7 +4088,7 @@ mod tests {
     }
 
     /// A locked agent of another build that never stops when asked.
-    const OTHER_LOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":false,"storage_kid":null,"escrowed":false,"build":"0.0.0+other"}}"#;
+    const OTHER_LOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":false,"storage_kid":null,"custodian_held":false,"build":"0.0.0+other"}}"#;
     pub(super) const OTHER_DONE: &str = r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#;
 
     #[test]

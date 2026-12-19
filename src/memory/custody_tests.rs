@@ -516,7 +516,7 @@ fn a_rotation_completes_once_every_custodian_is_done() {
     assert!(!host.cred.device_keys.exists());
     assert!(!host.agent.custody_status().unwrap().pending);
     let status = host.agent.status().unwrap();
-    assert!(status.unlocked && status.escrowed);
+    assert!(status.unlocked && status.custodian_held);
     assert_eq!(
         status.storage_kid.as_deref(),
         Some(copies.storage_kid.as_str())

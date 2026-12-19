@@ -274,17 +274,6 @@ impl TrustStore {
         self.revoked.as_ref()
     }
 
-    /// Forgets the revoking Astation's verification of the old keys: its
-    /// verified entry, the home and the revocation itself.
-    pub fn forget_revoked_keys(&mut self) -> Option<RevokedBy> {
-        let revoked = self.revoked.take()?;
-        self.astations.remove(&revoked.astation_id);
-        if self.home_astation.as_deref() == Some(revoked.astation_id.as_str()) {
-            self.home_astation = None;
-        }
-        Some(revoked)
-    }
-
     /// Unlock custody's fresh device keys (plan row 12, the ruling of
     /// 2026-12-17): the keys every verification pinned are about to be
     /// retired, so every verification, the home and a revocation (all about

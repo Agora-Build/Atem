@@ -189,7 +189,7 @@ fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
         unlocked(OLD_KID, "dev-mac", "current", false)
     );
     let status = host.agent.status().unwrap();
-    assert!(status.unlocked && status.escrowed);
+    assert!(status.unlocked && status.custodian_held);
     assert_eq!(status.storage_kid.as_deref(), Some(OLD_KID));
     assert_eq!(host.agent.lock().unwrap().custody_unlocks(), 0, "E gone");
     // Later grants are ignored: the first won.

@@ -353,7 +353,7 @@ async fn a_custodians_grant_on_the_link_unlocks() {
     );
     assert!(link.other.is_empty(), "{:?}", link.other.len());
     let status = rig.agent.status().unwrap();
-    assert!(status.unlocked && status.escrowed);
+    assert!(status.unlocked && status.custodian_held);
     assert!(out.printed.is_empty(), "{:?}", out.printed);
 }
 
