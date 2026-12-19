@@ -749,6 +749,11 @@ pub struct HostBridge {
     /// it runs while custody runs (`custody_runs`), its agent requests off
     /// the pass (`custody/pass.rs`).
     pub(super) custody: crate::runtime::custody::Custody,
+    /// Unlock custody's r9 carrier (#234, the custody plan's row 11): the
+    /// unlock record `atem cred unlock` shares with this bridge, the hints
+    /// waiting for the link and the grants with the cred agent
+    /// (`custody/unlock_pass.rs`).
+    unlock: crate::runtime::custody::carrier::Carrier,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -1028,6 +1033,9 @@ impl HostBridge {
             projects: ProjectScopes::new(hasher),
             project_unread: HashMap::new(),
             display_name_ignored: None,
+            unlock: crate::runtime::custody::carrier::Carrier::new(
+                crate::runtime::custody::unlock::Unlocks::new(),
+            ),
             r9: {
                 let mut r9 = R9Host::with_pairing(r9host::Limits::default(), Some(dir), vouch);
                 r9.set_delegated_features(features.delegated, features.alerts);
@@ -2305,6 +2313,9 @@ impl HostBridge {
         self.r9_link = r9_app_link(app);
         self.sync_channel_link(r9_channel_link(app), &mut cx);
         self.sync_station_link(app);
+        // Unlock custody's carrier (`host.unlock`) is served while custody
+        // runs, before any channel of this pass is welcomed or asks.
+        self.r9.set_unlock_feature(self.custody_runs());
         // A notice for a link this pass just synced (installed or
         // authenticated again in the notice's tick): applied before the
         // pass reads the Station's messages on it. The order (the first call
@@ -2410,6 +2421,9 @@ impl HostBridge {
         // §R9.9: the alerts committed by now get their `outcome_unknown`
         // hints before this pass's relay flush (`host.alerts` only).
         self.alert_hint_pass();
+        // Unlock custody's carrier (#234): its hints, expiry and the
+        // custodians' ops, before this pass's relay flush.
+        self.unlock_pass();
         self.drain_remote(&mut cx);
         self.view_pause_pass(&cx);
         // Each session's newest message as each viewer sees it, once this

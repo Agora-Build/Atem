@@ -19,9 +19,17 @@
 //! (`custody/pass.rs`, included into `host_work_bridge`) hands it the
 //! host's facts each pass and signs and puts its copies. Its state is
 //! [`Custody`].
+//!
+//! Row 11 (the r9 carrier of an unlock): [`unlock`] is the record `atem
+//! cred unlock` and the bridge share (one run for both paths, the memo, the
+//! hints' orders); [`carrier`] answers the custodians' `unlock_get` and
+//! `unlock_answer` from it and times the hints (`custody/unlock_pass.rs` is
+//! the bridge's glue).
+pub mod carrier;
 pub mod driver;
 pub mod jobs;
 pub mod puts;
+pub mod unlock;
 
 /// The Station origin the last complete rotation's copies went to, in the
 /// runtime's state dir (`<config>/runtime/custody_station`): the driver's

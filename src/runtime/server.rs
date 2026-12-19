@@ -285,6 +285,9 @@ pub async fn serve(
     ) {
         Ok(mut bridge) => {
             bridge.set_start_mode(app.host_mode.clone());
+            // `atem cred unlock`'s run, which the r9 carrier joins
+            // (unlock custody, #234).
+            bridge.set_unlocks(options.ops.unlocks.clone());
             (Some(bridge), None)
         }
         // Stopped while it waited for the journal's lock: nothing was

@@ -62,11 +62,38 @@
 //! for room (a new alert finding none gets no hint, a counted runtime.log
 //! line; `alert_list` still lists it). A broker restart ends them, as it
 //! ends the approvals': alerts raised before it get no hint again.
+//!
+//! **`unlock_requested` hints** (§R9.9's third kind; unlock custody,
+//! e2e-encryption.md "Unlock custody (#234)", "Unlock requests: the
+//! carrier"; behind `host.unlock`, the debug-only custody gate until the
+//! cutover): for each unlock the runtime asks ([`HostPush::unlock_opened`],
+//! its first hints within 120 s of the unlock's `created_at`, which the
+//! runtime makes sure of by handing it over only while the link can carry
+//! them), one hint per unlock custodian at the head (a native member in
+//! effect holding `manage` with a P-256 `auth_key`, `custody::custodians`),
+//! the request's hash sealed to each one's `enc_key`, signed through the
+//! core's `HostUnlock` (each custodian hinted once). A custodian promoted
+//! while the unlock is open gets its own hint at the next pass
+//! ([`HostPush::unlock_custodians`]: signed then, with the unlock's
+//! `expires_at`); one no longer a custodian is never sent its hint again
+//! ([`HostPush::sync_recipients`]). When the unlock ends the runtime
+//! resolves it ([`HostPush::unlock_closed`]: its own expiry, or the end of
+//! its run for both of a retry's `unlock_id`s, `close_unlocks`): the
+//! resolved hint replaces its opens still waiting and goes until the relay
+//! acknowledges it. Kept apart from the approvals and the alerts (by
+//! `unlock_id`): at most [`MAX_UNLOCKS`], a published one never forgotten
+//! for room; the same suppression (an unlock asked while push is
+//! suppressed gets no hint, and suppression drops every tracked one), the
+//! same message bounds, and no guard on Atem's side (its window is the
+//! relay's to judge). [`HostPush::unlock_delivered`] tells the runtime
+//! which unlocks had an open hint acknowledged (`atem cred unlock`'s
+//! "no hint delivered").
 use super::HostKey;
 use atem_client::membership::Membership;
 use atem_client::push::{
     self, AlertHint, AlertKey, AlertPlain, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain,
-    HostApproval, Identity, Outbox, SeenOutcome, Verifier,
+    HostApproval, HostUnlock, Identity, Outbox, SeenOutcome, UnlockHint, UnlockKey, UnlockPlain,
+    UnlockReason, Verifier,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -91,6 +118,9 @@ pub const MAX_ALERTS: usize = 64;
 pub const ALERT_HINT_LIFETIME_MS: u64 = push::MAX_HINT_LIFETIME_MS;
 /// How long after `expires_at` the outbox still resends (§R9.9).
 const RESEND_AFTER_EXPIRY_MS: u64 = push::CLIENT_SKEW_MS;
+/// Unlocks whose `unlock_requested` hints are tracked at most (a run
+/// holds two; an ended one waits for its resolved hint's ack).
+pub const MAX_UNLOCKS: usize = 16;
 
 fn log(line: &str) {
     eprintln!("atem runtime: r9: push: {line}");
@@ -133,6 +163,29 @@ struct TrackedAlert {
     published: bool,
 }
 
+/// One unlock's `unlock_requested` hints on the host.
+struct TrackedUnlock {
+    unlock: HostUnlock,
+    plain: UnlockPlain,
+    /// Each unacknowledged hint and when it was first queued.
+    unacked: BTreeMap<Identity, u64>,
+    /// Its hints were handed to the link (or acknowledged): the relay may
+    /// hold them, so its lifecycle is kept to the end.
+    published: bool,
+    /// An open hint of it was acknowledged.
+    delivered: bool,
+}
+
+impl TrackedUnlock {
+    fn opens(&self) -> Vec<Identity> {
+        self.unacked
+            .keys()
+            .filter(|id| matches!(id, Identity::UnlockOpen { .. }))
+            .cloned()
+            .collect()
+    }
+}
+
 /// What `atem status` shows of the relay delivery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushStatus {
@@ -163,6 +216,9 @@ pub struct HostPush {
     alert_order: VecDeque<String>,
     /// New alerts that got no hint because every tracked one is published.
     unhinted_alerts: u64,
+    /// The unlocks' `unlock_requested` hints, by `unlock_id`.
+    unlocks: BTreeMap<String, TrackedUnlock>,
+    unlock_order: VecDeque<String>,
 }
 
 /// What signing needs: the verified log, the host's key.
@@ -504,6 +560,211 @@ impl HostPush {
         self.alert_order.iter().cloned().collect()
     }
 
+    /// An unlock asked at `created_at` (the runtime's request, on the host
+    /// clock; `now` the host clock): its open hints, one per custodian at
+    /// the head (`plain` its request's hash, sealed to each), queued and
+    /// sent while the link is up. Gives the custodians hinted (none when
+    /// the head has no custodian; nothing new for an unlock already
+    /// tracked), or why no hint goes: suppressed, its first hints more than
+    /// 120 s from `created_at` (the relay would refuse them, `skew`), no
+    /// room, or a hint that couldn't be signed.
+    pub fn unlock_opened(
+        &mut self,
+        key: UnlockKey,
+        created_at: u64,
+        plain: &UnlockPlain,
+        signer: Option<Signer<'_>>,
+        now: u64,
+    ) -> Result<Vec<String>, String> {
+        let unlock_id = key.unlock_id.clone();
+        if self.unlocks.contains_key(&unlock_id) {
+            return Ok(Vec::new());
+        }
+        let Some(signer) = self.usable(signer) else {
+            let why = self.suppressed.unwrap_or(NO_LIST).to_string();
+            log(&format!("unlock {unlock_id}: no hint ({why})"));
+            return Err(why);
+        };
+        if now.abs_diff(created_at) > push::RELAY_SKEW_MS {
+            let why = format!(
+                "its first hints would be signed more than {} s from its request",
+                push::RELAY_SKEW_MS / 1000
+            );
+            log(&format!("unlock {unlock_id}: no hint ({why})"));
+            return Err(why);
+        }
+        let mut unlock = HostUnlock::new(key, created_at).map_err(|e| {
+            log(&format!("unlock {unlock_id}: no hint ({e})"));
+            e.to_string()
+        })?;
+        if self.unlocks.len() >= MAX_UNLOCKS && !self.make_unlock_room() {
+            let why = format!("{MAX_UNLOCKS} published unlocks resolving");
+            log(&format!("unlock {unlock_id}: no hint ({why})"));
+            return Err(why);
+        }
+        let objects = unlock
+            .open_hints(&signer.key.keys, &signer.key.id, signer.log, plain, now)
+            .map_err(|e| {
+                log(&format!("unlock {unlock_id}: no hint ({e})"));
+                e.to_string()
+            })?;
+        let hints = verified_unlock_hints(&unlock_id, &objects, signer.log, now);
+        let tracked = TrackedUnlock {
+            unlock,
+            plain: plain.clone(),
+            unacked: hints.iter().map(|h| (h.identity(), now)).collect(),
+            published: self.link && !hints.is_empty(),
+            delivered: false,
+        };
+        let custodians = recipients_of(&hints);
+        if hints.is_empty() {
+            log(&format!("unlock {unlock_id}: no custodian at the head"));
+        } else {
+            let message = self.outbox.send_unlock_hints(&hints, now);
+            self.queue(message);
+            log(&format!(
+                "unlock {unlock_id}: {} sealed hint(s)",
+                hints.len()
+            ));
+        }
+        self.unlock_order.push_back(unlock_id.clone());
+        self.unlocks.insert(unlock_id, tracked);
+        Ok(custodians)
+    }
+
+    /// The pass: each unlock still open gets a hint for every custodian at
+    /// the head that has none yet (one promoted while it is open: "the host
+    /// resends the hints when its custodian set changes"), signed now with
+    /// the unlock's `expires_at`. Gives, per unlock, the custodians hinted
+    /// now.
+    pub fn unlock_custodians(
+        &mut self,
+        signer: Option<Signer<'_>>,
+        now: u64,
+    ) -> Vec<(String, Vec<String>)> {
+        let Some(signer) = self.usable(signer) else {
+            return Vec::new();
+        };
+        let mut hinted = Vec::new();
+        let mut messages = Vec::new();
+        for (unlock_id, t) in self.unlocks.iter_mut() {
+            if t.unlock.is_closed() || now >= t.unlock.expires_at {
+                continue;
+            }
+            let objects = match t.unlock.open_hints(
+                &signer.key.keys,
+                &signer.key.id,
+                signer.log,
+                &t.plain,
+                now,
+            ) {
+                Ok(objects) => objects,
+                Err(e) => {
+                    log(&format!("unlock {unlock_id}: no hint ({e})"));
+                    continue;
+                }
+            };
+            if objects.is_empty() {
+                continue;
+            }
+            let hints = verified_unlock_hints(unlock_id, &objects, signer.log, now);
+            if hints.is_empty() {
+                continue;
+            }
+            for h in &hints {
+                t.unacked.insert(h.identity(), now);
+            }
+            t.published |= self.link;
+            let custodians = recipients_of(&hints);
+            log(&format!(
+                "unlock {unlock_id}: sealed hint(s) for {}, a custodian since it was asked",
+                custodians.join(", ")
+            ));
+            messages.push(self.outbox.send_unlock_hints(&hints, now));
+            hinted.push((unlock_id.clone(), custodians));
+        }
+        for message in messages {
+            self.queue(message);
+        }
+        hinted
+    }
+
+    /// These unlocks ended (`reason`: an unlock's own expiry, or the end of
+    /// its run, `close_unlocks`): each one's resolved hint, once, replaces
+    /// its opens still waiting and is sent until acknowledged. An unlock
+    /// not tracked (never hinted) has nothing to resolve.
+    pub fn unlock_closed(
+        &mut self,
+        unlock_ids: &[String],
+        reason: UnlockReason,
+        signer: Option<Signer<'_>>,
+        now: u64,
+    ) {
+        let Some(signer) = self.usable(signer) else {
+            for unlock_id in unlock_ids {
+                self.forget_unlock(unlock_id);
+            }
+            return;
+        };
+        for unlock_id in unlock_ids {
+            let Some(t) = self.unlocks.get_mut(unlock_id) else {
+                continue;
+            };
+            let object = match t
+                .unlock
+                .close(&signer.key.keys, &signer.key.id, reason, now)
+            {
+                Ok(Some(object)) => object,
+                Ok(None) => continue,
+                Err(e) => {
+                    log(&format!("unlock {unlock_id}: no resolved hint ({e})"));
+                    self.forget_unlock(unlock_id);
+                    continue;
+                }
+            };
+            let hint = match UnlockHint::verify(&object, signer.log, now, Verifier::Client) {
+                Ok(hint) => hint,
+                Err(r) => {
+                    // Stale (past `expires_at + 300 s`): nothing to close.
+                    log(&format!(
+                        "unlock {unlock_id}: no resolved hint ({})",
+                        r.code()
+                    ));
+                    self.forget_unlock(unlock_id);
+                    continue;
+                }
+            };
+            let t = self.unlocks.get_mut(unlock_id).expect("tracked");
+            let opens = t.opens();
+            for id in &opens {
+                t.unacked.remove(id);
+            }
+            t.unacked.insert(hint.identity(), now);
+            if !t.published {
+                // No open of it ever went out: no prompt to close.
+                self.outbox.on_ack(&opens);
+                self.forget_unlock(unlock_id);
+                continue;
+            }
+            self.outbox.on_ack(&opens);
+            log(&format!(
+                "unlock {unlock_id}: resolved ({})",
+                reason.as_str()
+            ));
+            let message = self.outbox.send_unlock_hints(&[hint], now);
+            self.queue(message);
+        }
+    }
+
+    /// The unlocks one of whose open hints the relay acknowledged.
+    pub fn unlock_delivered(&self) -> Vec<String> {
+        self.unlocks
+            .iter()
+            .filter(|(_, t)| t.delivered)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// The relay's `push_ack` (any other relay message is ignored): each
     /// identity it names is done; an acknowledged resolved hint ends its
     /// approval, an alert whose every hint is acknowledged ends its
@@ -545,6 +806,33 @@ impl HostPush {
         }
         for id in acknowledged {
             self.forget_alert(&id);
+        }
+        let mut resolved = Vec::new();
+        for ack in &acks {
+            match ack {
+                Identity::UnlockOpen { key, .. } => {
+                    if let Some(t) = self.unlocks.get_mut(&key.unlock_id)
+                        && t.unlock.key == *key
+                        && t.unacked.remove(ack).is_some()
+                    {
+                        matched += 1;
+                        t.published = true;
+                        t.delivered = true;
+                    }
+                }
+                Identity::UnlockResolved { key } => {
+                    if let Some(t) = self.unlocks.get(&key.unlock_id)
+                        && t.unlock.key == *key
+                    {
+                        matched += usize::from(t.unacked.contains_key(ack));
+                        resolved.push(key.unlock_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in resolved {
+            self.forget_unlock(&id);
         }
         matched
     }
@@ -604,6 +892,34 @@ impl HostPush {
                 emptied.push(id.clone());
             }
         }
+        // An unlock's hints go to its custodians: one no longer a custodian
+        // at the head (removed, demoted) is never sent its hint again (read
+        // only while an unlock is tracked: never with the gate off).
+        let custodians: std::collections::BTreeSet<String> = if self.unlocks.is_empty() {
+            Default::default()
+        } else {
+            atem_client::custody::custodians(membership)
+                .into_iter()
+                .map(|c| c.device_id)
+                .collect()
+        };
+        for (id, t) in self.unlocks.iter_mut() {
+            let stale: Vec<Identity> = t
+                .unacked
+                .keys()
+                .filter(|i| matches!(i, Identity::UnlockOpen { device_id, .. } if !custodians.contains(device_id)))
+                .cloned()
+                .collect();
+            for i in stale {
+                if let Identity::UnlockOpen { device_id, .. } = &i {
+                    log(&format!(
+                        "unlock {id}: {device_id} is no longer a custodian; its hint is not sent again"
+                    ));
+                }
+                t.unacked.remove(&i);
+                gone.push(i);
+            }
+        }
         if gone.is_empty() {
             return 0;
         }
@@ -656,6 +972,11 @@ impl HostPush {
         for t in self.alerts.values_mut() {
             t.published = true;
         }
+        for t in self.unlocks.values_mut() {
+            if !t.unacked.is_empty() {
+                t.published = true;
+            }
+        }
         for m in self.outbox.reconnect(now) {
             self.queue(m);
         }
@@ -671,16 +992,21 @@ impl HostPush {
     /// The device list was pinned again or removed: every approval's and
     /// alert's hints belong to the old identity and are dropped.
     pub fn reset(&mut self) {
-        if !self.approvals.is_empty() || !self.alerts.is_empty() {
-            // Main's line while no alert is tracked (always, with the hook
-            // off).
+        if !self.approvals.is_empty() || !self.alerts.is_empty() || !self.unlocks.is_empty() {
+            // Main's line while no alert or unlock is tracked (always, with
+            // the hooks off).
             let alerts = if self.alerts.is_empty() {
                 String::new()
             } else {
                 format!(" and {} alert(s)", self.alerts.len())
             };
+            let unlocks = if self.unlocks.is_empty() {
+                String::new()
+            } else {
+                format!(" and {} unlock(s)", self.unlocks.len())
+            };
             log(&format!(
-                "{} approval(s){alerts} dropped (the device list changed)",
+                "{} approval(s){alerts}{unlocks} dropped (the device list changed)",
                 self.approvals.len()
             ));
         }
@@ -708,6 +1034,7 @@ impl HostPush {
             .values()
             .flat_map(|t| t.unacked.values())
             .chain(self.alerts.values().flat_map(|t| t.unacked.values()))
+            .chain(self.unlocks.values().flat_map(|t| t.unacked.values()))
             .min()
             .copied();
         PushStatus {
@@ -816,6 +1143,47 @@ impl HostPush {
         for id in expired {
             self.forget_alert(&id);
         }
+        let ended: Vec<String> = self
+            .unlocks
+            .iter()
+            .filter(|(_, t)| now >= t.unlock.expires_at.saturating_add(RESEND_AFTER_EXPIRY_MS))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            self.forget_unlock(&id);
+        }
+    }
+
+    /// Forgets one tracked unlock to make room, never a published one: the
+    /// oldest with nothing left to send, else one whose hints never went
+    /// out. False when there is none.
+    fn make_unlock_room(&mut self) -> bool {
+        let pick = |want: &dyn Fn(&TrackedUnlock) -> bool| {
+            self.unlock_order
+                .iter()
+                .find(|id| self.unlocks.get(*id).is_some_and(want))
+                .cloned()
+        };
+        let Some(victim) = pick(&|t: &TrackedUnlock| t.unacked.is_empty())
+            .or_else(|| pick(&|t: &TrackedUnlock| !t.published))
+        else {
+            return false;
+        };
+        log(&format!(
+            "unlock {victim}: forgotten to make room (nothing published left to finish)"
+        ));
+        self.forget_unlock(&victim);
+        true
+    }
+
+    /// Drops an unlock's hints and everything of them still waiting.
+    fn forget_unlock(&mut self, unlock_id: &str) {
+        if let Some(t) = self.unlocks.remove(unlock_id) {
+            // An acknowledged resolved ends every pending entry of its key.
+            self.outbox
+                .on_ack(&[Identity::UnlockResolved { key: t.unlock.key }]);
+        }
+        self.unlock_order.retain(|u| u != unlock_id);
     }
 
     /// Forgets one tracked alert to make room, never a published one (the
@@ -933,6 +1301,42 @@ impl HostPush {
             self.out.push_back(text);
         }
     }
+}
+
+/// An unlock's hints as signed, each verified as a custodian's app does
+/// (one that fails its own check is logged and dropped).
+fn verified_unlock_hints(
+    unlock_id: &str,
+    objects: &[atem_client::SignedObject],
+    log_of: &Membership,
+    now: u64,
+) -> Vec<UnlockHint> {
+    objects
+        .iter()
+        .filter_map(
+            |o| match UnlockHint::verify(o, log_of, now, Verifier::Client) {
+                Ok(h) => Some(h),
+                Err(r) => {
+                    log(&format!(
+                        "unlock {unlock_id}: a hint failed its own check ({})",
+                        r.code()
+                    ));
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+/// The custodians open unlock hints go to, by device id.
+fn recipients_of(hints: &[UnlockHint]) -> Vec<String> {
+    hints
+        .iter()
+        .filter_map(|h| match h.identity() {
+            Identity::UnlockOpen { device_id, .. } => Some(device_id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A `push_hint` whose hints don't fit [`MAX_MESSAGE_BYTES`] as several,

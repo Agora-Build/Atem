@@ -1603,6 +1603,21 @@ once; the first valid grant wins.
   - On a frozen or held list, push is suppressed and remote channels are
     fenced (§R9.4, §R9.9). Then only the Astation-link path to a custodian
     (below) can carry an unlock.
+  - Built on the host (plan row 11, behind the debug-only custody gate
+    until the cutover): `R9Host` lists `host.unlock` while custody runs and
+    refuses the ops in `host_enc_key_get`'s order; the bridge's carrier
+    (`runtime/custody/carrier.rs`) answers them from the command's run
+    (`unlock_pending` from the request's exact bytes; a grant judged by the
+    cred agent off the pass, one at a time, its `unlock_result` held until
+    then; a host fault `refused` and recorded nowhere; while a grant of the
+    run is with the agent no other end is final, and one the agent
+    accepts ends the run `Granted` whatever else waited, an owner's denial
+    held meanwhile then `ended`) and hands `HostPush` each
+    unlock's hints (the first only while Atem's link carries relay
+    messages, within 120 s of the request; a custodian promoted mid-unlock
+    hinted at the next pass, a demoted one no more; the resolved hint at
+    the request's expiry or the run's end, both of a retry's). Session-v1
+    R9.9 and R9.15, "The host".
 - **`atem cred unlock`.**
   - It asks every custodian through the hints.
   - When the paired Astation is a custodian at the committed head and
@@ -1642,9 +1657,33 @@ once; the first valid grant wins.
   request still waiting on the link (one waits at a time). A retry the
   agent can't begin is shown, and the unlock goes on. No v1 rotation
   or escrow follows the unlock: rotating to the custodians is the runtime's
-  driver's (row 9). Until the r9 carrier (row 11) the link is the only
-  path, so the unlock ends once the link answered every request, or they
-  expired.
+  driver's (row 9).
+
+  Built for both paths at once (plan row 11, `src/memory/custody_unlock.rs`,
+  `src/runtime/custody/{unlock,carrier}.rs`, `custody/unlock_pass.rs`,
+  behind the same gate): one run per command, shared by the link and the
+  r9 carrier (`Unlocks`, the core's `UnlockRun` with each request's exact
+  bytes, the memo, the hints' orders). The command starts the run and its
+  hints at once; it asks for the paired Astation's link without waiting
+  for it and, when that Astation is a custodian, sends the requests still
+  open on the link once it is up (the retry's too). It waits until the
+  unlock ends (a grant, the owner's denial, or expiry: 300 s from each
+  request's `created_at` on the host clock), with no Astation link at all,
+  and when the paired Astation isn't a custodian (the hints alone); a link
+  that closes ends only its own path. Refusals recorded on either path are
+  shown as they come, and either path's recorded `storage_kid_not_current`
+  may start the retry. The agent is bound to the pairing as the command
+  started (a grant after `atem unpair` is dropped), not to a link. With no
+  custodian at the committed head (or no list) it stops at once with the
+  reset steps. At expiry it names the recorded refusals; with none, and no
+  link used and no hint the relay acknowledged, it says no custodian was
+  reached. `K` is then asked for on the link; with no link the command
+  says to run it again once Astation is connected. An r9 custodian's
+  "Deny and revoke" is named in the error only (its `remove_host` entry is
+  the revocation; Atem's reading of O16). **A runtime restart ends the
+  unlock** (Atem's decision): the record is in memory, the command runs
+  inside the runtime and ends with it, and the agent's `E` of it is
+  dropped by the next unlock's begin.
 
 **A custodian's checks of an unlock request** (**agreed with Astation, #120
 7727695614**). `atem-unlock-request-v1` is unchanged: account, device_id,

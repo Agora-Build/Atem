@@ -2227,7 +2227,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9, no host sends it yet) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by a host behind its debug-only custody gate until the cutover, R9.15) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | `atem-host-route-proxy` (agreed with Astation 2026-11-16, #174 comment 6919776085) | `atem-host-route-proxy-v1` | the host's `host_channel_key` (R9.7b, "Through Astation's `:8080` proxy": the host route proof's fields, its own kind, never a relay route) |
@@ -5066,8 +5066,9 @@ custody (#234)", "Unlock requests: the carrier"; **agreed with Astation,
 #120 7727695614**, its ack and a retry's resolutions **agreed with
 Astation, #234 7777373284**; built in the shared core, `atem_client::push`,
 row 4 of the custody build, exported by the bindings as
-`verify_unlock_hint`, `UnlockHint` and `PushHintBook::offer_unlock`; no host
-sends it yet, R9.15). A locked host
+`verify_unlock_hint`, `UnlockHint` and `PushHintBook::offer_unlock`; sent
+by the host behind its debug-only custody gate until the cutover, row 11,
+R9.15). A locked host
 asks every unlock custodian at its committed head (a native member in
 effect holding `manage` with a P-256 `auth_key`) to answer one unlock
 request. A third body of the same `type` and label, told apart by `kind`,
@@ -5134,6 +5135,17 @@ with a `state`:
   (`RelayLedger`). Under the owner's desktop-first rule the Station may
   hold a phone's push up to 60 s while a desktop custodian is active, the
   mobile stage's own 60 s. No seen.
+- **The host** (built, row 11 of the custody build; `r9/push.rs`'s
+  `HostPush::unlock_opened`, `unlock_custodians`, `unlock_closed`): an
+  unlock's first hints are signed only while Atem's link carries relay
+  messages, within 120 s of the request's `created_at` (later, the relay
+  would refuse them `skew`: that unlock gets none, and `atem cred unlock`
+  says so); a custodian promoted while it is open is hinted at the next
+  pass, one demoted or removed never sent its hint again; kept apart from
+  the approvals and the alerts (at most 16 unlocks tracked, a published
+  one never forgotten for room), with the same suppression (a frozen,
+  held or faulted list, a halted journal: no hint, and what was queued is
+  dropped) and message bounds; no guard on Atem's side.
 
 **Verification** (relay and clients; `now` is the verifier's clock):
 signature by the newest `add_host` key of `host_id` in its verified log;
@@ -6251,7 +6263,7 @@ ops, one that lists neither it nor `host.native_mail`).
   observes is in their `expect` steps. Atem's unit tests pin what the
   fixtures can't show (the turn check coming first, the 60 s bound).
 
-### R9.15 Unlock custody's carrier (`host.unlock`; built in the shared core, no host lists it yet)
+### R9.15 Unlock custody's carrier (`host.unlock`; built, behind the host's debug-only custody gate until the cutover)
 
 A locked host asks every unlock custodian at its committed head to release
 its storage key (e2e-encryption.md "Unlock custody (#234)", "Unlock
@@ -6267,8 +6279,9 @@ refusal is §7's `error{re, code, detail?}`. There is no `request_id`: the
 `send_unlock_answer`, `principal::Need::Unlock`), and the bindings export
 it (`ClientConnection::send_unlock_get` with the hint's `UnlockPlain`,
 `send_unlock_answer`, the messages' builders and readers;
-atem-client-bindings.md "Unlock custody (#234)"); the host's side is a
-later row of the custody build.
+atem-client-bindings.md "Unlock custody (#234)"). The host's side is built
+(row 11 of the custody build, behind the debug-only custody gate, the hook
+`host.unlock`, until the cutover; "The host" below).
 
 - **The feature** is `host.unlock`, listed in every welcome on a host with
   a pinned list once the host serves it (behind a debug-only hook until
@@ -6347,7 +6360,8 @@ later row of the custody build.
   cred agent unavailable, a file busy) is never recorded, so its resend is
   judged afresh (the shared core's `AnswerMemo`: `asked`, `knows`,
   `record` of a `Final` judgement, `prune`). Whether an unlock outlives a
-  runtime restart is the host's (the memo is in memory).
+  runtime restart is the host's (the memo is in memory): on Atem's, it
+  doesn't ("The host" below).
 - The owner's denial, which ends the unlock, is `accepted`, as a grant
   that ends it is.
 - The wire's reader takes a `grant`'s shape only; its statement, signature
@@ -6366,8 +6380,61 @@ later row of the custody build.
   fields) and lossless (`revoked` and `held` kept as sent), so the same
   digest means the same fields the host judges.
 
+**The host** (built, row 11 of the custody build, behind the debug-only
+custody gate until the cutover; `runtime/custody/{unlock,carrier}.rs`,
+`custody/unlock_pass.rs`, `r9/mod.rs`'s `unlock_op`):
+- The welcome lists `host.unlock` while the runtime's custody runs (its
+  gate on a host with a pinned list), hosting on or off. `R9Host` refuses in
+  R31's order, the custodian checked with the key it was admitted with, and
+  hands each op to the runtime, which holds the unlock (more than 64 ops
+  waiting: `busy`, a host failure).
+- One record per `atem cred unlock` (`Unlocks`), which the command's
+  Astation-link path and this r9 path share: the core's `UnlockRun`, each
+  request's exact statement and signature (what `unlock_pending` hands
+  out), the memo, and what the command and the bridge haven't seen yet.
+  The first grant that verifies and opens the host's file wins, on either
+  path (the cred agent unlocks once; a grant judged after finds it
+  `already_unlocked`: `ended`).
+- **The agent's acceptance is the run's end** (row 11's review): the
+  record counts the run's grants with the agent, on both paths. While
+  any is out no other end is final: no request expires, the owner's
+  denial (on either path) waits as the run's pending end, its
+  `unlock_result` held with it, and so does the command's going away;
+  fetches and new grants are answered as for an ended unlock. A grant the
+  agent accepts ends the run `Granted` (`accepted`, named by its signer),
+  even when its own request's time passed meanwhile, resolving every
+  unlock of the run (a retry's too); a held denial then gets `ended`.
+  When every grant out was refused, the end that waited applies (the
+  denial `accepted`). The hold lasts while any grant of the run is with
+  the agent or queued for it: up to 16 judgements one after another,
+  each bounded by the agent client's 30 s wait for a reply. A grant whose
+  judgement can't finish still releases the hold: the command's going
+  away releases its link grant, and a judgement that fails (a panic
+  included) answers `refused`, recorded nowhere. During the hold a
+  request whose time has passed takes no new grant and is no longer
+  handed out: only the grants already out are judged.
+- A grant is judged by the cred agent off the runtime's pass (steps 1 to
+  5 and the sealed file), one at a time on one thread, the rest waiting in
+  order (at most 16; more is `busy`); its `unlock_result` waits for that
+  answer. The same answer from the same custodian while its first copy
+  waits, is judged or is held waits for that copy's outcome (at most 8
+  copies; more is `busy`), never a second judgement. A fault of the host's
+  own (the agent unavailable, a file it couldn't read) is answered
+  `refused` and recorded nowhere.
+- Each request expires 300 s after its `created_at` on the host clock;
+  the unlock ends `expired` with the last. The command waits until the
+  unlock ends, with no Astation link at all, and when the paired Astation
+  isn't a custodian.
+- **A runtime restart ends the unlock** (Atem's decision, the custody
+  plan's row 11): the record is in memory, as an approval's push state is;
+  `atem cred unlock` runs inside the runtime and ends with it, and the cred
+  agent's `E` of that unlock is dropped by the next unlock's begin. A
+  custodian's answer to the lost unlock then gets `stale_target`.
+
 Vectors: `r9-vectors-push-hint`'s `unlock_ops` (every op's messages, read or
 refused), `unlock_errors` and `unlock_same_answers` (R39's cases among them;
 R9.9). Tests: the
 core's `tests/unlock_ops.rs` and `client_e2e.rs`'s `unlock_ops` module,
-against a stand-in host that serves the ops in the order above.
+against a stand-in host that serves the ops in the order above; the host's
+`r9/unlock_tests.rs`, `runtime/custody/{unlock,carrier}_tests.rs`, and
+`tests/custody_unlock_binary.rs` end to end.
