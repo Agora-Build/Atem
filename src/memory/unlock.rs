@@ -1,47 +1,27 @@
-//! The CLI side of unlock and storage-key rotation (`atem cred …`, and the
-//! first escrow in `atem pair`): carries the cred agent's requests to the home
-//! Astation and Astation's answers back. The storage key never passes
-//! through here in plain form. Every agent call runs on a blocking thread
-//! (`cred_agent::blocking`): the client's socket I/O must not stall the runtime.
-//! See designs/e2e-encryption.md "Unlock policy" and "Keys on disk (atem)".
-use anyhow::{Context, Result, anyhow, bail};
-use base64::{Engine, engine::general_purpose::STANDARD};
+//! The CLI side of `atem cred …` and what unlock custody's unlock shares
+//! (e2e-encryption.md "Unlock custody (#234)": the unlock itself is
+//! `custody_unlock.rs`'s): the Astation link's encryption messages, a
+//! missing `K` asked for after an unlock, the key files' problems, `atem
+//! cred lock`. v1's unlock through the home Astation and its storage-key
+//! escrow (`storageKey*`) are retired at unlock custody's cutover (owner
+//! decision 2026-12-16). The storage key never passes through here in plain
+//! form. Every agent call runs on a blocking thread (`cred_agent::blocking`):
+//! the client's socket I/O must not stall the runtime.
+use anyhow::{Result, anyhow, bail};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::memory::cred_agent::{CredAgentApi, LOCKED, RESET, blocking, running_agent};
 use crate::memory::device_keys::UnlockAuthKey;
-use crate::memory::encoding::dec;
-use crate::memory::cred_agent::{
-    CredAgentApi, LOCKED, RESET, blocking, build_unlock_request, running_agent,
-};
-use crate::memory::statements::{SignedWire, StorageRotate};
-use crate::memory::storage_key::{
-    SealedDeviceKeys, StorageRotation, UnlockGrantWire, check_storage_ack, check_unlock_grant,
-};
-use crate::memory::trust::{AstationTrust, TrustStore};
+use crate::memory::storage_key::SealedDeviceKeys;
+use crate::memory::trust::TrustStore;
 use crate::memory::verification::key_needed;
 use crate::paths::CredPaths;
 use crate::runtime::protocol::PrintLevel;
 use crate::websocket_client::{AstationClient, AstationMessage};
 
-/// Touch ID may take a while: the user may have to walk to the Mac.
+/// Touch ID may take a while: the owner may have to walk to a custodian.
 pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(300);
-/// Rotation needs no prompt, only a device signature.
-pub const ROTATION_TIMEOUT: Duration = Duration::from_secs(60);
-/// Handing the storage key to Astation outside an unlock: an Astation that
-/// stores storage keys answers at once; one that doesn't never answers, so
-/// don't keep the user waiting a full rotation timeout.
-pub const ESCROW_TIMEOUT: Duration = Duration::from_secs(15);
-/// Once Astation has already left a handover unanswered, retry only briefly.
-pub const ESCROW_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long to wait for Astation to store a handed-over storage key.
-fn escrow_wait(paths: &CredPaths) -> Duration {
-    let unanswered = TrustStore::load_from(&paths.trust)
-        .map(|trust| trust.escrow_unanswered())
-        .unwrap_or(false);
-    if unanswered { ESCROW_RETRY_TIMEOUT } else { ESCROW_TIMEOUT }
-}
 
 /// What unlock and rotation need from an Astation connection.
 pub(crate) trait AstationLink {
@@ -136,11 +116,6 @@ pub(crate) async fn apply_encryption_message<L: AstationLink>(link: &mut L, mess
 /// The next message `wanted` accepts within `wait`, applying encryption
 /// messages on the way and skipping other unrelated traffic and replies
 /// `wanted` rejects (stale or forged ones).
-///
-/// Unsigned refusals (`unlockDenied`, `storageKeyRejected`) are accepted and
-/// end the flow. They only cost liveness: a relay that can forge one can
-/// as well drop every reply, and neither unlocks, rotates or abandons
-/// anything by itself (an abandon is still the agent's decision).
 async fn next_reply<L: AstationLink>(
     link: &mut L,
     wait: Duration,
@@ -161,9 +136,7 @@ async fn next_reply<L: AstationLink>(
         .map_err(|_| anyhow!(NoAnswer(waiting_for.to_string())))?
 }
 
-/// Astation sent nothing `next_reply` accepts before the wait ran out. An
-/// Astation without storage-key support drops these messages silently, so
-/// that is all atem can see of it.
+/// Astation sent nothing `next_reply` accepts before the wait ran out.
 #[derive(Debug)]
 pub struct NoAnswer(pub String);
 
@@ -174,30 +147,6 @@ impl std::fmt::Display for NoAnswer {
 }
 
 impl std::error::Error for NoAnswer {}
-
-/// The pins of `astation_id` (blocking: file read).
-fn home_pins(paths: &CredPaths, astation_id: &str) -> Result<AstationTrust> {
-    TrustStore::load_from(&paths.trust)?
-        .verified(astation_id)
-        .cloned()
-        .ok_or_else(|| anyhow!("this device isn't verified with Astation {astation_id}"))
-}
-
-/// Whether `grant` is the pinned Astation's answer to `request` (the
-/// statement this run sent). Anything else is skipped, not handed to the
-/// agent: its single-use key would be spent on a stale or forged reply.
-/// The agent runs the same check (`check_unlock_grant`) again.
-fn grant_answers(home: &AstationTrust, request: &str, grant: &UnlockGrantWire) -> bool {
-    STANDARD
-        .decode(request)
-        .is_ok_and(|request| check_unlock_grant(home, &request, grant).is_ok())
-}
-
-/// The new storage key id a rotation carries.
-fn rotation_kid(rotation: &StorageRotation) -> Result<String> {
-    let statement = STANDARD.decode(&rotation.rotate.statement)?;
-    Ok(StorageRotate::parse(&dec(&statement)?)?.new_storage_kid)
-}
 
 /// What is wrong with this device's key files, when it has a verified home
 /// Astation and they can't be unlocked as they are (the fix is the reset).
@@ -227,458 +176,6 @@ pub fn key_file_problem(paths: &CredPaths, trust: &TrustStore) -> Option<String>
         Ok(None) => Some("unlock_auth_key is missing".into()),
         Err(error) => Some(format!("unlock_auth_key is unreadable ({error:#})")),
     }
-}
-
-/// The agent's challenge as an `atem-unlock-request-v1` signed by the
-/// unlock-auth key (blocking: agent call and file read).
-fn signed_request(
-    agent: &dyn CredAgentApi,
-    paths: &CredPaths,
-    astation_id: &str,
-) -> Result<SignedWire> {
-    let challenge = agent.begin_unlock(astation_id)?;
-    let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)?
-        .ok_or_else(|| anyhow!("unlock_auth_key is missing. {RESET}"))?;
-    Ok(build_unlock_request(
-        &challenge,
-        &boot_id(),
-        now_secs(),
-        &unlock_auth,
-    ))
-}
-
-/// Whether an `unlockDenied` says the device was revoked: the `revoked`
-/// flag, or, from an Astation that doesn't send it yet, a reason saying so.
-/// An Astation that no longer knows the device (it forgets a revoked one)
-/// says the request "does not belong to this verified device".
-pub(crate) fn denial_revokes(reason: &str, revoked: bool) -> bool {
-    let reason = reason.to_lowercase();
-    revoked
-        || reason.contains("revoked")
-        || reason.contains("does not belong to this verified device")
-}
-
-/// Unlocks the agent through `astation_id` (the home Astation): the agent's
-/// single-use key goes out in a request signed by the unlock-auth key, and
-/// Astation's sealed, signed answer goes straight back to the agent. A grant
-/// that doesn't answer this request is skipped (until `wait` runs out).
-/// Returns the storage key id Astation released.
-pub(crate) async fn unlock_via<L: AstationLink>(
-    link: &mut L,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    astation_id: &str,
-    wait: Duration,
-) -> Result<String> {
-    let (request, home) = {
-        let (agent, paths, astation_id) = (agent.clone(), paths.clone(), astation_id.to_string());
-        blocking(move || {
-            let trust = TrustStore::load_from(&paths.trust)?;
-            if let Some(problem) = key_file_problem(&paths, &trust) {
-                bail!("this device's keys can't be unlocked: {problem}. {RESET}");
-            }
-            let home = home_pins(&paths, &astation_id)?;
-            Ok((signed_request(agent.as_ref(), &paths, &astation_id)?, home))
-        })
-        .await?
-    };
-    link.send(AstationMessage::UnlockRequest {
-        request: request.statement.clone(),
-        signature: request.signature,
-        unlock_id: None,
-    })
-    .await?;
-    let reply = next_reply(
-        link,
-        wait,
-        "to approve the unlock",
-        |message| match message {
-            AstationMessage::UnlockGrant {
-                grant,
-                encapped_key,
-                ciphertext,
-            } => grant_answers(
-                &home,
-                &request.statement,
-                &UnlockGrantWire {
-                    grant: grant.clone(),
-                    encapped_key: encapped_key.clone(),
-                    ciphertext: ciphertext.clone(),
-                },
-            ),
-            AstationMessage::UnlockDenied { .. } => true,
-            _ => false,
-        },
-    )
-    .await?;
-    match reply {
-        AstationMessage::UnlockGrant {
-            grant,
-            encapped_key,
-            ciphertext,
-        } => {
-            let (agent, astation_id) = (agent.clone(), astation_id.to_string());
-            let grant = UnlockGrantWire {
-                grant,
-                encapped_key,
-                ciphertext,
-            };
-            // The grant is Astation's answer to this request: what fails now
-            // is this device's key files.
-            blocking(move || agent.finish_unlock(&astation_id, &request.statement, &grant))
-                .await
-                .map_err(|error| {
-                    anyhow!(
-                        "Astation released the storage key, but this device's keys didn't open: {error:#}. If this keeps happening: {RESET}"
-                    )
-                })
-        }
-        AstationMessage::UnlockDenied {
-            reason, revoked, ..
-        } => {
-            if !denial_revokes(&reason, revoked) {
-                bail!("Astation denied the unlock: {}", shown(&reason));
-            }
-            // Unsigned (it came over the relay), so all it may cause is a
-            // note in cred/state.json; `atem unpair` then sets the old key
-            // files aside (renamed, never deleted) and `atem pair` verifies with
-            // new keys and a new safety code. A forged one costs a re-pair,
-            // never keys or trust.
-            let (path, astation_id, at) =
-                (paths.trust.clone(), astation_id.to_string(), now_secs());
-            let recorded = blocking(move || {
-                TrustStore::update(&path, |store| {
-                    store.record_revoked(&astation_id, at);
-                    Ok(())
-                })
-            })
-            .await;
-            let note = match recorded {
-                Ok(()) => String::new(),
-                Err(error) => format!(" (couldn't record it: {error:#})"),
-            };
-            bail!(
-                "Astation denied the unlock: {}; this device was revoked; run `atem unpair`, then `atem pair`, to set it up again{note}",
-                shown(&reason)
-            )
-        }
-        _ => unreachable!("filtered by next_reply"),
-    }
-}
-
-/// Rotates the storage key with `astation_id` (the home Astation): a
-/// rotation already pending in the agent is resent unchanged; otherwise a
-/// stale `.next` file left by a rotation that died is abandoned first, then a
-/// new rotation begins. Returns the new storage key id.
-pub(crate) async fn rotate_via<L: AstationLink>(
-    link: &mut L,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    astation_id: &str,
-    wait: Duration,
-) -> Result<String> {
-    let (home, pending, stale_next) = {
-        let (agent, paths, astation_id) = (agent.clone(), paths.clone(), astation_id.to_string());
-        blocking(move || {
-            let home = home_pins(&paths, &astation_id)?;
-            match agent.pending_rotation()? {
-                Some(rotation) => Ok((home, Some(rotation), None)),
-                None => Ok((
-                    home,
-                    None,
-                    SealedDeviceKeys::load_from(&paths.device_keys_next)?
-                        .map(|next| next.storage_kid),
-                )),
-            }
-        })
-        .await?
-    };
-    let rotation = match pending {
-        Some(rotation) => rotation,
-        None => {
-            if let Some(stale) = stale_next {
-                // The agent deletes the stale file before it signs.
-                let abandon = abandon_via_agent(agent, astation_id, &stale).await?;
-                link.send(AstationMessage::StorageKeyAbandon { abandon })
-                    .await?;
-            }
-            let (agent, astation_id) = (agent.clone(), astation_id.to_string());
-            blocking(move || agent.begin_rotation(&astation_id)).await?
-        }
-    };
-    send_rotation(link, agent, paths, astation_id, &home, rotation, wait).await
-}
-
-async fn abandon_via_agent(
-    agent: &Arc<dyn CredAgentApi>,
-    astation_id: &str,
-    storage_kid: &str,
-) -> Result<SignedWire> {
-    let (agent, astation_id, kid) = (
-        agent.clone(),
-        astation_id.to_string(),
-        storage_kid.to_string(),
-    );
-    blocking(move || agent.abandon_pending(&astation_id, &kid))
-        .await
-        .with_context(|| {
-            format!(
-                "Astation holds a pending storage key {} this device can't give up",
-                shown(storage_kid)
-            )
-        })
-}
-
-/// Phases 2 and 3 for `rotation`: send it, and on Astation's ack let the
-/// agent promote the new key and send its confirmation. An ack for another
-/// key (stale or forged) is skipped. When Astation is committed to another
-/// pending key, the agent abandons that key (only if no file of its own
-/// still needs it) and the same rotation is sent once more.
-async fn send_rotation<L: AstationLink>(
-    link: &mut L,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    astation_id: &str,
-    home: &AstationTrust,
-    rotation: StorageRotation,
-    wait: Duration,
-) -> Result<String> {
-    let new_kid = rotation_kid(&rotation)?;
-    let mut abandoned = false;
-    loop {
-        link.send(AstationMessage::StorageKeyRotate {
-            rotate: rotation.rotate.clone(),
-            encapped_key: rotation.encapped_key.clone(),
-            ciphertext: rotation.ciphertext.clone(),
-        })
-        .await?;
-        let reply =
-            match next_reply(
-                link,
-                wait,
-                "to store the new storage key",
-                |message| match message {
-                    AstationMessage::StorageKeyAck { ack } => {
-                        check_storage_ack(home, &new_kid, ack).is_ok()
-                    }
-                    AstationMessage::StorageKeyRejected { .. } => true,
-                    _ => false,
-                },
-            )
-            .await
-            {
-                Ok(reply) => reply,
-                Err(error) => {
-                    if error.downcast_ref::<NoAnswer>().is_some() {
-                        // Before any escrow was confirmed, `atem status`
-                        // says Astation may not take storage keys yet.
-                        let path = paths.trust.clone();
-                        let _ = blocking(move || {
-                            TrustStore::update(&path, |store| {
-                                store.record_escrow_unanswered();
-                                Ok(())
-                            })
-                        })
-                        .await;
-                    }
-                    return Err(error);
-                }
-            };
-        match reply {
-            AstationMessage::StorageKeyAck { ack } => {
-                let (agent, astation_id) = (agent.clone(), astation_id.to_string());
-                let (storage_kid, confirm) =
-                    blocking(move || agent.confirm_rotation(&astation_id, &ack)).await?;
-                // The new key is in place here and Astation holds it as
-                // pending, which the next unlock (naming it) settles.
-                if let Err(error) = link
-                    .send(AstationMessage::StorageKeyConfirm { confirm })
-                    .await
-                {
-                    link.print(
-                        PrintLevel::Warn,
-                        &format!(
-                            "⚠️  The storage key was rotated ({storage_kid}), but the confirmation didn't reach Astation ({error:#}); Astation settles it at the next unlock."
-                        ),
-                    );
-                }
-                return Ok(storage_kid);
-            }
-            AstationMessage::StorageKeyRejected {
-                reason,
-                pending_kid: Some(pending_kid),
-            } if !abandoned => {
-                let abandon = abandon_via_agent(agent, astation_id, &pending_kid)
-                    .await
-                    .with_context(|| {
-                        format!("Astation refused the new storage key: {}", shown(&reason))
-                    })?;
-                link.send(AstationMessage::StorageKeyAbandon { abandon })
-                    .await?;
-                abandoned = true;
-            }
-            AstationMessage::StorageKeyRejected {
-                reason,
-                pending_kid,
-            } => match pending_kid {
-                Some(kid) => bail!(
-                    "Astation refused the new storage key (pending key {}): {}",
-                    shown(&kid),
-                    shown(&reason)
-                ),
-                None => bail!("Astation refused the new storage key: {}", shown(&reason)),
-            },
-            _ => unreachable!("filtered by next_reply"),
-        }
-    }
-}
-
-/// Hands the storage key to the home Astation when the agent holds one
-/// Astation doesn't have yet (after a first verification, or after the
-/// agent sealed a plain `device_keys` file). A rotation already pending in
-/// the agent (e.g. the verification's escrow whose ack was lost) is resent
-/// unchanged, never begun again. `None` when there is nothing to send.
-pub(crate) async fn escrow_if_needed<L: AstationLink>(
-    link: &mut L,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    astation_id: &str,
-) -> Result<Option<String>> {
-    if TrustStore::load_from(&paths.trust)?.home() != Some(astation_id) {
-        return Ok(None);
-    }
-    let (status, pending) = {
-        let agent = agent.clone();
-        blocking(move || Ok((agent.status()?, agent.pending_rotation()?))).await?
-    };
-    if pending.is_none() && (!status.unlocked || status.escrowed) {
-        return Ok(None);
-    }
-    let wait = escrow_wait(paths);
-    rotate_via(link, agent, paths, astation_id, wait)
-        .await
-        .map(Some)
-}
-
-/// What `atem pair` did about the storage key.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PairEscrow {
-    /// Astation now holds this storage key.
-    Escrowed(String),
-    /// The storage key belongs to this home Astation, not the one paired with.
-    HeldByHome(String),
-    /// Nothing to hand over.
-    Nothing,
-}
-
-/// `atem pair`'s first escrow, in the same run: sends `escrow` (the
-/// verification's `outcome.escrow`, already begun in the agent) and confirms
-/// it; without one, hands over any storage key Astation doesn't hold yet.
-pub(crate) async fn pair_escrow<L: AstationLink>(
-    link: &mut L,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    astation_id: &str,
-    escrow: Option<StorageRotation>,
-) -> Result<PairEscrow> {
-    let Some(rotation) = escrow else {
-        // Only the home Astation holds the storage key: pairing with another
-        // one has nothing to hand over, unless the home doesn't hold the
-        // agent's key yet, which only the home Astation can fix.
-        let trust = TrustStore::load_from(&paths.trust)?;
-        if let Some(home) = trust.home().filter(|home| *home != astation_id) {
-            let home = home.to_string();
-            let (status, pending) = {
-                let agent = agent.clone();
-                blocking(move || Ok((agent.status()?, agent.pending_rotation()?))).await?
-            };
-            // A locked agent can't vouch for escrow itself: its sealed file's
-            // kid must be the one Astation is known to hold.
-            let held = status.escrowed
-                || (!status.unlocked
-                    && status.storage_kid.is_some()
-                    && status.storage_kid.as_deref() == trust.escrowed_kid());
-            if pending.is_some() || !held {
-                bail!(
-                    "this device's storage key goes only to its home Astation {home}, not to {astation_id}; run `atem cred unlock` to hand it to {home}"
-                );
-            }
-            return Ok(PairEscrow::HeldByHome(home));
-        }
-        return Ok(
-            match escrow_if_needed(link, agent, paths, astation_id).await? {
-                Some(kid) => PairEscrow::Escrowed(kid),
-                None => PairEscrow::Nothing,
-            },
-        );
-    };
-    let home = {
-        let (paths, astation_id) = (paths.clone(), astation_id.to_string());
-        blocking(move || home_pins(&paths, &astation_id)).await?
-    };
-    send_rotation(
-        link,
-        agent,
-        paths,
-        astation_id,
-        &home,
-        rotation,
-        escrow_wait(paths),
-    )
-    .await
-    .map(PairEscrow::Escrowed)
-}
-
-/// What `atem pair` prints when the first escrow didn't complete.
-pub fn escrow_failure_message(error: &anyhow::Error) -> String {
-    if error.downcast_ref::<NoAnswer>().is_some() {
-        return format!(
-            "Astation didn't answer the storage-key handover ({error:#}); it may not support storage keys yet. This device keeps its keys in the plain ~/.config/atem/cred/device_keys file (re-sealed whenever the cred agent starts) and hands the key over at the next `atem cred unlock` once Astation does, which deletes that file."
-        );
-    }
-    format!(
-        "Astation doesn't hold this device's storage key yet ({error:#}). Until it does, this device keeps its keys in the plain ~/.config/atem/cred/device_keys file (re-sealed whenever the cred agent starts); run `atem cred unlock` to hand the key over, which deletes that file."
-    )
-}
-
-/// `atem cred unlock` once connected to the home Astation: unlock (Touch ID
-/// on the Mac) and rotate the storage key, or, when the agent is already
-/// unlocked, hand Astation any storage key it doesn't hold yet.
-pub(crate) async fn unlock_and_rotate<L: AstationLink>(
-    link: &mut L,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    home: &str,
-    wait: Duration,
-) -> Result<()> {
-    let status = {
-        let agent = agent.clone();
-        blocking(move || agent.status()).await?
-    };
-    if status.unlocked {
-        let text = match escrow_if_needed(link, agent, paths, home).await? {
-            Some(kid) => format!("Astation now holds this device's storage key ({kid})."),
-            None => format!(
-                "Already unlocked (storage key {}).",
-                status.storage_kid.unwrap_or_default()
-            ),
-        };
-        link.print(PrintLevel::Info, &text);
-    } else {
-        link.print(PrintLevel::Info, "Approve on your Mac with Touch ID…");
-        let kid = unlock_via(link, agent, paths, home, wait).await?;
-        link.print(PrintLevel::Info, &format!("✅ Unlocked (storage key {kid})."));
-        match rotate_via(link, agent, paths, home, ROTATION_TIMEOUT).await {
-            Ok(kid) => link.print(PrintLevel::Info, &format!("Storage key rotated ({kid}).")),
-            Err(error) => link.print(
-                PrintLevel::Warn,
-                &format!(
-                    "⚠️  The storage key wasn't rotated ({error:#}); it rotates at the next unlock."
-                ),
-            ),
-        }
-    }
-    request_missing_key(link, agent, paths, home).await
 }
 
 /// `atem cred lock`: what happened, or why the agent couldn't be reached.
@@ -780,28 +277,6 @@ pub(crate) fn migration_pending(trust: &TrustStore, home: &str) -> Result<bool> 
     ))
 }
 
-/// "Already unlocked" when `atem cred unlock` needs no Touch ID:
-/// the keys are unlocked, Astation holds their storage key, no rotation is
-/// waiting to be resent and `K` isn't missing (blocking: agent call).
-pub(crate) fn already_unlocked(
-    agent: &dyn CredAgentApi,
-    paths: &CredPaths,
-    home: &str,
-) -> Result<Option<String>> {
-    let status = agent.status()?;
-    if !status.unlocked
-        || !status.escrowed
-        || agent.pending_rotation()?.is_some()
-        || key_needed(paths, agent, home)?
-    {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "Already unlocked (storage key {}).",
-        status.storage_kid.unwrap_or_default()
-    )))
-}
-
 /// How long to wait for `K` after a `keyRequest`.
 const KEY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -860,223 +335,73 @@ pub(crate) async fn request_missing_key<L: AstationLink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::cred_agent::{RESET, test_agent};
     use crate::memory::crypto::EncryptionMode;
     use crate::memory::device_keys::DeviceKeys;
-    use crate::memory::fake_astation::ACCOUNT;
     use crate::memory::fake_astation::{
-        ASTATION_ID, DEVICE_ID, FakeKeyServer, captured_rotation, sealed_device, set_state,
+        ACCOUNT, ASTATION_ID, DEVICE_ID, FakeKeyServer, sealed_device, set_state, unlock_with,
     };
     use crate::memory::grant::seal_k_grant;
-    use crate::memory::cred_agent::RESET;
-    use crate::memory::cred_agent::{error_of, test_agent};
-    use crate::memory::statements::AccountState;
-    use crate::memory::statements::{FakeAstation, SignedWire, StorageAck};
-    use crate::memory::storage_key::{SealedDeviceKeys, StorageRotation, new_storage_key};
-    use crate::memory::verification::account_mode;
     use std::collections::VecDeque;
 
-    #[test]
-    fn escrow_waits_briefly_and_less_once_unanswered() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = CredPaths::in_dir(dir.path());
-        assert_eq!(escrow_wait(&paths), ESCROW_TIMEOUT);
-        let mut trust = TrustStore::default();
-        trust.record_escrow_unanswered();
-        trust.save_to(&paths.trust).unwrap();
-        assert_eq!(escrow_wait(&paths), ESCROW_RETRY_TIMEOUT);
-        assert!(ESCROW_TIMEOUT < ROTATION_TIMEOUT);
-    }
-
-    const WAIT: Duration = Duration::from_secs(5);
-
-    /// An Astation connection whose far end is a `FakeKeyServer`; unrelated
-    /// traffic arrives before every answer, as it does on the real socket.
-    struct ScriptedLink {
-        server: FakeKeyServer,
+    /// A link that answers `keyRequest` with `key_grant` and applies the
+    /// encryption messages it reads to `paths` and `agent`.
+    struct KeyLink {
         inbox: VecDeque<AstationMessage>,
-        deny: Option<String>,
-        /// The denial carries `revoked: true`.
-        deny_revoked: bool,
-        /// Refuses the next rotate with this reason and pending kid.
-        reject: Option<(String, Option<String>)>,
-        silent: bool,
-        /// With nothing queued, `recv` waits forever (a link that never answers).
-        hang: bool,
-        /// Queued just before the next answer: a stale or replayed reply.
-        stale: Option<AstationMessage>,
-        /// Grants are signed by this impostor instead of the pinned Astation.
-        forger: Option<FakeAstation>,
-        /// Grants name this storage key id instead of the requested one.
-        grant_kid: Option<String>,
-        /// Sending the confirmation fails (the connection dropped).
-        fail_confirm: bool,
-        abandons: usize,
-        rotates: usize,
-        /// Encryption messages are applied to these paths and this agent.
-        keys: Option<(CredPaths, Arc<dyn CredAgentApi>)>,
-        /// What each applied encryption message did (`Applied`, as Debug).
-        applied: Vec<String>,
-        /// Queued just before the answer to the next rotate.
-        on_rotate: Option<AstationMessage>,
-        /// Answers a `keyRequest` with this.
         key_grant: Option<AstationMessage>,
         key_requests: usize,
+        paths: CredPaths,
+        agent: Arc<dyn CredAgentApi>,
+        printed: Vec<String>,
     }
 
-    impl ScriptedLink {
-        fn new(server: FakeKeyServer) -> Self {
+    impl KeyLink {
+        fn new(paths: &CredPaths, agent: &Arc<dyn CredAgentApi>) -> Self {
             Self {
-                server,
                 inbox: VecDeque::new(),
-                deny: None,
-                deny_revoked: false,
-                reject: None,
-                silent: false,
-                hang: false,
-                stale: None,
-                forger: None,
-                grant_kid: None,
-                fail_confirm: false,
-                abandons: 0,
-                rotates: 0,
-                keys: None,
-                applied: Vec::new(),
-                on_rotate: None,
                 key_grant: None,
                 key_requests: 0,
+                paths: paths.clone(),
+                agent: agent.clone(),
+                printed: Vec::new(),
             }
-        }
-
-        fn with_keys(mut self, paths: &CredPaths, agent: &Arc<dyn CredAgentApi>) -> Self {
-            self.keys = Some((paths.clone(), agent.clone()));
-            self
         }
     }
 
-    impl AstationLink for ScriptedLink {
+    impl AstationLink for KeyLink {
         async fn send(&mut self, message: AstationMessage) -> Result<()> {
-            if self.silent {
-                return Ok(());
-            }
-            self.inbox.push_back(AstationMessage::EncryptionMode {
-                account_state: None,
-            });
-            if let Some(stale) = self.stale.take() {
-                self.inbox.push_back(stale);
-            }
-            match message {
-                AstationMessage::UnlockRequest {
-                    request, signature, ..
-                } => {
-                    let reply = match &self.deny {
-                        Some(reason) => AstationMessage::UnlockDenied {
-                            reason: reason.clone(),
-                            revoked: self.deny_revoked,
-                            code: None,
-                            held: None,
-                            unlock_id: None,
-                        },
-                        None => {
-                            let request = SignedWire {
-                                statement: request,
-                                signature,
-                            };
-                            let grant = match (&self.forger, &self.grant_kid) {
-                                (Some(forger), _) => {
-                                    self.server.unlock_grant(forger, &request, "0a1b2c3d")?
-                                }
-                                (None, Some(kid)) => self.server.unlock_grant(
-                                    &self.server.astation,
-                                    &request,
-                                    kid,
-                                )?,
-                                // As Astation does: a request naming the
-                                // pending key confirms it (implicit confirm).
-                                (None, None) => self.server.grant_unlock_confirming(&request)?,
-                            };
-                            AstationMessage::UnlockGrant {
-                                grant: grant.grant,
-                                encapped_key: grant.encapped_key,
-                                ciphertext: grant.ciphertext,
-                            }
-                        }
-                    };
-                    self.inbox.push_back(reply);
+            if let AstationMessage::KeyRequest { .. } = message {
+                self.key_requests += 1;
+                if let Some(grant) = self.key_grant.take() {
+                    self.inbox.push_back(grant);
                 }
-                AstationMessage::StorageKeyRotate {
-                    rotate,
-                    encapped_key,
-                    ciphertext,
-                } => {
-                    self.rotates += 1;
-                    if let Some(message) = self.on_rotate.take() {
-                        self.inbox.push_back(message);
-                    }
-                    let reply = if let Some((reason, pending_kid)) = self.reject.take() {
-                        AstationMessage::StorageKeyRejected {
-                            reason,
-                            pending_kid,
-                        }
-                    } else {
-                        match self.server.accept_rotation(&StorageRotation {
-                            rotate,
-                            encapped_key,
-                            ciphertext,
-                        }) {
-                            Ok(ack) => AstationMessage::StorageKeyAck { ack },
-                            // Astation names the pending key only when it is why.
-                            Err(rejected) => AstationMessage::StorageKeyRejected {
-                                reason: rejected.reason,
-                                pending_kid: rejected.pending_kid,
-                            },
-                        }
-                    };
-                    self.inbox.push_back(reply);
-                }
-                AstationMessage::StorageKeyConfirm { .. } if self.fail_confirm => {
-                    bail!("the connection dropped")
-                }
-                AstationMessage::StorageKeyConfirm { confirm } => self.server.confirm(&confirm)?,
-                AstationMessage::StorageKeyAbandon { abandon } => {
-                    self.abandons += 1;
-                    self.server.accept_abandon(&abandon)?;
-                }
-                AstationMessage::KeyRequest { .. } => {
-                    self.key_requests += 1;
-                    if let Some(grant) = self.key_grant.take() {
-                        self.inbox.push_back(grant);
-                    }
-                }
-                _ => {}
             }
             Ok(())
         }
 
         async fn recv(&mut self) -> Option<AstationMessage> {
-            match self.inbox.pop_front() {
-                Some(message) => Some(message),
-                None if self.hang => std::future::pending().await,
-                None => None,
-            }
+            self.inbox.pop_front()
         }
 
         async fn apply_encryption(&mut self, message: &AstationMessage) -> Result<Option<String>> {
             use crate::memory::verification::{apply_account_state, apply_grant};
-            let Some((paths, agent)) = &self.keys else {
-                return Ok(None);
-            };
             let applied = match message {
                 AstationMessage::EncryptionMode { account_state } => {
-                    apply_account_state(paths, ASTATION_ID, account_state.as_ref())?
+                    apply_account_state(&self.paths, ASTATION_ID, account_state.as_ref())?
                 }
-                AstationMessage::KeyGrant { grant } => {
-                    apply_grant(paths, agent.as_ref(), ASTATION_ID, grant.as_ref())?
-                }
+                AstationMessage::KeyGrant { grant } => apply_grant(
+                    &self.paths,
+                    self.agent.as_ref(),
+                    ASTATION_ID,
+                    grant.as_ref(),
+                )?,
                 _ => return Ok(None),
             };
-            let applied = format!("{applied:?}");
-            self.applied.push(applied.clone());
-            Ok(Some(applied))
+            Ok(Some(format!("{applied:?}")))
+        }
+
+        fn print(&mut self, _: PrintLevel, text: &str) {
+            self.printed.push(text.into());
         }
     }
 
@@ -1124,20 +449,6 @@ mod tests {
 
     const K_KID: &str = "0123abcd";
 
-    /// `encryptionMode` signed by the pinned Astation.
-    fn signed_mode(server: &FakeKeyServer, mode: EncryptionMode, epoch: u64) -> AstationMessage {
-        let state = AccountState {
-            account: ACCOUNT.into(),
-            sign_gen: 1,
-            mode,
-            kid: mode.requires_key().then(|| K_KID.to_string()),
-            epoch,
-        };
-        AstationMessage::EncryptionMode {
-            account_state: Some(server.astation.sign(&state.encode())),
-        }
-    }
-
     /// `keyGrant` of `K` (kid `K_KID`) for this device.
     fn k_grant(server: &FakeKeyServer, keys: &DeviceKeys) -> AstationMessage {
         AstationMessage::KeyGrant {
@@ -1152,26 +463,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_encryption_mode_that_arrives_during_the_unlock_is_applied() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        set_state(&paths, &server.astation, EncryptionMode::Off, None, 58);
-        let mut link = ScriptedLink::new(server).with_keys(&paths, &agent);
-        let mode = signed_mode(&link.server, EncryptionMode::On, 59);
-        link.inbox.push_back(mode);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        let state = account_mode(&paths.trust, ASTATION_ID).unwrap();
-        assert_eq!(state.mode, EncryptionMode::On);
-        assert_eq!(state.kid.as_deref(), Some(K_KID));
-        assert!(
-            link.applied.iter().any(|a| a.starts_with("ModeChanged")),
-            "{:?}",
-            link.applied
-        );
+    fn agent(paths: &CredPaths) -> Arc<dyn CredAgentApi> {
+        Arc::new(test_agent(paths))
     }
 
     #[test]
@@ -1195,669 +488,43 @@ mod tests {
         }
     }
 
+    /// After an unlock, a `K` the newest signed state needs and the agent
+    /// doesn't hold is asked for (`keyRequest`) and installed; none is
+    /// asked when no signed state needs one.
     #[tokio::test]
-    async fn a_key_grant_that_arrives_after_the_unlock_is_installed() {
+    async fn a_key_still_needed_after_the_unlock_is_requested_and_installed() {
         let dir = tempfile::tempdir().unwrap();
         let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
         let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server).with_keys(&paths, &agent);
-        let (mode, grant) = (
-            signed_mode(&link.server, EncryptionMode::On, 2),
-            k_grant(&link.server, &keys),
-        );
-        // A grant before the unlock can't be opened yet; the same grant
-        // during the rotation can.
-        link.inbox.extend([mode, grant.clone()]);
-        link.on_rotate = Some(grant);
-        unlock_and_rotate(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!(link.applied[1], "Locked", "{:?}", link.applied);
-        assert_eq!(agent.held_kid(ASTATION_ID).unwrap().as_deref(), Some(K_KID));
-        assert_eq!(link.key_requests, 0, "K arrived without asking");
-    }
-
-    #[tokio::test]
-    async fn a_key_still_needed_after_the_unlock_is_requested() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server).with_keys(&paths, &agent);
-        let mode = signed_mode(&link.server, EncryptionMode::On, 2);
-        link.key_grant = Some(k_grant(&link.server, &keys));
-        link.inbox.push_back(mode);
-        unlock_and_rotate(&mut link, &agent, &paths, ASTATION_ID, WAIT)
+        unlock_with(agent.as_ref(), &server, &paths).unwrap();
+        set_state(&paths, &server.astation, EncryptionMode::On, Some(K_KID), 2);
+        let mut link = KeyLink::new(&paths, &agent);
+        link.key_grant = Some(k_grant(&server, &keys));
+        request_missing_key(&mut link, &agent, &paths, ASTATION_ID)
             .await
             .unwrap();
         assert_eq!(link.key_requests, 1);
         assert_eq!(agent.held_kid(ASTATION_ID).unwrap().as_deref(), Some(K_KID));
+        // Held now: nothing more is asked.
+        request_missing_key(&mut link, &agent, &paths, ASTATION_ID)
+            .await
+            .unwrap();
+        assert_eq!(link.key_requests, 1);
     }
 
     #[tokio::test]
-    async fn an_unlock_without_an_encryption_mode_asks_for_nothing() {
+    async fn an_unlock_without_a_state_needing_k_asks_for_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
         let agent = agent(&paths);
+        unlock_with(agent.as_ref(), &server, &paths).unwrap();
         set_state(&paths, &server.astation, EncryptionMode::Off, None, 58);
-        let mut link = ScriptedLink::new(server).with_keys(&paths, &agent);
-        unlock_and_rotate(&mut link, &agent, &paths, ASTATION_ID, WAIT)
+        let mut link = KeyLink::new(&paths, &agent);
+        request_missing_key(&mut link, &agent, &paths, ASTATION_ID)
             .await
             .unwrap();
         assert_eq!(link.key_requests, 0);
-        let state = account_mode(&paths.trust, ASTATION_ID).unwrap();
-        assert_eq!(state.mode, EncryptionMode::Off);
-    }
-
-    fn agent(paths: &CredPaths) -> Arc<dyn CredAgentApi> {
-        Arc::new(test_agent(paths))
-    }
-
-    fn sealed_kid(path: &std::path::Path) -> String {
-        SealedDeviceKeys::load_from(path)
-            .unwrap()
-            .unwrap()
-            .storage_kid
-    }
-
-    #[tokio::test]
-    async fn unlock_then_rotate_over_a_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        let kid = unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!(kid, "0a1b2c3d");
-        assert_eq!(
-            agent.public_keys().unwrap(),
-            (keys.device_pub(), keys.device_sign_pub())
-        );
-        let new_kid = rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_ne!(new_kid, "0a1b2c3d");
-        assert_eq!(
-            link.server.storage_keys.keys().cloned().collect::<Vec<_>>(),
-            vec![new_kid.clone()]
-        );
-        assert!(link.server.pending.is_none());
-        assert_eq!(sealed_kid(&paths.device_keys_sealed), new_kid);
-        agent.lock_keys().unwrap();
-        assert_eq!(
-            unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-                .await
-                .unwrap(),
-            new_kid
-        );
-    }
-
-    /// A link that runs `atem unpair` (commits the next host trust
-    /// generation) right after it sends `when`, before Astation's answer.
-    struct UnpairOnSend {
-        inner: ScriptedLink,
-        src: crate::profile::Sources,
-        when: fn(&AstationMessage) -> bool,
-        confirms: usize,
-    }
-
-    impl AstationLink for UnpairOnSend {
-        async fn send(&mut self, message: AstationMessage) -> Result<()> {
-            let unpair = (self.when)(&message);
-            if matches!(message, AstationMessage::StorageKeyConfirm { .. }) {
-                self.confirms += 1;
-            }
-            self.inner.send(message).await?;
-            if unpair {
-                crate::pairing::unpair(&self.src)?;
-            }
-            Ok(())
-        }
-
-        async fn recv(&mut self) -> Option<AstationMessage> {
-            self.inner.recv().await
-        }
-
-        async fn apply_encryption(&mut self, message: &AstationMessage) -> Result<Option<String>> {
-            self.inner.apply_encryption(message).await
-        }
-    }
-
-    /// `agent` bound to a fresh pairing of the profile in `dir`.
-    fn bound(
-        dir: &std::path::Path,
-        agent: Arc<dyn CredAgentApi>,
-    ) -> (Arc<dyn CredAgentApi>, crate::profile::Sources) {
-        let capture = crate::pairing::tests::bound_profile(dir, ASTATION_ID);
-        let src = capture.sources().clone();
-        let agent = crate::pairing::BoundAgent::new(capture, agent).unwrap();
-        (Arc::new(agent), src)
-    }
-
-    #[tokio::test]
-    async fn an_unlock_grant_for_an_old_pairing_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let inner = agent(&paths);
-        let (agent, src) = bound(dir.path(), inner.clone());
-        let mut link = UnpairOnSend {
-            inner: ScriptedLink::new(server),
-            src,
-            when: |message| matches!(message, AstationMessage::UnlockRequest { .. }),
-            confirms: 0,
-        };
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(error.contains(crate::pairing::CHANGED), "{error}");
-        assert!(!inner.status().unwrap().unlocked, "the grant was dropped");
-    }
-
-    #[tokio::test]
-    async fn a_storage_key_ack_for_an_old_pairing_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, inner) = fresh_device(dir.path());
-        let escrow = inner.begin_rotation(ASTATION_ID).unwrap();
-        let sealed_before = std::fs::read(&paths.device_keys_sealed).unwrap();
-        let (agent, src) = bound(dir.path(), inner.clone());
-        let mut link = UnpairOnSend {
-            inner: ScriptedLink::new(server),
-            src,
-            when: |message| matches!(message, AstationMessage::StorageKeyRotate { .. }),
-            confirms: 0,
-        };
-        let error = pair_escrow(&mut link, &agent, &paths, ASTATION_ID, Some(escrow.clone()))
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains(crate::pairing::CHANGED),
-            "{error:#}"
-        );
-        // Not promoted, not confirmed: the rotation stays pending for the
-        // next unlock to resend or abandon, and the sealed file is unchanged.
-        assert_eq!(link.confirms, 0);
-        assert_eq!(inner.pending_rotation().unwrap(), Some(escrow));
-        assert!(!inner.status().unwrap().escrowed);
-        assert_eq!(
-            std::fs::read(&paths.device_keys_sealed).unwrap(),
-            sealed_before
-        );
-    }
-
-    #[tokio::test]
-    async fn a_denied_unlock_leaves_the_keys_locked() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.deny = Some("Denied on the Mac".into());
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(error.contains("Denied on the Mac"), "{error}");
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[tokio::test]
-    async fn a_revoked_denial_is_recorded_and_says_to_pair_again() {
-        // With the flag, and from an Astation that only says so in the reason.
-        for (reason, flag) in [
-            ("Denied on the Mac", true),
-            (
-                "Unlock was denied and this device's verification was REVOKED.",
-                false,
-            ),
-            (
-                "The request does not belong to this verified device and account.",
-                false,
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-            let agent = agent(&paths);
-            let mut link = ScriptedLink::new(server);
-            link.deny = Some(reason.into());
-            link.deny_revoked = flag;
-            let before = now_secs();
-            let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-            assert!(error.contains(reason), "{error}");
-            assert!(
-                error.contains("this device was revoked; run `atem unpair`, then `atem pair`, to set it up again"),
-                "{error}"
-            );
-            let trust = TrustStore::load_from(&paths.trust).unwrap();
-            let revoked = trust.revoked().expect("the revocation is recorded");
-            assert_eq!(revoked.astation_id, ASTATION_ID);
-            assert!(revoked.at >= before && revoked.at <= now_secs());
-            assert!(!agent.status().unwrap().unlocked);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_plain_denial_records_no_revocation() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.deny = Some("Denied on the Mac".into());
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(!error.contains("revoked"), "{error}");
-        assert!(
-            TrustStore::load_from(&paths.trust)
-                .unwrap()
-                .revoked()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_silent_astation_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.silent = true;
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(error.contains("closed"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_pending_key_astation_is_committed_to_is_abandoned_then_the_rotation_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        // An earlier rotation this device has no file for left a pending key.
-        let stale = captured_rotation(&link.server, &keys, "0a1b2c3d", "4e5f6a7b");
-        link.server.accept_rotation(&stale).unwrap();
-
-        let new_kid = rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!((link.abandons, link.rotates), (1, 2));
-        assert_ne!(new_kid, "4e5f6a7b");
-        assert_eq!(
-            link.server.storage_keys.keys().cloned().collect::<Vec<_>>(),
-            vec![new_kid.clone()]
-        );
-        assert!(link.server.pending.is_none());
-        assert_eq!(sealed_kid(&paths.device_keys_sealed), new_kid);
-    }
-
-    #[tokio::test]
-    async fn a_pending_key_the_agent_must_keep_is_not_abandoned() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        // Astation (or a relay) names the key the current file is sealed under.
-        link.reject = Some(("a rotation is pending".into(), Some("0a1b2c3d".into())));
-        let error = error_of(rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(error.contains("0a1b2c3d"), "{error}");
-        assert_eq!(link.abandons, 0);
-        assert_eq!(link.server.storage_keys.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_second_refusal_after_an_abandon_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        // Astation holds 5f6a7b8c pending but first names another key: the
-        // abandon of that one changes nothing, and the retry is refused too.
-        let other = captured_rotation(&link.server, &keys, "0a1b2c3d", "5f6a7b8c");
-        link.server.accept_rotation(&other).unwrap();
-        link.reject = Some(("pending".into(), Some("4e5f6a7b".into())));
-        let error = error_of(rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(error.contains("5f6a7b8c"), "{error}");
-        assert_eq!((link.abandons, link.rotates), (1, 2));
-    }
-
-    #[tokio::test]
-    async fn a_stale_next_file_is_abandoned_before_a_new_rotation() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        // A rotation died after Astation stored its key, before the promote.
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "4e5f6a7b", &new_storage_key())
-            .unwrap()
-            .save_to(&paths.device_keys_next)
-            .unwrap();
-        let stale = captured_rotation(&link.server, &keys, "0a1b2c3d", "4e5f6a7b");
-        link.server.accept_rotation(&stale).unwrap();
-
-        let new_kid = rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!((link.abandons, link.rotates), (1, 1));
-        assert_ne!(new_kid, "4e5f6a7b");
-        assert!(link.server.pending.is_none());
-        assert_eq!(sealed_kid(&paths.device_keys_sealed), new_kid);
-    }
-
-    #[tokio::test]
-    async fn keys_astation_does_not_hold_yet_are_escrowed_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let storage_key = [9u8; 32];
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "0a1b2c3d", &storage_key)
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        server.storage_keys.clear();
-        let agent = agent(&paths);
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
-            .unwrap();
-        let mut link = ScriptedLink::new(server);
-        assert_eq!(
-            escrow_if_needed(&mut link, &agent, &paths, "astation-2")
-                .await
-                .unwrap(),
-            None,
-            "only the home Astation holds the storage key"
-        );
-        assert_eq!(
-            escrow_if_needed(&mut link, &agent, &paths, ASTATION_ID)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("0a1b2c3d")
-        );
-        assert_eq!(link.server.storage_keys.get("0a1b2c3d"), Some(&storage_key));
-        assert_eq!(
-            escrow_if_needed(&mut link, &agent, &paths, ASTATION_ID)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(link.rotates, 1);
-    }
-
-    #[tokio::test]
-    async fn an_escrow_already_begun_is_resent_not_begun_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let storage_key = [9u8; 32];
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "0a1b2c3d", &storage_key)
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        server.storage_keys.clear();
-        let agent = agent(&paths);
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
-            .unwrap();
-        // The verification prepared the escrow (outcome.escrow); Astation
-        // stored it, but its ack was lost.
-        let escrow = agent.begin_rotation(ASTATION_ID).unwrap();
-        server.accept_rotation(&escrow).unwrap();
-        let mut link = ScriptedLink::new(server);
-        assert_eq!(
-            escrow_if_needed(&mut link, &agent, &paths, ASTATION_ID)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("0a1b2c3d")
-        );
-        assert_eq!(link.server.storage_keys.get("0a1b2c3d"), Some(&storage_key));
-        assert!(link.server.pending.is_none());
-        let status = agent.status().unwrap();
-        assert!(status.escrowed);
-        assert_eq!(agent.pending_rotation().unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn an_astation_that_never_answers_times_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.silent = true;
-        link.hang = true;
-        let wait = Duration::from_millis(50);
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, wait).await);
-        assert!(
-            error.contains("timed out waiting for Astation to approve the unlock"),
-            "{error}"
-        );
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    /// A device whose storage key no Astation ever confirmed holding (a
-    /// fresh device or a migrated step-1 one before its first escrow),
-    /// unlocked in its agent.
-    fn never_escrowed(dir: &std::path::Path) -> (CredPaths, FakeKeyServer, Arc<dyn CredAgentApi>) {
-        let (paths, mut server, keys) = sealed_device(dir, "0a1b2c3d");
-        let mut raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&paths.trust).unwrap()).unwrap();
-        raw.as_object_mut().unwrap().remove("escrowed_storage_kid");
-        crate::paths::write_test_file(&paths.trust, serde_json::to_vec(&raw).unwrap());
-        assert_eq!(
-            TrustStore::load_from(&paths.trust).unwrap().escrowed_kid(),
-            None
-        );
-        let storage_key = [9u8; 32];
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "0a1b2c3d", &storage_key)
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        server.storage_keys.clear();
-        let agent = agent(&paths);
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
-            .unwrap();
-        (paths, server, agent)
-    }
-
-    #[tokio::test]
-    async fn status_says_an_astation_that_never_answered_the_first_escrow_gets_it_later() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, agent) = never_escrowed(dir.path());
-        // An Astation without storage-key support drops storageKeyRotate.
-        let mut link = ScriptedLink::new(server);
-        link.silent = true;
-        link.hang = true;
-        let wait = Duration::from_millis(50);
-        let error = error_of(rotate_via(&mut link, &agent, &paths, ASTATION_ID, wait).await);
-        assert!(error.contains("timed out"), "{error}");
-        assert!(
-            TrustStore::load_from(&paths.trust)
-                .unwrap()
-                .escrow_unanswered()
-        );
-        // Once an Astation takes it, the note goes.
-        link.silent = false;
-        link.hang = false;
-        rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert!(
-            !TrustStore::load_from(&paths.trust)
-                .unwrap()
-                .escrow_unanswered()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rotation_timeout_after_the_first_escrow_still_says_run_unlock() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let storage_key = [9u8; 32];
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "0a1b2c3d", &storage_key)
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
-            .unwrap();
-        let mut link = ScriptedLink::new(server);
-        link.silent = true;
-        link.hang = true;
-        let wait = Duration::from_millis(50);
-        assert!(
-            error_of(rotate_via(&mut link, &agent, &paths, ASTATION_ID, wait).await)
-                .contains("timed out")
-        );
-        // This Astation took storage keys before: a lost answer isn't a sign
-        // it can't.
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert!(!trust.escrow_unanswered());
-        assert_eq!(trust.escrowed_kid(), Some("0a1b2c3d"));
-    }
-
-    #[test]
-    fn a_first_escrow_nobody_answered_says_when_it_completes() {
-        let message =
-            escrow_failure_message(&anyhow!(NoAnswer("to store the new storage key".into())));
-        assert!(message.contains("may not support"), "{message}");
-        assert!(message.contains("plain"), "{message}");
-        assert!(!message.contains(RESET), "{message}");
-    }
-
-    #[tokio::test]
-    async fn a_grant_for_an_earlier_request_is_skipped_and_the_real_one_unlocks() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        // Astation's answer to an earlier attempt, replayed by a relay.
-        let earlier = signed_request(agent.as_ref(), &paths, ASTATION_ID).unwrap();
-        let old = link.server.grant_unlock(&earlier).unwrap();
-        link.stale = Some(AstationMessage::UnlockGrant {
-            grant: old.grant,
-            encapped_key: old.encapped_key,
-            ciphertext: old.ciphertext,
-        });
-        let kid = unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!(kid, "0a1b2c3d");
-        assert!(agent.status().unwrap().unlocked);
-    }
-
-    #[tokio::test]
-    async fn a_grant_signed_by_anyone_else_is_skipped_until_the_timeout() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.forger = Some(FakeAstation::new());
-        link.hang = true;
-        let wait = Duration::from_millis(200);
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, wait).await);
-        assert!(error.contains("timed out"), "{error}");
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[tokio::test]
-    async fn an_ack_for_another_key_is_skipped_and_the_real_one_confirms() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        // A genuine ack for an older rotation, replayed.
-        let old = StorageAck {
-            account: ACCOUNT.into(),
-            sign_gen: 1,
-            device_id: DEVICE_ID.into(),
-            storage_kid: "ffffffff".into(),
-        };
-        link.stale = Some(AstationMessage::StorageKeyAck {
-            ack: link.server.astation.sign(&old.encode()),
-        });
-        let new_kid = rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!(sealed_kid(&paths.device_keys_sealed), new_kid);
-        assert!(link.server.pending.is_none());
-        assert_eq!(agent.status().unwrap().storage_kid, Some(new_kid));
-    }
-
-    #[tokio::test]
-    async fn astation_text_is_shown_without_control_characters() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        link.reject = Some(("busy\u{1b}[2J\u{7}\nnow".into(), None));
-        let error = error_of(rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(!error.chars().any(char::is_control), "{error:?}");
-        assert!(error.contains("busy[2Jnow"), "{error}");
-
-        agent.lock_keys().unwrap();
-        std::fs::remove_file(&paths.device_keys_next).unwrap();
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        link.reject = Some(("pending".into(), Some("\u{1b}]0;x\u{7}".into())));
-        let error = error_of(rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(!error.chars().any(char::is_control), "{error:?}");
-
-        let other = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(other.path(), "0a1b2c3d");
-        let agent = super::tests::agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.deny = Some("no\u{1b}[31m\rway".into());
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(!error.chars().any(char::is_control), "{error:?}");
-        assert!(error.contains("no[31mway"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_lost_confirmation_after_the_promotion_is_only_a_warning() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        link.fail_confirm = true;
-        let new_kid = rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!(sealed_kid(&paths.device_keys_sealed), new_kid);
-        // Astation still holds it as pending: the next unlock settles it.
-        assert_eq!(
-            link.server.pending.as_ref().map(|(kid, _)| kid.clone()),
-            Some(new_kid.clone())
-        );
-        agent.lock_keys().unwrap();
-        link.fail_confirm = false;
-        assert_eq!(
-            unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-                .await
-                .unwrap(),
-            new_kid
-        );
-        assert!(link.server.pending.is_none(), "the unlock confirmed it");
-        assert_eq!(
-            link.server.storage_keys.keys().cloned().collect::<Vec<_>>(),
-            vec![new_kid.clone()]
-        );
-        // And the next rotation goes from it without a refusal.
-        rotate_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!(link.abandons, 0);
+        assert!(link.printed.is_empty(), "{:?}", link.printed);
     }
 
     #[test]
@@ -1891,221 +558,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_unlock_failing_on_the_key_files_shows_the_reset() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        std::fs::remove_file(&paths.unlock_auth_key).unwrap();
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT).await);
-        assert!(error.contains(RESET), "{error}");
-    }
-
-    #[tokio::test]
-    async fn the_unlock_command_unlocks_rotates_and_then_has_nothing_to_do() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        unlock_and_rotate(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        let status = agent.status().unwrap();
-        assert!(status.unlocked && status.escrowed);
-        assert_ne!(status.storage_kid.as_deref(), Some("0a1b2c3d"), "rotated");
-        assert_eq!(link.rotates, 1);
-        unlock_and_rotate(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert_eq!(link.rotates, 1, "already unlocked and escrowed");
-    }
-
-    #[tokio::test]
-    async fn a_refused_rotation_after_the_unlock_is_only_a_warning() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.reject = Some(("not now".into(), None));
-        unlock_and_rotate(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        let status = agent.status().unwrap();
-        assert!(status.unlocked);
-        assert_eq!(status.storage_kid.as_deref(), Some("0a1b2c3d"));
-    }
-
-    /// A freshly verified device: unlocked, sealed under a key Astation
-    /// doesn't hold yet, the first escrow begun (outcome.escrow).
-    fn fresh_device(dir: &std::path::Path) -> (CredPaths, FakeKeyServer, Arc<dyn CredAgentApi>) {
-        let (paths, mut server, keys) = sealed_device(dir, "0a1b2c3d");
-        let storage_key = [9u8; 32];
-        SealedDeviceKeys::seal(&keys, DEVICE_ID, "0a1b2c3d", &storage_key)
-            .unwrap()
-            .save_to(&paths.device_keys_sealed)
-            .unwrap();
-        server.storage_keys.clear();
-        let agent = agent(&paths);
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &storage_key)
-            .unwrap();
-        (paths, server, agent)
-    }
-
-    #[tokio::test]
-    async fn pairing_sends_the_escrow_it_began_and_confirms_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, agent) = fresh_device(dir.path());
-        let escrow = agent.begin_rotation(ASTATION_ID).unwrap();
-        let mut link = ScriptedLink::new(server);
-        assert_eq!(
-            pair_escrow(&mut link, &agent, &paths, ASTATION_ID, Some(escrow))
-                .await
-                .unwrap(),
-            PairEscrow::Escrowed("0a1b2c3d".into())
-        );
-        assert_eq!(link.rotates, 1);
-        assert_eq!(link.server.storage_keys.get("0a1b2c3d"), Some(&[9u8; 32]));
-        assert!(agent.status().unwrap().escrowed);
-        assert_eq!(agent.pending_rotation().unwrap(), None);
-        assert!(
-            lock_keys_message(Some(agent.as_ref()))
-                .unwrap()
-                .contains("Locked")
-        );
-    }
-
-    #[tokio::test]
-    async fn pairing_without_a_prepared_escrow_still_hands_over_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, agent) = fresh_device(dir.path());
-        let mut link = ScriptedLink::new(server);
-        assert_eq!(
-            pair_escrow(&mut link, &agent, &paths, ASTATION_ID, None)
-                .await
-                .unwrap(),
-            PairEscrow::Escrowed("0a1b2c3d".into())
-        );
-        assert!(agent.status().unwrap().escrowed);
-    }
-
-    #[tokio::test]
-    async fn a_grant_with_an_invalid_storage_kid_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, mut server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        server.storage_keys.insert("NOT-A-KID".into(), [1; 32]);
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        link.grant_kid = Some("NOT-A-KID".into());
-        link.hang = true;
-        let wait = Duration::from_millis(200);
-        let error = error_of(unlock_via(&mut link, &agent, &paths, ASTATION_ID, wait).await);
-        assert!(error.contains("timed out"), "{error}");
-        assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[tokio::test]
-    async fn pairing_with_another_astation_leaves_the_escrow_to_the_home_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        let mut link = ScriptedLink::new(server);
-        // Locked, nothing pending: the home Astation holds the key.
-        let outcome = pair_escrow(&mut link, &agent, &paths, "astation-2", None)
-            .await
-            .unwrap();
-        assert_eq!(outcome, PairEscrow::HeldByHome(ASTATION_ID.into()));
-        // Unlocked through the home Astation, so escrowed: still nothing to do.
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert!(agent.status().unwrap().escrowed);
-        let outcome = pair_escrow(&mut link, &agent, &paths, "astation-2", None)
-            .await
-            .unwrap();
-        assert_eq!(outcome, PairEscrow::HeldByHome(ASTATION_ID.into()));
-        assert_eq!(link.rotates, 0);
-    }
-
-    #[tokio::test]
-    async fn pairing_with_another_astation_checks_a_locked_agent_against_the_escrowed_kid() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        // The sealed file's key isn't the one Astation is known to hold.
-        let mut trust = TrustStore::load_from(&paths.trust).unwrap();
-        trust.set_escrowed_kid("ffffffff");
-        trust.save_to(&paths.trust).unwrap();
-        let agent = agent(&paths);
-        assert!(!agent.status().unwrap().unlocked);
-        let mut link = ScriptedLink::new(server);
-        let error = error_of(pair_escrow(&mut link, &agent, &paths, "astation-2", None).await);
-        assert!(error.contains("atem cred unlock"), "{error}");
-        assert_eq!(link.rotates, 0);
-    }
-
-    #[tokio::test]
-    async fn pairing_with_another_astation_while_the_home_lacks_the_key_says_to_unlock() {
-        let dir = tempfile::tempdir().unwrap();
-        // Unlocked with a storage key the home Astation doesn't hold yet.
-        let (paths, server, agent) = fresh_device(dir.path());
-        let mut link = ScriptedLink::new(server);
-        let error = error_of(pair_escrow(&mut link, &agent, &paths, "astation-2", None).await);
-        assert!(error.contains("atem cred unlock"), "{error}");
-        assert!(error.contains(ASTATION_ID), "{error}");
-        // A rotation pending in the agent needs the home Astation too.
-        agent.begin_rotation(ASTATION_ID).unwrap();
-        let error = error_of(pair_escrow(&mut link, &agent, &paths, "astation-2", None).await);
-        assert!(error.contains("atem cred unlock"), "{error}");
-        assert_eq!(link.rotates, 0);
-    }
-
     #[test]
-    fn shown_text_drops_bidi_and_format_characters() {
+    fn shown_text_drops_control_bidi_and_format_characters() {
         let text = "a\u{200b}b\u{200f}c\u{202a}d\u{202e}e\u{2066}f\u{2069}g";
         assert_eq!(shown(text), "abcdefg");
         let text = "a\u{061c}b\u{2060}c\u{2064}d\u{2065}e\u{feff}f";
         assert_eq!(shown(text), "abcdef");
-    }
-
-    #[tokio::test]
-    async fn unlock_has_nothing_to_ask_only_when_unlocked_escrowed_and_settled() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        assert_eq!(
-            already_unlocked(agent.as_ref(), &paths, ASTATION_ID).unwrap(),
-            None
-        );
-        let mut link = ScriptedLink::new(server);
-        unlock_via(&mut link, &agent, &paths, ASTATION_ID, WAIT)
-            .await
-            .unwrap();
-        assert!(
-            already_unlocked(agent.as_ref(), &paths, ASTATION_ID)
-                .unwrap()
-                .unwrap()
-                .contains("Already unlocked (storage key 0a1b2c3d)")
-        );
-        // A rotation waiting to be resent needs Astation.
-        agent.begin_rotation(ASTATION_ID).unwrap();
-        assert_eq!(
-            already_unlocked(agent.as_ref(), &paths, ASTATION_ID).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn a_failed_escrow_says_what_to_do() {
-        let message = escrow_failure_message(&anyhow!("timed out"));
-        assert!(message.contains("timed out"), "{message}");
-        assert!(message.contains("atem cred unlock"), "{message}");
-        assert!(message.contains("plain"), "{message}");
-        assert!(
-            !message.contains("refused"),
-            "locking is always allowed: {message}"
-        );
-        assert!(!message.contains(RESET), "nothing needs a reset: {message}");
+        assert_eq!(shown("no\u{1b}[31m\rway"), "no[31mway");
     }
 
     #[test]

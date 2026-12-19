@@ -262,11 +262,13 @@ fn an_ack_owed_under_the_old_identity_never_goes_under_the_new_one() {
     });
 }
 
-/// Hook off = main: with `host.delegated` off there is no Station link, and
-/// a re-verify on the live link asks the App for no reconnect; the link
-/// stays, as on main.
+/// With `host.delegated` off no feed runs on the Station link, but unlock
+/// custody's does (a pinned list, in every build since the cutover, the
+/// custody plan's row 13): a re-verify on the live link asks the App to
+/// reconnect that socket, once, as with the feeds on, so the next link
+/// proves its route under the new identity before a custody put goes.
 #[test]
-fn with_the_hook_off_a_reverify_keeps_the_link() {
+fn with_the_hook_off_a_reverify_reconnects_for_custody() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -274,12 +276,11 @@ fn with_the_hook_off_a_reverify_keeps_the_link() {
         let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         rig.bridge.features = HostFeatures::default();
         r9_link_up(&mut rig);
-        assert!(rig.bridge.station.is_none());
+        let station = rig.bridge.station.as_ref().expect("custody's Station link");
+        assert!(station.custody_on() && station.dump()["feeds"] == false);
         reverify(&mut rig, root, &mut s);
         passes(&mut rig, 2);
-        assert_eq!(rig.app.identity_reconnect, None);
-        assert!(!rig.app.identity_reconnect_due(false, false));
-        assert!(rig.app.r9_link_up(), "the link stays");
+        assert!(rig.app.identity_reconnect.is_some(), "reconnect asked");
     });
 }
 

@@ -1014,6 +1014,7 @@ impl HostBridge {
                 plain: profile
                     .map(|p| p.paths.cred.device_keys.clone())
                     .unwrap_or_default(),
+                cred: profile.map(|p| p.paths.cred.clone()),
                 origin: dir
                     .parent()
                     .unwrap_or(dir)
@@ -1042,7 +1043,6 @@ impl HostBridge {
                 r9.set_senders_feature(features.senders);
                 r9.set_native_mail_feature(features.native_mail);
                 r9.set_station_feature(features.controls);
-                r9.set_custody_feature(features.custody);
                 // With the control feeds on (`host.delegated`, or an
                 // opted-out host that keeps a control state), no service
                 // holds session-v1 until the control state is loaded and
@@ -2784,21 +2784,22 @@ impl HostBridge {
     }
 
     /// A device list pinned for this host, as unlock custody counts it
-    /// (#234): opened, and not one an unpairing left behind.
+    /// (#234): opened, and not one an unpairing left behind (tests' stand-in
+    /// for a pinned list, `list_pinned_in_test`, runs no custody: there is
+    /// no list to seal for).
     pub(super) fn custody_list(&self) -> bool {
-        self.list_pinned() && self.membership.as_ref().is_none_or(|m| !m.unpaired())
+        self.list_pinned() && self.membership.as_ref().is_some_and(|m| !m.unpaired())
     }
 
-    /// Unlock custody's plumbing runs (#234, the custody plan's row 7): its
-    /// gate on (`HostFeatures::custody`, the debug hook's `host.unlock`
-    /// until the cutover) on a host with a pinned device list
-    /// ([`HostBridge::custody_list`]), opted in to delegated work or not:
-    /// the Station link's device-list part and custody puts
+    /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
+    /// every build since the cutover, row 13) on a host with a pinned
+    /// device list ([`HostBridge::custody_list`]), opted in to delegated
+    /// work or not: the Station link's device-list part and custody puts
     /// (`sync_station_link`), the delegated clock (`ensure_clock`) and the
     /// local link's proxied route proof (`app::local_route_proof_for`).
     /// None of it turns on the control feeds or a delegated feature.
     pub(super) fn custody_runs(&self) -> bool {
-        self.features.custody && self.custody_list()
+        self.custody_list()
     }
 
     /// `local` still has the authority of a verified host: paired, a pinned

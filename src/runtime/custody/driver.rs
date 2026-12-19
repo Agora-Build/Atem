@@ -218,6 +218,10 @@ pub struct Look {
     /// The plain `device_keys` file is on disk (custody pending, whatever
     /// the agent says or whether it runs: row 9's review, I2).
     pub plain_keys: bool,
+    /// The host was paired before custody (`custody::paired_before_custody`,
+    /// read from the files, whether the agent runs or not; the custody
+    /// plan's row 13): no rotation ever begins; it pairs again.
+    pub before_custody: bool,
     /// The Station origin the last complete rotation's copies went to, as
     /// recorded (none: never recorded).
     pub origin: Option<String>,
@@ -412,6 +416,9 @@ pub struct Driver {
     status_error: Option<Refused>,
     /// The plain `device_keys` file was on disk at the last look.
     plain_keys: bool,
+    /// The host was paired before custody, at the last look (or by the
+    /// agent's last custody status).
+    before_custody: bool,
     /// The Station origin the last complete rotation's copies went to, as
     /// recorded, and whether a look read the record yet.
     recorded_origin: Option<String>,
@@ -815,6 +822,7 @@ impl Driver {
             return false;
         };
         !status.via_prev
+            && !self.before_custody()
             && self.alarmed(facts).is_none()
             && list.unreconciled.is_none()
             && !list.custodians.is_empty()
@@ -844,6 +852,9 @@ impl Driver {
     /// Station origin. The first rotation is `pairing`'s, whatever else
     /// asked for it.
     fn due(&self, facts: &Facts) -> Option<Reason> {
+        if self.before_custody() {
+            return None;
+        }
         let status = self.status.as_deref()?;
         match (due_reason(status, facts), self.owed.clone()) {
             (Some(Reason::Pairing), _) => Some(Reason::Pairing),
@@ -905,6 +916,7 @@ impl Driver {
 
     fn on_look(&mut self, look: Look, facts: &Facts, out: &mut Vec<Out>) {
         self.plain_keys = look.plain_keys;
+        self.before_custody = look.before_custody;
         self.recorded_origin = look.origin;
         self.origin_read = true;
         match look.seen {
@@ -1483,6 +1495,12 @@ impl Driver {
         self.plain_keys || self.status.as_ref().is_some_and(|s| s.pending)
     }
 
+    /// Paired before custody (the custody plan's row 13), as the last look
+    /// or the agent's last custody status says: no rotation begins.
+    fn before_custody(&self) -> bool {
+        self.before_custody || self.status.as_ref().is_some_and(|s| s.before_custody)
+    }
+
     /// Custody's progress (`atem pair`'s wait, the custody plan's row 12):
     /// pending as [`Driver::pending`] says, and the generation of the last
     /// complete rotation, from the agent's status at the last full look
@@ -1497,6 +1515,9 @@ impl Driver {
 
     /// `atem status`'s `Custody:` line (the module docs).
     pub fn status_line(&self, facts: &Facts) -> String {
+        if self.before_custody() {
+            return crate::memory::custody::BEFORE_CUSTODY_LINE.into();
+        }
         let pending = |text: String| {
             if self.pending() {
                 format!("{PENDING}; {text}")
@@ -1679,6 +1700,7 @@ impl Driver {
             "associations": self.associations,
             "pending": self.pending(),
             "plain_keys": self.plain_keys,
+            "before_custody": self.before_custody(),
             "unlock_owed": self.status.as_ref().map(|s| s.unlock_owed),
             "recorded_origin": self.recorded_origin,
             "foreign": self.foreign.as_ref().map(|f| json!({"host_trust_gen": f.host_trust_gen, "epoch": f.epoch})),

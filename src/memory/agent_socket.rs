@@ -1690,8 +1690,6 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::PublicKeys
         | Request::Crypt { .. }
         | Request::HeldKid { .. }
-        | Request::PendingRotation
-        | Request::CheckGrant { .. }
         | Request::MigrationComplete { .. }
         // Credential ops leave the agent as it was (an opened key kept or
         // not changes no answer).
@@ -1704,20 +1702,16 @@ pub(crate) fn resendable(request: &Request) -> bool {
         // or the key files (a seal for a custodian that joined, an answer's
         // alarm or epoch).
         Request::CustodyBegin { .. }
-        // An unlock's requests draw an `E`, or spend it.
+        // An unlock's requests draw an `E`, spend it, or drop it.
         | Request::CustodyUnlockBegin { .. }
         | Request::CustodyUnlockFinish { .. }
+        | Request::CustodyUnlockEnd { .. }
         | Request::CustodySealFor { .. }
         | Request::CustodyAnswer { .. }
         | Request::CustodyComplete { .. }
         | Request::CredentialProjects { .. }
         | Request::LoadUnlocked { .. }
         | Request::InstallGrant { .. }
-        | Request::BeginUnlock { .. }
-        | Request::FinishUnlock { .. }
-        | Request::BeginRotation { .. }
-        | Request::ConfirmRotation { .. }
-        | Request::AbandonPending { .. }
         | Request::Lock { .. } => false,
     }
 }
@@ -2760,28 +2754,22 @@ mod tests {
             error_of(local.public_keys())
         );
         assert_eq!(
-            error_of(client.begin_unlock("a")),
-            error_of(local.begin_unlock("a"))
+            error_of(client.custody_unlock_begin(None)),
+            error_of(local.custody_unlock_begin(None))
         );
         assert_eq!(
-            error_of(client.finish_unlock("a", "AA==", &grant())),
-            error_of(local.finish_unlock("a", "AA==", &grant()))
+            error_of(client.custody_unlock_finish("AA==", &grant())),
+            error_of(local.custody_unlock_finish("AA==", &grant()))
         );
         assert_eq!(
-            error_of(client.begin_rotation("a")),
-            error_of(local.begin_rotation("a"))
+            error_of(client.custody_begin(1, crate::memory::custody::Reason::Unlock)),
+            error_of(local.custody_begin(1, crate::memory::custody::Reason::Unlock))
         );
-        assert_eq!(
-            error_of(client.confirm_rotation("a", &signed())),
-            error_of(local.confirm_rotation("a", &signed()))
-        );
-        assert_eq!(
-            error_of(client.abandon_pending("a", "abcd1234")),
-            error_of(local.abandon_pending("a", "abcd1234"))
-        );
-        assert_eq!(client.pending_rotation().unwrap(), None);
+        client.custody_unlock_end(&["AA==".into()]).unwrap();
+        local.custody_unlock_end(&["AA==".into()]).unwrap();
+        let _ = signed;
         // None of them was rejected for its shape.
-        let shape = error_of(client.begin_rotation("a"));
+        let shape = error_of(client.custody_unlock_finish("AA==", &grant()));
         assert!(
             !shape.contains("malformed") && !shape.contains("protocol version"),
             "{shape}"
@@ -2798,21 +2786,19 @@ mod tests {
         let requests = vec![
             Request::Status,
             Request::PublicKeys,
-            Request::BeginUnlock {
-                astation_id: "a".into(),
+            Request::CustodyUnlockBegin { retry_kid: None },
+            Request::CustodyUnlockFinish {
+                request: "AA==".into(),
+                grant: crate::memory::storage_key::UnlockGrantWire {
+                    grant: signed,
+                    encapped_key: "AA==".into(),
+                    ciphertext: "AA==".into(),
+                },
             },
-            Request::BeginRotation {
-                astation_id: "a".into(),
+            Request::CustodyUnlockEnd {
+                requests: vec!["AA==".into()],
             },
-            Request::PendingRotation,
-            Request::ConfirmRotation {
-                astation_id: "a".into(),
-                ack: signed,
-            },
-            Request::AbandonPending {
-                astation_id: "a".into(),
-                storage_kid: "abcd1234".into(),
-            },
+            Request::CustodyStatus,
             Request::Lock { stop: false },
             Request::Lock { stop: true },
         ];
@@ -3005,7 +2991,6 @@ mod tests {
         use crate::memory::grant::GrantWire;
         use crate::memory::statements::SignedWire;
         use crate::memory::storage_key::UnlockGrantWire;
-        use crate::memory::trust::AstationTrust;
         let signed = || SignedWire {
             statement: "AA==".into(),
             signature: "AA==".into(),
@@ -3014,22 +2999,6 @@ mod tests {
             signed: signed(),
             encapped_key: "AA==".into(),
             ciphertext: "AA==".into(),
-        };
-        let trust = AstationTrust {
-            device_id: "dev".into(),
-            data_account: "acct".into(),
-            sign_gen: 3,
-            astation_sign_pub: "AA==".into(),
-            astation_enc_pub: "AA==".into(),
-            recovery_sign_pub: "AA==".into(),
-            device_pub: "AA==".into(),
-            device_sign_pub: "AA==".into(),
-            unlock_auth_pub: "AA==".into(),
-            safety_code: "code".into(),
-            transcript: "t".into(),
-            epoch_floor: 1,
-            account_state: Some(signed()),
-            account_epoch: 2,
         };
         vec![
             Request::LoadUnlocked {
@@ -3044,12 +3013,7 @@ mod tests {
                 astation_id: "a".into(),
                 grant: grant(),
             },
-            Request::CheckGrant {
-                grant: grant(),
-                trust,
-            },
-            Request::FinishUnlock {
-                astation_id: "a".into(),
+            Request::CustodyUnlockFinish {
                 request: "AA==".into(),
                 grant: UnlockGrantWire {
                     grant: signed(),

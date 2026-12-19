@@ -2100,8 +2100,11 @@ fn perf_5_cold_start_unlock_and_memory() {
         ms(median(to_locked_error))
     );
 
-    // (d) Unlock, agent side only (Astation's Touch ID and the network are not measured).
-    println!("\n### 5'. Unlock and storage-key rotation, agent side (in-process), median of 10");
+    // (d) Unlock custody's unlock, agent side only (the custodian's prompt
+    // and the network are not measured; v1's unlock and storage-key
+    // rotation are retired at the cutover: custody's rotation runs in the
+    // runtime's driver).
+    println!("\n### 5'. Unlock, agent side (in-process), median of 10");
     let mut phases: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
     for _ in 0..10 {
         let dir = tempfile::tempdir().unwrap();
@@ -2109,9 +2112,9 @@ fn perf_5_cold_start_unlock_and_memory() {
         device.set_key(EncryptionMode::On, KID, KEY);
         device.agent.lock_keys().unwrap();
         let t = Instant::now();
-        let challenge = device.agent.begin_unlock(ASTATION_ID).unwrap();
+        let (challenge, _) = device.agent.custody_unlock_begin(None).unwrap();
         phases
-            .entry("agent begin_unlock (ephemeral key, challenge)")
+            .entry("agent custody_unlock_begin (ephemeral key, challenge)")
             .or_default()
             .push(t.elapsed());
         let t = Instant::now();
@@ -2120,38 +2123,24 @@ fn perf_5_cold_start_unlock_and_memory() {
             .unwrap();
         let request = build_unlock_request(&challenge, "boot-1", 1_760_000_000, &unlock_auth);
         phases
-            .entry("CLI signs the unlock request")
+            .entry("runtime signs the unlock request")
             .or_default()
             .push(t.elapsed());
         let t = Instant::now();
         let grant = device.server.grant_unlock(&request).unwrap();
         phases
-            .entry("(fake Astation grants; not Atem's cost)")
+            .entry("(fake custodian grants; not Atem's cost)")
             .or_default()
             .push(t.elapsed());
         let t = Instant::now();
         device
             .agent
-            .finish_unlock(ASTATION_ID, &request.statement, &grant)
+            .custody_unlock_finish(&request.statement, &grant)
             .unwrap();
         phases
-            .entry("agent finish_unlock (open grant + sealed file with K)")
+            .entry("agent custody_unlock_finish (check grant, open with E, sealed file with K)")
             .or_default()
             .push(t.elapsed());
-        let t = Instant::now();
-        let rotation = device.agent.begin_rotation(ASTATION_ID).unwrap();
-        phases
-            .entry("agent begin_rotation (write .next, fsync, sign)")
-            .or_default()
-            .push(t.elapsed());
-        let ack = device.server.accept_rotation(&rotation).unwrap();
-        let t = Instant::now();
-        let (_, confirm) = device.agent.confirm_rotation(ASTATION_ID, &ack).unwrap();
-        phases
-            .entry("agent confirm_rotation (renames, state.json)")
-            .or_default()
-            .push(t.elapsed());
-        device.server.confirm(&confirm).unwrap();
         let t = Instant::now();
         device
             .agent

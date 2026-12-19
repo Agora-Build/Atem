@@ -13,7 +13,7 @@ use super::custody_tests::{
     ACCOUNT, Host, OLD_KEY, OLD_KID, T, code, private, put_all, s, unhex32, vectors,
 };
 use crate::memory::cred_agent::{CredAgentApi, UnlockChallenge, build_unlock_request};
-use crate::memory::custody::{self, Reason};
+use crate::memory::custody::Reason;
 use crate::memory::custody_grant::{self, Unlocked};
 use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::fake_astation::{CustodianAnswer, FakeCustodian};
@@ -157,20 +157,11 @@ fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
     assert_eq!(kids, [OLD_KID]);
     let mac = custodian(&host, "dev-mac");
     let good = mac.grant(&request, OLD_KID, &OLD_KEY);
-    // Today's v1 statement in the grant's place.
+    // v1's statement (`atem-unlock-grant-v1`, retired at the cutover) in
+    // the grant's place.
     let v1 = UnlockGrantWire {
         grant: SignedWire {
-            statement: base64(
-                &crate::memory::statements::UnlockGrant {
-                    account: ACCOUNT.into(),
-                    sign_gen: 1,
-                    device_id: "host-a".into(),
-                    storage_kid: OLD_KID.into(),
-                    request_hash: [1; 32],
-                    sealed_hash: [2; 32],
-                }
-                .encode(),
-            ),
+            statement: base64(&v1_grant_statement(OLD_KID, [1; 32], [2; 32])),
             ..good.grant.clone()
         },
         ..good.clone()
@@ -209,8 +200,24 @@ fn a_custodians_v2_grant_unlocks_and_nothing_else_does() {
         "already_unlocked"
     );
     // No escrow field is written for a custodian's grant.
-    let trust = crate::memory::trust::TrustStore::load_from(&host.cred.trust).unwrap();
-    assert_eq!(trust.escrowed_kid(), None);
+    let written = std::fs::read_to_string(&host.cred.trust).unwrap();
+    assert!(!written.contains("escrowed_storage_kid"), "{written}");
+}
+
+/// v1's `atem-unlock-grant-v1` statement (the home Astation's, retired at
+/// unlock custody's cutover): label, account, `sign_gen` 1, device, kid,
+/// request hash, sealed hash.
+fn v1_grant_statement(kid: &str, request_hash: [u8; 32], sealed: [u8; 32]) -> Vec<u8> {
+    use crate::memory::encoding::{enc, u64_field};
+    enc(&[
+        b"atem-unlock-grant-v1",
+        ACCOUNT.as_bytes(),
+        &u64_field(1),
+        b"host-a",
+        kid.as_bytes(),
+        &request_hash,
+        &sealed,
+    ])
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -488,17 +495,6 @@ fn grants_are_judged_at_the_committed_head_and_need_one() {
         )),
         "no_unlock"
     );
-}
-
-/// A build that doesn't serve custody refuses both requests (`custody_off`).
-#[test]
-fn a_build_without_custody_refuses_its_unlock() {
-    let host = locked_host();
-    let (_, _, request) = ask(&host);
-    let grant = custodian(&host, "dev-mac").grant(&request, OLD_KID, &OLD_KEY);
-    let _off = custody::serve_off();
-    assert_eq!(code(host.agent.custody_unlock_begin(None)), "custody_off");
-    assert_eq!(code(finish(&host, &request, &grant)), "custody_off");
 }
 
 // ------------------------------------------------------------- the files
@@ -1000,71 +996,6 @@ fn a_sealed_file_that_doesnt_read_is_the_hosts_fault() {
         std::str::from_utf8(&good).unwrap(),
     );
     finish(&host, &request, &grant).unwrap();
-}
-
-/// Review M7: a finished unlock leaves no single-use key of either path:
-/// the v1 unlock drops custody's `E`, and custody's drops the v1 one.
-#[test]
-fn a_finished_unlock_leaves_no_single_use_key_on_either_path() {
-    use crate::memory::fake_astation::ASTATION_ID;
-    use crate::memory::grant::hpke_seal;
-    use crate::memory::statements::{UnlockGrant, sealed_hash, unlock_info, unlock_request_hash};
-    let unlock_auth = |host: &Host| {
-        UnlockAuthKey::load_from(&host.cred.unlock_auth_key)
-            .unwrap()
-            .unwrap()
-    };
-    // The home Astation's v1 grant for `request`, releasing the current key.
-    let v1_grant = |host: &Host, request: &SignedWire, e_pub: &[u8; 32]| {
-        let statement = hex_of_b64(&request.statement);
-        let request_hash = unlock_request_hash(&statement).0;
-        let (encapped, ciphertext) = hpke_seal(
-            e_pub,
-            &unlock_info(ACCOUNT, "host-a", OLD_KID, &request_hash),
-            &OLD_KEY,
-        )
-        .unwrap();
-        let grant = UnlockGrant {
-            account: ACCOUNT.into(),
-            sign_gen: 1,
-            device_id: "host-a".into(),
-            storage_kid: OLD_KID.into(),
-            request_hash,
-            sealed_hash: sealed_hash(&encapped, &ciphertext),
-        };
-        UnlockGrantWire {
-            grant: host.astation.sign(&grant.encode()),
-            encapped_key: base64(&encapped),
-            ciphertext: base64(&ciphertext),
-        }
-    };
-    // Custody's request in flight, then the v1 unlock.
-    let host = locked_host();
-    let (_, _, _custody) = ask(&host);
-    assert_eq!(host.agent.lock().unwrap().custody_unlocks(), 1);
-    let challenge = host.agent.begin_unlock(ASTATION_ID).unwrap();
-    let request = build_unlock_request(&challenge, "boot-1", 1, &unlock_auth(&host));
-    let grant = v1_grant(&host, &request, &challenge.e_pub);
-    host.agent
-        .finish_unlock(ASTATION_ID, &request.statement, &grant)
-        .unwrap();
-    assert_eq!(host.agent.lock().unwrap().custody_unlocks(), 0);
-
-    // The v1 request in flight, then custody's unlock: the v1 key is gone.
-    let host = locked_host();
-    let challenge = host.agent.begin_unlock(ASTATION_ID).unwrap();
-    let v1_request = build_unlock_request(&challenge, "boot-1", 1, &unlock_auth(&host));
-    let v1 = v1_grant(&host, &v1_request, &challenge.e_pub);
-    let (_, _, request) = ask(&host);
-    let mac = custodian(&host, "dev-mac");
-    finish(&host, &request, &mac.grant(&request, OLD_KID, &OLD_KEY)).unwrap();
-    let error = format!(
-        "{:#}",
-        host.agent
-            .finish_unlock(ASTATION_ID, &v1_request.statement, &v1)
-            .unwrap_err()
-    );
-    assert!(error.contains("no unlock is in progress"), "{error}");
 }
 
 // ------------------------------------------------------- the I5 swap (I2)

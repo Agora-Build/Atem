@@ -4,8 +4,9 @@
 //! (the Mac a custodian), its keys pinned in `cred/state.json` and a sealed
 //! file under [`OLD_KID`], the real cred agent started on its profile and
 //! unlocked with that file's key (`load_unlocked`, as a verification
-//! does), and the real runtime behind the debug-only custody gate
-//! (`ATEM_TEST_HOST_FEATURES=host.unlock`), reaching a fake Station
+//! does), and the real runtime (custody runs in every build since the
+//! cutover, the custody plan's row 13, on a host with a pinned list),
+//! reaching a fake Station
 //! (tests/support/station.rs, the shared core's reference custody store)
 //! through Astation's local link (the proxied route proof required) or a
 //! routed relay link. The host's state is read from the debug state dump,
@@ -92,11 +93,11 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Custody's gate, a pinned list, the agent unlocked, through `via`.
+    /// A pinned list, the agent unlocked, through `via`.
     pub fn custody(via: Via) -> Setup {
         Setup {
             via,
-            hook: Some("host.unlock"),
+            hook: None,
             pinned: true,
             hosting: false,
             agent: true,
@@ -106,12 +107,12 @@ impl Setup {
         }
     }
 
-    /// Custody's gate on an unpaired profile `atem pair` pairs in
+    /// An unpaired profile `atem pair` pairs in
     /// `generation` through Astation's local link (`Setup::pairing`).
     pub fn pairing(generation: u64) -> Setup {
         Setup {
             via: Via::Local,
-            hook: Some("host.unlock"),
+            hook: None,
             pinned: false,
             hosting: false,
             agent: false,
@@ -744,9 +745,10 @@ pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(Pa
 }
 
 /// The profile's custody keys: this device's keys pinned by the verified
-/// Astation (`cred/state.json`, in the list's account, as `HOST`), and the
-/// current sealed file's header under [`OLD_KID`] (custody reads only its
-/// kid; the agent is unlocked with `load_unlocked`).
+/// Astation (`cred/state.json`, in the list's account, as `HOST`, its
+/// custody state started), and the current sealed file's header under
+/// [`OLD_KID`] (custody reads only its kid; the agent is unlocked with
+/// `load_unlocked`).
 fn write_custody_keys(sandbox: &Sandbox) {
     let cred = super::profile::CredPaths::in_dir(&sandbox.config());
     std::fs::create_dir_all(&cred.dir).unwrap();
@@ -773,7 +775,10 @@ fn write_custody_keys(sandbox: &Sandbox) {
             "safety_code": "AAAA-BBBB-CCCC", "transcript": "", "epoch_floor": 1,
             "account_state": null, "account_epoch": 0
         }},
-        "pending": {}
+        "pending": {},
+        // As every pairing since the cutover starts it (the custody plan's
+        // row 13): the keys are custody's.
+        "custody": {"v": 1}
     });
     private(&cred.trust, &trust.to_string());
     private(

@@ -5564,15 +5564,13 @@ fn mailbox_messages_go_to_the_station_link_only_with_a_mailbox() {
     }
 }
 
-/// Unlock custody (#234, the custody plan's row 7 and its fix list): the
-/// Station's answer to a custody put (`custody_put_result`, a page that
-/// isn't strict JSON included) goes to the Station link only while
-/// custody's plumbing is on (`set_custody_feature`), with or without the
-/// control feeds or `host.delegated`; off, it is read as main reads a
-/// relay message (no Station link, as before). The host's own put never
-/// does.
+/// Unlock custody (#234, the custody plan's row 7 and its fix list; in
+/// every build since the cutover): the Station's answer to a custody put
+/// (`custody_put_result`, a page that isn't strict JSON included) goes to
+/// the Station link, with or without the control feeds or
+/// `host.delegated`. The host's own put never does.
 #[test]
-fn custody_answers_go_to_the_station_link_only_with_custody() {
+fn custody_answers_go_to_the_station_link() {
     let mut rig = Rig::new();
     rig.link_up();
     let answers = [
@@ -5580,19 +5578,7 @@ fn custody_answers_go_to_the_station_link_only_with_custody() {
         r#"{"type":"relay","op":"custody_put_result","stored":{"a":1,"a":2}}"#,
     ];
     let put = r#"{"type":"relay","op":"custody_put","request_id":"r","object":{}}"#;
-    for features in [(false, false), (true, false), (true, true)] {
-        rig.engine.set_delegated_features(features.1, false);
-        rig.engine.set_station_feature(features.0);
-        for text in answers.iter().chain([&put]) {
-            rig.engine.relay_message(text);
-        }
-        assert!(
-            rig.engine.take_station_messages().is_empty(),
-            "custody off: {features:?}"
-        );
-    }
     for (station, delegated) in [(false, false), (true, false), (true, true)] {
-        rig.engine.set_custody_feature(true);
         rig.engine.set_delegated_features(delegated, false);
         rig.engine.set_station_feature(station);
         for text in answers.iter().chain([&put]) {
@@ -5601,34 +5587,22 @@ fn custody_answers_go_to_the_station_link_only_with_custody() {
         assert_eq!(
             rig.engine.take_station_messages(),
             answers,
-            "custody on, station {station}, delegated {delegated}"
+            "station {station}, delegated {delegated}"
         );
     }
 }
 
-/// Ruling T33c, N1: with `host.delegated` off (as on main, and in every
-/// release build) relay messages are read exactly as main reads them: a
-/// whole-value parse, the last `op` winning. A `push_ack` with a duplicate
-/// `op` still reaches the push engine (here it acknowledges nothing, which
-/// main logs), and a Station page no parse takes (a lone surrogate) is
-/// dropped, not routed. With it on, both go to the Station link.
+/// Ruling T33c, N1, since unlock custody's cutover (#234): the host's
+/// Station link runs in every build, so relay messages are always peeked
+/// by their `op`, the control feeds on or not: a Station page with a
+/// duplicate `op` whose first is the Station's, or that no parse takes (a
+/// lone surrogate), goes to the Station link.
 #[test]
-fn with_the_hook_off_relay_messages_are_read_as_main_reads_them() {
+fn relay_messages_are_peeked_by_their_op() {
     let mut rig = Rig::new();
     rig.link_up();
     let twice = r#"{"type":"relay","op":"heads","op":"push_ack","acks":[]}"#;
     let surrogate = r#"{"type":"relay","op":"control_sync_result","feed_id":"\ud800"}"#;
-    let before = rig.engine.input_lines_written();
-    rig.engine.relay_message(twice);
-    rig.engine.relay_message(surrogate);
-    assert_eq!(
-        rig.engine.input_lines_written(),
-        before + 1,
-        "the push engine's line"
-    );
-    assert!(rig.engine.take_station_messages().is_empty());
-    rig.engine.set_delegated_features(true, false);
-    rig.advance(10_000);
     let before = rig.engine.input_lines_written();
     rig.engine.relay_message(twice);
     rig.engine.relay_message(surrogate);

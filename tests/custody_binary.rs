@@ -1,8 +1,8 @@
 //! Unlock custody's rotation driver in the real runtime (#234, the custody
-//! plan's row 9), behind its debug-only gate
-//! (`ATEM_TEST_HOST_FEATURES=host.unlock`), with the real cred agent
-//! (row 8) unlocked on a verified host with a pinned device list, against
-//! the fake Station's custody slots (the shared core's reference store):
+//! plan's row 9; in every build since the cutover, row 13), with the real
+//! cred agent (row 8) unlocked on a verified host with a pinned device
+//! list, against the fake Station's custody slots (the shared core's
+//! reference store):
 //! the first rotation through Astation's local link with the proxied
 //! route proof required, and on a routed relay link; a lost answer, then
 //! `unchanged`; the 24-hour keep-alive on `D`; a Station restored from a
@@ -50,7 +50,7 @@ fn first_rotation(rig: &Rig) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_first_rotation_waits_for_the_proof_and_completes() {
     let rig = Rig::start(Setup::custody(Via::Local));
@@ -115,7 +115,7 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_first_rotation_goes_on_a_routed_link() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -132,7 +132,7 @@ fn the_first_rotation_goes_on_a_routed_link() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_lost_answer_is_put_again_and_unchanged() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -180,7 +180,7 @@ fn slot_of(device: &str) -> atem_client::custody::Slot {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_keep_alive_rotates_daily_and_a_restored_station_takes_the_next_epoch() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -221,7 +221,7 @@ fn the_keep_alive_rotates_daily_and_a_restored_station_takes_the_next_epoch() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_restored_state_is_superseded_and_goes_on_past_the_stations_epoch() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -275,7 +275,7 @@ fn a_restored_state_is_superseded_and_goes_on_past_the_stations_epoch() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_forged_copy_raises_the_alarm_and_stops_the_copies() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -322,7 +322,7 @@ fn a_forged_copy_raises_the_alarm_and_stops_the_copies() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_agent_restarted_mid_rotation_rotates_again_after_the_unlock() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -364,7 +364,7 @@ fn an_agent_restarted_mid_rotation_rotates_again_after_the_unlock() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_demotion_and_a_removal_rotate_at_once_and_delete_the_previous_file() {
     let mut setup = Setup::custody(Via::Routed);
@@ -411,7 +411,7 @@ fn a_demotion_and_a_removal_rotate_at_once_and_delete_the_previous_file() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kit_manager_becomes_a_custodian_on_the_hosts_clock() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -458,7 +458,7 @@ fn a_kit_manager_becomes_a_custodian_on_the_hosts_clock() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_runtime_killed_at_each_crash_point_finishes_the_agents_rotation() {
     for (point, outcomes) in [
@@ -505,7 +505,7 @@ fn the_runtime_killed_at_each_crash_point_finishes_the_agents_rotation() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_frozen_list_writes_no_copies() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -533,7 +533,7 @@ fn a_frozen_list_writes_no_copies() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_repair_mid_rotation_completes_the_new_pairings_first_rotation() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -589,7 +589,7 @@ fn a_repair_mid_rotation_completes_the_new_pairings_first_rotation() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn custody_pending_shows_with_the_agent_stopped_or_locked() {
     let mut setup = Setup::custody(Via::Routed);
@@ -628,7 +628,7 @@ fn custody_pending_shows_with_the_agent_stopped_or_locked() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_runtime_restart_rotates_only_when_an_unlock_is_owed() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -671,7 +671,7 @@ fn a_runtime_restart_rotates_only_when_an_unlock_is_owed() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_rotation_that_cant_complete_is_superseded_after_a_day() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -725,7 +725,7 @@ fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
 }
 
 /// `atem pair` through the real binary on the rig's unpaired profile (the
-/// custody plan's row 12), its runtime behind the custody gate: the
+/// custody plan's row 12): the
 /// pairing-code link Astation grants, the ceremony on it (the account's
 /// list grown with this host's `add_host` and `host_enc_key`), the codes
 /// confirmed, the certificate sent; then the Station serves the account's
@@ -784,8 +784,8 @@ fn cli_wrote(cli: &support::Frontend, text: &str) {
     }
 }
 
-/// The custody plan's row 12 through the real `atem pair`, behind the
-/// gate, on a profile an earlier pairing (generation 1) left its keys and a
+/// The custody plan's row 12 through the real `atem pair`, on a profile
+/// an earlier pairing (generation 1) left its keys and a
 /// custody alarm on, the real cred agent still unlocked with those keys:
 /// the ceremony reveals fresh device keys, not the ones pinned before; the
 /// agent ends holding the new ones; at the pin the old key files are retired
@@ -798,7 +798,7 @@ fn cli_wrote(cli: &support::Frontend, text: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
     let mut rig = Rig::start(Setup::pairing(2));
@@ -887,8 +887,8 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
     );
 }
 
-/// The custody plan's row 12, ruling O7: `atem pair` on a fresh profile
-/// behind the gate, its runtime's next link never served by the Station (no
+/// The custody plan's row 12, ruling O7: `atem pair` on a fresh profile,
+/// its runtime's next link never served by the Station (no
 /// proof, no `heads`): at the end of its wait (60 s; 3 s here, the debug
 /// hook `ATEM_TEST_CUSTODY_WAIT_MS`) the CLI says custody is pending, with the
 /// runtime's `Custody:` line (waiting for the Station link) and that `atem
@@ -898,7 +898,7 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
     let mut rig = Rig::start(Setup::pairing(1));

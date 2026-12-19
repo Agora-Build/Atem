@@ -64,8 +64,8 @@ pub enum MenuAction {
 /// Astation's proxy forwards ([`App::local_route_proof`], design I.5.8),
 /// so the Station associates the link's calls: when this runtime reads its
 /// Station's control feed (`HostFeatures::controls`: opted in, or opted out
-/// with a control state kept), and, with unlock custody's plumbing on
-/// (`HostFeatures::custody`, #234), on a host with a pinned device list
+/// with a control state kept), and, for unlock custody (#234, in every
+/// build since the cutover), on a host with a pinned device list
 /// (`list_pinned`), whose custody puts the proof is the credential for
 /// (e2e-encryption.md "The Station", "Build change (Atem)"). The rules of
 /// the proof are the same either way.
@@ -73,7 +73,7 @@ pub fn local_route_proof_for(
     features: crate::runtime::test_hooks::HostFeatures,
     list_pinned: bool,
 ) -> bool {
-    features.controls || (features.custody && list_pinned)
+    features.controls || list_pinned
 }
 
 pub struct App {
@@ -127,9 +127,9 @@ pub struct App {
     /// The mode runtime startup decided them by, and why (`atem status`'s
     /// `Host senders:` line keeps the start's reason).
     pub host_mode: Option<crate::runtime::host_work::HostMode>,
-    /// Inside `atem runtime` with the control feeds on, or unlock custody's
-    /// plumbing on a host with a pinned list (see [`local_route_proof_for`]:
-    /// opted in, controls only, or the debug hook's `host.unlock`): the
+    /// Inside `atem runtime` with the control feeds on (opted in, or
+    /// controls only), or for unlock custody on a host with a pinned list
+    /// (see [`local_route_proof_for`]): the
     /// local link (Astation's `:8080`) answers the Station's
     /// `host_challenge` that Astation's proxy forwards, from `host_route`
     /// (§R9.7b; the delegated host-work design I.5.8, "Which host is
@@ -1187,9 +1187,9 @@ mod tests {
 
     /// Which runtimes' local links answer the Station's challenge
     /// Astation's proxy forwards: with the control feeds on (design I.5.8),
-    /// whatever the list; with unlock custody's plumbing on (#234, plan row
-    /// 7: "in every mode on a host with a pinned list"), only with a pinned
-    /// device list; otherwise never.
+    /// whatever the list; for unlock custody (#234, in every build since
+    /// the cutover: "in every mode on a host with a pinned list"), with a
+    /// pinned device list; otherwise never.
     #[test]
     fn the_local_route_proof_is_the_control_feeds_or_custody_with_a_pinned_list() {
         use crate::runtime::test_hooks::HostFeatures;
@@ -1197,17 +1197,11 @@ mod tests {
             controls: true,
             ..HostFeatures::default()
         };
-        let custody = HostFeatures {
-            custody: true,
-            ..HostFeatures::default()
-        };
         for (features, pinned, answers) in [
             (HostFeatures::default(), false, false),
-            (HostFeatures::default(), true, false),
+            (HostFeatures::default(), true, true),
             (controls, false, true),
             (controls, true, true),
-            (custody, false, false),
-            (custody, true, true),
         ] {
             assert_eq!(
                 local_route_proof_for(features, pinned),

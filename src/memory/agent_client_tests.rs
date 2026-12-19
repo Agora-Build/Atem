@@ -336,8 +336,8 @@ fn contexts_share_the_process_client_and_its_one_build_check() {
     let second = shared(CredAgentClient::at(proxy.socket.clone()).checking_build(build_id()));
     assert!(Arc::ptr_eq(&first, &second), "one client per agent");
     for _ in 0..5 {
-        assert_eq!(first.pending_rotation().unwrap(), None);
-        assert_eq!(second.pending_rotation().unwrap(), None);
+        assert!(!first.custody_status().unwrap().unlocked);
+        assert!(!second.custody_status().unwrap().unlocked);
     }
     let seen = proxy.seen();
     assert_eq!(proxy.connections(), 1, "{seen:?}");
@@ -346,7 +346,7 @@ fn contexts_share_the_process_client_and_its_one_build_check() {
         1,
         "no status probe after the first: {seen:?}"
     );
-    assert_eq!(Proxy::count(&seen, "pending_rotation"), 10, "{seen:?}");
+    assert_eq!(Proxy::count(&seen, "custody_status"), 10, "{seen:?}");
     assert_eq!(first.traffic().probes(), 1);
     assert_eq!(first.traffic().requests(), 11, "the check and ten requests");
 }
@@ -383,12 +383,12 @@ fn a_connection_the_agent_closed_while_idle_is_replaced_before_sending() {
     let socket = start_agent(dir.path(), own_uid());
     let proxy = Proxy::start(dir.path(), socket);
     let client = CredAgentClient::at(proxy.socket.clone());
-    assert_eq!(client.pending_rotation().unwrap(), None);
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
+    assert!(!client.custody_status().unwrap().unlocked);
     // The agent drops connections idle for a minute.
     proxy.drop_connections();
-    assert_eq!(client.pending_rotation().unwrap(), None);
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
+    assert!(!client.custody_status().unwrap().unlocked);
     proxy.drop_connections();
     // A request that changes the agent goes on a new connection too:
     // nothing had been written on the closed one.
@@ -397,10 +397,10 @@ fn a_connection_the_agent_closed_while_idle_is_replaced_before_sending() {
     assert_eq!(
         proxy.seen(),
         [
-            "pending_rotation",
-            "pending_rotation",
-            "pending_rotation",
-            "pending_rotation",
+            "custody_status",
+            "custody_status",
+            "custody_status",
+            "custody_status",
             "lock"
         ]
     );
@@ -413,11 +413,11 @@ fn a_connection_reused_after_the_idle_limit_is_replaced() {
     let socket = start_agent(dir.path(), own_uid());
     let proxy = Proxy::start(dir.path(), socket);
     let client = CredAgentClient::at(proxy.socket.clone());
-    assert_eq!(client.pending_rotation().unwrap(), None);
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
+    assert!(!client.custody_status().unwrap().unlocked);
     // Idle for half the limit: kept. The clock is moved, never waited for.
     client.idle_for(REUSE_IDLE / 2);
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
     assert_eq!(proxy.connections(), 1);
     // Idle past the limit (kept well under the agent's own): replaced
     // before anything is written.
@@ -433,14 +433,14 @@ fn a_stateless_request_whose_connection_drops_unanswered_is_sent_again() {
     let socket = start_agent(dir.path(), own_uid());
     let proxy = Proxy::start(dir.path(), socket);
     let client = CredAgentClient::at(proxy.socket.clone());
-    assert_eq!(client.pending_rotation().unwrap(), None);
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
+    assert!(!client.custody_status().unwrap().unlocked);
     // The connection drops after the request was written, before any
     // byte of the reply: the agent never acted, and reading again is safe.
     proxy.swallow_next();
-    assert_eq!(client.pending_rotation().unwrap(), None);
-    assert_eq!(proxy.seen(), ["pending_rotation"; 4]);
-    assert_eq!(proxy.passed(), ["pending_rotation"; 3]);
+    assert!(!client.custody_status().unwrap().unlocked);
+    assert_eq!(proxy.seen(), ["custody_status"; 4]);
+    assert_eq!(proxy.passed(), ["custody_status"; 3]);
     assert_eq!(proxy.connections(), 2);
     assert_eq!(client.traffic().connections(), 2);
 }
@@ -456,14 +456,14 @@ fn a_request_on_a_connection_that_never_answered_is_never_sent_again() {
     let proxy = Proxy::start(dir.path(), socket);
     let client = CredAgentClient::at(proxy.socket.clone());
     proxy.swallow_next();
-    let error = format!("{:#}", client.pending_rotation().err().unwrap());
+    let error = format!("{:#}", client.custody_status().err().unwrap());
     assert!(error.contains("closed the connection"), "{error}");
     let (seen, passed) = (proxy.seen(), proxy.passed());
-    assert_eq!(Proxy::count(&seen, "pending_rotation"), 1, "{seen:?}");
-    assert_eq!(Proxy::count(&passed, "pending_rotation"), 0, "{passed:?}");
+    assert_eq!(Proxy::count(&seen, "custody_status"), 1, "{seen:?}");
+    assert_eq!(Proxy::count(&passed, "custody_status"), 0, "{passed:?}");
     // The next request works on a new connection.
-    assert_eq!(client.pending_rotation().unwrap(), None);
-    assert_eq!(Proxy::count(&proxy.passed(), "pending_rotation"), 1);
+    assert!(!client.custody_status().unwrap().unlocked);
+    assert_eq!(Proxy::count(&proxy.passed(), "custody_status"), 1);
 }
 
 #[test]
@@ -472,8 +472,8 @@ fn a_request_that_changes_the_agent_is_never_sent_again() {
     let socket = start_agent(dir.path(), own_uid());
     let proxy = Proxy::start(dir.path(), socket);
     let client = CredAgentClient::at(proxy.socket.clone());
-    assert_eq!(client.pending_rotation().unwrap(), None);
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
+    assert!(!client.custody_status().unwrap().unlocked);
     proxy.swallow_next();
     let error = format!("{:#}", client.lock_keys().err().unwrap());
     assert!(error.contains("closed the connection"), "{error}");
@@ -493,14 +493,14 @@ fn a_stateless_request_goes_at_most_once_more() {
     let socket = start_agent(dir.path(), own_uid());
     let proxy = Proxy::start(dir.path(), socket);
     let client = CredAgentClient::at(proxy.socket.clone()).checking_build(build_id());
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
     // Dropped on the kept connection, then again on the new (checked) one:
     // written twice, never a third time.
-    proxy.swallow_ops("pending_rotation", 2);
-    let error = format!("{:#}", client.pending_rotation().err().unwrap());
+    proxy.swallow_ops("custody_status", 2);
+    let error = format!("{:#}", client.custody_status().err().unwrap());
     assert!(error.contains("closed the connection"), "{error}");
-    assert_eq!(Proxy::count(&proxy.seen(), "pending_rotation"), 3);
-    assert_eq!(Proxy::count(&proxy.passed(), "pending_rotation"), 1);
+    assert_eq!(Proxy::count(&proxy.seen(), "custody_status"), 3);
+    assert_eq!(Proxy::count(&proxy.passed(), "custody_status"), 1);
 }
 
 #[test]
@@ -610,8 +610,6 @@ fn start_one_reply_agent(dir: &Path) -> (PathBuf, Arc<Mutex<Vec<String>>>) {
             seen.lock().unwrap().push(op_of(&line));
             let reply = if line.contains("\"op\":\"status\"") {
                 status.as_str()
-            } else if line.contains("\"op\":\"pending_rotation\"") {
-                r#"{"v":2,"ok":true,"reply":{"kind":"pending_rotation","rotation":null}}"#
             } else {
                 OTHER_DONE
             };
@@ -637,7 +635,7 @@ fn an_agent_that_closes_after_each_reply_gets_a_clean_error() {
     let started = std::time::Instant::now();
     let error = format!("{:#}", client.lock_keys().err().unwrap());
     assert!(error.contains("closed the connection"), "{error}");
-    let error = format!("{:#}", client.pending_rotation().err().unwrap());
+    let error = format!("{:#}", client.custody_status().err().unwrap());
     assert!(error.contains("closed the connection"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5), "no hang");
     // The agent read build checks (and the statuses that explain the
@@ -782,7 +780,7 @@ fn a_kept_connection_holds_no_reply_bytes_after_a_request() {
     let dir = short_dir();
     let client = CredAgentClient::at(start_agent(dir.path(), own_uid()));
     assert!(!client.status().unwrap().unlocked);
-    assert_eq!(client.pending_rotation().unwrap(), None);
+    assert!(!client.custody_status().unwrap().unlocked);
     assert_eq!(client.kept_unread(), Some(0), "kept, nothing unread");
     // An agent that sends more than one line for a request: the reply is
     // refused and its connection not kept.

@@ -40,8 +40,7 @@
 //!
 //! **`revoked`** on the link: today's recording stays (plan ruling O16, and
 //! Astation's item 8: "If the Mac-link record still guards something now
-//! that `--again` is gone, keep it"): the `revoked` flag, or a reason saying
-//! "revoked" or "does not belong to this verified device", is recorded in
+//! that `--again` is gone, keep it"): the `revoked` flag is recorded in
 //! `cred/state.json` before the run judges the denial (plan-fixes row 10,
 //! row 3's review R25), whatever its code: the run itself keeps `revoked`
 //! only beside `owner_denied`. `atem status` shows it, and `atem pair
@@ -68,9 +67,7 @@ use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::statements::SignedWire;
 use crate::memory::storage_key::UnlockGrantWire;
 use crate::memory::trust::TrustStore;
-use crate::memory::unlock::{
-    AstationLink, apply_encryption_message, boot_id, denial_revokes, now_secs, shown,
-};
+use crate::memory::unlock::{AstationLink, apply_encryption_message, boot_id, now_secs, shown};
 use crate::paths::CredPaths;
 use crate::runtime::custody::unlock::{Event, GrantEnd, Judged, Outcome, Request, RunId, Unlocks};
 use crate::runtime::protocol::PrintLevel;
@@ -201,7 +198,7 @@ async fn send<L: AstationLink>(link: &mut L, unlock_id: &str, wire: &SignedWire)
     link.send(AstationMessage::UnlockRequest {
         request: wire.statement.clone(),
         signature: wire.signature.clone(),
-        unlock_id: Some(unlock_id.to_string()),
+        unlock_id: unlock_id.to_string(),
     })
     .await
 }
@@ -220,15 +217,60 @@ fn refusal_text(code: DeniedCode) -> &'static str {
 }
 
 /// Cancels the run if the command ends before it (its CLI went away, an
-/// error): its unlocks are resolved, later answers `ended`.
+/// error): its unlocks are resolved, later answers `ended`, and, unless a
+/// grant ended it or the command dropped them already (`ended`), the run's
+/// `E`s go in the agent (`custody_unlock_end`, on a thread of its own: the
+/// command's future may be dropped anywhere).
 struct RunGuard<'a> {
     unlocks: &'a Unlocks,
     run: RunId,
+    ended: bool,
 }
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         self.unlocks.cancel(self.run);
+        let granted = matches!(
+            self.unlocks.outcome(self.run),
+            Some(Outcome::Granted { .. })
+        );
+        if self.ended || granted {
+            return;
+        }
+        if let Some((agent, requests)) = self.unlocks.requests_of(self.run) {
+            std::thread::spawn(move || {
+                if let Err(error) = agent.custody_unlock_end(&requests) {
+                    eprintln!(
+                        "atem runtime: unlock custody: the cred agent didn't drop a cancelled unlock's single-use keys ({error:#}); the next `atem cred unlock` does"
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// The run ended otherwise than by a grant (denied, expired, cancelled, or
+/// the keys unlocked meanwhile): its `E`s go in the agent before the end is
+/// reported (`custody_unlock_end`; the custody plan's row 13, row 11's
+/// review I1), so a grant for one of its requests after it finds no unlock
+/// in flight. One the agent can't take is said, and the next unlock drops
+/// them anyway.
+async fn end_in_agent(
+    unlocks: &Unlocks,
+    run: RunId,
+    say: &(dyn Fn(PrintLevel, &str) + Send + Sync),
+) {
+    let Some((agent, requests)) = unlocks.requests_of(run) else {
+        return;
+    };
+    if let Err(error) = blocking(move || agent.custody_unlock_end(&requests)).await {
+        say(
+            PrintLevel::Warn,
+            &format!(
+                "⚠️  The cred agent didn't drop this unlock's single-use keys ({}); the next `atem cred unlock` does.",
+                shown(&format!("{error:#}"))
+            ),
+        );
     }
 }
 
@@ -258,7 +300,11 @@ pub(crate) async fn unlock<L: AstationLink>(
     let (first, first_wire, mut file_kids) = ask(unlocks, agent, paths, None, ttl).await?;
     let first_id = first.unlock_id.clone();
     let run = unlocks.start(agent.clone(), first);
-    let _guard = RunGuard { unlocks, run };
+    let mut guard = RunGuard {
+        unlocks,
+        run,
+        ended: false,
+    };
     let mut version = unlocks.subscribe();
     // Every request of the run, its wire as the link sends it.
     let mut wires: Vec<(String, SignedWire)> = vec![(first_id, first_wire)];
@@ -378,6 +424,11 @@ pub(crate) async fn unlock<L: AstationLink>(
     for event in unlocks.take_events(run) {
         event_line(&event, link.as_ref(), say);
     }
+    let outcome = unlocks.outcome(run).expect("ended");
+    if !matches!(outcome, Outcome::Granted { .. }) {
+        end_in_agent(unlocks, run, say).await;
+    }
+    guard.ended = true;
     let who = |custodian: &str| match link.as_ref() {
         Some(path) if path.device == custodian => path.who(),
         _ => custodian.to_string(),
@@ -387,7 +438,7 @@ pub(crate) async fn unlock<L: AstationLink>(
     } else {
         ""
     };
-    match unlocks.outcome(run).expect("ended") {
+    match outcome {
         Outcome::Granted {
             custodian,
             storage_kid,
@@ -731,7 +782,7 @@ async fn on_link_message<L: AstationLink>(
             unlock_id: named,
         } => {
             // Today's recording first, whatever the code.
-            if denial_revokes(&reason, flag) && !*revoked {
+            if flag && !*revoked {
                 *revoked = true;
                 let (path, at) = (paths.trust.clone(), now_secs());
                 let recorded = blocking(move || {

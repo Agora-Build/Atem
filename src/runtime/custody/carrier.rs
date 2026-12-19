@@ -191,7 +191,7 @@ impl Carrier {
     /// The pass's hints, at `now` (host clock): expiry first (each request
     /// due resolved `expired`), then the orders, then the unlocks waiting
     /// for the link, handed over while `link_up`. While custody doesn't run
-    /// on this host (`serving` false: its gate off, no list pinned) no hint
+    /// on this host (`serving` false: no list pinned) no hint
     /// goes, and the operation is told so.
     pub fn hint_actions(&mut self, now: u64, link_up: bool, serving: bool) -> Vec<HintAction> {
         self.unlocks.expire_due(now);

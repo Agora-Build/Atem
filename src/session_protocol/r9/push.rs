@@ -65,8 +65,8 @@
 //!
 //! **`unlock_requested` hints** (§R9.9's third kind; unlock custody,
 //! e2e-encryption.md "Unlock custody (#234)", "Unlock requests: the
-//! carrier"; behind `host.unlock`, the debug-only custody gate until the
-//! cutover): for each unlock the runtime asks ([`HostPush::unlock_opened`],
+//! carrier"; sent while the host lists `host.unlock`, on every host with a
+//! pinned list since the cutover): for each unlock the runtime asks ([`HostPush::unlock_opened`],
 //! its first hints within 120 s of the unlock's `created_at`, which the
 //! runtime makes sure of by handing it over only while the link can carry
 //! them), one hint per unlock custodian at the head (a native member in
@@ -894,7 +894,7 @@ impl HostPush {
         }
         // An unlock's hints go to its custodians: one no longer a custodian
         // at the head (removed, demoted) is never sent its hint again (read
-        // only while an unlock is tracked: never with the gate off).
+        // only while an unlock is tracked: never while custody doesn't run).
         let custodians: std::collections::BTreeSet<String> = if self.unlocks.is_empty() {
             Default::default()
         } else {

@@ -850,7 +850,9 @@ impl<'a> Host<'a> {
             .iter()
             .chain(r9::R9_FEATURES)
             .copied()
-            .chain([atem_client::session::host_senders_status::FEATURE]);
+            .chain([atem_client::session::host_senders_status::FEATURE])
+            // Unlock custody's carrier: every pinned host since its cutover.
+            .chain([atem_client::session::unlock::UNLOCK_FEATURE]);
         if welcome.revision != r9::REVISION
             || !welcome.features.iter().map(String::as_str).eq(features)
         {

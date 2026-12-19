@@ -1180,17 +1180,19 @@ fn a_fetch_result_over_256_kib_is_dropped_unread() {
     rig.serve_until_head(67);
 }
 
-/// Decision 11 (hook off = main): with `host.delegated` off the host makes
-/// no Station call, agent hosting on or not and whatever its link: heads
-/// announcing a newer device list and a feed are read and dropped, as
-/// today, on Astation's local link and on a routed relay link (§R9.7b,
-/// where today's relay is the peer). No Station state, no feed state.
+/// Decision 11: with `host.delegated` off the host makes no control
+/// feed's call, agent hosting on or not and whatever its link (Astation's
+/// local link, a routed relay link: §R9.7b, where today's relay is the
+/// peer): a feed announced in heads is read and dropped. Since unlock
+/// custody's cutover (the custody plan's row 13) its Station link runs for
+/// custody alone on a pinned host: its device-list fetch and custody puts,
+/// nothing else (`feeds` off). No feed state, no control table.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn no_station_call_without_host_delegated() {
+fn no_control_feed_call_without_host_delegated() {
     for via in [Via::Local, Via::Routed] {
         let mut rig = Rig::start(via, false, true);
         let link = rig.link();
@@ -1215,14 +1217,29 @@ fn no_station_call_without_host_delegated() {
         // Anything the host sent then is on the link before this reply.
         let sessions = router.list("ph", &mut phone);
         assert!(sessions.is_empty(), "{sessions:?}");
-        assert!(rig.station().serve(link).is_empty(), "{via:?}");
-        assert!(rig.station().sent().is_empty(), "{via:?}");
-        assert_eq!(rig.head(), 3);
-        assert!(rig.dump()["station"].is_null(), "no Station state");
+        let served = rig.station().serve(link);
+        assert!(
+            served.iter().all(|call| matches!(
+                call,
+                Ok(ToStation::MembershipFetch(_) | ToStation::CustodyPut(_))
+            )),
+            "{via:?}: custody's calls only: {served:?}"
+        );
+        assert!(
+            rig.station()
+                .sent()
+                .iter()
+                .all(|call| !call.contains("\"control_")),
+            "{via:?}: no control feed call"
+        );
+        assert_eq!(
+            rig.dump()["station"]["feeds"],
+            false,
+            "custody's link alone"
+        );
         rig.status_feeds_absent();
-        // No new table, row or log line (Task 34 review m1): the store has
-        // no control table and no delegated clock, and runtime.log no line
-        // of the Station link's.
+        // No new table or log line (Task 34 review m1): the store has no
+        // control table, and runtime.log no line of the feeds'.
         let db = rig.db();
         let tables: i64 = db
             .query_row(
@@ -1232,10 +1249,6 @@ fn no_station_call_without_host_delegated() {
             )
             .unwrap();
         assert_eq!(tables, 0, "{via:?}: no control tables");
-        let rows: i64 = db
-            .query_row("SELECT count(*) FROM clock", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 0, "{via:?}: no clock row");
         let log = rig.runtime_log();
         for line in STATION_LINES {
             assert!(!log.contains(line), "{via:?}: {line:?} in {log}");
@@ -2183,13 +2196,17 @@ fn a_host_that_keeps_no_control_state_refuses_no_service() {
     let mut r = Router::on(&rig.astation, rig.link());
     Dev::new(&mut r, IDS, &rig.log, SVC, true);
     Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    assert!(
-        !rig.sandbox
-            .config()
-            .join("runtime/host-work.sqlite")
-            .exists(),
-        "no store made"
-    );
+    // Unlock custody (every pinned host since its cutover) opens the store
+    // for its clock: it keeps no control state all the same.
+    let db = rig.db();
+    let tables: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0, "no control state kept");
 }
 
 /// VII.A test 18 (design I.6.5, §11.4 "Station time"): a `heads` with a
@@ -4553,71 +4570,24 @@ fn a_reverify_on_a_live_link_starts_a_fresh_authenticated_link_generation() {
     assert_eq!(rig.feed()["identity_moved"], false, "{}", rig.feed());
 }
 
-/// Hook off = main: the same re-verify on a live relay link keeps the link.
-/// As on main, the runtime takes the new identity on the socket the old one
-/// authenticated, its route proof made under the old one (which no longer
-/// verifies against the grown list).
+/// The hook off: since unlock custody's cutover (the custody plan's row
+/// 13) every pinned host runs a Station link for custody, so the same
+/// re-verify on a live relay link reconnects it once, as with the control
+/// feeds on (§11.4 "An identity change"; it used to keep the link): the
+/// new connection proves its route under the new `host_channel_key` (its
+/// proof verifies against the grown list; the old one no longer does), and
+/// nothing reconnects again. (A relay route that would retire itself at a
+/// fresh challenge on the old socket, the path this replaced, is covered
+/// by reverify_tests.rs.)
 #[test]
-fn with_the_hook_off_a_reverify_keeps_the_link_as_main_does() {
-    let mut rig = Rig::start(Via::Relay, false, false);
-    let old_link = rig.link();
-    let old_proof = proof_on(&rig, old_link);
-    let verify = start_reverify(&rig);
-    finish_reverify(&mut rig);
-    end_reverify(&rig, verify, old_link);
-    let quiet = Instant::now() + Duration::from_secs(3);
-    while let Ok(event) = rig
-        .astation
-        .events
-        .recv_timeout(quiet.saturating_duration_since(Instant::now()))
-    {
-        assert!(
-            !matches!(event, Event::Authenticated(n) if n > old_link),
-            "reconnected\n{}",
-            rig.runtime_log()
-        );
-    }
-    assert!(!rig.runtime_log().contains("this host's identity changed"));
-    assert_eq!(
-        route_head(&rig.log, &old_proof),
-        Err(atem_client::host_route::HostRouteRefusal::BadSignature),
-        "the live link's proof isn't the host's now"
-    );
-}
-
-/// A relay route that retires itself reconnects its link once, with the
-/// hook off too (session-v1 R9.7b, a fresh challenge on the same
-/// connection; relay routes are release behaviour, #217's review L2): the
-/// relay link's first proof gets no verdict while Astation, in the room,
-/// authenticates the link, and a re-verify on the live link pins the list
-/// grown with the host's new `host_channel_key`, the link kept (as main
-/// does). 65 s after the proof the relay challenges again on the same
-/// socket: the route finds another identity than its first proof's, answers
-/// nothing (one line) and retires itself, and the runtime drops that link
-/// once. The new connection proves its route under the new key (its proof
-/// verifies against the grown list; the old one no longer does), and
-/// nothing reconnects again. On the real clock (the route's times are the
-/// monotonic clock's): about 70 s.
-#[test]
-fn a_fresh_relay_challenge_under_a_new_host_channel_key_reconnects_once() {
+fn with_the_hook_off_a_reverify_reconnects_the_link_once() {
     let mut rig = Rig::start(Via::Relay, false, false);
     let old_link = rig.link();
     let connections = rig.astation.sender();
     let old_proof = proof_on(&rig, old_link);
-    let proved = Instant::now();
     let verify = start_reverify(&rig);
     finish_reverify(&mut rig);
     end_reverify(&rig, verify, old_link);
-    // The Station's fresh challenge 65 s after the proof, on the same
-    // socket (nothing reconnected before it).
-    sleep_until(proved + Duration::from_millis(65_500));
-    assert_eq!(connections.latest(), Some(old_link), "the same socket");
-    rig.astation.send(
-        old_link,
-        atem_client::host_route::HostChallenge::new(ASTATION)
-            .to_json()
-            .to_string(),
-    );
     let new_link = rig.next_link(old_link);
     assert_eq!(new_link, old_link + 1, "no other connection between");
     let new_proof = proof_on(&rig, new_link);
@@ -4632,12 +4602,6 @@ fn a_fresh_relay_challenge_under_a_new_host_channel_key_reconnects_once() {
         "the old link's proof isn't the host's now"
     );
     let log = rig.runtime_log();
-    assert_eq!(
-        log.matches("host_challenge not answered: this host's identity changed on this link")
-            .count(),
-        1,
-        "{log}"
-    );
     assert_eq!(
         log.matches("this host's identity changed on its Astation link; reconnecting")
             .count(),
@@ -4846,25 +4810,21 @@ fn a_refused_local_proof_keeps_the_link_and_its_calls_are_refused() {
     assert_eq!(rig.astation.sender().latest(), Some(link));
 }
 
-/// Hook off = main: a challenge Astation's proxy forwards on the local link
-/// is ignored as on main (its runtime.log line), nothing answered. Observed
-/// through the link itself, so a release build runs it too: a round trip
-/// after the challenge on the same ordered socket ([`Rig::round_trip`]),
-/// then nothing reached the fake Station.
+/// The hook off: since unlock custody's cutover (the custody plan's row
+/// 13) a pinned host's local link answers the challenge Astation's proxy
+/// forwards, as with the control feeds on (custody's puts need the route;
+/// it used to be ignored): a proxy-kind proof the Station verifies.
+/// Release builds run it too.
 #[test]
-fn with_the_hook_off_a_local_link_ignores_the_stations_challenge_as_main_does() {
+fn with_the_hook_off_a_local_link_answers_the_stations_challenge_for_custody() {
     let rig = Rig::start(Via::Local, false, false);
     let atem_id = rig.atem_id();
     rig.station().require_proof(ASTATION, &atem_id);
     rig.station().on_link(rig.link());
-    rig.round_trip();
-    rig.within("the challenge ignored", || {
-        rig.runtime_log()
-            .contains("a host_challenge on a link that isn't a relay identity link was ignored")
-    });
-    rig.station().serve(rig.link());
-    assert!(rig.station().proofs().is_empty(), "nothing answered");
-    assert!(!rig.runtime_log().contains("host_challenge answered"));
+    let proof = rig.proof_seen(rig.link(), 0);
+    let route = proof.verdict.expect("the Station verified it");
+    assert_eq!(route.host_id, HOST);
+    assert!(rig.runtime_log().contains("host_challenge answered"));
 }
 
 // ── A fresh challenge on the same local authentication (B-1) ──
@@ -5019,40 +4979,6 @@ fn a_local_proof_whose_verdict_is_lost_counts_as_unanswered_after_35_s() {
         1,
         "logged once"
     );
-}
-
-/// Hook off = main, the fresh challenge included (release builds run it
-/// too): a local link answers no challenge, so none of the new rule is
-/// reachable: a Station's verdict sent anyway, a fresh challenge 30 s after
-/// it and 35 s with no verdict get no proof and no line of the local
-/// route's. Observed through the link (a round trip after each challenge).
-#[test]
-fn with_the_hook_off_a_local_link_answers_no_fresh_challenge_either() {
-    let rig = Rig::start(Via::Local, false, false);
-    let atem_id = rig.atem_id();
-    rig.station().require_proof(ASTATION, &atem_id);
-    rig.station().on_link(rig.link());
-    rig.round_trip();
-    let refused = atem_client::host_route::RelayReply::suspended(SUSPENDED_TEXT).unwrap();
-    rig.astation.send(rig.link(), refused.to_json().to_string());
-    let sent = Instant::now();
-    rig.round_trip();
-    sleep_until(sent + Duration::from_millis(30_500));
-    rig.station().challenge(rig.link());
-    rig.round_trip();
-    sleep_until(sent + Duration::from_millis(36_000));
-    rig.round_trip();
-    rig.station().serve(rig.link());
-    assert!(rig.station().proofs().is_empty(), "nothing answered");
-    let log = rig.runtime_log();
-    for never in [
-        "host_challenge answered",
-        "through Astation's local link",
-        "this authentication's proof",
-        "proof unanswered",
-    ] {
-        assert!(!log.contains(never), "{never}\n{log}");
-    }
 }
 
 // ── A fresh challenge on the same relay connection ──

@@ -23,7 +23,7 @@
 //! only read, never written or removed.
 //!
 //! Asynchronous Astation work (authentication, re-authentication,
-//! verification, unlock, rotation, escrow, credential reports, credentials
+//! verification, unlock, credential reports, credentials
 //! Astation sends) captures the state when it starts (`Captured`) and applies
 //! a reply only while the state is still the captured one, under the
 //! `trust_gen.lock` (`Captured::apply`): a delayed reply never refreshes a
