@@ -3349,6 +3349,23 @@ entry, at most until the wait ends on this host; that happens only on a
 host that first saw `P` well after the devices did. A `recovery_add` or `kit_sig` that verifies only with the
 key of a pending `set_recovery_key` is deferred the same way.
 
+**A host paired during the recovery** (owner decision 2026-12-20, #234
+item 2, option B; designs/account-trust.md §3.6; no wire change). A new
+host the subject pairs while `P` is pending there first sees `P` at its
+pairing, so its own `add_host` (and `host_enc_key`) is deferred behind
+it. R9.2's pairing accepts that list: every entry verified as it will
+apply once `P` is in effect (`Membership::check_held`, vectors
+`r9-vectors-held-tail`), only a deferral on a pending `recovery_add`
+allowed. The host pins it up to `P`, holds the rest, and waits its own
+24 h from the pin; meanwhile it admits no `hello` (`busy`, "this host
+waits for the account's recovery", after the `hello`'s carriage
+applied), answers no route challenge and begins no custody rotation.
+Then the held entries apply as any carriage. Atem's reading for such a
+host only: a `recovery_approve` or `recovery_veto` of `P` by a manager in
+effect there, carried after the held entries, applies at once (in chain
+order it would wait behind them until the wait ends); after a veto the
+held entries never apply and the host is paired again.
+
 **Relay suppression resistance.**
 
 - Pending entries and their decisions are log entries carried like any

@@ -2441,7 +2441,12 @@ owner's decisions of 2026-12-12):
   is a recorded custody file (a host paired again), never a key the home
   Astation held ("Who holds which file's key"). Until it completes,
   custody is pending (`custody_status.pending`, "custody pending" in
-  `atem status`). `escrowed_storage_kid`, `abandoned_kids` and
+  `atem status`). A host paired during the account's recovery
+  (owner decision 2026-12-20, #234 item 2; account-trust.md §3.6) holds
+  its own `add_host` behind the pending `recovery_add` until the recovery
+  takes effect on its clock: its first rotation begins only then (the
+  `Custody:` line says it waits for the recovery, and `atem pair` waits
+  for no rotation). `escrowed_storage_kid`, `abandoned_kids` and
   `escrow_unanswered` left `cred/state.json` with v1 ("The cutover": no
   fields any more); `home_astation` stays (plan ruling O13).
 
