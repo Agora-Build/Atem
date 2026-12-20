@@ -1,0 +1,44 @@
+name: PTY diagnosis (temporary)
+
+# TEMPORARY: measures the PTYs macOS allocates while `cargo test --bin atem`
+# runs (scripts/pty-diag.py). Removed before merge.
+
+on:
+  push:
+    branches: [fix/pty-exhaustion]
+  workflow_dispatch:
+
+concurrency:
+  group: pty-diag-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  diag:
+    name: PTY diagnosis (${{ matrix.target }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build the unit tests (release)
+        shell: bash
+        run: |
+          cargo test --release --target ${{ matrix.target }} --bin atem --no-run 2>&1 | tee build.log
+          grep -o 'target/[^)]*/deps/atem-[0-9a-f]*' build.log | head -1 > bin.txt
+          cat bin.txt
+      - name: Run the unit tests with PTY sampling
+        shell: bash
+        run: |
+          sysctl hw.ncpu kern.tty.ptmx_max || true
+          python3 -I scripts/pty-diag.py "$(cat bin.txt)"
