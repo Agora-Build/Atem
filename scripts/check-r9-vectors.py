@@ -2303,6 +2303,7 @@ def check_push_hint(file, data, report, context):
         case.check(False in kinds, "a task that isn't a delegated sender's")
         case.check(kinds.count(True) == 1, "the deferred blank-reason case: a delegated task's blank reason (Astation's review of PR 2)")
     check_unlock_requested(file, data, report, context)
+    check_task_status(file, data, report, context)
 
 
 # The unlock_requested hints and the host.unlock ops (unlock custody,
@@ -2558,6 +2559,288 @@ def unlock_ack_ok(a):
         and _uuid4(a["unlock_id"])
         and (a["state"] != "open" or isinstance(a["device_id"], str))
     )
+
+
+# The task_status hints (designs/offline-tasks.md §4.4, feature
+# host.task_hints; agreed in principle with Astation, #120 7689760742 item
+# 11; the identity with created_at, the ack and a later hint dominating an
+# earlier one are Atem's readings, for Astation's agreement), read here from
+# the contract: the hint's fields, the host's signature and binding against
+# log L, its window (after created_at, by at most 900 s), each verifier's
+# skew rule, staleness, the book (a task's later hint dominates its earlier
+# one; the same identity with other bytes a duplicate), its sealed part and
+# the sealed facts.
+TASK_KIND = "task_status"
+TASK_HINT_KEYS = {
+    "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
+    "hint_id", "created_at", "expires_at", "recipient", "sealed_hash",
+}
+TASK_STATES = (
+    "queued", "blocked", "submitting", "submitted", "awaiting_result",
+    "completed", "failed", "cancelled", "expired",
+)
+TASK_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
+
+
+class TaskBook:
+    """Accepted task hints by identity, and the latest created_at accepted
+    per task and device (a later hint dominates an earlier one)."""
+
+    def __init__(self):
+        self.held, self.latest = {}, {}
+
+
+def task_identity(body):
+    """(account, genesis, host, generation, hint_id, created_at, device)."""
+    return (
+        body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"],
+        body["hint_id"], body["created_at"], body["recipient"]["device_id"],
+    )
+
+
+def task_of(identity):
+    """A hint identity's task and device (its created_at left out)."""
+    return identity[:5] + identity[6:]
+
+
+def task_hint_verdict(wire, now, verifier, log, book):
+    """What `verifier` ("client" or "relay") makes of a task hint at `now`,
+    after the hints in `book`: a refusal's code, or what the book does with
+    it (accepted, idempotent, ignored_after_resolved). `log` is (account,
+    genesis hex, {host_id: (newest generation, alg, public)})."""
+    account, genesis, hosts = log
+    body = wire.get("body")
+    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != TASK_KIND:
+        return "malformed"
+    if set(body) != TASK_HINT_KEYS:
+        return "malformed"
+    r = body["recipient"]
+    if not (
+        isinstance(body["account_id"], str) and body["account_id"]
+        and isinstance(body["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["genesis_hash"])
+        and isinstance(body["host_id"], str) and body["host_id"]
+        and _unlock_nat(body["host_trust_gen"]) and body["host_trust_gen"] >= 1
+        and isinstance(body["hint_id"], str) and re.fullmatch(UUID_V4, body["hint_id"])
+        and _unlock_nat(body["created_at"]) and _unlock_nat(body["expires_at"])
+        and isinstance(r, dict) and sorted(r) == ["device_id", "enc_kid"] and isinstance(r["device_id"], str)
+        and isinstance(r["enc_kid"], str) and re.fullmatch(r"[0-9a-f]{16}", r["enc_kid"])
+        and isinstance(body["sealed_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["sealed_hash"])
+    ):
+        return "malformed"
+    # The host's newest key signs it; then the binding to the verifier's log.
+    if body["host_id"] not in hosts:
+        return "binding"
+    gen, alg, public = hosts[body["host_id"]]
+    if not verify(alg, public, b64u_decode(wire["sig"]), enc(["atem-push-hint-v1", jcs(body)])):
+        return "bad_signature"
+    if body["account_id"] != account or body["genesis_hash"] != genesis or body["host_trust_gen"] != gen:
+        return "binding"
+    created, expires = body["created_at"], body["expires_at"]
+    if not (expires > created and expires - created <= 900_000):
+        return "invalid_times"
+    if verifier == "client" and created > now + 300_000:
+        return "skew"
+    if verifier == "relay" and abs(created - now) > 120_000:
+        return "skew"
+    if expires + 300_000 <= now:
+        return "stale"
+    identity = task_identity(body)
+    if book.latest.get(task_of(identity), -1) > created:
+        return "ignored_after_resolved"
+    if identity in book.held:
+        return "idempotent" if book.held[identity] == wire else "duplicate"
+    if "enc" not in wire or "ct" not in wire or sha256(enc([b64u_decode(wire["enc"]), b64u_decode(wire["ct"])])).hex() != body["sealed_hash"]:
+        return "bad_sealed"
+    book.held[identity] = wire
+    book.latest[task_of(identity)] = created
+    return "accepted"
+
+
+def relay_receive_task(wire, now, log, book):
+    """The relay's verdict on a received task hint: bytes it holds are
+    idempotent whenever they come (or ignored, an earlier hint of a task
+    whose later one it holds), before any check; else the relay's
+    verification and its book."""
+    for identity, held in book.held.items():
+        if held == wire:
+            return "ignored_after_resolved" if book.latest.get(task_of(identity), -1) > identity[5] else "idempotent"
+    return task_hint_verdict(wire, now, "relay", log, book)
+
+
+def task_facts_ok(facts):
+    """A task hint's sealed facts: exactly {detail, state, task_id}, a UUID
+    v4 task, a state of TASK_STATES (never outcome_unknown, which keeps its
+    alert hint), a detail of at most 256 bytes with no control (Cc) or
+    format (Cf) character (empty allowed)."""
+    return (
+        isinstance(facts, dict) and sorted(facts) == ["detail", "state", "task_id"]
+        and all(isinstance(facts[k], str) for k in facts)
+        and re.fullmatch(UUID_V4, facts["task_id"]) is not None
+        and facts["state"] in TASK_STATES
+        and len(facts["detail"].encode()) <= 256
+        and not any(is_control(c) or is_format(c) for c in facts["detail"])
+    )
+
+
+def task_ack_ok(a):
+    """A task hint's push_ack entry, exactly: `kind`, the five identity
+    fields read as a hint's, the hint's `created_at` and `device_id`."""
+    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", "hint_id", "created_at", "device_id"}
+    if not isinstance(a, dict) or a.get("kind") != TASK_KIND or set(a) != keys:
+        return False
+    return (
+        isinstance(a["account_id"], str) and a["account_id"] != ""
+        and isinstance(a["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", a["genesis_hash"]) is not None
+        and isinstance(a["host_id"], str) and a["host_id"] != ""
+        and _unlock_nat(a["host_trust_gen"]) and a["host_trust_gen"] >= 1
+        and _uuid4(a["hint_id"])
+        and _unlock_nat(a["created_at"])
+        and isinstance(a["device_id"], str)
+    )
+
+
+def check_task_status(file, data, report, context):
+    """r9-vectors-push-hint's task entries: every hint's signing input and
+    host signature, enc_kid, seal info from its fields, its sealed part
+    opened here and sealed again from ikmE, the facts exactly {detail,
+    state, task_id} and within their rules; each hint's ack entry; every
+    verdict of the refused cases and sequences derived here; the refused
+    facts; each kind's verifier refusing the others; the acks that don't
+    read."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+    replay = Replay([entries[label] for label in LOG_L])
+    gens = [g for (h, g) in replay.hosts if h == "host-a"]
+    host_key = replay.hosts[("host-a", max(gens))]
+    log = (mlog["account_id"], mlog["genesis_hash"], {"host-a": (max(gens), host_key["alg"], b64u_decode(host_key["pub"]))})
+    secrets = data["recipient_secrets"]
+    now = data["verifier_now"]
+
+    hints = data["task_status"]
+    details = data["task_status_details"]
+    acks = data["task_status_acks"]
+    with report.case(file, "task_status: shape") as case:
+        case.equal((len(hints), len(details), len(acks)), (3, 3, 3), "three hints, each with its details and ack")
+        b = [h["body"] for h in hints]
+        case.equal((b[0]["hint_id"], b[0]["recipient"]["device_id"]), (b[1]["hint_id"], b[1]["recipient"]["device_id"]), "hints 0 and 1: one task, one sender")
+        case.check(b[1]["created_at"] > b[0]["created_at"], "its settling after its admission")
+        case.check(b[2]["hint_id"] != b[0]["hint_id"], "hint 2: another task")
+        case.check(all(x["expires_at"] - x["created_at"] == 900_000 for x in b), "a window of exactly 900000 ms")
+        case.equal([d["facts"]["state"] for d in details], ["queued", "completed", "failed"], "admitted, then settled; a closed record")
+        case.equal(len(details[2]["facts"]["detail"].encode()), 256, "a detail at the bound")
+    for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
+        name = f"task_status[{i}]"
+        with report.case(file, name) as case:
+            body = wire["body"]
+            signing_input = enc(["atem-push-hint-v1", jcs(body)])
+            case.equal(signing_input.hex(), d["signing_input_hex"], "signing input")
+            case.check(len(jcs(body).encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
+            for verifier in ("client", "relay"):
+                case.equal(task_hint_verdict(wire, now, verifier, log, TaskBook()), "accepted", f"taken by a {verifier} at verifier_now")
+            case.check(not any(k in body for k in ("task_id", "state", "detail", "alert_id", "approval_id", "unlock_id")), "no sealed fact or other kind's id in the clear")
+            want = {"kind": TASK_KIND, "created_at": body["created_at"], "device_id": body["recipient"]["device_id"]}
+            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("hint_id",)})
+            case.equal(ack, want, "ack entry")
+            case.check(task_ack_ok(ack), "the ack reads")
+            device = body["recipient"]["device_id"]
+            case.equal(device, d["device_id"], "the recipient")
+            case.equal(enc_kid(keys.public(device, "enc")), body["recipient"]["enc_kid"], f"{device}'s enc_kid")
+            info = enc([
+                "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
+                u64(body["host_trust_gen"]), TASK_KIND, body["hint_id"], u64(body["created_at"]),
+                u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
+            ])
+            case.equal(info.hex(), d["info_hex"], "seal info from the body's fields (11 fields)")
+            enc_bytes, ct = b64u_decode(wire["enc"]), b64u_decode(wire["ct"])
+            case.equal((enc_bytes.hex(), ct.hex()), (d["enc_hex"], d["ct_hex"]), "enc and ct")
+            case.equal(sha256(enc([enc_bytes, ct])).hex(), body["sealed_hash"], "sealed_hash = SHA-256(enc([enc, ct]))")
+            plain = hpke_open(unhex(secrets[device]), enc_bytes, ct, info)
+            case.equal(plain.decode(), d["plain_jcs"], f"opens for {device}")
+            parsed = json.loads(plain, object_pairs_hook=_no_duplicates)
+            case.equal(parsed, d["facts"], "the facts")
+            case.equal(jcs(parsed), plain.decode(), "the plaintext is canonical")
+            case.check(task_facts_ok(parsed), "exactly {detail, state, task_id}, within their rules")
+            other = "dev-mac" if device == "dev-phone" else "dev-phone"
+            try:
+                hpke_open(unhex(secrets[other]), enc_bytes, ct, info)
+                case.fail(f"{other} opened it")
+            except Exception:
+                case.check(True, f"{other} can't open it")
+            case.equal(sha256(enc(["atem-r9-test-ikm", d["ikm_label"]])).hex(), d["ikmE_hex"], "ikmE from its label")
+            case.equal(hpke_seal(keys.public(device, "enc"), info, plain, unhex(d["ikmE_hex"])), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
+
+    invalid = data["task_status_invalid"]
+    seen = set()
+    for c in invalid:
+        with report.case(file, f"task_status_invalid {c['name']}") as case:
+            for verifier in ("client", "relay"):
+                book = TaskBook()
+                for i in c["book"]:
+                    case.equal(task_hint_verdict(hints[i], c["now"], verifier, log, book), "accepted", f"book: task_status[{i}]")
+                got = task_hint_verdict(c["hint"], c["now"], verifier, log, book)
+                case.equal(got, c[verifier], f"{verifier}: {c['reason']}")
+                seen.add(got)
+            if "enc" in c["hint"] and c["client"] not in ("bad_sealed", "duplicate") and c["name"] != "another_device_apart":
+                case.check(c["hint"]["enc"] == hints[0]["enc"] and c["hint"]["ct"] == hints[0]["ct"], "task_status[0]'s envelope")
+    with report.case(file, "task_status_invalid: coverage") as case:
+        case.check(set(TASK_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(TASK_REFUSALS) - seen)}")
+        case.check("ignored_after_resolved" in seen, "an earlier hint after a later one")
+        case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
+
+    for c in data["task_status_invalid_facts"]:
+        with report.case(file, f"task_status_invalid_facts {c['name']}") as case:
+            wire = c["hint"]
+            body = wire["body"]
+            for verifier in ("client", "relay"):
+                case.equal(task_hint_verdict(wire, now, verifier, log, TaskBook()), "accepted", f"taken by a {verifier}")
+            case.equal(c["code"], "malformed", "refused at open as malformed")
+            device = c["device_id"]
+            case.equal(body["recipient"]["device_id"], device, "the recipient")
+            info = enc([
+                "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
+                u64(body["host_trust_gen"]), TASK_KIND, body["hint_id"], u64(body["created_at"]),
+                u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
+            ])
+            case.equal(info.hex(), c["info_hex"], "seal info from the body's fields")
+            plain = hpke_open(unhex(secrets[device]), b64u_decode(wire["enc"]), b64u_decode(wire["ct"]), info)
+            case.equal(plain.decode(), jcs(c["facts"]), "opens to exactly the stated facts")
+            case.check(not task_facts_ok(c["facts"]), "facts a sender refuses")
+    with report.case(file, "task_status_invalid_facts: coverage") as case:
+        states = {c["facts"].get("state") for c in data["task_status_invalid_facts"]}
+        case.check("outcome_unknown" in states, "outcome_unknown: it keeps its own alert hint")
+        case.check(any(len(c["facts"].get("detail", "").encode()) == 257 for c in data["task_status_invalid_facts"]), "a detail one byte over")
+
+    for s in data["task_status_sequences"]:
+        with report.case(file, f"task_status_sequences {s['name']}") as case:
+            book = TaskBook()
+            got = [relay_receive_task(hints[i], now, log, book) for i in s["hints"]]
+            case.equal(got, s["verdicts"], "the relay's verdicts in order")
+
+    for c in data["task_status_cross_kind"]:
+        with report.case(file, f"task_status_cross_kind {c['name']}") as case:
+            source = data[c["from"]]
+            wire = source[c["index"]] if "index" in c else source
+            body = wire["body"]
+            own = {"task_status": "task", "open": "approval", "resolved": "approval", "outcome_unknown": "alert", "unlock_requested": "unlock"}[c["from"]]
+            case.check(own != c["verifier"], "another kind's verifier")
+            for verifier in ("client", "relay"):
+                if c["verifier"] == "task":
+                    got = task_hint_verdict(wire, now, verifier, log, TaskBook())
+                elif c["verifier"] == "unlock":
+                    got = unlock_hint_verdict(wire, now, verifier, log, UnlockBook())
+                else:
+                    shaped = {"approval": approval_hint_shaped, "alert": alert_hint_shaped}[c["verifier"]]
+                    got = "accepted" if shaped(body) else "malformed"
+                case.equal(got, c["code"], f"{c['verifier']} verifier ({verifier})")
+    with report.case(file, "task_status_cross_kind: coverage") as case:
+        pairs = {(c["from"] if c["from"] != "resolved" else "open", c["verifier"]) for c in data["task_status_cross_kind"]}
+        case.check({("task_status", "approval"), ("task_status", "alert"), ("task_status", "unlock"), ("open", "task"), ("outcome_unknown", "task"), ("unlock_requested", "task")} <= pairs, "every kind to every other kind's verifier")
+
+    with report.case(file, "task_status_invalid_acks") as case:
+        for c in data["task_status_invalid_acks"]:
+            case.check(not task_ack_ok(c["ack"]), f"{c['name']}: refused")
+        case.check(len(data["task_status_invalid_acks"]) >= 12, "twelve refused forms")
 
 
 def check_unlock_requested(file, data, report, context):

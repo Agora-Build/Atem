@@ -206,6 +206,19 @@ host-work-v1 §11.5, "Readings waiting for Astation". Activation is a later owne
 joint checks; a dev host turns host senders on as [agent-hosting.md](agent-hosting.md) section 14 says ("Host senders on
 a dev host").
 
+**Offline phone tasks on Part II's machinery** ([offline-tasks.md](offline-tasks.md), agreed with Astation, #120
+7689760742, with the owner's decisions since). A native member's sealed tasks and stops reach a host while it is offline
+through a second mailbox of the same Station, the host's native mailbox, read with Part II's mailbox calls and client,
+sealed to the host encryption key (whose machinery `host.native_mail` now brings too, `[delegated]` alone included), and
+admitted as delegated tasks under Part I's lifecycle. Built, offline-tasks.md §8 rows 1 to 9: the object
+(`atem-native-envelope`), the native mailbox's wire with natives' quotas and the phone's bindings (rows 1 to 3); the
+host's feature, its native mailbox read, the admission of what it opens and natives' gate, with
+`tests/native_mail_binary.rs` (rows 4 to 8; host-work-v1 §11.5, "Native envelopes" to "Admission of natives' objects");
+and the `task_status` push hint to a native task's sender at its admission and settling (row 9; session-v1 R9.9,
+host-work-v1 §11.5, "The task hint"), behind the debug hook's `host.task_hints` until Atem and Astation turn it on
+together. The Station's side, the phone's outbox and the native-mail capability's activation are Astation's
+(offline-tasks.md §7.2).
+
 **Record of the agreed text.** This file is the proposal as agreed. Its text is
 `proposals/delegated-host-work/delegated-host-work-and-host-senders.md` (outside this repository, frozen; SHA-256
 `cc180912cd8d3afc11c20f77a3ebc4e8a81989ede1327afc90df52d09c39eb83`), changed only by this status block, Appendix B, the link to

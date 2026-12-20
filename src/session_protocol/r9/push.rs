@@ -88,13 +88,45 @@
 //! relay's to judge). [`HostPush::unlock_delivered`] tells the runtime
 //! which unlocks had an open hint acknowledged (`atem cred unlock`'s
 //! "no hint delivered").
+//!
+//! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
+//! §4.4, feature `host.task_hints`, behind the debug hook for now): for a
+//! delegated native task the runtime hands over once its record is
+//! committed, at its admission and at each settling
+//! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
+//! task's sender device alone (while it is a native member holding
+//! `control` at the head), the task, its state and its detail sealed to its
+//! `enc_key`, its window [`TASK_HINT_LIFETIME_MS`]. A task's later hint
+//! replaces what its earlier one still had to send (a resend queued for
+//! the link taken back too), and its `created_at` is after the earlier
+//! one's (bumped by 1 ms when the clock reads the same, or less) while the
+//! host tracks the task, its acknowledged hints' floor included, so the
+//! relay and the device take the later one as the task's: it dominates;
+//! otherwise it is the host's wall clock. The same facts again sign
+//! nothing. While the link is down nothing is signed: each task's latest
+//! fact waits ([`HostPush::defer_task`]) and is signed at the link's
+//! return, so a long outage never leaves a hint the relay refuses `skew`.
+//! Delivered as an alert's: the same bytes every 10 s and at each reconnect
+//! until the relay acknowledges each, or `expires_at + 300 s` passes; no
+//! guard on Atem's side. Signed and first sent only while the welcome
+//! lists `host.task_hints` (`R9Host` checks it), resent whatever it lists
+//! then. Kept apart from the approvals, the alerts and the unlocks (by
+//! `hint_id`): at most [`MAX_TASKS`]; to make room the oldest task whose
+//! hints are all acknowledged is forgotten (its last `created_at` kept as
+//! a floor until its window passes), never one with a published hint still
+//! to finish (a new task finding none gets no hint, a counted runtime.log
+//! line; `work_query` still reads it); a task is forgotten `expires_at +
+//! 300 s` after its latest hint. The same suppression and message bounds; a
+//! broker restart ends them (a task's next hint is then signed afresh).
 use super::HostKey;
+use atem_client::PublicKey;
 use atem_client::membership::Membership;
 use atem_client::push::{
     self, AlertHint, AlertKey, AlertPlain, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain,
-    HostApproval, HostUnlock, Identity, Outbox, SeenOutcome, UnlockHint, UnlockKey, UnlockPlain,
-    UnlockReason, Verifier,
+    HostApproval, HostUnlock, Identity, Outbox, SeenOutcome, TaskHint, TaskHintKey, TaskPlain,
+    UnlockHint, UnlockKey, UnlockPlain, UnlockReason, Verifier,
 };
+use atem_client::session::host_work::WorkState;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Approvals whose hints are tracked at most (see the module docs for
@@ -121,6 +153,31 @@ const RESEND_AFTER_EXPIRY_MS: u64 = push::CLIENT_SKEW_MS;
 /// Unlocks whose `unlock_requested` hints are tracked at most (a run
 /// holds two; an ended one waits for its resolved hint's ack).
 pub const MAX_UNLOCKS: usize = 16;
+/// Tasks whose `task_status` hints are tracked at most, apart from the
+/// approvals, the alerts and the unlocks (see the module docs for what makes
+/// room).
+pub const MAX_TASKS: usize = 64;
+/// A task hint's window (`expires_at − created_at`): the longest a hint may
+/// have (designs/offline-tasks.md §4.4: "a window of 900 s").
+pub const TASK_HINT_LIFETIME_MS: u64 = push::MAX_HINT_LIFETIME_MS;
+/// Tasks' facts kept for the link's return at most (the oldest dropped,
+/// counted as unhinted).
+pub const MAX_PENDING_TASKS: usize = 1024;
+/// `created_at` floors of tasks forgotten for room kept at most.
+const MAX_TASK_FLOORS: usize = 4096;
+
+/// What a `task_status` hint tells, as the runtime hands it over
+/// (designs/offline-tasks.md §4.4): a delegated native task's `hint_id`
+/// (drawn at its admission, kept on its record), its sender device, and its
+/// committed state and detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskStatusFact {
+    pub hint_id: String,
+    pub device_id: String,
+    pub task_id: String,
+    pub state: WorkState,
+    pub detail: String,
+}
 
 fn log(line: &str) {
     eprintln!("atem runtime: r9: push: {line}");
@@ -176,6 +233,23 @@ struct TrackedUnlock {
     delivered: bool,
 }
 
+/// One task's `task_status` hints on the host (by its `hint_id`).
+struct TrackedTask {
+    key: TaskHintKey,
+    /// The task's sender, the hints' one recipient.
+    device_id: String,
+    /// The latest hint's facts (the same again sign nothing) and times (a
+    /// later hint's `created_at` comes after it).
+    plain: TaskPlain,
+    created_at: u64,
+    expires_at: u64,
+    /// Each unacknowledged hint and when it was first queued.
+    unacked: BTreeMap<Identity, u64>,
+    /// Its hints were handed to the link (or acknowledged): the relay may
+    /// hold them, so the task is never forgotten to make room.
+    published: bool,
+}
+
 impl TrackedUnlock {
     fn opens(&self) -> Vec<Identity> {
         self.unacked
@@ -219,6 +293,21 @@ pub struct HostPush {
     /// The unlocks' `unlock_requested` hints, by `unlock_id`.
     unlocks: BTreeMap<String, TrackedUnlock>,
     unlock_order: VecDeque<String>,
+    /// The tasks' `task_status` hints, by `hint_id`.
+    tasks: BTreeMap<String, TrackedTask>,
+    task_order: VecDeque<String>,
+    /// New tasks that got no hint because every tracked one still had a
+    /// hint to finish.
+    unhinted_tasks: u64,
+    /// The last `created_at` and `expires_at` of tasks forgotten for room
+    /// once their hints were all acknowledged, by `hint_id`, until that
+    /// window passes: a later hint of the task still comes after it.
+    task_floor: BTreeMap<String, (u64, u64)>,
+    /// The tasks' latest facts handed over while the link was down, signed
+    /// only at the link's return (`R9Host` re-reads each then): a hint
+    /// signed long before the link came back would be refused `skew` by the
+    /// relay.
+    task_pending: VecDeque<TaskStatusFact>,
 }
 
 /// What signing needs: the verified log, the host's key.
@@ -765,6 +854,156 @@ impl HostPush {
             .collect()
     }
 
+    /// A delegated native task was admitted or settled (its record
+    /// committed; designs/offline-tasks.md §4.4): one `task_status` hint to
+    /// its sender `device_id` (the caller checked it is a recipient at the
+    /// head and gives its `enc_key`), `plain` sealed to it, queued and sent
+    /// while the link is up. `now` is the host clock: the hint's
+    /// `created_at`, after the task's earlier hint's if it had one, which
+    /// the new one replaces (its resends end; a resend queued for the link
+    /// is taken back). The same facts as the task's latest hint sign
+    /// nothing.
+    pub fn task_status(
+        &mut self,
+        key: TaskHintKey,
+        device_id: &str,
+        enc_key: &PublicKey,
+        plain: TaskPlain,
+        signer: Option<Signer<'_>>,
+        now: u64,
+    ) {
+        let hint_id = key.hint_id.clone();
+        let Some(signer) = self.usable(signer) else {
+            log(&format!(
+                "task hint {hint_id}: no hint ({})",
+                self.suppressed.unwrap_or(NO_LIST)
+            ));
+            return;
+        };
+        let previous = self.tasks.get(&hint_id);
+        if previous.is_some_and(|t| t.plain == plain && t.device_id == device_id && t.key == key) {
+            return;
+        }
+        // After the task's previous hint: the one tracked, else the floor a
+        // task forgotten for room left (else the host's clock alone).
+        let floor = previous
+            .map(|t| t.created_at)
+            .or_else(|| self.task_floor.get(&hint_id).map(|(at, _)| *at));
+        let created_at = floor.map_or(now, |at| now.max(at.saturating_add(1)));
+        let expires_at = created_at.saturating_add(TASK_HINT_LIFETIME_MS);
+        // The relay may hold the earlier hint: the task stays published.
+        let was_published = previous.is_some_and(|t| t.published);
+        if previous.is_none() && self.tasks.len() >= MAX_TASKS && !self.make_task_room() {
+            // Every tracked task has a published hint still to finish: the
+            // new one goes unhinted (`work_query` reads it as always).
+            self.unhinted_tasks += 1;
+            if self.unhinted_tasks.is_power_of_two() {
+                log(&format!(
+                    "task hint {hint_id}: no hint ({MAX_TASKS} tasks' published hints unacknowledged; {} unhinted so far)",
+                    self.unhinted_tasks
+                ));
+            }
+            return;
+        }
+        let object = match push::task_hint(
+            &signer.key.keys,
+            &signer.key.id,
+            &key,
+            created_at,
+            expires_at,
+            device_id,
+            enc_key,
+            &plain,
+        ) {
+            Ok(object) => object,
+            Err(e) => {
+                log(&format!("task hint {hint_id}: no hint ({e})"));
+                return;
+            }
+        };
+        let hint = match TaskHint::verify(&object, signer.log, created_at, Verifier::Client) {
+            Ok(hint) => hint,
+            Err(r) => {
+                log(&format!(
+                    "task hint {hint_id}: a hint failed its own check ({})",
+                    r.code()
+                ));
+                return;
+            }
+        };
+        // The task's earlier hint: what it still had to send ends (the new
+        // one dominates it at the relay and the device).
+        if let Some(t) = self.tasks.remove(&hint_id) {
+            let done: Vec<Identity> = t.unacked.into_keys().collect();
+            self.outbox.on_ack(&done);
+            self.unqueue_task(&hint_id);
+        } else {
+            self.task_order.push_back(hint_id.clone());
+        }
+        let state = serde_json::to_value(plain.state)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let tracked = TrackedTask {
+            key,
+            device_id: device_id.to_owned(),
+            plain,
+            created_at,
+            expires_at,
+            unacked: BTreeMap::from([(hint.identity(), now)]),
+            published: self.link || was_published,
+        };
+        let message = self
+            .outbox
+            .send_task_hints(std::slice::from_ref(&hint), now);
+        self.queue(message);
+        log(&format!("task hint {hint_id}: a sealed hint ({state})"));
+        self.task_floor.remove(&hint_id);
+        self.tasks.insert(hint_id, tracked);
+    }
+
+    /// Whether Atem's link is up (what is signed now can reach the relay).
+    pub fn link_is_up(&self) -> bool {
+        self.link
+    }
+
+    /// A task's fact handed over while the link is down: kept, its latest
+    /// fact only (a newer one replaces it in its place), and signed at the
+    /// link's return ([`HostPush::take_pending_tasks`]), so its hint's
+    /// `created_at` is when it can go. Nothing is kept while push is
+    /// suppressed. At most [`MAX_PENDING_TASKS`] (the oldest dropped,
+    /// counted).
+    pub fn defer_task(&mut self, fact: TaskStatusFact) {
+        if let Some(why) = self.suppressed {
+            log(&format!("task hint {}: no hint ({why})", fact.hint_id));
+            return;
+        }
+        if let Some(kept) = self
+            .task_pending
+            .iter_mut()
+            .find(|f| f.hint_id == fact.hint_id)
+        {
+            *kept = fact;
+            return;
+        }
+        self.task_pending.push_back(fact);
+        if self.task_pending.len() > MAX_PENDING_TASKS
+            && let Some(dropped) = self.task_pending.pop_front()
+        {
+            self.unhinted_tasks += 1;
+            log(&format!(
+                "task hint {}: no hint ({MAX_PENDING_TASKS} tasks wait for the link)",
+                dropped.hint_id
+            ));
+        }
+    }
+
+    /// The tasks' facts kept while the link was down, oldest first, to be
+    /// signed now (the link is back).
+    pub fn take_pending_tasks(&mut self) -> Vec<TaskStatusFact> {
+        std::mem::take(&mut self.task_pending).into()
+    }
+
     /// The relay's `push_ack` (any other relay message is ignored): each
     /// identity it names is done; an acknowledged resolved hint ends its
     /// approval, an alert whose every hint is acknowledged ends its
@@ -833,6 +1072,18 @@ impl HostPush {
         }
         for id in resolved {
             self.forget_unlock(&id);
+        }
+        for ack in &acks {
+            if let Identity::Task { key, .. } = ack
+                && let Some(t) = self.tasks.get_mut(&key.hint_id)
+                && t.key == *key
+                && t.unacked.remove(ack).is_some()
+            {
+                // Kept until its window ends: the task's next hint comes
+                // after this one.
+                matched += 1;
+                t.published = true;
+            }
         }
         matched
     }
@@ -920,6 +1171,24 @@ impl HostPush {
                 gone.push(i);
             }
         }
+        // A task's hints go to its sender while it is a recipient: one
+        // removed or demoted is never sent its hint again.
+        for (id, t) in self.tasks.iter_mut() {
+            let stale: Vec<Identity> = t
+                .unacked
+                .keys()
+                .filter(|i| matches!(i, Identity::Task { device_id, .. } if !current.contains(device_id)))
+                .cloned()
+                .collect();
+            for i in stale {
+                log(&format!(
+                    "task hint {id}: {} is no longer a recipient; its hint is not sent again",
+                    t.device_id
+                ));
+                t.unacked.remove(&i);
+                gone.push(i);
+            }
+        }
         if gone.is_empty() {
             return 0;
         }
@@ -977,6 +1246,11 @@ impl HostPush {
                 t.published = true;
             }
         }
+        for t in self.tasks.values_mut() {
+            if !t.unacked.is_empty() {
+                t.published = true;
+            }
+        }
         for m in self.outbox.reconnect(now) {
             self.queue(m);
         }
@@ -992,7 +1266,11 @@ impl HostPush {
     /// The device list was pinned again or removed: every approval's and
     /// alert's hints belong to the old identity and are dropped.
     pub fn reset(&mut self) {
-        if !self.approvals.is_empty() || !self.alerts.is_empty() || !self.unlocks.is_empty() {
+        if !self.approvals.is_empty()
+            || !self.alerts.is_empty()
+            || !self.unlocks.is_empty()
+            || !self.tasks.is_empty()
+        {
             // Main's line while no alert or unlock is tracked (always, with
             // the hooks off).
             let alerts = if self.alerts.is_empty() {
@@ -1005,8 +1283,13 @@ impl HostPush {
             } else {
                 format!(" and {} unlock(s)", self.unlocks.len())
             };
+            let tasks = if self.tasks.is_empty() {
+                String::new()
+            } else {
+                format!(" and {} task hint(s)", self.tasks.len())
+            };
             log(&format!(
-                "{} approval(s){alerts}{unlocks} dropped (the device list changed)",
+                "{} approval(s){alerts}{unlocks}{tasks} dropped (the device list changed)",
                 self.approvals.len()
             ));
         }
@@ -1035,6 +1318,7 @@ impl HostPush {
             .flat_map(|t| t.unacked.values())
             .chain(self.alerts.values().flat_map(|t| t.unacked.values()))
             .chain(self.unlocks.values().flat_map(|t| t.unacked.values()))
+            .chain(self.tasks.values().flat_map(|t| t.unacked.values()))
             .min()
             .copied();
         PushStatus {
@@ -1066,6 +1350,24 @@ impl HostPush {
     #[cfg(test)]
     pub fn unhinted_alerts(&self) -> u64 {
         self.unhinted_alerts
+    }
+
+    /// Whether the task of `hint_id` has hints tracked (tests).
+    #[cfg(test)]
+    pub fn tracks_task(&self, hint_id: &str) -> bool {
+        self.tasks.contains_key(hint_id)
+    }
+
+    /// New tasks that got no hint for want of room (tests).
+    #[cfg(test)]
+    pub fn unhinted_tasks(&self) -> u64 {
+        self.unhinted_tasks
+    }
+
+    /// The facts waiting for the link (tests).
+    #[cfg(test)]
+    pub fn pending_tasks(&self) -> usize {
+        self.task_pending.len()
     }
 
     // ── Internal ──
@@ -1152,6 +1454,72 @@ impl HostPush {
         for id in ended {
             self.forget_unlock(&id);
         }
+        let over: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| now >= t.expires_at.saturating_add(RESEND_AFTER_EXPIRY_MS))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in over {
+            self.forget_task(&id);
+        }
+        self.task_floor
+            .retain(|_, (_, expires_at)| now < expires_at.saturating_add(RESEND_AFTER_EXPIRY_MS));
+    }
+
+    /// Forgets one tracked task to make room, never one with a published
+    /// hint still to finish (the relay may hold it): the oldest whose hints
+    /// are all acknowledged (its last `created_at` kept as its floor until
+    /// its window passes, so its next hint still comes after it), else the
+    /// oldest whose hints never went out. False when there is none.
+    fn make_task_room(&mut self) -> bool {
+        let pick = |want: &dyn Fn(&TrackedTask) -> bool| {
+            self.task_order
+                .iter()
+                .find(|id| self.tasks.get(*id).is_some_and(want))
+                .cloned()
+        };
+        if let Some(victim) = pick(&|t: &TrackedTask| t.unacked.is_empty()) {
+            let t = &self.tasks[&victim];
+            let floor = (t.created_at, t.expires_at);
+            self.forget_task(&victim);
+            self.task_floor.insert(victim, floor);
+            if self.task_floor.len() > MAX_TASK_FLOORS
+                && let Some(oldest) = self
+                    .task_floor
+                    .iter()
+                    .min_by_key(|(_, (_, expires_at))| *expires_at)
+                    .map(|(id, _)| id.clone())
+            {
+                self.task_floor.remove(&oldest);
+            }
+            return true;
+        }
+        let Some(victim) = pick(&|t: &TrackedTask| !t.published) else {
+            return false;
+        };
+        log(&format!(
+            "task hint {victim}: forgotten to make room (its hints never went out)"
+        ));
+        self.forget_task(&victim);
+        true
+    }
+
+    /// Drops a task's hints and everything of them still waiting.
+    fn forget_task(&mut self, hint_id: &str) {
+        if let Some(t) = self.tasks.remove(hint_id) {
+            let pending: Vec<Identity> = t.unacked.into_keys().collect();
+            self.outbox.on_ack(&pending);
+        }
+        self.task_order.retain(|t| t != hint_id);
+    }
+
+    /// Takes the task `hint_id`'s hints out of what waits for the link (a
+    /// resend queued earlier in this pass).
+    fn unqueue_task(&mut self, hint_id: &str) {
+        self.unqueue_hints(&|h: &serde_json::Value| {
+            h["body"]["kind"] == push::TASK_KIND && h["body"]["hint_id"] == hint_id
+        });
     }
 
     /// Forgets one tracked unlock to make room, never a published one: the
@@ -1210,12 +1578,18 @@ impl HostPush {
     /// queued earlier in this pass), leaving every other message as it was
     /// queued; a message left with no hint goes.
     fn unqueue_alert(&mut self, alert_id: &str) {
+        self.unqueue_hints(&|h: &serde_json::Value| {
+            h["body"]["kind"] == push::ALERT_KIND && h["body"]["alert_id"] == alert_id
+        });
+    }
+
+    /// Takes the hints `named` names out of what waits for the link,
+    /// leaving every other message as it was queued; a message left with no
+    /// hint goes.
+    fn unqueue_hints(&mut self, named: &dyn Fn(&serde_json::Value) -> bool) {
         if self.out.is_empty() {
             return;
         }
-        let of_alert = |h: &serde_json::Value| {
-            h["body"]["kind"] == push::ALERT_KIND && h["body"]["alert_id"] == alert_id
-        };
         let mut kept = VecDeque::new();
         let mut bytes = 0;
         for text in std::mem::take(&mut self.out) {
@@ -1224,10 +1598,10 @@ impl HostPush {
                     if m["op"] == "push_hint"
                         && m["hints"]
                             .as_array()
-                            .is_some_and(|hs| hs.iter().any(&of_alert)) =>
+                            .is_some_and(|hs| hs.iter().any(&named)) =>
                 {
                     let hints = m["hints"].as_array_mut().expect("an array");
-                    hints.retain(|h| !of_alert(h));
+                    hints.retain(|h| !named(h));
                     if hints.is_empty() {
                         continue;
                     }

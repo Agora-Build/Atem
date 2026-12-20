@@ -1640,6 +1640,9 @@ pub struct Store {
     /// What the alerts' push hints still have to look at, in memory for
     /// this store's run (`delegated::alerts::HintWatch`).
     pub(super) hints: crate::runtime::delegated::alerts::HintWatch,
+    /// The tasks owing their sender a `task_status` hint, in memory for
+    /// this store's run (`delegated::task_hints::TaskHintWatch`).
+    pub(super) task_hints: crate::runtime::delegated::task_hints::TaskHintWatch,
 }
 
 /// How many damaged clock records `clock_aside` keeps (the latest).
@@ -2257,12 +2260,14 @@ impl Store {
         track_kept_replies(&db)?;
         track_open_records(&db)?;
         track_waits(&db)?;
+        crate::runtime::delegated::task_hints::track_hint_ids(&db)?;
         std::fs::File::open(state)?.sync_all()?;
         let hints = crate::runtime::delegated::alerts::HintWatch::open(&db)?;
         Ok(Self {
             db,
             state: state.to_path_buf(),
             hints,
+            task_hints: Default::default(),
         })
     }
 
@@ -2800,14 +2805,18 @@ impl Store {
             bail!("task queue is full");
         }
         let state = serde_json::to_value(record.status.state)?;
+        // A delegated native task's `hint_id`, drawn at its admission
+        // (designs/offline-tasks.md §4.4).
         self.db.execute(
-            "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
+            "INSERT INTO work(id,record,state,hint_id) VALUES(?1,?2,?3,?4)",
             params![
                 record.task.task_id,
                 serde_json::to_string(record)?,
-                state.as_str().unwrap()
+                state.as_str().unwrap(),
+                crate::runtime::delegated::task_hints::hint_id_for(record)
             ],
         )?;
+        self.owe_admission_hint(record);
         Ok(true)
     }
 
@@ -2833,13 +2842,16 @@ impl Store {
         }
         let state = serde_json::to_value(record.status.state)?;
         self.db.execute(
-            "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
+            "INSERT INTO work(id,record,state,hint_id) VALUES(?1,?2,?3,?4)",
             params![
                 record.task.task_id,
                 serde_json::to_string(record)?,
-                state.as_str().unwrap()
+                state.as_str().unwrap(),
+                crate::runtime::delegated::task_hints::hint_id_for(record)
             ],
         )?;
+        // Its one hint tells it settled (designs/offline-tasks.md §4.4).
+        self.owe_admission_hint(record);
         Ok(())
     }
 
@@ -3404,6 +3416,9 @@ impl Store {
 
     fn write_work(&self, record: &WorkRecord) -> Result<()> {
         let state = serde_json::to_value(record.status.state)?;
+        // A delegated native task settling owes its sender a hint
+        // (designs/offline-tasks.md §4.4), read before the write.
+        let settles = self.settles_on_write(record)?;
         if self.db.execute(
             "UPDATE work SET record=?2,state=?3 WHERE id=?1",
             params![
@@ -3459,6 +3474,9 @@ impl Store {
                         .saturating_add(KEPT_REPLY_MS)
                 ],
             )?;
+        }
+        if settles {
+            self.owe_settling_hint(record);
         }
         self.track_alert(&self.db, record)
     }
@@ -3677,6 +3695,7 @@ impl HostMode {
             HostMode::On { .. } => HostFeatures {
                 delegated: true,
                 alerts: hook.alerts,
+                task_hints: hook.task_hints,
                 senders: host_senders || hook.senders,
                 native_mail: !hook.delegated || hook.native_mail,
                 controls: true,
@@ -6712,7 +6731,8 @@ mod tests {
     /// A v0.8.2 `host-work.sqlite` (its five tables and rows as v0.8.2
     /// wrote them) opens and works unchanged: its records load and answer,
     /// a retry is deduplicated, their payloads go a day past their deadline
-    /// with every key of each record kept, and no v0.8.2 table changes.
+    /// with every key of each record kept, and no v0.8.2 table changes but
+    /// `work`'s nullable `hint_id`, which v0.8.2's statements never name.
     #[test]
     fn a_v082_database_opens_and_works_unchanged() {
         let dir = tempfile::tempdir().unwrap();
@@ -6873,7 +6893,21 @@ mod tests {
         assert!(!store.enqueue(&stored).unwrap());
         assert!(store.enqueue(&other).is_err());
         assert_eq!(open(&store.db), [0, 0, 0, 0], "closed");
-        assert_eq!(schema(&store.db), before);
+        // Its tables as v0.8.2 made them, but for `work`'s added `hint_id`
+        // (designs/offline-tasks.md §4.4: a nullable column v0.8.2's own
+        // statements never name, so they work unchanged below).
+        let mut upgraded = before.clone();
+        for (name, sql) in upgraded.iter_mut() {
+            if name == "work" {
+                *sql = sql.replacen(
+                    "state TEXT NOT NULL)",
+                    "state TEXT NOT NULL, hint_id TEXT)",
+                    1,
+                );
+            }
+        }
+        assert_ne!(upgraded, before);
+        assert_eq!(schema(&store.db), upgraded);
         drop(store);
         // v0.8.2 still opens, reads and writes it with its own statements,
         // and what it writes is counted (the insert triggers).
@@ -6923,7 +6957,7 @@ mod tests {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(check, "ok");
-        assert_eq!(schema(&v082), before);
+        assert_eq!(schema(&v082), upgraded);
         drop(v082);
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(open(&store.db), [1, 1, 0, 1]);

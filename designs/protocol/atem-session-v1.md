@@ -2228,7 +2228,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent behind the debug hook's `host.task_hints` only, R9.9) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
@@ -3631,7 +3631,7 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the host policy, R9.8a, the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders`: the release opt-in `[host_senders] enabled = true`, or the debug hook; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the host policy, R9.8a, the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`: the release opt-ins `[host_senders] enabled = true` or `[delegated] enabled = true`, or the debug hook; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
 | `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work (step 3's shared core; a host uses it only with `host.senders`, the release opt-in or the debug hook): `host:<host_id>`, a sender in envelopes and route principals only | — |
@@ -3647,6 +3647,22 @@ is no host principal. Its key is the `host_key` of the host's newest
 `add_host` (Ed25519, the `host_channel_key`), and its principal key is the
 lowercase hex SHA-256 of that key's raw bytes, the shape of `r9_svc`
 (`atem_client::host_principal`).
+
+**A native's sealed objects** (designs/offline-tasks.md §1; host-work-v1
+§11.5, "Native envelopes"; built, offline-tasks.md §8 rows 1 to 8). A
+native member holding `control` may also send a host a task, or a stop of
+one, while the host is offline: an `atem-native-envelope` signed by its
+`auth_key` (the key this list pins, never one the object carries; R9.1's
+label `atem-native-envelope-v1`) and sealed to the host's `host_enc_key`,
+put into the host's native mailbox at the Station and admitted when the
+host reads it, as `member:<device_id>`, under `work_enqueue`'s checks at
+admission plus `control` held from the head it signed at to the host's
+committed head (`native_standing`). It is no channel principal: the host
+reads it from the mailbox, never over an `atem-ch1` channel. Its signing
+is rule 3's routine class below (agreed with Astation, #120 7689760742,
+item 3). The host sends the sender back a sealed `task_status` push hint
+at the task's admission and settling (R9.9), behind the debug hook's
+`host.task_hints` for now.
 
 Each principal has its own §H `control_gen`; `attachment_gen` and
 `controller_session` stay per attachment.
@@ -3721,7 +3737,12 @@ observe them; the shared core exposes signing as an effect):
    OS passcode/password fallback where the platform offers one).
 3. Routine channel signing (`sig_c`) may reuse one owner confirmation for
    at most 5 minutes, cleared when the device locks or the app goes to
-   the background.
+   the background. A native's sealed object for a host's native mailbox
+   (`atem-native-envelope`, the bindings' `SigningPurpose::NativeMail`) is
+   in this class too: sending a task through the mailbox is the same act
+   as over a channel (designs/offline-tasks.md §1.3, agreed with
+   Astation, #120 7689760742, item 3); in the foreground only, and a
+   resend is the same bytes, never signed again.
 4. Entry signing (`add`, `remove`, `set_roles`, `add_host`,
    `remove_host`, enrollment approval, `recovery_approve`,
    `recovery_veto`, `set_recovery_key` of either kind; planned, behind
@@ -5019,6 +5040,120 @@ with a `state`:
   held or faulted list, a halted journal: no hint, and what was queued is
   dropped) and message bounds; no guard on Atem's side.
 
+**`task_status` hint** (designs/offline-tasks.md §4.4, feature
+`host.task_hints`; **agreed in principle with Astation, #120 7689760742
+item 11**, on Astation's outcome-hint ingress; built in the shared core,
+`atem_client::push`, and on the host behind the debug hook only,
+offline-tasks.md §8 row 9; exported by the bindings through
+`verify_push_hint`, `PushHint::task()` and `HintContent::TaskStatus`). A
+delegated native task's sender device learns, while it is offline, that
+its task was taken or settled. A fourth body of the same `type` and label,
+told apart by `kind`, with neither `state` nor an approval's, an alert's or
+an unlock's ids:
+
+```json
+{"body":{"type":"atem-push-hint","v":1,"kind":"task_status","account_id":"…","genesis_hash":"…",
+         "host_id":"host-a","host_trust_gen":1,"hint_id":"<uuid v4>",
+         "created_at":1793263990000,"expires_at":1793264890000,
+         "recipient":{"device_id":"dev-phone","enc_kid":"<16 hex>"},"sealed_hash":"<hex>"},
+ "sig":"…","enc":"<b64u>","ct":"<b64u>"}
+```
+
+- `hint_id` is the task's own UUID v4, drawn by the host at the task's
+  admission and kept on its record (its `work` row's `hint_id`), never
+  the task id: the task id stays sealed. Every hint of one task names it.
+- Sealed part: the same suite, `enc_kid` and `sealed_hash` rules, empty
+  AAD, to the sender device's `enc_key`, `info = enc(["atem-push-seal-v1",
+  account_id, genesis_hash, host_id, u64(host_trust_gen), "task_status",
+  hint_id, u64(created_at), u64(expires_at), device_id, enc_kid])` (an
+  alert's 11 fields with this kind and the `hint_id`, so no kind's sealed
+  part opens as another's), plaintext exactly `jcs({"detail":…,
+  "state":…, "task_id":…})`:
+  - the task, a lowercase UUID v4 (a native's task);
+  - its state when the host signed the hint: `queued`, `blocked`,
+    `submitting`, `submitted`, `awaiting_result`, `completed`, `failed`,
+    `cancelled` or `expired`; never `outcome_unknown`, whose alert hint is
+    its own;
+  - its detail: at most 256 bytes with no control (Cc) or format (Cf)
+    character, empty allowed (a queued task has none). The host turns a
+    line feed, carriage return or tab into one space, leaves the other
+    such characters out of the task's detail and cuts it back to a whole
+    character within 256 bytes (`task_hint_detail`); `work_query` reads it
+    whole. **Atem's reading, for Astation's agreement.**
+- **Who and when** (**Atem's readings of the agreed design, for
+  Astation's agreement**):
+  - One hint to the task's sender device only (`member:<device_id>`), at
+    the task's admission (a channel's `work_enqueue`, a task or a rollback
+    task from its native mailbox, a closed record) and at each settling
+    (a change into `completed`, `failed`, `expired` or `cancelled`, an
+    unknown outcome resolved included). Every delegated native task,
+    channel-sent ones too; a message's task (`message_publish`) gets none
+    (the phone reads it with `message_query`).
+  - Only while the sender is a recipient at the host's head: a native
+    member holding `control` (the alerts' and approvals' rule). A sender
+    demoted or removed gets none, and its unacknowledged hints are not
+    sent again (it reads nothing of the task either).
+  - The admission's hint tells the task's state when the host signs it,
+    once its record is committed: `queued` or `blocked`, or later if the
+    task moved on in the same pass; a task settled before then (a closed
+    record) gets its settling's hint alone.
+  - The window is exactly 900 000 ms.
+- **Identity**: `(account_id, genesis_hash, host_id, host_trust_gen,
+  hint_id, created_at)` plus `recipient.device_id`: a task's hints differ
+  by their `created_at`, which the host makes strictly increasing per task
+  while it tracks the task's hints (1 ms after the previous hint's when its
+  clock reads no later; a task forgotten for room once its hints were all
+  acknowledged keeps its last `created_at` as a floor until that window
+  passes); otherwise, after a suppression, a re-pin, the task's window
+  over or a broker restart, `created_at` is the host's wall clock. A
+  `push_ack` entry is `{"kind":"task_status", "account_id",
+  "genesis_hash", "host_id", "host_trust_gen", "hint_id", "created_at",
+  "device_id"}` (exactly those eight). **Atem's reading, for Astation's
+  agreement.**
+- **A later hint dominates.** Of one task to one device, a hint with a
+  later `created_at` dominates an earlier one whatever order they arrive
+  in: a verifier's book that holds the later ignores the earlier
+  (`ignored_after_resolved`; the relay acknowledges it), and the relay
+  sends nothing more of the earlier one's stages once it accepts the
+  later (`RelayLedger`). Residual: where `created_at` is the host's wall
+  clock (above) and that clock was set back, a settling's hint may read as
+  earlier than its admission's and be ignored; `work_query` stays the
+  authority. **Atem's reading, for Astation's agreement.**
+- Verification is an alert's hint's, in the same order with the same
+  clock rules: exact fields (an unknown field, a `state`, another kind's
+  ids, a `hint_id` that isn't a lowercase UUID v4: `malformed`),
+  signature by the host's newest key, binding, the window (`expires_at >
+  created_at`, at most 900 000 after it: `invalid_times`), skew (the
+  relay's 120 000 ms as for an open), staleness; duplicates as for opens;
+  then the sealed part (`bad_sealed`). The approval, alert and unlock
+  verifiers refuse it `malformed`, and its verifier theirs.
+- Delivery and schedule are an alert's: resent with the same bytes every
+  10 s and at each reconnect until acknowledged or `expires_at + 300 000`;
+  a task's later hint ends its earlier one's resends (a resend queued for
+  the link taken back); no resolved hint, no seen, no guard on Atem's
+  side; the stages from the hint's signed `created_at`; notifications
+  collapse on the `hint_id` (collapse id / FCM tag), so one task's replace
+  each other and two tasks' never do.
+- **The host** (offline-tasks.md §8 row 9; `r9/push.rs`'s
+  `HostPush::task_status`, `delegated/task_hints.rs`, `delegated/hints.rs`;
+  host-work-v1 §11.5, "The task hint"): signed and first sent only while
+  its welcome lists `host.task_hints` (hosting on, and the debug hook's
+  `host.delegated,host.task_hints`; no release build lists it until Atem
+  and Astation turn it on together, once the relay's verifier and the
+  apps take the hint), and never while push is suppressed; resent
+  whatever the welcome lists then. A task admitted or settled while it
+  isn't listed, while push is suppressed or before a broker restart never
+  gets that hint later. While Atem's link is down nothing is signed: each
+  task's latest fact waits and is signed when the link returns, its
+  `created_at` then, so an outage longer than the relay's 120 000 ms skew
+  bound never makes the relay refuse it. Kept apart from the approvals,
+  alerts and unlocks: at most 64 tasks tracked; room is made from the
+  oldest task whose hints are all acknowledged (its last `created_at`
+  kept as a floor), never from one with a published hint still to finish
+  (a new task finding none goes unhinted, a counted runtime.log line);
+  each forgotten `expires_at + 300 000` after its latest hint. The same
+  suppression and message bounds.
+
 **Verification** (relay and clients; `now` is the verifier's clock):
 signature by the newest `add_host` key of `host_id` in its verified log;
 account/genesis/host binding; `expires_at > created_at`; `expires_at −
@@ -5179,7 +5314,17 @@ them), the relay's verdicts over sequences, each kind's verifier refusing
 the others (`unlock_cross_kind`), ack entries that don't read
 (`unlock_requested_invalid_acks`), and R9.15's ops (`unlock_ops`,
 `unlock_errors`, `unlock_same_answers`); `custody/custody-v1.json`'s
-`unlock_hints` too.
+`unlock_hints` too; and the `task_status` hints: one task's hints to its
+sender at its admission and its settling, and another's, a closed
+record's at the detail's bound, with their HPKE inputs and ack entries
+(`task_status`, `task_status_details`, `task_status_acks`), 30 cases each
+verifier refuses or takes at its clock after the hints its `book` lists
+(a later hint dominating among them: `task_status_invalid`), 9 hints whose
+sealed facts a sender refuses at open (`task_status_invalid_facts`), the
+relay's verdicts over sequences, each kind's verifier refusing the others
+and ack entries that don't read; run by
+`crates/atem-client/tests/task_hint.rs`, the bindings'
+`tests/task_hints.rs` and conformance suites, and the Python checker.
 
 ### R9.10 Several devices at once
 
@@ -5546,11 +5691,11 @@ only in a debug build with the hook below. Items 1 to 7 are built (step 4
 of the design's order of work, complete on 2026-11-14 with the lifecycle
 of host-work-v1 §11.6 that uses them) and run by an opted-in runtime; in
 debug builds also by one started with the hook
-`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]`, which a debug
-build's runtime reads once, from its own environment, when it starts (no
-client passes `ATEM_TEST_*` to a runtime it starts). Only such a runtime
-lists `host.delegated` (and, with the hook, `host.alerts`) in its
-`welcome`. Release builds compile the hook out; a runtime that isn't opted
+`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.task_hints]`,
+which a debug build's runtime reads once, from its own environment, when
+it starts (no client passes `ATEM_TEST_*` to a runtime it starts). Only
+such a runtime lists `host.delegated` (and, with the hook, `host.alerts`
+and `host.task_hints`) in its `welcome`. Release builds compile the hook out; a runtime that isn't opted
 in has no `host-work` principal and admits nothing delegated (one in
 §11's controls-only mode keeps only the control feeds' enforcement for
 services and lets delegated tasks admitted earlier finish or expire).
@@ -5578,6 +5723,20 @@ with those step-4 amendments, and answered item 1's UI question (a generic
 controller label until receipt provenance names the task; no holder
 field), on 2026-11-13 (#120 comment 6848326392): each is marked agreed
 below. Item 8's request stays open.
+
+**Offline phone tasks** (designs/offline-tasks.md; built, its §8 rows 1
+to 9; host-work-v1 §11.5, "Native envelopes" to "The task hint"). A
+native member's task put into the host's native mailbox while the host
+was offline is a delegated task like a channel-sent one
+(`Admission::for_native`, with its mailbox provenance): items 1 to 7 run it
+the same way, under the same `host-work` principal, and its stops by mail
+take their channel ops' paths (`work_cancel`, `work_interrupt` with or
+without `rollback`, `work_complete`). Item 3's start check gains natives'
+gate's part, the native mailbox read to its head (host-work-v1 §11.5,
+"Natives' gate"; §11.6's `waiting for the Station's mailbox`).
+`host.native_mail` comes with `host.delegated` in the on mode (above). The
+task's `task_status` push hint to its sender (R9.9) comes with the debug
+hook's `host.task_hints` only for now.
 
 1. **The `host-work` principal.** Its name is `host-work`
    (`atem_client::session::wire::HOST_WORK_PRINCIPAL`), a bare word like

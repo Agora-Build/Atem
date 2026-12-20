@@ -140,6 +140,12 @@ pub const SENDERS_FEATURE: &str = "host.senders";
 /// `host_enc_key_new` go to a host listing it
 /// ([`crate::session::r9::host_enc_key_allowed`]).
 pub const NATIVE_MAIL_FEATURE: &str = crate::host_features::HOST_NATIVE_MAIL;
+/// The host signs `task_status` push hints (session-v1 R9.9;
+/// designs/offline-tasks.md §4.4, §7.1): one to a native task's sender
+/// device at its admission and at each settling. Behind the debug hook
+/// only for now; Atem and Astation turn it on together once the relay's
+/// verifier and the apps take the hint.
+pub const TASK_HINTS_FEATURE: &str = "host.task_hints";
 pub const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_CONTEXT_BYTES: usize = 128 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;

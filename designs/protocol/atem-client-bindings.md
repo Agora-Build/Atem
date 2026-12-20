@@ -234,8 +234,8 @@ from `fixtures/host-work/framing-host-result-v1.json` (another host's reply,
 naming that host and no session, rendered byte for byte, with the inputs
 never rendered; host-work-v1 §11.5, "The delivery"), the control records' vectors from
 `fixtures/r9-vectors-host-work-control.json` (§9), the push hints' vectors
-from `fixtures/r9-vectors-push-hint.json` (approvals and `outcome_unknown`
-alerts, R9.9), the delegated wire shapes and the r9 welcome's `verifier`
+from `fixtures/r9-vectors-push-hint.json` (approvals, `outcome_unknown`
+alerts and `task_status` hints, R9.9), the delegated wire shapes and the r9 welcome's `verifier`
 from `fixtures/r9-vectors-delegated-wire.json` (session-v1 R9.14; R9.2 and
 R9.8), the
 envelopes' and results' vectors from `fixtures/r9-vectors-host-envelope.json`
@@ -672,8 +672,9 @@ A phone receiving a hint (APNs/FCM payload):
    `idempotent` → already shown, `ignored_after_resolved`, or refused
    `duplicate`/`bad_sealed`); a resolved hint replaces the notification;
 3. `hint.open(provider, enc_key_id, device_id)` → `HintContent`: an
-   approval hint's `Approval{tool, summary}`, or an `outcome_unknown` hint's
-   `OutcomeUnknown{task_id, session_id, sender, reason}` (HPKE open by the
+   approval hint's `Approval{tool, summary}`, an `outcome_unknown` hint's
+   `OutcomeUnknown{task_id, session_id, sender, reason}`, or a
+   `task_status` hint's `TaskStatus{task_id, state, detail}` (HPKE open by the
    provider; refused for another device or `enc_key` before anything is
    opened). Facts that aren't a delegated sender's UUID v4 task are refused
    `malformed` at open (`r9-vectors-push-hint`'s
@@ -695,6 +696,31 @@ or `OutcomeUnknown{device_id, enc_kid, sealed_hash}`; `hint.approval()` and
 and `alert_id`) each fail `malformed` for the other kind; `book.offer`,
 `ack_json`, `json`, `check_sealed`, `created_at` and `expires_at` serve both.
 An `outcome_unknown` hint has no resolved hint and no seen.
+
+**The `task_status` hint** (designs/offline-tasks.md §4.4, feature
+`host.task_hints`; session-v1 R9.9; behind the host's debug hook for now,
+so no host sends it yet): one entry point still, `verify_push_hint`, which
+tells it by its `kind` (any other `kind` stays the alert verifier's
+`malformed`). `hint.state()` is `TaskStatus{device_id, enc_kid,
+sealed_hash}` (the recipient is the task's sender); `hint.task()` is a
+`TaskHintRef` (the account, genesis, host, trust generation and the
+task's `hint_id`, never its task id, which only the sealed part names),
+and `approval()` and `alert()` fail `malformed` for it, as `task()` does
+for the other kinds; `open` gives `TaskStatus{task_id, state, detail}`:
+the task (a UUID v4), its state when the host signed the hint (`queued` …
+`expired`, never `outcome_unknown`, whose alert hint is its own) and its
+detail (at most 256 bytes, perhaps empty, no control or format
+character); facts outside those rules are refused `malformed` at open
+(`task_status_invalid_facts`). One task's hints share its `hint_id` and
+differ by `created_at`, and `book.offer` lets a later one dominate an
+earlier one of the same task to the same device, whatever order they
+arrive in (`ignored_after_resolved`: show only the later; Atem's reading,
+for Astation's agreement); their notifications collapse on the
+`hint_id`. `ack_json` names the hint's `created_at` too (eight fields).
+**Binding API change:** `HintStateInfo` and `HintContent` gain the case
+`TaskStatus` (every exhaustive Swift `switch` and Kotlin `when` over them
+must handle it; in JS the `type` is `"task_status"`), and `PushHint`
+gains `task()`.
 
 **Binding API change** (reviewed by Astation with #149's contract sign-off,
 2026-11-11, #120 comment 6810116314). No host sends the new kind
@@ -1870,7 +1896,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (192 checks in JS, 194 in Kotlin and in Swift: the same 192
+- **Conformance** (195 checks in JS, 197 in Kotlin and in Swift: the same 195
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -1894,7 +1920,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 192 and 194 above): `custody/custody-v1.json`'s
+  language, of the 195 and 197 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2005,6 +2031,15 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-host-route`'s `host_features` through `relay_host_features`
   and `relay_decode_host_features`
   (`host_features_vectors_through_the_bindings`).
+- **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
+  in the FFI; two conformance checks per language, of the 195 and 197
+  above): `r9-vectors-push-hint`'s `task_status` hints through
+  `verify_push_hint` by a client and by the relay, each opened by its
+  sender only (JDK's and CryptoKit's HPKE open; JS the vector's key) to
+  its task, state and detail, its `task()`, state and ack entry; the 30
+  refused or taken cases at their clocks after their book; the sequences'
+  verdicts (a later hint dominating); the facts refused at open; the
+  unlock verifier refusing a task hint; the ack entries that don't read.
 - **A phone's native mail** (`tests/native_mail.rs`, Rust; five
   conformance checks per language, of the 177 and 179 above): every entry
   of `r9-vectors-native-envelope` extends log L to its hash;
