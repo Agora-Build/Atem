@@ -64,6 +64,11 @@ fn now_ns() -> u64 {
 #[cfg(test)]
 thread_local! {
     /// Tests: how far [`now_ns`] runs ahead of the counter on this thread.
+    /// Never reset: a later test on the same thread (the harness may reuse
+    /// one, `--test-threads=1`) starts ahead by what earlier ones moved.
+    /// Harmless, as the offset only grows and every time a test compares
+    /// comes from `now_ns` on its own thread: no test may rely on an
+    /// absolute value.
     static CLOCK_AHEAD_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

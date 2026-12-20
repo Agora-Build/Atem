@@ -1192,30 +1192,8 @@ impl Runner {
 
     /// r8 `recover`: sends `request` and takes its pages, following each
     /// `history_end`'s `next` until `end`, checking every page's bounds and
-    /// sequences; the messages taken must be `message_ids` exactly. r8 §B:
-    /// a page is built in one step, its envelopes at consecutive sequences
-    /// with no live event between them; a live event before a page's first
-    /// envelope is legal. It is set aside and queued again once the pages
-    /// are read, for the scenario to expect (or the end to report).
+    /// sequences; the messages taken must be `message_ids` exactly.
     fn recover(&mut self, client: &str, step: &Map<String, Value>) -> Result<(), String> {
-        let mut aside = Vec::new();
-        let result = self.recover_pages(client, step, &mut aside);
-        if let Some(queue) = self.queues.get_mut(client) {
-            for msg in aside.into_iter().rev() {
-                queue.push_front(msg);
-            }
-        }
-        result
-    }
-
-    /// [`Runner::recover`], the live events read before a page's first
-    /// envelope put in `aside`.
-    fn recover_pages(
-        &mut self,
-        client: &str,
-        step: &Map<String, Value>,
-        aside: &mut Vec<Value>,
-    ) -> Result<(), String> {
         let request = take(step, "request")?.clone();
         let data = request.get("data").ok_or("request without data")?.clone();
         let want: Vec<String> = serde_json::from_value(take(step, "message_ids")?.clone())
@@ -1254,14 +1232,8 @@ impl Runner {
                     .position(|m| m["type"] == "agentChat")
                     .ok_or("the page ended early")?;
                 let msg = queue.remove(i).unwrap();
-                let d = &msg["data"];
-                let paged = matches!(d["op"].as_str(), Some("message") if d["history"] == true)
-                    || d["op"] == "history_end";
-                if sequence.is_none() && !paged {
-                    aside.push(msg);
-                    continue;
-                }
                 wire += serde_json::to_vec(&msg).map_or(0, |v| v.len()) as u64;
+                let d = &msg["data"];
                 let seq = d["sequence"].as_u64().ok_or(format!("unsequenced {msg}"))?;
                 if sequence.is_some_and(|s| seq != s + 1) {
                     return Err(format!("sequence {seq} after {sequence:?}"));
@@ -1760,35 +1732,6 @@ mod tests {
                 "step {i} ids"
             );
         }
-    }
-
-    /// r8 §B: a live event before a page's first envelope is legal. The
-    /// long turn's live messages, expected only after its recovery, are set
-    /// aside while the pages are read and expected after them; never
-    /// expected, they are still reported (here by the scenario's
-    /// `expect_none`).
-    #[test]
-    fn a_live_event_before_a_page_is_kept_for_later() {
-        let f = fixture("r8-long-turn-is-recovered-in-bounded-pages");
-        let steps = f["steps"].as_array().unwrap();
-        let live = steps
-            .iter()
-            .position(|s| s.get("expect_live").is_some())
-            .unwrap();
-        assert!(steps[live + 1].get("recover").is_some());
-        let mut later = f.clone();
-        later["steps"].as_array_mut().unwrap().swap(live, live + 1);
-        assert_eq!(
-            run_scenario(&later, Some(&fake_runtime)),
-            Ok(Outcome::Passed)
-        );
-        let mut never = f.clone();
-        never["steps"].as_array_mut().unwrap().remove(live);
-        let err = run_scenario(&never, Some(&fake_runtime)).unwrap_err();
-        assert!(
-            err.contains("expect_none") && err.contains("\"messageId\":\"turn-9-u\""),
-            "{err}"
-        );
     }
 
     #[test]
