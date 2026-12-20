@@ -502,6 +502,19 @@ impl Conn {
                         Ok(false) => break,
                         Err(error) => (Err(error.to_string()), true),
                     };
+                // A line that carried a credential is wiped once decoded
+                // (the reader's own buffer and the parser's scratch keep
+                // copies nobody wipes: the key proxy's residuals).
+                if matches!(
+                    &message,
+                    Ok(BrokerMsg::Credential { .. })
+                        | Ok(BrokerMsg::Start {
+                            credential: Some(_),
+                            ..
+                        })
+                ) {
+                    zeroize::Zeroize::zeroize(&mut line);
+                }
                 if in_tx.send(message).await.is_err() || last {
                     break;
                 }
