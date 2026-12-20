@@ -61,6 +61,22 @@ fn host_route_vector(label: &str) -> Value {
         .unwrap_or_else(|| panic!("no vector {label}"))
 }
 
+/// An entry of `r9-vectors-held-tail` by label (#234 item 2: log L, R7 and
+/// N8, then the entries R7's subject signed behind it).
+fn held_vector(label: &str) -> Value {
+    let file: Value = serde_json::from_slice(
+        &std::fs::read(fixtures().join("r9-vectors-held-tail.json")).unwrap(),
+    )
+    .unwrap();
+    file["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["label"] == label)
+        .map(|v| v["entry"].clone())
+        .unwrap_or_else(|| panic!("no vector {label}"))
+}
+
 fn hash(label: &str) -> String {
     StrictValue::parse(vector(label).to_string().as_bytes(), usize::MAX)
         .map(|s| Entry::from_strict(&s).unwrap().hash().to_hex())
@@ -131,6 +147,81 @@ impl Box_ {
             runtime: None,
             starts: 0,
         }
+    }
+
+    /// A host paired during the account's recovery (#234 item 2, option B;
+    /// owner decision 2026-12-20), as `atem pair` pins it: host-b, whose
+    /// `add_host` (H9) and `host_enc_key` (H10) R7's subject signed behind
+    /// N8, all held behind R7 (pending on this host since the pin, at
+    /// `WALL0` on its clock); the list pinned at R7, host-b's
+    /// `host_channel_key` the held `add_host`'s.
+    fn held() -> Box_ {
+        let b = Box_::new();
+        let entries: Vec<Entry> = ["E1", "E2", "E3", "E4", "E5", "E6", "R7"]
+            .iter()
+            .map(|l| {
+                Entry::from_strict(
+                    &StrictValue::parse(vector(l).to_string().as_bytes(), usize::MAX).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let now = HostNow {
+            wall_ms: WALL0,
+            mono_ms: 1_000,
+            boot_id: "boot-1".into(),
+        };
+        let genesis = Hash32::from_hex(&hash("E1")).unwrap();
+        let m = Membership::verify_chain("acct-test-1", &genesis, &entries, &now)
+            .unwrap()
+            .membership;
+        let mut state = m.to_stored();
+        state["v"] = json!(1);
+        state["host"] = json!({"host_id": "host-b", "host_trust_gen": 1});
+        state["held"] = json!({"on": hash("R7"), "entries": [
+            vector("N8"), held_vector("H9_add_host_b"), held_vector("H10_host_enc_key_b")]});
+        let write = |path: PathBuf, text: &[u8]| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write(
+            b.pairing().join("membership.json"),
+            state.to_string().as_bytes(),
+        );
+        write(
+            b.journal().join("membership_applied"),
+            json!({"seq": 7, "hash": hash("R7")}).to_string().as_bytes(),
+        );
+        let keys: Value = serde_json::from_slice(
+            &std::fs::read(fixtures().join("r9-vectors-keys.json")).unwrap(),
+        )
+        .unwrap();
+        let seed: [u8; 32] = Hash32::from_hex(
+            keys["keys"]["host-b"]["host_key"]["secret_hex"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+        .0;
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        write(
+            b.pairing().join("host_channel_key"),
+            json!({"v": 1, "seed": atem_client::encoding::b64u(&seed),
+                   "pub": atem_client::encoding::b64u(&public)})
+            .to_string()
+            .as_bytes(),
+        );
+        b
+    }
+
+    /// `atem status`'s line `name` (its value), if it shows one.
+    fn status_line(&self, name: &str) -> Option<String> {
+        let (out, _, _) = self.sandbox.atem(&["status"]);
+        out.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}:")))
+            .map(|l| l.trim().to_string())
     }
 
     fn pairing(&self) -> PathBuf {
@@ -639,4 +730,156 @@ fn a_pin_read_mid_write_still_moves_the_host_to_its_identity() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// #234 item 2 (option B; owner decision 2026-12-20): a host paired during
+/// the account's recovery, its own `add_host` held behind the kit manager's
+/// `recovery_add`, waits its own 24 h from the pin on its clock: `atem
+/// status` says paired, waiting (usable in about N h) and not authorized,
+/// from the runtime and from the files; the held entries are kept in
+/// `membership.json`. The time waited is persisted, a restart in another
+/// boot keeps the wait's start (and what it waited), and once 24 h of host
+/// time passed the held entries apply as a carriage: the list reaches its
+/// own `add_host` and `host_enc_key`, nothing is held any more, and the
+/// host is pinned like any other.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
+fn a_host_paired_during_a_recovery_waits_its_own_24_h_across_a_restart() {
+    let hour = 3_600_000u64;
+    let mut b = Box_::held();
+    b.set_clock(WALL0, 1_000, "boot-1");
+    b.start(true);
+    let record = |b: &Box_| b.state()["recovery"][0].clone();
+    b.until("atem status: waiting", || {
+        b.status_line("Device list").is_some_and(|l| {
+            l.starts_with("paired, waiting for the recovery (usable in about 24 h)")
+        })
+    });
+    // Read until a passive look answers in time (a busy runtime may miss
+    // its 500 ms).
+    b.until("atem status: not authorized while waiting", || {
+        b.status_line("Authorization").is_some_and(|a| {
+            a.starts_with(
+                "not authorized (paired, waiting for the account's recovery: usable in about 24 h",
+            )
+        })
+    });
+    assert_eq!(b.head_seq(), 7);
+    assert!(b.state().get("held").is_some());
+    // 10 h of host time, persisted.
+    b.set_clock(WALL0 + 10 * hour, 1_000 + 10 * hour, "boot-1");
+    b.until("the time waited", || {
+        record(&b)["mono_waited_ms"].as_u64() == Some(10 * hour)
+    });
+    b.until("atem status: 14 h left", || {
+        b.status_line("Device list").is_some_and(|l| {
+            l.starts_with("paired, waiting for the recovery (usable in about 14 h)")
+        })
+    });
+    b.stop();
+    // The files say the same with no runtime.
+    let line = b.status_line("Device list").unwrap();
+    assert!(
+        line.starts_with("paired, waiting for the recovery (usable in about 14 h) (from disk; no runtime running)"),
+        "{line}"
+    );
+    // A restart in another boot: the wait goes on from what it waited, its
+    // start kept.
+    b.set_clock(WALL0 + 10 * hour + 60_000, 5_000, "boot-2");
+    b.start(true);
+    b.until("the device list to open again", || {
+        b.status_line("Device list")
+            .is_some_and(|l| l.starts_with("paired, waiting for the recovery"))
+    });
+    assert_eq!(
+        record(&b)["first_seen_wall"],
+        WALL0,
+        "the wait's start kept"
+    );
+    b.set_clock(WALL0 + 24 * hour, 5_000 + 13 * hour, "boot-2");
+    b.until("the time waited after the restart", || {
+        record(&b)["mono_waited_ms"].as_u64() == Some(23 * hour)
+    });
+    assert_eq!(record(&b)["state"], "pending", "23 h of host time");
+    assert_eq!(b.head_seq(), 7);
+    b.set_clock(WALL0 + 25 * hour, 5_000 + 14 * hour + 1, "boot-2");
+    b.until("the held entries applied", || b.head_seq() == 10);
+    assert_eq!(record(&b)["state"], "active");
+    assert_eq!(record(&b)["reason"], "wait_ended");
+    assert!(b.state().get("held").is_none(), "nothing held any more");
+    assert_eq!(b.applied_seq(), 10);
+    b.until("atem status: pinned", || {
+        b.status_line("Device list")
+            .is_some_and(|l| l.starts_with("pinned at seq 10"))
+    });
+    b.stop();
+}
+
+/// #234 item 2: a manager in effect on the waiting host (dev-phone)
+/// approves the recovery after the held entries; a carriage holding them
+/// and the approval (here the host's own fetch, by the debug hook) ends
+/// the wait at once: the recovery in effect (`approved`, at the host's
+/// head), the held entries and the approval committed.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
+fn an_approval_behind_the_held_entries_ends_the_wait_at_once() {
+    let mut b = Box_::held();
+    b.set_clock(WALL0 + 3_600_000, 1_000 + 3_600_000, "boot-1");
+    let entries = json!({"entries": [vector("N8"), held_vector("H9_add_host_b"),
+        held_vector("H10_host_enc_key_b"), held_vector("A11_approve")]});
+    b.mark("carry.json", &entries.to_string());
+    b.start(true);
+    b.until("the carriage", || !b.carried().is_empty());
+    assert!(b.carried()[0].starts_with("Committed"), "{:?}", b.carried());
+    assert_eq!(b.head_seq(), 11);
+    let record = &b.state()["recovery"][0];
+    assert_eq!(record["state"], "active");
+    assert_eq!(record["reason"], "approved");
+    assert_eq!(record["decided_at_seq"], 7);
+    assert!(b.state().get("held").is_none());
+    b.until("atem status: pinned", || {
+        b.status_line("Device list")
+            .is_some_and(|l| l.starts_with("pinned at seq 11"))
+    });
+    b.stop();
+}
+
+/// #234 item 2: a manager vetoes the recovery after the held entries: the
+/// recovery is cancelled on this host, its subject's entries (this host's
+/// own `add_host` among them) never apply, and `atem status` says the host
+/// can't be used and to pair it again once the account is secure, even
+/// past the 24 h.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
+fn a_veto_behind_the_held_entries_leaves_the_host_unusable() {
+    let mut b = Box_::held();
+    b.set_clock(WALL0 + 3_600_000, 1_000 + 3_600_000, "boot-1");
+    let entries = json!({"entries": [vector("N8"), held_vector("H9_add_host_b"),
+        held_vector("H10_host_enc_key_b"), held_vector("V11_veto")]});
+    b.mark("carry.json", &entries.to_string());
+    b.start(true);
+    b.until("the carriage", || !b.carried().is_empty());
+    assert!(b.carried()[0].starts_with("Committed"), "{:?}", b.carried());
+    assert_eq!(b.head_seq(), 7);
+    let record = &b.state()["recovery"][0];
+    assert_eq!(record["state"], "cancelled");
+    assert_eq!(record["reason"], "vetoed");
+    const VETOED: &str = "the account's recovery was vetoed: this host can't be used; pair it again once the account is secure: atem unpair, then atem pair";
+    b.until("atem status: vetoed", || {
+        b.status_line("Device list")
+            .is_some_and(|l| l.starts_with(VETOED))
+    });
+    b.until("atem status: not authorized, vetoed", || {
+        b.status_line("Authorization")
+            .is_some_and(|a| a.starts_with("not authorized (the account's recovery was vetoed"))
+    });
+    // A day on: nothing applies.
+    b.set_clock(WALL0 + 30 * 3_600_000, 1_000 + 30 * 3_600_000, "boot-1");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(b.head_seq(), 7);
+    assert!(
+        b.state().get("held").is_some(),
+        "kept: the host stays unusable"
+    );
+    b.stop();
 }

@@ -654,6 +654,9 @@ pub struct Ceremony {
     mac_secret: [u8; 32],
     nonce_s: [u8; 32],
     commit: Option<Value>,
+    /// Who signs the host's `add_host` and `host_enc_key`: the Mac, or a
+    /// Recovery Kit manager (`Ceremony::recovering`).
+    signer: String,
 }
 
 impl Ceremony {
@@ -666,6 +669,27 @@ impl Ceremony {
             mac_secret,
             nonce_s: [7; 32],
             commit: None,
+            signer: super::r9log::MAC.into(),
+        }
+    }
+
+    /// An account recovering with its Recovery Kit after every manager was
+    /// lost (#234 item 2): the genesis Mac lost, Astation restored as
+    /// `kit_device` by a `recovery_add` (its key the ceremony's identity),
+    /// which signs this host's `add_host` and `host_enc_key` once its own
+    /// 24 h passed; a host first sees the recovery at its pairing.
+    pub fn recovering(account: &str, kit_device: &str) -> Self {
+        let mac_secret = super::r9log::secret("ceremony astation");
+        let mut log = super::r9log::TestLog::genesis(account, &super::r9log::secret("lost mac"));
+        log.recovery_add_keyed(kit_device, &mac_secret);
+        Ceremony {
+            account: account.into(),
+            log,
+            keys_account: None,
+            mac_secret,
+            nonce_s: [7; 32],
+            commit: None,
+            signer: kit_device.into(),
         }
     }
 
@@ -733,10 +757,16 @@ impl Ceremony {
             .try_into()
             .map_err(|_| "commitment length")?;
         // One confirmation: the add_host, then the host's key right after.
-        self.log.add_host_pub(&host_id, host_trust_gen, &host_pub);
+        self.log
+            .add_host_pub_by(&self.signer, &host_id, host_trust_gen, &host_pub);
         if key_entry {
-            self.log
-                .host_enc_key_entry(&host_id, host_trust_gen, &enc_pub, &enc_sig);
+            self.log.host_enc_key_entry_by(
+                &self.signer,
+                &host_id,
+                host_trust_gen,
+                &enc_pub,
+                &enc_sig,
+            );
         }
         let transcript: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(enc(&[
             b"atem-verify-transcript-v1",
