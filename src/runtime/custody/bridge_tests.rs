@@ -191,6 +191,167 @@ fn the_station_link_runs_for_custody_without_the_control_feeds() {
     });
 }
 
+/// #296's review, finding 6: a paired host's local link (Astation's
+/// `:8080`, for pairing only since the owner's decision of 2026-12-20)
+/// carries no Station link, whatever runs on it (custody alone, or the
+/// control feeds beside it): a `heads` naming a newer list head read on it
+/// asks nothing. The same link as the relay's asks the fetch.
+#[test]
+fn a_local_link_carries_no_station_link() {
+    use crate::websocket_client::LinkVia;
+    use atem_client::control::Heads;
+    for features in [
+        custody_alone(),
+        HostFeatures::parse("host.delegated").unwrap(),
+    ] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let (mut log, _) = pin_phone_log(&mut rig, root);
+            rig.bridge.features = features;
+            let mut sent = rig.app.astation_client.capture_sent_for_test();
+            rig.app.astation_connected = true;
+            rig.app.astation_link_gen = 7;
+            rig.app.astation_client.socket_id_for_test(41);
+            rig.app.astation_client.set_via_for_test(LinkVia::Local);
+            pass(&mut rig);
+            assert_eq!(rig.bridge.r9_link, Some(7), "{features:?}");
+            let station = rig.bridge.station.as_ref().expect("a Station part");
+            assert!(station.link().is_none(), "{features:?}: no Station link");
+            log.add_native("dev-tablet", &["view"]);
+            let heads = Heads {
+                feeds: Vec::new(),
+                membership: log.log.head(),
+            }
+            .to_json()
+            .unwrap()
+            .to_string();
+            from_station(&mut rig, heads.clone());
+            pass(&mut rig);
+            assert!(
+                calls(&mut sent).is_empty(),
+                "{features:?}: nothing asked on the local link"
+            );
+            // The same link, the relay's: its Station link asks the fetch.
+            rig.app
+                .astation_client
+                .set_via_for_test(LinkVia::Relay { label: "r".into() });
+            pass(&mut rig);
+            let link = rig.bridge.station.as_ref().unwrap().link().cloned();
+            assert_eq!(link.map(|l| l.link_gen), Some(7), "{features:?}");
+            from_station(&mut rig, heads);
+            pass(&mut rig);
+            let ops: Vec<String> = calls(&mut sent)
+                .iter()
+                .filter_map(|c| c["op"].as_str().map(str::to_string))
+                .collect();
+            assert!(
+                ops.iter().any(|op| op == "membership_fetch"),
+                "{features:?}: {ops:?}"
+            );
+        });
+    }
+}
+
+/// #296's review, findings 2 and 3: a pin read while it was still being
+/// written (its key first, the list last), its list landing between the
+/// reopen's read of the pin and its open (`BEFORE_OPEN`, where debug
+/// builds' `reopen_hold` waits): the list opens before the host takes the
+/// pin's identity (trust generation 2; the host runs in 1), which the next
+/// reopen takes. Meanwhile unlock custody's Station link gets no link
+/// (`runs_under_pin`), so its association is never taken under the
+/// passing identity, and one runtime.log line says why, however many
+/// passes; once the host runs under the pin, the link comes up under the
+/// pin's identity, no identity reconnect is due (the old association's end
+/// would have read as the host's identity changing on its link), and one
+/// line says it is no longer withheld.
+#[test]
+fn a_pin_opened_before_its_identity_withholds_the_station_link() {
+    use crate::runtime::host_bridge::{BEFORE_OPEN, PIN_WITHHELD_SAID};
+    use crate::session_protocol::membership::r9log::TestLog;
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        rig.bridge.features = custody_alone();
+        rig.app.astation_routed = true;
+        rig.app.astation_link_gen = 7;
+        rig.app.astation_client.socket_id_for_test(41);
+        pass(&mut rig);
+        assert_eq!(rig.bridge.r9_link, Some(7));
+        assert!(rig.bridge.station.is_none(), "no list pinned yet");
+        // The whole pin in trust generation 2, then its list moved aside:
+        // the key and the applied head first, as the pin writes them.
+        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
+            .paths
+            .pairing;
+        let seed = secret("delegated host, generation 2");
+        let mut log = TestLog::genesis("acct", &secret("delegated astation"));
+        log.add_host("host", 2, &seed);
+        MembershipHost::pin(
+            &pairing,
+            &rig.bridge.dir,
+            &HostPin {
+                host_id: "host".into(),
+                host_trust_gen: 2,
+            },
+            &log.log,
+            &seed,
+        )
+        .unwrap();
+        let aside = root.join("membership.json.aside");
+        std::fs::rename(&pairing.membership, &aside).unwrap();
+        // The list lands after the reopen read the pin, before the open.
+        let list = pairing.membership.clone();
+        BEFORE_OPEN.lock().unwrap().push((
+            pairing.dir().to_path_buf(),
+            Box::new(move || std::fs::rename(&aside, &list).unwrap()),
+        ));
+        PIN_WITHHELD_SAID.with(|said| said.borrow_mut().clear());
+        let reopen = |rig: &mut LocalRig| {
+            rig.bridge.pairing = Some(pairing.clone());
+            rig.bridge.reopen_list_if_changed(&mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            });
+            // Nothing else of the pairing takes part in these tests.
+            rig.bridge.pairing = None;
+        };
+        reopen(&mut rig);
+        assert!(rig.bridge.membership.is_some(), "the list opened");
+        assert_eq!(rig.bridge.host().context().host_trust_gen, 1);
+        assert!(!rig.bridge.runs_under_pin());
+        for _ in 0..3 {
+            pass(&mut rig);
+            let station = rig.bridge.station.as_ref().expect("custody runs");
+            assert!(station.custody_on());
+            assert!(station.link().is_none(), "withheld for the pin");
+            assert_eq!(rig.app.identity_reconnect, None);
+        }
+        let said = PIN_WITHHELD_SAID.with(|said| said.borrow().clone());
+        assert_eq!(said.len(), 1, "once: {said:?}");
+        assert!(
+            said[0].contains("Station link withheld")
+                && said[0].contains("trust generation 1")
+                && said[0].contains("trust generation 2"),
+            "{said:?}"
+        );
+        // The next reopen takes the pin's identity: the link comes up
+        // under it.
+        reopen(&mut rig);
+        assert_eq!(rig.bridge.host().context().host_trust_gen, 2);
+        assert!(rig.bridge.runs_under_pin());
+        for _ in 0..3 {
+            pass(&mut rig);
+            let link = rig.bridge.station.as_ref().unwrap().link().cloned();
+            assert_eq!(link.map(|l| (l.link_gen, l.socket)), Some((7, 41)));
+            assert_eq!(rig.app.identity_reconnect, None, "no identity move");
+        }
+        assert!(!rig.app.identity_reconnect_due(false, false));
+        let said = PIN_WITHHELD_SAID.with(|said| said.borrow().clone());
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[1].contains("no longer withheld"), "{said:?}");
+    });
+}
+
 /// Row 7's review, M1 (ruling C1b-a, as the feed sync and the mailboxes
 /// do): custody's 35 s retirement runs after the pass's messages, so an
 /// answer read in the pass that reaches its put's deadline (a slow pass,

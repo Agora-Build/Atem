@@ -715,10 +715,14 @@ pub struct AstationClient {
     routed_auth: Option<RoutedAuth>,
     /// A Station's `service_suspended` (its proof's refusal, or the open
     /// link's notice) read while the connect path authenticated the link
-    /// (the delegated host-work design III.5): its text. A relay link's
-    /// connect then fails ([`ServiceSuspendedError`]). A local link
+    /// (the delegated host-work design III.5): its text. Recorded on any
+    /// link before `auth_required` (`wait_for_message`), and after it only
+    /// on a relay identity link (`route_wait`). Only a relay identity
+    /// link's connect takes it (`connect_relay_identity_with_mode`), which
+    /// then fails ([`ServiceSuspendedError`]); a local link's connect
     /// (Astation's `:8080`, which no longer proxies the Station) never
-    /// reads it.
+    /// does, so one recorded there is never read and goes with its client
+    /// (each connect has a fresh one).
     connect_suspension: Option<String>,
     /// The names the runtime announces (`HostFeatures::announced`, as its
     /// start decided them: `host.senders` with the `[host_senders]` opt-in

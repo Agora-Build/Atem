@@ -180,10 +180,15 @@ fn drained(a: &mut Approvals) -> Vec<Event> {
     out
 }
 
-/// Polls until `n` requests are known (none reported).
+/// Polls until `n` more requests were read (none reported). Read, not
+/// waiting (`Approvals::read`): a request released at once can be read and
+/// gone within one poll, its hook (a nested one, which its own shell reaps)
+/// having taken the release and ended by the poll's end, more so on a
+/// loaded machine.
 fn known(a: &mut Approvals, n: usize, connected: bool) {
+    let want = a.read() + n;
     let deadline = Instant::now() + HOOK_END;
-    while a.waiting() < n {
+    while a.read() < want {
         assert!(a.poll(connected, Vec::new()).is_empty());
         assert!(Instant::now() < deadline, "not seen");
         std::thread::sleep(Duration::from_millis(20));
@@ -1003,7 +1008,7 @@ fn under_a_wrapper_the_real_binary_becomes_the_agent() {
     request("afternew", real, "s2");
     assert_eq!(request_id(&events(&mut a, true)[0]), "afternew");
     request("nested", wrapper.nested, "s3");
-    known(&mut a, 3, true);
+    known(&mut a, 1, true);
     request("nestedpinned", wrapper.nested, "s2");
     assert_eq!(request_id(&events(&mut a, true)[0]), "nestedpinned");
     for mut hook in hooks {
