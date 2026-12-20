@@ -2516,7 +2516,11 @@ is never taken up: the next begin abandons it.
   generation G)`; a rotation under way and what it waits for, or what a
   due one waits for; no custodian ("the next restart needs the reset"); an
   agent of another build ("run atem cred lock, then atem cred unlock"); the
-  alarm.
+  alarm; and on a host the committed list no longer holds (a `remove_host`
+  of it, Astation's "Deny and revoke": `this host was removed from the
+  device list: custody stopped; pair again (atem unpair, then atem pair)`,
+  with no rotation begun and no copy sent; Atem's follow-up to the
+  cutover, Astation's 6a).
 - **The idle exit**: with the agent unlocked and a rotation running or
   due, an idle runtime stays up to 30 minutes (`CUSTODY_IDLE_HOLD`) instead
   of 10, so the first rotation after `atem pair` or a keep-alive isn't cut

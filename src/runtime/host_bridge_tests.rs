@@ -5064,6 +5064,67 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
     drop(bridge);
 }
 
+/// Astation's 6a (the cutover's follow-up): Astation's "Deny and revoke"
+/// commits `remove_host` of this host. The pinned list still opens, but it
+/// no longer holds this host: the route signs no proof the relay would
+/// refuse (`unknown_host`), so nothing reconnects for one, and the device
+/// list's status is `removed`, with the entry and how to re-pair, from the
+/// runtime and from the files alike.
+#[test]
+fn a_host_its_list_removed_answers_no_host_challenge_and_says_so() {
+    use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
+    use crate::session_protocol::membership::{
+        HOST_REMOVED, HostPin, MembershipHost, host_removed_text, passive_status,
+    };
+    use crate::session_protocol::r9::route::{self, LinkRoute, RouteState};
+    use atem_client::host_route::HostChallenge;
+    use atem_client::membership::entry::Action;
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("journal");
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    log.append(
+        MAC,
+        Action::RemoveHost {
+            host_id: DEVICE.into(),
+        },
+    );
+    let removed_at = log.log.head().seq;
+    log.add_native("dev-phone", &["control", "view"]);
+    let pairing = sources.paths.pairing.clone();
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
+    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    assert!(
+        matches!(bridge.route_state(), RouteState::Off(why) if why == HOST_REMOVED),
+        "no proof for a host the list removed"
+    );
+    let handle = route::new_handle();
+    route::set(&handle, bridge.route_state());
+    let text = HostChallenge::new("astation-room").to_json().to_string();
+    assert_eq!(
+        LinkRoute::new(handle, "astation-room", "atem-x").answer(&text),
+        None
+    );
+    let status = bridge.device_list_status().expect("a pinned list");
+    assert_eq!(status.state, "removed");
+    let expected = host_removed_text(removed_at);
+    assert_eq!(
+        expected,
+        format!(
+            "this host was removed from the device list (remove_host at seq {removed_at}); remote access is off; re-pair: atem unpair, then atem pair"
+        )
+    );
+    assert!(status.text.starts_with(&expected), "{}", status.text);
+    // The files, with no runtime: the same.
+    let (state, passive, _, _) = passive_status(&pairing).expect("the files");
+    assert_eq!((state, passive), ("removed", expected));
+}
+
 /// §R9.7b: a frozen device list answers no challenge.
 #[test]
 fn a_frozen_host_answers_no_host_challenge() {

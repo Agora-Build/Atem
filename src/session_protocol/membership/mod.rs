@@ -522,6 +522,53 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Why a pinned host no longer answers anything as this host: a committed
+/// `remove_host` of it (Astation's "Deny and revoke", or a manager's
+/// removal). Its route (§R9.7b), custody and `atem status` say so.
+pub const HOST_REMOVED: &str = "this host was removed from the device list";
+
+/// `atem status`'s `Custody:` line on a removed host ([`host_removed_at`]).
+pub const HOST_REMOVED_CUSTODY: &str = "this host was removed from the device list: custody stopped; pair again (atem unpair, then atem pair)";
+
+/// `atem status`'s `Authorization:` line on a removed host.
+pub const HOST_REMOVED_AUTHORIZATION: &str =
+    "not authorized (this host was removed from the device list)";
+
+/// What `atem status`'s `Relay:` line adds on a removed host: the link may
+/// still be Astation's, never an r9 route.
+pub const HOST_REMOVED_RELAY: &str = "Astation only; no r9 route: removed from the device list";
+
+/// Whether this host, pinned as `host_id`, was removed from the committed
+/// list `m`: the list no longer holds it (`Membership::host` is `None`; a
+/// pinned list held its `add_host`). `Some(seq)` of the latest
+/// `remove_host` naming it (the head when none does), else `None`. The one
+/// predicate the device list's status, the route, custody and `atem
+/// status` read.
+pub fn host_removed_at(m: &Membership, host_id: &str) -> Option<u64> {
+    if m.host(host_id).is_some() {
+        return None;
+    }
+    let head = m.head().seq;
+    Some(
+        (1..=head)
+            .rev()
+            .find(|seq| {
+                matches!(
+                    m.entry(*seq).map(|e| &e.action),
+                    Some(Action::RemoveHost { host_id: removed }) if removed == host_id
+                )
+            })
+            .unwrap_or(head),
+    )
+}
+
+/// The `Device list:` text of a removed host ([`host_removed_at`]).
+pub fn host_removed_text(seq: u64) -> String {
+    format!(
+        "{HOST_REMOVED} (remove_host at seq {seq}); remote access is off; re-pair: atem unpair, then atem pair"
+    )
+}
+
 /// The device list's use of its limits for `atem status` (D23): `N/1024
 /// entries, M/256 members, H/64 hosts`, then what each limit at nearly
 /// full or full means.
@@ -2425,8 +2472,12 @@ pub fn host_channel_seed(
     let public = ed25519_dalek::SigningKey::from_bytes(&seed)
         .verifying_key()
         .to_bytes();
-    let pinned = m.host(host_id).map(|h| h.host_key.as_bytes().to_vec());
-    if pinned.as_deref() != Some(&public[..]) {
+    let Some(host) = m.host(host_id) else {
+        return Err(format!(
+            "{HOST_REMOVED} ({host_id}); remote access is off; re-pair: atem unpair, then atem pair"
+        ));
+    };
+    if host.host_key.as_bytes() != &public[..] {
         return Err(format!(
             "{} isn't the key the device list names for {host_id}; re-pair this host (atem unpair, then atem pair)",
             path.display()
@@ -2686,7 +2737,7 @@ pub fn passive_status(
         .flatten()
         .and_then(|b| parse_json(&b))
         .and_then(|v| parse_state(&v));
-    let Some((m, _, _)) = parsed else {
+    let Some((m, pin, _)) = parsed else {
         return Some((
             "failed",
             format!(
@@ -2725,6 +2776,9 @@ pub fn passive_status(
             capacity,
             pending,
         ));
+    }
+    if let Some(seq) = host_removed_at(&m, &pin.host_id) {
+        return Some(("removed", host_removed_text(seq), capacity, pending));
     }
     if store::present(&pairing.carriage) || store::present(&pairing.intent) {
         return Some((

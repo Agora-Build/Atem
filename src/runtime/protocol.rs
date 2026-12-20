@@ -389,8 +389,9 @@ pub enum Transport {
 /// `atem status`, `atem agent list` and the terminal's status row show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceListStatus {
-    /// `open`, `held`, `frozen`, `paused` (a write fault in this run) or
-    /// `failed` (it couldn't be opened).
+    /// `open`, `held`, `frozen`, `paused` (a write fault in this run),
+    /// `removed` (a `remove_host` of this host committed: remote access is
+    /// off, re-pair) or `failed` (it couldn't be opened).
     pub state: String,
     /// What it means and what to do, one line.
     pub text: String,

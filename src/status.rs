@@ -696,8 +696,10 @@ pub fn gather(src: &Sources) -> StatusReport {
 /// agent's own `custody_status` (`agent_custody`, when one runs), else the
 /// same status read from the files (`custody::status`, read only, as the
 /// agent reads them). A host paired before custody is told to pair again
-/// ([`crate::memory::custody::BEFORE_CUSTODY_LINE`]); an alarm of this
-/// host's generation is said as the runtime says it; otherwise custody
+/// ([`crate::memory::custody::BEFORE_CUSTODY_LINE`]), and so is one its
+/// list no longer holds (a `remove_host` of it:
+/// [`crate::session_protocol::membership::HOST_REMOVED_CUSTODY`]); an alarm
+/// of this host's generation is said as the runtime says it; otherwise custody
 /// pending, or who holds the current key. Nothing for a device that isn't
 /// verified or has no list pinned, or a state that doesn't read.
 fn passive_custody_line(
@@ -715,6 +717,13 @@ fn passive_custody_line(
     // Custody runs on a host with a pinned list.
     if matches!(status.list.state.as_str(), "not_verified" | "not_pinned") {
         return None;
+    }
+    // A list read that no longer holds this host (a `remove_host` of it):
+    // custody stopped.
+    if status.list.head_seq.is_some() && status.list.host_trust_gen.is_none() {
+        return Some(Line::new(
+            crate::session_protocol::membership::HOST_REMOVED_CUSTODY,
+        ));
     }
     if let Some(alarm) = &status.alarm
         && status
@@ -808,10 +817,18 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
             ..
         } => status,
     };
+    // Removed from its own device list (a `remove_host` of this host
+    // committed): no r9 client is ever authorized, whatever the link.
+    let removed = status
+        .device_list
+        .as_ref()
+        .is_some_and(|list| list.state == "removed");
     let authorization = if let Some(error) = &status.host_error {
         format!("unavailable ({error})")
     } else if status.journal_halted {
         "paused (journal halted; run atem runtime restart)".into()
+    } else if removed {
+        crate::session_protocol::membership::HOST_REMOVED_AUTHORIZATION.into()
     } else if status.reauthenticating {
         "not authorized (Astation is authenticating the link again)".into()
     } else if !status.astation && status.routed {
@@ -830,8 +847,10 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         "r9 only (each client's channel is authorized by the device list)".into()
     };
     // The Station's suspension of this host's service (the delegated
-    // host-work design III.5), as the runtime shows it.
+    // host-work design III.5), as the runtime shows it; and on a removed
+    // host, that its link is Astation's at most, never an r9 route.
     let suspended = status.suspended.as_deref();
+    let removed = removed.then_some(crate::session_protocol::membership::HOST_REMOVED_RELAY);
     let note = |parts: &[Option<&str>]| {
         let parts: Vec<&str> = parts.iter().flatten().copied().collect();
         if parts.is_empty() {
@@ -843,18 +862,28 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
     let relay = match (status.astation || status.reauthenticating, status.transport) {
         (false, Some(Transport::Relay)) if status.routed => format!(
             "routed via relay{}",
-            note(&[status.relay.as_deref(), Some("no Astation"), suspended])
+            note(&[
+                status.relay.as_deref(),
+                Some("no Astation"),
+                suspended,
+                removed
+            ])
         ),
         (true, Some(Transport::Relay)) => format!(
             "connected via relay{}",
-            note(&[status.relay.as_deref(), suspended])
+            note(&[status.relay.as_deref(), suspended, removed])
         ),
-        (true, Some(Transport::Local)) => format!("connected locally{}", note(&[suspended])),
-        (true, None) => format!("connected{}", note(&[suspended])),
-        (false, _) if status.retrying => {
-            format!("not connected{}", note(&[suspended, Some("retrying")]))
+        (true, Some(Transport::Local)) => {
+            format!("connected locally{}", note(&[suspended, removed]))
         }
-        (false, _) => format!("not connected{}", note(&[suspended])),
+        (true, None) => format!("connected{}", note(&[suspended, removed])),
+        (false, _) if status.retrying => {
+            format!(
+                "not connected{}",
+                note(&[suspended, removed, Some("retrying")])
+            )
+        }
+        (false, _) => format!("not connected{}", note(&[suspended, removed])),
     };
     (
         Line::new(authorization),
@@ -1936,15 +1965,35 @@ pub(crate) mod tests {
     /// `pin_list` of `account` for the host `host_id` (`write_trust`'s pins
     /// name `account` and `device`).
     fn pin_list_for(dir: &Path, account: &str, host_id: &str) {
-        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        pin_list_with(dir, account, host_id, false);
+    }
+
+    /// [`pin_list_for`]; with `removed`, a later `remove_host` of the host
+    /// (Astation's "Deny and revoke") at the list's head.
+    fn pin_list_with(dir: &Path, account: &str, host_id: &str, removed: bool) {
+        pin_list_at(dir, account, host_id, 1, removed);
+    }
+
+    /// [`pin_list_with`], the host added and pinned in trust generation
+    /// `host_trust_gen`.
+    fn pin_list_at(dir: &Path, account: &str, host_id: &str, host_trust_gen: u64, removed: bool) {
+        use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
         use crate::session_protocol::membership::{HostPin, MembershipHost};
         let mut log = TestLog::genesis(account, &secret("s astation"));
-        log.add_host(host_id, 1, &secret("s host"));
+        log.add_host(host_id, host_trust_gen, &secret("s host"));
+        if removed {
+            log.append(
+                MAC,
+                atem_client::membership::entry::Action::RemoveHost {
+                    host_id: host_id.into(),
+                },
+            );
+        }
         let journal = crate::runtime::state_dir(dir).join("journal");
         crate::session_protocol::membership::store::private_dir(&journal).unwrap();
         let pin = HostPin {
             host_id: host_id.into(),
-            host_trust_gen: 1,
+            host_trust_gen,
         };
         let pairing = ProfilePaths::in_dir(dir).pairing;
         MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("s host")).unwrap();
@@ -2539,6 +2588,84 @@ pub(crate) mod tests {
         assert_eq!(
             lines(&running(reauth))[0],
             "not authorized (Astation is authenticating the link again)"
+        );
+    }
+
+    /// Astation's 6a (the cutover's follow-up): a host its device list
+    /// removed (`removed`: a committed `remove_host` of it) is never
+    /// authorized, whatever the link (a halted journal keeps its
+    /// precedence), and the Relay line keeps its connection and adds that
+    /// the link is Astation's only, never an r9 route.
+    #[test]
+    fn a_removed_host_is_not_authorized_and_its_relay_is_astations_only() {
+        use crate::runtime::protocol::DeviceListStatus;
+        const REMOVED: &str = "not authorized (this host was removed from the device list)";
+        let removed = |status: RuntimeStatus| RuntimeStatus {
+            list_pinned: true,
+            device_list: Some(DeviceListStatus {
+                state: "removed".into(),
+                ..Default::default()
+            }),
+            ..status
+        };
+        assert_eq!(
+            lines(&running(removed(connected(Transport::Relay))))[..2],
+            [
+                REMOVED,
+                "connected via relay (station.agora.build as Genie-dc1649f-956631ec; Astation only; no r9 route: removed from the device list)"
+            ]
+        );
+        let retrying = removed(RuntimeStatus {
+            retrying: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            lines(&running(retrying))[..2],
+            [
+                REMOVED,
+                "not connected (Astation only; no r9 route: removed from the device list; retrying)"
+            ]
+        );
+        let reauth = removed(RuntimeStatus {
+            reauthenticating: true,
+            ..connected(Transport::Relay)
+        });
+        assert_eq!(lines(&running(reauth))[0], REMOVED);
+        let halted = removed(RuntimeStatus {
+            journal_halted: true,
+            ..connected(Transport::Relay)
+        });
+        assert_eq!(
+            lines(&running(halted))[0],
+            "paused (journal halted; run atem runtime restart)"
+        );
+    }
+
+    /// Astation's 6a with no runtime running: the files say the host was
+    /// removed (`Device list:`, with the entry and how to re-pair), and the
+    /// `Custody:` line says custody stopped and to pair again, not the last
+    /// "sealed for N custodians".
+    #[test]
+    fn a_removed_host_says_so_from_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION, later());
+        write_trust(dir.path(), Some(ASTATION), None);
+        write_device_keys(dir.path());
+        pin_list_with(dir.path(), "account", "device", true);
+        crate::memory::fake_astation::start_custody(&crate::paths::CredPaths::in_dir(dir.path()));
+        let report = report(dir.path());
+        let list = report.device_list.expect("a Device list line").value;
+        assert!(
+            list.starts_with(
+                "this host was removed from the device list (remove_host at seq 3); remote access is off; re-pair: atem unpair, then atem pair (from disk; no runtime running)"
+            ),
+            "{list}"
+        );
+        assert_eq!(
+            report.custody,
+            Some(Line::new(
+                "this host was removed from the device list: custody stopped; pair again (atem unpair, then atem pair)"
+            ))
         );
     }
 
