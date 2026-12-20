@@ -85,6 +85,17 @@ impl Case {
         membership: Option<&Value>,
         f: impl FnOnce(&mut PairingInputs),
     ) -> Result<Membership, String> {
+        self.verify_log(membership, f).map(|log| {
+            assert!(log.held.is_none(), "nothing held");
+            log.list
+        })
+    }
+
+    fn verify_log(
+        &self,
+        membership: Option<&Value>,
+        f: impl FnOnce(&mut PairingInputs),
+    ) -> Result<super::pairing::PairingLog, String> {
         let sign_pub = mac_pub(&self.mac_secret);
         let mut inputs = PairingInputs {
             account_id: "acct-p",
@@ -123,7 +134,7 @@ fn the_ceremonys_list_is_verified_then_pinned_with_its_host_key() {
     for file in LEFTOVERS {
         std::fs::write(store.path(file), b"old").unwrap();
     }
-    pin_at_pairing_locked(&case.pairing, &m, HOST, 2, &case.host_seed, &case.enc).unwrap();
+    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc).unwrap();
     for file in [
         DlFile::Carriage,
         DlFile::Intent,
@@ -132,7 +143,7 @@ fn the_ceremonys_list_is_verified_then_pinned_with_its_host_key() {
     ] {
         assert!(!store.present(file), "{file:?} cleared");
     }
-    let seed = host_channel_seed(&case.pairing, &m, HOST).unwrap();
+    let seed = host_channel_seed(&case.pairing, m.host(HOST), HOST).unwrap();
     assert_eq!(*seed, case.host_seed, "the new key, not the old one");
     let (host, fenced) = MembershipHost::open(
         &case.pairing,
@@ -233,7 +244,7 @@ fn the_list_may_end_at_the_ceremonys_own_host_enc_key() {
     assert_eq!(listed.key.as_32(), Some(case.enc.enc_pub()));
     assert_eq!(listed.seq, 4);
     store::private_dir(&journal_of(&case.pairing)).unwrap();
-    pin_at_pairing_locked(&case.pairing, &m, HOST, 2, &case.host_seed, &case.enc).unwrap();
+    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc).unwrap();
     assert_eq!(kept_key(&case.pairing), Some((2, *case.enc.enc_pub())));
     assert_eq!(recorded(&case.pairing), Some((2, vec![case.enc.enc_kid()])));
     let (host, _) = MembershipHost::open(
@@ -322,7 +333,7 @@ fn a_key_that_cant_be_kept_fails_the_pin() {
                 step: store::Step::TempFsync,
             }))
         });
-        let e = pin_at_pairing_locked(&case.pairing, &m, HOST, 2, &case.host_seed, &case.enc)
+        let e = pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc)
             .unwrap_err();
         assert!(e.contains(file.name()), "{file:?}: {e}");
         assert!(!case.pairing.membership.exists(), "{file:?}: not pinned");
@@ -418,11 +429,11 @@ fn a_host_key_that_isnt_the_lists_fails() {
     let m = case.verify(Some(&case.membership()), |_| {}).unwrap();
     let journal = journal_of(&case.pairing);
     store::private_dir(&journal).unwrap();
-    pin_at_pairing_locked(&case.pairing, &m, HOST, 2, &[3; 32], &case.enc).unwrap();
-    let e = host_channel_seed(&case.pairing, &m, HOST).unwrap_err();
+    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &[3; 32], &case.enc).unwrap();
+    let e = host_channel_seed(&case.pairing, m.host(HOST), HOST).unwrap_err();
     assert!(e.contains("isn't the key the device list names"), "{e}");
     std::fs::remove_file(&case.pairing.host_channel_key).unwrap();
-    let e = host_channel_seed(&case.pairing, &m, HOST).unwrap_err();
+    let e = host_channel_seed(&case.pairing, m.host(HOST), HOST).unwrap_err();
     assert!(e.contains("is missing"), "{e}");
 }
 
@@ -440,7 +451,10 @@ fn an_interrupted_pin_fails_closed() {
             step: store::Step::TempWrite,
         }))
     });
-    assert!(pin_at_pairing_locked(&case.pairing, &m, HOST, 2, &case.host_seed, &case.enc).is_err());
+    assert!(
+        pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc)
+            .is_err()
+    );
     let opened = MembershipHost::open(
         &case.pairing,
         &journal,
@@ -519,4 +533,330 @@ fn the_frozen_genesis_mirror_survives_the_loss_of_pairings_copy() {
     }
     let e = case.verify(Some(&case.membership()), |_| {}).unwrap_err();
     assert!(e.contains("frozen on this host"), "{e}");
+}
+
+// ── During the account's recovery (#234 item 2, option B; owner decision
+// 2026-12-20) ──
+
+/// The Recovery Kit manager: the ceremony's Astation, restored from the kit
+/// after every manager was lost.
+const KIT: &str = "dev-kit";
+
+/// A recovering account: the genesis Mac lost, the kit manager's
+/// `recovery_add` (its key the ceremony's identity) pending on this host
+/// from its first sight, and the kit manager's `add_host` of this host and
+/// the ceremony's key entry behind it (signed once its own 24 h passed:
+/// `TestLog`'s view).
+fn recovering(before_add_host: impl FnOnce(&mut TestLog)) -> Case {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = ProfilePaths::in_dir(dir.path()).pairing;
+    let mac_secret = secret("astation");
+    let host_seed = secret("host seed");
+    let mut log = TestLog::genesis("acct-p", &secret("lost mac"));
+    log.add_native("dev-phone", &["control", "view"]);
+    log.recovery_add_keyed(KIT, &mac_secret);
+    before_add_host(&mut log);
+    log.add_host_pub_by(KIT, HOST, 2, &host_pub(&host_seed));
+    let enc = ceremony_key(&pairing, &log, &host_seed);
+    let (enc_pub, enc_sig) = (*enc.enc_pub(), *enc.enc_sig());
+    log.host_enc_key_entry_by(KIT, HOST, 2, &enc_pub, &enc_sig);
+    Case {
+        dir,
+        pairing,
+        log,
+        mac_secret,
+        host_seed,
+        enc,
+    }
+}
+
+fn hours_later(now: &HostNow, hours: u64) -> HostNow {
+    HostNow {
+        wall_ms: now.wall_ms + hours * 3_600_000,
+        mono_ms: now.mono_ms + hours * 3_600_000,
+        boot_id: now.boot_id.clone(),
+    }
+}
+
+fn strict_of(wire: &[Value]) -> Vec<StrictValue> {
+    wire.iter()
+        .map(|v| StrictValue::parse(v.to_string().as_bytes(), usize::MAX).unwrap())
+        .collect()
+}
+
+/// Pins `case`'s held list and opens it at `now`.
+fn pin_held(case: &Case, now: &HostNow) -> MembershipHost {
+    let log = case.verify_log(Some(&case.membership()), |_| {}).unwrap();
+    store::private_dir(&journal_of(&case.pairing)).unwrap();
+    pin_at_pairing_locked(
+        &case.pairing,
+        &log.list,
+        log.held.as_ref(),
+        HOST,
+        2,
+        &case.host_seed,
+        &case.enc,
+    )
+    .unwrap();
+    MembershipHost::open(
+        &case.pairing,
+        &journal_of(&case.pairing),
+        1,
+        now,
+        &mut super::tests::RecFences::default(),
+    )
+    .unwrap()
+    .expect("a device list")
+    .0
+}
+
+/// The list ends at this host's `add_host` and key entry, both behind the
+/// kit manager's pending `recovery_add`: every entry verified, the list
+/// pinned up to the recovery with the rest held, and the recovery's 24 h
+/// counted from the pin on this host's clock. Until they pass the host is
+/// paired, waiting: no r9 client admitted, its key the held `add_host`'s;
+/// a restart keeps the wait's start; at 24 h the held entries apply and
+/// the host is a host like any other.
+#[test]
+fn a_list_held_behind_the_accounts_recovery_is_pinned_and_waits_its_own_24_h() {
+    let case = recovering(|_| {});
+    let now = case.log.now.clone();
+    let log = case.verify_log(Some(&case.membership()), |_| {}).unwrap();
+    assert_eq!(log.list.head().seq, 3, "pinned up to the recovery_add");
+    let held = log.held.as_ref().expect("held");
+    assert_eq!(
+        held.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [4, 5]
+    );
+    assert_eq!(log.waits_until(&now), Some(now.wall_ms + RECOVERY_WAIT_MS));
+    let host = pin_held(&case, &now);
+    let wait = host.recovery_wait(&now).expect("waiting");
+    assert_eq!(
+        wait,
+        RecoveryWait::Waiting {
+            effective_at: now.wall_ms + RECOVERY_WAIT_MS
+        }
+    );
+    assert_eq!(
+        wait.list_text(now.wall_ms),
+        "paired, waiting for the recovery (usable in about 24 h)"
+    );
+    assert_eq!(host.head().seq, 3);
+    assert_eq!(host.applied().head.seq, 3);
+    // Its key is the held add_host's; the committed list doesn't hold it.
+    assert!(host.membership().host(HOST).is_none());
+    let seed = host_channel_seed(&case.pairing, host.own_host(), HOST).unwrap();
+    assert_eq!(*seed, case.host_seed);
+    // No r9 client: the phone, a member in effect, is refused for the wait.
+    assert_eq!(
+        host.decide_hello("dev-phone", None, None, false, &now),
+        Hello::RecoveryWait(wait)
+    );
+    // 23 h later, a restart: the wait goes on from the pin.
+    let mut host = host;
+    let later = hours_later(&now, 23);
+    host.advance(&later, &mut super::tests::RecFences::default());
+    assert!(host.close(&later));
+    drop(host);
+    let mut host = MembershipHost::open(
+        &case.pairing,
+        &journal_of(&case.pairing),
+        2,
+        &later,
+        &mut super::tests::RecFences::default(),
+    )
+    .unwrap()
+    .unwrap()
+    .0;
+    assert_eq!(
+        host.recovery_wait(&later),
+        Some(RecoveryWait::Waiting {
+            effective_at: now.wall_ms + RECOVERY_WAIT_MS
+        })
+    );
+    let mut fences = super::tests::RecFences::default();
+    assert!(
+        host.apply_held(&later, &mut fences).is_none(),
+        "still waiting"
+    );
+    // 24 h after the pin: in effect; the held entries apply.
+    let day = hours_later(&now, 24);
+    host.advance(&day, &mut fences);
+    assert_eq!(host.recovery_wait(&day), Some(RecoveryWait::TakingEffect));
+    let result = host.apply_held(&day, &mut fences).expect("applied");
+    assert_eq!(result.carried, Carried::Committed);
+    assert_eq!(host.head().seq, 5);
+    assert_eq!(host.recovery_wait(&day), None);
+    assert!(host.held_tail().is_none());
+    assert_eq!(
+        host.own_host().map(|h| h.host_key.as_bytes().to_vec()),
+        Some(host_pub(&case.host_seed).to_vec())
+    );
+    assert!(host.membership().current_manager_key(KIT).is_some());
+    assert!(matches!(
+        host.decide_hello("dev-phone", None, None, false, &day),
+        Hello::Admit(Admission::Member { .. })
+    ));
+    // Written without the held entries: a restart reads a plain list.
+    drop(host);
+    let host = MembershipHost::open(
+        &case.pairing,
+        &journal_of(&case.pairing),
+        3,
+        &day,
+        &mut super::tests::RecFences::default(),
+    )
+    .unwrap()
+    .unwrap()
+    .0;
+    assert_eq!(host.head().seq, 5);
+    assert!(host.held_tail().is_none());
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(&case.pairing.membership).unwrap()).unwrap();
+    assert!(state.get("held").is_none(), "{state}");
+}
+
+/// A manager in effect here (the genesis Mac, found again) approves the
+/// recovery after the held entries: a carriage holding them and the
+/// approval ends the wait at once (the approval itself a valid entry with
+/// no effect then).
+#[test]
+fn a_managers_approval_behind_the_held_entries_ends_the_wait() {
+    let mut case = recovering(|_| {});
+    let now = case.log.now.clone();
+    let mut host = pin_held(&case, &now);
+    let target = case.log.entries[2].hash();
+    case.log
+        .append(super::r9log::MAC, Action::RecoveryApprove { target });
+    let carried = strict_of(&case.log.wire()[3..]);
+    let mut fences = super::tests::RecFences::default();
+    let result = host.apply_carriage(&carried, &hours_later(&now, 1), &mut fences);
+    assert_eq!(result.carried, Carried::Committed);
+    assert_eq!(host.head().seq, 6);
+    let record = host.membership().record(&target).unwrap();
+    assert_eq!(record.state(), RecoveryState::Active);
+    assert_eq!(
+        record.decision.as_ref().map(|d| (d.reason, d.at_seq)),
+        Some((atem_client::membership::RecoveryReason::Approved, 3))
+    );
+    assert_eq!(host.recovery_wait(&now), None);
+    assert!(host.membership().host(HOST).is_some());
+}
+
+/// A manager vetoes the recovery after the held entries: the recovery is
+/// cancelled here, its subject's entries (this host's `add_host` among
+/// them) never apply, and the host is left unusable: nothing admitted, no
+/// key, pair again once the account is secure.
+#[test]
+fn a_managers_veto_behind_the_held_entries_leaves_the_host_unusable() {
+    let mut case = recovering(|_| {});
+    let now = case.log.now.clone();
+    let mut host = pin_held(&case, &now);
+    let target = case.log.entries[2].hash();
+    case.log
+        .append(super::r9log::MAC, Action::RecoveryVeto { target });
+    let carried = strict_of(&case.log.wire()[3..]);
+    let mut fences = super::tests::RecFences::default();
+    let result = host.apply_carriage(&carried, &now, &mut fences);
+    assert_eq!(result.carried, Carried::Committed);
+    assert_eq!(host.head().seq, 3);
+    assert_eq!(
+        host.membership().record(&target).unwrap().state(),
+        RecoveryState::Cancelled
+    );
+    let wait = host.recovery_wait(&now).unwrap();
+    assert_eq!(wait, RecoveryWait::Vetoed);
+    assert!(
+        wait.list_text(now.wall_ms)
+            .contains("pair it again once the account is secure")
+    );
+    assert!(host.own_host().is_none());
+    assert!(host_channel_seed(&case.pairing, host.own_host(), HOST).is_err());
+    assert_eq!(
+        host.decide_hello("dev-mac", None, None, false, &now),
+        Hello::RecoveryWait(RecoveryWait::Vetoed)
+    );
+    // Even 24 h on, nothing applies.
+    let day = hours_later(&now, 25);
+    host.advance(&day, &mut fences);
+    assert!(host.apply_held(&day, &mut fences).is_none());
+    assert_eq!(host.recovery_wait(&day), Some(RecoveryWait::Vetoed));
+}
+
+/// A manager's decision of the recovery held in the pairing's own list
+/// (between the kit manager's entries and this host's `add_host`): an
+/// approval pins the list in effect, nothing held; a veto refuses the
+/// pairing.
+#[test]
+fn a_decision_inside_the_pairings_list_pins_it_in_effect_or_refuses_it() {
+    for veto in [false, true] {
+        let case = recovering(|log| {
+            log.add_native_by(KIT, "dev-tablet", &["view"]);
+            let target = log.entries[2].hash();
+            let action = if veto {
+                Action::RecoveryVeto { target }
+            } else {
+                Action::RecoveryApprove { target }
+            };
+            log.append(super::r9log::MAC, action);
+        });
+        let verified = case.verify_log(Some(&case.membership()), |_| {});
+        if veto {
+            let e = verified.unwrap_err();
+            assert!(e.contains("recovery was vetoed"), "{e}");
+            continue;
+        }
+        let log = verified.unwrap();
+        assert!(log.held.is_none());
+        assert_eq!(log.list.head().seq, 7);
+        assert!(log.list.host(HOST).is_some());
+    }
+}
+
+/// A deferral of any other kind is still refused at pairing: an entry
+/// waiting for a `kit: "lost"` replacement of the recovery key.
+#[test]
+fn a_deferral_on_a_kit_replacement_is_still_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = ProfilePaths::in_dir(dir.path()).pairing;
+    let mac_secret = secret("astation");
+    let host_seed = secret("host seed");
+    let mut log = TestLog::genesis("acct-p", &mac_secret);
+    let kit2 = atem_client::KeyId::new("kit 2");
+    log.keys.insert_ed25519(kit2.clone(), &secret("kit 2"));
+    let kit2_pub = atem_client::KeyProvider::public_key(&log.keys, &kit2).unwrap();
+    log.append(
+        super::r9log::MAC,
+        Action::SetRecoveryKey {
+            recovery_key: kit2_pub,
+            kit: atem_client::membership::KitMode::Lost,
+        },
+    );
+    let member = {
+        let mut other = TestLog::genesis("acct-p", &secret("other"));
+        other.add_native("dev-x", &["control", "manage", "view"]);
+        match &other.entries[1].action {
+            Action::Add { member } => member.clone(),
+            _ => unreachable!(),
+        }
+    };
+    log.append_with_key("recovery", &kit2, Action::RecoveryAdd { member });
+    log.add_host_pub_by(super::r9log::MAC, HOST, 2, &host_pub(&host_seed));
+    let enc = ceremony_key(&pairing, &log, &host_seed);
+    let case = Case {
+        dir,
+        pairing,
+        log,
+        mac_secret,
+        host_seed,
+        enc,
+    };
+    let e = case
+        .verify_log(Some(&case.membership()), |_| {})
+        .unwrap_err();
+    assert_eq!(
+        e,
+        "device list entry 2 waits for a pending kit replacement; pair again later"
+    );
+    assert!(!case.pairing.membership.exists());
 }

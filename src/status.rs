@@ -543,7 +543,7 @@ fn gather_report(
     let custody = custody.or_else(|| {
         let bound = paired.as_ref().is_some_and(|p| bound(src, &p.astation_id));
         bound
-            .then(|| passive_custody_line(&src.paths.cred, agent_custody))
+            .then(|| passive_custody_line(&src.paths.cred, &src.paths.pairing, agent_custody))
             .flatten()
     });
     // What the running runtime runs, never this process's own environment.
@@ -755,6 +755,7 @@ pub fn gather(src: &Sources) -> StatusReport {
 /// verified or has no list pinned, or a state that doesn't read.
 fn passive_custody_line(
     cred: &CredPaths,
+    pairing: &crate::paths::PairingPaths,
     agent_custody: Option<crate::memory::custody::Status>,
 ) -> Option<Line> {
     use crate::runtime::custody::driver;
@@ -768,6 +769,16 @@ fn passive_custody_line(
     // Custody runs on a host with a pinned list.
     if matches!(status.list.state.as_str(), "not_verified" | "not_pinned") {
         return None;
+    }
+    // Paired during the account's recovery (#234 item 2): this host's own
+    // `add_host` is held behind it; nothing begins until it applies. Said
+    // only of an open list, as "removed" is.
+    if status.list.state == "open"
+        && status.list.host_removed
+        && let Some(wait) = crate::session_protocol::membership::passive_recovery_wait(pairing)
+    {
+        let now = crate::session_protocol::membership::host_now().wall_ms;
+        return Some(Line::new(wait.custody_text(now)));
     }
     // A list read that no longer holds this host (a `remove_host` of it,
     // `membership::host_removed_at`): custody stopped. Said only of an
@@ -815,6 +826,13 @@ pub(crate) fn local_datetime(at: u64) -> String {
         tm.tm_min
     )
 }
+
+/// What `atem status`'s `Relay:` line adds on a host paired during the
+/// account's recovery (#234 item 2): its link may be Astation's, never an
+/// r9 route yet.
+const RECOVERY_WAIT_RELAY: &str = "no r9 route yet: waiting for the account's recovery";
+/// The same once the held entries never apply.
+const RECOVERY_UNUSABLE_RELAY: &str = "no r9 route: this host must be paired again";
 
 /// Whether a device list is pinned, as `HostBridge::list_pinned` says (a list
 /// that is there and opened: `open`, `held`, `frozen` or `paused`; `failed`
@@ -876,12 +894,20 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         .device_list
         .as_ref()
         .is_some_and(|list| list.state == "removed");
+    // Paired during the account's recovery (#234 item 2): the device list
+    // says what authorizes nothing yet (or ever).
+    let recovery = status
+        .device_list
+        .as_ref()
+        .and_then(|list| list.authorization.clone());
     let authorization = if let Some(error) = &status.host_error {
         format!("unavailable ({error})")
     } else if status.journal_halted {
         "paused (journal halted; run atem runtime restart)".into()
     } else if removed {
         crate::session_protocol::membership::HOST_REMOVED_AUTHORIZATION.into()
+    } else if let Some(text) = &recovery {
+        text.clone()
     } else if status.reauthenticating {
         "not authorized (Astation is authenticating the link again)".into()
     } else if !status.astation && status.routed {
@@ -905,7 +931,17 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
     let suspended = status.suspended.as_deref();
     let routed_removed =
         removed.then_some(crate::session_protocol::membership::HOST_REMOVED_ROUTED);
-    let removed = removed.then_some(crate::session_protocol::membership::HOST_REMOVED_RELAY);
+    // Paired during the account's recovery (#234 item 2): never an r9 route
+    // yet (or ever, once its held entries can't apply).
+    let removed = removed
+        .then_some(crate::session_protocol::membership::HOST_REMOVED_RELAY)
+        .or_else(
+            || match status.device_list.as_ref().map(|list| list.state.as_str()) {
+                Some("waiting") => Some(RECOVERY_WAIT_RELAY),
+                Some("unusable") => Some(RECOVERY_UNUSABLE_RELAY),
+                _ => None,
+            },
+        );
     let note = |parts: &[Option<&str>]| {
         let parts: Vec<&str> = parts.iter().flatten().copied().collect();
         if parts.is_empty() {

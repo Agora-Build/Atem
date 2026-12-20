@@ -925,7 +925,7 @@ impl HostBridge {
             });
         let (host_key, host_key_error) = match (&membership, &pairing) {
             (Some(m), Some(pairing)) => {
-                match membership::host_channel_seed(pairing, m.membership(), &m.pin_of().host_id) {
+                match membership::host_channel_seed(pairing, m.own_host(), &m.pin_of().host_id) {
                     Ok(seed) => (Some(std::sync::Arc::new(HostKey::new(&seed))), None),
                     Err(error) => {
                         eprintln!(
@@ -1267,13 +1267,21 @@ impl HostBridge {
             return;
         };
         let mut fences = HostFences::new(&mut self.host);
-        let changes = membership.advance(&host_now(), &mut fences);
+        let now = host_now();
+        let changes = membership.advance(&now, &mut fences);
+        // Paired during the account's recovery (#234 item 2): once it took
+        // effect here, the entries held behind it apply (this host's own
+        // `add_host` among them), as any carriage.
+        let held = membership.apply_held(&now, &mut fences);
         let effects = fences.effects;
         if !effects.is_empty() {
             self.exec(effects, cx);
             self.sync_all(cx);
         }
-        if !changes.is_empty() {
+        if let Some(result) = held {
+            let carried = self.r9_call(|r9, parts| r9.carried(&result, None, parts));
+            self.r9_exec(carried, cx);
+        } else if !changes.is_empty() {
             self.r9_call(|r9, parts| r9.announce(parts));
         }
     }
@@ -1363,6 +1371,13 @@ impl HostBridge {
         }
         if m.held().is_some() {
             return RouteState::Off("device list held");
+        }
+        // Paired during the account's recovery (#234 item 2), a reading of
+        // an open committed head as "removed" is: its own `add_host` is held
+        // behind it, not in its committed list yet (or never applies), so
+        // no proof until it is.
+        if let Some(wait) = m.recovery_wait(&host_now()) {
+            return RouteState::Off(wait.route());
         }
         // Removed from its own list (a `remove_host` of it committed; its
         // key no longer the list's after a restart, so before the key's
@@ -2067,7 +2082,7 @@ impl HostBridge {
             if self.host_key.is_none()
                 && let Some(m) = &self.membership
             {
-                match membership::host_channel_seed(&pairing, m.membership(), &m.pin_of().host_id) {
+                match membership::host_channel_seed(&pairing, m.own_host(), &m.pin_of().host_id) {
                     Ok(seed) => {
                         self.host_key = Some(std::sync::Arc::new(HostKey::new(&seed)));
                         self.host_pub = membership::peek_host_pub(&pairing);
@@ -2124,11 +2139,8 @@ impl HostBridge {
             let effects = fences.effects;
             match opened {
                 Ok(Some((m, _))) => {
-                    match membership::host_channel_seed(
-                        &pairing,
-                        m.membership(),
-                        &m.pin_of().host_id,
-                    ) {
+                    match membership::host_channel_seed(&pairing, m.own_host(), &m.pin_of().host_id)
+                    {
                         Ok(seed) => {
                             self.host_key = Some(std::sync::Arc::new(HostKey::new(&seed)));
                             self.host_pub = membership::peek_host_pub(&pairing);
@@ -5531,14 +5543,18 @@ pub(crate) fn device_list_status_of(
 ) -> Option<crate::runtime::protocol::DeviceListStatus> {
     use crate::runtime::protocol::{DeviceListStatus, PendingRecoveryStatus};
     const REPAIR: &str = "re-pair this host from a device you trust: atem unpair, then atem pair";
+    // Paired during the account's recovery (#234 item 2): its own
+    // `add_host` held behind it (or never applying), said where "removed"
+    // would be.
+    let wait = m.and_then(|m| m.recovery_wait(now));
     // Removed from its own list (a `remove_host` of it committed): said so
     // whatever followed from it (its key no longer the list's after a
     // restart: the key's error), once the list's own state (frozen, paused,
     // held) is said first.
-    let removed = m.and_then(|m| {
+    let removed = m.filter(|_| wait.is_none()).and_then(|m| {
         crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
     });
-    if let Some(error) = error.filter(|_| removed.is_none()) {
+    if let Some(error) = error.filter(|_| removed.is_none() && wait.is_none()) {
         return Some(DeviceListStatus {
             state: "failed".into(),
             text: format!("failed ({error}); remote access is off"),
@@ -5587,6 +5603,12 @@ pub(crate) fn device_list_status_of(
             _ => "held (a device-list write fault was recorded); remote access waits until a managing device (Astation on your Mac or phone) connects to reconcile".to_string(),
         };
         ("held", text, Some("Remote held"))
+    } else if let Some(wait) = wait {
+        let label = match wait.state() {
+            "waiting" => "Remote waiting",
+            _ => "Remote off",
+        };
+        (wait.state(), wait.list_text(now.wall_ms), Some(label))
     } else if let Some(removed) = removed {
         (
             "removed",
@@ -5617,6 +5639,9 @@ pub(crate) fn device_list_status_of(
         pending_recovery: pending,
         clients,
         verifier_version: Some(atem_client::membership::VERIFIER_VERSION),
+        authorization: wait
+            .filter(|wait| state == wait.state())
+            .map(|wait| wait.authorization_text(now.wall_ms)),
         ..Default::default()
     })
 }

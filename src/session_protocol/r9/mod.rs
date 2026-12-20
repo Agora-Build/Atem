@@ -1875,6 +1875,11 @@ impl R9Host {
                 };
                 match decided {
                     MHello::Frozen => Err(error(code::ACCOUNT_FROZEN, re.as_deref(), None)),
+                    // A pairing's held tail (#234 item 2): this host's own
+                    // `add_host` waits behind the account's recovery.
+                    MHello::RecoveryWait(wait) => {
+                        Err(error(code::BUSY, re.as_deref(), Some(wait.detail())))
+                    }
                     MHello::NotRecorded => {
                         Err(error(code::BUSY, re.as_deref(), Some(DETAIL_NOT_RECORDED)))
                     }
@@ -1908,6 +1913,8 @@ impl R9Host {
                         re.as_deref(),
                         Some(DETAIL_NOT_RECONCILED),
                     ))
+                } else if let Some(wait) = m.recovery_wait(&now) {
+                    Err(error(code::BUSY, re.as_deref(), Some(wait.detail())))
                 } else if membership.more
                     && hello
                         .grant
@@ -4232,7 +4239,10 @@ fn push_suppressed<J: Journal>(parts: &Parts<'_, J>) -> Option<&'static str> {
         DeviceList::Open { m, .. } if m.is_frozen() => Some("device list frozen"),
         DeviceList::Open { m, .. } if m.faulted().is_some() => Some("device list faulted"),
         DeviceList::Open { m, .. } if m.held().is_some() => Some("device list held"),
-        DeviceList::Open { .. } => None,
+        // Paired during the account's recovery (#234 item 2): its own
+        // `add_host` isn't in its committed list yet, so no device would
+        // take a hint it signs.
+        DeviceList::Open { m, .. } => m.recovery_wait(&parts.now.host).map(|w| w.route()),
         DeviceList::Failed(_) => Some("device list failed"),
         DeviceList::None => Some(push::NO_LIST),
     }

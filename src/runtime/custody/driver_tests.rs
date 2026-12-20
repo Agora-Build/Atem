@@ -42,6 +42,7 @@ fn facts(mono: u64, head: u64, custodians: &[&str]) -> Facts {
             host_removed: false,
             custodians: custodians.iter().map(|d| d.to_string()).collect(),
             unreconciled: None,
+            waiting: None,
         }),
         link: LinkFacts {
             ready: true,

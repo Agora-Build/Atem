@@ -7,13 +7,52 @@
 //! pairing checks, then pins it (the list, both keys and the applied head)
 //! before it reports success. A verification that fails after the pin
 //! takes the pin back.
+//!
+//! **During the account's recovery** (#234 item 2, option B; owner
+//! decision 2026-12-20): after a Recovery Kit restore where every manager
+//! was lost, the kit-restored manager's `recovery_add` is pending on this
+//! host from its first sight here, so the entries it signed, this host's
+//! own `add_host` (and `host_enc_key`) among them, are deferred. The pairing
+//! accepts such a list: every entry still verified by signature and
+//! structure (`Membership::check_held`: as it will apply once the recovery
+//! takes effect), only that deferral allowed. It pins the list up to the
+//! recovery and holds the rest (`PairingLog::held`); the recovery's 24 h
+//! start now, on this host's clock. Until the recovery takes effect here
+//! (the wait passes, or another manager's approval reaches the host) the
+//! host is paired, waiting (`RecoveryWait`); then the held entries apply as
+//! any carriage. A deferral of any other kind (a kit replacement, a second
+//! recovery) is still refused, and so is a list holding a manager's veto of
+//! the recovery; one holding a manager's approval of it is pinned in
+//! effect.
 use super::{DELETE_ONLY, HostPin, LEFTOVERS, MembershipHost, frozen_genesis, journal_of, store};
 use crate::paths::PairingPaths;
 use atem_client::canonical::StrictValue;
 use atem_client::encoding::Hash32;
 use atem_client::keys::{Alg, PublicKey};
-use atem_client::membership::{Entry, HostNow, MAX_ENTRIES, Membership};
+use atem_client::membership::{
+    Entry, HeldRefusal, HeldTail, HostNow, MAX_ENTRIES, Membership, RecoveryState,
+};
 use serde_json::Value;
+
+/// A pairing's verified device list: the list to pin and, during the
+/// account's recovery, the entries held behind it (module docs).
+#[derive(Debug)]
+pub struct PairingLog {
+    /// The list pinned now.
+    pub list: Membership,
+    /// The entries held behind the account's pending recovery, this host's
+    /// own `add_host` among them.
+    pub held: Option<HeldTail>,
+}
+
+impl PairingLog {
+    /// When the recovery the held entries wait for takes effect on this
+    /// host's clock (wall ms, an estimate: R9.5), if they wait.
+    pub fn waits_until(&self, now: &HostNow) -> Option<u64> {
+        let held = self.held.as_ref()?;
+        Some(self.list.record(&held.on)?.clock.effective_at(now))
+    }
+}
 
 /// What the ceremony learned about this host and the account.
 pub struct PairingInputs<'a> {
@@ -36,17 +75,19 @@ pub struct PairingInputs<'a> {
 
 /// Verifies `deviceVerified.membership` (`{"entries": [...]}`) for a
 /// pairing: the chain from the pinned genesis, no entry waiting on a
-/// pending one, a genesis this host never froze on, and the newest
-/// `add_host` of this host naming its key and trust generation, signed by
-/// the verified Astation (`Membership::check_pairing`), and the entries
-/// ending there or at the revealed encryption key's `host_enc_key` right
-/// after it (host-work-v1 §11.5).
+/// pending one but the held tail behind the account's recovery (module
+/// docs), a genesis this host never froze on, and the newest `add_host` of
+/// this host naming its key and trust generation, signed by the verified
+/// Astation (`Membership::check_pairing`), and the entries ending there or
+/// at the revealed encryption key's `host_enc_key` right after it
+/// (host-work-v1 §11.5); with a held tail, on the list as it will stand
+/// once the recovery takes effect.
 pub fn verify_pairing_log(
     membership: Option<&Value>,
     inputs: &PairingInputs<'_>,
     pairing: &PairingPaths,
     now: &HostNow,
-) -> Result<Membership, String> {
+) -> Result<PairingLog, String> {
     let entries = membership
         .and_then(|m| m.get("entries"))
         .and_then(Value::as_array)
@@ -68,12 +109,53 @@ pub fn verify_pairing_log(
     let genesis = Hash32(inputs.genesis_hash);
     let verified = Membership::verify_chain(inputs.account_id, &genesis, &entries, now)
         .map_err(|e| format!("the device list doesn't verify ({e})"))?;
-    if let Some((index, _)) = verified.deferred {
-        return Err(format!(
-            "device list entry {index} waits for a pending recovery; pair again later"
-        ));
-    }
-    let m = verified.membership;
+    // The pairing checks read the list as it will stand (`effective`); the
+    // pin is `log`.
+    let (log, effective) = match verified.deferred {
+        None => (
+            PairingLog {
+                list: verified.membership.clone(),
+                held: None,
+            },
+            verified.membership,
+        ),
+        Some((index, on)) => {
+            let tail = HeldTail {
+                on,
+                entries: entries[index..].to_vec(),
+            };
+            let check = verified
+                .membership
+                .check_held(&tail, now)
+                .map_err(|refusal| held_refused(index, &refusal))?;
+            match check.decision {
+                // A manager vetoed the recovery: its subject's entries,
+                // this host's add_host among them, never apply here.
+                Some((_, RecoveryState::Cancelled)) => {
+                    return Err(
+                        "the account's recovery was vetoed in this device list; pair again once the account is secure"
+                            .into(),
+                    );
+                }
+                // A manager approved it: in effect at once, nothing held.
+                Some(_) => (
+                    PairingLog {
+                        list: check.in_effect.clone(),
+                        held: None,
+                    },
+                    check.in_effect,
+                ),
+                None => (
+                    PairingLog {
+                        list: verified.membership,
+                        held: Some(tail),
+                    },
+                    check.in_effect,
+                ),
+            }
+        }
+    };
+    let m = effective;
     let host_key = PublicKey::new(Alg::Ed25519, &inputs.host_pub)
         .map_err(|e| format!("this host's channel key: {e}"))?;
     let astation = PublicKey::new(Alg::P256, inputs.astation_sign_pub)
@@ -92,7 +174,27 @@ pub fn verify_pairing_log(
         other => format!("the device list can't be pinned ({})", other.as_str()),
     })?;
     ends_at_this_ceremony(&m, inputs)?;
-    Ok(m)
+    Ok(log)
+}
+
+/// Why a deferred tail starting at entry `index` can't be held (module
+/// docs): only a recovery's deferral is, every entry valid once it is in
+/// effect.
+fn held_refused(index: usize, refusal: &HeldRefusal) -> String {
+    match refusal {
+        HeldRefusal::NotARecovery => format!(
+            "device list entry {index} waits for a pending kit replacement; pair again later"
+        ),
+        HeldRefusal::DeferredAgain { index: at, .. } => format!(
+            "device list entry {} waits for another pending recovery; pair again later",
+            index + at
+        ),
+        HeldRefusal::Invalid { index: at, reason } => format!(
+            "the device list doesn't verify (entry {}: {reason})",
+            index + at
+        ),
+        other => format!("device list entry {index} waits for a pending recovery ({other})"),
+    }
 }
 
 /// host-work-v1 §11.5: the entries end at this host's `add_host` (seq `A`;
@@ -148,9 +250,12 @@ fn ends_at_this_ceremony(m: &Membership, inputs: &PairingInputs<'_>) -> Result<(
 /// §11.5; `r9::host_enc::keep_at_pin`, written before the list: a key that
 /// can't be kept fails the pin), under `trust_gen.lock` held by the caller
 /// (the ceremony's apply). In every build: the reveal carried the key.
+/// With `held` (module docs) the entries held behind the account's
+/// recovery are kept with the list.
 pub fn pin_at_pairing_locked(
     pairing: &PairingPaths,
     m: &Membership,
+    held: Option<&HeldTail>,
     host_id: &str,
     host_trust_gen: u64,
     host_seed: &[u8; 32],
@@ -172,12 +277,19 @@ pub fn pin_at_pairing_locked(
         &journal_of(pairing),
         &pin,
         m,
+        held,
         host_seed,
         Some(enc_key),
     )?;
     let listed = m
         .host_enc_key(host_id)
         .is_some_and(|keys| keys.current.key.as_bytes() == enc_key.enc_pub().as_slice());
+    let held_entry = held.is_some_and(|held| {
+        held.entries.iter().any(|e| {
+            matches!(&e.action, atem_client::membership::entry::Action::HostEncKey { host_id: id, enc_key: key, .. }
+                if id == host_id && key.as_bytes() == enc_key.enc_pub().as_slice())
+        })
+    });
     for line in lines {
         eprintln!("atem: host encryption key: {line}");
     }
@@ -185,6 +297,8 @@ pub fn pin_at_pairing_locked(
         "atem: host encryption key: {}",
         if listed {
             "the device list names it (signed in the verification)"
+        } else if held_entry {
+            "the device list names it behind the account's recovery (it applies once the recovery takes effect)"
         } else {
             "the device list has no entry for it yet"
         }

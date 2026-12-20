@@ -440,6 +440,9 @@ pub(crate) struct HostPinning<'a> {
 /// after it) and pinned with the host channel key and the ceremony's
 /// encryption key; then `complete_verification`; if that fails, the pin is
 /// taken back. `agent` must not be a `BoundAgent` (the lock is already held).
+/// With the outcome, when the pinned list holds this host's own `add_host`
+/// behind the account's pending recovery (#234 item 2), when that recovery
+/// takes effect on this host's clock (wall ms, an estimate).
 pub(crate) fn apply_device_verified(
     capture: &crate::pairing::Captured,
     paths: &crate::paths::CredPaths,
@@ -448,7 +451,10 @@ pub(crate) fn apply_device_verified(
     keys: crate::memory::device_keys::DeviceKeys,
     reply: &DeviceVerifiedReply,
     host: &HostPinning<'_>,
-) -> Result<crate::memory::verification::VerificationOutcome> {
+) -> Result<(
+    crate::memory::verification::VerificationOutcome,
+    Option<u64>,
+)> {
     use crate::session_protocol::membership::{host_now, pairing as pin};
     let binding = capture.bound_to(astation_id)?;
     let host_trust_gen = binding.host_trust_gen;
@@ -482,15 +488,18 @@ pub(crate) fn apply_device_verified(
             enc_pub: *host.enc_key.enc_pub(),
             enc_sig: *host.enc_key.enc_sig(),
         };
-        let log = pin::verify_pairing_log(reply.membership.as_ref(), &inputs, pairing, &host_now())
+        let now = host_now();
+        let log = pin::verify_pairing_log(reply.membership.as_ref(), &inputs, pairing, &now)
             .map_err(|e| anyhow!("{e}"))?;
+        let waits_until = log.waits_until(&now);
         // The fresh keys (unlock custody, plan row 12, the review's I1):
         // the old keys' pins and the agent's hold on them go durably before
         // the new generation's list is pinned, so no crash can pair the two.
         crate::memory::verification::forget_old_keys_before_pin(paths, agent)?;
         pin::pin_at_pairing_locked(
             pairing,
-            &log,
+            &log.list,
+            log.held.as_ref(),
             host.host_id,
             host_trust_gen,
             host.host_seed,
@@ -508,6 +517,7 @@ pub(crate) fn apply_device_verified(
             &reply.grants,
         )
         .inspect_err(|_| pin::unpin_locked(pairing))
+        .map(|outcome| (outcome, waits_until))
     })
 }
 

@@ -81,8 +81,16 @@ pub(super) fn pin_list_by(
         },
     )
     .expect("the ceremony's key");
-    pin_at_pairing_locked(&profile.pairing, &log.log, host_id, trust_gen, &seed, &key)
-        .expect("the list pins");
+    pin_at_pairing_locked(
+        &profile.pairing,
+        &log.log,
+        None,
+        host_id,
+        trust_gen,
+        &seed,
+        &key,
+    )
+    .expect("the list pins");
     log
 }
 
