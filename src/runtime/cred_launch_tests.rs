@@ -113,12 +113,14 @@ fn credential(value: &str, upstream: &str) -> WireCredential {
     }
 }
 
-/// The agent: records its environment, then for each `req-<n>` file sends
+/// The agent: records its environment (written whole, then renamed: the
+/// test waits for the file, and a redirect alone creates it before `env`
+/// writes a byte), then for each `req-<n>` file sends
 /// one request through the key proxy (`ANTHROPIC_BASE_URL`, its
 /// `ANTHROPIC_AUTH_TOKEN` as a bearer token, `NO_PROXY` honoured) and
 /// writes `resp-<n>` with its status and body.
 const AGENT: &str = r#"#!/bin/sh
-env > "$AGENT_DIR/env.txt"
+env > "$AGENT_DIR/env.tmp" && mv "$AGENT_DIR/env.tmp" "$AGENT_DIR/env.txt"
 exec python3 -I -c '
 import os, sys, time, urllib.request, urllib.error
 d = os.environ["AGENT_DIR"]
