@@ -474,6 +474,51 @@ async fn settle_encryption<U: OpUi>(view: &mut AstationClient, ui: &U) {
     }
 }
 
+/// After a verification's `keyRequest`: applies, in order, the encryption
+/// messages the ceremony held and those that come within `wait` (against
+/// the pins it set, showing what they did), until the newest signed state
+/// no longer needs `K`: a grant that installed it, or a state that needs
+/// none. A `keyGrant` with no grant, or one the device can't use, installs
+/// nothing and the wait goes on. Whether `K` is no longer needed by the
+/// end (false: the wait ended, or the link went).
+async fn await_key<U: OpUi>(
+    client: &mut AstationClient,
+    ui: &U,
+    paths: &CredPaths,
+    agent: &Arc<dyn CredAgentApi>,
+    astation_id: &str,
+    wait: Duration,
+) -> bool {
+    let needed = || {
+        let (paths, agent, astation_id) = (paths.clone(), agent.clone(), astation_id.to_string());
+        async move {
+            blocking(move || {
+                crate::memory::verification::key_needed(&paths, agent.as_ref(), &astation_id)
+            })
+            .await
+            // Unreadable: still needed, as far as this wait knows.
+            .unwrap_or(true)
+        }
+    };
+    let settled = async {
+        loop {
+            for status in client.apply_held_encryption().await {
+                if !status.is_empty() {
+                    ui.print(PrintLevel::Info, &shown(&status));
+                }
+            }
+            if !needed().await {
+                return true;
+            }
+            match client.recv_message_async().await {
+                Some(message) => client.hold_encryption(message),
+                None => return false,
+            }
+        }
+    };
+    tokio::time::timeout(wait, settled).await.unwrap_or(false)
+}
+
 /// The end of `atem pair` and `atem pair verify` after the ceremony:
 /// applies the encryption messages held meanwhile and shows what they did,
 /// and only then the verdict (`verification_result`, ending a failure with
@@ -913,16 +958,14 @@ pub(crate) async fn verify_device<U: OpUi>(
         match request_key_after_verification(client, STANDARD.encode(reveal.device_pub)).await {
             None => {
                 ui.print(PrintLevel::Info, "Encryption key requested from Astation");
-                // The grant comes back on this link: waited for here and
-                // installed with what the ceremony held
-                // (`conclude_verification`), since the host is paired now
-                // and a local link is dropped once the operation ended
-                // (relay only), the grant with it.
-                let granted = tokio::select! {
-                    granted = crate::pair_verify::await_key_grant(client, ceremony.key_grant) => Some(granted),
+                // The grant comes back on this link: waited for here, since
+                // the host is paired now and a local link is dropped once
+                // the operation ended (relay only), the grant with it.
+                let settled = tokio::select! {
+                    settled = await_key(client, ui, paths, &raw_agent, astation_id, ceremony.key_grant) => Some(settled),
                     _ = ui.gone() => None,
                 };
-                if granted == Some(false) {
+                if settled == Some(false) {
                     ui.print(PrintLevel::Warn, crate::pair_verify::KEY_NOT_GRANTED);
                 }
             }

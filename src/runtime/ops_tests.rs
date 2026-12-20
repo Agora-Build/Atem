@@ -529,6 +529,26 @@ impl Verifier {
         }
     }
 
+    /// Astation's `encryptionMode`: the signed account state `mode`/`kid`
+    /// at `epoch` (the certificate's is epoch 1).
+    fn encryption_mode(
+        &self,
+        mode: crate::memory::crypto::EncryptionMode,
+        kid: Option<&str>,
+        epoch: u64,
+    ) -> AstationMessage {
+        let state = AccountState {
+            account: self.account.clone(),
+            sign_gen: 1,
+            mode,
+            kid: kid.map(str::to_string),
+            epoch,
+        };
+        AstationMessage::EncryptionMode {
+            account_state: Some(self.fake.sign(&state.encode())),
+        }
+    }
+
     /// Astation's checks of the reveal's `host_enc_key` (host-work-v1
     /// §11.5): its public half and `enc_sig`.
     fn revealed_key(&self, reveal: &Value) -> ([u8; 32], [u8; 64]) {
@@ -2110,15 +2130,130 @@ fn a_pairing_whose_key_request_goes_unanswered_warns() {
         peer.send(&certificate);
         peer.next("keyRequest").await;
         op.done().await.unwrap();
+        // Only what is true: asked again on Astation's encryption state at a
+        // later connection, or by `atem cred unlock`; no automatic re-ask.
         assert!(
-            op.printed
-                .iter()
-                .any(|l| l == crate::pair_verify::KEY_NOT_GRANTED),
+            op.printed.iter().any(|l| l
+                == "⚠️  Astation didn't send the encryption key in time. atem asks for it again when Astation sends its encryption state on a later connection, or when you run `atem cred unlock`."),
             "{:?}",
             op.printed
         );
         assert!(verified_as(&rt.keys(), "acct-new"));
         assert_eq!(agent.held_kid(ASTATION).unwrap(), None);
+        rt.shutdown().await;
+    });
+}
+
+/// Only a grant that installs `K` ends the pairing's wait for it: an empty
+/// `keyGrant` (no `grant`) and a grant the device can't use (another kid)
+/// install nothing, so the operation goes on waiting, and the real grant
+/// that follows within the wait is installed, with no warning. Before, the
+/// empty one ended the wait as if granted, the operation ended and the
+/// real grant was lost with the link.
+#[test]
+fn a_pairing_waits_past_grants_that_install_no_key() {
+    local(async {
+        let (dir, mut peer, keys) = unpaired_local_profile().await;
+        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        let rt = Runtime::start(dir, None, agent.clone()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        grant_a_local_pairing(&mut peer, &mut op).await;
+        let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
+        verifier.encryption_on = true;
+        let generation = trust_gen(&rt.profile);
+        let reveal = peer.next("verifyReveal").await;
+        let certificate = verifier.certificate_with(&reveal, generation);
+        let (question, _, _) = op.ask().await;
+        op.answer(question, AnswerValue::Yes).await;
+        op.printed("Waiting for your Mac").await;
+        peer.send(&certificate);
+        peer.next("keyRequest").await;
+        peer.send(&AstationMessage::KeyGrant { grant: None });
+        let device_pub: [u8; 32] = STANDARD
+            .decode(reveal["data"]["device_pub"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let other_kid = crate::memory::grant::seal_k_grant(
+            &verifier.fake,
+            "acct-new",
+            &verifier.device_id,
+            device_pub,
+            "ffff0000",
+            [8u8; 32],
+        );
+        peer.send(&AstationMessage::KeyGrant {
+            grant: Some(other_kid),
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let grant = verifier.key_grant(&reveal, [9u8; 32]);
+        // The link may be gone already (the failure this guards against).
+        let _ = peer.to_atem.send(serde_json::to_string(&grant).unwrap());
+        op.done().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while agent.held_kid(ASTATION).unwrap().is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            agent.held_kid(ASTATION).unwrap().as_deref(),
+            Some("0a1b2c3d"),
+            "{:?}",
+            op.printed
+        );
+        assert!(
+            !op.printed
+                .iter()
+                .any(|l| l == crate::pair_verify::KEY_NOT_GRANTED),
+            "{:?}",
+            op.printed
+        );
+        rt.shutdown().await;
+    });
+}
+
+/// An `encryptionMode` during the wait after which the account's state
+/// needs no `K` (defensive: the mode never leaves `on` today) ends the wait
+/// at once, with no warning: there is nothing left to wait for.
+#[test]
+fn a_pairing_stops_waiting_once_its_state_needs_no_key() {
+    local(async {
+        let (dir, mut peer, keys) = unpaired_local_profile().await;
+        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        let rt = Runtime::start_full(
+            dir,
+            None,
+            agent.clone(),
+            |_| {},
+            |env| env.with_key_grant_wait(Duration::from_secs(30)),
+        )
+        .await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        grant_a_local_pairing(&mut peer, &mut op).await;
+        let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
+        verifier.encryption_on = true;
+        let generation = trust_gen(&rt.profile);
+        let certificate = verifier.certificate(&mut peer, generation).await;
+        let (question, _, _) = op.ask().await;
+        op.answer(question, AnswerValue::Yes).await;
+        op.printed("Waiting for your Mac").await;
+        peer.send(&certificate);
+        peer.next("keyRequest").await;
+        let started = Instant::now();
+        peer.send(&verifier.encryption_mode(crate::memory::crypto::EncryptionMode::Off, None, 2));
+        op.done().await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the wait ended at once, not at its bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !op.printed
+                .iter()
+                .any(|l| l == crate::pair_verify::KEY_NOT_GRANTED),
+            "{:?}",
+            op.printed
+        );
+        assert!(!crate::memory::verification::key_needed(&keys, agent.as_ref(), ASTATION).unwrap());
         rt.shutdown().await;
     });
 }

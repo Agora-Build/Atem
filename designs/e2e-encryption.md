@@ -400,10 +400,11 @@ for two key sets that produce the same short code: it gets one guess with a
     arrives signed is kept.
 11. If the signed state needs `K` and none arrived (or none is stored),
     atem sends `keyRequest` right after verification and waits up to 15 s
-    for the `keyGrant` on the verification's link, installing it before
-    the operation ends: the host is paired from the pin on, so a local
-    link is dropped once the operation ended (relay only), a grant still
-    on its way with it. It does the same
+    on the verification's link, applying what comes, until `K` is
+    installed or the signed state needs none (a `keyGrant` with no grant,
+    or one that installs nothing, doesn't end the wait): the host is
+    paired from the pin on, so a local link is dropped once the operation
+    ended (relay only), a grant still on its way with it. It does the same
     when an `encryptionMode` repeats the stored state while `K` is still
     missing.
 
