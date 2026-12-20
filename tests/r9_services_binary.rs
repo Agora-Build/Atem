@@ -880,9 +880,8 @@ fn a_service_is_refused_as_the_reconciler_of_a_held_host() {
     assert!(status.contains("Device list:    held ("), "{status}");
     let m = Dev::connect(&mut router, "mac", &rig.log, &mac());
     assert!(!fault.exists());
-    // The reconciled list serves: the local link, which proved no route,
-    // reconnects once to prove it through Astation's proxy (unlock custody,
-    // every pinned host since its cutover); the service connects on the
+    // The reconciled list serves: the link, which proved no route,
+    // reconnects once to prove it (§R9.7b); the service connects on the
     // new link.
     drop(m);
     drop(router);
