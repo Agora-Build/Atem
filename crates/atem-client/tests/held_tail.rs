@@ -1,0 +1,562 @@
+//! `r9-vectors-held-tail` (#234 item 2, option B; owner decision
+//! 2026-12-20): a pairing's device list whose tail waits for a
+//! `recovery_add` still pending on the host (`membership::held`). Log L of
+//! `r9-vectors-membership-log` with R7 (the Recovery Kit's `recovery_add` of
+//! dev-newmac) and N8 (its subject's first entry), and entries of this file
+//! signed with `r9-vectors-keys`: the subject's `add_host` of host-b and its
+//! `host_enc_key`, decisions of R7 behind them, a broken signature, a
+//! deferral on a kit replacement and a second recovery.
+//!
+//! `chains`: a whole chain verified from its genesis stops at a deferred
+//! entry; [`Membership::check_held`] on the rest says whether it is held
+//! (and a decision behind it), or why not. `carriages`: a carriage to a host
+//! holding a tail behind R7 ([`Membership::evaluate_holding`]).
+//!
+//! The file is the generator's output ([`generate`]): signing is
+//! deterministic (Ed25519; P-256 with RFC 6979 nonces), so a test checks the
+//! file is exactly what it makes. `ATEM_WRITE_HELD_TAIL_VECTORS=1 cargo test
+//! -p atem-client --test held_tail -- --ignored` writes it.
+use atem_client::canonical::StrictValue;
+use atem_client::encoding::{Hash32, b64u};
+use atem_client::membership::entry::{Action, HostRecord, Member, MemberKind, Role};
+use atem_client::membership::{
+    Entry, HeldTail, HostNow, Membership, RecoveryState, Stop, draft_on, host_enc_key, sign_entry,
+    sign_host_enc_key,
+};
+use atem_client::{KeyId, KeyProvider, SoftwareKeys};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+const NAME: &str = "r9-vectors-held-tail";
+const SIGNED_AT: u64 = 1_793_264_100_000;
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../designs/protocol/fixtures")
+}
+
+fn load(name: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(fixtures().join(format!("{name}.json"))).unwrap())
+        .unwrap()
+}
+
+fn unhex32(text: &str) -> [u8; 32] {
+    Hash32::from_hex(text).unwrap().0
+}
+
+fn parse(wire: &Value) -> Entry {
+    Entry::from_strict(&StrictValue::parse(wire.to_string().as_bytes(), usize::MAX).unwrap())
+        .unwrap()
+}
+
+fn strict(wire: &Value) -> StrictValue {
+    StrictValue::parse(wire.to_string().as_bytes(), usize::MAX).unwrap()
+}
+
+/// The membership log's account and genesis.
+fn log_file() -> Value {
+    load("r9-vectors-membership-log")
+}
+
+fn genesis() -> Hash32 {
+    Hash32::from_hex(log_file()["genesis_hash"].as_str().unwrap()).unwrap()
+}
+
+fn account() -> String {
+    log_file()["account_id"].as_str().unwrap().to_owned()
+}
+
+/// The membership log's entries by label (wire form).
+fn log_entries() -> BTreeMap<String, Value> {
+    let file = log_file();
+    let mut by = BTreeMap::new();
+    for list in ["log", "others"] {
+        for v in file[list].as_array().unwrap() {
+            by.insert(v["label"].as_str().unwrap().to_owned(), v["entry"].clone());
+        }
+    }
+    by
+}
+
+/// The test keys this file's entries are signed with (`r9-vectors-keys`).
+fn keys() -> SoftwareKeys {
+    let file = load("r9-vectors-keys")["keys"].clone();
+    let mut keys = SoftwareKeys::new();
+    for device in ["dev-newmac", "dev-phone", "dev-evil"] {
+        let auth = &file[device]["auth"];
+        assert_eq!(auth["alg"], "p256", "{device}");
+        keys.insert_p256(
+            KeyId::new(format!("{device}/auth")),
+            &unhex32(auth["secret_hex"].as_str().unwrap()),
+        )
+        .unwrap();
+    }
+    keys.insert_x25519(
+        KeyId::new("dev-evil/enc"),
+        &unhex32(file["dev-evil"]["enc"]["secret_hex"].as_str().unwrap()),
+    );
+    keys.insert_ed25519(
+        KeyId::new("host-b/host_key"),
+        &unhex32(file["host-b"]["host_key"]["secret_hex"].as_str().unwrap()),
+    );
+    keys.insert_x25519(
+        KeyId::new("host-b-enc-1/enc"),
+        &unhex32(file["host-b-enc-1"]["enc"]["secret_hex"].as_str().unwrap()),
+    );
+    for kit in ["recovery", "recovery-2"] {
+        keys.insert_ed25519(
+            KeyId::new(format!("{kit}/sign")),
+            &unhex32(file[kit]["sign_seed_hex"].as_str().unwrap()),
+        );
+    }
+    keys
+}
+
+/// This file's entries: `(label, note, wire)`, each on the entry it names
+/// as its predecessor.
+fn generate() -> Vec<(&'static str, &'static str, Value)> {
+    let keys = keys();
+    let by = log_entries();
+    let (account, genesis) = (account(), genesis());
+    let on = |prev: &Entry, signer: &str, key: &str, action: Action| -> Entry {
+        let body = draft_on(
+            &account,
+            &genesis,
+            prev.seq + 1,
+            &prev.hash(),
+            signer,
+            SIGNED_AT,
+            &action,
+        );
+        sign_entry(&keys, &KeyId::new(key), body).unwrap()
+    };
+    let n8 = parse(&by["N8"]);
+    let r7 = parse(&by["R7"]);
+    let k7 = parse(&by["K7_lost"]);
+    let host_b = HostRecord {
+        host_id: "host-b".into(),
+        host_trust_gen: 1,
+        host_key: keys.public_key(&KeyId::new("host-b/host_key")).unwrap(),
+    };
+    let h9 = on(
+        &n8,
+        "dev-newmac",
+        "dev-newmac/auth",
+        Action::AddHost {
+            host: host_b.clone(),
+        },
+    );
+    let enc = keys.public_key(&KeyId::new("host-b-enc-1/enc")).unwrap();
+    let enc_pub: [u8; 32] = enc.as_bytes().try_into().unwrap();
+    let enc_sig = sign_host_enc_key(
+        &keys,
+        &KeyId::new("host-b/host_key"),
+        &account,
+        &genesis,
+        "host-b",
+        1,
+        &enc_pub,
+    )
+    .unwrap();
+    let h10 = on(
+        &h9,
+        "dev-newmac",
+        "dev-newmac/auth",
+        host_enc_key("host-b", 1, &enc, &enc_sig, false, SIGNED_AT).unwrap(),
+    );
+    let target = r7.hash();
+    let a11 = on(
+        &h10,
+        "dev-phone",
+        "dev-phone/auth",
+        Action::RecoveryApprove { target },
+    );
+    let v11 = on(
+        &h10,
+        "dev-phone",
+        "dev-phone/auth",
+        Action::RecoveryVeto { target },
+    );
+    let a11_newmac = on(
+        &h10,
+        "dev-newmac",
+        "dev-newmac/auth",
+        Action::RecoveryApprove { target },
+    );
+    let mut x9 = h9.object().to_json();
+    let sig = x9["sig"].as_str().unwrap().to_owned();
+    let mut bytes = atem_client::encoding::b64u_decode(&sig).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    x9["sig"] = json!(b64u(&bytes));
+    let Action::RecoveryAdd { member: newmac } = &r7.action else {
+        panic!("R7 is a recovery_add")
+    };
+    let r8_kit2 = on(
+        &k7,
+        "recovery",
+        "recovery-2/sign",
+        Action::RecoveryAdd {
+            member: newmac.clone(),
+        },
+    );
+    let tablet = Member {
+        device_id: "dev-tablet".into(),
+        auth_key: keys.public_key(&KeyId::new("dev-evil/auth")).unwrap(),
+        kind: MemberKind::Native {
+            enc_key: keys.public_key(&KeyId::new("dev-evil/enc")).unwrap(),
+            roles: [Role::Control, Role::Manage, Role::View].into(),
+        },
+    };
+    let r9_tablet = on(
+        &n8,
+        "recovery",
+        "recovery/sign",
+        Action::RecoveryAdd { member: tablet },
+    );
+    let t10_tablet = on(
+        &r9_tablet,
+        "dev-tablet",
+        "dev-evil/auth",
+        Action::AddHost { host: host_b },
+    );
+    vec![
+        (
+            "H9_add_host_b",
+            "add_host host-b (host_trust_gen 1, key \"host-b host_channel_key\") on N8, signed by dev-newmac, R7's subject: a new host's add_host deferred behind R7 while it is pending on that host",
+            h9.object().to_json(),
+        ),
+        (
+            "H10_host_enc_key_b",
+            "host_enc_key host-b (host_enc_key \"host-b host_enc_key 1\", enc_sig by host-b's host_key) on H9_add_host_b, signed by dev-newmac: the revealed key's entry right after the add_host",
+            h10.object().to_json(),
+        ),
+        (
+            "A11_approve",
+            "recovery_approve of R7 by dev-phone, a manager in effect at seq 7, on H10_host_enc_key_b: behind the held entries, it decides R7 at once on a host holding them",
+            a11.object().to_json(),
+        ),
+        (
+            "V11_veto",
+            "recovery_veto of R7 by dev-phone on H10_host_enc_key_b: behind the held entries, it cancels R7 at once on a host holding them, whose held entries then never apply",
+            v11.object().to_json(),
+        ),
+        (
+            "A11_newmac",
+            "recovery_approve of R7 by dev-newmac, R7's own subject, on H10_host_enc_key_b: valid once R7 is in effect, but its signer holds nothing while R7 is pending, so it decides nothing",
+            a11_newmac.object().to_json(),
+        ),
+        (
+            "X9_badsig",
+            "H9_add_host_b with the last byte of its signature flipped: invalid, even once R7 is in effect",
+            x9,
+        ),
+        (
+            "R8_kit2_on_lost",
+            "recovery_add of dev-newmac on K7_lost signed by kit 2's key, K7_lost's pending replacement: deferred on K7_lost, a kit replacement, not a recovery_add",
+            r8_kit2.object().to_json(),
+        ),
+        (
+            "R9_tablet",
+            "recovery_add of dev-tablet (dev-evil's keys) on N8 signed by kit 1: valid once R7 is in effect, pending for its own 24 h",
+            r9_tablet.object().to_json(),
+        ),
+        (
+            "T10_tablet",
+            "add_host host-b on R9_tablet signed by dev-tablet: deferred on R9_tablet even once R7 is in effect",
+            t10_tablet.object().to_json(),
+        ),
+    ]
+}
+
+const E: [&str; 7] = ["E1", "E2", "E3", "E4", "E5", "E6", "R7"];
+
+fn chain(more: &[&str]) -> Vec<String> {
+    E.iter().chain(more).map(|l| l.to_string()).collect()
+}
+
+/// The file: this module's entries and the expected verdicts.
+fn file() -> Value {
+    let entries: Vec<Value> = generate()
+        .into_iter()
+        .map(|(label, note, entry)| json!({"label": label, "note": note, "entry": entry}))
+        .collect();
+    let held_tail = ["N8", "H9_add_host_b", "H10_host_enc_key_b"];
+    let with = |more: &[&str]| -> Vec<String> {
+        chain(&held_tail.iter().chain(more).copied().collect::<Vec<_>>())
+    };
+    json!({
+        "name": NAME,
+        "kind": "vectors",
+        "requires": "r9",
+        "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac) and N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, its first decision of the recovery signed by a manager in effect at the head (index within the tail, state), and the list's head once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: a decision of R7 by a manager in effect there, carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); anything else stops at the deferred entry as any carriage does. Atem's reading of how such a decision applies, for Astation's information (nothing changes on the wire).",
+        "entries": entries,
+        "chains": [
+            {"case": "the subject's add_host and host_enc_key wait behind R7: held",
+             "chain": with(&[]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": null, "in_effect_head": "H10_host_enc_key_b"}},
+            {"case": "a manager's approval behind the held entries decides R7",
+             "chain": with(&["A11_approve"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": {"index": 3, "state": "active"}, "in_effect_head": "A11_approve"}},
+            {"case": "a manager's veto behind the held entries decides R7",
+             "chain": with(&["V11_veto"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": {"index": 3, "state": "cancelled"}, "in_effect_head": "V11_veto"}},
+            {"case": "the subject's own approval decides nothing on a host where R7 is pending",
+             "chain": with(&["A11_newmac"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": null, "in_effect_head": "A11_newmac"}},
+            {"case": "a held entry with a broken signature: refused",
+             "chain": chain(&["N8", "X9_badsig"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "refused", "refusal": "invalid", "index": 1, "reason": "bad_signature"}},
+            {"case": "a deferral on a kit replacement isn't held",
+             "chain": ["E1", "E2", "E3", "E4", "E5", "E6", "K7_lost", "R8_kit2_on_lost"],
+             "stop": {"index": 7, "on": "K7_lost"},
+             "held": {"result": "refused", "refusal": "not_a_recovery"}},
+            {"case": "a held entry deferred on a second recovery: refused",
+             "chain": chain(&["N8", "R9_tablet", "T10_tablet"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "refused", "refusal": "deferred_again", "index": 2, "on": "R9_tablet"}},
+        ],
+        "carriages": [
+            {"case": "the held entries and a manager's approval behind them",
+             "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "A11_approve"],
+             "head": "A11_approve", "recovery": {"state": "active", "reason": "approved"}, "stop": null},
+            {"case": "the held entries and a manager's veto behind them",
+             "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "V11_veto"],
+             "head": "R7", "recovery": {"state": "cancelled", "reason": "vetoed"},
+             "stop": {"kind": "invalid", "index": 0, "reason": "signer_not_manager"}},
+            {"case": "the held entries alone",
+             "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b"],
+             "head": "R7", "recovery": {"state": "pending"}, "stop": {"kind": "deferred", "index": 0, "on": "R7"}},
+            {"case": "the held entries and the subject's own approval",
+             "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "A11_newmac"],
+             "head": "R7", "recovery": {"state": "pending"}, "stop": {"kind": "deferred", "index": 0, "on": "R7"}},
+        ],
+    })
+}
+
+/// Writes the file (`ATEM_WRITE_HELD_TAIL_VECTORS=1`).
+#[test]
+#[ignore = "writes designs/protocol/fixtures/r9-vectors-held-tail.json"]
+fn write_the_vectors() {
+    if std::env::var_os("ATEM_WRITE_HELD_TAIL_VECTORS").is_none() {
+        return;
+    }
+    let text = serde_json::to_string_pretty(&file()).unwrap();
+    std::fs::write(fixtures().join(format!("{NAME}.json")), format!("{text}\n")).unwrap();
+}
+
+#[test]
+fn the_file_is_what_the_generator_makes() {
+    assert_eq!(
+        load(NAME),
+        file(),
+        "regenerate: ATEM_WRITE_HELD_TAIL_VECTORS=1 cargo test -p atem-client --test held_tail -- --ignored"
+    );
+}
+
+/// Every label's entry: the membership log's and this file's.
+fn all_entries(file: &Value) -> BTreeMap<String, Value> {
+    let mut by = log_entries();
+    for v in file["entries"].as_array().unwrap() {
+        by.insert(v["label"].as_str().unwrap().to_owned(), v["entry"].clone());
+    }
+    by
+}
+
+fn now() -> HostNow {
+    HostNow {
+        wall_ms: 1_793_264_200_000,
+        mono_ms: 5_000,
+        boot_id: "boot".into(),
+    }
+}
+
+fn state_of(text: &str) -> RecoveryState {
+    match text {
+        "active" => RecoveryState::Active,
+        "cancelled" => RecoveryState::Cancelled,
+        "pending" => RecoveryState::Pending,
+        other => panic!("state {other}"),
+    }
+}
+
+#[test]
+fn chains() {
+    let file = load(NAME);
+    let by = all_entries(&file);
+    let hash = |label: &str| parse(&by[label]).hash();
+    let mut ran = 0;
+    for case in file["chains"].as_array().unwrap() {
+        let name = case["case"].as_str().unwrap();
+        let entries: Vec<Entry> = case["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| parse(&by[l.as_str().unwrap()]))
+            .collect();
+        let verified = Membership::verify_chain(&account(), &genesis(), &entries, &now())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (index, on) = verified.deferred.expect(name);
+        assert_eq!(
+            index as u64,
+            case["stop"]["index"].as_u64().unwrap(),
+            "{name}"
+        );
+        assert_eq!(on, hash(case["stop"]["on"].as_str().unwrap()), "{name}");
+        let tail = HeldTail {
+            on,
+            entries: entries[index..].to_vec(),
+        };
+        let held = &case["held"];
+        match (
+            verified.membership.check_held(&tail, &now()),
+            held["result"].as_str(),
+        ) {
+            (Ok(check), Some("held")) => {
+                let want = held["decision"].as_object().map(|d| {
+                    (
+                        d["index"].as_u64().unwrap() as usize,
+                        state_of(d["state"].as_str().unwrap()),
+                    )
+                });
+                assert_eq!(check.decision, want, "{name}");
+                let head = check.in_effect.head();
+                assert_eq!(
+                    head.hash,
+                    hash(held["in_effect_head"].as_str().unwrap()),
+                    "{name}"
+                );
+                // With the recovery in effect, its subject is a manager and
+                // the held add_host makes host-b a current host.
+                assert!(
+                    check.in_effect.current_manager_key("dev-newmac").is_some(),
+                    "{name}"
+                );
+                assert!(check.in_effect.host("host-b").is_some(), "{name}");
+                assert_eq!(
+                    tail.add_host("host-b").map(|h| h.host_trust_gen),
+                    Some(1),
+                    "{name}"
+                );
+            }
+            (Err(refusal), Some("refused")) => {
+                assert_eq!(refusal.code(), held["refusal"].as_str().unwrap(), "{name}");
+                match refusal {
+                    atem_client::membership::HeldRefusal::Invalid { index, reason } => {
+                        assert_eq!(index as u64, held["index"].as_u64().unwrap(), "{name}");
+                        assert_eq!(reason.code(), held["reason"].as_str().unwrap(), "{name}");
+                    }
+                    atem_client::membership::HeldRefusal::DeferredAgain { index, on } => {
+                        assert_eq!(index as u64, held["index"].as_u64().unwrap(), "{name}");
+                        assert_eq!(on, hash(held["on"].as_str().unwrap()), "{name}");
+                    }
+                    _ => {}
+                }
+            }
+            (got, _) => panic!("{name}: got {got:?}, want {held}"),
+        }
+        ran += 1;
+    }
+    assert_eq!(ran, 7);
+}
+
+#[test]
+fn carriages() {
+    let file = load(NAME);
+    let by = all_entries(&file);
+    let hash = |label: &str| parse(&by[label]).hash();
+    let pinned: Vec<Entry> = E.iter().map(|l| parse(&by[*l])).collect();
+    let base = Membership::verify_chain(&account(), &genesis(), &pinned, &now())
+        .unwrap()
+        .membership;
+    let r7 = hash("R7");
+    let mut ran = 0;
+    for case in file["carriages"].as_array().unwrap() {
+        let name = case["case"].as_str().unwrap();
+        let carried: Vec<StrictValue> = case["carry"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| strict(&by[l.as_str().unwrap()]))
+            .collect();
+        let eval = base.evaluate_holding(&carried, &r7, &now());
+        assert_eq!(
+            eval.next.head().hash,
+            hash(case["head"].as_str().unwrap()),
+            "{name}"
+        );
+        let record = eval.next.record(&r7).unwrap();
+        assert_eq!(
+            record.state(),
+            state_of(case["recovery"]["state"].as_str().unwrap()),
+            "{name}"
+        );
+        if let Some(reason) = case["recovery"]["reason"].as_str() {
+            let decision = record.decision.as_ref().unwrap();
+            assert_eq!(decision.reason.as_str(), reason, "{name}");
+            // Decided at the host's head, where the held entries stopped.
+            assert_eq!(decision.at_seq, 7, "{name}");
+        }
+        match (&eval.stop, case["stop"]["kind"].as_str()) {
+            (None, None) => {}
+            (Some(Stop::Invalid { index, reason }), Some("invalid")) => {
+                assert_eq!(
+                    *index as u64,
+                    case["stop"]["index"].as_u64().unwrap(),
+                    "{name}"
+                );
+                assert_eq!(
+                    reason.code(),
+                    case["stop"]["reason"].as_str().unwrap(),
+                    "{name}"
+                );
+            }
+            (Some(Stop::Deferred { index, on }), Some("deferred")) => {
+                assert_eq!(
+                    *index as u64,
+                    case["stop"]["index"].as_u64().unwrap(),
+                    "{name}"
+                );
+                assert_eq!(*on, hash(case["stop"]["on"].as_str().unwrap()), "{name}");
+            }
+            (got, _) => panic!("{name}: stop {got:?}, want {}", case["stop"]),
+        }
+        // The committed list reads back as the host stores it.
+        let stored = eval.next.to_stored();
+        Membership::from_stored(&account(), &genesis(), &stored)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        ran += 1;
+    }
+    assert_eq!(ran, 4);
+}
+
+/// A decision found behind the held entries is recorded as a host records
+/// any (`approved` or `vetoed`, at the head): `decide_held` acts only on a
+/// `recovery_add` pending here.
+#[test]
+fn decide_held_acts_only_on_a_pending_recovery_add() {
+    let by = log_entries();
+    let entries: Vec<Entry> = ["E1", "E2", "E3", "E4", "E5", "E6", "K7_lost"]
+        .iter()
+        .map(|l| parse(&by[*l]))
+        .collect();
+    let mut m = Membership::verify_chain(&account(), &genesis(), &entries, &now())
+        .unwrap()
+        .membership;
+    let k7 = parse(&by["K7_lost"]).hash();
+    assert!(m.decide_held(&k7, RecoveryState::Active, &now()).is_empty());
+    assert_eq!(m.record(&k7).unwrap().state(), RecoveryState::Pending);
+    let entries: Vec<Entry> = E.iter().map(|l| parse(&by[*l])).collect();
+    let mut m = Membership::verify_chain(&account(), &genesis(), &entries, &now())
+        .unwrap()
+        .membership;
+    let r7 = parse(&by["R7"]).hash();
+    assert!(
+        m.decide_held(&r7, RecoveryState::Pending, &now())
+            .is_empty()
+    );
+    assert!(
+        !m.decide_held(&r7, RecoveryState::Cancelled, &now())
+            .is_empty()
+    );
+    assert_eq!(m.record(&r7).unwrap().state(), RecoveryState::Cancelled);
+    assert!(m.decide_held(&r7, RecoveryState::Active, &now()).is_empty());
+}

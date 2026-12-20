@@ -52,6 +52,7 @@ use crate::signed::SignedObject;
 pub mod capacity;
 pub mod draft;
 pub mod entry;
+pub mod held;
 pub mod host_enc_key;
 pub mod host_senders;
 pub mod projects;
@@ -70,6 +71,7 @@ pub use entry::{
     Action, Entry, HostRecord, KBackupRecord, KitMode, MAX_VERIFIER_ACTIONS, Member, MemberKind,
     RECOVERY_SIGNER, Role, RolesChange, Scope, VERIFIER_VERSION, action_name_ok, known_actions,
 };
+pub use held::{HeldCheck, HeldRefusal, HeldTail};
 pub use host_enc_key::{
     EncKey, HostEncKeys, PreviousEncKey, host_enc_key, host_enc_sig_input, sign_host_enc_key,
     verify_host_enc_sig,

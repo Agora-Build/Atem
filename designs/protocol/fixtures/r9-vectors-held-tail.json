@@ -1,0 +1,486 @@
+{
+  "carriages": [
+    {
+      "carry": [
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "A11_approve"
+      ],
+      "case": "the held entries and a manager's approval behind them",
+      "head": "A11_approve",
+      "recovery": {
+        "reason": "approved",
+        "state": "active"
+      },
+      "stop": null
+    },
+    {
+      "carry": [
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "V11_veto"
+      ],
+      "case": "the held entries and a manager's veto behind them",
+      "head": "R7",
+      "recovery": {
+        "reason": "vetoed",
+        "state": "cancelled"
+      },
+      "stop": {
+        "index": 0,
+        "kind": "invalid",
+        "reason": "signer_not_manager"
+      }
+    },
+    {
+      "carry": [
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b"
+      ],
+      "case": "the held entries alone",
+      "head": "R7",
+      "recovery": {
+        "state": "pending"
+      },
+      "stop": {
+        "index": 0,
+        "kind": "deferred",
+        "on": "R7"
+      }
+    },
+    {
+      "carry": [
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "A11_newmac"
+      ],
+      "case": "the held entries and the subject's own approval",
+      "head": "R7",
+      "recovery": {
+        "state": "pending"
+      },
+      "stop": {
+        "index": 0,
+        "kind": "deferred",
+        "on": "R7"
+      }
+    }
+  ],
+  "chains": [
+    {
+      "case": "the subject's add_host and host_enc_key wait behind R7: held",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b"
+      ],
+      "held": {
+        "decision": null,
+        "in_effect_head": "H10_host_enc_key_b",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a manager's approval behind the held entries decides R7",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "A11_approve"
+      ],
+      "held": {
+        "decision": {
+          "index": 3,
+          "state": "active"
+        },
+        "in_effect_head": "A11_approve",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a manager's veto behind the held entries decides R7",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "V11_veto"
+      ],
+      "held": {
+        "decision": {
+          "index": 3,
+          "state": "cancelled"
+        },
+        "in_effect_head": "V11_veto",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "the subject's own approval decides nothing on a host where R7 is pending",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "A11_newmac"
+      ],
+      "held": {
+        "decision": null,
+        "in_effect_head": "A11_newmac",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a held entry with a broken signature: refused",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "X9_badsig"
+      ],
+      "held": {
+        "index": 1,
+        "reason": "bad_signature",
+        "refusal": "invalid",
+        "result": "refused"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a deferral on a kit replacement isn't held",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "K7_lost",
+        "R8_kit2_on_lost"
+      ],
+      "held": {
+        "refusal": "not_a_recovery",
+        "result": "refused"
+      },
+      "stop": {
+        "index": 7,
+        "on": "K7_lost"
+      }
+    },
+    {
+      "case": "a held entry deferred on a second recovery: refused",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "R9_tablet",
+        "T10_tablet"
+      ],
+      "held": {
+        "index": 2,
+        "on": "R9_tablet",
+        "refusal": "deferred_again",
+        "result": "refused"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    }
+  ],
+  "entries": [
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "add_host",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host": {
+            "host_id": "host-b",
+            "host_key": {
+              "alg": "ed25519",
+              "pub": "LBx3088kz-N0yBwpdnzkMEtYOkV6kR8PDK402o8xBsI"
+            },
+            "host_trust_gen": 1
+          },
+          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "seq": 9,
+          "signed_at": 1793264100000,
+          "signer": "dev-newmac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "_okTWvxYNlyOjLmqVC-huMTxNpG1Bh3dblHnMbf4oogpyXSJhEbg8KtAvTezNdLvj-llfOAn9DGuEi5J0bBV0A"
+      },
+      "label": "H9_add_host_b",
+      "note": "add_host host-b (host_trust_gen 1, key \"host-b host_channel_key\") on N8, signed by dev-newmac, R7's subject: a new host's add_host deferred behind R7 while it is pending on that host"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "host_enc_key",
+          "enc_key": {
+            "alg": "x25519",
+            "pub": "66u4nvuy9HnSsihXOeHqb1hzj_TbNXmn0ZYxoNMeqQA"
+          },
+          "enc_sig": "f6w6MBcVyMKRYOy-GGrtJjN6gqJdwGQBmUS97ePDsMG8H_hGqljaTFkv5kf2LGm5Dk5MSFV279toFcx-Lx0jDw",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-b",
+          "host_trust_gen": 1,
+          "prev_hash": "2fa80363b120e17d1cdb8477cccd73c166ff056e97664faf0b90451761a3389e",
+          "seq": 10,
+          "signed_at": 1793264100000,
+          "signer": "dev-newmac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "d3EP_PmIodOJWHrqJJ6NUB2rGndQfLRggedc1DmiG_oGHd8OZS-HZsNaoxLHhZzI2iqTW89IZSZTXDXxbU_Vmw"
+      },
+      "label": "H10_host_enc_key_b",
+      "note": "host_enc_key host-b (host_enc_key \"host-b host_enc_key 1\", enc_sig by host-b's host_key) on H9_add_host_b, signed by dev-newmac: the revealed key's entry right after the add_host"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_approve",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "seq": 11,
+          "signed_at": 1793264100000,
+          "signer": "dev-phone",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "-xl9q-UJEpt9dmdTLXmcjUlQZB2FJWkPNhKAbmHyGDcCVxykq7eoaKvOdeXJjxc20ZZenK2hw88_lTAkEr4wzg"
+      },
+      "label": "A11_approve",
+      "note": "recovery_approve of R7 by dev-phone, a manager in effect at seq 7, on H10_host_enc_key_b: behind the held entries, it decides R7 at once on a host holding them"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_veto",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "seq": 11,
+          "signed_at": 1793264100000,
+          "signer": "dev-phone",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "5-moP-jhmo7fk8yGd7QkNJ4c6ErLi4AJ-qhW5TGCfKE_5lWCOsFtdFedc7qRJujkXZWMxhO_aqdw4ZVXgfUNng"
+      },
+      "label": "V11_veto",
+      "note": "recovery_veto of R7 by dev-phone on H10_host_enc_key_b: behind the held entries, it cancels R7 at once on a host holding them, whose held entries then never apply"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_approve",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "seq": 11,
+          "signed_at": 1793264100000,
+          "signer": "dev-newmac",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "t04AFf01B95WVOriF-Efz4wVGV-1wc_AD3JcDWIyWURyjx1t9EwDgg6GvIbi5enPRZ-LPM0PTRInFVKK41KIOg"
+      },
+      "label": "A11_newmac",
+      "note": "recovery_approve of R7 by dev-newmac, R7's own subject, on H10_host_enc_key_b: valid once R7 is in effect, but its signer holds nothing while R7 is pending, so it decides nothing"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "add_host",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host": {
+            "host_id": "host-b",
+            "host_key": {
+              "alg": "ed25519",
+              "pub": "LBx3088kz-N0yBwpdnzkMEtYOkV6kR8PDK402o8xBsI"
+            },
+            "host_trust_gen": 1
+          },
+          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "seq": 9,
+          "signed_at": 1793264100000,
+          "signer": "dev-newmac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "_okTWvxYNlyOjLmqVC-huMTxNpG1Bh3dblHnMbf4oogpyXSJhEbg8KtAvTezNdLvj-llfOAn9DGuEi5J0bBV0Q"
+      },
+      "label": "X9_badsig",
+      "note": "H9_add_host_b with the last byte of its signature flipped: invalid, even once R7 is in effect"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_add",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "member": {
+            "auth_key": {
+              "alg": "p256",
+              "pub": "BOm7i4Cu1xarfYVGVRmURoigaOOB_yt5yLlW4CnTUf9gaeHjs5A0zoKxYoYTEtio_r83Vy4pqmeshYM35j0cLOs"
+            },
+            "device_id": "dev-newmac",
+            "enc_key": {
+              "alg": "x25519",
+              "pub": "5Y2eIkg4yFW5YCV4PRTZ4IZ4HzbTcTEUjuhZv7a_wFY"
+            },
+            "kind": "native",
+            "roles": [
+              "control",
+              "manage",
+              "view"
+            ]
+          },
+          "prev_hash": "79f7181d225d49d594a50b5dc8a5e0b729a7343be56ede263e493872ad8e6e98",
+          "seq": 8,
+          "signed_at": 1793264100000,
+          "signer": "recovery",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "S5CWxPdsZmMWYg1yiotjQo2PUTDWalx70czZkNlrN-hpW2SvW134lZWgNFjBQRKEYSRWi2XUu43ydfnPSjYRAQ"
+      },
+      "label": "R8_kit2_on_lost",
+      "note": "recovery_add of dev-newmac on K7_lost signed by kit 2's key, K7_lost's pending replacement: deferred on K7_lost, a kit replacement, not a recovery_add"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_add",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "member": {
+            "auth_key": {
+              "alg": "p256",
+              "pub": "BGHvfcwAzX21tE5G_IMNMXHuvpmaEMVRPxp4gbnGWGEbinjKVDN0xR2ZanXa8pIJXYle82o8SdTS_I4DB0S3GJU"
+            },
+            "device_id": "dev-tablet",
+            "enc_key": {
+              "alg": "x25519",
+              "pub": "RuTeaapyEz0YLHS52Rx0UjSKfrinZsJNdCS5QjHlEnA"
+            },
+            "kind": "native",
+            "roles": [
+              "control",
+              "manage",
+              "view"
+            ]
+          },
+          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "seq": 9,
+          "signed_at": 1793264100000,
+          "signer": "recovery",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "vjFuBMtR9NPsS5c3Xl6SpmFuCcrPZOGUQNBIgZ0bvHCHKaT-hFmB4A-W2GwCZnRSQct84-SVBweWKLLiddOVCw"
+      },
+      "label": "R9_tablet",
+      "note": "recovery_add of dev-tablet (dev-evil's keys) on N8 signed by kit 1: valid once R7 is in effect, pending for its own 24 h"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "add_host",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host": {
+            "host_id": "host-b",
+            "host_key": {
+              "alg": "ed25519",
+              "pub": "LBx3088kz-N0yBwpdnzkMEtYOkV6kR8PDK402o8xBsI"
+            },
+            "host_trust_gen": 1
+          },
+          "prev_hash": "defd901bd68b715b1ebd6786c1f8535535794781c4c04de579f8f544f5101c09",
+          "seq": 10,
+          "signed_at": 1793264100000,
+          "signer": "dev-tablet",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "LX3T8VP6N1nRGsOe63NlL3c4j-MTAmbITrqWTpMMcu1V_q4Mkfv3ODAsQ77koxzdhP0EezOMc6sv-c0oG7j7Zw"
+      },
+      "label": "T10_tablet",
+      "note": "add_host host-b on R9_tablet signed by dev-tablet: deferred on R9_tablet even once R7 is in effect"
+    }
+  ],
+  "kind": "vectors",
+  "name": "r9-vectors-held-tail",
+  "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac) and N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, its first decision of the recovery signed by a manager in effect at the head (index within the tail, state), and the list's head once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: a decision of R7 by a manager in effect there, carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); anything else stops at the deferred entry as any carriage does. Atem's reading of how such a decision applies, for Astation's information (nothing changes on the wire).",
+  "requires": "r9"
+}
