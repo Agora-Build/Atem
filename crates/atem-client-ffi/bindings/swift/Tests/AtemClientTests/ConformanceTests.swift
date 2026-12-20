@@ -3123,6 +3123,85 @@ final class ConformanceTests: XCTestCase {
             try eq(try acks.map { canon(try JSONSerialization.jsonObject(with: utf8($0))) }, alertAcks.map { canon($0) })
             try throwsCode("malformed") { _ = try verified(opens[0]).alert() }
         }
+        // The task_status hints (designs/offline-tasks.md §4.4).
+        let taskHints = a(push["task_status"]).map(o)
+        let taskDetails = a(push["task_status_details"]).map(o)
+        let taskAcks = a(push["task_status_acks"]).map(o)
+        check("task_status hints verify and open for their sender only") {
+            for (i, h) in taskHints.enumerated() {
+                let d = taskDetails[i]
+                let device = s(d["device_id"])
+                let body = o(h["body"])
+                let hint = try verified(h)
+                try eq(hint.state(), .taskStatus(deviceId: device, encKid: s(d["enc_kid"]), sealedHash: s(d["sealed_hash"])))
+                try eq(hex(try signedObjectInfo(json: js(h)).signingInput), s(d["signing_input_hex"]))
+                try hint.checkSealed()
+                try eq(hint.createdAt(), u(body["created_at"]))
+                try eq(hint.expiresAt(), u(body["expires_at"]))
+                try eq(try hint.task(), TaskHintRef(accountId: s(body["account_id"]), genesisHash: s(body["genesis_hash"]), hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), hintId: s(body["hint_id"])))
+                try throwsCode("malformed") { _ = try hint.approval() }
+                try throwsCode("malformed") { _ = try hint.alert() }
+                try eq(canon(try JSONSerialization.jsonObject(with: utf8(hint.ackJson()))), canon(taskAcks[i]))
+                let facts = o(d["facts"])
+                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), .taskStatus(taskId: s(facts["task_id"]), state: s(facts["state"]), detail: s(facts["detail"])))
+                let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
+                try throwsCode("malformed") { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: other) }
+            }
+        }
+        check("task_status hints: refusals, a later hint dominating, refused facts and acks") {
+            func verdict(_ offer: HintOffer) -> String {
+                switch offer {
+                case .accepted: return "accepted"
+                case .idempotent: return "idempotent"
+                case .ignoredAfterResolved: return "ignored_after_resolved"
+                }
+            }
+            for c in a(push["task_status_invalid"]).map(o) {
+                for field in ["client", "relay"] {
+                    let v: PushVerifier = field == "client" ? .client : .relay
+                    let at = u(c["now"])
+                    let book = PushHintBook()
+                    for i in a(c["book"]) { _ = try book.offer(hint: verifyPushHint(hintJson: js(taskHints[Int(u(i))]), log: logL(), nowMs: at, verifier: v)) }
+                    var got = ""
+                    do {
+                        got = verdict(try book.offer(hint: verifyPushHint(hintJson: js(c["hint"]!), log: logL(), nowMs: at, verifier: v)))
+                    } catch let e as AtemError {
+                        got = codeOf(e).0
+                    }
+                    try eq(got, s(c[field]), "\(s(c["name"])) (\(field))")
+                }
+            }
+            for seq in a(push["task_status_sequences"]).map(o) {
+                let book = PushHintBook()
+                var verdicts: [String] = []
+                for i in a(seq["hints"]) {
+                    verdicts.append(verdict(try book.offer(hint: verifyPushHint(hintJson: js(taskHints[Int(u(i))]), log: logL(), nowMs: nowP, verifier: .relay))))
+                }
+                try eq(verdicts, a(seq["verdicts"]).map(s), s(seq["name"]))
+            }
+            // Well signed and well sealed, but sealed facts the sender
+            // refuses: verified and kept, refused at open.
+            for c in a(push["task_status_invalid_facts"]).map(o) {
+                for verifier in [PushVerifier.client, PushVerifier.relay] {
+                    _ = try verifyPushHint(hintJson: js(c["hint"]!), log: logL(), nowMs: nowP, verifier: verifier)
+                }
+                let hint = try verified(o(c["hint"]))
+                try hint.checkSealed()
+                let device = s(c["device_id"])
+                try throwsCode(s(c["code"])) { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device) }
+            }
+            // The unlock verifier refuses a task hint; an approval hint names
+            // no task.
+            try throwsCode("malformed") { _ = try verifyUnlockHint(hintJson: js(taskHints[0]), log: logL(), nowMs: nowP, verifier: .client) }
+            try throwsCode("malformed") { _ = try verified(opens[0]).task() }
+            // The ack entries, and those of the kind that don't read.
+            let acks = try taskHints.map { try verified($0).ackJson() }
+            try eq(try parsePushAck(messageJson: pushAckMessage(acks: acks)), acks)
+            try eq(try acks.map { canon(try JSONSerialization.jsonObject(with: utf8($0))) }, taskAcks.map { canon($0) })
+            for c in a(push["task_status_invalid_acks"]).map(o) {
+                try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
+            }
+        }
         let resolved = o(push["resolved"])
         let seenVec = o(push["seen"])
         check("resolved and seen") {

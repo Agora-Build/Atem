@@ -2220,6 +2220,65 @@ check("outcome_unknown hints: refusals, dedup and acks", () => {
   eq(acks.map((a) => JSON.parse(a)), push.outcome_unknown_acks);
   throwsCode(() => m.verifyPushHint(str(push.open[0]), logL(), NOWP, "client").alert(), "malformed");
 });
+// The task_status hints (designs/offline-tasks.md §4.4).
+check("task_status hints verify and open for their sender only", () => {
+  push.task_status.forEach((h, i) => {
+    const d = push.task_status_details[i];
+    const hint = m.verifyPushHint(str(h), logL(), NOWP, "client");
+    eq(hint.state(), { type: "task_status", deviceId: d.device_id, encKid: d.enc_kid, sealedHash: d.sealed_hash });
+    eq(hex(m.signedObjectInfo(str(h)).signingInput), d.signing_input_hex);
+    hint.checkSealed();
+    eq(hint.createdAt(), h.body.created_at);
+    eq(hint.expiresAt(), h.body.expires_at);
+    eq(hint.task(), { accountId: h.body.account_id, genesisHash: h.body.genesis_hash, hostId: h.body.host_id, hostTrustGen: h.body.host_trust_gen, hintId: h.body.hint_id });
+    throwsCode(() => hint.approval(), "malformed");
+    throwsCode(() => hint.alert(), "malformed");
+    eq(JSON.parse(hint.ackJson()), push.task_status_acks[i]);
+    const store = new m.SoftwareKeyStore();
+    store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
+    eq(hint.open(store, "enc", d.device_id), { type: "task_status", taskId: d.facts.task_id, state: d.facts.state, detail: d.facts.detail });
+    const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
+    throwsCode(() => hint.open(store, "enc", other), "malformed");
+  });
+});
+check("task_status hints: refusals, a later hint dominating, refused facts and acks", () => {
+  const hints = push.task_status;
+  for (const c of push.task_status_invalid) {
+    for (const field of ["client", "relay"]) {
+      const book = new m.PushHintBook();
+      for (const i of c.book) book.offer(m.verifyPushHint(str(hints[i]), logL(), c.now, field));
+      let got;
+      try {
+        got = book.offer(m.verifyPushHint(str(c.hint), logL(), c.now, field));
+      } catch (e) {
+        got = e.code;
+      }
+      eq(got, c[field], `${c.name} (${field})`);
+    }
+  }
+  for (const seq of push.task_status_sequences) {
+    const book = new m.PushHintBook();
+    eq(seq.hints.map((i) => book.offer(m.verifyPushHint(str(hints[i]), logL(), NOWP, "relay"))), seq.verdicts, seq.name);
+  }
+  // Well signed and well sealed, but sealed facts the sender refuses:
+  // verified and kept, refused at open.
+  for (const c of push.task_status_invalid_facts) {
+    for (const verifier of ["client", "relay"]) m.verifyPushHint(str(c.hint), logL(), NOWP, verifier);
+    const hint = m.verifyPushHint(str(c.hint), logL(), NOWP, "client");
+    hint.checkSealed();
+    const store = new m.SoftwareKeyStore();
+    store.insertX25519("enc", unhex(push.recipient_secrets[c.device_id]));
+    throwsCode(() => hint.open(store, "enc", c.device_id), c.code);
+  }
+  // The unlock verifier refuses a task hint; an approval hint names no task.
+  throwsCode(() => m.verifyUnlockHint(str(hints[0]), logL(), NOWP, "client"), "malformed");
+  throwsCode(() => m.verifyPushHint(str(push.open[0]), logL(), NOWP, "client").task(), "malformed");
+  // The ack entries, and those of the kind that don't read.
+  const acks = hints.map((h) => m.verifyPushHint(str(h), logL(), NOWP, "client").ackJson());
+  eq(m.parsePushAck(m.pushAckMessage(acks)), acks);
+  eq(acks.map((a) => JSON.parse(a)), push.task_status_acks);
+  for (const c of push.task_status_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
+});
 check("resolved and seen", () => {
   const r = m.verifyPushHint(str(push.resolved), logL(), NOWP, "client");
   eq(r.state(), { type: "resolved", reason: "answered_remote", resolvedAt: push.resolved.body.resolved_at });
