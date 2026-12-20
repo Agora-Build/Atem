@@ -1022,3 +1022,80 @@ fn held_entries_that_dont_apply_end_the_attempts() {
     assert!(host.apply_held(&day, &mut fences).is_none(), "no retry");
     assert!(!case.pairing.carriage.exists());
 }
+
+/// The runtime is held up while a host paired during the account's
+/// recovery waits on an open list, and until its held entries applied
+/// (re-review M3); never by a list whose own state stops it: a frozen one
+/// (it never decides its recovery), a faulted one, a held one.
+#[test]
+fn the_runtime_is_held_up_only_while_an_open_list_waits() {
+    let case = recovering(|_| {});
+    let now = case.log.now.clone();
+    let mut host = pin_held(&case, &now);
+    assert!(host.recovery_holds_runtime(&now), "waiting");
+    let day = hours_later(&now, 25);
+    let mut fences = super::tests::RecFences::default();
+    host.advance(&day, &mut fences);
+    assert_eq!(host.recovery_wait(&day), Some(RecoveryWait::TakingEffect));
+    assert!(host.recovery_holds_runtime(&day), "about to apply");
+    host.apply_held(&day, &mut fences).expect("applied");
+    assert!(!host.recovery_holds_runtime(&day), "the wait ended");
+    // The list's own state first: frozen (a freeze file that doesn't read)
+    // or held (a recorded fault), it holds nothing while it waits.
+    for what in ["frozen", "held"] {
+        let case = recovering(|_| {});
+        drop(pin_held(&case, &now));
+        let path = match what {
+            "frozen" => case.pairing.freeze.clone(),
+            _ => case.pairing.fault.clone(),
+        };
+        crate::paths::write_test_file(&path, b"{damaged");
+        let host = MembershipHost::open(
+            &case.pairing,
+            &journal_of(&case.pairing),
+            2,
+            &now,
+            &mut super::tests::RecFences::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+        assert!(
+            host.recovery_wait(&now).is_some(),
+            "{what}: the held tail is still there"
+        );
+        assert!(!host.recovery_holds_runtime(&now), "{what}");
+    }
+}
+
+/// A faulted list (a write failed in this run) neither holds the runtime
+/// up nor tries its held entries again every pass (re-review M2): once the
+/// carriage of them couldn't be recorded, `apply_held` makes no attempt
+/// and writes no line until a restart.
+#[test]
+fn a_faulted_list_makes_no_attempt_at_its_held_entries() {
+    let case = recovering(|_| {});
+    let now = case.log.now.clone();
+    let mut host = pin_held(&case, &now);
+    let day = hours_later(&now, 25);
+    let mut fences = super::tests::RecFences::default();
+    host.advance(&day, &mut fences);
+    assert_eq!(host.recovery_wait(&day), Some(RecoveryWait::TakingEffect));
+    host.store_mut().inject(store::Injected {
+        file: DlFile::Carriage,
+        step: store::Step::TempWrite,
+    });
+    let result = host.apply_held(&day, &mut fences).expect("tried");
+    assert_eq!(result.carried, Carried::NotRecorded);
+    assert!(host.faulted().is_some());
+    LOGGED.with(|l| l.borrow_mut().clear());
+    for _ in 0..3 {
+        assert!(host.apply_held(&day, &mut fences).is_none(), "no attempt");
+    }
+    assert!(
+        LOGGED.with(|l| l.borrow().is_empty()),
+        "{:?}",
+        LOGGED.with(|l| l.borrow().clone())
+    );
+    assert!(!host.recovery_holds_runtime(&day));
+}

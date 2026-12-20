@@ -635,9 +635,9 @@ pub enum RecoveryWait {
     /// The list holds another entry where a held one goes (it moved on
     /// without them): they never apply.
     Diverged,
-    /// The recovery took effect, but the held entries didn't apply (one is
-    /// invalid there, or waits again): this run tries no more
-    /// ([`MembershipHost::apply_held`]); the host is paired again.
+    /// The recovery took effect, but a held entry is invalid there: this
+    /// run tries no more ([`MembershipHost::apply_held`]; a held entry that
+    /// waits again ends nothing), and the host is paired again.
     NotApplied,
 }
 
@@ -1340,6 +1340,22 @@ impl MembershipHost {
         }
     }
 
+    /// Whether a host paired during the account's recovery keeps its
+    /// runtime up (#234 item 2): while it waits on an open list (not frozen,
+    /// faulted or held, not removed by `atem unpair`), or its held entries
+    /// are about to apply. A list whose own state stops it never decides
+    /// its recovery, so it holds nothing.
+    pub fn recovery_holds_runtime(&self, now: &HostNow) -> bool {
+        !self.is_frozen()
+            && self.faulted.is_none()
+            && self.held.is_none()
+            && !self.unpaired
+            && matches!(
+                self.recovery_wait(now),
+                Some(RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect)
+            )
+    }
+
     /// A pairing's held tail, while one is kept.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn held_tail(&self) -> Option<&HeldTail> {
@@ -1400,10 +1416,16 @@ impl MembershipHost {
     /// manager's approval), the held entries are applied as a carriage
     /// (§R9.3: recorded, evaluated, committed), at most a carriage's bounds
     /// a pass; the commit that holds the last one drops the held tail.
-    /// `None` when there is nothing to apply. A carriage of them that stops
-    /// at one of them invalid there ends the attempts of this run (`RecoveryWait::NotApplied`, one runtime.log
-    /// line; the next start tries once more): such a host is paired again.
+    /// `None` when there is nothing to apply, or no carriage can apply now
+    /// (a frozen or faulted list, one `atem unpair` removed: no attempt, no
+    /// line). A carriage of them that stops at one of them invalid there
+    /// ends the attempts of this run (`RecoveryWait::NotApplied`, one
+    /// runtime.log line; the next start tries once more): such a host is
+    /// paired again.
     pub fn apply_held(&mut self, now: &HostNow, fences: &mut dyn Fences) -> Option<CarriageResult> {
+        if self.is_frozen() || self.faulted.is_some() || self.unpaired {
+            return None;
+        }
         if self.recovery_wait(now) != Some(RecoveryWait::TakingEffect) {
             return None;
         }
