@@ -4488,14 +4488,11 @@ host's call on the link with exactly one of:
   connection again on the next ("Acknowledgments" below); it drops the
   socket itself if the Station hasn't within 10 s. The notice is matched to
   the link by its socket, whatever the link's generation, and every
-  connection on that socket counts as the suspended one. On Astation's
-  local link, which stays, it is taken as a refusal of every call kind
-  (this list's rules, its 30 s backoff included), except that its holds end
-  with the suspension: the suspended Station's refusals meanwhile are the
-  suspension's, and once the first page asked after the latest of them
-  reads (the Station serving the link again), or the link generation ends,
-  the acknowledgments it held on that connection go, once, and so do the
-  mailbox's dones. A notice whose socket closed before the host's Station
+  connection on that socket counts as the suspended one. (On Astation's
+  local link it was taken as a refusal of every call kind whose holds
+  ended with the suspension; removed with the local Station proxy, owner
+  decision 2026-12-20: a local link, for pairing only, carries no Station
+  link, and a notice read there is ignored.) A notice whose socket closed before the host's Station
   link took it still makes the acknowledgments sent on that socket go
   again on the next link. Nothing durable moves
   (no cursor, reset mark, control part, owed done or identity), and `atem
@@ -7891,7 +7888,7 @@ step, mailbox step and admission.)
     a native's caught-up channel would otherwise bypass);
   - after an identity change on the live link (§11.4);
   - while a suspension holds (III.5: a relay or routed socket's until a
-    new socket, Astation's local link's until its feed is read again);
+    new socket);
   - `heads` with no announcement of this host's on the socket;
   - a retirement read on the socket after its latest announcement: a
     Station challenge, answered or not (too early, ignored, another

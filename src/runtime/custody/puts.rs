@@ -31,8 +31,7 @@
 //!   at an identity change on the live link (nothing more on that socket,
 //!   host-work-v1 §11.4 "An identity change") and at the Station's
 //!   suspension of this host's service (the delegated host-work design
-//!   III.5: on a relay or routed link nothing more on that socket; on
-//!   Astation's local link, which stays, again at its next `heads`). The
+//!   III.5: nothing more on that socket). The
 //!   driver's own: a slot dropped (its custodian left) or a rotation
 //!   abandoned retires their puts too, so a late answer can't raise a false
 //!   alarm (row 2's review, I1).
@@ -208,14 +207,12 @@ impl CustodyPuts {
         self.moved = true;
     }
 
-    /// The Station suspended this host's service on the link: every live
-    /// put retired, none until the next `heads`; `socket_ends` (a relay or
-    /// routed link): nothing more put on that socket.
-    pub fn on_suspended(&mut self, socket_ends: bool) {
+    /// The Station suspended this host's service on the link, a relay or
+    /// routed one: every live put retired, and nothing more put on that
+    /// socket.
+    pub fn on_suspended(&mut self) {
         self.retire_all();
-        if socket_ends {
-            self.suspended = true;
-        }
+        self.suspended = true;
     }
 
     /// The pass's monotonic time (ms): a put unanswered for 35 s is

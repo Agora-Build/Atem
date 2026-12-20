@@ -83,8 +83,8 @@
 //!    what can grant or lift, a `cover` or a `release`: one under an id
 //!    not counted, issued no later than the floor, may be one replayed
 //!    (`feed_seq` isn't signed, so whoever serves the host the covering
-//!    feed, the Station or a carrier that rewrites its pages such as the
-//!    `:8080` proxy, which signs no release, could re-serve an evicted
+//!    feed, the Station or a carrier that rewrites its pages, which signs
+//!    no release, could re-serve an evicted
 //!    release at a fresh position and lift a hold in force). It is
 //!    `refused` and kept as evidence ([`Why::PossibleReplay`]). A cover
 //!    or release applies when it was issued after every evicted record of
@@ -4927,8 +4927,8 @@ mod control_state_tests {
 
     /// A release the state evicted, re-served at a fresh position of the
     /// covering feed (by anyone who controls feed positions: `feed_seq`
-    /// isn't signed, so the `:8080` proxy or an impostor on 127.0.0.1:8080
-    /// could), would lift a hold in force; issued no later than the newest
+    /// isn't signed, so a carrier that rewrites the pages could), would
+    /// lift a hold in force; issued no later than the newest
     /// evicted record, it is refused as a possible replay (T4a), and the
     /// hold stays.
     #[test]

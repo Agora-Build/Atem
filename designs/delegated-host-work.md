@@ -1096,7 +1096,9 @@ restart; interrupting a turn that has already ended does nothing.
     no gate (§11.4, "Matching a page to its call").
   - **On `:8080`**, Astation proxies the same calls and announcements to the Station unchanged. Records are signed,
     and Astation is a native manager. **New rule:** the host's own device-list fetch (below) and the mailbox calls
-    (II.4.3) are proxied the same way.
+    (II.4.3) are proxied the same way. **Retired (owner decision 2026-12-20):** Astation dropped its local Station
+    proxy and a paired host connects only through the relay; Atem keeps no Station link on a local link, which is for
+    pairing only.
   - **With neither path**, the gate stays closed.
   - **An identity change. Astation's item 15, #120 (Atem's reading that implements it, host-work-v1 §11.4; agreed with Astation for a re-verify on the live link, 2026-11-15, #120 comment 6889906767, and while Astation authenticates the link again, 2026-11-16, #120 comment 6929176743).** A
     link's association is the host identity its socket was authenticated under (its account, device and trust
@@ -3207,8 +3209,9 @@ it (a), and the R9 accounts bound to it (b):
   Category Cc, Cf, Zl or Zp); the open-link notice the same `text`, at most 1 KiB; the channels' router close. On a relay or
   routed link the host retires every live Station call on the socket, closes the gate at once and drops the socket
   itself if the Station hasn't closed it within 10 s; the next connect waits 30 s, the normal connect loop's pace after
-  a suspension; Astation's local link stays, the notice taken there as a refusal of every call kind whose holds end
-  once the Station serves the link again, whatever refusals the suspended Station sent meanwhile. `atem status`: `Relay: not connected (service suspended: <text>;
+  a suspension. (The notice on Astation's local link, taken there as a refusal of every call kind whose holds ended
+  once the Station served the link again, is removed: a paired host connects only through the relay and the local
+  link carries no Station message, owner decision 2026-12-20; one read there is ignored.) `atem status`: `Relay: not connected (service suspended: <text>;
   retrying)`, the text as sent when it begins `service suspended:`, else prefixed, and with `host.delegated`
   `Control feeds: revocations not yet checked (<origin>: service suspended: <text>; retrying)`. **Agreed with
   Astation** (#120 comments 7212501350 and 7213560895, on Atem's proposal in 7207832274; #211): the text rule in both
@@ -3235,12 +3238,9 @@ enforcement are for the built-in Station only.
 
 **Re-enabling.** Service resumes only after authentication, reconnection and the gate's full sync (feeds, device list,
 mailbox). Envelopes past their expiry are dropped, ids deduplicate, and `signed_at_head` and every revocation still
-apply, so nothing stale replays and nothing bypasses a revocation. On Astation's local link, which the suspension
-never drops, this reads as a fresh proof verified on the forwarding association, then the full sync (**agreed with
-Astation, #120 7237859171**): Astation holds the refused association until a fresh proof on the same local
-authentication generation verifies with service restored, or until the next local authentication generation; its
-forwarder asks the fresh challenge 30 s after the refusal, and the host answers one 30 s after the verdict on its
-previous proof. There is no reconnect, no host timer that touches the link and no channel retired.
+apply, so nothing stale replays and nothing bypasses a revocation. (The recovery on Astation's local link, a fresh
+proof on the forwarding association, agreed with Astation, #120 7237859171, is removed with the local Station proxy,
+owner decision 2026-12-20: a host's link is a relay link, which the suspension closes.)
 
 **Custom Stations** are outside Agora.Build's control. They get no account-level events in this version and keep
 their own policy; the Station Builders contract says so (IV row 6).

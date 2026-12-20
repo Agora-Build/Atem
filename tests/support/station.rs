@@ -93,14 +93,10 @@
 //!   any proof, after a refused, suspended or lost one, or one the reader
 //!   refuses is ignored, and kept as ignored
 //!   ([`FakeStation::host_features`]). A new challenge or proof on the
-//!   link, a refusal, a suspension and the link's end retire it. Once a
-//!   suspended account is restored, a link the Station kept (a fake that
-//!   isn't a relay keeps its links through a suspension) is challenged
-//!   afresh 30 s after its last verdict, and again every 5 s until the host
-//!   proves: the host proves again and announces again. The nonces of the
-//!   earlier of those challenges stay good until a proof comes, so a slow
-//!   host's proof of one of them isn't refused (the host answers one at a
-//!   time and ignores the others).
+//!   link, a refusal, a suspension and the link's end retire it. A link a
+//!   fake that isn't a relay keeps through a suspension (the fake on its
+//!   own, a raw client playing the host) is challenged again only when the
+//!   test says: a host's links are relay links, which the Station closes.
 //!
 //! Unlock custody's slots (e2e-encryption.md "Unlock custody (#234)", "The
 //! Station"; the custody plan's row 7(d)), modelled by the shared core's
@@ -249,17 +245,6 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 
 /// The longest [`FakeStation::next_call`] waits; it only bounds a failure.
 const WAIT: Duration = Duration::from_secs(60);
-
-/// A fresh challenge on a link the Station kept through a suspension goes
-/// this long after the link's last verdict (the host's 30 s before a fresh
-/// proof, #120 7237859171, and a margin), and again this often until the host
-/// proves (one it takes as too early is ignored, never queued). The
-/// nonces of the last [`KEPT_NONCES`] such challenges stay good until a
-/// proof comes: a slow host's proof of an earlier one may still be on its
-/// way (the host answers one challenge at a time and ignores the others).
-const FRESH_CHALLENGE: Duration = Duration::from_secs(31);
-const FRESH_CHALLENGE_AGAIN: Duration = Duration::from_secs(5);
-const KEPT_NONCES: usize = 8;
 
 /// What a `control_sync` naming the account's feed from before a reset
 /// gets (the module docs).
@@ -569,14 +554,6 @@ pub struct FakeStation {
     /// What each link that ended had announced until its end.
     announced_at_end: HashMap<u64, Vec<String>>,
     features: Vec<FeaturesSeen>,
-    /// When the last verdict went on each link, and the fresh challenges
-    /// owed on links the Station kept through a suspension, due then (once
-    /// restored).
-    verdict_at: HashMap<u64, Instant>,
-    reprove: HashMap<u64, Instant>,
-    /// The nonces of the earlier fresh challenges on a kept link, still
-    /// good until a proof comes there ([`KEPT_NONCES`]).
-    reprove_nonces: HashMap<u64, Vec<[u8; 32]>>,
     /// The host's trust generation its links below `retired_below` are
     /// associated with ([`FakeStation::reassociate`]): their mailbox calls
     /// name that generation's mailbox.
@@ -674,9 +651,6 @@ impl FakeStation {
             announced: HashMap::new(),
             announced_at_end: HashMap::new(),
             features: Vec::new(),
-            verdict_at: HashMap::new(),
-            reprove: HashMap::new(),
-            reprove_nonces: HashMap::new(),
             prior_gen: host_trust_gen,
             mailboxes: BTreeMap::new(),
             mailboxes_minted: 0,
@@ -767,9 +741,8 @@ impl FakeStation {
 
     /// The account's service again (III.5, "Re-enabling"): new host
     /// connections are routed on their proof again, and the links' calls
-    /// served. A link the Station kept through the suspension whose proof
-    /// had verified (a fake that isn't a relay) is challenged afresh 30 s after
-    /// its last verdict (the module docs), as it is served.
+    /// served. A link a fake that isn't a relay kept through the suspension
+    /// proves again when the test challenges it.
     pub fn restore(&mut self) {
         self.suspended = None;
         *self.relay_suspension.lock().unwrap() = None;
@@ -829,7 +802,6 @@ impl FakeStation {
         self.retire(link);
         self.challenged.insert(link);
         self.relay_nonces.lock().unwrap().remove(&link);
-        self.reprove_nonces.remove(&link);
         self.challenges.insert(link, challenge.nonce);
         challenge
     }
@@ -1418,7 +1390,6 @@ impl FakeStation {
             self.link = Some(link);
             self.last_heads = None;
         }
-        self.challenge_kept_links();
         // No `heads` before the link's proof, when one is required (while
         // suspended they go on: a suspended account's link still hears
         // the Station, which refuses its calls).
@@ -1468,9 +1439,7 @@ impl FakeStation {
         }
         // A new proof retires the link's announcement (#120 7428460136).
         self.retire(link);
-        self.reprove.remove(&link);
-        let earlier = self.reprove_nonces.remove(&link).unwrap_or_default();
-        let mut nonce = self
+        let nonce = self
             .challenges
             .remove(&link)
             .or_else(|| self.relay_nonces.lock().unwrap().remove(&link));
@@ -1484,21 +1453,10 @@ impl FakeStation {
             ),
             None => Err(HostRouteRefusal::Malformed("no challenge on this link")),
         };
-        let mut verdict = match &nonce {
+        let verdict = match &nonce {
             Some(nonce) => verify(nonce),
             None => Err(HostRouteRefusal::Malformed("no challenge on this link")),
         };
-        // A slow host's proof of an earlier fresh challenge on a kept link
-        // (the module docs: its nonce stays good until a proof comes).
-        if verdict.is_err()
-            && let Some((kept, route)) = earlier
-                .iter()
-                .rev()
-                .find_map(|kept| verify(kept).ok().map(|route| (*kept, route)))
-        {
-            nonce = Some(kept);
-            verdict = Ok(route);
-        }
         // A suspended account's proof that verified gets the suspension
         // (III.5); one that doesn't its verifier code (least disclosure).
         let reply = match (&verdict, &self.suspended) {
@@ -1511,7 +1469,6 @@ impl FakeStation {
             self.lost_verdicts -= 1;
         } else {
             self.out.send(link, reply.to_json().to_string());
-            self.verdict_at.insert(link, Instant::now());
         }
         let verified = verdict.is_ok() && self.suspended.is_none() && !lost;
         self.proofs.push(ProofSeen {
@@ -1581,57 +1538,14 @@ impl FakeStation {
                 self.announced_at_end.insert(link, names);
             }
             self.retire(link);
-            self.reprove.remove(&link);
-            self.reprove_nonces.remove(&link);
         }
     }
 
-    /// A suspension retires every link's announcement (#120 7428460136);
-    /// a link the Station keeps (a fake that isn't a relay keeps its links:
-    /// a relay fake's are closed or dropped) owes a fresh challenge once
-    /// restored, 30 s after its last verdict.
+    /// A suspension retires every link's verification and announcement
+    /// (#120 7428460136).
     fn retire_suspended(&mut self) {
-        for link in std::mem::take(&mut self.verified) {
-            if !self.relay && !self.out.ended(link) {
-                let due = self
-                    .verdict_at
-                    .get(&link)
-                    .map_or_else(Instant::now, |at| *at + FRESH_CHALLENGE);
-                self.reprove.insert(link, due);
-            }
-        }
+        self.verified.clear();
         self.announced.clear();
-    }
-
-    /// Once restored, the fresh challenges due on links the Station kept
-    /// through a suspension, each again every 5 s until the host proves.
-    fn challenge_kept_links(&mut self) {
-        if self.suspended.is_some() || self.reprove.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let due: Vec<u64> = self
-            .reprove
-            .iter()
-            .filter(|(_, at)| **at <= now)
-            .map(|(link, _)| *link)
-            .collect();
-        for link in due {
-            if self.out.ended(link) {
-                self.reprove.remove(&link);
-                self.reprove_nonces.remove(&link);
-                continue;
-            }
-            // The challenge this one replaces stays good until a proof
-            // comes ([`KEPT_NONCES`]).
-            let mut earlier = self.reprove_nonces.remove(&link).unwrap_or_default();
-            earlier.extend(self.challenges.get(&link).copied());
-            let excess = earlier.len().saturating_sub(KEPT_NONCES);
-            earlier.drain(..excess);
-            self.challenge(link);
-            self.reprove_nonces.insert(link, earlier);
-            self.reprove.insert(link, now + FRESH_CHALLENGE_AGAIN);
-        }
     }
 
     /// The reference ledger sees a record of the host's account before the

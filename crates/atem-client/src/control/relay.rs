@@ -62,17 +62,17 @@
 //! same id and echoes the call's `after`; a call that names a feed is
 //! answered on that feed. Cursor echoes alone can't tell two calls at the
 //! same cursor apart. [`ControlSyncResult::answers`] is the one matching
-//! decision the host and Astation's `:8080` proxy share; the link
-//! generation, account and genesis captured with the call are the caller's
-//! to compare. A page holds only records strictly after its `after`, so a
+//! decision, here so every reader takes the same; the link generation,
+//! account and genesis captured with the call are the caller's to compare. A page holds only records strictly after its `after`, so a
 //! record at or below it is `malformed`, and a page whose `head` is below
 //! its `after` (the feed went back: the host rescans) holds none.
 //!
 //! **Which host is calling** (I.5.8). No call has a field that names the
 //! caller. The Station takes the calling host from the link's verified
 //! association (its account, root, host, trust generation and connection;
-//! for a call through Astation's `:8080` or a carrier-A link, the
-//! authenticated transport's, else a fresh host-key challenge), and a
+//! for a call on a carrier-A link, the authenticated transport's, else the
+//! host's route proof; no call comes through Astation's `:8080` since the
+//! owner's decision of 2026-12-20), and a
 //! `control_ack` carries the account, root, host and trust generation it
 //! claims only so the Station can refuse any that differ from the link's:
 //! the claim is never the authority.
@@ -612,7 +612,7 @@ impl ControlSyncResult {
     /// records) says the feed went back: the caller marks a rescan from 0
     /// durably and never moves its cursor on it.
     ///
-    /// The one decision the host and Astation's `:8080` proxy share. It
+    /// The one matching decision, here so every reader takes the same. It
     /// compares the two messages only: the caller compares the rest of what
     /// it captured with the call, the authenticated link generation (a page
     /// read on another generation answers nothing), the account and the
@@ -2924,8 +2924,7 @@ mod tests {
         );
     }
 
-    /// The one helper the host and Astation's `:8080` proxy share to tell
-    /// whether a page answers a call: the same `request_id`, origin, feed
+    /// The one helper that tells whether a page answers a call: the same `request_id`, origin, feed
     /// (when the call names one) and `after`. The link generation, account
     /// and genesis captured with the call are the caller's to compare.
     #[test]

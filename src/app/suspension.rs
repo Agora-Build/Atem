@@ -20,11 +20,10 @@
 //!   `runtime/delegated/station.rs`). The Station closes the socket; if it
 //!   hasn't within [`DROP_AFTER`] the host drops it. Either way the next
 //!   attempt waits [`RETRY_AFTER`].
-//! - **On Astation's local link** (the notice): the text is recorded and
-//!   the link is kept (with `host.delegated`, as a refusal of the link's
-//!   every call kind). A paired host has no local link since the owner's
-//!   decision of 2026-12-20 (it connects only through the relay), and the
-//!   local link no longer carries a route proof.
+//! - **Never on Astation's local link**: it carries no Station message
+//!   since Astation dropped its local Station proxy (the local link is for
+//!   pairing only, the owner's decision of 2026-12-20): a notice read there
+//!   is ignored.
 //! - **Never** a fence, revoke, unpair, re-pair, reset or identity change,
 //!   nor a route-proof reconnect: no R9 state moves.
 //!
@@ -32,13 +31,11 @@
 //! (service suspended: <text>; retrying)`; the text as sent when it begins
 //! `service suspended:`, else prefixed, [`shown`]), and with
 //! the control feeds on its `Control feeds:` line too. The text clears at
-//! the next `host_route_ok` or Astation authentication on a relay link; one
-//! read on the local link also when that link ends; with the control feeds
-//! on, any once the Station serves the host
-//! again (its feed gate open, on whatever link). With them off, a
-//! relay's text while Astation's local link is up is shown as the relay's
-//! last answer ([`Suspension::status_text`]). runtime.log gets one line per
-//! text an hour, at most four an hour in all.
+//! the next `host_route_ok` or Astation authentication on a relay link;
+//! with the control feeds on, also once the Station serves the host again
+//! (its feed gate open). While Astation's local link is up (pairing) the
+//! text is shown as the relay's last answer ([`Suspension::status_text`]).
+//! runtime.log gets one line per text an hour, at most four an hour in all.
 //!
 //! The next connect after a suspension waits 30 s, the normal connect
 //! loop's pace after a suspension, even when the link it came on had been
@@ -72,8 +69,6 @@ pub enum SuspendedOn {
     /// An open relay or routed link's notice: its socket
     /// (`AstationClient::socket_id`).
     Relay { socket: u64 },
-    /// Astation's local link: its socket.
-    Local { socket: u64 },
 }
 
 /// The Station's suspension of this host's service, as last read.
@@ -92,12 +87,12 @@ pub struct Suspension {
 
 impl Suspension {
     /// What `atem status` shows of it with the App's link up locally or
-    /// not (`local_link`): the text ([`shown`]); one the relay gave, shown
-    /// while Astation's local link is up, as the relay's last answer (a
-    /// local link says nothing of the relay's service; review M3): `the
-    /// relay last answered: service suspended: <text>`.
+    /// not (`local_link`): the text ([`shown`]); while Astation's local
+    /// link is up, as the relay's last answer (a local link says nothing of
+    /// the relay's service; review M3): `the relay last answered: service
+    /// suspended: <text>`.
     pub fn status_text(&self, local_link: bool) -> String {
-        if local_link && !self.local() {
+        if local_link {
             format!("the relay last answered: {}", self.shown())
         } else {
             self.shown()
@@ -108,18 +103,13 @@ impl Suspension {
     pub fn socket(&self) -> Option<u64> {
         match self.on {
             SuspendedOn::Connect => None,
-            SuspendedOn::Relay { socket } | SuspendedOn::Local { socket } => Some(socket),
+            SuspendedOn::Relay { socket } => Some(socket),
         }
     }
 
     /// What `atem status` shows ([`shown`]).
     pub fn shown(&self) -> String {
         shown(&self.text)
-    }
-
-    /// Read on Astation's local link.
-    pub fn local(&self) -> bool {
-        matches!(self.on, SuspendedOn::Local { .. })
     }
 }
 
@@ -220,45 +210,31 @@ impl App {
         });
     }
 
-    /// The Station's `service_suspended` notice on the open link: recorded
-    /// with its link, for the broker's Station link (`host.delegated`); a
-    /// relay or routed link is dropped [`DROP_AFTER`] later if the Station
-    /// hasn't closed it, and reconnects after [`RETRY_AFTER`]; a local link
-    /// stays.
+    /// The Station's `service_suspended` notice on the open relay or
+    /// routed link: recorded with its link, for the broker's Station link
+    /// (`host.delegated`); the link is dropped [`DROP_AFTER`] later if the
+    /// Station hasn't closed it, and reconnects after [`RETRY_AFTER`]. One
+    /// on Astation's local link, which carries no Station message, is
+    /// ignored.
     pub(super) fn service_suspended(&mut self, text: String) {
+        if matches!(self.astation_client.via(), Some(LinkVia::Local)) {
+            eprintln!(
+                "atem runtime: a service_suspended notice on Astation's local link was ignored (no Station message comes there)"
+            );
+            return;
+        }
         let socket = self.astation_client.socket_id();
-        let local = matches!(self.astation_client.via(), Some(LinkVia::Local));
-        let on = if local {
-            SuspendedOn::Local { socket }
-        } else {
-            SuspendedOn::Relay { socket }
-        };
         self.suspension_notices += 1;
         self.record_suspension(Suspension {
             text,
-            on,
+            on: SuspendedOn::Relay { socket },
             origin: self.astation_client.selected_station_origin(),
             notice: Some(self.suspension_notices),
             link_gen: self.astation_link_gen,
         });
-        if !local {
-            self.suspension_drop = Some(SuspensionDrop {
-                socket,
-                at: Instant::now() + DROP_AFTER,
-            });
-        }
-    }
-
-    /// A Station's `service_suspended` read while Astation's local link
-    /// connected: recorded; the link stays.
-    fn local_link_suspended(&mut self, text: String) {
-        let socket = self.astation_client.socket_id();
-        self.record_suspension(Suspension {
-            text,
-            on: SuspendedOn::Local { socket },
-            origin: self.astation_client.selected_station_origin(),
-            notice: None,
-            link_gen: self.astation_link_gen,
+        self.suspension_drop = Some(SuspensionDrop {
+            socket,
+            at: Instant::now() + DROP_AFTER,
         });
     }
 
@@ -271,13 +247,7 @@ impl App {
                     "atem runtime: … {suppressed} more service_suspended line(s) suppressed (at most {LINES_AN_HOUR} an hour)"
                 );
             }
-            if suspension.local() {
-                eprintln!(
-                    "atem runtime: the Station, through Astation's local link: {shown}; the link stays (no trust or state change)"
-                );
-            } else {
-                eprintln!("atem runtime: relay: {shown}; retrying (no trust or state change)");
-            }
+            eprintln!("atem runtime: relay: {shown}; retrying (no trust or state change)");
         }
         self.status_message = Some(format!("{shown}; retrying"));
         self.service_suspension = Some(suspension);
@@ -288,22 +258,6 @@ impl App {
     pub(super) fn suspension_lifted(&mut self) {
         self.service_suspension = None;
         self.suspension_drop = None;
-    }
-
-    /// Astation's local link connected (`socket`), with the suspension its
-    /// connect read, if any: one read on an earlier local link is gone
-    /// with that link.
-    pub(super) fn local_link_suspension(&mut self, read: Option<String>) {
-        if self
-            .service_suspension
-            .as_ref()
-            .is_some_and(Suspension::local)
-        {
-            self.service_suspension = None;
-        }
-        if let Some(text) = read {
-            self.local_link_suspended(text);
-        }
     }
 
     /// [`DROP_AFTER`] past a relay or routed link's suspension, the link
@@ -385,10 +339,6 @@ mod tests {
         );
         assert_eq!(
             record(SuspendedOn::Relay { socket: 1 }).status_text(false),
-            "service suspended: account disabled at Agora.Build"
-        );
-        assert_eq!(
-            record(SuspendedOn::Local { socket: 1 }).status_text(true),
             "service suspended: account disabled at Agora.Build"
         );
     }
@@ -528,22 +478,20 @@ mod tests {
         assert!(app.suspension_drop.is_none());
     }
 
-    /// B-2 on Astation's local link: recorded as the local link's, the link
-    /// kept (no drop), handed over the same way.
+    /// Astation's local link carries no Station message (the local link is
+    /// for pairing only, the owner's decision of 2026-12-20): a notice read
+    /// there is ignored, nothing recorded or dropped.
     #[tokio::test]
-    async fn the_notice_on_the_local_link_keeps_the_link() {
+    async fn a_notice_on_the_local_link_is_ignored() {
         let _profile = crate::test_profile::temp();
         let mut app = linked(LinkVia::Local, 9);
         app.handle_astation_message(crate::websocket_client::AstationMessage::ServiceSuspended(
             TEXT.into(),
         ))
         .await;
-        assert_eq!(
-            app.service_suspension.as_ref().map(|s| s.on),
-            Some(SuspendedOn::Local { socket: 9 })
-        );
+        assert!(app.service_suspension.is_none());
         assert!(app.suspension_drop.is_none());
-        assert_eq!(app.service_suspension.as_ref().unwrap().notice, Some(1));
+        assert!(app.astation_connected, "the link stays");
     }
 
     /// B-1: a relay connect the Station refused with `service_suspended`
@@ -600,23 +548,22 @@ mod tests {
         assert_eq!(app.astation_connect_error.as_deref(), Some("the advice"));
     }
 
+    /// A relay's authentication or route lifts it; Astation's local link
+    /// connecting keeps it (a local link says nothing of the relay's
+    /// service).
     #[test]
-    fn a_relay_authentication_or_route_lifts_it_and_a_local_link_keeps_a_relay_record() {
+    fn a_relay_authentication_or_route_lifts_it_and_a_local_link_keeps_it() {
         let _profile = crate::test_profile::temp();
         let mut app = app_on(7);
-        app.local_link_suspension(None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.astation_connect_rx = Some(rx);
+        let mut local = crate::websocket_client::AstationClient::new();
+        local.set_via_for_test(LinkVia::Local);
+        tx.send(Ok((local, None))).ok().unwrap();
+        app.poll_astation_connect();
+        assert!(app.astation_connected);
         assert!(app.service_suspension.is_some(), "a relay record stays");
         app.suspension_lifted();
-        assert!(app.service_suspension.is_none());
-        // One read on a local link goes with that link.
-        app.service_suspension = Some(Suspension {
-            text: "t".into(),
-            on: SuspendedOn::Local { socket: 3 },
-            origin: None,
-            notice: None,
-            link_gen: 1,
-        });
-        app.local_link_suspension(None);
         assert!(app.service_suspension.is_none());
     }
 }

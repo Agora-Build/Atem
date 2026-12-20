@@ -176,8 +176,8 @@ const REVOKED: &str = "revoked";
 /// The verified association of the link an ack arrived on: the account and
 /// its root, the host and its trust generation, and the connection (I.5.8,
 /// "Which host is calling"). The Station takes it from the authenticated
-/// link (for a call through Astation's `:8080` or a carrier-A link, the
-/// authenticated transport's), never from the ack.
+/// link (for a call on a carrier-A link, the authenticated transport's),
+/// never from the ack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkAssociation {
     pub account_id: String,

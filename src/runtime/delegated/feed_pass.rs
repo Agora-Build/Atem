@@ -511,8 +511,7 @@ impl HostBridge {
         // Nor before the Station's `heads` on the link generation, as every
         // other call waits for them (§11.4 "Only after the link's
         // `heads`"): the Station refuses a link's calls until it associated
-        // the link (through Astation's `:8080`, until the host's route
-        // proof verified), and a refused ack holds the connection's acks.
+        // the link, and a refused ack holds the connection's acks.
         if self
             .station
             .as_ref()
@@ -695,10 +694,9 @@ impl HostBridge {
     }
 
     /// Review M3: whatever suspension the App recorded (the relay's at a
-    /// connect or on an open link, or the local link's) is lifted once the
-    /// Station serves this host again: its feed gate open, on whatever link
-    /// (a local link's open gate says the account is served again), unless
-    /// a notice still waits for its link.
+    /// connect or on an open link) is lifted once the Station serves this
+    /// host again: its feed gate open, on a relay or routed link, unless a
+    /// notice still waits for its link.
     pub(crate) fn lift_suspension(
         &mut self,
         recorded: &mut Option<crate::app::suspension::Suspension>,
@@ -712,25 +710,6 @@ impl HostBridge {
         {
             *recorded = None;
             self.suspension = None;
-        }
-    }
-
-    /// A local link's suspension ended (the delegated host-work design
-    /// III.5; reviews M2, N1): the Station served the link's feed again
-    /// (the resynchronization read after the latest refusal's backoff,
-    /// whatever refusals came during the suspension), or its link
-    /// generation ended, so the book's hold ends
-    /// ([`super::acks::AckBook::on_resumed`]). The mailbox ends its own done
-    /// hold with its own resynchronization.
-    pub(crate) fn station_resumed(&mut self) {
-        let Some(station) = self.station.as_mut() else {
-            return;
-        };
-        if !station.feed.take_suspension_ended() {
-            return;
-        }
-        if let Feeds::Loaded(feeds) = &mut self.work.feeds {
-            feeds.acks_resumed();
         }
     }
 
@@ -1147,7 +1126,7 @@ impl HostBridge {
         // host-work design III.5), while the gate is closed: its origin and
         // text, as the gate's reason only with no Station link up (the
         // relay refused or closed) or when it came on the link up now
-        // (review N3: a relay's is never the local link's reason).
+        // (review N3: never another socket's reason).
         let suspended = self.suspension.as_ref().filter(|(_, _, socket)| {
             station.feed.closed().is_some()
                 && station

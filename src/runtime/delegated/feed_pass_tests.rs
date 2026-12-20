@@ -1505,8 +1505,7 @@ fn a_relay_suspension_is_lifted_once_the_gate_opens_on_any_link() {
 
 /// Host-work-v1 §11.4 ("When a host acknowledges"): an ack goes on a link
 /// only once the Station's `heads` came on it. A Station serves a link's
-/// calls only once it associated the link (through Astation's `:8080`,
-/// once the host's route proof verified) and refuses them until then; a
+/// calls only once it associated the link and refuses them until then; a
 /// refused ack holds every later ack on its connection, so an ack sent in
 /// that window (results owed at a restart, the cursor's first ack of a
 /// run) held the connection's acks for its whole life
@@ -1545,7 +1544,7 @@ fn acks_wait_for_the_stations_heads_on_each_link() {
         rig.bridge.station.as_mut().unwrap().sync_link(
             Some(2),
             2,
-            || LinkKind::Local,
+            || LinkKind::Relay,
             || Some(ORIGIN.to_string()),
         );
         rig.bridge.feed_advance(clocks_after(1_000));

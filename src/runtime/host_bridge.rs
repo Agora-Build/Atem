@@ -1678,7 +1678,13 @@ impl HostBridge {
             .service_suspension
             .as_ref()
             .map(|s| (s.origin.clone(), s.text.clone(), s.socket()));
-        let link_gen = self.r9_link;
+        // A local link (Astation's `:8080`, for pairing only) carries no
+        // Station link: Astation no longer proxies the Station's calls.
+        let local = matches!(
+            app.astation_client.via(),
+            Some(crate::websocket_client::LinkVia::Local)
+        );
+        let link_gen = self.r9_link.filter(|_| !local);
         // With `host.senders` (the hook's) its `heads` carry the host's
         // own mailbox head (host-work-v1 §11.5 rule 6), and with
         // `host.native_mail` its native mailbox head
@@ -1698,8 +1704,7 @@ impl HostBridge {
         // custody puts while custody runs (dropped when it stops).
         station.set_feeds(self.features.controls);
         station.set_custody(custody);
-        // The pass's clocks first: a new link generation begins now (a
-        // fresh local link's grace runs from it).
+        // The pass's clocks first: a new link generation begins now.
         station.on_clocks(clocks);
         station.sync_link(
             link_gen,
@@ -1945,9 +1950,11 @@ impl HostBridge {
                     .map(StationCall::CustodyPut),
             );
         }
+        // Only on the Station link (a relay link: a local one has none).
+        let linked = station.link().is_some();
         let mut custody_put = false;
         for call in calls {
-            let sent = self.r9_link.is_some()
+            let sent = linked
                 && call
                     .to_text()
                     .is_some_and(|text| cx.client.try_send_wire(text, false).is_ok());
@@ -1989,7 +1996,7 @@ impl HostBridge {
             let Some(text) = self.ack_text(&due) else {
                 continue;
             };
-            if self.r9_link.is_some() && cx.client.try_send_wire(text, false).is_ok() {
+            if linked && cx.client.try_send_wire(text, false).is_ok() {
                 acked.push(due);
             }
         }
@@ -2380,9 +2387,6 @@ impl HostBridge {
             }
             let station = self.r9.take_station_stamped();
             self.station_pass(station, &mut cx);
-            // III.5: a local link's suspension ended with its feed's
-            // resynchronization: the acknowledgments' hold ends with it.
-            self.station_resumed();
             self.lift_suspension(&mut app.service_suspension);
             for (link_gen, handle, why) in overflow {
                 if Some(link_gen) == self.channel_link {
@@ -5627,16 +5631,13 @@ fn r9_channel_link(app: &App) -> Option<u64> {
     (app.r9_channels_up() && !app.station_direct_blocked()).then_some(app.r9_channel_gen)
 }
 
-/// How the App's link reaches the Station: routed on the host's route
-/// proof with no Astation (§R9.7b), else Astation's local link or the
-/// relay.
+/// How the App's relay link reaches the Station: routed on the host's
+/// route proof with no Astation (§R9.7b), else authenticated by Astation.
 fn station_link_kind(app: &App) -> LinkKind {
     if app.astation_routed && !app.astation_connected {
-        return LinkKind::Routed;
-    }
-    match app.astation_client.via() {
-        Some(crate::websocket_client::LinkVia::Local) => LinkKind::Local,
-        _ => LinkKind::Relay,
+        LinkKind::Routed
+    } else {
+        LinkKind::Relay
     }
 }
 
