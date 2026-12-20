@@ -212,6 +212,9 @@ pub struct Approvals {
     rules: Vec<Kept>,
     /// A result like a waiting request's call came (`take_answer_hint`).
     answer_hint: bool,
+    /// Tests: the requests read so far ([`Approvals::read`]).
+    #[cfg(test)]
+    read: usize,
 }
 
 /// A session rule the worker keeps.
@@ -287,6 +290,8 @@ impl Approvals {
             released: 0,
             rules: Vec::new(),
             answer_hint: false,
+            #[cfg(test)]
+            read: 0,
         }
     }
 
@@ -820,6 +825,10 @@ impl Approvals {
     }
 
     fn open(&mut self, id: &str, connected: bool) -> Option<Event> {
+        #[cfg(test)]
+        {
+            self.read += 1;
+        }
         let req_path = self.path("req", id, ".json");
         let opened_ms = mtime_ms(&req_path).unwrap_or_else(now_ms);
         let value = read_capped(&req_path).and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -1147,6 +1156,16 @@ impl Approvals {
     #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.waiting.len()
+    }
+
+    /// Requests read so far (tests). Not [`Approvals::waiting`]: one
+    /// released at once (not this session's, unreadable, no broker) can be
+    /// read and finished within one `poll`, when its hook takes the release
+    /// and ends, and its own parent (a nested hook's shell) reaps it, before
+    /// that poll looks for hooks that ended.
+    #[cfg(test)]
+    pub fn read(&self) -> usize {
+        self.read
     }
 }
 
