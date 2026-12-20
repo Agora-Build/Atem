@@ -132,20 +132,61 @@ impl TestLog {
         self.log.genesis_hash()
     }
 
+    /// The list verified again from its entries. An entry deferred behind a
+    /// pending recovery (signed by its subject: R9.5) is the Recovery Kit
+    /// manager's own view: its client signs only once its recovery took
+    /// effect on its own clock, 24 h after it first saw it, so the list is
+    /// read on from there with every wait ended (a host that first sees the
+    /// recovery now still waits its own 24 h: #234 item 2).
+    fn relist(&mut self) {
+        let verified = Membership::verify_chain(
+            &self.account,
+            &self.genesis_hash(),
+            &self.entries,
+            &self.now,
+        )
+        .unwrap();
+        let mut log = verified.membership;
+        if let Some((index, _)) = verified.deferred {
+            let later = HostNow {
+                wall_ms: self.now.wall_ms + atem_client::membership::RECOVERY_WAIT_MS,
+                mono_ms: self.now.mono_ms + atem_client::membership::RECOVERY_WAIT_MS,
+                boot_id: self.now.boot_id.clone(),
+            };
+            log.advance(&later);
+            let rest: Vec<StrictValue> = self.entries[index..]
+                .iter()
+                .map(|e| {
+                    StrictValue::parse(e.object().to_json().to_string().as_bytes(), usize::MAX)
+                        .unwrap()
+                })
+                .collect();
+            for chunk in rest.chunks(32) {
+                let eval = log.evaluate(chunk, &later);
+                assert!(eval.stop.is_none(), "{:?}", eval.stop);
+                log = eval.next;
+            }
+        }
+        self.log = log;
+    }
+
+    /// An entry by `signer` on the head signed with `key` (in
+    /// [`TestLog::keys`]) and appended; its wire form.
+    pub fn append_with_key(&mut self, signer: &str, key: &KeyId, action: Action) -> Value {
+        let body = self.log.draft(signer, now_wall(), &action);
+        let entry = sign_entry(&self.keys, key, body).unwrap();
+        self.entries.push(entry.clone());
+        self.relist();
+        entry.object().to_json()
+    }
+
     /// An entry by `signer` on the head, signed with its key in
     /// [`TestLog::keys`] and appended; its wire form.
     pub fn append(&mut self, signer: &str, action: Action) -> Value {
         let body = self.log.draft(signer, now_wall(), &action);
         let entry = sign_entry(&self.keys, &auth(signer), body).unwrap();
         self.entries.push(entry.clone());
-        self.log = Membership::verify_chain(
-            &self.account,
-            &self.genesis_hash(),
-            &self.entries,
-            &self.now,
-        )
-        .unwrap()
-        .membership;
+        self.relist();
         entry.object().to_json()
     }
 
@@ -159,12 +200,23 @@ impl TestLog {
         host_trust_gen: u64,
         host_pub: &[u8; 32],
     ) -> Value {
+        self.add_host_pub_by(MAC, host_id, host_trust_gen, host_pub)
+    }
+
+    /// [`TestLog::add_host_pub`] signed by the manager `signer`.
+    pub fn add_host_pub_by(
+        &mut self,
+        signer: &str,
+        host_id: &str,
+        host_trust_gen: u64,
+        host_pub: &[u8; 32],
+    ) -> Value {
         let host = HostRecord {
             host_id: host_id.into(),
             host_trust_gen,
             host_key: PublicKey::new(Alg::Ed25519, host_pub).unwrap(),
         };
-        self.append(MAC, Action::AddHost { host })
+        self.append(signer, Action::AddHost { host })
     }
 
     /// A host's `host_enc_key` entry (II.4.1), signed by the Mac, as
@@ -173,6 +225,18 @@ impl TestLog {
     /// `enc_sig`, copied unchanged, no `retire_previous`.
     pub fn host_enc_key_entry(
         &mut self,
+        host_id: &str,
+        host_trust_gen: u64,
+        enc_pub: &[u8; 32],
+        enc_sig: &[u8],
+    ) -> Value {
+        self.host_enc_key_entry_by(MAC, host_id, host_trust_gen, enc_pub, enc_sig)
+    }
+
+    /// [`TestLog::host_enc_key_entry`] signed by the manager `signer`.
+    pub fn host_enc_key_entry_by(
+        &mut self,
+        signer: &str,
         host_id: &str,
         host_trust_gen: u64,
         enc_pub: &[u8; 32],
@@ -188,22 +252,18 @@ impl TestLog {
             now_wall(),
         )
         .unwrap();
-        self.append(MAC, action)
+        self.append(signer, action)
     }
 
     /// A native device with these roles (P-256 auth key, X25519 enc key).
     pub fn add_native(&mut self, device: &str, roles: &[&str]) -> Value {
-        let s = secret(&format!("{device} auth"));
-        self.keys.insert_p256(auth(device), &s).unwrap();
-        let member = Member {
-            device_id: device.into(),
-            auth_key: PublicKey::new(Alg::P256, &p256_pub(&s)).unwrap(),
-            kind: MemberKind::Native {
-                enc_key: enc_key(&mut self.keys, device),
-                roles: roles.iter().map(|r| Role::parse(r).unwrap()).collect(),
-            },
-        };
-        self.append(MAC, Action::Add { member })
+        self.add_native_by(MAC, device, roles)
+    }
+
+    /// [`TestLog::add_native`] signed by the manager `signer`.
+    pub fn add_native_by(&mut self, signer: &str, device: &str, roles: &[&str]) -> Value {
+        let member = self.native_member(device, roles);
+        self.append(signer, Action::Add { member })
     }
 
     /// A native device with these roles whose auth key is Ed25519: a
@@ -334,11 +394,15 @@ impl TestLog {
     }
 
     fn native_member(&mut self, device: &str, roles: &[&str]) -> Member {
-        let s = secret(&format!("{device} auth"));
-        self.keys.insert_p256(auth(device), &s).unwrap();
+        self.native_member_keyed(device, roles, &secret(&format!("{device} auth")))
+    }
+
+    /// A native member whose P-256 `auth_key` is `s`'s.
+    fn native_member_keyed(&mut self, device: &str, roles: &[&str], s: &[u8; 32]) -> Member {
+        self.keys.insert_p256(auth(device), s).unwrap();
         Member {
             device_id: device.into(),
-            auth_key: PublicKey::new(Alg::P256, &p256_pub(&s)).unwrap(),
+            auth_key: PublicKey::new(Alg::P256, &p256_pub(s)).unwrap(),
             kind: MemberKind::Native {
                 enc_key: enc_key(&mut self.keys, device),
                 roles: roles.iter().map(|r| Role::parse(r).unwrap()).collect(),
@@ -349,7 +413,15 @@ impl TestLog {
     /// A `recovery_add` of a new native manager, signed by the genesis
     /// recovery key (pending 24 h on each host, §R9.5).
     pub fn recovery_add(&mut self, device: &str) -> Value {
-        let member = self.native_member(device, &["control", "manage", "view"]);
+        let s = secret(&format!("{device} auth"));
+        self.recovery_add_keyed(device, &s)
+    }
+
+    /// [`TestLog::recovery_add`] of a device whose P-256 `auth_key` is
+    /// `auth_secret`'s (a kit-restored Astation's ceremony identity, which
+    /// then signs a new host's `add_host`: #234 item 2).
+    pub fn recovery_add_keyed(&mut self, device: &str, auth_secret: &[u8; 32]) -> Value {
+        let member = self.native_member_keyed(device, &["control", "manage", "view"], auth_secret);
         let key = KeyId::new("recovery");
         self.keys.insert_ed25519(key.clone(), &secret("recovery"));
         let body = self
@@ -357,14 +429,7 @@ impl TestLog {
             .draft("recovery", now_wall(), &Action::RecoveryAdd { member });
         let entry = sign_entry(&self.keys, &key, body).unwrap();
         self.entries.push(entry.clone());
-        self.log = Membership::verify_chain(
-            &self.account,
-            &self.genesis_hash(),
-            &self.entries,
-            &self.now,
-        )
-        .unwrap()
-        .membership;
+        self.relist();
         entry.object().to_json()
     }
 
@@ -516,14 +581,7 @@ impl TestLog {
             };
             self.entries.push(entry);
         }
-        self.log = Membership::verify_chain(
-            &self.account,
-            &self.genesis_hash(),
-            &self.entries,
-            &self.now,
-        )
-        .unwrap()
-        .membership;
+        self.relist();
     }
 
     /// The Mac's `add` of service `id` (its Ed25519 key from `secret(id)`)

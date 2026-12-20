@@ -250,6 +250,7 @@ fn every_vectors_file_has_a_runner() {
             "r9-vectors-channel-handshake.json",
             "r9-vectors-delegated-wire.json",
             "r9-vectors-encoding.json",
+            "r9-vectors-held-tail.json", // tests/held_tail.rs
             "r9-vectors-host-envelope.json",
             "r9-vectors-host-route.json",
             "r9-vectors-host-work-control.json",

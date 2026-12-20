@@ -97,6 +97,7 @@ fn the_ceremonys_key_is_handed_out_unset_and_accepted_once_an_entry_sets_it() {
     crate::session_protocol::membership::pairing::pin_at_pairing_locked(
         &pairing,
         &log.log,
+        None,
         HOST,
         1,
         &secret(SEED),

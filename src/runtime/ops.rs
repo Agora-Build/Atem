@@ -505,13 +505,20 @@ async fn await_key<U: OpUi>(
 async fn conclude_verification<U: OpUi>(
     view: &mut AstationClient,
     ui: &U,
-    verification: Result<()>,
+    verification: Result<Option<String>>,
     failed: &'static str,
 ) -> Result<()> {
     settle_encryption(view, ui).await;
-    crate::pair_verify::verification_result(verification, failed, |line| {
+    // The verification's closing line (a pairing during the account's
+    // recovery: when this host is usable), last.
+    let closing = verification.as_ref().ok().cloned().flatten();
+    crate::pair_verify::verification_result(verification.map(|_| ()), failed, |line| {
         ui.print(PrintLevel::Warn, line)
-    })
+    })?;
+    if let Some(line) = closing {
+        ui.print(PrintLevel::Info, &line);
+    }
+    Ok(())
 }
 
 // ── atem pair verify ──
@@ -618,6 +625,8 @@ fn code_answer(answer: Option<AnswerValue>) -> CodeAnswer {
 /// safety code on both sides, then wait for Astation's signed certificate.
 /// Nothing is trusted unless both sides confirm. Every failure after the
 /// commit tells Astation (`verifyAbort`), unless Astation cancelled.
+/// Verified, the line the command ends with, if any: a pairing during the
+/// account's recovery (#234 item 2) says when this host is usable.
 pub(crate) async fn verify_device<U: OpUi>(
     client: &mut AstationClient,
     astation_id: &str,
@@ -625,7 +634,7 @@ pub(crate) async fn verify_device<U: OpUi>(
     raw_agent: Arc<dyn CredAgentApi>,
     ui: &U,
     ceremony: Ceremony,
-) -> Result<()> {
+) -> Result<Option<String>> {
     use crate::memory::device_keys::DeviceKeys;
     use crate::memory::trust::TrustStore;
     use crate::memory::verification::{AstationKeys, Handshake};
@@ -901,8 +910,8 @@ pub(crate) async fn verify_device<U: OpUi>(
         })
         .await
     };
-    let outcome = match applied {
-        Ok(outcome) => outcome,
+    let (outcome, waits_until) = match applied {
+        Ok(applied) => applied,
         Err(error) => {
             let failure = VerifyFailure::local(
                 format!("atem could not apply the verification: {error:#}"),
@@ -930,8 +939,24 @@ pub(crate) async fn verify_device<U: OpUi>(
     if let Some(line) = custody_alarm_cleared(&raw_agent, host_trust_gen).await {
         ui.print(PrintLevel::Info, &line);
     }
-    ui.print(PrintLevel::Info, CUSTODY_FIRST_ROTATION);
-    ui.custody_pending(host_trust_gen);
+    // A pairing during the account's recovery (#234 item 2, option B; owner
+    // decision 2026-12-20): this host's own add_host waits behind it, its
+    // 24 h counted from now on its own clock; custody's first rotation runs
+    // once it takes effect, so the CLI waits for none.
+    let closing = match waits_until {
+        Some(effective_at) => {
+            ui.print(PrintLevel::Info, CUSTODY_AFTER_RECOVERY);
+            Some(recovering_line(
+                effective_at,
+                crate::session_protocol::membership::host_now().wall_ms,
+            ))
+        }
+        None => {
+            ui.print(PrintLevel::Info, CUSTODY_FIRST_ROTATION);
+            ui.custody_pending(host_trust_gen);
+            None
+        }
+    };
     if outcome.key_needed {
         match request_key_after_verification(client, STANDARD.encode(reveal.device_pub)).await {
             None => {
@@ -950,12 +975,28 @@ pub(crate) async fn verify_device<U: OpUi>(
             Some(warning) => ui.print(PrintLevel::Warn, &format!("⚠️  {warning}")),
         }
     }
-    Ok(())
+    Ok(closing)
 }
 
 /// What `atem pair` says after a verification (unlock custody, the custody
 /// plan's row 12): what happens to the storage key next.
 pub(crate) const CUSTODY_FIRST_ROTATION: &str = "This device's storage key goes to its custodians with the runtime's first custody rotation; until it completes, custody is pending.";
+
+/// [`CUSTODY_FIRST_ROTATION`] for a pairing during the account's recovery
+/// (#234 item 2).
+pub(crate) const CUSTODY_AFTER_RECOVERY: &str = "This device's storage key goes to its custodians with the runtime's first custody rotation, once the account's recovery takes effect on this host; until then, custody is pending.";
+
+/// The line a pairing during the account's recovery ends with (#234 item
+/// 2): when this host is usable, in whole hours of it running (the wait
+/// counts on its own clock: time while it is off never counts, and across a
+/// reboot only what was persisted; R9.5).
+pub(crate) fn recovering_line(effective_at: u64, now_wall: u64) -> String {
+    let hours = crate::session_protocol::membership::hours_until(effective_at, now_wall);
+    format!(
+        "This account is recovering; this host is usable after about {hours} more hour{} of running (time while it's off doesn't count), or once another manager approves the recovery.",
+        if hours == 1 { "" } else { "s" }
+    )
+}
 
 /// The line saying the cred agent's custody alarm is cleared by this
 /// pairing's generation `host_trust_gen` (an alarm-driven re-pair, the

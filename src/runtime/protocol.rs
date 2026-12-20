@@ -382,7 +382,10 @@ pub enum Transport {
 pub struct DeviceListStatus {
     /// `open`, `held`, `frozen`, `paused` (a write fault in this run),
     /// `removed` (a `remove_host` of this host committed: remote access is
-    /// off, re-pair) or `failed` (it couldn't be opened).
+    /// off, re-pair), `waiting` (paired during the account's recovery, this
+    /// host's own `add_host` held behind it: #234 item 2), `unusable` (those
+    /// held entries never apply: vetoed, or the list moved on) or `failed`
+    /// (it couldn't be opened).
     pub state: String,
     /// What it means and what to do, one line.
     pub text: String,
@@ -406,6 +409,12 @@ pub struct DeviceListStatus {
     /// reports itself"; `None` from a runtime that doesn't say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_version: Option<u32>,
+    /// `atem status`'s `Authorization:` text when the device list decides
+    /// it: a host paired during the account's recovery (#234 item 2), its
+    /// own `add_host` held behind it (`waiting`, or `unusable` once the
+    /// held entries can never apply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<String>,
 }
 
 /// A recovery waiting on this host's clock (§R9.5).

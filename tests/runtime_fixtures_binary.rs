@@ -2172,8 +2172,10 @@ fn r9_fixtures_run_against_the_real_runtime() {
     // `r9-vectors-resigned-copy` (a current manager's re-signed copy of a
     // former manager's stop, Astation #114); 111 with
     // `r9-vectors-native-envelope` (a native member's sealed object for a
-    // host's native mailbox, designs/offline-tasks.md §1).
-    assert_eq!(files.len(), 111, "the r9 fixture files");
+    // host's native mailbox, designs/offline-tasks.md §1); 112 with
+    // `r9-vectors-held-tail` (a pairing's list held behind a pending
+    // recovery, #234 item 2).
+    assert_eq!(files.len(), 112, "the r9 fixture files");
     let only = std::env::var("ATEM_FIXTURE").ok();
     let mut not_expressible = Vec::new();
     let mut runnable = Vec::new();

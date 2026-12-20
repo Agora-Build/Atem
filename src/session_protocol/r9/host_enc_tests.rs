@@ -210,7 +210,7 @@ fn pin_with_key(
     seed: &str,
 ) -> host_enc::CeremonyKey {
     let key = ceremony_key(p, log, generation, seed).unwrap();
-    pin_at_pairing_locked(p, &log.log, HOST, generation, &secret(seed), &key).unwrap();
+    pin_at_pairing_locked(p, &log.log, None, HOST, generation, &secret(seed), &key).unwrap();
     key
 }
 

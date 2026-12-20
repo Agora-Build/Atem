@@ -62,6 +62,8 @@ pub mod peek;
 pub mod push;
 #[cfg(test)]
 mod push_tests;
+#[cfg(test)]
+mod recovery_wait_tests;
 mod revoked;
 pub mod route;
 #[cfg(test)]
@@ -719,6 +721,27 @@ pub(crate) fn is_mailbox_message_to_host(op: &str) -> bool {
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// A `hello` on a host paired during the account's recovery (#234 item
+/// 2): `busy` with the wait's detail and, while it waits, the pending
+/// recovery and when the host is usable on its clock (the fields
+/// `recovery_pending` carries, which the shared core's reader takes on any
+/// error: Atem's proposal, nothing an older reader refuses).
+fn recovery_wait_error(
+    wait: crate::session_protocol::membership::RecoveryWait,
+    re: Option<&str>,
+) -> SessionError {
+    let mut e = error(code::BUSY, re, Some(wait.detail()));
+    if let crate::session_protocol::membership::RecoveryWait::Waiting {
+        entry_hash,
+        effective_at,
+    } = wait
+    {
+        e.entry_hash = Some(entry_hash);
+        e.effective_at = Some(effective_at);
+    }
+    e
 }
 
 fn error(code: &str, re: Option<&str>, detail: Option<&str>) -> SessionError {
@@ -1875,6 +1898,9 @@ impl R9Host {
                 };
                 match decided {
                     MHello::Frozen => Err(error(code::ACCOUNT_FROZEN, re.as_deref(), None)),
+                    // A pairing's held tail (#234 item 2): this host's own
+                    // `add_host` waits behind the account's recovery.
+                    MHello::RecoveryWait(wait) => Err(recovery_wait_error(wait, re.as_deref())),
                     MHello::NotRecorded => {
                         Err(error(code::BUSY, re.as_deref(), Some(DETAIL_NOT_RECORDED)))
                     }
@@ -1908,6 +1934,8 @@ impl R9Host {
                         re.as_deref(),
                         Some(DETAIL_NOT_RECONCILED),
                     ))
+                } else if let Some(wait) = m.recovery_wait(&now) {
+                    Err(recovery_wait_error(wait, re.as_deref()))
                 } else if membership.more
                     && hello
                         .grant
@@ -4232,7 +4260,10 @@ fn push_suppressed<J: Journal>(parts: &Parts<'_, J>) -> Option<&'static str> {
         DeviceList::Open { m, .. } if m.is_frozen() => Some("device list frozen"),
         DeviceList::Open { m, .. } if m.faulted().is_some() => Some("device list faulted"),
         DeviceList::Open { m, .. } if m.held().is_some() => Some("device list held"),
-        DeviceList::Open { .. } => None,
+        // Paired during the account's recovery (#234 item 2): its own
+        // `add_host` isn't in its committed list yet, so no device would
+        // take a hint it signs.
+        DeviceList::Open { m, .. } => m.recovery_wait(&parts.now.host).map(|w| w.route()),
         DeviceList::Failed(_) => Some("device list failed"),
         DeviceList::None => Some(push::NO_LIST),
     }

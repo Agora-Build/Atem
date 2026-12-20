@@ -3349,6 +3349,35 @@ entry, at most until the wait ends on this host; that happens only on a
 host that first saw `P` well after the devices did. A `recovery_add` or `kit_sig` that verifies only with the
 key of a pending `set_recovery_key` is deferred the same way.
 
+**A host paired during the recovery** (owner decision 2026-12-20, #234
+item 2, option B; designs/account-trust.md §3.6). A new host the subject
+pairs while `P` is pending there first sees `P` at its pairing, so its own
+`add_host` (and `host_enc_key`) is deferred behind it. R9.2's pairing
+accepts that list: every entry verified as it will apply once `P` is in
+effect (`Membership::check_held`, vectors `r9-vectors-held-tail`), only a
+deferral on a pending `recovery_add` allowed. The host pins it up to `P`,
+holds the rest, and waits its own 24 h from the pin (time it runs; it
+keeps its runtime up meanwhile); it admits no `hello` (`busy`, "this host
+waits for the account's recovery", after the `hello`'s carriage applied,
+with `P`'s `entry_hash` and `effective_at` as `recovery_pending` carries
+them: Atem's proposal, nothing an older reader refuses), answers no route
+challenge and begins no custody rotation. Then the held entries apply as
+any carriage. The ceremony and `deviceVerified` are unchanged.
+
+**Atem's reading, for Astation's agreement:** on such a newly paired,
+waiting host only, a `recovery_approve` or `recovery_veto` of `P` by a
+native manager in effect at its committed head (not `P`'s subject, nor a
+manager the held entries add), valid where it stands once `P` is in effect
+and carried after the held entries, applies at once (its first such
+decision only). This departs from "decisions apply in chain order" above:
+in chain order it would wait behind the deferred entries until the wait
+ends there, so no approval could end the new host's wait early. The owner's
+decision has the wait end at the host's own 24 hours or another manager's
+approval, so the approval half is the owner's; a veto cancels `P` there, so
+the held entries never apply and the host is paired again once the account
+is secure (fails closed). An existing host that first saw `P` late still
+follows chain order: aligning it is a separate question for Astation.
+
 **Relay suppression resistance.**
 
 - Pending entries and their decisions are log entries carried like any

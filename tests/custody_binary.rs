@@ -1093,3 +1093,118 @@ fn atem_pair_stops_a_previous_releases_agent_and_completes() {
     assert!(!asked.iter().any(|op| op == "load_unlocked"), "{asked:?}");
     assert!(!rig.plain_keys());
 }
+
+/// #234 item 2 (option B; owner decision 2026-12-20): `atem pair` during
+/// the account's recovery, after a Recovery Kit restore where every manager
+/// was lost. The kit manager (Astation, restored as dev-kit) signed this
+/// host's `add_host` and `host_enc_key` once its own 24 h passed; this host
+/// first sees the recovery at its pairing, so both wait behind it. The
+/// ceremony is unchanged: the list is pinned up to the recovery with the
+/// rest held, and `atem pair` ends saying the account is recovering and
+/// when the host is usable (on its own clock), waiting for no custody
+/// rotation. Meanwhile the host proves no route (none of its relay links'
+/// challenges answered) and begins no rotation; `atem status` says it
+/// waits. 24 hours later on the debug host clock the held entries apply,
+/// the relay link reconnects and proves its route, and the first rotation
+/// (`pairing`) seals the storage key for both custodians at the head (the
+/// lost Mac, still a member, and the kit manager) and completes.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rotates() {
+    let mut rig = Rig::start(Setup::pairing(1));
+    let mut ceremony = Ceremony::recovering(ACCOUNT, KIT);
+    let (mut cli, _, seen) = pair(&mut rig, &mut ceremony, &[]);
+    cli_wrote(&cli, "This account is recovering");
+    assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
+    let written = cli.written();
+    for line in [
+        "Device verified with Astation",
+        "This device's storage key goes to its custodians with the runtime's first custody rotation, once the account's recovery takes effect on this host; until then, custody is pending.",
+        "This account is recovering; this host is usable after about 24 more hours of running (time while it's off doesn't count), or once another manager approves the recovery.",
+    ] {
+        assert!(written.contains(line), "{line:?} in:\n{written}");
+    }
+    assert!(
+        !written.contains("Waiting up to"),
+        "no custody wait: {written}"
+    );
+    assert!(
+        !seen.iter().any(|kind| kind == "storageKeyRotate"),
+        "{seen:?}"
+    );
+    // Pinned up to the recovery, the rest held.
+    assert_eq!(rig.head(), 2, "genesis and the kit manager's recovery_add");
+    // Waiting: no proof, nothing put; atem status says so.
+    rig.serve_for(3_000);
+    assert!(rig.station().proofs().is_empty(), "no route proof");
+    assert_eq!(rig.puts(), 0);
+    rig.custody_line("waiting for the account's recovery", |l| {
+        l.starts_with(
+            "waits for the account's recovery (usable after about 24 h more of this host running)",
+        )
+    });
+    // Read until the runtime answered the passive look (a busy runtime may
+    // miss its 500 ms).
+    let mut out = String::new();
+    rig.serve_until("atem status from the runtime", |rig| {
+        out = rig.sandbox.atem(&["status"]).0;
+        out.contains("Authorization:  not authorized (paired, waiting")
+    });
+    let status = |name: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}:")))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| panic!("no {name} line in:\n{out}"))
+    };
+    for (name, start) in [
+        (
+            "Device list",
+            "paired, waiting for the recovery (usable after about 24 h more of this host running);",
+        ),
+        (
+            "Authorization",
+            "not authorized (paired, waiting for the account's recovery: usable after about 24 h more of this host running, or once another manager approves it)",
+        ),
+        ("Relay", "connected via relay ("),
+    ] {
+        assert!(status(name).starts_with(start), "{name}: {}", status(name));
+    }
+    assert!(
+        status("Relay").ends_with("no r9 route yet: waiting for the account's recovery)"),
+        "{}",
+        status("Relay")
+    );
+    assert_eq!(
+        written.trim_end().lines().last(),
+        Some(
+            "This account is recovering; this host is usable after about 24 more hours of running (time while it's off doesn't count), or once another manager approves the recovery."
+        ),
+        "the last line"
+    );
+    assert_eq!(rig.custody_status()["pending"], true);
+    // 24 h on the host's clock: the held entries apply, the relay link
+    // reconnects to prove its route, and the first rotation completes.
+    rig.a_day_later();
+    rig.link = rig.next_link(rig.link);
+    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    assert_eq!(rig.head(), 4, "its add_host and host_enc_key committed");
+    rig.heads();
+    rig.until_complete(1);
+    rig.custody_line("sealed for both custodians", |l| {
+        l == "sealed for 2 custodians (epoch 1, generation 1)"
+    });
+    assert!(
+        rig.custody_lines()
+            .iter()
+            .any(|l| l.starts_with("custody epoch 1 (generation 1) begun (pairing)")),
+        "{:?}",
+        rig.custody_lines()
+    );
+    assert!(
+        !rig.plain_keys(),
+        "the plain file goes at the first rotation"
+    );
+}

@@ -5023,6 +5023,8 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
     };
     MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    // Nothing held: no recovery wait keeps the runtime up (#234 item 2).
+    assert!(!bridge.recovery_holds_runtime());
     route::set(&handle, bridge.route_state());
     let mut link = LinkRoute::new(handle.clone(), ROOM, ATEM_ID);
     let first = HostChallenge::new(ROOM);
@@ -5320,6 +5322,102 @@ fn a_removal_no_entry_names_claims_no_entry() {
         host_removed_text(removed),
         "this host was removed from the device list; remote access is off; re-pair: atem unpair, then atem pair"
     );
+}
+
+/// #234 item 2 (option B; owner decision 2026-12-20): a host paired during
+/// the account's recovery, its own `add_host` held behind the kit manager's
+/// pending `recovery_add`. The list opens and its key loads (the held
+/// `add_host`'s), but the route signs no proof (it isn't in its committed
+/// list yet), and the device list's status says it waits, with when, from
+/// the runtime and from the files alike; the Authorization line says so
+/// too.
+#[test]
+fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
+    use crate::session_protocol::membership::r9log::{TestLog, secret};
+    use crate::session_protocol::membership::{
+        HostPin, MembershipHost, RECOVERY_WAIT_ROUTE, passive_recovery_wait, passive_status,
+    };
+    use crate::session_protocol::r9::route::{self, LinkRoute, RouteState};
+    use atem_client::host_route::HostChallenge;
+    use atem_client::membership::{HeldTail, Membership};
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("journal");
+    let mut log = TestLog::genesis(ACCOUNT, &secret("lost mac"));
+    log.recovery_add_keyed("dev-kit", &secret("bridge astation"));
+    let host_pub = ed25519_dalek::SigningKey::from_bytes(&secret("bridge host"))
+        .verifying_key()
+        .to_bytes();
+    log.add_host_pub_by("dev-kit", DEVICE, TRUST_GEN, &host_pub);
+    let verified =
+        Membership::verify_chain(ACCOUNT, &log.genesis_hash(), &log.entries, &log.now).unwrap();
+    let (index, on) = verified.deferred.expect("held behind the recovery");
+    let held = HeldTail {
+        on,
+        entries: log.entries[index..].to_vec(),
+    };
+    let pairing = sources.paths.pairing.clone();
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    crate::session_protocol::membership::store::private_dir(&journal).unwrap();
+    MembershipHost::pin_locked(
+        &pairing,
+        &journal,
+        &pin,
+        &verified.membership,
+        Some(&held),
+        &secret("bridge host"),
+        None,
+    )
+    .unwrap();
+    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    assert!(
+        matches!(bridge.route_state(), RouteState::Off(why) if why == RECOVERY_WAIT_ROUTE),
+        "no proof while waiting"
+    );
+    let handle = route::new_handle();
+    route::set(&handle, bridge.route_state());
+    let text = HostChallenge::new("astation-room").to_json().to_string();
+    assert_eq!(
+        LinkRoute::new(handle, "astation-room", "atem-x").answer(&text),
+        None
+    );
+    let status = bridge.device_list_status().expect("a pinned list");
+    assert_eq!(status.state, "waiting");
+    assert!(
+        status.text.starts_with(
+            "paired, waiting for the recovery (usable after about 24 h more of this host running)"
+        ),
+        "{}",
+        status.text
+    );
+    assert!(
+        status
+            .authorization
+            .as_deref()
+            .is_some_and(|a| a.starts_with(
+                "not authorized (paired, waiting for the account's recovery: usable after about 24 h more of this host running"
+            )),
+        "{status:?}"
+    );
+    // The files, with no runtime: the same.
+    let (state, passive, _, _) = passive_status(&pairing).expect("the files");
+    assert_eq!(state, "waiting");
+    assert_eq!(
+        passive,
+        "paired, waiting for the recovery (usable after about 24 h more of this host running)"
+    );
+    assert!(passive_recovery_wait(&pairing).is_some());
+    // The runtime stays up while it waits on an open list (re-review M3)…
+    assert!(bridge.recovery_holds_runtime());
+    drop(bridge);
+    // …and not once the list's own state stops it (a freeze file that
+    // doesn't read: frozen).
+    crate::paths::write_test_file(&pairing.freeze, b"{damaged");
+    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    assert!(!bridge.recovery_holds_runtime());
 }
 
 /// §R9.7b: a frozen device list answers no challenge.

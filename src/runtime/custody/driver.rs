@@ -143,6 +143,10 @@ pub struct ListFacts {
     /// Why no copy may be written now: frozen, held, faulted, or stopped at
     /// a deferred entry ([`DEFERRED_STOP`]; ruling O3).
     pub unreconciled: Option<String>,
+    /// Paired during the account's recovery (#234 item 2): this host's own
+    /// `add_host` held behind it, the `Custody:` line's words for that (no
+    /// rotation begins, [`Self::removed`] reads true, until it applies).
+    pub waiting: Option<String>,
 }
 
 /// [`ListFacts::unreconciled`] for a list stopped at a deferred entry: no
@@ -1556,6 +1560,11 @@ impl Driver {
     pub fn status_line(&self, facts: &Facts) -> String {
         if self.before_custody() {
             return crate::memory::custody::BEFORE_CUSTODY_LINE.into();
+        }
+        // Paired during the account's recovery (#234 item 2): nothing begins
+        // until this host's own `add_host` applies.
+        if let Some(waiting) = facts.list.as_ref().and_then(|l| l.waiting.as_deref()) {
+            return waiting.into();
         }
         // Removed from its own list: whatever it sealed last, custody
         // stopped (the list's own state, said first, aside).

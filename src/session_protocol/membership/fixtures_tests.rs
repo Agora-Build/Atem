@@ -966,6 +966,9 @@ impl Runner {
             Hello::NotRecorded => {
                 json!({"op": "error", "code": "busy", "detail": DETAIL_NOT_RECORDED})
             }
+            Hello::RecoveryWait(wait) => {
+                json!({"op": "error", "code": "busy", "detail": wait.detail()})
+            }
             Hello::Reconcile(_) => unreachable!("`hello` reconciles or refuses"),
         };
         self.deliver(client, reply);

@@ -137,6 +137,9 @@ pub fn not_expressible(scenario: &Value) -> Option<String> {
         (Some("vectors"), _) if name == "r9-vectors-station-binding" => {
             "a native manager's Station binding proof (delegated host-work III.5 (b)), between a native app and the Station that minted its challenge, no host process (hosts never see it): crates/atem-client/tests/station_binding.rs (the shared core's station_binding), crates/atem-client-ffi/tests/station_binding.rs (the production export) and scripts/check-r9-vectors.py".into()
         }
+        (Some("vectors"), _) if name == "r9-vectors-held-tail" => {
+            "a pairing's device list held behind a pending recovery_add (#234 item 2) and the decisions behind it, judged by the shared core: crates/atem-client/tests/held_tail.rs; the host's side runs in src/session_protocol/membership/pairing_tests.rs, src/session_protocol/r9/recovery_wait_tests.rs, tests/membership_binary.rs and tests/custody_binary.rs (a host paired during the recovery); scripts/check-r9-vectors.py".into()
+        }
         (Some("vectors"), _) if name == "r9-vectors-verifier-report" => {
             "a member's signed verifier report (R9.2 \"How a verifier reports itself\"), between a native app, an SDK process or a bot and the signer that minted its challenge, no host process: crates/atem-client/tests/verifier_report.rs (the shared core's member_report), crates/atem-client-ffi/tests/verifier_report.rs (the production export) and scripts/check-r9-vectors.py".into()
         }

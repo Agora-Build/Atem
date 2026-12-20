@@ -166,6 +166,16 @@ impl HostBridge {
                 None
             };
             let host_id = &m.pin_of().host_id;
+            // Paired during the account's recovery (#234 item 2): like
+            // "removed", a reading of an open committed head (the list's own
+            // state, said first, aside). Its `add_host` isn't in the list
+            // yet, so `host_removed` blocks every copy meanwhile.
+            let now = crate::session_protocol::membership::host_now();
+            let open = unreconciled.is_none_or(|why| why == DEFERRED_STOP);
+            let waiting = m
+                .recovery_wait(&now)
+                .filter(|_| open)
+                .map(|wait| wait.custody_text(now.wall_ms));
             ListFacts {
                 head_seq: head.seq,
                 host_trust_gen: membership.host(host_id).map(|h| h.host_trust_gen),
@@ -175,6 +185,7 @@ impl HostBridge {
                 .is_some(),
                 custodians,
                 unreconciled: unreconciled.map(str::to_string),
+                waiting,
             }
         });
         let station = self.station.as_ref();
