@@ -722,22 +722,21 @@ Both peers must use matching encryption/geofence or audio fails silently. `enabl
 
 ### Astation connections
 
-Atem tries a configured direct endpoint first and then the identity relay after
-it is paired: the identity room is the paired Astation's. Direct and relay
-connections use the same device session, so one Atem can move between networks
-without pairing again; `atem unpair` stops both.
+Atem pairs through a configured direct endpoint first, else the identity
+relay. Once paired (its device list pinned), it connects only through the
+identity relay, the paired Astation's room (owner decision 2026-12-20): the
+direct endpoint is for pairing. Direct and relay connections use the same device
+session; `atem unpair` stops both.
 
-| Atem location | Endpoint | First connection | Internet required |
-|---------------|----------|------------------|-------------------|
-| Same Mac | `ws://127.0.0.1:8080/ws` | Transparent same-user proof | No |
-| Another LAN machine | `ws://<astation-ip>:8080/ws` | Approve pairing in Astation | No |
+| Atem location | Pairing endpoint | Pairing | Internet required once paired |
+|---------------|------------------|---------|-------------------------------|
+| Same Mac | `ws://127.0.0.1:8080/ws` | Transparent same-user proof | Yes |
+| Another LAN machine | `ws://<astation-ip>:8080/ws` | Approve pairing in Astation | Yes |
 | Remote network | Public WSS identity relay | Approve pairing in Astation | Yes |
 
 All paths use device authentication v2. Astation sends a fresh challenge; Atem
 proves possession of the local bootstrap token or its saved device-session token
-with HMAC-SHA256. A session ID by itself is not accepted. Same-Mac operation
-continues when Wi-Fi is disabled, and LAN operation needs no relay once the IP is
-configured.
+with HMAC-SHA256. A session ID by itself is not accepted.
 
 Direct LAN currently uses plaintext `ws://`. Authentication prevents a stolen
 session ID from being sufficient, but it proves Atem to Astation only: Atem does

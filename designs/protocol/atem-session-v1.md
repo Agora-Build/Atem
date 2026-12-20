@@ -4487,7 +4487,12 @@ host-work design I.5.8, "Which host is calling": where a call through
 `:8080` can't be tied to its host, the Station requires a fresh host-key
 challenge proof, which the host answers through the proxy; built with
 the control feeds on: an opted-in host, or one in host-work-v1 §11's
-controls-only mode).
+controls-only mode). **Not used since the owner's decision of
+2026-12-20** (Astation dropped its local Station proxy, #234
+7879564098): a paired host (a pinned list, or the control feeds on)
+connects only through the relay, its local link for pairing only
+(designs/astation-connection.md, "Connection order"); what follows stays
+built until its follow-up PR.
 On Astation's local link, Astation's proxy forwards the selected
 Station's `host_challenge{nonce, room}`, the host's `host_route{proof}`
 and the Station's verdict unchanged; a native login or session proof is

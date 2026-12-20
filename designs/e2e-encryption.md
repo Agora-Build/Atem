@@ -1347,6 +1347,12 @@ copy's head is older than that removal, until the host rotates.
     build since the cutover, row 13), with the Station link's device-list
     part and the custody puts on every link kind, the control feeds off
     included (host-work-v1 §11.4).
+  - **Relay only (owner decision 2026-12-20).** Astation dropped its local
+    Station proxy (#234 7879564098), so a paired host (a pinned list, or
+    the control feeds on) connects only through the relay, and its custody
+    puts go on its relay or routed link: the local link is for pairing
+    (designs/astation-connection.md, "Connection order"). The proxy-kind
+    proof stays in the code for its follow-up PR.
 - **Reading.** A custodian reads
   `GET /api/remote/v1/logs/{genesis}/hosts/{host_id}/custody/{device_id}`.
   - It is authorized per custodian device: the caller authenticates as
