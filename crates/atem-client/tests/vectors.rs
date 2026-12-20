@@ -2282,6 +2282,22 @@ fn push_hint() {
         run.get(field);
     }
     run.pass("unlock_*: run by tests/unlock_carrier.rs");
+    // The task_status entries (designs/offline-tasks.md §4.4): their runner
+    // is tests/task_hint.rs (`the_push_hint_files_task_vectors`).
+    for field in [
+        "task_status",
+        "task_status_acks",
+        "task_status_cross_kind",
+        "task_status_details",
+        "task_status_invalid",
+        "task_status_invalid_acks",
+        "task_status_invalid_facts",
+        "task_status_note",
+        "task_status_sequences",
+    ] {
+        run.get(field);
+    }
+    run.pass("task_status*: run by tests/task_hint.rs");
     run.finish();
 }
 

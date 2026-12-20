@@ -51,6 +51,21 @@
 //! refuse it `malformed`; no host sends it while `host.unlock` is
 //! unadvertised.
 //!
+//! A fourth kind, **`task_status`** (designs/offline-tasks.md §4.4, feature
+//! `host.task_hints`; agreed in principle with Astation, #120 7689760742
+//! item 11), tells a native task's sender device that its task was taken or
+//! settled: [`task_hint`] builds the one hint, the task's id, state and
+//! detail sealed to that device's `enc_key` ([`TaskPlain`]);
+//! [`TaskHint::verify`] reads it as strictly as an alert's hint,
+//! [`TaskHint::open`] opens it. Its identity is the task's `hint_id` (a
+//! UUID v4 the host draws at admission, never the task id) with the hint's
+//! `created_at` and its device ([`TaskHintKey`], [`Identity::Task`]): a task
+//! has a hint at admission and one at its settling, and the later one
+//! dominates the earlier one ([`HintBook::offer_task`], [`RelayLedger`]),
+//! as a resolved hint dominates its opens. The other verifiers refuse it
+//! `malformed`, and its verifier theirs; no host sends it while
+//! `host.task_hints` is unadvertised.
+//!
 //! Identity of a hint or seen: `(account_id, genesis_hash, host_id,
 //! host_trust_gen, session_id, process_gen, approval_id)`, plus `state` and
 //! `recipient.device_id` for a hint and `device_id` for a seen; every match,
@@ -103,6 +118,12 @@ pub const ALERT_KIND: &str = "outcome_unknown";
 /// The `kind` of the `unlock_requested` hint, open and resolved (and of
 /// their ack entries).
 pub const UNLOCK_KIND: &str = "unlock_requested";
+/// The `kind` of the `task_status` hint (and of its ack entry).
+pub const TASK_KIND: &str = "task_status";
+/// A `task_status` hint's sealed `detail` is at most this long: an alert's
+/// reason's bound, so the hint stays a small push payload. The host cuts a
+/// longer detail back ([`task_hint_detail`]); `work_query` reads it whole.
+pub const MAX_TASK_DETAIL_BYTES: usize = 256;
 
 // -------------------------------------------------------------- identity
 
@@ -305,6 +326,74 @@ impl UnlockKey {
     }
 }
 
+/// The task a `task_status` hint is about, as the body names it: the task's
+/// own `hint_id` (a UUID v4 the host draws at the task's admission and keeps
+/// on its record, never the task id, which stays sealed) within the host's
+/// account, genesis and trust generation. Every hint of one task shares it,
+/// so its notifications collapse on it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskHintKey {
+    pub account_id: String,
+    /// Lowercase hex (a public value: ordered for maps).
+    pub genesis_hash: String,
+    pub host_id: String,
+    pub host_trust_gen: u64,
+    /// The task's `hint_id`.
+    pub hint_id: String,
+}
+
+impl TaskHintKey {
+    /// The task whose `hint_id` this is, on host `host_id` (at
+    /// `host_trust_gen`) of the account `log` names.
+    pub fn new(log: &Membership, host_id: &str, host_trust_gen: u64, hint_id: &str) -> Self {
+        TaskHintKey {
+            account_id: log.account_id().into(),
+            genesis_hash: log.genesis_hash().to_hex(),
+            host_id: host_id.into(),
+            host_trust_gen,
+            hint_id: hint_id.into(),
+        }
+    }
+
+    fn fields(&self, out: &mut Map<String, Value>) {
+        out.insert("account_id".into(), json!(self.account_id));
+        out.insert("genesis_hash".into(), json!(self.genesis_hash));
+        out.insert("host_id".into(), json!(self.host_id));
+        out.insert("host_trust_gen".into(), json!(self.host_trust_gen));
+        out.insert("hint_id".into(), json!(self.hint_id));
+    }
+
+    /// The five fields, read strictly: non-empty account and host, the
+    /// genesis as 64 lowercase hex, a generation from 1 to 2^53−1, a
+    /// lowercase UUID v4.
+    fn read(o: &Map<String, Value>) -> Result<TaskHintKey> {
+        let s = |k: &'static str| -> Result<String> {
+            o.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(Error::Malformed(k))
+        };
+        Ok(TaskHintKey {
+            account_id: s("account_id")?,
+            genesis_hash: Hash32::from_hex(&s("genesis_hash")?)?.to_hex(),
+            host_id: s("host_id")?,
+            host_trust_gen: o
+                .get("host_trust_gen")
+                .and_then(Value::as_u64)
+                .filter(|g| (1..=crate::canonical::MAX_SAFE_INTEGER).contains(g))
+                .ok_or(Error::Malformed("host_trust_gen"))?,
+            hint_id: s("hint_id").and_then(|id| {
+                if is_uuid_v4(&id) {
+                    Ok(id)
+                } else {
+                    Err(Error::Malformed("hint_id"))
+                }
+            })?,
+        })
+    }
+}
+
 /// The full identity (`push_ack` entries name it).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Identity {
@@ -334,11 +423,18 @@ pub enum Identity {
     UnlockResolved {
         key: UnlockKey,
     },
+    /// A `task_status` hint: its task's `hint_id`, its own `created_at` (a
+    /// task has one at admission and one at its settling) and its device.
+    Task {
+        key: TaskHintKey,
+        created_at: u64,
+        device_id: String,
+    },
 }
 
 impl Identity {
-    /// The approval an identity is about; none for an alert's or an
-    /// unlock's.
+    /// The approval an identity is about; none for an alert's, an unlock's
+    /// or a task's.
     pub fn key(&self) -> Option<&ApprovalKey> {
         match self {
             Identity::Open { key, .. }
@@ -346,7 +442,16 @@ impl Identity {
             | Identity::Seen { key, .. } => Some(key),
             Identity::Alert { .. }
             | Identity::UnlockOpen { .. }
-            | Identity::UnlockResolved { .. } => None,
+            | Identity::UnlockResolved { .. }
+            | Identity::Task { .. } => None,
+        }
+    }
+
+    /// The task a `task_status` hint's identity is about.
+    pub fn task_key(&self) -> Option<&TaskHintKey> {
+        match self {
+            Identity::Task { key, .. } => Some(key),
+            _ => None,
         }
     }
 
@@ -394,6 +499,16 @@ impl Identity {
                 key.fields(&mut o);
                 o.insert("state".into(), json!("resolved"));
             }
+            Identity::Task {
+                key,
+                created_at,
+                device_id,
+            } => {
+                o.insert("kind".into(), json!(TASK_KIND));
+                key.fields(&mut o);
+                o.insert("created_at".into(), json!(created_at));
+                o.insert("device_id".into(), json!(device_id));
+            }
         }
         Value::Object(o)
     }
@@ -437,6 +552,23 @@ impl Identity {
                 return Err(Error::Malformed("unknown field in an ack"));
             }
             return Ok(identity);
+        }
+        // A task hint's ack (Atem's reading, for Astation's agreement):
+        // `kind`, its five identity fields, the hint's `created_at` and the
+        // device, exactly.
+        if o.get("kind").and_then(Value::as_str) == Some(TASK_KIND) {
+            if o.len() != 8 {
+                return Err(Error::Malformed("unknown field in an ack"));
+            }
+            return Ok(Identity::Task {
+                key: TaskHintKey::read(o)?,
+                created_at: o
+                    .get("created_at")
+                    .and_then(Value::as_u64)
+                    .filter(|t| *t <= crate::canonical::MAX_SAFE_INTEGER)
+                    .ok_or(Error::Malformed("created_at"))?,
+                device_id: device()?,
+            });
         }
         let key = ApprovalKey::read(o)?;
         let (identity, n) = match (
@@ -2082,6 +2214,410 @@ fn unlock_identity(key: &UnlockKey, state: &UnlockHintState) -> Identity {
     }
 }
 
+// ------------------------------------------------ the task_status hint
+
+/// The sealed plaintext of a `task_status` hint:
+/// `jcs({"detail":…, "state":…, "task_id":…})` (designs/offline-tasks.md
+/// §4.4): the task (a native's, so a UUID v4), its state when the host signed
+/// the hint (any but `outcome_unknown`, which keeps its own alert hint), and
+/// its detail, at most [`MAX_TASK_DETAIL_BYTES`] with no control (Cc) or
+/// format (Cf) character, empty allowed (a queued task has none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPlain {
+    pub task_id: String,
+    pub state: crate::session::host_work::WorkState,
+    pub detail: String,
+}
+
+/// The `detail` a host seals for a task whose detail is `detail`: every
+/// control (Cc) and format (Cf) character left out, then cut back to a
+/// whole character within [`MAX_TASK_DETAIL_BYTES`] (Atem's reading, for
+/// Astation's agreement: the hint is a notification; `work_query` reads the
+/// detail whole).
+pub fn task_hint_detail(detail: &str) -> String {
+    let mut out = String::new();
+    for c in detail
+        .chars()
+        .filter(|c| !c.is_control() && !crate::session::framing::is_format(*c))
+    {
+        if out.len() + c.len_utf8() > MAX_TASK_DETAIL_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl TaskPlain {
+    fn check(&self) -> Result<()> {
+        if !is_uuid_v4(&self.task_id) {
+            return Err(Error::Malformed("task_id"));
+        }
+        if self.state == crate::session::host_work::WorkState::OutcomeUnknown {
+            return Err(Error::Malformed("state"));
+        }
+        if self.detail.len() > MAX_TASK_DETAIL_BYTES
+            || self
+                .detail
+                .chars()
+                .any(|c| c.is_control() || crate::session::framing::is_format(c))
+        {
+            return Err(Error::Malformed("detail"));
+        }
+        Ok(())
+    }
+
+    fn bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.check()?;
+        Ok(Zeroizing::new(
+            jcs(&json!({
+                "detail": self.detail,
+                "state": self.state,
+                "task_id": self.task_id,
+            }))?
+            .into_bytes(),
+        ))
+    }
+
+    /// Exactly the canonical three fields (anything else refused).
+    fn parse(plain: &[u8]) -> Result<TaskPlain> {
+        let value =
+            crate::canonical::parse_strict(plain, 4096, crate::canonical::Numbers::IntegersOnly)?;
+        let o = value.as_object().ok_or(Error::Malformed("plaintext"))?;
+        if o.len() != 3 {
+            return Err(Error::Malformed("plaintext fields"));
+        }
+        let field = |k: &'static str| -> Result<String> {
+            o.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(Error::Malformed(k))
+        };
+        let parsed = TaskPlain {
+            task_id: field("task_id")?,
+            state: serde_json::from_value(Value::String(field("state")?))
+                .map_err(|_| Error::Malformed("state"))?,
+            detail: field("detail")?,
+        };
+        if *parsed.bytes()? != plain {
+            return Err(Error::Malformed("plaintext not canonical"));
+        }
+        Ok(parsed)
+    }
+}
+
+/// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
+/// u64(host_trust_gen), "task_status", hint_id, u64(created_at),
+/// u64(expires_at), device_id, enc_kid])`: an alert's layout (11 fields)
+/// with this kind and the `hint_id`, so no kind's sealed part opens as
+/// another's.
+pub fn task_seal_info(
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_kid: &str,
+) -> Result<Vec<u8>> {
+    let genesis = Hash32::from_hex(&key.genesis_hash)?;
+    Ok(enc(&[
+        domain::PUSH_SEAL.as_bytes(),
+        key.account_id.as_bytes(),
+        genesis.as_bytes(),
+        key.host_id.as_bytes(),
+        &u64_field(key.host_trust_gen),
+        TASK_KIND.as_bytes(),
+        key.hint_id.as_bytes(),
+        &u64_field(created_at),
+        &u64_field(expires_at),
+        device_id.as_bytes(),
+        enc_kid.as_bytes(),
+    ]))
+}
+
+/// What every task hint the host builds satisfies: a UUID v4 `hint_id`, a
+/// window after `created_at` of at most 15 minutes, times within 2^53−1.
+fn task_check(key: &TaskHintKey, created_at: u64, expires_at: u64) -> Result<()> {
+    if !is_uuid_v4(&key.hint_id) {
+        return Err(Error::Malformed("hint_id"));
+    }
+    if expires_at <= created_at
+        || expires_at - created_at > MAX_HINT_LIFETIME_MS
+        || expires_at > crate::canonical::MAX_SAFE_INTEGER
+    {
+        return Err(Error::Malformed("a task hint's window"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_task(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    kid: &str,
+    sealed: Sealed,
+) -> Result<SignedObject> {
+    let mut o = Map::new();
+    o.insert("type".into(), json!("atem-push-hint"));
+    o.insert("v".into(), json!(1));
+    o.insert("kind".into(), json!(TASK_KIND));
+    key.fields(&mut o);
+    o.insert("created_at".into(), json!(created_at));
+    o.insert("expires_at".into(), json!(expires_at));
+    o.insert(
+        "recipient".into(),
+        json!({"device_id": device_id, "enc_kid": kid}),
+    );
+    o.insert("sealed_hash".into(), json!(sealed.hash().to_hex()));
+    Ok(
+        SignedObject::sign(provider, host_key, Value::Object(o))?.with_sealed(SealedPart {
+            enc: sealed.enc.to_vec(),
+            ct: sealed.ct,
+        }),
+    )
+}
+
+/// The host signs one `task_status` hint for the task's sender `device_id`,
+/// the task, its state and detail sealed to its `enc_key` (with
+/// `host_channel_key` behind `provider`). The host's window is exactly 15
+/// minutes ([`MAX_HINT_LIFETIME_MS`]); the verifiers take any of at most
+/// that.
+#[allow(clippy::too_many_arguments)]
+pub fn task_hint(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    plain: &TaskPlain,
+) -> Result<SignedObject> {
+    task_check(key, created_at, expires_at)?;
+    let kid = enc_kid(enc_key)?;
+    let info = task_seal_info(key, created_at, expires_at, device_id, &kid)?;
+    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
+    let sealed = hpke::seal(recipient, &info, b"", &plain.bytes()?)?;
+    sign_task(
+        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
+    )
+}
+
+/// `task_hint` with the HPKE ephemeral `DeriveKeyPair(ikm_e)` (known-answer
+/// vectors only).
+#[cfg(feature = "test-vectors")]
+#[allow(clippy::too_many_arguments)]
+pub fn task_hint_with_ikm(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    plain: &TaskPlain,
+    ikm_e: &[u8; 32],
+) -> Result<SignedObject> {
+    task_check(key, created_at, expires_at)?;
+    let kid = enc_kid(enc_key)?;
+    let info = task_seal_info(key, created_at, expires_at, device_id, &kid)?;
+    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
+    let sealed = hpke::seal_with_ikm(recipient, &info, b"", &plain.bytes()?, ikm_e)?;
+    sign_task(
+        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
+    )
+}
+
+/// Where a native task's `task_status` hints go: its sender `device_id`,
+/// while it is a recipient at `log`'s head ([`recipients`]: a native member
+/// in effect holding `control`), with its `enc_key`. None for a device
+/// removed, demoted, or no native member (the alerts' and approvals' rule:
+/// a sender without `control` no longer reads its task either).
+pub fn task_hint_recipient(log: &Membership, device_id: &str) -> Option<PublicKey> {
+    recipients(log)
+        .into_iter()
+        .find(|(device, _)| device == device_id)
+        .map(|(_, enc_key)| enc_key)
+}
+
+/// A verified `task_status` hint. Its fields are private: only
+/// [`TaskHint::verify`] makes one, so a hint can only be opened (its
+/// decryption `info` built from its fields) after its signature verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskHint {
+    object: SignedObject,
+    key: TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_kid: String,
+    sealed_hash: Hash32,
+}
+
+const TASK_FIELDS: [&str; 12] = [
+    "type",
+    "v",
+    "kind",
+    "account_id",
+    "genesis_hash",
+    "host_id",
+    "host_trust_gen",
+    "hint_id",
+    "created_at",
+    "expires_at",
+    "recipient",
+    "sealed_hash",
+];
+
+impl TaskHint {
+    pub fn object(&self) -> &SignedObject {
+        &self.object
+    }
+    pub fn key(&self) -> &TaskHintKey {
+        &self.key
+    }
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    /// The recipient device: the task's sender.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+    pub fn enc_kid(&self) -> &str {
+        &self.enc_kid
+    }
+    pub fn sealed_hash(&self) -> &Hash32 {
+        &self.sealed_hash
+    }
+
+    /// §R9.9's verification, as for an alert's hint and in the same order:
+    /// exact fields (an unknown field, another `kind`, a `state`, an
+    /// approval's, an alert's or an unlock's ids, a `hint_id` that isn't a
+    /// lowercase UUID v4: `malformed`), signature by the host's newest key,
+    /// binding, `expires_at > created_at` and ≤ 15 min, skew (the
+    /// verifier's rule), staleness; the sealed part is checked by
+    /// [`HintBook::offer_task`] after the duplicate check, and by
+    /// [`TaskHint::open`].
+    pub fn verify(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<TaskHint, Refusal> {
+        Self::verify_reporting(object, log, now_ms, verifier).map_err(|(r, _)| r)
+    }
+
+    /// [`TaskHint::verify`], also naming the hint's identity in a refusal
+    /// once its signature verified (binding, times, skew, staleness): the
+    /// relay acknowledges every hint it can identify.
+    pub fn verify_reporting(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<TaskHint, Reported> {
+        let unidentified = |r: Refusal| (r, None);
+        if object.body_type() != "atem-push-hint" {
+            return Err(unidentified(Refusal::Malformed("type")));
+        }
+        let o = object
+            .body()
+            .as_object()
+            .ok_or(unidentified(Refusal::Malformed("body")))?;
+        if o.get("kind").and_then(Value::as_str) != Some(TASK_KIND) {
+            return Err(unidentified(Refusal::Malformed("kind")));
+        }
+        if o.len() != TASK_FIELDS.len() || !o.keys().all(|k| TASK_FIELDS.contains(&k.as_str())) {
+            return Err(unidentified(Refusal::Malformed("fields")));
+        }
+        let key = TaskHintKey::read(o).map_err(|_| unidentified(Refusal::Malformed("identity")))?;
+        let created_at = u64_of(o, "created_at").map_err(unidentified)?;
+        let expires_at = u64_of(o, "expires_at").map_err(unidentified)?;
+        let (device_id, enc_kid, sealed_hash) = open_recipient(o).map_err(unidentified)?;
+        let identity = Identity::Task {
+            key: key.clone(),
+            created_at,
+            device_id: device_id.clone(),
+        };
+        check_binding(
+            object,
+            (
+                &key.account_id,
+                &key.genesis_hash,
+                &key.host_id,
+                key.host_trust_gen,
+            ),
+            log,
+        )
+        .map_err(|(r, signed)| (r, signed.then(|| Box::new(identity.clone()))))?;
+        check_times(created_at, expires_at, now_ms, verifier, true)
+            .map_err(|r| (r, Some(Box::new(identity.clone()))))?;
+        Ok(TaskHint {
+            object: object.clone(),
+            key,
+            created_at,
+            expires_at,
+            device_id,
+            enc_kid,
+            sealed_hash,
+        })
+    }
+
+    /// The hint carries its sealed part, the one `sealed_hash` names.
+    pub fn check_sealed(&self) -> std::result::Result<(), Refusal> {
+        match self.object.sealed() {
+            Some(sealed) if Hash32::of_enc(&[&sealed.enc, &sealed.ct]) == self.sealed_hash => {
+                Ok(())
+            }
+            _ => Err(Refusal::BadSealed),
+        }
+    }
+
+    pub fn identity(&self) -> Identity {
+        Identity::Task {
+            key: self.key.clone(),
+            created_at: self.created_at,
+            device_id: self.device_id.clone(),
+        }
+    }
+
+    /// The sender opens its sealed part with its `enc_key` behind
+    /// `provider` (`enc_key_id`), as `device_id`: the task, its state and
+    /// detail. A hint for another device or another `enc_key` (its
+    /// `enc_kid`) is refused before opening.
+    pub fn open(
+        &self,
+        provider: &dyn KeyProvider,
+        enc_key_id: &KeyId,
+        device_id: &str,
+    ) -> Result<TaskPlain> {
+        if self.device_id != device_id {
+            return Err(Error::Malformed("not this device's hint"));
+        }
+        let ours = enc_kid(&provider.public_key(enc_key_id)?)?;
+        if !crate::encoding::ct_eq(ours.as_bytes(), self.enc_kid.as_bytes()) {
+            return Err(Error::Malformed("not this enc_key's hint"));
+        }
+        self.check_sealed().map_err(|_| Error::OpenFailed)?;
+        let sealed = self.object.sealed().ok_or(Error::OpenFailed)?;
+        let info = task_seal_info(
+            &self.key,
+            self.created_at,
+            self.expires_at,
+            device_id,
+            &self.enc_kid,
+        )?;
+        let plain = provider.hpke_open(enc_key_id, &sealed.enc, &sealed.ct, &info, b"")?;
+        TaskPlain::parse(&plain)
+    }
+}
+
 // ------------------------------------------------------------- the book
 
 /// What happened to a hint offered to a [`HintBook`].
@@ -2107,6 +2643,10 @@ pub struct HintBook {
     /// The accepted `unlock_requested` hints, open and resolved.
     unlocks: BTreeMap<Identity, UnlockHint>,
     unlocks_resolved: BTreeSet<UnlockKey>,
+    /// The accepted `task_status` hints, and the latest `created_at`
+    /// accepted per task and device (a later hint dominates an earlier one).
+    tasks: BTreeMap<Identity, TaskHint>,
+    task_latest: BTreeMap<(TaskHintKey, String), u64>,
 }
 
 impl HintBook {
@@ -2212,6 +2752,60 @@ impl HintBook {
             .collect()
     }
 
+    /// Offers a verified `task_status` hint: a later hint of the same task
+    /// and device dominates an earlier one whatever order they arrive in
+    /// (an earlier one after it: [`Accepted::IgnoredAfterResolved`],
+    /// nothing kept; Atem's reading, for Astation's agreement); the same
+    /// identity with other bytes is [`Refusal::Duplicate`] (the first
+    /// stays); a new one must carry its sealed part
+    /// ([`TaskHint::check_sealed`]).
+    pub fn offer_task(&mut self, hint: TaskHint) -> std::result::Result<Accepted, Refusal> {
+        let identity = hint.identity();
+        let task = (hint.key.clone(), hint.device_id.clone());
+        if self
+            .task_latest
+            .get(&task)
+            .is_some_and(|latest| *latest > hint.created_at)
+        {
+            return Ok(Accepted::IgnoredAfterResolved);
+        }
+        if let Some(stored) = self.tasks.get(&identity) {
+            return if stored.object == hint.object {
+                Ok(Accepted::Idempotent)
+            } else {
+                Err(Refusal::Duplicate)
+            };
+        }
+        hint.check_sealed()?;
+        self.task_latest.insert(task, hint.created_at);
+        self.tasks.insert(identity, hint);
+        Ok(Accepted::Accepted)
+    }
+
+    /// The accepted `task_status` hint with exactly these bytes, if any.
+    pub fn stored_task(&self, object: &SignedObject) -> Option<&TaskHint> {
+        self.tasks.values().find(|h| h.object == *object)
+    }
+
+    /// The latest accepted `task_status` hint of a task to `device_id`:
+    /// what its sender shows.
+    pub fn latest_task(&self, key: &TaskHintKey, device_id: &str) -> Option<&TaskHint> {
+        let created_at = self.task_latest.get(&(key.clone(), device_id.to_owned()))?;
+        self.tasks.get(&Identity::Task {
+            key: key.clone(),
+            created_at: *created_at,
+            device_id: device_id.to_owned(),
+        })
+    }
+
+    /// Whether a later hint of the same task and device than `hint` was
+    /// accepted (it dominates `hint`).
+    pub fn is_task_superseded(&self, hint: &TaskHint) -> bool {
+        self.task_latest
+            .get(&(hint.key.clone(), hint.device_id.clone()))
+            .is_some_and(|latest| *latest > hint.created_at)
+    }
+
     pub fn is_resolved(&self, key: &ApprovalKey) -> bool {
         self.resolved.contains(key)
     }
@@ -2247,6 +2841,18 @@ impl HintBook {
             .collect();
         self.unlocks.retain(|_, h| live.contains(&h.key));
         self.unlocks_resolved.retain(|k| live.contains(k));
+        // A task's latest goes with its last hint (an earlier one is stale
+        // by then too).
+        self.tasks
+            .retain(|_, h| h.expires_at + CLIENT_SKEW_MS > now_ms);
+        let tasks = &self.tasks;
+        self.task_latest.retain(|(key, device), created_at| {
+            tasks.contains_key(&Identity::Task {
+                key: key.clone(),
+                created_at: *created_at,
+                device_id: device.clone(),
+            })
+        });
     }
 }
 
@@ -2447,6 +3053,22 @@ struct UnlockRelayState {
     replaced: bool,
 }
 
+/// One task's push state for one device at the relay: its latest hint on the
+/// schedule of an open hint ([`stages`], [`send_now`]) from that hint's
+/// signed `created_at`, guarded by its `expires_at`. A later hint of the task
+/// replaces it, so what is left of the earlier one's stages is never sent,
+/// and its own stages push under the same collapse id (`hint_id`). There is
+/// no resolved hint and no seen.
+#[derive(Debug, Clone, Default)]
+struct TaskRelayState {
+    created_at: u64,
+    expires_at: u64,
+    /// When the hint was accepted (relay clock).
+    accepted_at: u64,
+    /// The stages sent once, across replicas.
+    sent: BTreeSet<Stage>,
+}
+
 /// A reference relay over its durable store (a value the caller persists
 /// and shares between replicas; "set-if-absent" is a map insert here).
 /// Every send is decided by [`stages`]/[`send_now`] from the signed
@@ -2459,6 +3081,9 @@ pub struct RelayLedger {
     alerts: BTreeMap<AlertKey, AlertState>,
     /// The `unlock_requested` hints' unlocks (collapse id: `unlock_id`).
     unlocks: BTreeMap<UnlockKey, UnlockRelayState>,
+    /// The `task_status` hints, by task and device (collapse id:
+    /// `hint_id`).
+    tasks: BTreeMap<(TaskHintKey, String), TaskRelayState>,
     /// Seens with no open yet, by identity, with their arrival order.
     pending: BTreeMap<Identity, (u64, Seen)>,
     applied_seens: BTreeSet<Identity>,
@@ -2493,12 +3118,23 @@ impl RelayLedger {
             };
             return (verdict, Some(stored.identity()));
         }
-        // An `unlock_requested` or `outcome_unknown` hint carries a `kind`,
-        // which no approval hint has: each is verified as its own kind,
-        // strictly (a kind neither knows is the alert verifier's
+        if let Some(stored) = self.book.stored_task(object) {
+            let verdict = if self.book.is_task_superseded(stored) {
+                Verdict::IgnoredAfterResolved
+            } else {
+                Verdict::Idempotent
+            };
+            return (verdict, Some(stored.identity()));
+        }
+        // An `unlock_requested`, `task_status` or `outcome_unknown` hint
+        // carries a `kind`, which no approval hint has: each is verified as
+        // its own kind, strictly (a kind none knows is the alert verifier's
         // `malformed`).
         if object.body().get("kind").and_then(Value::as_str) == Some(UNLOCK_KIND) {
             return self.receive_unlock(object, log, now);
+        }
+        if object.body().get("kind").and_then(Value::as_str) == Some(TASK_KIND) {
+            return self.receive_task(object, log, now);
         }
         if object.body().get("kind").is_some() {
             return self.receive_alert(object, log, now);
@@ -2631,6 +3267,44 @@ impl RelayLedger {
             }
         }
         (verdict, Some(identity))
+    }
+
+    /// A `task_status` hint arrives: verified as the relay does
+    /// ([`Verifier::Relay`]: the skew bound, as for an open), offered to the
+    /// book (a later hint of the task and device dominating an earlier one,
+    /// identical bytes idempotent, other bytes under its identity refused, a
+    /// missing or mismatched sealed part refused) and scheduled for its
+    /// device in the place of the task's earlier hint.
+    fn receive_task(
+        &mut self,
+        object: &SignedObject,
+        log: &Membership,
+        now: u64,
+    ) -> (Verdict, Option<Identity>) {
+        let hint = match TaskHint::verify_reporting(object, log, now, Verifier::Relay) {
+            Ok(h) => h,
+            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
+        };
+        let identity = hint.identity();
+        let task = (hint.key.clone(), hint.device_id.clone());
+        let (created_at, expires_at) = (hint.created_at, hint.expires_at);
+        match self.book.offer_task(hint) {
+            Err(r) => (Verdict::Refused(r), Some(identity)),
+            Ok(Accepted::Accepted) => {
+                self.tasks.insert(
+                    task,
+                    TaskRelayState {
+                        created_at,
+                        expires_at,
+                        accepted_at: now,
+                        sent: BTreeSet::new(),
+                    },
+                );
+                (Verdict::Accepted, Some(identity))
+            }
+            Ok(Accepted::IgnoredAfterResolved) => (Verdict::IgnoredAfterResolved, Some(identity)),
+            Ok(Accepted::Idempotent) => (Verdict::Idempotent, Some(identity)),
+        }
     }
 
     /// A seen arrives (`push_seen`).
@@ -2787,6 +3461,22 @@ impl RelayLedger {
                 }
             }
         }
+        for ((key, d), t) in &mut self.tasks {
+            for (stage, due) in stages(t.created_at, device(d)) {
+                if !stage.is_provider_push() || t.sent.contains(&stage) {
+                    continue;
+                }
+                if send_now(stage, due, now, t.expires_at, false, false) {
+                    t.sent.insert(stage);
+                    pushes.push(Push {
+                        device_id: d.clone(),
+                        kind: stage.kind(),
+                        due_at: due.max(t.accepted_at),
+                        collapse_id: key.hint_id.clone(),
+                    });
+                }
+            }
+        }
         pushes
     }
 
@@ -2820,6 +3510,15 @@ impl RelayLedger {
                         .min()
                 })
         });
+        let tasks = self.tasks.iter().filter_map(|((_, d), t)| {
+            stages(t.created_at, device(d))
+                .into_iter()
+                .filter(|(s, due)| {
+                    s.is_provider_push() && !t.sent.contains(s) && *due < guard(t.expires_at)
+                })
+                .map(|(_, due)| due.max(now))
+                .min()
+        });
         self.approvals
             .values()
             .filter(|a| !a.resolved)
@@ -2845,6 +3544,7 @@ impl RelayLedger {
             })
             .chain(alerts)
             .chain(unlocks)
+            .chain(tasks)
             .min()
     }
 }
@@ -3197,6 +3897,27 @@ impl Outbox {
     /// hint is, or `expires_at + 300 s` passes; returns the `push_hint`
     /// message to send now.
     pub fn send_unlock_hints(&mut self, hints: &[UnlockHint], now: u64) -> Value {
+        for h in hints {
+            self.order += 1;
+            self.pending.insert(
+                h.identity(),
+                Pending {
+                    object: h.object.clone(),
+                    next_at: now + RESEND_MS,
+                    live_until: h.expires_at + CLIENT_SKEW_MS,
+                    order: self.order,
+                },
+            );
+        }
+        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
+    }
+
+    /// Queues `task_status` hints, resent like any hint until their
+    /// identity is acknowledged or `expires_at + 300 s` passes (a task's
+    /// later hint doesn't end an earlier one here: the caller acknowledges
+    /// what it replaces, as [`Outbox::on_ack`] takes); returns the
+    /// `push_hint` message to send now.
+    pub fn send_task_hints(&mut self, hints: &[TaskHint], now: u64) -> Value {
         for h in hints {
             self.order += 1;
             self.pending.insert(
