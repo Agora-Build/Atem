@@ -163,8 +163,14 @@ pub fn start_agent(sandbox: &Sandbox) -> Agent {
 /// Unlocks the sandbox's agent with the vectors' device key (`dev-1`), as
 /// a verification hands keys over (`load_unlocked`).
 pub fn unlock_agent(sandbox: &Sandbox) {
+    unlock_agent_as(sandbox, "dev-1");
+}
+
+/// [`unlock_agent`] as the device `device_id` (the vectors' device key all
+/// the same).
+pub fn unlock_agent_as(sandbox: &Sandbox, device_id: &str) {
     let request = json!({
-        "op": "load_unlocked", "v": 2, "device_id": "dev-1",
+        "op": "load_unlocked", "v": 2, "device_id": device_id,
         "device": STANDARD.encode(scenario::device_secret()),
         "device_sign": STANDARD.encode([0x21u8; 32]),
         "unlock_auth": STANDARD.encode([0x22u8; 32]),

@@ -174,8 +174,15 @@ pub struct CredSession {
 
 impl CredSession {
     pub fn new(project: Option<String>) -> Self {
+        Self::with_rows(project, KeptRows::default())
+    }
+
+    /// A launch's session, its refreshes starting from the rows its first
+    /// credential was read from.
+    pub fn with_rows(project: Option<String>, rows: KeptRows) -> Self {
         Self {
             project,
+            kept: Arc::new(Mutex::new(rows)),
             ..Default::default()
         }
     }

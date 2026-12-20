@@ -366,8 +366,9 @@ impl BrokerSession {
         // Its chat follows the worker's from the start.
         session.chat_synced = true;
         if request.credentials {
-            session.cred = Some(super::cred_launch::CredSession::new(
+            session.cred = Some(super::cred_launch::CredSession::with_rows(
                 request.workspace.as_ref().and_then(|w| w.project.clone()),
+                request.cred_rows.clone(),
             ));
         }
         session

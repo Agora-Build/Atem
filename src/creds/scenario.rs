@@ -243,6 +243,58 @@ impl Account {
     }
 }
 
+impl Account {
+    /// The vectors' index and scope keys in another account: statements
+    /// signed by `signer` (a P-256 manager of `list` holding `secret`),
+    /// grants sealed to `device` (the binary tests' hosts, whose device
+    /// list isn't the vectors').
+    pub fn for_list(
+        list: Membership,
+        account: &str,
+        signer: &str,
+        secret: &[u8; 32],
+        device: Device,
+    ) -> Self {
+        let mut keys = SoftwareKeys::new();
+        keys.insert_p256(KeyId::new(signer), secret).unwrap();
+        Self {
+            list,
+            account: account.into(),
+            signer: signer.into(),
+            keys,
+            device,
+            ..Self::new()
+        }
+    }
+}
+
+/// The Station's answers for a global scope holding `entries` (name,
+/// value) at the vectors' global scope key, granted to the account's
+/// device, with the index grant, and no project scope.
+pub fn global_doc(account: &Account, entries: &[(&str, &str)]) -> Value {
+    let v = vectors();
+    let global = &v["inputs"]["scope_keys"]["global"];
+    let (kid, key) = (s(&global["kid"]).to_string(), unhex32(s(&global["key"])));
+    scenario_doc(
+        account,
+        &[ScenarioScope {
+            scope_hmac: account.index.scope_hmac(&Scope::Global),
+            in_directory: true,
+            kid: kid.clone(),
+            key,
+            granted: Some((kid, key)),
+            manifest_counter: 3,
+            entries: entries
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            manifest_served: true,
+            rows_served: true,
+        }],
+        true,
+    )
+}
+
 impl Default for Account {
     fn default() -> Self {
         Self::new()
