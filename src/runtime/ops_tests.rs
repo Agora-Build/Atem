@@ -768,10 +768,9 @@ impl Runtime {
             })
             .await
             .unwrap();
-        expect(client, |m| {
-            matches!(m, RuntimeMsg::Attached { .. }).then_some(())
-        })
-        .await;
+        // The attach's restore, then the output after it: an agent that
+        // printed READY before the attach shows it in the restore, and
+        // prints nothing more.
         shows(client, "READY").await;
         session
     }
@@ -790,7 +789,8 @@ async fn expect<T>(client: &mut RuntimeClient, mut pick: impl FnMut(RuntimeMsg) 
     .expect("timed out waiting for a runtime message")
 }
 
-/// Waits until the attached session's output shows `text`.
+/// Waits until the attached session's screen shows `text`: in the
+/// attach's restore or in the output after it.
 async fn shows(client: &mut RuntimeClient, text: &str) {
     let mut seen = String::new();
     expect(client, |m| {

@@ -15,7 +15,6 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Claude Code's provider key names: removed from an `oauth` launch's
@@ -732,6 +731,18 @@ struct Output {
 
 /// `bin args` as [`status`] runs it; none when it can't start or doesn't
 /// finish, its output included, within `timeout`.
+///
+/// Its output is read on this thread to the pipes' end, or, once it exited
+/// and nothing of its process group is left, to what the pipes hold then:
+/// whatever still holds a pipe open is outside its group and is never
+/// waited for. One can be: on macOS Rust's `pipe()` sets close-on-exec
+/// only after the pipe exists, so a child another thread spawns in that
+/// window inherits the write ends and keeps them open as long as it runs
+/// (under a test suite's start-up load, a fake agent for minutes: the
+/// check waited out its whole timeout for an end that never came, then
+/// read `not_checked`). A process it started that is still in its group
+/// and holds them is waited for until the timeout, then killed with the
+/// group (none: not checked).
 fn run(
     bin: &Path,
     args: &[&str],
@@ -739,6 +750,7 @@ fn run(
     cwd: &Path,
     timeout: Duration,
 ) -> Option<Output> {
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     let deadline = Instant::now() + timeout;
     let mut child = Command::new(bin)
@@ -757,74 +769,136 @@ fn run(
     let kill_group = || unsafe {
         libc::killpg(group, libc::SIGKILL);
     };
-    let (tx, rx) = mpsc::channel();
-    if let Some(out) = child.stdout.take() {
-        read_capped(out, 0, tx.clone());
-    }
-    if let Some(err) = child.stderr.take() {
-        read_capped(err, 1, tx);
-    }
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                // Not reaped yet, so the group id can't have been reused.
-                kill_group();
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+    let pipe = |fd: Option<OwnedFd>| fd.map(std::fs::File::from);
+    let mut pipes = [
+        pipe(child.stdout.take().map(OwnedFd::from)),
+        pipe(child.stderr.take().map(OwnedFd::from)),
+    ];
+    let mut kept = [Vec::new(), Vec::new()];
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    loop {
+        // What the pipes hold now, or their end (a read after `poll` said
+        // so never blocks).
+        let mut polled: Vec<(usize, libc::pollfd)> = pipes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                p.as_ref().map(|p| {
+                    let fd = libc::pollfd {
+                        fd: p.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    (i, fd)
+                })
+            })
+            .collect();
+        let mut fds: Vec<libc::pollfd> = polled.iter().map(|(_, fd)| *fd).collect();
+        if fds.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        } else {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 10) };
+        }
+        for ((i, _), fd) in polled.iter_mut().zip(&fds) {
+            if fd.revents != 0
+                && let Some(p) = pipes[*i].as_mut()
+                && !read_some(p, &mut kept[*i])
+            {
+                pipes[*i] = None;
             }
         }
-    };
-    let mut streams = [None, None];
-    for _ in 0..2 {
-        // A moment past the deadline for output already written.
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(250));
-        match rx.recv_timeout(left) {
-            Ok((which, bytes)) => streams[which] = Some(bytes),
-            Err(_) => {
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exited = Some((status, Instant::now())),
+                Ok(None) => {}
+                Err(_) => {
+                    kill_group();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        if let Some((status, at)) = exited {
+            // Its group is gone (reaped, so its id can't be another
+            // group's while one of its members lives): what still holds a
+            // pipe isn't its. Everything it wrote is in the pipes now.
+            let group_gone = pipes.iter().any(Option::is_some)
+                && unsafe { libc::killpg(group, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if group_gone {
+                for (p, kept) in pipes.iter_mut().zip(kept.iter_mut()) {
+                    if let Some(p) = p.as_mut() {
+                        drain_queued(p, kept);
+                    }
+                }
+                pipes = [None, None];
+            }
+            if pipes.iter().all(Option::is_none) {
+                let [stdout, stderr] = kept;
+                return Some(Output {
+                    code: status.code(),
+                    stdout,
+                    stderr,
+                });
+            }
+            // A moment past the deadline for output already written.
+            if Instant::now() >= deadline.max(at + Duration::from_millis(250)) {
                 // Something it started still holds the output open.
                 kill_group();
                 return None;
             }
+        } else if Instant::now() >= deadline {
+            // Not reaped yet, so the group id can't have been reused.
+            kill_group();
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
         }
     }
-    let [Some(stdout), Some(stderr)] = streams else {
-        return None;
-    };
-    Some(Output {
-        code: status.code(),
-        stdout,
-        stderr,
-    })
 }
 
-/// Reads `pipe` to its end on a thread of its own, keeping its first
-/// [`STATUS_OUTPUT_CAP`] bytes, and sends them tagged `which`.
-fn read_capped(
-    mut pipe: impl Read + Send + 'static,
-    which: usize,
-    tx: mpsc::Sender<(usize, Vec<u8>)>,
-) {
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let room = STATUS_OUTPUT_CAP.saturating_sub(kept.len());
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+/// One read of `pipe` into `kept` (its first [`STATUS_OUTPUT_CAP`]
+/// bytes): `false` at its end (or an error).
+fn read_some(pipe: &mut std::fs::File, kept: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                let room = STATUS_OUTPUT_CAP.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+                return true;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
         }
-        let _ = tx.send((which, kept));
-    });
+    }
+}
+
+/// What `pipe` holds now, read into `kept`, never waiting for more (its
+/// writers that remain aren't the status command's: [`run`]).
+fn drain_queued(pipe: &mut std::fs::File, kept: &mut Vec<u8>) {
+    use std::os::fd::AsRawFd;
+    let mut queued: libc::c_int = 0;
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut queued) } < 0 {
+        return;
+    }
+    let mut left = queued.max(0) as usize;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let want = left.min(buf.len());
+        match pipe.read(&mut buf[..want]) {
+            Ok(0) => return,
+            Ok(n) => {
+                let room = STATUS_OUTPUT_CAP.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+                left -= n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// Tests: `text` as the executable `path`. Copied into place by `cp`, so this

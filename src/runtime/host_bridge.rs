@@ -1679,12 +1679,17 @@ impl HostBridge {
             .as_ref()
             .map(|s| (s.origin.clone(), s.text.clone(), s.socket()));
         // A local link (Astation's `:8080`, for pairing only) carries no
-        // Station link: Astation no longer proxies the Station's calls.
+        // Station link: Astation no longer proxies the Station's calls. Nor
+        // does any link while the host doesn't run under its list's pin yet
+        // (a pin read mid-write, taken at the next pass): the link's
+        // association is never taken under that passing identity, whose
+        // end would read as the host's identity changing on its link
+        // (§11.4) and reconnect it.
         let local = matches!(
             app.astation_client.via(),
             Some(crate::websocket_client::LinkVia::Local)
         );
-        let link_gen = self.r9_link.filter(|_| !local);
+        let link_gen = self.r9_link.filter(|_| !local && self.runs_under_pin());
         // With `host.senders` (the hook's) its `heads` carry the host's
         // own mailbox head (host-work-v1 §11.5 rule 6), and with
         // `host.native_mail` its native mailbox head
@@ -2802,6 +2807,22 @@ impl HostBridge {
     /// no list to seal for).
     pub(super) fn custody_list(&self) -> bool {
         self.list_pinned() && self.membership.as_ref().is_some_and(|m| !m.unpaired())
+    }
+
+    /// Whether the session host runs under the opened list's pin: its
+    /// account, device and (at least) trust generation. A pin read while it
+    /// was still being written (its key first, the list last) can open the
+    /// list before the host took the pin's identity; the next pass's
+    /// reopen takes it (`reopen_list_if_changed`). True with no list.
+    fn runs_under_pin(&self) -> bool {
+        let Some(m) = self.membership.as_ref().filter(|m| !m.unpaired()) else {
+            return true;
+        };
+        let pin = m.pin_of();
+        let ctx = self.host.context();
+        ctx.account_id == m.membership().account_id()
+            && ctx.atem_device_id == pin.host_id
+            && ctx.host_trust_gen >= pin.host_trust_gen
     }
 
     /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
