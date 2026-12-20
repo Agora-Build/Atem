@@ -7827,8 +7827,8 @@
       }
     },
     {
-      "name": "launch_auth_credentials",
-      "valid": false,
+      "name": "launch_with_auth_credentials",
+      "valid": true,
       "message": {
         "type": "session",
         "data": {
@@ -42031,8 +42031,8 @@
       }
     },
     {
-      "name": "agent_options_auth_credentials",
-      "valid": false,
+      "name": "agent_options_with_credentials",
+      "valid": true,
       "result": {
         "v": 1,
         "op": "host_work_result",
@@ -42052,7 +42052,8 @@
               "profile_id": "claude-default",
               "profile_revision": 4,
               "auth": [
-                "credentials"
+                "credentials",
+                "oauth"
               ],
               "model": "sonnet",
               "models": [
@@ -43701,6 +43702,201 @@
       }
     },
     {
+      "name": "launch_report_credentials_refused_no_key",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "credentials",
+              "check": "refused"
+            },
+            "refusal": "no_key"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_credentials_refused_cred_locked",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "credentials",
+              "check": "refused"
+            },
+            "refusal": "cred_locked"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_credentials_refused_cred_no_grant",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "credentials",
+              "check": "refused"
+            },
+            "refusal": "cred_no_grant"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_credentials_refused_cred_integrity",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "credentials",
+              "check": "refused"
+            },
+            "refusal": "cred_integrity"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_credentials_refused_cred_unavailable",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "credentials",
+              "check": "refused"
+            },
+            "refusal": "cred_unavailable"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_credentials_unlocking",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "credentials",
+              "check": "unlocking"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refusal_unknown",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "env",
+              "check": "refused"
+            },
+            "refusal": "cred_expired"
+          }
+        }
+      }
+    },
+    {
       "name": "launch_report_refused_settings_key",
       "valid": true,
       "result": {
@@ -44132,7 +44328,7 @@
     },
     {
       "name": "launch_report_mode_credentials",
-      "valid": false,
+      "valid": true,
       "result": {
         "v": 1,
         "op": "host_work_result",

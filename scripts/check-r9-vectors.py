@@ -9312,12 +9312,16 @@ def check_host_work_workspaces(file, data, report):
 # ----------------------------------- host-work/requests-v1 (agent options)
 
 # Agent sign-in modes and models (`host.agent_options`, designs/agent-auth.md
-# §3, §4). `credentials` is reserved, so no mode yet.
+# §3, §4; the `credentials` mode, e2e-encryption.md "The `credentials` launch
+# mode": its check `key`, four refusals of its own beside `no_key`).
 AGENT_OPTIONS_OPS = {"host_agent_options", "host_launch_report", "host_launch_sign_in"}
 AGENT_OPTIONS_KINDS = {"agent_options", "launch_report"}
-AUTH_MODES = {"env", "oauth", "none"}
+AUTH_MODES = {"env", "oauth", "none", "credentials"}
 AUTH_CHECKS = {"pending", "key", "signed_in", "signing_in", "not_checked", "refused"}
-LAUNCH_REFUSALS = {"no_key", "settings_key", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected", "sign_in_canceled"}
+LAUNCH_REFUSALS = {
+    "no_key", "settings_key", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected", "sign_in_canceled",
+    "cred_locked", "cred_no_grant", "cred_integrity", "cred_unavailable",
+}
 SIGN_IN_DOMAINS = {"claude": {"claude.ai", "console.anthropic.com", "platform.claude.com"}, "codex": {"auth.openai.com"}}
 SIGN_IN_KINDS = {"claudeai", "console", "sso"}
 SIGN_IN_STATES = {"choose", "opening", "open", "verifying"}
@@ -9526,7 +9530,7 @@ def check_host_work_agent_options(file, data, report):
         launches = [c for c in data["cases"] if data_of(c).get("op") == "host_launch"]
         for mode in sorted(AUTH_MODES):
             case.check(any(c["valid"] and data_of(c).get("auth") == mode for c in launches), f"a launch with auth {mode} read")
-        for mode in ("credentials", "native", "default"):
+        for mode in ("native", "default"):
             case.check(any(not c["valid"] and data_of(c).get("auth") == mode for c in launches), f"a launch with auth {mode} refused")
         for field in ("auth", "model"):
             case.check(any(not c["valid"] and field in data_of(c) and data_of(c)[field] is None for c in launches), f"a launch's {field} null refused")

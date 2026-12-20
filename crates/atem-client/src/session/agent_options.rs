@@ -53,9 +53,8 @@ fn distinct<T: PartialEq>(items: &[T]) -> bool {
         .all(|(i, item)| !items[..i].contains(item))
 }
 
-/// How a launched agent authenticates to its provider (§1, §2). The
-/// reserved `credentials` isn't one: it reads as no mode. The one type the
-/// wire, `runtime.toml` and the runtime share.
+/// How a launched agent authenticates to its provider (§1, §2). The one
+/// type the wire, `runtime.toml` and the runtime share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMode {
@@ -66,6 +65,10 @@ pub enum AuthMode {
     /// Atem doesn't handle sign-in: the CLI runs as the host has it set up
     /// (a profile without `auth`).
     None,
+    /// The account's Anthropic credential from Atem Credentials, through a
+    /// per-session key proxy on the host (Claude Code only; e2e-encryption.md
+    /// "The `credentials` launch mode").
+    Credentials,
 }
 
 impl AuthMode {
@@ -75,14 +78,20 @@ impl AuthMode {
             AuthMode::Env => "env",
             AuthMode::Oauth => "oauth",
             AuthMode::None => "none",
+            AuthMode::Credentials => "credentials",
         }
     }
 
-    /// `env`, `oauth` or `none`; anything else (`credentials` too) is none.
+    /// `env`, `oauth`, `none` or `credentials`; anything else is none.
     pub fn parse(name: &str) -> Option<Self> {
-        [AuthMode::Env, AuthMode::Oauth, AuthMode::None]
-            .into_iter()
-            .find(|mode| mode.as_str() == name)
+        [
+            AuthMode::Env,
+            AuthMode::Oauth,
+            AuthMode::None,
+            AuthMode::Credentials,
+        ]
+        .into_iter()
+        .find(|mode| mode.as_str() == name)
     }
 }
 
@@ -147,6 +156,19 @@ pub enum Refusal {
     SignInExpired,
     SignInLinkRejected,
     SignInCanceled,
+    /// `credentials`: the host's cred agent is locked or not running
+    /// (refused at once, no unlock asked).
+    CredLocked,
+    /// `credentials`: a scope the read reaches isn't granted to this host
+    /// at the kid the directory pins, or no index grant.
+    CredNoGrant,
+    /// `credentials`: a check of the read failed (a statement, a
+    /// signature, a signer, the floor, a pin, a value).
+    CredIntegrity,
+    /// `credentials`: anything that can clear without a change to the
+    /// account's Credentials (the Station, the pairing, the device list,
+    /// a cred agent that doesn't answer).
+    CredUnavailable,
 }
 
 impl Refusal {
@@ -159,7 +181,30 @@ impl Refusal {
             Refusal::SignInExpired => "sign_in_expired",
             Refusal::SignInLinkRejected => "sign_in_link_rejected",
             Refusal::SignInCanceled => "sign_in_canceled",
+            Refusal::CredLocked => "cred_locked",
+            Refusal::CredNoGrant => "cred_no_grant",
+            Refusal::CredIntegrity => "cred_integrity",
+            Refusal::CredUnavailable => "cred_unavailable",
         }
+    }
+
+    /// Every refusal, in the order the contract lists them.
+    pub const ALL: [Refusal; 10] = [
+        Refusal::NoKey,
+        Refusal::SettingsKey,
+        Refusal::SignInFailed,
+        Refusal::SignInExpired,
+        Refusal::SignInLinkRejected,
+        Refusal::SignInCanceled,
+        Refusal::CredLocked,
+        Refusal::CredNoGrant,
+        Refusal::CredIntegrity,
+        Refusal::CredUnavailable,
+    ];
+
+    /// The refusal named `name` (its [`Refusal::as_str`]).
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == name)
     }
 }
 
@@ -461,11 +506,12 @@ mod tests {
             (AuthMode::Env, "env"),
             (AuthMode::Oauth, "oauth"),
             (AuthMode::None, "none"),
+            (AuthMode::Credentials, "credentials"),
         ] {
             assert_eq!(serde_json::to_value(mode).unwrap(), json!(wire));
             assert_eq!((mode.as_str(), AuthMode::parse(wire)), (wire, Some(mode)));
         }
-        for refused in ["credentials", "native", "default", "Env", ""] {
+        for refused in ["native", "default", "Env", "Credentials", ""] {
             assert!(
                 serde_json::from_value::<AuthMode>(json!(refused)).is_err(),
                 "{refused}"
@@ -482,19 +528,22 @@ mod tests {
             assert_eq!(SignInKind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(SignInKind::parse("claude_ai"), None);
-        for refusal in [
-            Refusal::NoKey,
-            Refusal::SettingsKey,
-            Refusal::SignInFailed,
-            Refusal::SignInExpired,
-            Refusal::SignInLinkRejected,
-            Refusal::SignInCanceled,
-        ] {
+        for refusal in Refusal::ALL {
             assert_eq!(
                 serde_json::to_value(refusal).unwrap(),
                 json!(refusal.as_str())
             );
+            assert_eq!(Refusal::parse(refusal.as_str()), Some(refusal));
         }
+        for (refusal, name) in [
+            (Refusal::CredLocked, "cred_locked"),
+            (Refusal::CredNoGrant, "cred_no_grant"),
+            (Refusal::CredIntegrity, "cred_integrity"),
+            (Refusal::CredUnavailable, "cred_unavailable"),
+        ] {
+            assert_eq!(refusal.as_str(), name);
+        }
+        assert_eq!(Refusal::parse("cred_unlocking"), None);
     }
 
     fn option() -> AgentOption {
@@ -581,12 +630,21 @@ mod tests {
             ..option()
         };
         assert!(all.valid());
+        let credentials = AgentOption {
+            auth: vec![AuthMode::Credentials, AuthMode::Oauth],
+            ..option()
+        };
+        assert!(credentials.valid());
+        assert_eq!(
+            serde_json::to_value(&credentials).unwrap()["auth"],
+            json!(["credentials", "oauth"])
+        );
         assert!(options_valid(&[option(), plain.clone()]));
         assert!(!options_valid(&[option(), option()]), "a profile twice");
         for value in [
             json!({"profile_id": "p", "profile_revision": 1, "auth": ["none"], "models": [], "model": null}),
             json!({"profile_id": "p", "profile_revision": 1, "auth": ["none"]}),
-            json!({"profile_id": "p", "profile_revision": 1, "auth": ["credentials"], "models": []}),
+            json!({"profile_id": "p", "profile_revision": 1, "auth": ["native"], "models": []}),
             json!({"profile_id": "p", "profile_revision": 1, "auth": ["none"], "models": [], "label": "x"}),
         ] {
             assert!(
