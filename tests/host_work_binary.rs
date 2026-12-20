@@ -6385,6 +6385,7 @@ fn a_credentials_launch_runs_through_its_key_proxy() {
         "the key's row only: {fetched:?}"
     );
 
+    support::python_ready();
     let mut runs = AgentRuns {
         fake: cred.rig.fake.clone(),
         next: 0,
@@ -6569,6 +6570,7 @@ fn a_lock_with_no_runtime_stops_the_proxy_within_a_refresh() {
         .unwrap()
         .to_string();
     drop(dev);
+    support::python_ready();
     let mut runs = AgentRuns {
         fake: cred.rig.fake.clone(),
         next: 0,
@@ -6715,6 +6717,7 @@ fn a_worker_under_a_finite_memlock_limit_serves() {
         applied.split_whitespace().nth(3) == Some(&*expected.to_string()),
         "{applied}"
     );
+    support::python_ready();
     let mut runs = AgentRuns {
         fake: cred.rig.fake.clone(),
         next: 0,

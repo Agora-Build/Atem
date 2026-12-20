@@ -117,6 +117,47 @@ impl CredAgentApi for Injected {
     }
 }
 
+/// Starts `/usr/bin/python3 -I` once per process, with the modules the fake
+/// agents and CLIs import, and waits for it (bounded: 300 s). A test whose
+/// own timer includes a first start of Python calls this before its clock
+/// starts. Under Rosetta (the x86_64-apple-darwin tests on an arm64 Mac,
+/// where children of this process run as x86_64 too) every binary and
+/// library is translated on its first use, which takes about a minute while
+/// the tests that need it all start at once; that one-time cost then counts
+/// against no wait for what a test checks.
+pub fn python_ready() {
+    static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    READY.get_or_init(|| {
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-c",
+                "import json, os, select, signal, subprocess, sys, time, tty, uuid, urllib.request",
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("the fake agents need /usr/bin/python3");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            match child.try_wait().unwrap() {
+                Some(status) => {
+                    assert!(status.success(), "python3 failed: {status}");
+                    break;
+                }
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("python3 did not start within 300 s");
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

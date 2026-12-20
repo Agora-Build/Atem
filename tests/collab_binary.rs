@@ -3459,6 +3459,7 @@ for line in f:
         os.replace(sys.argv[2] + ".tmp", sys.argv[2])
         break
 "#;
+    support::python_ready();
     let rig = Rig::new();
     let out = rig.sandbox.dir.path().join("directory.json");
     let mut connector = Command::new("python3")
