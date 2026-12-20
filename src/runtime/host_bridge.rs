@@ -707,6 +707,10 @@ pub struct HostBridge {
     /// The host's Station link (its calls and the Station's messages,
     /// host-work-v1 §11.4): only with the control feeds on (Decision 11).
     station: Option<Station>,
+    /// The Station link is withheld because the host doesn't run under
+    /// its opened list's pin (`runs_under_pin`), as the last pass said in
+    /// runtime.log: a line when it begins and one when it ends.
+    pin_withheld: bool,
     /// The App's record of the Station's suspension of this host's service
     /// (the delegated host-work design III.5), as the last pass read it:
     /// its origin and text, for the `Control feeds:` line.
@@ -1058,6 +1062,7 @@ impl HostBridge {
             channel_link: None,
             channel_socket: 0,
             station: None,
+            pin_withheld: false,
             suspension: None,
             suspension_applied: 0,
             suspension_pending: None,
@@ -1716,7 +1721,23 @@ impl HostBridge {
             app.astation_client.via(),
             Some(crate::websocket_client::LinkVia::Local)
         );
-        let link_gen = self.r9_link.filter(|_| !local && self.runs_under_pin());
+        // Withheld for the pin: said in runtime.log as it begins (with what
+        // differs: a mismatch that lasts, the trust store's verified entry
+        // against the list's pin, would otherwise leave custody and the
+        // feeds idle unexplained) and as it ends, never each pass.
+        let mismatch = self.pin_mismatch();
+        if mismatch.is_some() != self.pin_withheld {
+            self.pin_withheld = mismatch.is_some();
+            say_pin_withheld(match &mismatch {
+                Some(why) => format!(
+                    "atem runtime: Station link withheld: {why}; custody and the control feeds wait until the host runs under the pin"
+                ),
+                None => {
+                    "atem runtime: Station link no longer withheld for the device list's pin".into()
+                }
+            });
+        }
+        let link_gen = self.r9_link.filter(|_| !local && mismatch.is_none());
         // With `host.senders` (the hook's) its `heads` carry the host's
         // own mailbox head (host-work-v1 §11.5 rule 6), and with
         // `host.native_mail` its native mailbox head
@@ -2070,17 +2091,13 @@ impl HostBridge {
                     && m.pin_of() == pin
                     && m.membership().genesis_hash().to_hex() == *genesis
                     && (self.host_key.is_none() || host_pub == self.host_pub)
-                    // The host runs under the pin's identity: a pin read
-                    // while it was still being written (its key first, the
-                    // list last) can open finished after the older account,
-                    // device or trust generation was taken, and is taken
-                    // again here.
-                    && {
-                        let ctx = self.host.context();
-                        ctx.account_id == *account
-                            && ctx.atem_device_id == pin.host_id
-                            && ctx.host_trust_gen >= pin.host_trust_gen
-                    }
+                    // The host runs under the pin's identity (the opened
+                    // pin is the one read, so the opened list's check is
+                    // this pin's): a pin read while it was still being
+                    // written (its key first, the list last) can open
+                    // finished after the older account, device or trust
+                    // generation was taken, and is taken again here.
+                    && self.runs_under_pin()
             }
             (None, None) => {
                 self.membership_error.is_none() && !membership::has_device_list_files(&pairing)
@@ -2132,6 +2149,8 @@ impl HostBridge {
             // Debug builds: a test finishes a pin's writes here (the pin
             // above read before them, the list below after).
             super::test_hooks::reopen_hold();
+            #[cfg(test)]
+            run_reopen_hook(&BEFORE_OPEN, &pairing);
             let epoch = self.host.context().runtime_epoch;
             let mut fences = HostFences::new(&mut self.host);
             let watch = self
@@ -2147,7 +2166,7 @@ impl HostBridge {
                 watch,
             );
             #[cfg(test)]
-            after_reopen(&pairing);
+            run_reopen_hook(&AFTER_REOPEN, &pairing);
             let effects = fences.effects;
             match opened {
                 Ok(Some((m, _))) => {
@@ -2847,6 +2866,27 @@ impl HostBridge {
         ctx.account_id == m.membership().account_id()
             && ctx.atem_device_id == pin.host_id
             && ctx.host_trust_gen >= pin.host_trust_gen
+    }
+
+    /// What the host runs under and what the opened list's pin names, when
+    /// it doesn't run under the pin ([`HostBridge::runs_under_pin`]), for
+    /// runtime.log.
+    fn pin_mismatch(&self) -> Option<String> {
+        if self.runs_under_pin() {
+            return None;
+        }
+        let m = self.membership.as_ref()?;
+        let pin = m.pin_of();
+        let ctx = self.host.context();
+        Some(format!(
+            "the host runs as account {}, device {}, trust generation {}; its device list's pin names account {}, device {}, trust generation {}",
+            ctx.account_id,
+            ctx.atem_device_id,
+            ctx.host_trust_gen,
+            m.membership().account_id(),
+            pin.host_id,
+            pin.host_trust_gen
+        ))
     }
 
     /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
@@ -5508,6 +5548,18 @@ fn say_no_list() {
 thread_local! {
     /// Tests: how often this thread's runtime said it has no device list.
     pub(super) static NO_LIST_SAID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests: the lines this thread's runtime wrote as its Station link was
+    /// withheld for the pin, or no longer.
+    pub(super) static PIN_WITHHELD_SAID: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A runtime.log line: the Station link withheld while the host doesn't run
+/// under its list's pin, or no longer (`sync_station_link`).
+fn say_pin_withheld(line: String) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    PIN_WITHHELD_SAID.with(|said| said.borrow_mut().push(line));
 }
 
 /// The text of the `error` before a `close` with `reason`.
@@ -5520,20 +5572,30 @@ fn close_text(reason: CloseReason) -> &'static str {
     }
 }
 
-/// Tests only: something to run right after a device-list reopen read the
-/// files (keyed by the pairing directory, so parallel tests never fire
-/// each other's), e.g. a pin's last file landing in that window.
+/// Tests only: something to run at a point of a device-list reopen, each
+/// keyed by the pairing directory, so parallel tests never fire each
+/// other's.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-pub(super) static AFTER_REOPEN: std::sync::Mutex<
-    Vec<(std::path::PathBuf, Box<dyn FnOnce() + Send>)>,
-> = std::sync::Mutex::new(Vec::new());
+pub(super) type ReopenHooks = std::sync::Mutex<Vec<(std::path::PathBuf, Box<dyn FnOnce() + Send>)>>;
+
+/// Tests only: right after a device-list reopen read the files, e.g. a
+/// pin's last file landing in that window.
+#[cfg(test)]
+pub(super) static AFTER_REOPEN: ReopenHooks = std::sync::Mutex::new(Vec::new());
+
+/// Tests only: after the reopen read the pin, before it opens the list
+/// (where debug builds' `reopen_hold` waits), e.g. a pin's list landing
+/// between the two: the list opened before the host took the pin's
+/// identity, which the next pass's reopen takes.
+#[cfg(test)]
+pub(super) static BEFORE_OPEN: ReopenHooks = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn after_reopen(pairing: &crate::paths::PairingPaths) {
+fn run_reopen_hook(hooks: &ReopenHooks, pairing: &crate::paths::PairingPaths) {
     let dir = pairing.dir().to_path_buf();
     let hook = {
-        let mut hooks = AFTER_REOPEN.lock().unwrap();
+        let mut hooks = hooks.lock().unwrap();
         hooks
             .iter()
             .position(|(d, _)| *d == dir)

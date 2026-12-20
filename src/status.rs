@@ -362,9 +362,10 @@ fn pairing_lines(src: &Sources, pairing: Option<&Pairing>) -> (Line, Line) {
 pub const IN_PROGRESS: &str = "not verified (pairing in progress; if it stopped: atem pair verify)";
 
 /// What the Verification line adds to a verification whose device list
-/// is there but doesn't read (a damaged `membership.json`, or list files
-/// without it): the verification as it stands (`atem pair verify` says
-/// "Already verified" too), the damage on the `Device list:` line.
+/// is there but doesn't read (a damaged `membership.json`, its pin or its
+/// entries, or list files without it): the verification as it stands
+/// (`atem pair verify` says "Already verified" too), the damage on the
+/// `Device list:` line.
 pub const LIST_UNREAD: &str = "its device list doesn't read: see Device list";
 
 /// Whether the verification recorded for an Astation is this pairing's
@@ -373,9 +374,9 @@ pub const LIST_UNREAD: &str = "its device list doesn't read: see Device list";
 enum ThisPairing {
     /// Its device list is pinned for this pairing.
     Verified,
-    /// Device-list files are there, but no pin reads from them: the
-    /// verification stands, as `atem pair verify` takes it
-    /// ([`has_device_list`]).
+    /// Device-list files are there, but no pin reads from them, or this
+    /// pairing's pin reads over a list that doesn't: the verification
+    /// stands, as `atem pair verify` takes it ([`has_device_list`]).
     ListUnread,
     /// No pin yet, or one of an earlier pairing: the new pairing's ceremony
     /// hasn't replaced the old verification.
@@ -404,12 +405,19 @@ fn this_pairing(src: &Sources, astation_id: &str) -> ThisPairing {
     let entry = TrustStore::load_from(&src.paths.cred.trust)
         .ok()
         .and_then(|trust| trust.verified(astation_id).map(|e| e.device_id.clone()));
-    if entry.is_some_and(|device_id| {
+    if !entry.is_some_and(|device_id| {
         pin.host_trust_gen == binding.host_trust_gen && pin.host_id == device_id
     }) {
-        ThisPairing::Verified
+        return ThisPairing::InProgress;
+    }
+    // This pairing's pin, over a list that doesn't read (an entry that
+    // doesn't verify, say): the `Device list:` line says `failed`.
+    let failed = crate::session_protocol::membership::passive_status(&src.paths.pairing)
+        .is_some_and(|(state, ..)| state == "failed");
+    if failed {
+        ThisPairing::ListUnread
     } else {
-        ThisPairing::InProgress
+        ThisPairing::Verified
     }
 }
 
@@ -849,6 +857,17 @@ fn list_is_pinned(status: &crate::runtime::protocol::RuntimeStatus) -> bool {
             .is_some_and(|list| list.state != "failed")
 }
 
+/// Why the device list's own state stops remote access, from its `state`
+/// (`device_list_status_of`'s): frozen, held, or paused by a write fault.
+fn list_stopped(state: &str) -> Option<&'static str> {
+    match state {
+        "frozen" => Some("the device list is frozen"),
+        "held" => Some("the device list is held"),
+        "paused" => Some("the device list is paused"),
+        _ => None,
+    }
+}
+
 /// The Authorization, Relay and Local agents lines from a passive look at
 /// the runtime.
 pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
@@ -900,6 +919,14 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         .device_list
         .as_ref()
         .and_then(|list| list.authorization.clone());
+    // The device list's own state stops remote access (frozen, held, or
+    // paused by a write fault): no r9 client is authorized, whatever the
+    // link; on one the relay routed before it, nothing is served (#296's
+    // review, finding 7).
+    let stopped = status
+        .device_list
+        .as_ref()
+        .and_then(|list| list_stopped(&list.state));
     let authorization = if let Some(error) = &status.host_error {
         format!("unavailable ({error})")
     } else if status.journal_halted {
@@ -908,6 +935,8 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         crate::session_protocol::membership::HOST_REMOVED_AUTHORIZATION.into()
     } else if let Some(text) = &recovery {
         text.clone()
+    } else if let Some(why) = stopped {
+        format!("not authorized ({why}; see Device list)")
     } else if status.reauthenticating {
         "not authorized (Astation is authenticating the link again)".into()
     } else if !status.astation && status.routed {
@@ -927,10 +956,14 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
     };
     // The Station's suspension of this host's service (the delegated
     // host-work design III.5), as the runtime shows it; and on a removed
-    // host, that its link is Astation's at most, never an r9 route.
+    // host, that its link is Astation's at most, never an r9 route. On a
+    // link the relay routed before the removal, or before the list's own
+    // state stopped remote access: nothing served on it.
     let suspended = status.suspended.as_deref();
-    let routed_removed =
-        removed.then_some(crate::session_protocol::membership::HOST_REMOVED_ROUTED);
+    let routed_stopped = stopped.map(|why| format!("nothing served: {why}"));
+    let routed_nothing = removed
+        .then_some(crate::session_protocol::membership::HOST_REMOVED_ROUTED)
+        .or(routed_stopped.as_deref());
     // Paired during the account's recovery (#234 item 2): never an r9 route
     // yet (or ever, once its held entries can't apply).
     let removed = removed
@@ -957,7 +990,7 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
                 status.relay.as_deref(),
                 Some("no Astation"),
                 suspended,
-                routed_removed
+                routed_nothing
             ])
         ),
         (true, Some(Transport::Relay)) => format!(
@@ -1968,13 +2001,32 @@ pub(crate) mod tests {
         pin_list_for(dir.path(), "account", "device");
         let pairing = ProfilePaths::in_dir(dir.path()).pairing;
         let verified = format!("verified (safety code MN3H-A74N-FJE4); {LIST_UNREAD}");
+        let src = Sources::in_dir(dir.path());
+        assert_eq!(
+            report(dir.path()).verification.value,
+            "verified (safety code MN3H-A74N-FJE4)"
+        );
+        // #296's review, finding 9: this pairing's pin reads, but its list
+        // doesn't verify (here against another genesis).
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pairing.membership).unwrap()).unwrap();
+        stored["genesis_hash"] = serde_json::json!("00".repeat(32));
+        crate::paths::write_test_file(&pairing.membership, stored.to_string());
+        assert!(crate::session_protocol::membership::peek_pin(&pairing).is_some());
+        let unverified = report(dir.path());
+        assert_eq!(unverified.verification.value, verified);
+        let list = unverified.device_list.expect("a Device list line").value;
+        assert!(list.starts_with("failed ("), "{list}");
+        assert!(matches!(
+            verify_start(&src),
+            Ok(VerifyStart::AlreadyVerified(_))
+        ));
         // A damaged list.
         crate::paths::write_test_file(&pairing.membership, b"{damaged");
         let damaged = report(dir.path());
         assert_eq!(damaged.verification.value, verified);
         let list = damaged.device_list.expect("a Device list line").value;
         assert!(list.starts_with("failed ("), "{list}");
-        let src = Sources::in_dir(dir.path());
         assert!(matches!(
             verify_start(&src),
             Ok(VerifyStart::AlreadyVerified(_))
@@ -2712,8 +2764,14 @@ pub(crate) mod tests {
             }),
             ..connected(Transport::Local)
         };
-        for state in ["open", "held", "frozen", "paused"] {
-            assert_eq!(lines(&running(with(state)))[0], PINNED, "{state}");
+        assert_eq!(lines(&running(with("open")))[0], PINNED);
+        // A list whose own state stops remote access is pinned too: never
+        // `NO_PIN`, its state named (#296's review, finding 7).
+        for state in ["held", "frozen", "paused"] {
+            assert_eq!(
+                lines(&running(with(state)))[0],
+                format!("not authorized (the device list is {state}; see Device list)"),
+            );
         }
         assert_eq!(lines(&running(with("failed")))[0], LIST_FAILED);
         assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
@@ -2902,6 +2960,49 @@ pub(crate) mod tests {
             "routed via relay (station.agora.build as Genie-dc1649f-956631ec; no Astation; nothing served: removed from the device list)"
         );
         assert!(!relay.contains("Astation only"), "{relay}");
+    }
+
+    /// #296's review, finding 7: a link the relay routed (no Astation)
+    /// before the list froze, was held, or paused on a write fault (with a
+    /// removal or not: the list's own state comes first): nothing is served
+    /// on it, as on a removed host's, never "r9 routed". The same
+    /// Authorization on Astation's link.
+    #[test]
+    fn a_routed_link_of_a_stopped_list_says_nothing_is_served() {
+        use crate::runtime::protocol::DeviceListStatus;
+        for state in ["frozen", "held", "paused"] {
+            let routed = RuntimeStatus {
+                astation: false,
+                routed: true,
+                list_pinned: true,
+                device_list: Some(DeviceListStatus {
+                    state: state.into(),
+                    ..Default::default()
+                }),
+                ..connected(Transport::Relay)
+            };
+            let not_authorized =
+                format!("not authorized (the device list is {state}; see Device list)");
+            let [authorization, relay, _] = lines(&running(routed.clone()));
+            assert_eq!(authorization, not_authorized);
+            assert_eq!(
+                relay,
+                format!(
+                    "routed via relay (station.agora.build as Genie-dc1649f-956631ec; no Astation; nothing served: the device list is {state})"
+                )
+            );
+            let astation = RuntimeStatus {
+                astation: true,
+                routed: false,
+                ..routed
+            };
+            let [authorization, relay, _] = lines(&running(astation));
+            assert_eq!(authorization, not_authorized);
+            assert_eq!(
+                relay,
+                "connected via relay (station.agora.build as Genie-dc1649f-956631ec)"
+            );
+        }
     }
 
     /// §R9.7b: a relay link routed for r9 only, no Astation.

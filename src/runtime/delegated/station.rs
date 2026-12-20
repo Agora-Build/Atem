@@ -1721,12 +1721,12 @@ mod tests {
     /// mailbox though the Station still holds it: never read as the Station
     /// dropping it (rule (b) from a drop), whatever was told before, until
     /// this host's next announcement; a verdict that comes late or never
-    /// (no announcement follows) keeps it so. A suspension on Astation's
-    /// local link (which stays) retires it the same way. Rule (b) from a
-    /// drop applies only with no proof or retirement since the latest
-    /// announcement.
+    /// (no announcement follows) keeps it so; so does a fresh challenge the
+    /// host didn't answer (F2). Rule (b) from a drop applies only with no
+    /// proof or retirement since the latest announcement. (A relay
+    /// socket's suspension: `an_identity_change_or_a_suspension_leaves_the_native_mailbox_unknown`.)
     #[test]
-    fn a_fresh_proof_or_a_suspension_retires_the_announcement() {
+    fn a_fresh_proof_or_challenge_retires_the_announcement() {
         let native = Some((NATIVE_MAILBOX, 3));
         let retired = RouteContact {
             proofs: 2,

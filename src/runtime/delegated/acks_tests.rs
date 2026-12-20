@@ -1065,6 +1065,45 @@ fn a_suspension_resets_every_connection_on_its_socket() {
     assert!(send(&db, &mut book, &on(4, 8), 2, ISSUED + 4 * MIN).is_empty());
 }
 
+/// #296's review, finding 5: a suspension leaves no hold of its own
+/// behind. A `control_ack_refused` on a later connection (another socket)
+/// holds that connection as any refusal does: nothing more goes on it, and
+/// what went on it goes on the next one. (A suspension's hold once lasted
+/// until a local link's resumption, so such a refusal held nothing and its
+/// rows went again on the refused connection.)
+#[test]
+fn a_refusal_after_a_suspension_holds_its_own_connection() {
+    let (db, mut book) = fresh();
+    let hold = record(BOT, ControlSigner::Principal, ControlAction::Hold, ISSUED);
+    commit(
+        &db,
+        &mut book,
+        &[Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(1)))],
+    );
+    assert_eq!(
+        ids(&send(&db, &mut book, &on(1, 7), 1, ISSUED)),
+        [hold.record_id()]
+    );
+    book.on_suspended(&on(1, 7));
+    // The next socket: the suspended connection's result again, then
+    // refused there.
+    assert_eq!(
+        ids(&send(&db, &mut book, &on(2, 8), 1, ISSUED + MIN)),
+        [hold.record_id()]
+    );
+    book.on_refused();
+    assert!(
+        send(&db, &mut book, &on(2, 8), 1, ISSUED + 2 * MIN).is_empty(),
+        "nothing more on the refused connection"
+    );
+    assert_eq!(
+        ids(&send(&db, &mut book, &on(3, 9), 1, ISSUED + 3 * MIN)),
+        [hold.record_id()],
+        "the refused connection's result on the next"
+    );
+    assert!(send(&db, &mut book, &on(3, 9), 1, ISSUED + 4 * MIN).is_empty());
+}
+
 /// Review m1 (ruling T36a): a result that goes once is kept until its
 /// connection ends with no `control_ack_refused`. On a connection that is
 /// refused it goes again on the next one; one that ends with no refusal
