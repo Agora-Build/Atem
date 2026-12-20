@@ -809,8 +809,10 @@ its device list), or pass while the native holds a caught-up channel
   Atem's reading, agreed with Astation, #120 7808168877, host-work-v1
   §11.5, "Natives' gate").
 - **The caught-up channel** still opens a native's gate when no native
-  mailbox is announced on the live Station link (no Station: a host reached
-  only on the local network, VII.A test 20, delegated-host-work.md:1116-1119).
+  mailbox is announced on the live Station link (no Station: no Astation
+  link at all; a host reached only on the local network, VII.A test 20, is
+  retired since a paired host connects only through the relay, owner
+  decision 2026-12-20).
   As built, "none announced" needs positive knowledge (no Station on the
   link, or the live link's `heads` read after this host's announcement
   telling none); anything not known counts as closed (host-work-v1 §11.5,
@@ -1325,14 +1327,10 @@ routes a refusal to the mailbox it names, host-work-v1 §11.5). `heads`
 at once after an announcement: Astation's Station already sends it, for
 either name, so once its `heads` carries `native_mailbox` it counts at
 once and no echo is needed. The Station's sign before a channel `open` on
-a local link is agreed later in a stricter form (not built): the Mac
-sends its Station's challenge, or "no Station" when that link has none
-configured, before routing any channel `open`, and Atem then drops the
-35 s grace, a Mac whose Station is down counting as not known. Meanwhile
-the Mac's local proxy carries no mailbox traffic (only the control sync,
-the membership fetch and acks), so `host_features` and the mailbox calls
-are dropped there and rule (b) reads that as none; Astation fixes it
-before offline tasks ship. The questions: (b) for the owed dones (§5's
+a local link was agreed later in a stricter form, and is moot since the
+owner's decision of 2026-12-20: a paired host connects only through the
+relay (Astation dropped its local Station proxy, #234 7879564098), and
+Atem removed the local link's 35 s grace. The questions: (b) for the owed dones (§5's
 note, built on Atem's side); confirmed, the phone sends `cancel` for a task it
 hasn't seen start, as Delete does, and offers Stop, or Stop and undo,
 once it learns the task started; agreed, the phone resends an

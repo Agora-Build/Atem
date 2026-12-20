@@ -1861,7 +1861,7 @@ runs, and `runtime.log` names it and why (`delegated host work: on`,
   delegated task not settled (one of unknown outcome included). The host
   keeps only the control feeds' enforcement for services: it reads its own
   Station's feed (`heads`, `control_sync`, `control_ack`, the device-list
-  fetch its gate needs, the local link's proxied route proof), every
+  fetch its gate needs, the relay link's route proof), every
   service is `busy`, `revocations not yet checked`, until the control state
   is loaded and read, a revoked or held service is refused as on an
   opted-in host, and a new host identity's store keeps a control state
@@ -1932,8 +1932,8 @@ mid-write is rolled back before anything is read, and reads each stored
 service part as a load does, against the pinned device list. A store that
 exists and can't be read at the start (damaged, not private) runs for that
 run what reading a control state needs: the Station link (its messages and
-device-list fetch), the proxied route proof on Astation's local link and
-the delegated clock. Services are `busy`, `revocations not yet checked`,
+device-list fetch), the relay link's route proof and the delegated
+clock. Services are `busy`, `revocations not yet checked`,
 while the runtime's own open can't read the store (a revoked service is
 never revived by damage), and follow what that open finds once it can;
 nothing delegated is admitted or advertised (no `host.delegated`), and no
@@ -4173,9 +4173,10 @@ mode, the control feeds off included (plan ruling O8): its device-list
 part (`heads`, then `membership_fetch`, as above: "The host's head") and
 the custody puts, and nothing else of this section (no `control_sync`, no
 `control_ack`, no mailbox call; a feed's message it never asked for is
-ignored). Its puts go on every link kind: the relay, a routed relay link,
-and Astation's local link, where the host answers the proxied route proof
-whenever custody runs (e2e-encryption.md "The Station", "Build change").
+ignored). Its puts go on the relay link, Astation's in the room or a
+routed one, whose route proof is their credential (a paired host connects
+only through the relay since the owner's decision of 2026-12-20;
+e2e-encryption.md "The Station", "Build change").
 One put in flight per slot, each with a fresh `request_id`, and at most 8
 live per link generation (rule 8's mailbox cap, which the custody design
 doesn't set for its puts; whether the Station counts them against rule 8
@@ -4400,57 +4401,14 @@ calling"):
   the host's `host_channel_key` at its device list's head, carried through
   the proxy.
 
-**Built on the host** (**Atem's reading**, with the control feeds on: an
-opted-in host, or §11's controls-only mode; session-v1 R9.7b, "Through
-Astation's `:8080` proxy").
-Through `:8080` the host answers the Station's challenge, which Astation's
-proxy forwards with the proof and the verdict unchanged, on its local link
-once Astation authenticated that link as the paired Astation, through the
-same code and for the same inputs as its relay link (the relay room, the
-pairing's Astation id, and its own `atem_id`, at its device list's head),
-but with a proof of the **proxy kind** (**agreed with Astation 2026-11-16,
-#174 comment 6919776085**): `atem-host-route-proxy`, the same fields signed over
-`enc(["atem-host-route-proxy-v1", jcs(body)])`. The Station accepts it only
-on Astation's native-bound forwarding connection and never as a relay
-route; the relay's verifier refuses it. Atem doesn't authenticate its local
-peer, so a proof given there must never route a relay connection as this
-host. The host gives one proof at a time per authenticated link
-generation: its first challenge at once (a re-authentication on the socket
-is a new generation, which answers a fresh one at once), and a fresh
-challenge in the same generation only once the previous proof has its
-verdict and 30 s have passed since it, on the monotonic clock (**agreed
-with Astation, #120 7237859171**, on Atem's proposal in 7234876630: how a
-Station that refused the proof, B-1 `service_suspended` among others,
-gets a fresh proof with no reconnect; one too early is ignored with a
-line, never queued; a verdict counts once, for the generation's latest
-proof, an `ok` naming another head than that proof's being an earlier
-proof's; the 30 s run between the link reader's reads of the verdict and
-the challenge). A proof with no verdict 35 s after the link's reader read
-its challenge (the host answers it in the pass that takes it) counts as
-unanswered, its late verdict ignored, and a fresh challenge is answered
-from 30 s after that mark (**Atem's reading, for
-Astation's confirmation**; session-v1 R9.7b, "Through Astation's `:8080`
-proxy"). It answers never before or while Astation authenticates
-the link (ignored with a runtime.log line), never for another room, and
-never again on a socket where the host's identity changed ("An identity
-change" below, a change before or while Astation authenticates the link
-again included: the new socket answers under the new identity). A proof
-names no trust generation, so the local link is also bound to the
-pairing's host trust generation of its socket's first authentication
-(the link's capture, which `atem pair verify`'s rebind moves): an
-authentication or a challenge under another generation retires it, and
-no challenge read with Astation's re-authentication reply is answered
-after the pairing moved, even before the host takes the new generation.
-The verdict is informational on the host, a runtime.log line: a
-`host_route_ok` is the Station's association for the link's calls (the
-link stays an Astation-authenticated local link, never routed); a
-`host_route_refused` keeps the link (owner-present Astation), and the
-Station refuses the link's calls as it does today, so the gate stays
-closed until a fresh proof verifies, and `atem status`'s `Control feeds:`
-line shows that refusal. The
-calls themselves (`control_sync`, `membership_fetch`, `control_ack` and
-the Station's `heads`) are unchanged. With the control feeds off (§11's
-**Off** mode) a local link ignores the challenge, as before.
+**Removed on the host since the owner's decision of 2026-12-20**
+(Astation dropped its local Station proxy, #234 7879564098): a paired host
+connects only through the relay, so no call of its comes through `:8080`.
+Atem's local route proof through that proxy (Atem's reading, with its own
+proof kind, `atem-host-route-proxy`, agreed with Astation 2026-11-16, #174
+comment 6919776085; one proof at a time per local authentication, agreed
+with Astation, #120 7237859171) is removed, with that kind in the shared
+core; a local link answers no challenge (session-v1 R9.7b).
 
 **One feed per account** (**Atem's proposal, agreed with Astation
 (2026-11-11, #120 comment 6810116314), for Auth/Portal's agreement**; the design's "each Station's control feed"
@@ -4515,11 +4473,8 @@ host's call on the link with exactly one of:
   it.
 - **A suspension isn't a call refusal** (the delegated host-work design
   III.5; session-v1 R9.7b "Service suspended"; **Atem's proposal, #120
-  7207832274, agreed with Astation, #120 7212501350 and 7213560895**; the
-  B-1 refusal of a proxy proof on Astation's local link recovers on a
-  fresh challenge answered on the same local authentication generation
-  30 s after that verdict, Atem's proposal in #120 7234876630, **agreed
-  with Astation, #120 7237859171**). The built-in Station that
+  7207832274, agreed with Astation, #120 7212501350 and 7213560895**).
+  The built-in Station that
   doesn't serve an account (disabled at Agora.Build, or no Agora.Build
   owner at this Station) never answers that host's calls with `forbidden`:
   it refuses the host's route proof with `host_route_refused{code:
@@ -4754,9 +4709,7 @@ own Station's feed:
       read it) open the gate.
 
     A local link (`:8080`) is reconnected the same way: its
-    authentication is the socket's too, and so is the route proof it gave
-    the Station through Astation's proxy ("Which host is calling"), which
-    answers nothing more on that socket meanwhile. As a defence besides, a
+    authentication is the socket's too. As a defence besides, a
     continuation's page applies only when its `after` is the committed
     cursor of the store it reaches, so a store replaced since (hosting
     swaps in the new identity's fresh store) never takes another
@@ -7034,8 +6987,8 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    seconds, and at once when the Station stores an object in that mailbox.
    **The Station adds `mailbox` only on a connection whose host announced
    `host.senders`** (agreed with Astation, #120 comment 7428460136,
-   2026-12-05, on Atem's proposal in comment 7397689262, for the relay, a
-   routed relay link and the native proxy alike; Astation's Station
+   2026-12-05, on Atem's proposal in comment 7397689262, for the relay and
+   a routed relay link; Astation's Station
    enforces the limits below and accepts future names beside
    `host.senders`, Astation #312, #120 comment 7430811531); every other
    connection gets `heads` exactly as §11.4 has it. §11.4's strict reader
@@ -7058,8 +7011,8 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    It is unsigned and grants nothing: the route proof already authenticated
    the connection. **A verified proof on the same socket is required**: the
    host sends it once after each `host_route_ok` its route counts for its
-   latest proof, on that socket (the relay's, a routed relay link's, or the
-   native proxy's verdict on Astation's `:8080`), and never on a socket
+   latest proof, on that socket (the relay's, or a routed relay link's),
+   and never on a socket
    whose host identity changed; the Station takes it only on a link whose
    latest proof verified. **A new proof, a refusal (including
    `service_suspended`), a suspension or a disconnect retires the
@@ -7912,18 +7865,14 @@ native mailbox. (`runtime/delegated/gate.rs`, `start.rs`; the bridge's
 step, mailbox step and admission.)
 
 - **None announced.** With no native mailbox to wait for, the part is
-  open and the caught-up channel still opens a native's gate alone (VII.A
-  test 20). That is only:
+  open and the caught-up channel still opens a native's gate alone. That
+  is only:
   - (a) no Station on the link: no Astation link at all (no Station link,
-    and the channel layer down too, so no channel can be caught up), or
-    Astation's local link on whose socket no Station has shown itself
-    (no challenge or verdict read, one the strict reader refuses
-    included, no route proof sent, no `host_features` announcement, no
-    Station message read) 35 s after that link generation began
-    (`NO_STATION_SIGN_MS`, the local route proof's own bound for a
-    verdict that never came; on the monotonic clock alone, so the grace
-    never ends while the host sleeps): a host reached only on the local
-    network;
+    and the channel layer down too, so no channel can be caught up). (A
+    host reached only on the local network, VII.A test 20, with its 35 s
+    grace on Astation's local link, is retired: a paired host connects
+    only through the relay since the owner's decision of 2026-12-20, so
+    that grace is removed);
   - (b) the live link's `heads`, read after this host's `host_features`
     announcement on that socket, carrying no `native_mailbox`, that
     announcement newer than every proof and retirement on the socket (and
@@ -7937,8 +7886,6 @@ step, mailbox step and admission.)
   - Astation authenticating the link again over its open socket (no
     Station link while the channel layer, and its channels, stay up:
     R9.7a item 6 as amended);
-  - a fresh local link (a connect, or Astation authenticating it again)
-    with no sign of a Station on its socket, for its first 35 s;
   - before the first `heads` on a link generation;
   - no `heads` for 60 s on the live link (the feed part's own rule, which
     a native's caught-up channel would otherwise bypass);
@@ -7949,23 +7896,19 @@ step, mailbox step and admission.)
   - a retirement read on the socket after its latest announcement: a
     Station challenge, answered or not (too early, ignored, another
     room's or identity's, or one the reader refuses), a proof (a fresh
-    challenge's, or a re-authentication's), or the open-link
-    `service_suspended` of Astation's local link (which stays): rule 6
+    challenge's): rule 6
     retires the announcement, so the `heads` after it lack the native
     mailbox whatever the Station holds. Until this host's next
     announcement there, nothing told before counts, a native mailbox
     announced and read before included; a verdict that comes late or
     never, so no announcement follows, keeps it so. Each is counted in
     the route's cell in the order the host read it with its
-    announcements (the App counts a suspension notice as it reads it),
-    so the Station link never reads an older count;
+    announcements, so the Station link never reads an older count;
   - a `heads` read before this host's latest announcement on the socket,
     or while the one before was retired, however late the broker judges
     it: each Station message carries the route counts on its socket when
     the link read it (its stamp: the relay link's reader stamps it as it
-    reads it, in order with the route events it counts; the App stamps
-    Astation's local link's as it reads them, in order with the
-    challenges, verdicts and notices of the same drain), and a `heads`
+    reads it, in order with the route events it counts), and a `heads`
     tells of the native mailbox only when stamped at the socket's current
     announcement, not retired. A phone's stop stored while a fresh proof
     is verified gives such a store `heads` without the native mailbox; it
@@ -7997,21 +7940,13 @@ step, mailbox step and admission.)
     that stops announcing it never holds natives for good. One after a
     proof or a retirement is the retirement's (above): not known until the
     next announcement.
-  - A fresh local link with no sign of a Station waits 35 s before it
-    counts as having none, so a LAN-only native's starts wait up to 35 s
-    after each (re)connect or re-authentication. **Atem's proposal 3,
-    agreed with Astation later in a stricter form (#120 7808168877); not
-    built:** on a local link the Mac sends its Station's challenge, or a
-    "no Station" notice when that link has none configured, before it
-    routes any channel `open` to the host. With that notice Atem drops
-    the 35 s grace: a channel read before any such sign is not known, and
-    a Mac whose Station is down counts as not known, never as none (a
-    stop may be waiting there). Until Astation sends it, the grace stays.
-    Astation's gap meanwhile: the Mac's local proxy carries no mailbox
-    traffic today (only the control sync, the membership fetch and acks),
-    so `host_features` and the mailbox calls are dropped there and rule
-    (b) reads that as no native mailbox; Astation fixes it before offline
-    tasks ship.
+  - A fresh local link's 35 s grace before it counted as having no
+    Station (a LAN-only native, VII.A test 20) is removed: a paired host
+    connects only through the relay since the owner's decision of
+    2026-12-20, so it has no local link, and Atem's proposal 3 (the Mac's
+    challenge or "no Station" notice on a local link before any channel
+    `open`, agreed with Astation in a stricter form, #120 7808168877) is
+    moot.
   - Residual: a second `heads` also sent after this host handed its
     announcement to the socket but before the Station read it (an object
     stored while the announcement is in transit: one way, not a proof's
@@ -8262,9 +8197,9 @@ Astation answered them, and agreed every reading marked above, on #120
    Station already sends it, for either name, so no echo is needed
    ("Natives' gate").
 7. **On a local link, the Station's challenge or a "no Station" notice
-   before any channel `open`**: **agreed later, in a stricter form; not
-   built** ("Natives' gate"): with that notice Atem drops the 35 s grace,
-   and a Mac whose Station is down counts as not known.
+   before any channel `open`**: agreed later, in a stricter form; moot
+   since the owner's decision of 2026-12-20 (a paired host connects only
+   through the relay, and the 35 s grace is removed: "Natives' gate").
 
 Decided by the owner (2026-12-18), as Astation recommended: by mail
 only the sending phone stops its offline tasks ("Admission of natives'

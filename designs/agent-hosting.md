@@ -309,8 +309,8 @@ At each start `runtime.log` names what runs and why (`delegated host work:
 on`, `controls only` or `off`, with the reason). A `runtime/host-work.sqlite`
 that exists and can't be read at the start (damaged or not private), whether
 or not the host ever opted in, keeps for that run what reading a control
-state needs: the Station link with its device-list fetch, the proxied route
-proof on Astation's local link and the delegated clock. Services are refused
+state needs: the Station link with its device-list fetch, the relay link's route
+proof and the delegated clock. Services are refused
 (`busy`, `revocations not yet checked`) while the runtime can't open the store,
 and follow what it finds once it can; nothing delegated is admitted or
 advertised. Restore it from a backup, then `atem runtime restart`; moving it
