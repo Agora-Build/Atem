@@ -421,10 +421,6 @@ impl App {
         let was_connected = self.astation_connected || (reauth && !was_routed);
         self.astation_connected = false;
         self.astation_routed = false;
-        // A routed link was never Astation's: its drop starts no grace.
-        if was_connected {
-            self.on_astation_disconnect();
-        }
         self.astation_client = crate::websocket_client::AstationClient::new();
         self.rebuild_menu();
         self.status_message = Some(reason);

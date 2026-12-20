@@ -81,15 +81,6 @@ fn paired(dir: &Path) {
     crate::pairing::tests::write_bound(dir, ASTATION, 3, "binding-1", ("session-1", "token-1"));
 }
 
-/// The shared tokens of the profile at `dir`, when fresh.
-fn fresh_shared(dir: &Path) -> Option<crate::records::Tokens> {
-    crate::sso_auth::fresh_shared(
-        &crate::paths::ProfilePaths::in_dir(dir).pairing,
-        "https://sso2.agora.io",
-        ASTATION,
-    )
-}
-
 /// The pairing record of the profile at `dir`.
 fn record(dir: &Path) -> crate::records::PairingRecord {
     crate::records::PairingRecord::load(&crate::paths::ProfilePaths::in_dir(dir).pairing)
@@ -1974,10 +1965,12 @@ fn first_pairing(leftover: Option<&str>) {
         let src = crate::profile::Sources::in_dir(&rt.profile);
         let binding = crate::pairing::load(&src).unwrap().binding.unwrap();
         assert_eq!(binding.astation_id, ASTATION);
-        // No Login fabricated, nothing to save without `--save`.
-        assert!(fresh_shared(&rt.profile).is_none());
-        assert!(record(&rt.profile).shared.is_none());
-        assert!(!record(&rt.profile).save_credentials);
+        // No Login fabricated: pairing never signs the owner in (#234 item 3).
+        assert!(
+            !crate::paths::ProfilePaths::in_dir(&rt.profile)
+                .login
+                .exists()
+        );
         assert_eq!(record(&rt.profile).astation_id, ASTATION);
         assert_eq!(
             record(&rt.profile).session.unwrap().session_id,
@@ -2831,47 +2824,6 @@ fn a_stopped_verification_ends_atem_pair_verify_with_the_same_message() {
 }
 
 #[test]
-fn the_token_op_saves_the_credentials_astation_sends() {
-    local(async {
-        let dir = Rc::new(short_dir());
-        let profile = dir.path().join("profile");
-        paired(&profile);
-        crate::pairing::tests::edit(&profile, |record| {
-            record.shared.as_mut().unwrap().tokens.expires_at = crate::credentials::now_secs() + 10;
-        });
-        let (url, mut peer) = Peer::listen().await;
-        let keys = CredPaths::in_dir(&profile);
-        let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        assert!(fresh_shared(&profile).is_none());
-        let options = OpOptions {
-            astation_id: Some(ASTATION.into()),
-            ..OpOptions::default()
-        };
-        let mut op = Op::start(rt.client().await, OpKind::Token, options).await;
-        op.printed("Waiting for Astation's credentials").await;
-        peer.send(&AstationMessage::CredentialSync {
-            access_token: "fresh".into(),
-            refresh_token: "fresh-refresh".into(),
-            expires_at: crate::credentials::now_secs() + 3600,
-            login_id: None,
-            astation_id: ASTATION.into(),
-            save_credentials: true,
-        });
-        op.done().await.unwrap();
-        assert_eq!(fresh_shared(&profile).unwrap().access_token, "fresh");
-        // Fresh already: answered without waiting.
-        let options = OpOptions {
-            astation_id: Some(ASTATION.into()),
-            ..OpOptions::default()
-        };
-        let mut op = Op::start(rt.client().await, OpKind::Token, options).await;
-        op.done().await.unwrap();
-        peer.drain(Duration::from_millis(100)).await;
-        rt.shutdown().await;
-    });
-}
-
-#[test]
 fn unpair_then_reload_drops_the_link_and_its_attachment() {
     use crate::memory::fake_astation::sealed_device;
     local(async {
@@ -3041,7 +2993,6 @@ fn routing_is_by_operation_and_link() {
         link_gen: 4,
         tx,
         encryption: true,
-        credentials: false,
     });
     assert!(app.route_to_op(verify_abort()).is_none());
     assert!(app.route_to_op(mode()).is_none());
@@ -3158,41 +3109,54 @@ fn the_link_leaves_a_migration_to_the_operation_running_one() {
     });
 }
 
+/// `credentialSync` is retired (owner decision 2026-12-12, #234 item 3):
+/// one Astation still sent is an unknown message on the link, with no
+/// effect (nothing saved, in the link's profile or any other) and no
+/// answer.
 #[test]
-fn credentials_astation_sends_go_to_the_links_profile() {
+fn an_incoming_credential_sync_has_no_effect() {
     local(async {
         let elsewhere = crate::config::AtemConfig::config_dir();
         let dir = short_dir();
         let profile = dir.path().join("profile");
         paired(&profile);
-        let (url, _peer) = Peer::listen().await;
-        let mut app = App::new();
-        app.last_session_refresh = Some(Instant::now());
-        app.astation_reconnect = false;
-        app.astation_client = AstationClient::new_with_test_state(ATEM_ID, &profile);
-        app.astation_client.connect_raw(&url).await.unwrap();
-        app.astation_client.pin_astation_for_test(ASTATION);
-        app.astation_connected = true;
-        app.handle_astation_message(AstationMessage::CredentialSync {
-            access_token: "synced".into(),
-            refresh_token: "r".into(),
-            expires_at: crate::credentials::now_secs() + 3600,
-            login_id: None,
-            astation_id: ASTATION.into(),
-            save_credentials: false,
+        let (mut app, mut peer) = linked_app(&profile, relay()).await;
+        let before = crate::status::tests::snapshot(&profile);
+        peer.send_json(json!({"type": "credentialSync", "data": {
+            "access_token": "synced",
+            "refresh_token": "r",
+            "expires_at": crate::credentials::now_secs() + 3600,
+            "login_id": "me",
+            "astation_id": ASTATION,
+            "save_credentials": true,
+        }}));
+        // A mark task after it, answered at once: once that answer comes,
+        // the credentialSync before it was read.
+        peer.send_json(json!({"type": "markTaskAssignment", "data": {"taskId": "t-1"}}));
+        tokio::time::timeout(WAIT, async {
+            while !peer.seen.iter().any(|m| m["type"] == "markTaskResult") {
+                app.process_astation_messages().await;
+                peer.drain(Duration::from_millis(20)).await;
+            }
         })
-        .await;
-        assert_eq!(fresh_shared(&profile).unwrap().access_token, "synced");
-        assert!(!record(&profile).save_credentials);
-        app.on_astation_disconnect();
-        assert!(record(&profile).disconnected_at.is_some());
-        assert!(
-            !crate::paths::ProfilePaths::in_dir(&elsewhere)
-                .pairing
-                .record
-                .exists(),
-            "only the link's profile"
-        );
+        .await
+        .expect("the mark task was answered");
+        assert!(app.astation_connected, "the link stays");
+        assert_eq!(app.status_message, None);
+        assert_eq!(crate::status::tests::snapshot(&profile), before);
+        assert!(!crate::paths::ProfilePaths::in_dir(&profile).login.exists());
+        let elsewhere = crate::paths::ProfilePaths::in_dir(&elsewhere);
+        assert!(!elsewhere.login.exists() && !elsewhere.pairing.record.exists());
+        assert!(!peer.drain(Duration::from_millis(200)).await);
+        // The mark task's answer only (besides the link's own Station
+        // route request): nothing for the credentialSync.
+        let answers: Vec<_> = peer
+            .seen
+            .iter()
+            .filter(|m| m["type"] != "stationRoute")
+            .collect();
+        assert_eq!(answers.len(), 1, "{:?}", peer.seen);
+        assert_eq!(answers[0]["type"], "markTaskResult");
     });
 }
 
@@ -3470,7 +3434,6 @@ fn op_on_link(app: &mut App) -> mpsc::Receiver<AstationMessage> {
         link_gen: app.astation_link_gen,
         tx,
         encryption: false,
-        credentials: false,
     });
     rx
 }
@@ -3781,13 +3744,13 @@ fn no_operation_gets_a_link_relay_only_is_dropping() {
         let _paused = app.astation_client.pause_writer_for_test();
         commit(&mut app, &profile, true, true);
         assert!(app.relay_only_drop_pending());
-        assert!(app.open_op_route(false, false).is_none());
+        assert!(app.open_op_route(false).is_none());
         assert!(app.op_route.is_none());
         // A relay link (the next one) is handed out.
         let (mut app, _peer) = linked_app(&profile, relay()).await;
         commit(&mut app, &profile, true, true);
         assert!(!app.relay_only_drop_pending());
-        assert!(app.open_op_route(false, false).is_some());
+        assert!(app.open_op_route(false).is_some());
     });
 }
 

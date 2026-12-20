@@ -231,27 +231,14 @@ pub fn verification(keys: &CredPaths, astation_id: &str) -> Verification {
     }
 }
 
-/// The Account line: the user's own login, else the login Astation shares.
+/// The Account line: the user's own login (`login.enc`) only; a pairing
+/// shares none (`credentialSync` retired, #234 item 3).
 fn account_line(src: &Sources, now: u64) -> Line {
-    let expired = |login: &Login| {
-        if login.tokens.expires_at > now {
-            ""
-        } else {
-            " (expired)"
-        }
-    };
-    match Login::load(&src.paths.login) {
-        Ok(Some(login)) => return Line::new(format!("signed in{}", expired(&login))),
-        Ok(None) => {}
-        Err(error) => return Line::new(format!("unknown ({error:#})")),
-    }
-    let shared = PairingRecord::load(&src.paths.pairing)
-        .ok()
-        .flatten()
-        .and_then(|record| record.shared);
-    Line::new(match shared {
-        Some(login) => format!("signed in through Astation{}", expired(&login)),
-        None => "signed out".into(),
+    Line::new(match Login::load(&src.paths.login) {
+        Ok(Some(login)) if login.tokens.expires_at > now => "signed in".into(),
+        Ok(Some(_)) => "signed in (expired)".into(),
+        Ok(None) => "signed out".into(),
+        Err(error) => format!("unknown ({error:#})"),
     })
 }
 
@@ -1150,13 +1137,9 @@ pub(crate) mod tests {
         crate::paths::write_test_file(&path, store.to_string());
     }
 
-    /// Paired and bound with `astation_id` (generation 1); the login it
-    /// shares expires at `expires_at`.
-    fn write_paired(dir: &Path, astation_id: &str, expires_at: u64) {
+    /// Paired and bound with `astation_id` (generation 1).
+    fn write_paired(dir: &Path, astation_id: &str) {
         crate::pairing::tests::bound_profile(dir, astation_id);
-        crate::pairing::tests::edit(dir, |record| {
-            record.shared.as_mut().unwrap().tokens.expires_at = expires_at;
-        });
     }
 
     /// A plain `device_keys` file: keys on disk that `key_file_problem`
@@ -1459,9 +1442,10 @@ pub(crate) mod tests {
     #[test]
     fn paired_but_unverified() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         let report = report(dir.path());
-        assert_eq!(report.account.value, "signed in through Astation");
+        // A pairing is no login (`credentialSync` retired, #234 item 3).
+        assert_eq!(report.account.value, "signed out");
         assert_eq!(report.pairing.value, "paired (astation-1, trust gen 1)");
         assert_eq!(report.verification.value, "not verified");
         assert_eq!(report.credentials.value, "not set up");
@@ -1470,7 +1454,7 @@ pub(crate) mod tests {
     #[test]
     fn relay_only_set_by_a_manager_is_shown_on_the_pairing_line() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         let paths = crate::paths::ProfilePaths::in_dir(dir.path()).pairing;
         crate::session_protocol::r9::host_policy::write_for_test(&paths, true);
         let report = report(dir.path());
@@ -1811,7 +1795,7 @@ pub(crate) mod tests {
     #[test]
     fn paired_and_verified_shows_the_safety_code_and_lock_state() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         pin_list_for(dir.path(), "account", "device");
         write_device_keys(dir.path());
@@ -1847,7 +1831,7 @@ pub(crate) mod tests {
     #[test]
     fn a_new_pairing_shows_no_old_verification_until_its_pin() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         pin_list_for(dir.path(), "account", "device");
         assert_eq!(
@@ -1900,7 +1884,7 @@ pub(crate) mod tests {
     #[test]
     fn revoked_is_shown_with_the_revoking_astation() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), Some(ASTATION));
         assert_eq!(
             report(dir.path()).verification.value,
@@ -1908,25 +1892,30 @@ pub(crate) mod tests {
         );
     }
 
+    /// The Account line reads `login.enc` only: a record an earlier build
+    /// saved with the login Astation shared (#234 item 3) signs nobody in.
     #[test]
-    fn expired_credentials_still_count_as_signed_in() {
+    fn the_account_is_the_own_login_only() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, 1);
-        assert_eq!(
-            report(dir.path()).account.value,
-            "signed in through Astation (expired)"
-        );
-        // The user's own login comes first.
-        let login = Login::from_sso(
-            "https://sso2.agora.io",
-            Some("me".into()),
-            crate::records::Tokens {
-                access_token: "a".into(),
-                refresh_token: "r".into(),
-                expires_at: later(),
-            },
-        );
-        login.save(&ProfilePaths::in_dir(dir.path()).login).unwrap();
+        crate::pairing::tests::write_with_retired_shared_login(dir.path(), ASTATION);
+        assert_eq!(report(dir.path()).account.value, "signed out");
+        let own = |expires_at| {
+            Login::from_sso(
+                "https://sso2.agora.io",
+                Some("me".into()),
+                crate::records::Tokens {
+                    access_token: "a".into(),
+                    refresh_token: "r".into(),
+                    expires_at,
+                },
+            )
+            .save(&ProfilePaths::in_dir(dir.path()).login)
+            .unwrap()
+        };
+        // Expired credentials still count as signed in.
+        own(1);
+        assert_eq!(report(dir.path()).account.value, "signed in (expired)");
+        own(later());
         assert_eq!(report(dir.path()).account.value, "signed in");
     }
 
@@ -1970,7 +1959,7 @@ pub(crate) mod tests {
     #[test]
     fn gathering_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         let before = snapshot(dir.path());
         let text = text(&Sources::in_dir(dir.path()));
@@ -2032,7 +2021,7 @@ pub(crate) mod tests {
     fn already_paired_prints_the_status_and_the_next_steps() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(already_paired(&Sources::in_dir(dir.path())), None);
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         let src = Sources::in_dir(dir.path());
         assert_eq!(
             already_paired(&src).unwrap(),
@@ -2093,7 +2082,7 @@ pub(crate) mod tests {
     #[test]
     fn pair_verify_does_nothing_when_already_verified() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         pin_list(dir.path());
         assert_eq!(
@@ -2108,7 +2097,7 @@ pub(crate) mod tests {
     #[test]
     fn pair_verify_verifies_again_to_pin_a_device_list() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         let src = Sources::in_dir(dir.path());
         assert_eq!(
@@ -2132,7 +2121,7 @@ pub(crate) mod tests {
     fn a_frozen_genesis_refuses_the_rerun_offline_and_gives_no_hint() {
         for mirror in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            write_paired(dir.path(), ASTATION, later());
+            write_paired(dir.path(), ASTATION);
             write_trust(dir.path(), Some(ASTATION), None);
             let pairing = ProfilePaths::in_dir(dir.path()).pairing;
             let frozen = if mirror {
@@ -2204,7 +2193,7 @@ pub(crate) mod tests {
         ];
         for (case, make) in cases {
             let dir = tempfile::tempdir().unwrap();
-            write_paired(dir.path(), ASTATION, later());
+            write_paired(dir.path(), ASTATION);
             write_trust(dir.path(), Some(ASTATION), None);
             make(dir.path());
             let src = Sources::in_dir(dir.path());
@@ -2232,7 +2221,7 @@ pub(crate) mod tests {
     #[test]
     fn pair_verify_refuses_a_revoked_device() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         // Revoked wins over its pin, device list or none.
         write_trust(dir.path(), Some(ASTATION), Some(ASTATION));
         let error = verify_start(&Sources::in_dir(dir.path())).unwrap_err();
@@ -2245,7 +2234,7 @@ pub(crate) mod tests {
     #[test]
     fn pair_verify_verifies_the_paired_astation() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         // Verified with another Astation only: a first verification (no
         // note), with or without a device list.
         write_trust(dir.path(), Some("astation-9"), None);
@@ -2260,7 +2249,7 @@ pub(crate) mod tests {
     #[test]
     fn an_expired_session_is_shown_and_advises_unpair_then_pair() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         crate::pairing::tests::edit(dir.path(), |record| {
             record.session.as_mut().unwrap().last_activity = 0;
         });
@@ -2291,7 +2280,7 @@ pub(crate) mod tests {
     #[test]
     fn a_revocation_by_another_astation_is_not_this_pairings() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), Some("astation-9"));
         pin_list_for(dir.path(), "account", "device");
         let src = Sources::in_dir(dir.path());
@@ -2308,7 +2297,7 @@ pub(crate) mod tests {
     #[test]
     fn broken_key_files_are_shown_with_the_reset_steps() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         // Verified with a home Astation, but no key files at all.
         write_trust(dir.path(), Some(ASTATION), None);
         let report = report(dir.path());
@@ -2342,7 +2331,7 @@ pub(crate) mod tests {
             format!("custody: {before}")
         );
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         forget_custody(dir.path());
         write_device_keys(dir.path());
@@ -2418,7 +2407,7 @@ pub(crate) mod tests {
 
         // Not verified, or not paired: no Custody line.
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), None, None);
         write_device_keys(dir.path());
         assert_eq!(report(dir.path()).custody, None);
@@ -2440,7 +2429,7 @@ pub(crate) mod tests {
     #[test]
     fn the_running_agent_adds_what_to_do() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         write_device_keys(dir.path());
         pin_list(dir.path());
@@ -2739,7 +2728,7 @@ pub(crate) mod tests {
     #[test]
     fn a_removed_host_says_so_from_the_files() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         write_device_keys(dir.path());
         pin_list_with(dir.path(), "account", "device", true);
@@ -2989,7 +2978,7 @@ pub(crate) mod tests {
     #[test]
     fn another_build_of_runtime_and_agent_points_to_the_runtime_restart() {
         let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION, later());
+        write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         write_device_keys(dir.path());
         let src = Sources::in_dir(dir.path());

@@ -31,8 +31,8 @@ The local protocols run over same-user Unix sockets.
 The clear `push_approval` and `push_resolved` relay messages an r8 host sent
 were removed in v0.9.0 (#128); a phone is told only by sealed hints.
 The other
-messages on the Astation link (authentication, `credentialSync`, device
-verification, key grants, unlock) carry no version number; they
+messages on the Astation link (authentication, device verification, key
+grants, unlock) carry no version number; they
 are listed in AGENTS.md ("WebSocket messages") and ../e2e-encryption.md.
 
 ## What "v1" means

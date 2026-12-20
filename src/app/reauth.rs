@@ -147,9 +147,6 @@ impl App {
         let routed = std::mem::take(&mut self.astation_routed);
         self.suspend_astation();
         self.status_message = Some(reason);
-        if !routed {
-            self.on_astation_disconnect();
-        }
         // Dropping the client aborts its transport, closing the socket.
         self.astation_client = AstationClient::new();
         self.astation_reconnect_at = Some(if routed {
@@ -744,28 +741,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Credentials Astation sends for a pairing removed meanwhile are
-    /// dropped: they never re-create it.
-    #[tokio::test]
-    async fn credentials_for_a_pairing_removed_meanwhile_are_dropped() {
-        let (mut app, peer) = connected_app().await;
-        let dir = peer._state.path().to_path_buf();
-        crate::pairing::unpair(&crate::profile::Sources::in_dir(&dir)).unwrap();
-        let before = crate::status::tests::snapshot(&dir);
-        app.handle_astation_message(AstationMessage::CredentialSync {
-            access_token: "access".into(),
-            refresh_token: "refresh".into(),
-            expires_at: 1,
-            login_id: None,
-            astation_id: ASTATION.into(),
-            save_credentials: true,
-        })
-        .await;
-        let shown = app.status_message.clone().unwrap_or_default();
-        assert!(shown.contains(crate::pairing::CHANGED), "{shown}");
-        assert_eq!(crate::status::tests::snapshot(&dir), before);
     }
 
     #[tokio::test]

@@ -46,11 +46,7 @@ pub enum Commands {
     /// Show account, pairing, verification and credential status (read-only, offline)
     Status,
     /// Pair with Astation (shows the status when already paired)
-    #[command(args_conflicts_with_subcommands = true)]
     Pair {
-        /// Save credentials for offline use
-        #[arg(long)]
-        save: bool,
         #[command(subcommand)]
         command: Option<PairCommands>,
     },
@@ -998,7 +994,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             ProjectCommands::List { show_certificates } => {
                 crate::auth::require_login("atem project")?;
                 let config = crate::config::AtemConfig::load()?;
-                let token = crate::sso_auth::valid_token(None, config.effective_sso_url()).await
+                let token = crate::sso_auth::valid_token(config.effective_sso_url()).await
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
                 let projects = crate::agora_api::fetch_projects(&token, config.effective_bff_url()).await?;
                 if let Err(e) = crate::config::ProjectCache::save(&projects) {
@@ -1026,7 +1022,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 } else {
                     crate::auth::require_login("atem project")?;
                     let config = crate::config::AtemConfig::load()?;
-                    let token = crate::sso_auth::valid_token(None, config.effective_sso_url()).await
+                    let token = crate::sso_auth::valid_token(config.effective_sso_url()).await
                         .map_err(|e| anyhow::anyhow!("{}", e))?;
                     let projects = crate::agora_api::fetch_projects(&token, config.effective_bff_url()).await?;
                     if let Err(e) = crate::config::ProjectCache::save(&projects) {
@@ -1099,8 +1095,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             print!("{}", crate::memory::cred_agent::blocking(move || Ok(crate::status::text(&src))).await?);
             Ok(())
         }
-        Commands::Pair { save, command: None } => run_pair(&crate::profile::Sources::current()?, save).await,
-        Commands::Pair { command: Some(PairCommands::Verify), .. } => {
+        Commands::Pair { command: None } => run_pair(&crate::profile::Sources::current()?).await,
+        Commands::Pair { command: Some(PairCommands::Verify) } => {
             run_pair_verify(&crate::profile::Sources::current()?).await
         }
         Commands::Unpair { yes } => {
@@ -1449,21 +1445,23 @@ fn unpair_profile(
     Ok(notices)
 }
 
-/// `atem pair [--save]` — when the profile is already paired, prints its
-/// status and changes nothing (no runtime, no connection). Otherwise the
-/// runtime pairs (pairing code or local), stores the credentials and the
-/// binding, makes the new connection its link and verifies this device on it.
-async fn run_pair(src: &crate::profile::Sources, save: bool) -> Result<()> {
-    run_pair_with(src, save, |options| {
-        crate::runtime::op_client::run(crate::runtime::protocol::OpKind::Pair, options)
+/// `atem pair` — when the profile is already paired, prints its status and
+/// changes nothing (no runtime, no connection). Otherwise the runtime pairs
+/// (pairing code or local), stores the session and the binding, makes the
+/// new connection its link and verifies this device on it.
+async fn run_pair(src: &crate::profile::Sources) -> Result<()> {
+    run_pair_with(src, || {
+        crate::runtime::op_client::run(
+            crate::runtime::protocol::OpKind::Pair,
+            Default::default(),
+        )
     })
     .await
 }
 
 async fn run_pair_with<F: std::future::Future<Output = Result<()>>>(
     src: &crate::profile::Sources,
-    save: bool,
-    op: impl FnOnce(crate::runtime::protocol::OpOptions) -> F,
+    op: impl FnOnce() -> F,
 ) -> Result<()> {
     let already = {
         let src = src.clone();
@@ -1473,7 +1471,7 @@ async fn run_pair_with<F: std::future::Future<Output = Result<()>>>(
         print!("{text}");
         return Ok(());
     }
-    op(crate::runtime::protocol::OpOptions { save, ..Default::default() }).await
+    op().await
 }
 
 /// `atem pair verify` — verifies this device with the paired Astation on the
@@ -2258,22 +2256,13 @@ mod tests {
         }
     }
 
+    /// `--save` (keep Astation's shared login offline) is gone with
+    /// `credentialSync` (#234 item 3).
     #[test]
-    fn cli_pair_without_save() {
+    fn cli_pair_has_no_save_flag() {
         let cli = Cli::try_parse_from(["atem", "pair"]).unwrap();
-        match cli.command {
-            Some(Commands::Pair { save, .. }) => assert!(!save),
-            _ => panic!("expected Pair command"),
-        }
-    }
-
-    #[test]
-    fn cli_pair_with_save_flag() {
-        let cli = Cli::try_parse_from(["atem", "pair", "--save"]).unwrap();
-        match cli.command {
-            Some(Commands::Pair { save, .. }) => assert!(save),
-            _ => panic!("expected Pair command with --save"),
-        }
+        assert!(matches!(cli.command, Some(Commands::Pair { command: None })));
+        assert!(Cli::try_parse_from(["atem", "pair", "--save"]).is_err());
     }
 
     #[test]
@@ -2439,10 +2428,10 @@ mod tests {
         let cli = Cli::try_parse_from(["atem", "pair", "verify"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Pair { save: false, command: Some(PairCommands::Verify) })
+            Some(Commands::Pair { command: Some(PairCommands::Verify) })
         ));
         let cli = Cli::try_parse_from(["atem", "pair"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Pair { save: false, command: None })));
+        assert!(matches!(cli.command, Some(Commands::Pair { command: None })));
     }
 
     /// A local listener every Astation URL of the profile points at: a test
@@ -2509,14 +2498,14 @@ mod tests {
         let listener = trap(&mut src);
         let before = files(dir.path());
         // The runtime isn't asked either: the status is local.
-        let never = |_| async { panic!("asked the runtime to pair") };
-        run_pair_with(&src, false, never).await.unwrap();
+        let never = || async { panic!("asked the runtime to pair") };
+        run_pair_with(&src, never).await.unwrap();
         assert_never_dialed(&listener);
         assert_eq!(files(dir.path()), before);
         // Also while verification is incomplete or after a revocation.
         trust_file(dir.path(), true);
         let before = files(dir.path());
-        run_pair_with(&src, true, never).await.unwrap();
+        run_pair_with(&src, never).await.unwrap();
         assert_never_dialed(&listener);
         assert_eq!(files(dir.path()), before);
     }

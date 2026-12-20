@@ -1,9 +1,11 @@
 # Pairing, Device Keys and Project Suggestions
 
 Atem can run on Linux or another Mac while Astation runs on your Mac. Pairing
-provides an authenticated connection and account sign-in; device verification
-establishes trust for keys, encryption and encrypted project reports. API keys
-saved in Astation's Credentials editor are a separate local Keychain store.
+provides an authenticated connection; device verification establishes trust
+for keys, encryption and encrypted project reports. Pairing signs nobody in:
+the Agora tools (`atem project list`, tokens for the active project) use your
+own `atem login` on a paired machine too. API keys saved in Astation's
+Credentials editor are a separate local Keychain store.
 
 ## Use a current build
 
@@ -31,9 +33,7 @@ running after the CLI has been updated; see the upgrade steps below.
 1. Run a current, provisioned Astation build on your Mac. Sign in and check
    that its account/relay connection is available. For a remote machine use
    the identity relay; a configured direct LAN endpoint is also supported.
-2. On the Atem machine, run `atem pair`. Use `atem pair --save` if you want the
-   shared sign-in credentials to remain usable when Astation disconnects.
-   This preference does not unlock device keys indefinitely.
+2. On the Atem machine, run `atem pair`.
 3. Approve pairing in Astation. Compare the complete safety code on both
    machines. Type `y` in Atem if it matches; on the Mac click **Codes Match**,
    then use Touch ID in the same window. Either side can finish first. Keep
@@ -47,10 +47,6 @@ running after the CLI has been updated; see the upgrade steps below.
 
 The status must say the device is verified. **Connected** or **Paired with
 Astation** alone confirms neither device verification nor cred-agent unlock.
-Without saved credentials, shared sign-in has a five-minute grace period
-after disconnection. Saving credentials does not provide offline access to
-the relay or remove a custodian's approval required to unlock sealed device
-keys.
 
 ### Hosts paired before unlock custody
 

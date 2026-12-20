@@ -1,6 +1,5 @@
 //! Astation operations in the broker: `atem pair` (first pairing), `atem
-//! pair verify`, `atem cred unlock|projects` and the paired-token refresh
-//! run here, on the broker's own Astation link. The CLI is only the user
+//! pair verify` and `atem cred unlock|projects` run here, on the broker's own Astation link. The CLI is only the user
 //! interface (`print`/`ask` out, `answer` in, `done` at the end; see
 //! `op_client.rs`). One operation at a time; while one runs, the handshake
 //! replies it waits for are routed to it (`app/op_route.rs`) and dropped
@@ -35,8 +34,6 @@ pub const NO_LINK: &str =
     "The atem runtime isn't connected to Astation; open Astation and try again";
 /// The CLI went away mid-operation.
 pub const INTERRUPTED: &str = "atem was interrupted";
-/// How long the token refresh waits for Astation's `credentialSync`.
-const CREDENTIALS_WAIT: Duration = Duration::from_secs(15);
 
 /// The operation's user interface: the CLI that asked for it.
 pub(crate) trait OpUi: Send + Sync {
@@ -313,7 +310,6 @@ pub(super) enum OpCall {
     /// for the link to come up).
     Link {
         encryption: bool,
-        credentials: bool,
         /// The link, or why the saved session couldn't authenticate it.
         reply: oneshot::Sender<Result<AstationClient, String>>,
     },
@@ -388,11 +384,10 @@ async fn run<U: OpUi>(
 ) -> Result<()> {
     match kind {
         // Verification ends itself when the CLI goes away (`verifyAbort`).
-        OpKind::Pair => pair(options.save, ui, calls, env).await,
+        OpKind::Pair => pair(ui, calls, env).await,
         OpKind::PairVerify => pair_verify(ui, calls, env).await,
         OpKind::CredUnlock => guard(ui, cred_unlock(ui, calls, env)).await,
         OpKind::CredProjects => guard(ui, cred_projects(options.cwd.clone(), ui, calls, env)).await,
-        OpKind::Token => guard(ui, token(options.astation_id.clone(), ui, calls, env)).await,
     }
 }
 
@@ -409,15 +404,10 @@ async fn link(
     calls: &mpsc::UnboundedSender<OpCall>,
     wait: Duration,
     encryption: bool,
-    credentials: bool,
 ) -> Result<AstationClient> {
     let (reply, answer) = oneshot::channel();
     calls
-        .send(OpCall::Link {
-            encryption,
-            credentials,
-            reply,
-        })
+        .send(OpCall::Link { encryption, reply })
         .map_err(|_| anyhow!("the atem runtime is stopping"))?;
     tokio::time::timeout(wait, answer)
         .await
@@ -434,19 +424,7 @@ async fn link_to(
     what: &str,
     encryption: bool,
 ) -> Result<AstationClient> {
-    link_routing(calls, env, astation_id, what, encryption, false).await
-}
-
-/// `link_to`, with `credentialSync` routed to the operation when `credentials`.
-async fn link_routing(
-    calls: &mpsc::UnboundedSender<OpCall>,
-    env: &OpEnv,
-    astation_id: &str,
-    what: &str,
-    encryption: bool,
-    credentials: bool,
-) -> Result<AstationClient> {
-    let view = link(calls, env.link_wait, encryption, credentials).await?;
+    let view = link(calls, env.link_wait, encryption).await?;
     linked_to(view, astation_id, what)
 }
 
@@ -1000,12 +978,7 @@ async fn custody_alarm_cleared(
 
 // ── atem pair (first pairing) ──
 
-async fn pair<U: OpUi>(
-    save: bool,
-    ui: &U,
-    calls: &mpsc::UnboundedSender<OpCall>,
-    env: &OpEnv,
-) -> Result<()> {
+async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEnv) -> Result<()> {
     let src = env.sources()?;
     let already = {
         let src = src.clone();
@@ -1088,13 +1061,6 @@ async fn pair<U: OpUi>(
     // connection goes on under it.
     let after = crate::pairing::bind_new(&src, &before, &astation_id)?;
     active.adopt_binding(&before, &after)?;
-    if save {
-        // Optional service credentials are separate from pairing: this only
-        // records the preference for a later `credentialSync`.
-        active.apply_bound(&astation_id, || {
-            crate::records::PairingRecord::set_save_credentials(&src.paths.pairing, &astation_id)
-        })?;
-    }
     ui.print(PrintLevel::Info, "Paired with Astation.");
     // The new connection is the runtime's link from now on; the
     // verification runs on it.
@@ -1204,10 +1170,7 @@ fn pairing_reply(
 /// Astation's `introduction{id, astation_id}`, applying (or holding)
 /// encryption messages on the way; returns Astation's routing id and the
 /// hello's id (the attempt the identity link continues). The relay buffers
-/// nothing, so the same hello is resent until Astation is in the room. A
-/// `credentialSync` (an Astation from
-/// before the bootstrap) is refused with an upgrade message: no legacy
-/// fallback.
+/// nothing, so the same hello is resent until Astation is in the room.
 async fn introduction_from<U: OpUi>(
     client: &mut AstationClient,
     ui: &U,
@@ -1273,9 +1236,6 @@ async fn introduction_from<U: OpUi>(
             AstationMessage::PairingInvalid { reason } => bail!(
                 "Astation sent an invalid pairing message ({}). Update atem or Astation, then run `atem pair` again.",
                 shown(&reason)
-            ),
-            AstationMessage::CredentialSync { .. } => bail!(
-                "This Astation uses the old credential-based pairing. Update Astation, then run `atem pair` again."
             ),
             _ => {}
         }
@@ -1375,7 +1335,6 @@ async fn cred_unlock_custody<U: OpUi>(
     let asked = calls
         .send(OpCall::Link {
             encryption: true,
-            credentials: false,
             reply,
         })
         .is_ok();
@@ -1544,72 +1503,6 @@ async fn cred_projects<U: OpUi>(
         .context("Project reporting requires an updated, unlocked Atem cred agent")?;
     ui.print(PrintLevel::Info, "Sent project suggestions to Astation.");
     Ok(())
-}
-
-// ── The paired-token refresh ──
-
-/// Fresh paired credentials for `astation_id`: Astation sends a
-/// `credentialSync` on connect and whenever it refreshes its own session;
-/// the link applies them. When they aren't fresh yet, waits for the next.
-async fn token<U: OpUi>(
-    astation_id: Option<String>,
-    ui: &U,
-    calls: &mpsc::UnboundedSender<OpCall>,
-    env: &OpEnv,
-) -> Result<()> {
-    let astation_id = astation_id.ok_or_else(|| anyhow!("no Astation named for the token"))?;
-    let src = env.sources()?;
-    let sso_url = src.config.effective_sso_url();
-    let fresh =
-        || crate::sso_auth::fresh_shared(&src.paths.pairing, sso_url, &astation_id).is_some();
-    if fresh() {
-        return Ok(());
-    }
-    let mut view =
-        link_routing(calls, env, &astation_id, "the paired Astation", false, true).await?;
-    if fresh() {
-        return Ok(());
-    }
-    // The link routes `credentialSync` here from now on.
-    ui.print(PrintLevel::Info, "Waiting for Astation's credentials…");
-    let view_recv = async {
-        loop {
-            match view.recv_message_async().await {
-                Some(AstationMessage::CredentialSync {
-                    access_token,
-                    refresh_token,
-                    expires_at,
-                    login_id,
-                    astation_id: from,
-                    ..
-                }) if from == astation_id => {
-                    // Saved only under the pairing the link authenticated with.
-                    let login = crate::records::Login::shared_by_astation(
-                        login_id,
-                        crate::records::Tokens {
-                            access_token,
-                            refresh_token,
-                            expires_at,
-                        },
-                    );
-                    view.apply_bound(&from, || {
-                        crate::records::PairingRecord::receive_login(
-                            &src.paths.pairing,
-                            &from,
-                            login,
-                            None,
-                        )
-                    })?;
-                    return Ok(());
-                }
-                Some(_) => continue,
-                None => bail!("Astation closed the connection before sending credentials"),
-            }
-        }
-    };
-    tokio::time::timeout(CREDENTIALS_WAIT, view_recv)
-        .await
-        .map_err(|_| anyhow!("timed out waiting for Astation"))?
 }
 
 #[cfg(test)]

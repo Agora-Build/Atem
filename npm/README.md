@@ -36,7 +36,6 @@ atem login                              # Log in with Agora Console (opens brows
 atem logout                             # Log out from SSO
 atem status                             # Account, pairing, verification, credentials, Astation link and sessions (read-only)
 atem pair                               # Pair with Astation, then verify this device (shows the status when already paired)
-atem pair --save                        # Same, and keep credentials for offline use
 atem pair verify                        # Verify this device with the paired Astation (no re-pairing)
 atem unpair [--yes]                     # Remove the Astation pairing (asks first; your own login stays)
 ```
@@ -46,21 +45,20 @@ project, and the dev servers (`serv rtc`, `serv convo`, `serv webhooks`).
 Pairing with Astation unlocks the full set: vault, sync, memory, skills,
 `atem cred`, and Astation-driven terminal viewing, chat and mark
 tasks. `serv files`, `config`, and tokens from
-`AGORA_APP_ID`/`AGORA_APP_CERTIFICATE` need neither.
+`AGORA_APP_ID`/`AGORA_APP_CERTIFICATE` need neither. The Agora tools always
+use your own `atem login`, on a paired machine too: Astation doesn't share
+its login with the host.
 
-`atem pair` receives your Agora login from Astation, then verifies the device:
+`atem pair` pairs this machine with Astation, then verifies the device:
 atem and your Mac each show a 12-character safety code. If they match, type
 `y` here; on the Mac click **Codes Match**, then approve with Touch ID.
 Either side can finish first. atem reads that `y` from the terminal itself,
 never from piped input or keys typed earlier, so run `atem pair` in an
 interactive terminal. If verification fails, the pairing stays saved, Astation
-is told, and `atem pair` exits nonzero; run `atem pair verify` to retry. A connected or SSO-paired session alone does not
-mean the device is verified; check `atem status`. With `--save`
-the login Astation shares keeps working when Astation disconnects; without it
-it stops 5 minutes after the disconnect (atem asks when `--save` isn't given).
-While it may be used, Agora API calls (`atem project list`) use it; otherwise
-they use your own `atem login`. One pairing at a time: `atem unpair` removes
-it and keeps your own login.
+is told, and `atem pair` exits nonzero; run `atem pair verify` to retry. A connected session alone does not
+mean the device is verified; check `atem status`. Pairing signs nobody in:
+Agora API calls (`atem project list`) use your own `atem login`. One pairing
+at a time: `atem unpair` removes it and keeps your own login.
 
 Once paired, `atem pair` only prints the status (`Already paired. Verify this
 device: atem pair verify · Replace the pairing: atem unpair, then atem pair`):

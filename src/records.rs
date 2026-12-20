@@ -1,6 +1,5 @@
-//! The data the profile stores, as plain serde types: the logins
-//! (`login.enc`, and inside the pairing) and the pairing record
-//! (`pairing/pairing.enc`). Their behaviour is in `credentials.rs` and
+//! The data the profile stores, as plain serde types: the user's login
+//! (`login.enc`) and the pairing record (`pairing/pairing.enc`). Their behaviour is in `credentials.rs` and
 //! `pairing.rs`. Dependency-free besides serde, so binary tests include this
 //! file (`#[path]`) to write fixtures of the very same shape.
 use serde::{Deserialize, Serialize};
@@ -58,7 +57,11 @@ pub struct BindingRecord {
     pub created_at: u64,
 }
 
-/// `pairing.enc`: the pairing.
+/// `pairing.enc`: the pairing. Unknown fields are ignored, so a record an
+/// earlier build wrote with the login Astation used to share (`shared`,
+/// `save_credentials`, `disconnected_at`; retired with `credentialSync`,
+/// owner decision 2026-12-12, #234 item 3) still loads; the next save
+/// leaves them out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRecord {
     pub astation_id: String,
@@ -67,12 +70,4 @@ pub struct PairingRecord {
     pub binding: Option<BindingRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SavedSession>,
-    /// The login Astation shares (`credentialSync`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared: Option<Login>,
-    #[serde(default)]
-    pub save_credentials: bool,
-    /// When the link to this Astation last dropped (Unix seconds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disconnected_at: Option<u64>,
 }

@@ -84,14 +84,6 @@ pub struct TrustStore {
 /// means the draw itself is broken.
 pub const MAX_KID_DRAWS: usize = 64;
 
-/// Whether this device is verified with an Astation (`verification_status`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerificationStatus {
-    Verified,
-    NotVerified,
-    Revoked,
-}
-
 /// Who revoked this device, and when (Unix seconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedBy {
@@ -477,18 +469,6 @@ impl TrustStore {
         entry.account_state = Some(signed.clone());
         entry.account_epoch = state.epoch;
         Ok(Some(state))
-    }
-
-    /// Whether this device is verified with `astation_id`. A revocation wins
-    /// over any pin (the same decision `verification_line` shows).
-    pub fn verification_status(&self, astation_id: &str) -> VerificationStatus {
-        if self.revoked.is_some() {
-            VerificationStatus::Revoked
-        } else if self.verified(astation_id).is_some() {
-            VerificationStatus::Verified
-        } else {
-            VerificationStatus::NotVerified
-        }
     }
 
     pub fn verification_line(&self, astation_id: &str) -> String {
@@ -945,19 +925,15 @@ mod tests {
             loaded.verification_line("other"),
             "Verified: no  (run 'atem pair verify' to verify this device)"
         );
-        assert_eq!(
-            loaded.verification_status(ASTATION),
-            VerificationStatus::Verified
-        );
-        assert_eq!(
-            loaded.verification_status("other"),
-            VerificationStatus::NotVerified
-        );
+        // A revocation wins over the pin.
         let mut revoked = loaded;
         revoked.record_revoked(ASTATION, 1_700_000_000);
-        assert_eq!(
-            revoked.verification_status(ASTATION),
-            VerificationStatus::Revoked
+        assert!(
+            revoked
+                .verification_line(ASTATION)
+                .starts_with("Verified: revoked by Astation"),
+            "{}",
+            revoked.verification_line(ASTATION)
         );
     }
 

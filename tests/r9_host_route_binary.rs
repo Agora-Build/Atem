@@ -1241,7 +1241,7 @@ fn the_link_atem_pair_installed_reconnects_once_after_the_pin() {
     );
     let cli_log = std::fs::File::create(rig.sandbox.dir.path().join("pair.log")).unwrap();
     let mut pair = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .args(["pair", "--save"])
+        .args(["pair"])
         .env_clear()
         .envs(rig.sandbox.env())
         .env("ASTATION_RELAY_URL", &rig.relay.url)

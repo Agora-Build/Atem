@@ -230,8 +230,6 @@ pub enum OpKind {
     PairVerify,
     CredUnlock,
     CredProjects,
-    /// A fresh paired access token (`atem project …` near expiry).
-    Token,
 }
 
 impl OpKind {
@@ -241,7 +239,6 @@ impl OpKind {
             OpKind::PairVerify => "pair_verify",
             OpKind::CredUnlock => "cred_unlock",
             OpKind::CredProjects => "cred_projects",
-            OpKind::Token => "token",
         }
     }
 }
@@ -249,12 +246,6 @@ impl OpKind {
 /// An operation's options.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpOptions {
-    /// `pair --save`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub save: bool,
-    /// `token`: the paired Astation whose credentials are wanted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub astation_id: Option<String>,
     /// `cred_projects`: the client's working directory (its Git project).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
@@ -979,10 +970,8 @@ mod tests {
             },
             ClientMsg::AstationOp {
                 request_id: "r".into(),
-                kind: OpKind::Token,
+                kind: OpKind::CredProjects,
                 options: OpOptions {
-                    save: true,
-                    astation_id: Some("a".into()),
                     cwd: Some("/w".into()),
                     owner_only: true,
                 },

@@ -104,19 +104,20 @@ pub fn login_gate_message(feature: &str) -> String {
     format!("{feature} requires `atem login` (your Agora account).")
 }
 
-/// The tier-1 gate: a local check with no network. Passes with the user's
-/// own login or a login Astation shared with the pairing.
+/// The tier-1 gate: a local check with no network. Passes only with the
+/// user's own login (`login.enc`): a pairing doesn't meet it (Astation no
+/// longer shares a login: `credentialSync` retired, owner decision
+/// 2026-12-12, #234 item 3).
 pub fn require_login(feature: &str) -> Result<()> {
-    let paths = crate::paths::ProfilePaths::default_paths();
-    let shared = crate::records::PairingRecord::load(&paths.pairing)
-        .ok()
-        .flatten()
-        .is_some_and(|record| record.shared.is_some());
-    let own = crate::records::Login::load(&paths.login).ok().flatten();
-    if own.is_none() && !shared {
-        return Err(anyhow!(login_gate_message(feature)));
+    require_login_in(&crate::paths::ProfilePaths::default_paths(), feature)
+}
+
+/// `require_login` for the profile `paths`.
+pub fn require_login_in(paths: &crate::paths::ProfilePaths, feature: &str) -> Result<()> {
+    match crate::records::Login::load(&paths.login).ok().flatten() {
+        Some(_) => Ok(()),
+        None => Err(anyhow!(login_gate_message(feature))),
     }
-    Ok(())
 }
 
 /// Generate a random 8-digit OTP code.
@@ -182,6 +183,39 @@ mod tests {
             login_gate_message("atem project"),
             "atem project requires `atem login` (your Agora account)."
         );
+    }
+
+    /// Only `login.enc` meets tier 1: a paired profile, even one whose
+    /// record an earlier build saved with the login Astation shared, fails.
+    #[test]
+    fn require_login_needs_the_own_login_even_when_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::ProfilePaths::in_dir(dir.path());
+        crate::pairing::tests::write_with_retired_shared_login(dir.path(), "astation-1");
+        assert!(
+            crate::records::PairingRecord::load(&paths.pairing)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            require_login_in(&paths, "atem project")
+                .unwrap_err()
+                .to_string(),
+            login_gate_message("atem project")
+        );
+        crate::records::Login::from_sso(
+            "https://sso2.agora.io",
+            Some("me".into()),
+            crate::records::Tokens {
+                access_token: "a".into(),
+                refresh_token: "r".into(),
+                expires_at: 1,
+            },
+        )
+        .save(&paths.login)
+        .unwrap();
+        // Signed in, even with its tokens expired (they refresh at use).
+        require_login_in(&paths, "atem project").unwrap();
     }
 
     #[test]

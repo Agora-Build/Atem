@@ -7,7 +7,7 @@ How Atem reaches Astation: the link, its order, authentication, pairing, the rel
 ## Overview
 
 - Only `atem runtime` holds an Astation link: one per config dir, so one per machine and user. Bare `atem` and the CLI commands open none.
-- `atem pair`, `atem pair verify`, `atem cred unlock|projects` and the paired-token refresh run as operations inside the runtime, on its link. See [agent-runtime.md](agent-runtime.md).
+- `atem pair`, `atem pair verify` and `atem cred unlock|projects` run as operations inside the runtime, on its link. See [agent-runtime.md](agent-runtime.md).
 - Atem always dials out. It opens no port.
 - A link is one WebSocket: local (`astation_ws`) or the paired Astation's identity room on a Station (the one Astation selected, else `astation_relay_url`; see [Station selection](#station-selection)).
 - A paired host (a device list pinned, or the control feeds on: `App::paired_host`) connects only through the relay; the local link is for pairing (owner decision 2026-12-20; Astation dropped its local Station proxy, #234 7879564098). See [Connection order](#connection-order).
@@ -21,7 +21,8 @@ How Atem reaches Astation: the link, its order, authentication, pairing, the rel
 - `atem_id`: the relay id `<host>[-<filler>]-<suffix:8>`, ASCII only (`[A-Za-z0-9-]`, owner decision 2026-12-16), built once and frozen in config.toml, in the relay URL as it is. See [atem-identity.md](atem-identity.md).
 - `display_name`: what people call the host, any script; config.toml's, else the hostname. It travels beside `hostname` (below). See [atem-identity.md](atem-identity.md).
 - `astation_id`: names one Astation on every transport. It is a routing id, not a secret.
-- `pairing/pairing.enc` (machine-bound AES-256-GCM) is the one pairing: the Astation's id, the binding (host trust generation), the saved session (`session_id`, `token`, `last_activity`) and the login Astation shared. There is one pairing at a time.
+- `pairing/pairing.enc` (machine-bound AES-256-GCM) is the one pairing: the Astation's id, the binding (host trust generation), and the saved session (`session_id`, `token`, `last_activity`). There is one pairing at a time.
+- The pairing holds no login: the Agora tools (`atem project list`, tokens for the active project) use the owner's own `atem login` (`login.enc`). Astation's `credentialSync`, the login it shared with the pairing, `atem pair --save` and the runtime's `token` operation are retired (owner decision 2026-12-12, #234 item 3; no compatibility: Atem and Astation upgrade together, and Astation sends none). One still received is an unknown message, dropped unanswered; a record an earlier build wrote with the shared login still loads, its retired fields ignored.
 
 ```toml
 astation_ws = "ws://127.0.0.1:8080/ws"             # default: Astation on this Mac
@@ -83,7 +84,7 @@ The saved session:
 
 ## Pairing
 
-`atem pair [--save]` runs only on an unpaired profile. A paired one prints its status and `Already paired. …`, and nothing connects.
+`atem pair` runs only on an unpaired profile. A paired one prints its status and `Already paired. …`, and nothing connects.
 
 1. Local first: connect `astation_ws` with pairing allowed. On loopback the bootstrap proof authenticates and the challenge names the Astation. On a LAN or VPN address Atem sends an eight-digit code; the user approves it in Astation within 5 minutes, and Astation grants a session.
 2. Else the relay: `POST <Station>/api/pair` returns a pairing room code. Atem joins that room with its `atem_id` and prints the code, which the user enters in Astation.
@@ -91,9 +92,9 @@ The saved session:
 4. The `astation_id` is only a routing hint. Atem opens the identity link to that room with the same `atem_id`. Its `auth` carries the room's code as `pairing_code` and the hello's `id` as `pairing_attempt_id` (with `hostname`, `display_name` and `atem_id`), so Astation attaches it to this attempt, and Astation grants the session there.
 5. Atem binds the pairing in the next host trust generation (`pairing::bind_new`), installs the link as the runtime's link, and verifies the device on it.
 
-- No account credentials cross during pairing. `--save` only records `save_credentials` for a later `credentialSync`.
+- No account credentials cross during pairing, or after it.
 - Device verification is commit-then-reveal: a 12-character safety code the user compares, Touch ID on the Mac, then the signed `deviceVerified` applied atomically. A failure keeps the pairing, and `atem pair verify` retries. See AGENTS.md ("SSO auth") and [e2e-encryption.md](e2e-encryption.md#devices).
-- `atem pair verify` runs on the runtime's link, authenticated with the saved session. It first moves the pairing to a new binding in the next host trust generation (`pairing::rebind_for_verification`, durable before `verifyCommit`), because every ceremony reveals a fresh `host_channel_key`. The Astation, session and shared login stay.
+- `atem pair verify` runs on the runtime's link, authenticated with the saved session. It first moves the pairing to a new binding in the next host trust generation (`pairing::rebind_for_verification`, durable before `verifyCommit`), because every ceremony reveals a fresh `host_channel_key`. The Astation and session stay.
 - Verification pins the account's signed device list. Relay only and the host route proof build on it. See [account-trust.md](account-trust.md).
 - On a re-verify the Station delivers `deviceVerified`, then closes that socket with 1013, so the host reconnects and proves its route under the new list (Astation PR #81). The certificate is applied as on a live link and the verification succeeds; only its tail (`keyRequest`) fails on the closed socket, as a warning.
 - While a pair or `pair verify` whose certificate came over the relay is finishing, the next connect attempt waits, at most 10 s. The whole attempt waits, its local step too, not only the relay. It starts at the certificate, so it never waits on an operation that is itself waiting for a link. Once the operation ends ok, the runtime's next pass reads the device list it pinned, and only then does the reconnect start: the new link answers the relay's challenge with the new `host_channel_key` at the new head, never the old ones. A failed operation releases it at once. A certificate that came over a local link holds nothing: the pin makes the host paired, so that local link is dropped once the operation ends, and the host reconnects through the relay (see [Connection order](#connection-order)).
@@ -113,7 +114,7 @@ Transport security:
 
 - A relay link is WSS.
 - A direct link to a LAN or VPN address is plaintext `ws://`. The proof shows possession of the token. It doesn't encrypt the link or stop an active man-in-the-middle.
-- A session grant and `credentialSync` cross such a link in the clear.
+- A session grant crosses such a link in the clear.
 - Atem doesn't authenticate Astation when it connects (see Authentication), so a direct link is open to an active attacker at pairing and afterwards, not only "during initial pairing". WSS certificate pinning is not implemented.
 - r9 channel traffic (`atem-ch1`) is end-to-end encrypted on any link, and both ends are authenticated inside the channel.
 - Before v0.9.0 an r8 host (no device list) also sent session-v1, terminal-v1 and chat-v1 on this link, readable and forgeable by whatever ended the socket. r8 is no longer served (next section).
@@ -130,7 +131,7 @@ Before:
 Now:
 
 - Every host refuses an r8 `hello` on the link (`unsupported_version`, `revision: 9`; any other session-family message too, on the Astation-authenticated link; a routed link drops them unanswered). The link has no session attachment, principal or 24 h authorization of its own.
-- A host without a pinned list serves no remote client until one is pinned. Local agents, the terminal and the Astation operations (`atem pair`, `atem pair verify`, `atem cred …`, `credentialSync`, Station selection) are unaffected.
+- A host without a pinned list serves no remote client until one is pinned. Local agents, the terminal and the Astation operations (`atem pair`, `atem pair verify`, `atem cred …`, Station selection) are unaffected.
 - `atem pair verify` pins the list (see [Pairing](#pairing); `atem unpair`, then `atem pair`, also works).
 - `atem status` shows `Authorization: not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)`, `r9 only (each client's channel is authorized by the device list)` with a list, or `not authorized (the device list failed to open; see Device list)` with one that failed to open. On a paired host runtime.log gets a line at start and when a list goes away (`atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)`; an unpaired host says nothing: `atem pair` comes first), and one per refused `hello`.
 - The clear relay push messages (`push_approval`, `push_resolved`) are gone; the sealed hints of r9 stay.

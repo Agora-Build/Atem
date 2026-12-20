@@ -2133,7 +2133,8 @@ Astation over its authenticated link" principal of §H is removed, and the
 Mac is the genesis member using the same channel as every other client
 (over Atem's link to the relay or to Astation's :8080, inside the
 channel envelope of R9.7a). Its link stays for pairing,
-`cred unlock`, `credentialSync`, key grants and relay messages.
+`cred unlock`, key grants and relay messages (`credentialSync` is retired:
+owner decision 2026-12-12, #234 item 3).
 
 **No r8 admission.** *Built in v0.9.0 (#128, PR #221); the owner decided it
 2026-11-08 and Astation agreed the timing on #128 (comment 7397698916,
@@ -4219,8 +4220,8 @@ routed link carries channel envelopes (R9.7a; every channel admitted by
 `atem-ch1` and R9.6/R9.8 as always, identity never inferred from the
 route) and push relay messages (`push_hint`, `push_seen`, `push_ack`,
 R9.9), nothing else: r8 session-family messages are dropped unanswered, no Astation
-operation (pair, pair verify, cred unlock/projects, the token refresh)
-runs on it, no `credentialSync` or encryption message is applied, no mark
+operation (pair, pair verify, cred unlock/projects)
+runs on it, no encryption message is applied, no mark
 task is taken or reported. **Delegated host work, built on the host
 with the control feeds on (an opted-in host, or one in host-work-v1 §11's
 controls-only mode; changed for host senders; the Station calls
@@ -4338,9 +4339,7 @@ piece of r9 state stays (the pairing and trust generation,
 `host_channel_key` and the host encryption key, the device list and its
 carriage, freeze and fault files, the session journal, the control parts,
 cursors and reset marks, the mailbox cursor and owed dones, outbox rows,
-owed acknowledgments and push hints). (A dropped Astation link stamps
-its `disconnected_at` in the pairing record, as any link loss does:
-session bookkeeping, not trust.) Delegated tasks: queued ones wait
+owed acknowledgments and push hints). Delegated tasks: queued ones wait
 (`revocations not yet checked`), running turns go on, deadlines run.
 
 **The hand-over** (with the control feeds on). The notice is handed to the

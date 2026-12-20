@@ -2,10 +2,11 @@
 //! (`pairing/trust_gen`, floor copy `cred/trust_gen_floor`).
 //!
 //! A profile is paired with at most one Astation. Its record holds the
-//! Astation id, the pairing binding once `atem pair` created it, the session
-//! Astation granted (its id and token prove this device at each connect), the
-//! login Astation shared (`credentials::Login`), whether that login may be
-//! kept offline (`save_credentials`) and when the link last dropped.
+//! Astation id, the pairing binding once `atem pair` created it, and the
+//! session Astation granted (its id and token prove this device at each
+//! connect). It holds no Agora login: the Agora tools use the user's own
+//! `atem login` (`credentialSync` retired, owner decision 2026-12-12, #234
+//! item 3).
 //!
 //! Every pairing gets a binding: a random id, made in the next host trust
 //! generation. `atem unpair` commits the next generation *before* it removes
@@ -23,12 +24,11 @@
 //! only read, never written or removed.
 //!
 //! Asynchronous Astation work (authentication, re-authentication,
-//! verification, unlock, credential reports, credentials
-//! Astation sends) captures the state when it starts (`Captured`) and applies
+//! verification, unlock, credential reports) captures the state when it starts (`Captured`) and applies
 //! a reply only while the state is still the captured one, under the
 //! `trust_gen.lock` (`Captured::apply`): a delayed reply never refreshes a
 //! replacement session or adopts a later binding.
-use crate::records::{BindingRecord, Login, PairingRecord, SavedSession};
+use crate::records::{BindingRecord, PairingRecord, SavedSession};
 use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 
@@ -45,9 +45,6 @@ pub const NO_BINDING: &str = "This profile has no current pairing binding. Run `
 
 /// Seconds a session stays valid without activity.
 const SESSION_IDLE_SECS: u64 = 7 * 24 * 60 * 60;
-/// After the link drops, a login shared without `save_credentials` stays
-/// usable this long.
-pub const GRACE_PERIOD_SECS: u64 = 5 * 60;
 
 impl SavedSession {
     pub fn new(session_id: String, token: String, hostname: String) -> Self {
@@ -71,9 +68,6 @@ impl PairingRecord {
             astation_id: astation_id.to_string(),
             binding: None,
             session: None,
-            shared: None,
-            save_credentials: false,
-            disconnected_at: None,
         }
     }
 
@@ -104,27 +98,10 @@ impl PairingRecord {
         crate::memory::crypto::write_private(&paths.record, &sealed)
     }
 
-    /// Changes the record at `paths` with `edit`, under the pairing lock,
-    /// only while it is still the pairing with `astation_id` and the binding
-    /// `binding_id` the caller read (never creates or re-creates one). Whether
-    /// it did. For callers outside `Captured::apply`.
-    pub fn update(
-        paths: &PairingPaths,
-        astation_id: &str,
-        binding_id: Option<&str>,
-        edit: impl FnOnce(&mut Self),
-    ) -> Result<bool> {
-        let _lock = TrustStore::lock(&paths.trust_gen)?;
-        let same_binding =
-            |record: &Self| record.binding.as_ref().map(|b| b.binding_id.as_str()) == binding_id;
-        match Self::load(paths)? {
-            Some(record) if !same_binding(&record) => Ok(false),
-            _ => Self::update_locked(paths, astation_id, edit),
-        }
-    }
-
-    /// `update` for callers that hold the lock (inside `Captured::apply`,
-    /// which already checked the binding).
+    /// Changes the record at `paths` with `edit`, only while it is still the
+    /// pairing with `astation_id` (never creates or re-creates one); whether
+    /// it did. Callers hold the lock (inside `Captured::apply`, which
+    /// already checked the binding).
     pub fn update_locked(
         paths: &PairingPaths,
         astation_id: &str,
@@ -140,44 +117,6 @@ impl PairingRecord {
         }
     }
 
-    /// Astation shared `login` with this pairing (`credentialSync`, or the
-    /// end of `atem pair`); `save`: whether it may be kept offline, when
-    /// that is decided too. The link is up again (`disconnected_at` goes).
-    /// Never creates a pairing: an error when the one with `astation_id` is
-    /// gone. Callers hold the lock (`Captured::apply`).
-    pub fn receive_login(
-        paths: &PairingPaths,
-        astation_id: &str,
-        login: Login,
-        save: Option<bool>,
-    ) -> Result<()> {
-        let updated = Self::update_locked(paths, astation_id, |record| {
-            record.shared = Some(login);
-            if let Some(save) = save {
-                record.save_credentials = save;
-            }
-            record.disconnected_at = None;
-        })?;
-        if !updated {
-            bail!(
-                "the pairing with Astation {astation_id} was removed meanwhile; nothing was saved"
-            );
-        }
-        Ok(())
-    }
-
-    /// Records that a later `credentialSync` from `astation_id` should be
-    /// kept for offline use (`atem pair --save`). Never creates a pairing.
-    /// Callers hold the lock (`Captured::apply`).
-    pub fn set_save_credentials(paths: &PairingPaths, astation_id: &str) -> Result<()> {
-        if !Self::update_locked(paths, astation_id, |record| record.save_credentials = true)? {
-            bail!(
-                "the pairing with Astation {astation_id} was removed meanwhile; nothing was saved"
-            );
-        }
-        Ok(())
-    }
-
     /// The valid session for `astation_id`.
     pub fn session_for(&self, astation_id: &str) -> Option<&SavedSession> {
         self.session
@@ -188,27 +127,6 @@ impl PairingRecord {
     /// Whether the saved session exists but expired.
     pub fn session_expired(&self) -> bool {
         self.session.as_ref().is_some_and(|s| !s.is_valid())
-    }
-
-    /// The login Astation shared, while the link to this Astation is up
-    /// (`connected`): it comes before the user's own login.
-    pub fn shared_while_connected(&self, connected: Option<&str>) -> Option<&Login> {
-        self.shared
-            .as_ref()
-            .filter(|_| connected == Some(self.astation_id.as_str()))
-    }
-
-    /// The login Astation shared, when it may be used offline (`now` in Unix
-    /// seconds): kept by choice (`save_credentials`), or within
-    /// `GRACE_PERIOD_SECS` after the link dropped. It comes after the
-    /// user's own login.
-    pub fn shared_offline(&self, now: u64) -> Option<&Login> {
-        let usable = self.save_credentials
-            || match self.disconnected_at {
-                None => true,
-                Some(at) => now.saturating_sub(at) < GRACE_PERIOD_SECS,
-            };
-        self.shared.as_ref().filter(|_| usable)
     }
 }
 
@@ -592,7 +510,7 @@ pub fn bind_new(src: &Sources, expected: &TrustState, astation_id: &str) -> Resu
 /// generation (a host binding change, §R9.2): an `add_host` a previous,
 /// aborted ceremony may have had signed names a key this host never kept,
 /// and Astation can only add the new key at a higher generation. The
-/// pairing (its Astation, session and shared login) is kept; unlike
+/// pairing (its Astation and session) is kept; unlike
 /// `bind_new` this never creates one. Durable before `verifyCommit`.
 pub fn rebind_for_verification(
     src: &Sources,
@@ -750,10 +668,9 @@ impl CredAgentApi for BoundAgent {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::records::Tokens;
 
-    /// A paired record for `astation_id` with a session and a shared login
-    /// (no binding: `bound_profile` adds one).
+    /// A paired record for `astation_id` with a session (no binding:
+    /// `bound_profile` adds one).
     pub(crate) fn paired_record(astation_id: &str) -> PairingRecord {
         PairingRecord {
             session: Some(SavedSession::new(
@@ -761,22 +678,13 @@ pub(crate) mod tests {
                 "token".into(),
                 "host".into(),
             )),
-            shared: Some(Login::shared_by_astation(
-                Some("me".into()),
-                Tokens {
-                    access_token: "access".into(),
-                    refresh_token: "refresh".into(),
-                    expires_at: now_secs() + 3600,
-                },
-            )),
-            save_credentials: true,
             ..PairingRecord::new(astation_id)
         }
     }
 
     /// Writes the profile at `dir` as paired with `astation_id`, bound in
     /// generation `trust_gen` (`binding_id`), with the session
-    /// `session_id`/`token` and a shared login.
+    /// `session_id`/`token`.
     pub(crate) fn write_bound(
         dir: &std::path::Path,
         astation_id: &str,
@@ -1020,10 +928,9 @@ pub(crate) mod tests {
             let mode = std::fs::metadata(dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
-        // The pairing's session and shared login survive the binding.
+        // The pairing's session survives the binding.
         let record = PairingRecord::load(paths).unwrap().unwrap();
         assert_eq!(record.session_for("astation-1").unwrap().token, "token");
-        assert!(record.shared.is_some());
     }
 
     #[test]
@@ -1458,79 +1365,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_shared_login_follows_the_connection_save_and_grace_rules() {
-        let now = now_secs();
-        let mut record = paired_record("astation-1");
-        record.save_credentials = false;
-        // Connected to that Astation: first choice.
-        assert!(record.shared_while_connected(Some("astation-1")).is_some());
-        assert!(record.shared_while_connected(Some("another")).is_none());
-        assert!(record.shared_while_connected(None).is_none());
-        // Offline: never disconnected, or within the grace period.
-        assert!(record.shared_offline(now).is_some());
-        record.disconnected_at = Some(now - GRACE_PERIOD_SECS + 10);
-        assert!(record.shared_offline(now).is_some());
-        record.disconnected_at = Some(now - GRACE_PERIOD_SECS - 1);
-        assert!(record.shared_offline(now).is_none());
-        // Saved: usable offline.
-        record.save_credentials = true;
-        assert!(record.shared_offline(now).is_some());
-    }
-
-    #[test]
-    fn a_write_that_read_before_unpair_never_brings_the_pairing_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let captured = bound_profile(dir.path(), "astation-1");
-        let src = captured.sources();
-        let paths = &src.paths.pairing;
-        let read = PairingRecord::load(paths).unwrap().unwrap();
-        let binding = read.binding.as_ref().map(|b| b.binding_id.clone());
-        unpair(src).unwrap();
-        let updated = PairingRecord::update(paths, "astation-1", binding.as_deref(), |r| {
-            r.save_credentials = false
-        })
-        .unwrap();
-        assert!(!updated);
-        assert!(!paths.record.exists());
-        // Paired again: another binding, still refused.
-        let before = capture(src).unwrap();
-        bind_new(src, &before, "astation-1").unwrap();
-        let updated = PairingRecord::update(paths, "astation-1", binding.as_deref(), |r| {
-            r.save_credentials = false
-        })
-        .unwrap();
-        assert!(!updated);
-    }
-
-    #[test]
-    fn concurrent_writers_lose_no_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let captured = bound_profile(dir.path(), "astation-1");
-        let paths = captured.sources().paths.pairing.clone();
-        let binding = captured.state.binding.clone().map(|b| b.binding_id);
-        let writers: Vec<_> = (0..8)
-            .map(|n| {
-                let (paths, binding) = (paths.clone(), binding.clone());
-                std::thread::spawn(move || {
-                    for i in 0..10 {
-                        PairingRecord::update(&paths, "astation-1", binding.as_deref(), |r| {
-                            let session = r.session.as_mut().unwrap();
-                            session.hostname.push_str(&format!("{n}.{i};"));
-                        })
-                        .unwrap();
-                    }
-                })
-            })
-            .collect();
-        for writer in writers {
-            writer.join().unwrap();
-        }
-        let record = PairingRecord::load(&paths).unwrap().unwrap();
-        let hostname = &record.session.unwrap().hostname;
-        assert_eq!(hostname.matches(';').count(), 80, "{hostname}");
-    }
-
-    #[test]
     fn a_session_expires_after_seven_idle_days() {
         let mut session = SavedSession::new("s".into(), "t".into(), "h".into());
         assert!(session.is_valid());
@@ -1544,25 +1378,69 @@ pub(crate) mod tests {
         assert!(record.session_for("astation-1").is_none());
     }
 
+    /// Writes, at `dir`, the `pairing.enc` an earlier build wrote for a
+    /// pairing with `astation_id` (bound, with a session) that Astation
+    /// shared a fresh login with (`credentialSync`, retired: #234 item 3):
+    /// the retired `shared`, `save_credentials` and `disconnected_at`.
+    pub(crate) fn write_with_retired_shared_login(dir: &std::path::Path, astation_id: &str) {
+        let paths = crate::paths::ProfilePaths::in_dir(dir).pairing;
+        let old = serde_json::json!({
+            "astation_id": astation_id,
+            "binding": {"binding_id": "binding-1", "host_trust_gen": 1, "created_at": 1},
+            "session": {
+                "session_id": "session-1",
+                "token": "token-1",
+                "hostname": "host",
+                "last_activity": now_secs(),
+            },
+            "shared": {
+                "issuer": "sso2.agora.io",
+                "subject": "shared-login",
+                "tokens": {
+                    "access_token": "shared-access",
+                    "refresh_token": "shared-refresh",
+                    "expires_at": now_secs() + 3600,
+                },
+                "connections": {},
+            },
+            "save_credentials": true,
+            "disconnected_at": null,
+        });
+        let sealed =
+            crate::machine_key::encrypt(crate::machine_key::PAIRING, old.to_string().as_bytes())
+                .unwrap();
+        crate::memory::crypto::write_private(&paths.record, &sealed).unwrap();
+        write_gen_file(&paths.trust_gen, 1).unwrap();
+    }
+
+    /// A `pairing.enc` an earlier build wrote with the login Astation used
+    /// to share still loads, its pairing intact; the next save leaves the
+    /// retired fields out.
     #[test]
-    fn credentials_never_create_a_pairing() {
+    fn a_record_with_the_retired_shared_login_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let paths = crate::paths::ProfilePaths::in_dir(dir.path()).pairing;
-        let login = paired_record("astation-1").shared.unwrap();
-        let error = PairingRecord::receive_login(&paths, "astation-1", login.clone(), Some(true))
-            .unwrap_err();
-        assert!(error.to_string().contains("removed meanwhile"), "{error}");
-        assert!(!paths.record.exists());
-        // An existing one takes them, with the save choice, and is up again.
-        let mut record = PairingRecord::new("astation-1");
-        record.disconnected_at = Some(1);
-        record.save(&paths).unwrap();
-        PairingRecord::receive_login(&paths, "astation-1", login.clone(), Some(true)).unwrap();
+        write_with_retired_shared_login(dir.path(), "astation-1");
         let record = PairingRecord::load(&paths).unwrap().unwrap();
-        assert_eq!(record.shared, Some(login.clone()));
-        assert!(record.save_credentials && record.disconnected_at.is_none());
-        // Never for another Astation.
-        assert!(PairingRecord::receive_login(&paths, "astation-2", login, None).is_err());
+        assert_eq!(record.astation_id, "astation-1");
+        assert_eq!(record.binding.as_ref().unwrap().binding_id, "binding-1");
+        assert_eq!(record.session_for("astation-1").unwrap().token, "token-1");
+        // Still the current pairing, bound in generation 1.
+        let src = Sources::in_dir(dir.path());
+        let state = load(&src).unwrap();
+        assert_eq!(state.host_trust_gen, 1);
+        assert_eq!(state.binding.unwrap().binding_id, "binding-1");
+        record.save(&paths).unwrap();
+        let plain = crate::machine_key::decrypt(
+            crate::machine_key::PAIRING,
+            &std::fs::read(&paths.record).unwrap(),
+        )
+        .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        for retired in ["shared", "save_credentials", "disconnected_at"] {
+            assert!(saved.get(retired).is_none(), "{retired} written again");
+        }
+        assert_eq!(PairingRecord::load(&paths).unwrap().unwrap(), record);
     }
 
     /// Fails every request it gets.

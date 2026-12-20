@@ -58,92 +58,21 @@ pub fn generate_state() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// A valid Agora access token for API calls (`connected`: the Astation
-/// atem's link is connected to, if any).
-///
-/// Which login, in order: the one Astation shares with the pairing while
-/// the link to that Astation is up; the user's own `atem login`; the shared
-/// one when it may be used offline (`save_credentials`, or within the grace
-/// period after the link dropped). Its Agora tokens (`Login::agora_tokens`)
-/// are used as they are until a minute before they expire. Then the own
-/// login refreshes at `sso_url` (Agora SSO); a shared one is never
-/// refreshed here (Agora rotates refresh tokens, which would invalidate
-/// Astation's copy): Astation sends fresh ones (`credentialSync`), asked
-/// through the runtime.
-pub async fn valid_token(connected: Option<&str>, sso_url: &str) -> Result<String> {
-    valid_token_in(&crate::paths::ProfilePaths::default_paths(), connected, sso_url).await
+/// A valid Agora access token for API calls: the user's own `atem login`
+/// (`login.enc`), the only login the Agora tools use (Astation no longer
+/// shares one: `credentialSync` retired, owner decision 2026-12-12, #234
+/// item 3). Its Agora tokens (`Login::agora_tokens`) are used as they are
+/// until a minute before they expire, then refreshed at `sso_url` (Agora
+/// SSO), one process at a time (`refresh_own`). Without it: not logged in.
+pub async fn valid_token(sso_url: &str) -> Result<String> {
+    valid_token_in(&crate::paths::ProfilePaths::default_paths(), sso_url).await
 }
 
 /// `valid_token` for the profile `paths`.
-pub async fn valid_token_in(
-    paths: &crate::paths::ProfilePaths,
-    connected: Option<&str>,
-    sso_url: &str,
-) -> Result<String> {
-    let pairing = paths.pairing.clone();
-    let sso = sso_url.to_string();
-    valid_token_with(paths, connected, sso_url, move |aid, save| {
-        fetch_from_astation(pairing, sso, aid, save)
-    })
-    .await
-}
-
-/// Saves fresh shared tokens into the pairing, only while it still exists.
-pub type SavePaired = Box<dyn FnOnce(&Tokens) -> Result<()> + Send>;
-
-async fn valid_token_with<F, Fut>(
-    paths: &crate::paths::ProfilePaths,
-    connected: Option<&str>,
-    sso_url: &str,
-    fetch_paired: F,
-) -> Result<String>
-where
-    F: FnOnce(String, SavePaired) -> Fut,
-    Fut: std::future::Future<Output = Result<Tokens>>,
-{
+pub async fn valid_token_in(paths: &crate::paths::ProfilePaths, sso_url: &str) -> Result<String> {
     use crate::credentials::NOT_LOGGED_IN;
     use crate::records::Login;
-    use crate::records::PairingRecord;
-    // Only for choosing the login: every save below reloads the file under
-    // its lock, so a change made while atem waited (e.g. `atem unpair`,
-    // `atem logout`) is never undone.
-    let record = PairingRecord::load(&paths.pairing).ok().flatten();
-    let own = Login::load(&paths.login)?;
-    let now = crate::credentials::now_secs();
-    let shared = record.as_ref().and_then(|record| {
-        record
-            .shared_while_connected(connected)
-            .or_else(|| own.is_none().then(|| record.shared_offline(now)).flatten())
-            .map(|login| (record, login))
-    });
-    if let Some((record, shared)) = shared {
-        let tokens = shared.agora_tokens(sso_url)?;
-        if !tokens.needs_refresh() {
-            return Ok(tokens.access_token.clone());
-        }
-        let save_paths = paths.pairing.clone();
-        let save_aid = record.astation_id.clone();
-        let save_binding = record.binding.as_ref().map(|b| b.binding_id.clone());
-        let save: SavePaired = Box::new(move |fresh| {
-            let saved = PairingRecord::update(&save_paths, &save_aid, save_binding.as_deref(), |record| {
-                if let Some(shared) = record.shared.as_mut() {
-                    shared.tokens = fresh.clone();
-                }
-            })?;
-            if !saved {
-                anyhow::bail!("the pairing with Astation {save_aid} was removed meanwhile; nothing was saved");
-            }
-            Ok(())
-        });
-        let fresh = fetch_paired(record.astation_id.clone(), save).await.map_err(|e| {
-            anyhow::anyhow!(
-                "The session from Astation has expired, and Astation couldn't send a new one ({e}). \
-                 Open Astation and try again, or run 'atem login'."
-            )
-        })?;
-        return Ok(fresh.access_token);
-    }
-    let login = own.ok_or_else(|| anyhow::anyhow!(NOT_LOGGED_IN))?;
+    let login = Login::load(&paths.login)?.ok_or_else(|| anyhow::anyhow!(NOT_LOGGED_IN))?;
     let tokens = login.agora_tokens(sso_url)?;
     if !tokens.needs_refresh() {
         return Ok(tokens.access_token.clone());
@@ -210,7 +139,7 @@ async fn refresh_own(paths: &crate::paths::ProfilePaths, sso_url: &str, sent: St
                     return Ok(tokens.access_token.clone());
                 }
             }
-            return Err(anyhow::anyhow!("Session expired. Run 'atem login' or re-pair. ({e})"));
+            return Err(anyhow::anyhow!("Session expired. Run 'atem login'. ({e})"));
         }
     };
     let Some(mut current) = Login::load(&paths.login)? else {
@@ -219,46 +148,6 @@ async fn refresh_own(paths: &crate::paths::ProfilePaths, sso_url: &str, sent: St
     current.tokens = refreshed.tokens();
     current.save(&paths.login)?;
     Ok(refreshed.access_token)
-}
-
-/// Fresh shared tokens for `astation_id`. Only `atem runtime` talks to
-/// Astation: a CLI asks it (`token` operation; it never opens its own
-/// connection), and the runtime itself reads what its link received
-/// (Astation sends `credentialSync` on connect and whenever it refreshes;
-/// the runtime saves them in the pairing).
-async fn fetch_from_astation(
-    paths: crate::paths::PairingPaths,
-    sso_url: String,
-    astation_id: String,
-    _save: SavePaired,
-) -> Result<Tokens> {
-    if !crate::runtime::in_runtime() {
-        // Quiet: the menu's TUI may own the screen.
-        crate::runtime::op_client::run_quiet(
-            crate::runtime::protocol::OpKind::Token,
-            crate::runtime::protocol::OpOptions {
-                astation_id: Some(astation_id.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    }
-    fresh_shared(&paths, &sso_url, &astation_id)
-        .ok_or_else(|| anyhow::anyhow!("Astation hasn't sent fresh credentials yet"))
-}
-
-/// The tokens Astation shared for `astation_id`, when they have time left.
-pub(crate) fn fresh_shared(
-    paths: &crate::paths::PairingPaths,
-    sso_url: &str,
-    astation_id: &str,
-) -> Option<Tokens> {
-    let record = crate::records::PairingRecord::load(paths).ok()??;
-    if record.astation_id != astation_id {
-        return None;
-    }
-    let tokens = record.shared?.agora_tokens(sso_url).ok()?.clone();
-    (!tokens.needs_refresh()).then_some(tokens)
 }
 
 /// Exchange a refresh_token for a new SsoSession.
@@ -626,7 +515,6 @@ mod tests {
     }
 
     use crate::paths::ProfilePaths;
-    use crate::records::PairingRecord;
 
     fn tokens(access: &str, expires_at: u64) -> Tokens {
         Tokens {
@@ -634,15 +522,6 @@ mod tests {
             refresh_token: format!("{access}-refresh"),
             expires_at,
         }
-    }
-
-    /// A pairing with `astation-A` whose shared login expires at
-    /// `expires_at`; `save`: kept for offline use.
-    fn paired(paths: &ProfilePaths, expires_at: u64, save: bool) {
-        let mut record = crate::pairing::tests::paired_record("astation-A");
-        record.shared.as_mut().unwrap().tokens = tokens("old-access", expires_at);
-        record.save_credentials = save;
-        record.save(&paths.pairing).unwrap();
     }
 
     fn own_login(paths: &ProfilePaths, expires_at: u64) {
@@ -655,102 +534,40 @@ mod tests {
         .unwrap();
     }
 
-    fn shared_access(paths: &ProfilePaths) -> Option<String> {
-        let record = PairingRecord::load(&paths.pairing).unwrap()?;
-        Some(record.shared?.tokens.access_token)
-    }
-
     fn profile() -> (tempfile::TempDir, ProfilePaths) {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProfilePaths::in_dir(dir.path());
         (dir, paths)
     }
 
-    /// Fails the test if Astation is asked.
-    async fn never_astation(_: String, _: SavePaired) -> Result<Tokens> {
-        panic!("must not contact Astation")
-    }
-
     #[test]
     fn valid_token_returns_error_when_no_session() {
         let (_dir, paths) = profile();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(valid_token_in(&paths, None, "https://sso.agora.io"));
+        let result = rt.block_on(valid_token_in(&paths, "https://sso.agora.io"));
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("Not logged in"), "got: {}", msg);
     }
 
+    /// Only `login.enc`: a pairing an earlier build saved with the login
+    /// Astation shared (`credentialSync`, retired: #234 item 3) gives no
+    /// token, and never comes before the own login.
     #[test]
-    fn paired_token_near_expiry_comes_from_astation_not_sso_refresh() {
-        let (_dir, paths) = profile();
-        paired(&paths, now() + 10, true);
+    fn only_the_own_login_gives_a_token() {
+        let (dir, paths) = profile();
+        crate::pairing::tests::write_with_retired_shared_login(dir.path(), "astation-A");
         let rt = tokio::runtime::Runtime::new().unwrap();
-        // An unreachable SSO URL: a refresh attempt would fail the test.
-        let token = rt.block_on(valid_token_with(&paths, None, "http://127.0.0.1:1", |aid, save| async move {
-            assert_eq!(aid, "astation-A");
-            let fresh = tokens("new-access", now() + 7200);
-            save(&fresh)?;
-            Ok(fresh)
-        })).unwrap();
-        assert_eq!(token, "new-access");
-        assert_eq!(shared_access(&paths).as_deref(), Some("new-access"));
-    }
-
-    #[test]
-    fn paired_token_with_time_left_does_not_contact_astation() {
-        let (_dir, paths) = profile();
-        paired(&paths, now() + 3600, true);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let token = rt.block_on(valid_token_with(&paths, None, "http://127.0.0.1:1", never_astation)).unwrap();
-        assert_eq!(token, "old-access");
-    }
-
-    #[test]
-    fn paired_token_says_to_open_astation_when_it_cannot_renew() {
-        let (_dir, paths) = profile();
-        paired(&paths, now() + 10, true);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let err = rt.block_on(valid_token_with(&paths, None, "http://127.0.0.1:1", |_, _| async {
-            Err(anyhow::anyhow!("timed out waiting for Astation"))
-        })).unwrap_err().to_string();
-        assert!(err.contains("Open Astation") && err.contains("timed out"), "{}", err);
-        // The stored tokens are left alone.
-        assert_eq!(shared_access(&paths).as_deref(), Some("old-access"));
-    }
-
-    /// The order: the shared login while connected to its Astation, then
-    /// the own login, then the shared one saved for offline use, then the
-    /// shared one within the grace period.
-    #[test]
-    fn logins_are_chosen_in_order() {
-        let (_dir, paths) = profile();
-        paired(&paths, now() + 3600, false);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let token = |connected: Option<&'static str>| {
-            rt.block_on(valid_token_with(&paths, connected, "http://127.0.0.1:1", never_astation))
-                .unwrap()
-        };
-        // Only the pairing (never disconnected: within the grace period).
-        assert_eq!(token(None), "old-access");
-        // The own login comes before the offline shared one, saved or not.
-        own_login(&paths, now() + 3600);
-        assert_eq!(token(None), "sso-access");
-        crate::pairing::tests::edit(_dir.path(), |record| record.save_credentials = true);
-        assert_eq!(token(None), "sso-access");
-        // Connected to that Astation: the shared one first.
-        assert_eq!(token(Some("astation-A")), "old-access");
-        assert_eq!(token(Some("another")), "sso-access");
-        // Without the own login: saved, then the grace period.
-        crate::records::Login::remove(&paths.login).unwrap();
-        assert_eq!(token(None), "old-access");
-        crate::pairing::tests::edit(_dir.path(), |record| {
-            record.save_credentials = false;
-            record.disconnected_at = Some(now() - crate::pairing::GRACE_PERIOD_SECS - 1);
-        });
+        // An unreachable SSO URL: a refresh attempt would fail differently.
         let err = rt
-            .block_on(valid_token_with(&paths, None, "http://127.0.0.1:1", never_astation))
-            .unwrap_err();
-        assert!(err.to_string().contains("Not logged in"), "{err}");
+            .block_on(valid_token_in(&paths, "http://127.0.0.1:1"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, crate::credentials::NOT_LOGGED_IN);
+        own_login(&paths, now() + 3600);
+        let token = rt
+            .block_on(valid_token_in(&paths, "http://127.0.0.1:1"))
+            .unwrap();
+        assert_eq!(token, "sso-access");
     }
 
     #[test]
@@ -766,27 +583,10 @@ mod tests {
         .unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let err = rt
-            .block_on(valid_token_with(&paths, None, "http://127.0.0.1:1", never_astation))
+            .block_on(valid_token_in(&paths, "http://127.0.0.1:1"))
             .unwrap_err()
             .to_string();
         assert_eq!(err, crate::credentials::NO_AGORA_CONNECTION);
-    }
-
-    #[test]
-    fn an_unpair_during_the_paired_refresh_is_not_undone() {
-        let (_dir, paths) = profile();
-        paired(&paths, now() + 10, true);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let src_dir = _dir.path().to_path_buf();
-        let result = rt.block_on(valid_token_with(&paths, None, "http://127.0.0.1:1", |_, save| async move {
-            // `atem unpair` runs while atem waits for Astation.
-            crate::pairing::unpair(&crate::profile::Sources::in_dir(&src_dir)).unwrap();
-            let fresh = tokens("new-access", now() + 7200);
-            save(&fresh)?;
-            Ok(fresh)
-        }));
-        assert!(result.is_err(), "a removed pairing yields no token");
-        assert!(!paths.pairing.record.exists(), "the stale copy re-added the pairing");
     }
 
     #[test]
@@ -813,7 +613,7 @@ mod tests {
                 socket.write_all(reply.as_bytes()).await.unwrap();
                 socket.shutdown().await.unwrap();
             });
-            let result = valid_token_with(&paths, None, &url, never_astation).await;
+            let result = valid_token_in(&paths, &url).await;
             server.await.unwrap();
             result
         });
@@ -875,7 +675,7 @@ mod tests {
                 .unwrap();
             };
             let (url, server) = fake_sso(vec![(400, SPENT)], other).await;
-            let token = valid_token_with(&paths, None, &url, never_astation).await.unwrap();
+            let token = valid_token_in(&paths, &url).await.unwrap();
             server.await.unwrap();
             token
         });
@@ -889,7 +689,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let err = rt.block_on(async {
             let (url, server) = fake_sso(vec![(400, SPENT)], || {}).await;
-            let err = valid_token_with(&paths, None, &url, never_astation).await.unwrap_err();
+            let err = valid_token_in(&paths, &url).await.unwrap_err();
             server.await.unwrap();
             err
         });
@@ -907,8 +707,8 @@ mod tests {
             // The second request, if sent, is answered as spent.
             let (url, server) = fake_sso(vec![(200, FRESH), (400, SPENT)], || {}).await;
             let (a, b) = tokio::join!(
-                valid_token_with(&paths, None, &url, never_astation),
-                valid_token_with(&paths, None, &url, never_astation),
+                valid_token_in(&paths, &url),
+                valid_token_in(&paths, &url),
             );
             (a.unwrap(), b.unwrap(), server.await.unwrap())
         });
@@ -937,7 +737,7 @@ mod tests {
                 socket.write_all(reply.as_bytes()).await.unwrap();
                 socket.shutdown().await.unwrap();
             });
-            let token = valid_token_with(&paths, None, &url, never_astation).await.unwrap();
+            let token = valid_token_in(&paths, &url).await.unwrap();
             server.await.unwrap();
             token
         });

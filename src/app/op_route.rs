@@ -31,8 +31,6 @@ pub struct OpRoute {
     /// `encryptionMode`/`keyGrant` go to the operation (verification holds
     /// them until it pinned Astation's keys; unlock applies them itself).
     pub encryption: bool,
-    /// `credentialSync` goes to the operation (the token refresh).
-    pub credentials: bool,
 }
 
 /// Replies only an operation waits for: never applied by the general handler.
@@ -65,8 +63,7 @@ impl App {
             message,
             AstationMessage::EncryptionMode { .. } | AstationMessage::KeyGrant { .. }
         );
-        let credentials = matches!(message, AstationMessage::CredentialSync { .. });
-        if !(only || encryption || credentials) {
+        if !(only || encryption) {
             return Some(message);
         }
         let route = self
@@ -74,11 +71,7 @@ impl App {
             .as_ref()
             .filter(|route| route.link_gen == self.astation_link_gen && !route.tx.is_closed());
         match route {
-            Some(route)
-                if only
-                    || (encryption && route.encryption)
-                    || (credentials && route.credentials) =>
-            {
+            Some(route) if only || (encryption && route.encryption) => {
                 let what = kind(&message);
                 let certificate = matches!(message, AstationMessage::DeviceVerified { .. });
                 if route.tx.try_send(message).is_err() {
@@ -112,11 +105,7 @@ impl App {
 
     /// A handle on the authenticated link for one operation, its replies
     /// routed to it from now on; `None` while the link is down.
-    pub(crate) fn open_op_route(
-        &mut self,
-        encryption: bool,
-        credentials: bool,
-    ) -> Option<AstationClient> {
+    pub(crate) fn open_op_route(&mut self, encryption: bool) -> Option<AstationClient> {
         if !self.astation_connected || self.relay_only_drop_pending() {
             return None;
         }
@@ -125,7 +114,6 @@ impl App {
             link_gen: self.astation_link_gen,
             tx,
             encryption,
-            credentials,
         });
         Some(view)
     }
@@ -210,7 +198,6 @@ impl App {
         self.astation_connect_rx = None;
         self.astation_reconnect_at = None;
         self.astation_reauth = None;
-        self.connected_astation_id = client.connected_astation_id().map(str::to_string);
         self.astation_client = client;
         self.astation_connected = true;
         self.astation_connected_at = Some(std::time::Instant::now());
