@@ -113,41 +113,123 @@ fn a_401_for_the_held_credential_asks_a_refresh() {
     assert_eq!(source.asked(), (false, false));
 }
 
+fn times(every: Duration, answer_wait: Duration) -> CredTimes {
+    CredTimes {
+        every,
+        answer_wait,
+        keep: KEEP_UNAVAILABLE,
+    }
+}
+
 /// When the broker is asked: every `every`, at once after a 401, soon
-/// (10 s apart) while a request finds none; one at a time, never with no
-/// broker; an answer that never comes counts as `cred_unavailable`. Only
-/// the answer to the refresh awaited applies.
+/// (10 s apart) while a request finds none; one at a time. Only the answer
+/// to the refresh awaited applies.
 #[test]
 fn refreshes_are_asked_when_due_and_answered_by_seq() {
     let source = CredSource::new(credential(KEY));
-    let mut r = Refreshes::new(source.clone(), Duration::from_millis(200));
-    assert_eq!(r.due(true), None, "just resolved");
+    let mut r = Refreshes::new(
+        source.clone(),
+        times(Duration::from_millis(200), ANSWER_WAIT),
+    );
+    assert_eq!(r.due(true), Due::Nothing, "just resolved");
     std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(r.due(false), None, "no broker to ask");
-    assert_eq!(r.due(true), Some(1));
-    assert_eq!(r.due(true), None, "one at a time");
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert_eq!(r.due(true), Due::Nothing, "one at a time");
     // Another seq's answer is dropped; its own applies.
     r.credential(7, credential(NEWER));
     assert_eq!(value_of(&source).as_deref(), Some(KEY));
     r.credential(1, credential(NEWER));
     assert_eq!(value_of(&source).as_deref(), Some(NEWER));
     // A 401: at once (a minute between periodic ones from here).
-    let mut r = Refreshes::new(source.clone(), REFRESH_EVERY);
-    assert_eq!(r.due(true), None);
+    let mut r = Refreshes::new(source.clone(), CredTimes::default());
+    assert_eq!(r.due(true), Due::Nothing);
     let held = source.current().unwrap();
     source.invalidate(&held);
-    assert_eq!(r.due(true), Some(1));
-    r.refused(Some(1), Refusal::CredNoGrant);
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(r.refused(Some(1), Refusal::CredNoGrant, false));
     assert_eq!(source.current().err(), Some(ProxyRefusal::NoGrant));
     // No credential, a request found none: not before WANTED_GAP.
-    assert_eq!(r.due(true), None);
+    assert_eq!(r.due(true), Due::Nothing);
     // The broker went away: its answer never comes, ask again.
-    let mut r = Refreshes::new(CredSource::new(credential(KEY)), Duration::ZERO);
-    assert_eq!(r.due(true), Some(1));
+    let mut r = Refreshes::new(
+        CredSource::new(credential(KEY)),
+        times(Duration::ZERO, ANSWER_WAIT),
+    );
+    assert_eq!(r.due(true), Due::Ask(1));
     r.disconnected();
-    assert_eq!(r.due(true), Some(2));
+    assert_eq!(r.due(true), Due::Ask(2));
     assert_eq!(ANSWER_WAIT, Duration::from_secs(30));
     assert_eq!(REFRESH_EVERY, Duration::from_secs(60));
+}
+
+/// `cred_unavailable` marked `drop` (the session may no longer hold a key)
+/// drops at once; unmarked, it keeps the credential within its window.
+#[test]
+fn an_unavailable_answer_marked_drop_drops_at_once() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(!r.refused(Some(1), Refusal::CredUnavailable, false));
+    assert!(source.holds());
+    assert_eq!(r.due(true), Due::Ask(2));
+    assert!(r.refused(Some(2), Refusal::CredUnavailable, true));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Unavailable));
+}
+
+/// No broker to ask (no runtime, or one restarting): the refresh asks the
+/// cred agent itself. Locked or not running drops the credential at once
+/// (`cred_locked`: `atem cred lock` with no runtime) and voids earlier
+/// asks; unlocked, or no answer, keeps it within its window. One probe at
+/// a time.
+#[test]
+fn with_no_broker_the_cred_agent_is_asked() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(false), Due::Probe);
+    assert_eq!(r.due(false), Due::Nothing, "one probe at a time");
+    assert!(!r.probed(AgentState::Unlocked));
+    assert!(source.holds(), "unlocked: a runtime's failure, the window");
+    assert_eq!(r.due(false), Due::Probe);
+    assert!(!r.probed(AgentState::Unknown));
+    assert!(source.holds());
+    assert_eq!(r.due(false), Due::Probe);
+    assert!(r.probed(AgentState::Locked));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Locked));
+    // A probe's answer with no probe asked does nothing.
+    assert!(!r.probed(AgentState::Locked));
+}
+
+/// An asked refresh unanswered for `answer_wait` asks the cred agent: a
+/// locked one drops the credential, and the late answer is ignored.
+#[test]
+fn an_unanswered_refresh_asks_the_cred_agent() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(
+        source.clone(),
+        times(Duration::ZERO, Duration::from_millis(100)),
+    );
+    let Due::Ask(seq) = r.due(true) else {
+        panic!("a refresh is due")
+    };
+    assert_eq!(r.due(true), Due::Nothing);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(r.due(true), Due::Probe);
+    assert!(r.probed(AgentState::Locked));
+    r.credential(seq, credential(KEY));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Locked), "late");
+}
+
+/// A probe that began before a refresh resolved the credential is stale:
+/// its `locked` drops nothing.
+#[test]
+fn a_probe_older_than_a_resolve_drops_nothing() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(false), Due::Probe);
+    std::thread::sleep(Duration::from_millis(5));
+    source.resolved(credential(NEWER));
+    assert!(!r.probed(AgentState::Locked));
+    assert_eq!(value_of(&source).as_deref(), Some(NEWER));
 }
 
 /// `atem cred lock` (an unasked `cred_locked`) drops the credential at
@@ -157,9 +239,11 @@ fn refreshes_are_asked_when_due_and_answered_by_seq() {
 #[test]
 fn a_lock_drops_the_credential_and_outruns_earlier_answers() {
     let source = CredSource::new(credential(KEY));
-    let mut r = Refreshes::new(source.clone(), Duration::ZERO);
-    let asked = r.due(true).unwrap();
-    r.refused(None, Refusal::CredLocked);
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    let Due::Ask(asked) = r.due(true) else {
+        panic!("a refresh is due")
+    };
+    assert!(r.refused(None, Refusal::CredLocked, true));
     assert_eq!(source.current().err(), Some(ProxyRefusal::Locked));
     r.credential(asked, credential(KEY));
     assert_eq!(
@@ -167,7 +251,9 @@ fn a_lock_drops_the_credential_and_outruns_earlier_answers() {
         Some(ProxyRefusal::Locked),
         "ignored"
     );
-    let next = r.due(true).unwrap();
+    let Due::Ask(next) = r.due(true) else {
+        panic!("a refresh is due")
+    };
     assert!(next > asked);
     r.credential(next, credential(KEY));
     assert_eq!(value_of(&source).as_deref(), Some(KEY));

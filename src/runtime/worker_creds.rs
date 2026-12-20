@@ -13,22 +13,32 @@
 //! - `cred_locked`, `cred_no_grant`, `no_key` or `cred_integrity` drop the
 //!   credential at once; the proxy answers the agent's requests with an
 //!   error naming the code until a refresh resolves one again;
-//! - `cred_unavailable` (and a refresh nobody answers, no broker at all
-//!   included) keeps the last credential for at most 10 minutes after the
-//!   refresh that last resolved it, then drops it;
+//! - `cred_unavailable` keeps the last credential for at most 10 minutes
+//!   after the refresh that last resolved it, then drops it; one marked
+//!   `drop` (the session may no longer hold a key: its profile, hosting or
+//!   the pairing changed) drops it at once;
 //! - an unasked `credential_refused` (`atem cred lock`) drops it at once,
 //!   and every refresh asked before it is ignored when it comes back (a
 //!   resolve that finished just after the lock never brings the key back).
 //!
-//! Nothing here logs; the credential appears in no `Debug` output and is
-//! wiped when dropped (its copies in hyper's and reqwest's buffers are the
-//! key proxy's residuals).
+//! When the broker can't be asked (no runtime, a runtime restarting) or
+//! leaves a refresh unanswered for 30 s, the worker asks the host's cred
+//! agent itself ([`AgentState`]): locked or not running drops the
+//! credential at once (`cred_locked`), so `atem cred lock` stops the proxy
+//! within one refresh with no runtime at all; only an unlocked agent (or
+//! one that doesn't answer) keeps it, within the 10 minutes.
+//!
+//! The windows run on the boot-time counter (`host_clock::os::boot_ns`),
+//! which counts a suspend, as the delegated clock does. Nothing here logs a
+//! value; the credential appears in no `Debug` output and is wiped when
+//! dropped (its copies in hyper's and reqwest's buffers are the key
+//! proxy's residuals).
 use super::key_proxy::{KeyHeader, KeySource, ProxyRefusal, UpstreamKey};
 use super::worker_protocol::{CredentialKind, WireCredential};
 use atem_client::session::agent_options::Refusal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long `cred_unavailable` (or no broker) keeps the last credential
 /// after the refresh that last resolved it.
@@ -38,9 +48,129 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// The least time between two refreshes asked because a request found no
 /// credential.
 pub const WANTED_GAP: Duration = Duration::from_secs(10);
-/// A refresh the broker hasn't answered in this long counts as
-/// `cred_unavailable`.
+/// A refresh the broker hasn't answered in this long has the worker ask
+/// the cred agent itself.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(30);
+
+/// The boot-time counter in ns: it counts a suspend.
+fn now_ns() -> u64 {
+    super::host_clock::os::boot_ns()
+}
+
+/// The time since `at_ns` on [`now_ns`]'s counter.
+fn since(at_ns: u64) -> Duration {
+    Duration::from_nanos(now_ns().saturating_sub(at_ns))
+}
+
+/// A `credentials` session's windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredTimes {
+    /// How often the credential is resolved again.
+    pub every: Duration,
+    /// How long a refresh may go unanswered before the cred agent is asked.
+    pub answer_wait: Duration,
+    /// How long a credential is kept past its last resolve while no
+    /// refresh can resolve it.
+    pub keep: Duration,
+}
+
+impl Default for CredTimes {
+    fn default() -> Self {
+        Self {
+            every: REFRESH_EVERY,
+            answer_wait: ANSWER_WAIT,
+            keep: KEEP_UNAVAILABLE,
+        }
+    }
+}
+
+/// What the host's cred agent says, asked by the worker itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentState {
+    /// Running and unlocked: whatever kept the refresh unanswered is the
+    /// runtime's or the Station's.
+    Unlocked,
+    /// Locked, or not running (`atem cred lock` stops it).
+    Locked,
+    /// Running, but its answer didn't come.
+    Unknown,
+}
+
+/// How the worker asks the cred agent (blocking; run off the async
+/// threads).
+pub type AgentProbe = Arc<dyn Fn() -> AgentState + Send + Sync>;
+
+/// This user's cred agent, as `atem cred get` finds it, never starting
+/// one and never asking one of another build to stop.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn host_agent_state() -> AgentState {
+    use crate::memory::cred_agent::CredAgentApi;
+    let client = crate::memory::agent_socket::CredAgentClient::existing();
+    if !client.answers() {
+        return AgentState::Locked;
+    }
+    match client.status() {
+        Ok(status) if status.unlocked => AgentState::Unlocked,
+        Ok(_) => AgentState::Locked,
+        // Gone meanwhile: not running.
+        Err(_) if !client.answers() => AgentState::Locked,
+        Err(_) => AgentState::Unknown,
+    }
+}
+
+/// What a worker runs its credential with.
+#[derive(Clone)]
+pub struct WorkerCreds {
+    pub times: CredTimes,
+    pub agent: AgentProbe,
+}
+
+impl WorkerCreds {
+    /// The real worker's: the default windows (in debug builds
+    /// `ATEM_TEST_CRED_REFRESH_MS` shortens the refresh and the answer
+    /// wait, for the binary tests), this user's cred agent.
+    #[cfg(unix)]
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn host() -> Self {
+        #[allow(unused_mut)]
+        let mut times = CredTimes::default();
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("ATEM_TEST_CRED_REFRESH_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+        {
+            times.every = Duration::from_millis(ms);
+            times.answer_wait = Duration::from_millis(ms);
+        }
+        Self {
+            times,
+            agent: Arc::new(host_agent_state),
+        }
+    }
+
+    /// Tests: `times`, and a cred agent whose state is `file`'s content
+    /// (`locked`, `unlocked`; anything else, or no file, `Unknown`).
+    #[cfg(test)]
+    pub fn from_file(times: CredTimes, file: Option<std::path::PathBuf>) -> Self {
+        Self {
+            times,
+            agent: Arc::new(move || {
+                match file
+                    .as_ref()
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .as_deref()
+                    .map(str::trim)
+                {
+                    Some("locked") => AgentState::Locked,
+                    Some("unlocked") => AgentState::Unlocked,
+                    _ => AgentState::Unknown,
+                }
+            }),
+        }
+    }
+}
 
 /// The session's credential as the key proxy reads it.
 pub struct CredSource {
@@ -56,8 +186,9 @@ struct Held {
     key: Option<Arc<UpstreamKey>>,
     /// Why there is none (meaningless while `key` is held).
     refusal: ProxyRefusal,
-    /// When a refresh (or the launch) last resolved the credential.
-    resolved_at: Instant,
+    /// When a refresh (or the launch) last resolved the credential, on
+    /// the boot-time counter.
+    resolved_at: u64,
 }
 
 fn upstream_key(credential: WireCredential) -> UpstreamKey {
@@ -101,6 +232,7 @@ pub fn proxy_refusal(refusal: Refusal) -> ProxyRefusal {
 
 impl CredSource {
     /// Holding the launch's `first` credential, resolved just now.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(first: WireCredential) -> Arc<Self> {
         Self::keeping(first, KEEP_UNAVAILABLE)
     }
@@ -112,7 +244,7 @@ impl CredSource {
             held: Mutex::new(Held {
                 key: Some(Arc::new(upstream_key(first))),
                 refusal: ProxyRefusal::Unavailable,
-                resolved_at: Instant::now(),
+                resolved_at: now_ns(),
             }),
             refresh_now: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
@@ -128,7 +260,7 @@ impl CredSource {
     /// it is the one held, so the proxy keeps its pooled client).
     pub fn resolved(&self, credential: WireCredential) {
         let mut held = self.held();
-        held.resolved_at = Instant::now();
+        held.resolved_at = now_ns();
         if held.key.as_ref().is_some_and(|k| same(k, &credential)) {
             return;
         }
@@ -153,17 +285,29 @@ impl CredSource {
         held.key = None;
     }
 
+    /// [`CredSource::drop_now`] unless a refresh resolved the credential
+    /// at or after `from_ns` (a probe that started before it is stale);
+    /// whether it dropped.
+    pub fn drop_unless_resolved_since(&self, from_ns: u64, refusal: Refusal) -> bool {
+        let mut held = self.held();
+        if held.resolved_at >= from_ns {
+            return false;
+        }
+        held.refusal = proxy_refusal(refusal);
+        held.key = None;
+        true
+    }
+
     /// Drops a credential no refresh resolved for `keep`.
     pub fn expire(&self) {
         let mut held = self.held();
-        if held.key.is_some() && held.resolved_at.elapsed() >= self.keep {
+        if held.key.is_some() && since(held.resolved_at) >= self.keep {
             held.key = None;
             held.refusal = ProxyRefusal::Unavailable;
         }
     }
 
     /// Whether a credential is held now.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn holds(&self) -> bool {
         self.held().key.is_some()
     }
@@ -205,54 +349,105 @@ impl KeySource for CredSource {
     }
 }
 
-/// When the worker asks the broker for the credential again.
+/// What the worker does about its credential now ([`Refreshes::due`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Due {
+    /// Ask the broker (`credential_refresh` with this `seq`).
+    Ask(u64),
+    /// Ask the cred agent itself (no broker to ask, or its answer never
+    /// came); [`Refreshes::probed`] takes the answer.
+    Probe,
+    Nothing,
+}
+
+/// When the worker asks the broker, or the cred agent, for the credential
+/// again.
 pub struct Refreshes {
     pub source: Arc<CredSource>,
-    every: Duration,
+    times: CredTimes,
     next_seq: u64,
-    /// The refresh asked and not answered yet, and when.
-    asked: Option<(u64, Instant)>,
+    /// The refresh asked and not answered yet, and when (boot-time ns).
+    asked: Option<(u64, u64)>,
     /// Answers to refreshes up to this one are ignored (an unasked drop
     /// came after them).
     ignore_through: u64,
-    last_asked: Instant,
+    last_asked: u64,
+    /// A probe of the cred agent under way, since (boot-time ns).
+    probing: Option<u64>,
 }
 
 impl Refreshes {
-    pub fn new(source: Arc<CredSource>, every: Duration) -> Self {
+    pub fn new(source: Arc<CredSource>, times: CredTimes) -> Self {
         Self {
             source,
-            every,
+            times,
             next_seq: 0,
             asked: None,
             ignore_through: 0,
-            last_asked: Instant::now(),
+            last_asked: now_ns(),
+            probing: None,
         }
     }
 
-    /// The refresh to ask now, if one is due (`connected`: a broker can be
-    /// asked). An answer that never came counts as `cred_unavailable`.
-    pub fn due(&mut self, connected: bool) -> Option<u64> {
+    /// What to do now (`connected`: a broker can be asked): ask the broker
+    /// when a refresh is due, or, with no broker or an answer that didn't
+    /// come within `answer_wait`, ask the cred agent; one at a time.
+    pub fn due(&mut self, connected: bool) -> Due {
         self.source.expire();
+        if self.probing.is_some() {
+            return Due::Nothing;
+        }
         if let Some((_, at)) = self.asked
-            && at.elapsed() >= ANSWER_WAIT
+            && since(at) >= self.times.answer_wait
         {
             self.asked = None;
-            self.source.refused(Refusal::CredUnavailable);
+            self.probing = Some(now_ns());
+            return Due::Probe;
         }
-        if self.asked.is_some() || !connected {
-            return None;
+        if self.asked.is_some() {
+            return Due::Nothing;
         }
-        let since = self.last_asked.elapsed();
+        let elapsed = since(self.last_asked);
         let (now, wanted) = self.source.asked();
-        if !(now || since >= self.every || (wanted && since >= WANTED_GAP)) {
-            return None;
+        if !(now || elapsed >= self.times.every || (wanted && elapsed >= WANTED_GAP)) {
+            return Due::Nothing;
+        }
+        self.last_asked = now_ns();
+        self.source.clear_asked();
+        if !connected {
+            self.probing = Some(now_ns());
+            return Due::Probe;
         }
         self.next_seq += 1;
-        self.asked = Some((self.next_seq, Instant::now()));
-        self.last_asked = Instant::now();
-        self.source.clear_asked();
-        Some(self.next_seq)
+        self.asked = Some((self.next_seq, now_ns()));
+        Due::Ask(self.next_seq)
+    }
+
+    /// The cred agent's answer to the probe [`Refreshes::due`] asked for:
+    /// locked or not running drops the credential at once (`cred_locked`)
+    /// unless a refresh resolved it since the probe began, and voids every
+    /// earlier ask; unlocked or no answer keeps it within its window.
+    /// Whether it dropped.
+    pub fn probed(&mut self, state: AgentState) -> bool {
+        let Some(from) = self.probing.take() else {
+            return false;
+        };
+        match state {
+            AgentState::Locked => {
+                let dropped = self
+                    .source
+                    .drop_unless_resolved_since(from, Refusal::CredLocked);
+                if dropped {
+                    self.ignore_through = self.next_seq;
+                    self.asked = None;
+                }
+                dropped
+            }
+            AgentState::Unlocked | AgentState::Unknown => {
+                self.source.refused(Refusal::CredUnavailable);
+                false
+            }
+        }
     }
 
     /// The broker that was asked went away: its answer never comes.
@@ -276,19 +471,25 @@ impl Refreshes {
         }
     }
 
-    /// `seq`'s refusal; unasked (no `seq`), the credential goes at once and
-    /// every refresh asked so far is ignored when it comes back.
-    pub fn refused(&mut self, seq: Option<u64>, refusal: Refusal) {
+    /// `seq`'s refusal (`drop`: at once, whatever the code); unasked (no
+    /// `seq`), the credential goes at once and every refresh asked so far
+    /// is ignored when it comes back. Whether the credential went.
+    pub fn refused(&mut self, seq: Option<u64>, refusal: Refusal, drop: bool) -> bool {
         match seq {
-            Some(seq) => {
-                if self.answers(seq) {
+            Some(seq) if self.answers(seq) => {
+                if drop {
+                    self.source.drop_now(refusal);
+                } else {
                     self.source.refused(refusal);
                 }
+                !self.source.holds()
             }
+            Some(_) => false,
             None => {
                 self.ignore_through = self.next_seq;
                 self.asked = None;
                 self.source.drop_now(refusal);
+                true
             }
         }
     }
@@ -354,15 +555,23 @@ pub fn proxy_limits(first: &WireCredential) -> super::key_proxy::ProxyLimits {
 }
 
 /// No core dumps and no ptrace by the same user (Linux): the worker of a
-/// `credentials` session holds the credential (as the cred agent does its
-/// keys). The agent's own process is dumpable again after its `exec`.
+/// `credentials` session holds the credential, as the cred agent does its
+/// keys; and, as the cred agent, no swapping when `RLIMIT_MEMLOCK` allows
+/// it (every page locked as it is touched). The agent's own process is
+/// dumpable again after its `exec`, and no lock carries into it. Elsewhere
+/// a no-op.
 pub fn harden() {
     #[cfg(target_os = "linux")]
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
-        eprintln!(
-            "atem worker: PR_SET_DUMPABLE failed ({})",
-            std::io::Error::last_os_error()
-        );
+    {
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
+            eprintln!(
+                "atem worker: PR_SET_DUMPABLE failed ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+        if let Some(why) = crate::memory::agent_socket::lock_process_memory() {
+            eprintln!("atem worker: not locking memory ({why}); the credential could reach swap");
+        }
     }
 }
 

@@ -137,7 +137,9 @@ impl RemoteLaunch {
         // agent.
         if matches!(
             env.check,
-            agent_auth::ModeCheck::SignIn | agent_auth::ModeCheck::SettingsArg
+            agent_auth::ModeCheck::SignIn
+                | agent_auth::ModeCheck::SettingsArg
+                | agent_auth::ModeCheck::Credentials
         ) {
             agent_auth::resolve_identity_paths(&mut env.env, &self.workspace.dir);
         }
@@ -157,6 +159,16 @@ impl RemoteLaunch {
         // spawn; a refusal spawns nothing (e2e-encryption.md "The
         // `credentials` launch mode", "Before the spawn").
         let (decision, credential, refused) = match decision {
+            // A launch its guard already refuses (its sender's authority,
+            // hosting, its approval; a delegated launch's fences and
+            // expiry) reads no key: its spawn refuses it as before. (A
+            // delegated launch's own spawn check, which marks the launch
+            // let go, runs once, at the spawn.)
+            agent_auth::Decision::Spawn(_)
+                if self.auth == agent_auth::AuthMode::Credentials && !(self.guard)() =>
+            {
+                (decision, None, None)
+            }
             agent_auth::Decision::Spawn(_) if self.auth == agent_auth::AuthMode::Credentials => {
                 let mut rows = crate::creds::read::KeptRows::default();
                 let resolved =
@@ -727,6 +739,24 @@ impl HostBridge {
     /// refreshes (`cred_launch`).
     pub fn cred_resolver(&self) -> crate::runtime::cred_launch::Resolver {
         self.work.creds.clone()
+    }
+
+    /// Whether a `credentials` session launched with `profile` may still
+    /// hold a key (each refresh asks): hosting is on (`runtime.toml`
+    /// loads, `enabled`), the profile is still there listing
+    /// `credentials`, and a device list is pinned and opens. Its launcher's
+    /// own later authority isn't asked (the design's refresh re-checks the
+    /// account's Credentials and the cred agent, not who launched).
+    pub fn credentials_allowed(&self, profile: Option<&str>) -> bool {
+        self.work.config.enabled
+            && self.work.config_problem.is_none()
+            && self.list_pinned()
+            && profile
+                .and_then(|id| self.work.config.profile(id))
+                .is_some_and(|p| {
+                    p.auth_modes()
+                        .contains(&crate::runtime::agent_auth::AuthMode::Credentials)
+                })
     }
 
     /// The managed settings a launch's settings check reads

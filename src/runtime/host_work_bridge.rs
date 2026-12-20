@@ -4837,6 +4837,7 @@ mod local_tests {
                 .map(crate::runtime::adopt::SpawnWorkspace::of),
             cred_rows: Default::default(),
             credentials: false,
+            profile_id: None,
         }
     }
 

@@ -1221,6 +1221,7 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
             project_key: None,
             workspace_id: None,
             credentials: false,
+            profile_id: None,
         };
         super::worker::write_record(&runtime.state(), &record).unwrap();
         let lock = super::worker::lock_path(&runtime.state(), &sid);
@@ -1360,6 +1361,7 @@ impl FakeWorker {
             project_key: None,
             workspace_id: None,
             credentials: false,
+            profile_id: None,
         };
         super::worker::write_record(&root.join("state"), &record).unwrap();
         let hello = encode_worker(&WorkerMsg::Hello {

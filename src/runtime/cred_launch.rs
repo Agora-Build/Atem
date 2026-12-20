@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex};
 pub struct CredRefused {
     pub refusal: Refusal,
     pub text: String,
+    /// A refresh drops the session's credential at once, whatever the
+    /// code: the session may no longer hold one (the host is no longer
+    /// paired, verified or with its device list pinned and serving).
+    pub drop: bool,
 }
 
 impl CredRefused {
@@ -32,6 +36,7 @@ impl CredRefused {
         Self {
             refusal,
             text: text.into(),
+            drop: false,
         }
     }
 
@@ -62,7 +67,11 @@ impl From<LaunchRefusal> for CredRefused {
             Some(detail) => format!("{detail}: {}", r.text),
             None => r.text,
         };
-        Self { refusal, text }
+        Self {
+            refusal,
+            text,
+            drop: false,
+        }
     }
 }
 
@@ -95,13 +104,20 @@ pub fn project_of(project: Option<&str>) -> Result<&str, CredRefused> {
     })
 }
 
-/// The host's own resolver: `creds::cmd::refresh_anthropic` on this
-/// user's profile (the selected Station over HTTP, the running cred agent,
-/// never an unlock). In debug builds `ATEM_TEST_CRED_UPSTREAM` replaces
-/// the upstream the credential goes to (an `http://127.0.0.1:<port>` fake),
-/// so a test's key proxy forwards to it.
+/// The host's own resolver: `creds::cmd::refresh_anthropic_at` on this
+/// user's profile (the selected Station over HTTP, one `HttpStation` kept
+/// across refreshes; the running cred agent, never an unlock). Step 1 of
+/// "Reading" (a pairing, this device verified, the pinned device list
+/// serving) failing refuses `cred_unavailable` with `drop`: a session's
+/// credential goes at once once the host is unpaired. In debug builds
+/// `ATEM_TEST_CRED_UPSTREAM` sends a resolved credential to a loopback fake
+/// with a dummy in place of its value (`atem-test-<SHA-256 of it>`: the
+/// test can tell it came from the real one, never sent in clear).
+#[derive(Default)]
 #[cfg_attr(test, allow(dead_code))]
-pub struct HostResolver;
+pub struct HostResolver {
+    stations: crate::creds::cmd::StationCache,
+}
 
 impl CredResolver for HostResolver {
     fn resolve(
@@ -116,12 +132,23 @@ impl CredResolver for HostResolver {
                 format!("the atem config can't be read: {e:#}"),
             )
         })?;
-        let resolved = crate::creds::cmd::refresh_anthropic(&src, Some(project), kept)?;
+        let local = crate::creds::cmd::local(&src).map_err(|failure| CredRefused {
+            drop: true,
+            ..CredRefused::from(crate::creds::read::LaunchRefusal::from(failure))
+        })?;
+        let resolved = crate::creds::cmd::refresh_anthropic_at(
+            &src,
+            &local,
+            Some(project),
+            kept,
+            &self.stations,
+        )?;
         #[allow(unused_mut)]
-        let mut upstream = resolved.upstream;
+        let (mut upstream, mut value) = (resolved.upstream, resolved.credential);
         #[cfg(debug_assertions)]
         if let Some(fake) = super::test_hooks::cred_upstream() {
             upstream = fake;
+            value = test_dummy(&value);
         }
         Ok(WireCredential {
             kind: match resolved.kind {
@@ -129,9 +156,19 @@ impl CredResolver for HostResolver {
                 KeyKind::AuthToken => CredentialKind::AuthToken,
             },
             upstream,
-            value: resolved.credential,
+            value,
         })
     }
+}
+
+/// The value a debug build's fake upstream gets in place of `value`
+/// (`ATEM_TEST_CRED_UPSTREAM`): `atem-test-` and its SHA-256 in hex.
+#[cfg(any(test, debug_assertions))]
+pub fn test_dummy(value: &str) -> zeroize::Zeroizing<String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    zeroize::Zeroizing::new(format!("atem-test-{hex}"))
 }
 
 /// The resolver a runtime runs with: the host's own; tests' answer
@@ -139,7 +176,7 @@ impl CredResolver for HostResolver {
 pub fn host_resolver() -> Resolver {
     #[cfg(not(test))]
     {
-        Arc::new(HostResolver)
+        Arc::new(HostResolver::default())
     }
     #[cfg(test)]
     {
@@ -167,21 +204,25 @@ impl CredResolver for Unresolved {
 #[derive(Default)]
 pub struct CredSession {
     pub project: Option<String>,
+    /// The profile it was launched with: each refresh checks it still
+    /// lists `credentials`.
+    pub profile: Option<String>,
     kept: Arc<Mutex<KeptRows>>,
     asked: Vec<u64>,
     busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CredSession {
-    pub fn new(project: Option<String>) -> Self {
-        Self::with_rows(project, KeptRows::default())
+    pub fn new(project: Option<String>, profile: Option<String>) -> Self {
+        Self::with_rows(project, profile, KeptRows::default())
     }
 
     /// A launch's session, its refreshes starting from the rows its first
     /// credential was read from.
-    pub fn with_rows(project: Option<String>, rows: KeptRows) -> Self {
+    pub fn with_rows(project: Option<String>, profile: Option<String>, rows: KeptRows) -> Self {
         Self {
             project,
+            profile,
             kept: Arc::new(Mutex::new(rows)),
             ..Default::default()
         }
@@ -203,8 +244,17 @@ impl CredSession {
 /// Each `credentials` session's refresh its worker asked for, resolved by
 /// `resolver` on a blocking thread and answered on the worker's socket
 /// (`credential` or `credential_refused`, the same `seq`); one at a time per
-/// session. Called on every pass.
-pub fn refresh_pass(sessions: &mut BTreeMap<SessionId, BrokerSession>, resolver: &Resolver) {
+/// session. A session `allowed` refuses (its profile no longer lists
+/// `credentials`, hosting is off, no device list is pinned) is answered
+/// `cred_unavailable` with `drop` at once, nothing read: its credential
+/// goes. (The launcher's own later loss of authority isn't checked: the
+/// design's refresh re-checks the account's Credentials and the cred
+/// agent, not who launched.) Called on every pass.
+pub fn refresh_pass(
+    sessions: &mut BTreeMap<SessionId, BrokerSession>,
+    resolver: &Resolver,
+    allowed: &dyn Fn(&CredSession) -> bool,
+) {
     use std::sync::atomic::Ordering;
     for session in sessions.values_mut() {
         let Some(sender) = session.worker_sender() else {
@@ -220,6 +270,15 @@ pub fn refresh_pass(sessions: &mut BTreeMap<SessionId, BrokerSession>, resolver:
             cred.busy.store(false, Ordering::SeqCst);
             continue;
         };
+        if !allowed(cred) {
+            sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
+                seq: Some(seq),
+                refusal: Refusal::CredUnavailable,
+                drop: true,
+            });
+            cred.busy.store(false, Ordering::SeqCst);
+            continue;
+        }
         let (resolver, project, kept, busy) = (
             resolver.clone(),
             cred.project.clone(),
@@ -236,6 +295,7 @@ pub fn refresh_pass(sessions: &mut BTreeMap<SessionId, BrokerSession>, resolver:
                 Err(refused) => super::worker_protocol::BrokerMsg::CredentialRefused {
                     seq: Some(seq),
                     refusal: refused.refusal,
+                    drop: refused.drop,
                 },
             };
             sender.send(&message);
@@ -257,6 +317,7 @@ pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>) -> usize {
             sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
                 seq: None,
                 refusal: Refusal::CredLocked,
+                drop: true,
             });
             told += 1;
         }

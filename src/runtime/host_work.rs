@@ -1078,6 +1078,7 @@ impl Profile {
                 models: self.models_offered(),
                 credentials: mode == AuthMode::Credentials,
                 cred_rows: Default::default(),
+                profile_id: Some(self.id.clone()),
             },
             env,
         ))

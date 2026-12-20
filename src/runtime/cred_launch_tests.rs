@@ -154,6 +154,12 @@ struct Rig {
 
 impl Rig {
     async fn launch(upstream: &Upstream) -> Self {
+        Self::launch_with(upstream, &[]).await
+    }
+
+    /// [`Rig::launch`] with `markers` in the launch environment (the
+    /// in-process worker's cred agent file and refresh interval).
+    async fn launch_with(upstream: &Upstream, markers: &[(&str, String)]) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("atem-cl")
             .tempdir_in("/tmp")
@@ -188,6 +194,7 @@ impl Rig {
             no_repo_config: false,
             credentials: true,
             cred_rows: Default::default(),
+            profile_id: None,
         };
         let env = LaunchEnv(vec![
             ("PATH".into(), "/usr/bin:/bin".into()),
@@ -196,6 +203,9 @@ impl Rig {
             ("AGENT_DIR".into(), agent_dir.display().to_string()),
             ("NO_PROXY".into(), "corp.example".into()),
         ]);
+        let mut env = env;
+        env.0
+            .extend(markers.iter().map(|(k, v)| (k.to_string(), v.clone())));
         let guard: crate::runtime::adopt::SpawnGuard = Arc::new(|| true);
         let (handle, created) = launcher
             .spawn_guarded(
@@ -232,7 +242,7 @@ impl Rig {
                 s.pump();
             }
             if let Some(resolver) = resolver {
-                refresh_pass(&mut self.sessions, resolver);
+                refresh_pass(&mut self.sessions, resolver, &|_| true);
             }
             if done(self) {
                 return;
@@ -332,24 +342,20 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
     }
     assert!(newer, "the refreshed key never went upstream");
 
-    // `atem cred lock`: dropped at once, refused without the upstream.
+    // `atem cred lock`: dropped at once, refused without the upstream (the
+    // worker takes the drop as it comes; a moment for it).
     let before = upstream.seen().len();
     assert_eq!(drop_all(&mut rig.sessions), 1);
-    let mut locked = false;
-    for _ in 0..50 {
-        let (status, body) = rig.request(None).await;
-        if status == 503 {
-            assert!(body.contains("cred_locked"), "{body}");
-            locked = true;
-            break;
-        }
+    for s in rig.sessions.values_mut() {
+        s.pump();
     }
-    assert!(locked, "the proxy kept serving after the lock");
-    assert!(upstream.seen().len() >= before);
-    let after_lock = upstream.seen().len();
-    let (status, _) = rig.request(None).await;
-    assert_eq!(status, 503);
-    assert_eq!(upstream.seen().len(), after_lock, "nothing went upstream");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..2 {
+        let (status, body) = rig.request(None).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("cred_locked"), "{body}");
+    }
+    assert_eq!(upstream.seen().len(), before, "nothing went upstream");
     // A refresh that resolves again (an unlock) serves again.
     let unlocked: Resolver = scripted(Ok(credential(KEY, &upstream.base)));
     let mut served = false;
@@ -465,6 +471,7 @@ async fn a_credential_goes_with_its_mode_only() {
         no_repo_config: false,
         credentials: true,
         cred_rows: Default::default(),
+        profile_id: None,
     };
     let guard: crate::runtime::adopt::SpawnGuard = Arc::new(|| true);
     let env = LaunchEnv(vec![("PATH".into(), "/usr/bin:/bin".into())]);
@@ -532,4 +539,90 @@ fn a_refusal_says_why_in_words() {
         Refusal::CredUnavailable
     );
     assert_eq!(project_of(Some("local:/w")), Ok("local:/w"));
+}
+
+/// `atem cred lock` with no runtime (the broker gone, or restarting): the
+/// worker asks the cred agent itself at its next refresh. Unlocked, the key
+/// is kept (a runtime's absence alone); locked or gone, it is dropped
+/// within one refresh interval and the proxy answers 503 `cred_locked`
+/// without the upstream.
+#[tokio::test]
+async fn with_no_runtime_a_lock_drops_the_key_within_a_refresh() {
+    use crate::runtime::broker::{CRED_AGENT_FILE, CRED_REFRESH_MS};
+    let upstream = Upstream::start().await;
+    let state = tempfile::tempdir().unwrap();
+    let agent = state.path().join("agent");
+    std::fs::write(&agent, "unlocked").unwrap();
+    let interval = Duration::from_millis(300);
+    let mut rig = Rig::launch_with(
+        &upstream,
+        &[
+            (CRED_AGENT_FILE, agent.display().to_string()),
+            (CRED_REFRESH_MS, interval.as_millis().to_string()),
+        ],
+    )
+    .await;
+    // The runtime goes away.
+    rig.sessions.clear();
+    tokio::time::sleep(interval * 4).await;
+    assert_eq!(rig.request(None).await.0, 200, "unlocked: kept");
+    // `atem cred lock`, no runtime to tell.
+    std::fs::write(&agent, "locked").unwrap();
+    let locked_at = tokio::time::Instant::now();
+    let before = upstream.seen().len();
+    loop {
+        let (status, body) = rig.request(None).await;
+        if status == 503 {
+            assert!(body.contains("cred_locked"), "{body}");
+            break;
+        }
+        assert_eq!(status, 200);
+        assert!(
+            locked_at.elapsed() < interval * 10,
+            "still served {:?} after the lock",
+            locked_at.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Every request served before the drop reached the upstream; none
+    // after it.
+    let after = upstream.seen().len();
+    assert_eq!(rig.request(None).await.0, 503);
+    assert_eq!(upstream.seen().len(), after, "nothing went upstream");
+    assert!(
+        upstream.seen()[before..]
+            .iter()
+            .all(|s| s.api_key.as_deref() == Some(KEY))
+    );
+}
+
+/// A session no longer allowed a key (its profile no longer lists
+/// `credentials`, hosting off, no pinned list: `refresh_pass`'s `allowed`)
+/// is answered `cred_unavailable` with `drop`: its credential goes at once,
+/// nothing read.
+#[tokio::test]
+async fn a_session_no_longer_allowed_drops_its_key() {
+    let upstream = Upstream::start().await;
+    let mut rig = Rig::launch(&upstream).await;
+    let resolver = scripted(Ok(credential(NEWER, &upstream.base)));
+    let as_resolver: Resolver = resolver.clone();
+    upstream.status.store(401, Ordering::SeqCst);
+    assert_eq!(rig.request(None).await.0, 401);
+    // The refresh the 401 asked for, answered by a pass that refuses it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        for s in rig.sessions.values_mut() {
+            s.pump();
+        }
+        refresh_pass(&mut rig.sessions, &as_resolver, &|_| false);
+        upstream.status.store(200, Ordering::SeqCst);
+        let (status, body) = rig.request(None).await;
+        if status == 503 {
+            assert!(body.contains("cred_unavailable"), "{body}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never dropped");
+    }
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0, "nothing read");
+    rig.session().stop().unwrap();
 }

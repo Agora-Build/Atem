@@ -730,6 +730,9 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let claude_env = rig.root.join("claude.env");
+        // A relative `HOME`: the agent resolves it in its workspace.
+        let rel_env = rig.root.join("rel.env");
+        aa_private(&rel_env, "HOME=relhome\n");
         aa_configure_with(
             &mut rig,
             &format!(
@@ -738,7 +741,11 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
                  \"oauth\"]\nenv_names = [\"HOME\", \"CLAUDE_CLI_BIN\", \"FAKE_AUTH_FILE\", \
                  \"FAKE_LOGIN_CODE\"]\nenv_file = {claude_env:?}\n[[profiles]]\nid = \"set\"\nrevision \
                  = 1\nlabel = \"Set\"\nprovider = \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth \
-                 = [\"credentials\"]\nargs = [\"--settings\", \"/etc/agent.json\"]\n"
+                 = [\"credentials\"]\nargs = [\"--settings\", \"/etc/agent.json\"]\n[[profiles]]\nid = \
+                 \"rel\"\nrevision = 1\nlabel = \"Rel\"\nprovider = \"claude\"\nprincipals = \
+                 [\"member:dev-phone\"]\nauth = [\"credentials\"]\nenv_names = [\"HOME\"]\nenv_file = \
+                 {rel_env:?}\n",
+                rel_env = rel_env
             ),
         );
         let creds = Arc::new(AaCreds {
@@ -838,6 +845,51 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         assert_eq!(ready.decision, Decision::Refuse(Refusal::SettingsKey));
         assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
         std::fs::remove_file(rig.root.join("home/.claude/settings.json")).unwrap();
+
+        // A relative `HOME` (M5): the settings check reads the user
+        // settings where the agent finds them, in its workspace.
+        let rel_settings = rig.root.join("proj/relhome/.claude/settings.json");
+        std::fs::create_dir_all(rel_settings.parent().unwrap()).unwrap();
+        std::fs::write(&rel_settings, r#"{"apiKeyHelper": "/opt/key"}"#).unwrap();
+        let id = aa_launch(&mut rig, &phone, "rel", None, None);
+        let launch = aa_take(&mut rig, &id);
+        let ready = launch
+            .prepare(
+                crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace),
+                crate::runtime::agent_auth::STATUS_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(ready.decision, Decision::Refuse(Refusal::SettingsKey));
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
+        std::fs::remove_file(&rel_settings).unwrap();
+
+        // A guard that already refuses (its sender lost its authority):
+        // no key read, and nothing handed on.
+        let id = aa_launch(&mut rig, &phone, "keyed", None, None);
+        let mut launch = aa_take(&mut rig, &id);
+        launch.guard = Arc::new(|| false);
+        let ready = launch
+            .prepare(
+                crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace),
+                crate::runtime::agent_auth::STATUS_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(ready.decision, Decision::Spawn(AuthCheck::Key));
+        assert!(ready.credential.is_none());
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
+
+        // Each refresh's check: a pinned list, hosting on, and the profile
+        // still listing `credentials`.
+        rig.bridge.list_pinned_in_test = true;
+        assert!(rig.bridge.credentials_allowed(Some("keyed")));
+        assert!(!rig.bridge.credentials_allowed(Some("claude")));
+        assert!(!rig.bridge.credentials_allowed(Some("gone")));
+        assert!(!rig.bridge.credentials_allowed(None));
+        rig.bridge.work.config.enabled = false;
+        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
+        rig.bridge.work.config.enabled = true;
+        rig.bridge.list_pinned_in_test = false;
+        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
 
         // `--settings` in the args: no `credentials` launch.
         let id = aa_id();

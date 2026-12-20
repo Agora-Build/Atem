@@ -38,6 +38,7 @@ async fn launch(body: &str) -> Setup {
         no_repo_config: false,
         cred_rows: Default::default(),
         credentials: false,
+        profile_id: None,
     };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
@@ -179,6 +180,7 @@ async fn the_first_chat_snapshot_names_the_chat_capabilities() {
         no_repo_config: false,
         cred_rows: Default::default(),
         credentials: false,
+        profile_id: None,
     };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),

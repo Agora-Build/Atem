@@ -128,6 +128,9 @@ pub struct WorkerSpec {
     /// here), and is non-dumpable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub credentials: bool,
+    /// The profile a remote launch used (none for a local launch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 impl WorkerSpec {
@@ -154,6 +157,7 @@ impl WorkerSpec {
             model: request.model.clone(),
             models: request.models.clone(),
             credentials: request.credentials,
+            profile_id: request.profile_id.clone(),
         }
     }
 }
@@ -199,6 +203,10 @@ pub struct WorkerRecord {
     /// which a new broker refreshes for `project_key`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub credentials: bool,
+    /// The spec's profile: a new broker's refreshes check it still lists
+    /// `credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 /// How a `credentials` session's credential goes upstream
@@ -389,6 +397,12 @@ pub enum BrokerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,
         refusal: atem_client::session::agent_options::Refusal,
+        /// Drop the credential at once, whatever the code: the session may
+        /// no longer hold one (its profile no longer lists `credentials`,
+        /// hosting is off, or the host is no longer paired with its list
+        /// pinned).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drop: bool,
     },
 }
 
@@ -480,8 +494,12 @@ impl std::fmt::Debug for BrokerMsg {
             BrokerMsg::Credential { seq, credential } => {
                 write!(f, "Credential({seq}, {credential:?})")
             }
-            BrokerMsg::CredentialRefused { seq, refusal } => {
-                write!(f, "CredentialRefused({seq:?}, {})", refusal.as_str())
+            BrokerMsg::CredentialRefused { seq, refusal, drop } => {
+                write!(
+                    f,
+                    "CredentialRefused({seq:?}, {}, drop {drop})",
+                    refusal.as_str()
+                )
             }
         }
     }
@@ -779,23 +797,35 @@ pub fn encode_broker(message: &BrokerMsg) -> String {
     encode(message)
 }
 
-/// [`encode_broker`] into a buffer made large enough first (no growth
-/// leaves a copy behind) and wiped when dropped: for the lines that may
-/// hold a credential (`start`, `credential`).
+/// [`encode_broker`] into one buffer of exactly the line's size (counted
+/// by a first pass that writes nothing, so no growth leaves a copy behind),
+/// wiped when dropped: for the lines that may hold a credential (`start`,
+/// `credential`).
 pub fn encode_broker_wiped(message: &BrokerMsg) -> zeroize::Zeroizing<String> {
-    let mut line = zeroize::Zeroizing::new(Vec::with_capacity(16 * 1024));
-    serde_json::to_writer(
-        &mut *line,
-        &OutLine {
-            v: WORKER_PROTOCOL,
-            message,
-        },
-    )
-    .expect("worker messages serialize");
-    let mut text = zeroize::Zeroizing::new(String::with_capacity(line.len() + 1));
-    text.push_str(std::str::from_utf8(&line).expect("JSON is UTF-8"));
-    text.push('\n');
-    text
+    /// A sink that only counts.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let line = OutLine {
+        v: WORKER_PROTOCOL,
+        message,
+    };
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, &line).expect("worker messages serialize");
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(count.0 + 1));
+    serde_json::to_writer(&mut *bytes, &line).expect("worker messages serialize");
+    bytes.push(b'\n');
+    debug_assert_eq!(bytes.len(), count.0 + 1);
+    // The buffer moves into the string: no copy.
+    let bytes = std::mem::take(&mut *bytes);
+    zeroize::Zeroizing::new(String::from_utf8(bytes).expect("JSON is UTF-8"))
 }
 
 pub fn encode_worker(message: &WorkerMsg) -> String {
@@ -933,11 +963,42 @@ mod tests {
         let line = encode_broker(&BrokerMsg::CredentialRefused {
             seq: None,
             refusal: atem_client::session::agent_options::Refusal::CredLocked,
+            drop: false,
         });
         assert_eq!(
             line.trim_end(),
             r#"{"v":1,"op":"credential_refused","refusal":"cred_locked"}"#
         );
+    }
+
+    /// A line that may hold a credential is built in one buffer of exactly
+    /// its size (a growth would leave a copy behind), below and above the
+    /// 16 KiB the first build reserved, the same bytes `encode_broker`
+    /// writes.
+    #[test]
+    fn a_wiped_line_is_sized_exactly() {
+        for vars in [0, 1, 200, 2000] {
+            let env: Vec<(String, String)> = (0..vars)
+                .map(|i| (format!("VAR_{i}"), "v".repeat(40)))
+                .collect();
+            let start = BrokerMsg::Start {
+                env: Some(LaunchEnv(env)),
+                credential: Some(credential()),
+            };
+            let wiped = encode_broker_wiped(&start);
+            assert_eq!(wiped.as_str(), encode_broker(&start));
+            assert_eq!(wiped.capacity(), wiped.len(), "{vars} vars");
+            if vars == 2000 {
+                assert!(wiped.len() > 16 * 1024);
+            }
+        }
+        let answer = BrokerMsg::Credential {
+            seq: 1,
+            credential: credential(),
+        };
+        let wiped = encode_broker_wiped(&answer);
+        assert_eq!(wiped.as_str(), encode_broker(&answer));
+        assert_eq!(wiped.capacity(), wiped.len());
     }
 
     #[test]
@@ -962,10 +1023,17 @@ mod tests {
             BrokerMsg::CredentialRefused {
                 seq: Some(4),
                 refusal: atem_client::session::agent_options::Refusal::CredLocked,
+                drop: false,
+            },
+            BrokerMsg::CredentialRefused {
+                seq: Some(5),
+                refusal: atem_client::session::agent_options::Refusal::CredUnavailable,
+                drop: true,
             },
             BrokerMsg::CredentialRefused {
                 seq: None,
                 refusal: atem_client::session::agent_options::Refusal::CredLocked,
+                drop: false,
             },
             BrokerMsg::write(1, b"hi\r", 3),
             BrokerMsg::Paste {

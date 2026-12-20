@@ -711,8 +711,12 @@ impl HttpStation {
             // Inside a runtime's context: its own runtime on a thread of
             // its own (a nested `block_on` panics).
             std::thread::scope(|scope| {
-                scope
-                    .spawn(|| runtime.block_on(answer))
+                std::thread::Builder::new()
+                    .name("atem-station-request".into())
+                    .spawn_scoped(scope, || runtime.block_on(answer))
+                    .map_err(|e| {
+                        StationError::new(format!("{what}: no thread for the request ({e})"))
+                    })?
                     .join()
                     .unwrap_or_else(|_| {
                         Err(StationError::new(format!(

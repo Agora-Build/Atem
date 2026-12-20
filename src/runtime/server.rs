@@ -1307,6 +1307,7 @@ impl Server {
                     no_repo_config: false,
                     credentials: false,
                     cred_rows: Default::default(),
+                    profile_id: None,
                 };
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
@@ -2254,7 +2255,13 @@ impl Server {
                 .as_ref()
                 .map(|b| b.cred_resolver())
                 .unwrap_or_else(super::cred_launch::host_resolver);
-            super::cred_launch::refresh_pass(&mut self.sessions, &resolver);
+            // Each session still allowed a key (its profile, hosting, the
+            // pinned list); none without a session host.
+            let bridge = self.bridge.as_ref();
+            let allowed = |c: &super::cred_launch::CredSession| {
+                bridge.is_some_and(|b| b.credentials_allowed(c.profile.as_deref()))
+            };
+            super::cred_launch::refresh_pass(&mut self.sessions, &resolver, &allowed);
         }
         // The route state now holds the list a verification pinned: a
         // reconnect it held goes on at the next tick.
@@ -2301,6 +2308,7 @@ impl Server {
                 no_repo_config: launch.workspace.no_repo_config,
                 credentials: launch.auth == super::agent_auth::AuthMode::Credentials,
                 cred_rows: Default::default(),
+                profile_id: Some(launch.profile.id.clone()),
             };
             self.launching += 1;
             let launcher = self.options.launcher.clone();

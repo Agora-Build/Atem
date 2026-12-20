@@ -207,6 +207,10 @@ pub struct SpawnRequest {
     /// The rows its first credential was read from: its session's
     /// refreshes start from them (`cred_launch`).
     pub cred_rows: crate::creds::read::KeptRows,
+    /// The profile it was launched with (a remote launch's; none for a
+    /// local one): a `credentials` session's refreshes check it still
+    /// lists the mode.
+    pub profile_id: Option<String>,
 }
 
 /// What a session's worker is told of its workspace: its record's id, the
@@ -759,15 +763,16 @@ pub async fn spawn_guarded(
     if let Some(env) = &start.env {
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow!(e))?;
     }
-    // A `credentials` launch's worker gets its credential in `start`, and
-    // only such a launch's does.
-    if request.credentials != start.credential.is_some() {
-        bail!("a credentials launch carries its credential, and only it");
-    }
     let sid = request.session_id.as_str();
     let project_key = launch_project(request).await;
     // The spawn boundary: nothing is written or spawned before it.
     before_spawn(guard.as_ref(), check.as_ref())?;
+    // A `credentials` launch's worker gets its credential in `start`, and
+    // only such a launch's does (one its guard refused before its resolve
+    // carries none, and stops above).
+    if request.credentials != start.credential.is_some() {
+        bail!("a credentials launch carries its credential, and only it");
+    }
     let spec = WorkerSpec::of(
         request,
         paths.socket_dir.join(format!("{sid}.sock")),

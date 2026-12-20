@@ -368,6 +368,7 @@ impl BrokerSession {
         if request.credentials {
             session.cred = Some(super::cred_launch::CredSession::with_rows(
                 request.workspace.as_ref().and_then(|w| w.project.clone()),
+                request.profile_id.clone(),
                 request.cred_rows.clone(),
             ));
         }
@@ -432,6 +433,7 @@ impl BrokerSession {
                 if handle.info.credentials {
                     session.cred = Some(super::cred_launch::CredSession::new(
                         record.project_key.clone(),
+                        record.profile_id.clone(),
                     ));
                 }
                 session.connect(handle, false);
@@ -1272,6 +1274,7 @@ impl BrokerSession {
                         sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
                             seq: Some(seq),
                             refusal: atem_client::session::agent_options::Refusal::CredUnavailable,
+                            drop: true,
                         });
                     }
                 }
@@ -1505,6 +1508,35 @@ pub struct InProcess {
 #[cfg(test)]
 pub const NO_CODEX_HOOKS: &str = "ATEM_TEST_NO_CODEX_HOOKS";
 
+/// In a launch environment: the file the in-process worker reads its cred
+/// agent's state from (`worker_creds::WorkerCreds::from_file`).
+#[cfg(test)]
+pub const CRED_AGENT_FILE: &str = "ATEM_TEST_CRED_AGENT";
+/// In a launch environment: the in-process worker's refresh interval and
+/// answer wait, in ms.
+#[cfg(test)]
+pub const CRED_REFRESH_MS: &str = "ATEM_TEST_CRED_REFRESH_MS";
+
+/// The in-process worker's credentials settings, from `env`'s markers.
+#[cfg(test)]
+fn in_process_creds(env: &LaunchEnv) -> crate::runtime::worker_creds::WorkerCreds {
+    let var = |name: &str| {
+        env.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    let mut times = crate::runtime::worker_creds::CredTimes::default();
+    if let Some(ms) = var(CRED_REFRESH_MS).and_then(|v| v.parse::<u64>().ok()) {
+        times.every = std::time::Duration::from_millis(ms);
+        times.answer_wait = std::time::Duration::from_millis(ms);
+    }
+    crate::runtime::worker_creds::WorkerCreds::from_file(
+        times,
+        var(CRED_AGENT_FILE).map(PathBuf::from),
+    )
+}
+
 #[cfg(test)]
 impl InProcess {
     async fn spawn_with(
@@ -1541,7 +1573,7 @@ impl InProcess {
             // so (tests of Codex without chat).
             approval_script: (!env.0.iter().any(|(k, _)| k == NO_CODEX_HOOKS))
                 .then(|| self.chat_root.join("approval-hook.sh")),
-            cred_refresh: crate::runtime::worker_creds::REFRESH_EVERY,
+            creds: in_process_creds(&env),
         };
         let socket = spec.socket.clone();
         tokio::spawn(worker::serve(spec, listener, options));

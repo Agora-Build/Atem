@@ -455,9 +455,9 @@ pub struct WorkerOptions {
     /// The stable hook script Codex's hooks.json names, when Atem's Codex
     /// hooks are on (`[codex] hooks = true`).
     pub approval_script: Option<PathBuf>,
-    /// How often a `credentials` session's credential is resolved again
-    /// (`worker_creds::REFRESH_EVERY`).
-    pub cred_refresh: Duration,
+    /// A `credentials` session's windows and how the worker asks the cred
+    /// agent itself (`worker_creds::WorkerCreds`).
+    pub creds: super::worker_creds::WorkerCreds,
 }
 
 /// One broker connection.
@@ -491,30 +491,13 @@ impl Conn {
         });
         tokio::spawn(async move {
             let mut reader = BufReader::new(read);
-            let mut line = Vec::new();
+            let mut line = Vec::with_capacity(LINE_RESERVE);
             loop {
-                let (message, last) =
-                    match super::server::read_line_max(&mut reader, &mut line, MAX_LINE).await {
-                        Ok(true) => match std::str::from_utf8(&line) {
-                            Ok(text) => (decode_broker(text), false),
-                            Err(_) => (Err("message isn't UTF-8".to_string()), false),
-                        },
-                        Ok(false) => break,
-                        Err(error) => (Err(error.to_string()), true),
-                    };
-                // A line that carried a credential is wiped once decoded
-                // (the reader's own buffer and the parser's scratch keep
-                // copies nobody wipes: the key proxy's residuals).
-                if matches!(
-                    &message,
-                    Ok(BrokerMsg::Credential { .. })
-                        | Ok(BrokerMsg::Start {
-                            credential: Some(_),
-                            ..
-                        })
-                ) {
-                    zeroize::Zeroize::zeroize(&mut line);
-                }
+                let (message, last) = match read_line_wiping(&mut reader, &mut line).await {
+                    Ok(true) => (decode_wiping(&mut line), false),
+                    Ok(false) => break,
+                    Err(error) => (Err(error.to_string()), true),
+                };
                 if in_tx.send(message).await.is_err() || last {
                     break;
                 }
@@ -550,6 +533,63 @@ impl Conn {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+}
+
+/// The broker's lines are read into a buffer this large first, so a line
+/// holding a credential (a `start` with its environment, a `credential`)
+/// rarely has it grow at all.
+const LINE_RESERVE: usize = 64 * 1024;
+
+/// One broker line into `line` (up to and including its newline; `false`
+/// at the end), at most `MAX_LINE` bytes: `server::read_line_max`, but a
+/// buffer that must grow is copied into a larger one and the old one wiped
+/// first, so no copy of a line (a credential's) is freed unwiped.
+async fn read_line_wiping(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncBufReadExt;
+    zeroize::Zeroize::zeroize(&mut line[..]);
+    line.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(false);
+        }
+        let (take, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(end) => (end + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len() + take > line.capacity() {
+            let mut grown = Vec::with_capacity((line.len() + take).max(line.capacity() * 2));
+            grown.extend_from_slice(line);
+            zeroize::Zeroize::zeroize(line);
+            *line = grown;
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if line.len() > MAX_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "message too long",
+            ));
+        }
+        if done {
+            return Ok(true);
+        }
+    }
+}
+
+/// A broker line decoded, then wiped whatever its outcome (a credential's
+/// line that fails to decode included); the reader's own buffer and the
+/// parser's scratch keep copies nobody wipes (the key proxy's residuals).
+fn decode_wiping(line: &mut [u8]) -> Result<BrokerMsg, String> {
+    let message = match std::str::from_utf8(line) {
+        Ok(text) => decode_broker(text),
+        Err(_) => Err("message isn't UTF-8".to_string()),
+    };
+    zeroize::Zeroize::zeroize(line);
+    message
 }
 
 /// The peer runs as `uid`.
@@ -624,7 +664,16 @@ struct Worker {
     /// A `credentials` session's key proxy and its credential's refreshes
     /// (`worker_creds`); the proxy lives as long as the worker, so after
     /// the agent's process group.
-    cred: Option<(super::key_proxy::KeyProxy, super::worker_creds::Refreshes)>,
+    cred: Option<WorkerCred>,
+}
+
+/// A `credentials` session's key proxy, its credential's refreshes, and a
+/// probe of the cred agent under way.
+struct WorkerCred {
+    /// Held: dropped with the worker.
+    _proxy: super::key_proxy::KeyProxy,
+    refreshes: super::worker_creds::Refreshes,
+    probe: Option<tokio::sync::oneshot::Receiver<super::worker_creds::AgentState>>,
 }
 
 /// What the first broker's `start` carried: the agent's environment
@@ -776,6 +825,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         models: spec.models.clone(),
         sign_in: false,
         credentials: spec.credentials,
+        profile_id: spec.profile_id.clone(),
     };
     if let Err(error) = write_record(&options.state, &record) {
         let _ = pty.resize_handle.stop();
@@ -846,10 +896,7 @@ async fn key_proxy_for(
     env: Option<Vec<(OsString, OsString)>>,
     credential: Option<super::worker_protocol::WireCredential>,
     options: &WorkerOptions,
-) -> Result<(
-    Option<Vec<(OsString, OsString)>>,
-    Option<(super::key_proxy::KeyProxy, super::worker_creds::Refreshes)>,
-)> {
+) -> Result<(Option<Vec<(OsString, OsString)>>, Option<WorkerCred>)> {
     use super::worker_creds::{CredSource, Refreshes, agent_env, proxy_limits};
     match (spec.credentials, credential) {
         (false, None) => Ok((env, None)),
@@ -860,7 +907,8 @@ async fn key_proxy_for(
                 bail!("the credentials mode is for Claude Code only");
             }
             let limits = proxy_limits(&credential);
-            let source = CredSource::new(credential);
+            let times = options.creds.times;
+            let source = CredSource::keeping(credential, times.keep);
             let proxy = super::key_proxy::start(source.clone(), limits)
                 .await
                 .context("starting the key proxy")?;
@@ -868,7 +916,11 @@ async fn key_proxy_for(
             let vars = agent_env(vars, super::key_proxy::agent_env(&proxy));
             Ok((
                 Some(vars),
-                Some((proxy, Refreshes::new(source, options.cred_refresh))),
+                Some(WorkerCred {
+                    _proxy: proxy,
+                    refreshes: Refreshes::new(source, times),
+                    probe: None,
+                }),
             ))
         }
     }
@@ -876,14 +928,42 @@ async fn key_proxy_for(
 
 impl Worker {
     /// A `credentials` session asks the broker for its credential again
-    /// when a refresh is due (`worker_creds::Refreshes::due`).
+    /// when a refresh is due, or, with no broker to ask or its answer not
+    /// come, the cred agent itself (`worker_creds::Refreshes::due`); a
+    /// probe's answer is taken here.
     fn refresh_credential(&mut self) {
+        use super::worker_creds::{AgentState, Due};
+        use tokio::sync::oneshot::error::TryRecvError;
         let connected = self.conn.as_ref().is_some_and(|c| !c.tx.is_closed());
-        let Some((_, refreshes)) = self.cred.as_mut() else {
+        let agent = self.options.creds.agent.clone();
+        let Some(cred) = self.cred.as_mut() else {
             return;
         };
-        if let Some(seq) = refreshes.due(connected) {
-            self.send(&WorkerMsg::CredentialRefresh { seq });
+        if let Some(probe) = cred.probe.as_mut() {
+            let answer = match probe.try_recv() {
+                Ok(state) => Some(state),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Closed) => Some(AgentState::Unknown),
+            };
+            if let Some(state) = answer {
+                cred.probe = None;
+                if cred.refreshes.probed(state) {
+                    eprintln!(
+                        "atem worker: the cred agent is locked or not running: the credential was dropped (cred_locked)"
+                    );
+                }
+            }
+        }
+        match cred.refreshes.due(connected) {
+            Due::Ask(seq) => self.send(&WorkerMsg::CredentialRefresh { seq }),
+            Due::Probe => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(agent());
+                });
+                cred.probe = Some(rx);
+            }
+            Due::Nothing => {}
         }
     }
 
@@ -999,8 +1079,8 @@ impl Worker {
                             // Its approvals went with it: the agent asks.
                             self.release_approvals();
                             self.consume = None;
-                            if let Some((_, refreshes)) = self.cred.as_mut() {
-                                refreshes.disconnected();
+                            if let Some(cred) = self.cred.as_mut() {
+                                cred.refreshes.disconnected();
                             }
                             let heard = self.conn.take().is_some_and(|c| c.exit_sent);
                             if heard {
@@ -1059,8 +1139,8 @@ impl Worker {
                 Err(TryRecvError::Disconnected) => {
                     self.release_approvals();
                     self.consume = None;
-                    if let Some((_, refreshes)) = self.cred.as_mut() {
-                        refreshes.disconnected();
+                    if let Some(cred) = self.cred.as_mut() {
+                        cred.refreshes.disconnected();
                     }
                     return self.conn.take().is_some_and(|c| c.exit_sent);
                 }
@@ -1271,13 +1351,24 @@ impl Worker {
                 text: "the agent already started".into(),
             }),
             BrokerMsg::Credential { seq, credential } => {
-                if let Some((_, refreshes)) = self.cred.as_mut() {
-                    refreshes.credential(seq, credential);
+                if let Some(cred) = self.cred.as_mut() {
+                    cred.refreshes.credential(seq, credential);
                 }
             }
-            BrokerMsg::CredentialRefused { seq, refusal } => {
-                if let Some((_, refreshes)) = self.cred.as_mut() {
-                    refreshes.refused(seq, refusal);
+            BrokerMsg::CredentialRefused { seq, refusal, drop } => {
+                if let Some(cred) = self.cred.as_mut()
+                    && cred.refreshes.refused(seq, refusal, drop)
+                {
+                    // The code only: what the proxy answers now.
+                    eprintln!(
+                        "atem worker: the credential was dropped ({}{})",
+                        refusal.as_str(),
+                        match (seq, drop) {
+                            (None, _) => ": the keys were locked",
+                            (Some(_), true) => ": the session may no longer hold one",
+                            _ => "",
+                        }
+                    );
                 }
             }
             BrokerMsg::Write {
@@ -2079,7 +2170,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
         linger: crate::session::EXITED_KEEP,
         claude_approvals: approvals(Agent::Claude),
         approval_script: approvals(Agent::Codex).then(crate::chat::codex::script_path),
-        cred_refresh: super::worker_creds::REFRESH_EVERY,
+        creds: super::worker_creds::WorkerCreds::host(),
     };
     let served = serve(spec, listener, options).await;
     if std::fs::symlink_metadata(&socket).is_ok_and(|m| {
@@ -2112,6 +2203,60 @@ fn holds(approval: bool, question: bool, ready_question: bool) -> (Option<Held>,
     }
 }
 
+/// A broker line that may carry a credential leaves no copy in the
+/// worker's line buffer: wiped after decoding whatever the outcome, and
+/// copied (the old buffer wiped) when it grows.
+#[cfg(test)]
+mod cred_line_tests {
+    use super::*;
+    use crate::runtime::worker_protocol::{CredentialKind, WireCredential, encode_broker};
+
+    const SECRET: &str = "sk-ant-dummy-line-0001";
+
+    fn credential_line(value: &str) -> String {
+        encode_broker(&BrokerMsg::Credential {
+            seq: 1,
+            credential: WireCredential {
+                kind: CredentialKind::ApiKey,
+                upstream: "https://api.anthropic.com".into(),
+                value: value.to_string().into(),
+            },
+        })
+    }
+
+    /// Decoded or not (a value out of its form, a broken line), the bytes
+    /// are zero afterwards.
+    #[test]
+    fn a_credential_line_is_wiped_whatever_its_decoding() {
+        let good = credential_line(SECRET);
+        let bad = credential_line(&format!("{SECRET} with a space"));
+        let broken = good.replace("\"seq\":1", "\"seq\":\"x\"");
+        for (line, decodes) in [(good, true), (bad, false), (broken, false)] {
+            let mut bytes = line.into_bytes();
+            let decoded = decode_wiping(&mut bytes);
+            assert_eq!(decoded.is_ok(), decodes);
+            assert!(bytes.iter().all(|b| *b == 0), "a byte left");
+        }
+    }
+
+    /// A line longer than the buffer moves to a larger one, the old one
+    /// wiped; read lines come out whole, the previous line's bytes wiped
+    /// before the next is read.
+    #[tokio::test]
+    async fn reading_a_longer_line_moves_it() {
+        let long = credential_line(&"k".repeat(4000));
+        let input = format!("{}{long}", credential_line(SECRET));
+        let mut reader = tokio::io::BufReader::with_capacity(64, input.as_bytes());
+        let mut line = Vec::with_capacity(16);
+        assert!(read_line_wiping(&mut reader, &mut line).await.unwrap());
+        assert_eq!(line, credential_line(SECRET).as_bytes());
+        assert!(line.capacity() >= line.len());
+        assert!(read_line_wiping(&mut reader, &mut line).await.unwrap());
+        assert_eq!(line, long.as_bytes());
+        assert!(!read_line_wiping(&mut reader, &mut line).await.unwrap());
+    }
+}
+
 #[cfg(test)]
 mod approval_settings_tests {
     use super::*;
@@ -2133,6 +2278,7 @@ mod approval_settings_tests {
             model: None,
             models: Vec::new(),
             credentials: false,
+            profile_id: None,
         }
     }
 

@@ -133,6 +133,7 @@ fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
         no_repo_config: launch.workspace.no_repo_config,
         cred_rows: Default::default(),
         credentials: false,
+        profile_id: None,
     }
 }
 
