@@ -179,26 +179,51 @@ recovery took effect; it waits its own 24 hours:
 - **Paired, waiting for the recovery.** Its own `add_host` isn't in its
   committed list yet: it serves no r9 client (a `hello`'s carriage still
   applies, then the `hello` is `busy`, "this host waits for the account's
-  recovery"), proves no route (the route is off with that reason) and
-  starts no custody rotation. `atem pair` ends with "This account is
-  recovering; this host is usable in about N hours (or once another manager
-  approves the recovery)." and waits for no rotation; `atem status`'s
-  `Device list:` says "paired, waiting for the recovery (usable in about N
-  h)", and `Authorization:`, `Relay:` and `Custody:` say the same plainly.
-  N comes from the host clock.
+  recovery", with the recovery's `entry_hash` and `effective_at`), proves no
+  route (the route is off with that reason), sends no push hints and starts
+  no custody rotation. Its runtime stays up meanwhile, so the time waited is
+  persisted and the host becomes usable when the wait ends, with no command
+  run. `atem pair` ends with "This account is recovering; this host is
+  usable after about N more hours of running (time while it's off doesn't
+  count), or once another manager approves the recovery." and waits for no
+  rotation; `atem status`'s `Device list:` says "paired, waiting for the
+  recovery (usable after about N h more of this host running)", and
+  `Authorization:`, `Relay:` and `Custody:` say the same plainly. N comes
+  from the host clock; the wait counts time this host runs (within a boot
+  from the pin; across a reboot only what was persisted, as every pending
+  recovery's wait, §R9.5).
 - **Taking effect.** When the wait passes, or a manager's approval reaches
   the host, the host commits the held entries as any carriage and is then a
   host like any other: it proves its route and custody's first rotation
-  (`pairing`) runs. A manager's decision of the recovery carried behind the
-  held entries applies at once on such a host (Atem's reading: in chain
-  order it would wait behind them until the wait ends, so no approval could
-  end this host's wait early): an approval as the wait's end would, a veto
-  cancels the recovery here, so its subject's entries, this host's
-  `add_host` among them, never apply. The host is then unusable and says to
-  pair it again once the account is secure (`atem unpair`, then `atem
-  pair`).
+  (`pairing`) runs. Held entries that don't apply then (one invalid there)
+  end the attempts of that run: the host is unusable and says to pair it
+  again.
+- **A decision behind the held entries: Atem's reading, for Astation's
+  agreement.** On such a newly paired, waiting host only, a manager's
+  `recovery_approve` or `recovery_veto` of the recovery, carried behind the
+  held entries, applies at once: the first one, by a native manager in
+  effect at the host's committed head (not the recovery's subject, nor a
+  manager the held entries add), valid where it stands once the recovery is
+  in effect. This departs from R9.5's "decisions apply in chain order": in
+  chain order it would wait behind the held entries until the wait ends, so
+  no approval could end the new host's wait early. The owner's decision has
+  the wait end at the host's own 24 hours or another manager's approval, so
+  the approval half is the owner's. A veto cancels the recovery here, so its
+  subject's entries, this host's `add_host` among them, never apply: the
+  host is unusable (it fails closed) and says to pair it again once the
+  account is secure (`atem unpair`, then `atem pair`). A recovery the
+  replacement of its Recovery Kit cancels is said so, the same way. An
+  existing host that first saw the recovery late still follows chain order;
+  aligning it is a separate question for Astation, and nothing here changes
+  it.
 - **No wire change.** `deviceVerified`, the safety code and the ceremony are
-  unchanged; nothing changes for Astation.
+  unchanged; nothing changes for Astation. (The `busy` refusal's
+  `entry_hash` and `effective_at` are fields `recovery_pending` already
+  carries, which the shared core reads on any error.)
+- **Downgrade.** An older build reads `membership.json` without its `held`
+  (an unknown field) and drops it at its next write: the host is then one
+  its own list doesn't hold, which fails closed, and is paired again
+  (`atem unpair`, then `atem pair`).
 
 Without the kit, a lost-everything account re-pairs each Atem host (`atem
 unpair`, `atem pair`), a new genesis and trust generation; account data and
