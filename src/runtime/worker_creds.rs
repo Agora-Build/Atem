@@ -240,9 +240,11 @@ impl CredSource {
     /// [`CredSource::new`] keeping a credential `keep` past its last
     /// resolution while refreshes can't resolve it (tests).
     pub fn keeping(first: WireCredential, keep: Duration) -> Arc<Self> {
+        let key = Arc::new(upstream_key(first));
+        lock_key(&key);
         Arc::new(Self {
             held: Mutex::new(Held {
-                key: Some(Arc::new(upstream_key(first))),
+                key: Some(key),
                 refusal: ProxyRefusal::Unavailable,
                 resolved_at: now_ns(),
             }),
@@ -264,7 +266,9 @@ impl CredSource {
         if held.key.as_ref().is_some_and(|k| same(k, &credential)) {
             return;
         }
-        held.key = Some(Arc::new(upstream_key(credential)));
+        let key = Arc::new(upstream_key(credential));
+        lock_key(&key);
+        held.key = Some(key);
     }
 
     /// A refresh refused: `cred_unavailable` keeps the credential within
@@ -374,6 +378,9 @@ pub struct Refreshes {
     last_asked: u64,
     /// A probe of the cred agent under way, since (boot-time ns).
     probing: Option<u64>,
+    /// A `cred_unavailable` answer came: the cred agent is asked next (a
+    /// locked one may lie behind a Station or setup failure).
+    probe_wanted: bool,
 }
 
 impl Refreshes {
@@ -386,6 +393,7 @@ impl Refreshes {
             ignore_through: 0,
             last_asked: now_ns(),
             probing: None,
+            probe_wanted: false,
         }
     }
 
@@ -406,6 +414,10 @@ impl Refreshes {
         }
         if self.asked.is_some() {
             return Due::Nothing;
+        }
+        if std::mem::take(&mut self.probe_wanted) {
+            self.probing = Some(now_ns());
+            return Due::Probe;
         }
         let elapsed = since(self.last_asked);
         let (now, wanted) = self.source.asked();
@@ -481,6 +493,10 @@ impl Refreshes {
                     self.source.drop_now(refusal);
                 } else {
                     self.source.refused(refusal);
+                    // Kept within its window only while the cred agent is
+                    // unlocked: ask it (the runtime may have failed before
+                    // it asked).
+                    self.probe_wanted = refusal == Refusal::CredUnavailable && self.source.holds();
                 }
                 !self.source.holds()
             }
@@ -556,22 +572,43 @@ pub fn proxy_limits(first: &WireCredential) -> super::key_proxy::ProxyLimits {
 
 /// No core dumps and no ptrace by the same user (Linux): the worker of a
 /// `credentials` session holds the credential, as the cred agent does its
-/// keys; and, as the cred agent, no swapping when `RLIMIT_MEMLOCK` allows
-/// it (every page locked as it is touched). The agent's own process is
-/// dumpable again after its `exec`, and no lock carries into it. Elsewhere
-/// a no-op.
+/// keys. The agent's own process is dumpable again after its `exec`.
+/// Memory is locked only where the key is held ([`lock_key`]), never the
+/// whole process: the worker runs many threads, and `mlockall` with
+/// `MCL_FUTURE` would count every later mapping (thread stacks, malloc
+/// arenas) against a finite `RLIMIT_MEMLOCK` until one failed mid-session
+/// (#295 review). Elsewhere a no-op.
 pub fn harden() {
     #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
+        eprintln!(
+            "atem worker: PR_SET_DUMPABLE failed ({})",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Keeps `key`'s value out of swap, best effort: `mlock` on its own buffer
+/// (the pages it lies on). A failure (`RLIMIT_MEMLOCK`) is logged once and
+/// changes nothing else. The pages stay locked once the key is dropped (a
+/// `munlock` could unlock a page a newer key shares, as locks don't nest);
+/// a key changes rarely, so few pages are ever locked.
+pub fn lock_key(key: &UpstreamKey) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let value = match &key.header {
+        KeyHeader::XApiKey(v) | KeyHeader::Bearer(v) => v.as_bytes(),
+    };
+    if value.is_empty() {
+        return;
+    }
+    // SAFETY: the range is the value's own initialized buffer.
+    if unsafe { libc::mlock(value.as_ptr().cast(), value.len()) } != 0
+        && !LOGGED.swap(true, Ordering::SeqCst)
     {
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
-            eprintln!(
-                "atem worker: PR_SET_DUMPABLE failed ({})",
-                std::io::Error::last_os_error()
-            );
-        }
-        if let Some(why) = crate::memory::agent_socket::lock_process_memory() {
-            eprintln!("atem worker: not locking memory ({why}); the credential could reach swap");
-        }
+        eprintln!(
+            "atem worker: the credential's memory couldn't be locked ({}); it could reach swap",
+            std::io::Error::last_os_error()
+        );
     }
 }
 

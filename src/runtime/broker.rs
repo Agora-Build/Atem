@@ -1484,6 +1484,11 @@ impl Launcher {
             #[cfg(test)]
             Launcher::InProcess(in_process) => {
                 adopt::before_spawn(Some(&guard), check.as_ref())?;
+                // As `adopt::spawn_guarded`: a credentials launch without
+                // its credential waits to be prepared again.
+                if request.credentials && start.credential.is_none() {
+                    return Err(adopt::NotSpawned::Wait.into());
+                }
                 in_process.spawn_with(request.clone(), start).await?
             }
         };

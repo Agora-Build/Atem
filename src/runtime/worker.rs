@@ -491,7 +491,9 @@ impl Conn {
         });
         tokio::spawn(async move {
             let mut reader = BufReader::new(read);
-            let mut line = Vec::with_capacity(LINE_RESERVE);
+            // Wiped when the reader ends, however it ends (the end of the
+            // stream, a line over `MAX_LINE`, an I/O error).
+            let mut line = zeroize::Zeroizing::new(Vec::with_capacity(LINE_RESERVE));
             loop {
                 let (message, last) = match read_line_wiping(&mut reader, &mut line).await {
                     Ok(true) => (decode_wiping(&mut line), false),
@@ -543,8 +545,22 @@ const LINE_RESERVE: usize = 64 * 1024;
 /// One broker line into `line` (up to and including its newline; `false`
 /// at the end), at most `MAX_LINE` bytes: `server::read_line_max`, but a
 /// buffer that must grow is copied into a larger one and the old one wiped
-/// first, so no copy of a line (a credential's) is freed unwiped.
+/// first, so no copy of a line (a credential's) is freed unwiped; a line
+/// cut short (the end of the stream, `MAX_LINE`, an I/O error) is wiped
+/// before the result goes back.
 async fn read_line_wiping(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let read = read_line_growing(reader, line).await;
+    if !matches!(read, Ok(true)) {
+        zeroize::Zeroize::zeroize(&mut line[..]);
+        line.clear();
+    }
+    read
+}
+
+async fn read_line_growing(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
 ) -> std::io::Result<bool> {
@@ -2237,6 +2253,32 @@ mod cred_line_tests {
             assert_eq!(decoded.is_ok(), decodes);
             assert!(bytes.iter().all(|b| *b == 0), "a byte left");
         }
+    }
+
+    /// A line cut short (the end of the stream, one over `MAX_LINE`) is
+    /// wiped before the read returns.
+    #[tokio::test]
+    async fn a_cut_line_is_wiped() {
+        let cut = credential_line(SECRET);
+        let cut = &cut[..cut.len() - 5];
+        let mut reader = tokio::io::BufReader::new(cut.as_bytes());
+        let mut line = Vec::new();
+        assert!(!read_line_wiping(&mut reader, &mut line).await.unwrap());
+        assert!(line.is_empty());
+        assert!(line.capacity() > 0);
+        // SAFETY: within the capacity the read wrote; checks it was wiped.
+        let held = unsafe { std::slice::from_raw_parts(line.as_ptr(), cut.len()) };
+        assert!(held.iter().all(|b| *b == 0), "the cut line's bytes left");
+        let long = format!("{}{}", credential_line(SECRET), "x".repeat(MAX_LINE));
+        let mut reader = tokio::io::BufReader::new(long.as_bytes());
+        let mut line = Vec::with_capacity(MAX_LINE + 64 * 1024);
+        assert!(read_line_wiping(&mut reader, &mut line).await.unwrap());
+        let over = "y".repeat(MAX_LINE + 10);
+        let mut reader = tokio::io::BufReader::new(over.as_bytes());
+        assert!(read_line_wiping(&mut reader, &mut line).await.is_err());
+        assert!(line.is_empty());
+        let held = unsafe { std::slice::from_raw_parts(line.as_ptr(), MAX_LINE) };
+        assert!(held.iter().all(|b| *b == 0), "the long line's bytes left");
     }
 
     /// A line longer than the buffer moves to a larger one, the old one

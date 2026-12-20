@@ -7,7 +7,7 @@
 
 use super::adopt::{Adoption, SpawnRequest, WorkerHandle};
 use super::broker::{BrokerSession, Launcher, SessionState};
-use super::host_bridge::{Clock, HostBridge, Prepared, Ready, SignInWait};
+use super::host_bridge::{Clock, HostBridge, Prepared, Ready, RemoteLaunch, SignInWait};
 use super::ops::{BUSY, ClientUi, OpCall, OpEnv};
 use super::protocol::{
     ClientMsg, DecodeError, MAX_OUTPUT, PROTOCOL, RuntimeMsg, SessionSummary, b64, encode_runtime,
@@ -80,6 +80,9 @@ struct LaunchDone {
     /// dropped: once its session is one of the holds' sessions, or it
     /// failed).
     in_flight: Option<InFlight>,
+    /// A remote launch as it was handed out: queued again when its spawn
+    /// boundary says to wait (`NotSpawned::Wait`).
+    again: Option<RemoteLaunch>,
 }
 
 /// A launch's spawn begun (`on`) or returned: while it runs, its entry in
@@ -87,6 +90,50 @@ struct LaunchDone {
 fn spawning(in_flight: &mut Option<InFlight>, on: bool) {
     if let Some(in_flight) = in_flight {
         in_flight.spawning = on;
+    }
+}
+
+/// A remote launch prepared for its spawn (`RemoteLaunch::prepare`, off the
+/// async threads; a workspace being removed fails it first). A
+/// `credentials` launch whose guard refused at its preparation reads no
+/// key; when the guard passes again by now (it re-reads `runtime.toml`), it
+/// is prepared again, twice at most, so it reaches its spawn with its key.
+pub(crate) async fn prepare_remote(
+    launch: RemoteLaunch,
+    workspace: super::adopt::SpawnWorkspace,
+    held_check: Option<(lifecycle::Holds, LiveSession)>,
+) -> Result<anyhow::Result<Ready>, tokio::task::JoinError> {
+    let mut tries = 0;
+    loop {
+        let (prepared, at, held) = (launch.clone(), workspace.clone(), held_check.clone());
+        let ready = tokio::task::spawn_blocking(move || {
+            // Its workspace being removed: nothing starts, the launch fails
+            // with why.
+            if let Some((holds, launching)) = &held
+                && holds.holding(launching)
+            {
+                return Err(anyhow::Error::new(super::adopt::NotSpawned::Fail(
+                    lifecycle::BEING_DELETED,
+                )));
+            }
+            // Its directory gone or replaced meanwhile (checked first by
+            // `prepare`): nothing starts, the launch fails.
+            prepared.prepare(at, super::agent_auth::STATUS_TIMEOUT)
+        })
+        .await;
+        let unread = matches!(
+            &ready,
+            Ok(Ok(Ready {
+                decision: super::agent_auth::Decision::Spawn(_),
+                credential: None,
+                request,
+                ..
+            })) if request.credentials
+        );
+        if !unread || tries >= 2 || !(launch.guard)() {
+            return ready;
+        }
+        tries += 1;
     }
 }
 
@@ -972,6 +1019,7 @@ impl Server {
             result,
             in_flight,
             auth,
+            again,
         } = done;
         // Out of flight when this ends: its session, if any, is one of the
         // holds' sessions by then.
@@ -981,6 +1029,16 @@ impl Server {
         {
             // Waiting for a sign-in: nothing started, nothing settled.
             if auth.is_some_and(|auth| bridge.launch_prepared(id, auth)) {
+                return;
+            }
+            // Its spawn boundary says to wait (a delegated launch's check,
+            // or a `credentials` launch whose key its refused guard kept
+            // unread): queued again, prepared again, never `outcome_unknown`.
+            if let (Err(error), Some(again)) = (&result, again)
+                && error.downcast_ref::<super::adopt::NotSpawned>()
+                    == Some(&super::adopt::NotSpawned::Wait)
+            {
+                bridge.launch_again(again);
                 return;
             }
             bridge.launch_finished(id, result.as_ref().map(|_| ()), no_start);
@@ -1395,6 +1453,7 @@ impl Server {
                             result,
                             in_flight,
                             auth: None,
+                            again: None,
                         }
                     };
                     // A task that panicked is still told (the launch
@@ -1411,6 +1470,7 @@ impl Server {
                             result: Err(anyhow::anyhow!("the launch failed unexpectedly")),
                             in_flight: None,
                             auth: None,
+                            again: None,
                         });
                     let _ = tx.send(done);
                     wake.notify_one();
@@ -2329,22 +2389,9 @@ impl Server {
                 let body = async move {
                     use super::agent_auth::Decision;
                     // Off the async threads: an `oauth` launch's checks run
-                    // its provider's CLI (designs/agent-auth.md §2).
-                    let ready = tokio::task::spawn_blocking(move || {
-                        // Its workspace being removed: nothing starts, the
-                        // launch fails with why.
-                        if let Some((holds, launching)) = &held_check
-                            && holds.holding(launching)
-                        {
-                            return Err(anyhow::Error::new(super::adopt::NotSpawned::Fail(
-                                lifecycle::BEING_DELETED,
-                            )));
-                        }
-                        // Its directory gone or replaced meanwhile (checked
-                        // first by `prepare`): nothing starts, the launch fails.
-                        prepared.prepare(workspace, super::agent_auth::STATUS_TIMEOUT)
-                    })
-                    .await;
+                    // its provider's CLI (designs/agent-auth.md §2); a
+                    // `credentials` launch resolves its key.
+                    let ready = prepare_remote(prepared, workspace, held_check).await;
                     let (request, result, no_start, auth) = match ready {
                         Ok(Ok(Ready {
                             request: checked,
@@ -2401,12 +2448,13 @@ impl Server {
                     };
                     LaunchDone {
                         client: 0,
-                        remote: Some(launch.request_id),
+                        remote: Some(launch.request_id.clone()),
                         no_start,
                         request,
                         result,
                         in_flight,
                         auth,
+                        again: Some(launch),
                     }
                 };
                 // A task that panicked is still told (its outcome unknown;
@@ -2423,6 +2471,7 @@ impl Server {
                         result: Err(anyhow::anyhow!("the launch failed unexpectedly")),
                         in_flight: None,
                         auth: None,
+                        again: None,
                     });
                 let _ = tx.send(done);
                 wake.notify_one();

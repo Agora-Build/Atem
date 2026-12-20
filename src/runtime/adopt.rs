@@ -768,10 +768,14 @@ pub async fn spawn_guarded(
     // The spawn boundary: nothing is written or spawned before it.
     before_spawn(guard.as_ref(), check.as_ref())?;
     // A `credentials` launch's worker gets its credential in `start`, and
-    // only such a launch's does (one its guard refused before its resolve
-    // carries none, and stops above).
-    if request.credentials != start.credential.is_some() {
-        bail!("a credentials launch carries its credential, and only it");
+    // only such a launch's does. One whose guard refused at its preparation
+    // carries none and, its guard passing by now, waits to be prepared
+    // again (never an unknown outcome: nothing was spawned).
+    if request.credentials && start.credential.is_none() {
+        return Err(NotSpawned::Wait.into());
+    }
+    if !request.credentials && start.credential.is_some() {
+        bail!("a credential for a launch that isn't in the credentials mode");
     }
     let spec = WorkerSpec::of(
         request,

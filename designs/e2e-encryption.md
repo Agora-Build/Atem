@@ -4624,11 +4624,14 @@ for Astation's confirmation):
   must grow. The proxy's address and token are the worker's: the runtime
   never learns the token, and neither goes into `spec.json`, the worker
   record or argv. The worker sets `PR_SET_DUMPABLE=0` (Linux) as soon as
-  it reads a `credentials` spec, and locks its memory as the cred agent
-  does (`mlockall`, only when `RLIMIT_MEMLOCK` is unlimited or at least
-  512 MiB); the agent, a fresh `exec`, is dumpable as usual and inherits no
-  lock. Residuals: the reader's and the JSON parser's buffers, hyper's,
-  reqwest's and the TLS stack's.
+  it reads a `credentials` spec, and locks the pages of the key's own
+  buffer (`mlock`, best effort: a failure logged once, never fatal), never
+  the whole process: the worker runs many threads, and `mlockall` with
+  `MCL_FUTURE` would count every later thread stack and malloc arena
+  against a finite `RLIMIT_MEMLOCK` until one failed mid-session (#295
+  re-review). The agent, a fresh `exec`, is dumpable as usual. Residuals:
+  the reader's and the JSON parser's buffers, hyper's, reqwest's and the
+  TLS stack's copies, none locked.
 - **One Station client.** The runtime keeps one `HttpStation` (its runtime
   and pooled TLS connection) across the refreshes of every session, made
   again when the Station's origin, this device or the pairing's session
@@ -4637,11 +4640,13 @@ for Astation's confirmation):
   answered by its `seq`) every 60 s, at once after an upstream 401 (the
   proxy invalidates at most once in 10 s), and every 10 s while it holds no
   credential and requests come (so an unlock serves again within about 10
-  s). With no runtime to ask, or an ask unanswered for 30 s, it asks the
-  cred agent itself instead (its `status`, never starting one): locked or
-  not running drops the credential at once (`cred_locked`, voiding earlier
-  asks; a probe older than a resolve that came meanwhile drops nothing),
-  unlocked or no answer counts as `cred_unavailable`. The 10 minutes and
+  s). With no runtime to ask, an ask unanswered for 30 s, or an answer of
+  `cred_unavailable` (the runtime checks the cred agent first, but a
+  failure before it asked is possible), it asks the cred agent itself
+  (its `status`, never starting one): locked or not running drops the
+  credential at once (`cred_locked`, voiding earlier asks; a probe older
+  than a resolve that came meanwhile drops nothing), unlocked or no answer
+  counts as `cred_unavailable`. The 10 minutes and
   the 30 s run on the boot-time counter, which counts a suspend, as the
   delegated clock does.
 - **Still allowed?** Each refresh first checks that the session may still
@@ -4656,10 +4661,14 @@ for Astation's confirmation):
   reading of this section).
 - **The launch's guard first.** A launch whose spawn guard already refuses
   it (its sender's authority, hosting, its approval; a delegated launch's
-  fences and expiry) reads no key: the resolve is skipped and the spawn
-  refuses it as before. A delegated launch's own spawn check (revocations
-  among its conditions), which marks the launch let go, runs once, at the
-  spawn. The runtime resolves each off its async threads with
+  fences and expiry) reads no key: the resolve is skipped. When the guard
+  passes again by then (it re-reads `runtime.toml`), the launch is
+  prepared again, twice at most; a launch that still reaches its spawn
+  without its key waits (`NotSpawned::Wait`: queued again and prepared
+  again, never `outcome_unknown`, a delegated launch's least of all); one
+  whose guard still refuses is refused at its spawn as before. A delegated
+  launch's own spawn check (revocations among its conditions), which marks
+  the launch let go, runs once, at the spawn. The runtime resolves each off its async threads with
   the rows kept since the session's launch (`KeptRows`: the signed rows and
   their `c1.` texts, never a value); a row whose manifest entry (version,
   `ct_hash`) is unchanged is checked again by the core's `check_row` and

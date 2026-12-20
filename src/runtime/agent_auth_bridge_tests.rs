@@ -891,6 +891,88 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         rig.bridge.list_pinned_in_test = false;
         assert!(!rig.bridge.credentials_allowed(Some("keyed")));
 
+        // The guard refusing at the preparation but passing by the spawn
+        // (it re-reads `runtime.toml`): prepared again, the key read then.
+        *creds.answer.lock().unwrap() = Ok(WireCredential {
+            kind: CredentialKind::ApiKey,
+            upstream: "https://api.anthropic.com".into(),
+            value: "sk-ant-dummy-aa-0001".to_string().into(),
+        });
+        let id = aa_launch(&mut rig, &phone, "keyed", None, None);
+        let mut launch = aa_take(&mut rig, &id);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = asked.clone();
+        launch.guard =
+            Arc::new(move || calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0);
+        let workspace = crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace);
+        let ready = crate::runtime::server::prepare_remote(launch.clone(), workspace.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.decision, Decision::Spawn(AuthCheck::Key));
+        assert!(ready.credential.is_some(), "prepared again with its key");
+        // Refused throughout: no key read, and its spawn waits (a v1
+        // launch: its guard's own refusal there, as before; one whose
+        // guard passes then, `NotSpawned::Wait`), queued again by
+        // `launch_again`, never an unknown outcome.
+        launch.guard = Arc::new(|| false);
+        let reads = creds.asked.lock().unwrap().len();
+        let ready = crate::runtime::server::prepare_remote(launch.clone(), workspace.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ready.credential.is_none());
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
+        let paths = crate::runtime::adopt::WorkerPaths {
+            exe: rig.root.join("no-atem-here"),
+            state: rig.root.join("runtime"),
+            socket_dir: rig.root.join("ws"),
+        };
+        let passes: crate::runtime::adopt::SpawnGuard = Arc::new(|| true);
+        let waits = crate::runtime::adopt::spawn_guarded(
+            &paths,
+            &ready.request,
+            crate::runtime::adopt::Start {
+                env: Some(ready.env.clone()),
+                credential: None,
+            },
+            Some(passes),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            waits.downcast_ref::<crate::runtime::adopt::NotSpawned>(),
+            Some(&crate::runtime::adopt::NotSpawned::Wait)
+        );
+        // A delegated launch's check says go at the spawn (its guard, not
+        // its check, refused at the preparation): it waits as well.
+        let go: crate::runtime::adopt::PreSpawnCheck =
+            Arc::new(|| crate::runtime::adopt::PreSpawn::Go);
+        let waits = crate::runtime::adopt::spawn_guarded(
+            &paths,
+            &ready.request,
+            crate::runtime::adopt::Start {
+                env: Some(ready.env.clone()),
+                credential: None,
+            },
+            Some(Arc::new(|| false)),
+            Some(go),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            waits.downcast_ref::<crate::runtime::adopt::NotSpawned>(),
+            Some(&crate::runtime::adopt::NotSpawned::Wait)
+        );
+        assert!(
+            !crate::runtime::worker::spec_path(&paths.state, &launch.session_id).exists(),
+            "nothing written"
+        );
+        rig.bridge.launch_again(launch.clone());
+        assert_eq!(aa_take(&mut rig, &id).request_id, id, "queued again");
+        assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
+
         // `--settings` in the args: no `credentials` launch.
         let id = aa_id();
         let req = aa_launch_req(&rig, &id, "set", Some(AuthMode::Credentials), None);

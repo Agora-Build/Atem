@@ -52,6 +52,9 @@ struct Rig {
     features: Option<&'static str>,
     /// More of the runtime's environment (debug hooks); set before `start`.
     extra_env: Vec<(String, String)>,
+    /// The runtime's (and so its workers') soft `RLIMIT_MEMLOCK`, in
+    /// bytes; set before `start`.
+    memlock: Option<u64>,
 }
 
 impl Rig {
@@ -155,6 +158,7 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
             clock: None,
             features: None,
             extra_env: Vec::new(),
+            memlock: None,
         }
     }
 
@@ -192,6 +196,26 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
             command.env("ATEM_TEST_HOST_FEATURES", features);
         }
         command.envs(self.extra_env.iter().map(|(k, v)| (k, v)));
+        if let Some(bytes) = self.memlock {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: getrlimit and setrlimit only, between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    let mut limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    limit.rlim_cur = bytes.min(limit.rlim_max);
+                    if libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         // Claude Code's managed settings under the sandbox, never the
         // host's own (designs/agent-auth.md §2; debug builds).
         command.env("ATEM_TEST_MANAGED_SETTINGS", self.managed());
@@ -6140,11 +6164,17 @@ struct CredRig {
 }
 
 fn credentials_rig(locked: bool, upstream: Option<&str>) -> CredRig {
-    credentials_rig_with(locked, upstream, &[])
+    credentials_rig_with(locked, upstream, &[], None)
 }
 
-/// [`credentials_rig`] with more of the runtime's environment (debug hooks).
-fn credentials_rig_with(locked: bool, upstream: Option<&str>, env: &[(&str, &str)]) -> CredRig {
+/// [`credentials_rig`] with more of the runtime's environment (debug
+/// hooks) and its soft `RLIMIT_MEMLOCK` (`memlock`, bytes).
+fn credentials_rig_with(
+    locked: bool,
+    upstream: Option<&str>,
+    env: &[(&str, &str)],
+    memlock: Option<u64>,
+) -> CredRig {
     use base64::Engine;
     use support::cred_station::{scenario, start_agent, station_over_http, unlock_agent_as};
     let mut rig = Rig::prepared("claude", |_| {});
@@ -6212,6 +6242,7 @@ auth = ["credentials"]
     }
     rig.extra_env
         .extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    rig.memlock = memlock;
     rig.start();
     CredRig {
         rig,
@@ -6527,7 +6558,8 @@ fn worker_log(rig: &Rig, sid: &str) -> String {
 /// answers 503 `cred_locked` within one refresh, nothing forwarded.
 #[test]
 fn a_lock_with_no_runtime_stops_the_proxy_within_a_refresh() {
-    let mut cred = credentials_rig_with(false, None, &[("ATEM_TEST_CRED_REFRESH_MS", "1000")]);
+    let mut cred =
+        credentials_rig_with(false, None, &[("ATEM_TEST_CRED_REFRESH_MS", "1000")], None);
     let mut r = Router::new(&cred.rig.astation);
     let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
     let home = cred.rig.sandbox.home.clone();
@@ -6623,4 +6655,85 @@ fn a_credentials_launch_with_the_keys_locked_is_refused() {
     );
     assert!(cred.station.asked().is_empty(), "the Station was asked");
     assert!(!cred.rig.fake.join("argv").exists(), "the agent started");
+}
+
+/// A worker under a finite `RLIMIT_MEMLOCK` above the cred agent's 512 MiB
+/// (600 MiB) still starts threads and serves (#295 re-review): it locks
+/// only its key's pages, never the whole process (`mlockall` with
+/// `MCL_FUTURE` counted every later thread stack and malloc arena against
+/// the limit until one failed). Its `VmLck` stays tiny, and a burst of the
+/// agent's requests is served (debug builds: through to a fake upstream).
+#[test]
+fn a_worker_under_a_finite_memlock_limit_serves() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use support::cred_station::fake_http::{Answer, FakeHttp};
+    let status = Arc::new(AtomicU16::new(200));
+    let answering = status.clone();
+    let upstream = FakeHttp::start(move |_| {
+        Some(Answer::json(
+            answering.load(Ordering::SeqCst),
+            r#"{"from":"upstream"}"#,
+        ))
+    });
+    let debug = cfg!(debug_assertions);
+    const LIMIT: u64 = 600 << 20;
+    let cred = credentials_rig_with(
+        false,
+        debug.then_some(upstream.base.as_str()),
+        &[],
+        Some(LIMIT),
+    );
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let home = cred.rig.sandbox.home.clone();
+    let rid = launch_keyed(&mut dev, &mut r, &home);
+    let sid = dev.launched(&mut r, &rid)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let worker = worker_record(&cred.rig, &sid)["worker_pid"]
+        .as_u64()
+        .unwrap();
+    let limits = std::fs::read_to_string(format!("/proc/{worker}/limits")).unwrap();
+    let applied = limits
+        .lines()
+        .find(|l| l.starts_with("Max locked memory"))
+        .unwrap()
+        .to_string();
+    // The soft limit as set (the hard one, if that is lower).
+    let mut ours = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut ours) },
+        0
+    );
+    let expected = LIMIT.min(ours.rlim_max);
+    assert!(
+        applied.split_whitespace().nth(3) == Some(&*expected.to_string()),
+        "{applied}"
+    );
+    let mut runs = AgentRuns {
+        fake: cred.rig.fake.clone(),
+        next: 0,
+    };
+    for _ in 0..10 {
+        assert_eq!(runs.request("wrong").0, 401);
+        if debug {
+            assert_eq!(runs.request("right").0, 200);
+        }
+    }
+    let status = std::fs::read_to_string(format!("/proc/{worker}/status")).unwrap();
+    let locked_kb: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmLck:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap();
+    assert!(locked_kb < 1024, "the worker locked {locked_kb} kB");
+    let log = worker_log(&cred.rig, &sid);
+    assert!(!log.contains("not locking memory"), "{log}");
+    assert!(!log.contains("couldn't be locked"), "{log}");
+    drop(dev);
 }

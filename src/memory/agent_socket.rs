@@ -1178,40 +1178,22 @@ fn harden_process() {
                 std::io::Error::last_os_error()
             );
         }
-        if let Some(line) = lock_memory_now().log_line() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let known = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } == 0;
+        let locked = lock_memory(known.then_some(limit), |flags| {
+            // SAFETY: mlockall takes flags only.
+            if unsafe { libc::mlockall(flags) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+        if let Some(line) = locked.log_line() {
             eprintln!("{line}");
         }
-    }
-}
-
-/// `lock_memory` on this process, its `RLIMIT_MEMLOCK` as it is now.
-#[cfg(target_os = "linux")]
-fn lock_memory_now() -> MemoryLock {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let known = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } == 0;
-    lock_memory(known.then_some(limit), |flags| {
-        // SAFETY: mlockall takes flags only.
-        if unsafe { libc::mlockall(flags) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    })
-}
-
-/// Locks every page of this process, as the cred agent locks its own
-/// (`lock_memory`: only when `RLIMIT_MEMLOCK` is unlimited or at least 512
-/// MiB), for another process holding a secret (a `credentials` session's
-/// worker); `None` once locked, else why not. Linux only.
-#[cfg(target_os = "linux")]
-pub(crate) fn lock_process_memory() -> Option<String> {
-    match lock_memory_now() {
-        MemoryLock::OnFault | MemoryLock::AllAtOnce => None,
-        MemoryLock::TooLow => Some("RLIMIT_MEMLOCK is too low".into()),
-        MemoryLock::Failed(error) => Some(format!("mlockall failed ({error})")),
     }
 }
 

@@ -741,6 +741,18 @@ impl HostBridge {
         self.work.creds.clone()
     }
 
+    /// A launch handed out whose spawn boundary said to wait (a delegated
+    /// launch's check, or a `credentials` launch whose refused guard kept
+    /// its key unread, `adopt::NotSpawned::Wait`): out of the launcher's
+    /// hands, queued again to be prepared again; nothing when it was fenced
+    /// meanwhile (its pending entry gone).
+    pub fn launch_again(&mut self, launch: RemoteLaunch) {
+        self.start_view().forget_launch(&launch.request_id);
+        if self.work.pending.contains_key(&launch.request_id) {
+            self.work.launches.push_back(launch);
+        }
+    }
+
     /// Whether a `credentials` session launched with `profile` may still
     /// hold a key (each refresh asks): hosting is on (`runtime.toml`
     /// loads, `enabled`), the profile is still there listing

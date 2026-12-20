@@ -475,12 +475,18 @@ async fn a_credential_goes_with_its_mode_only() {
     };
     let guard: crate::runtime::adopt::SpawnGuard = Arc::new(|| true);
     let env = LaunchEnv(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    // No credential: not spawned, it waits to be prepared again (never an
+    // unknown outcome).
     let missing = launcher
         .clone()
         .spawn_guarded(request.clone(), env.clone(), None, guard.clone(), None)
         .await
         .unwrap_err();
-    assert!(missing.to_string().contains("credential"), "{missing:#}");
+    assert_eq!(
+        missing.downcast_ref::<crate::runtime::adopt::NotSpawned>(),
+        Some(&crate::runtime::adopt::NotSpawned::Wait),
+        "{missing:#}"
+    );
     let extra = launcher
         .spawn_guarded(
             SpawnRequest {

@@ -171,9 +171,48 @@ fn an_unavailable_answer_marked_drop_drops_at_once() {
     assert_eq!(r.due(true), Due::Ask(1));
     assert!(!r.refused(Some(1), Refusal::CredUnavailable, false));
     assert!(source.holds());
+    // Kept only while the cred agent is unlocked: it is asked next.
+    assert_eq!(r.due(true), Due::Probe);
+    assert!(!r.probed(AgentState::Unlocked));
     assert_eq!(r.due(true), Due::Ask(2));
     assert!(r.refused(Some(2), Refusal::CredUnavailable, true));
     assert_eq!(source.current().err(), Some(ProxyRefusal::Unavailable));
+}
+
+/// A `cred_unavailable` answer with the cred agent locked (the runtime
+/// failed before it asked the agent, at the Station's address say): the
+/// worker's own probe drops the key at once.
+#[test]
+fn an_unavailable_answer_with_the_agent_locked_drops_the_key() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(!r.refused(Some(1), Refusal::CredUnavailable, false));
+    assert_eq!(r.due(true), Due::Probe);
+    assert!(r.probed(AgentState::Locked));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Locked));
+}
+
+/// The key's own buffer is locked, best effort, never the process: a
+/// worker holding one keeps a tiny `VmLck` (Linux), and a failure changes
+/// nothing else.
+#[test]
+fn only_the_keys_pages_are_locked() {
+    let source = CredSource::new(credential(KEY));
+    assert!(source.holds());
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let locked_kb: u64 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmLck:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap();
+        assert!(
+            locked_kb < 1024,
+            "VmLck {locked_kb} kB: more than the key's pages"
+        );
+    }
 }
 
 /// No broker to ask (no runtime, or one restarting): the refresh asks the

@@ -623,9 +623,12 @@ pub fn refresh_anthropic_at(
             format!("the launch's project key: {}", r.reason),
         ))
     })?;
+    // The cred agent first: a locked or stopped one is `cred_locked` before
+    // anything else is set up (a refresh that failed on the Station's
+    // address first would only answer `cred_unavailable`).
+    let agent = ready(running_agent())?;
     let read =
         |station: &dyn CredStation, kept: &mut KeptRows| -> Result<Resolved, LaunchRefusal> {
-            let agent = ready(running_agent())?;
             Reader {
                 list: &local.list,
                 device: &local.device,
