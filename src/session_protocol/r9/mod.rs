@@ -473,14 +473,15 @@ pub struct R9Host {
     /// `work_cancel` are still taken: stops (ruling T27a; `work_cancel` by
     /// the ruling of 2026-12-18), when the runtime can serve them.
     host_work_stops: bool,
-    /// `host.delegated`, `host.alerts`, `host.senders` and
-    /// `host.native_mail` (the last three only with `delegated`), as the
-    /// runtime turned them on at its start (its opt-in or the debug-only
-    /// hook); listed only with hosting on.
+    /// `host.delegated`, `host.alerts`, `host.senders`,
+    /// `host.native_mail` and `host.task_hints` (the last four only with
+    /// `delegated`), as the runtime turned them on at its start (its opt-in
+    /// or the debug-only hook); listed only with hosting on.
     delegated: bool,
     alerts: bool,
     senders: bool,
     native_mail: bool,
+    task_hints: bool,
     /// The Station's messages to this host go to the Station link
     /// ([`R9Host::relay_message`]): with `delegated`, and with the
     /// runtime's control feeds on without it (`HostFeatures::controls`: an
@@ -879,6 +880,13 @@ impl R9Host {
         self.native_mail = native_mail;
     }
 
+    /// The runtime's `host.task_hints` (designs/offline-tasks.md §4.4;
+    /// the debug hook only, for now). It requires `delegated`
+    /// ([`R9Host::set_delegated_features`]).
+    pub fn set_task_hints_feature(&mut self, task_hints: bool) {
+        self.task_hints = task_hints;
+    }
+
     /// The runtime's control feeds (`HostFeatures::controls`): the
     /// Station's messages to this host are taken for its Station link.
     /// `delegated` needs it; an opted-out host that keeps a control state
@@ -920,6 +928,15 @@ impl R9Host {
     /// (session-v1 R9.9).
     fn alerts_advertised(&self) -> bool {
         self.host_work_enabled && self.delegated && self.alerts
+    }
+
+    /// Whether this host's welcome lists `host.task_hints`: hosting on, and
+    /// the hook's `host.delegated` and `host.task_hints`. The one rule for
+    /// the welcome and the making (signing and first send) of `task_status`
+    /// hints (designs/offline-tasks.md §4.4), so the two can't disagree;
+    /// hints already made are resent whatever it says then.
+    fn task_hints_advertised(&self) -> bool {
+        self.host_work_enabled && self.delegated && self.task_hints
     }
 
     /// The features a welcome lists: the one source of what this host takes
@@ -970,6 +987,11 @@ impl R9Host {
             }
             if self.alerts_advertised() {
                 features.push(atem_client::session::host_work::ALERTS_FEATURE.to_owned());
+            }
+            // A native task's `task_status` push hints to its sender
+            // (designs/offline-tasks.md §4.4): the debug hook only, for now.
+            if self.task_hints_advertised() {
+                features.push(atem_client::session::host_work::TASK_HINTS_FEATURE.to_owned());
             }
             if self.senders_advertised() {
                 features.push(atem_client::session::host_work::SENDERS_FEATURE.to_owned());
@@ -1110,6 +1132,7 @@ impl R9Host {
             alerts: false,
             senders: false,
             native_mail: false,
+            task_hints: false,
             station: false,
             unlock: false,
             unlock_calls: VecDeque::new(),
@@ -3482,6 +3505,59 @@ impl R9Host {
         };
         self.push
             .alert_opened(key, alert.created_at, &plain, signer_of(&parts.list), wall);
+    }
+
+    /// A delegated native task was admitted or settled (designs/offline-
+    /// tasks.md §4.4; the bridge hands it over once its record is committed,
+    /// so it is durable before any hint shows it): one `task_status` hint to
+    /// its sender device, while that device is a native member holding
+    /// `control` at the head (`push::task_hint_recipient`), the task, its
+    /// state and its detail (cut to the hint's bound,
+    /// `push::task_hint_detail`) sealed to it (R9.9). Only while the welcome
+    /// lists `host.task_hints` ([`R9Host::task_hints_advertised`]), and never
+    /// while push is suppressed (`push_suppressed`). A task admitted or
+    /// settled while either holds is never hinted for it later.
+    pub fn task_status<J: Journal>(
+        &mut self,
+        fact: &push::TaskStatusFact,
+        parts: &mut Parts<'_, J>,
+    ) {
+        if !self.task_hints_advertised() {
+            return;
+        }
+        self.push.suppress(push_suppressed(parts));
+        let wall = parts.now.host.wall_ms;
+        let DeviceList::Open { m, .. } = &parts.list else {
+            return;
+        };
+        let pin = m.pin_of();
+        let key = atem_client::push::TaskHintKey::new(
+            m.membership(),
+            &pin.host_id,
+            pin.host_trust_gen,
+            &fact.hint_id,
+        );
+        let Some(enc_key) = atem_client::push::task_hint_recipient(m.membership(), &fact.device_id)
+        else {
+            eprintln!(
+                "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding control); no hint",
+                fact.hint_id, fact.device_id
+            );
+            return;
+        };
+        let plain = atem_client::push::TaskPlain {
+            task_id: fact.task_id.clone(),
+            state: fact.state,
+            detail: atem_client::push::task_hint_detail(&fact.detail),
+        };
+        self.push.task_status(
+            key,
+            &fact.device_id,
+            &enc_key,
+            plain,
+            signer_of(&parts.list),
+            wall,
+        );
     }
 
     /// An alert ended (its task resolved, or a reply moved it): its hints
