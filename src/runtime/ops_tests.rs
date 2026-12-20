@@ -3620,9 +3620,14 @@ fn a_paired_host_never_connects_locally() {
             let mut app = App::new();
             app.local_route_proof = paired_host;
             app.spawn_astation_connect();
-            let tried = tokio::time::timeout(Duration::from_millis(500), local.accept())
-                .await
-                .is_ok();
+            // Long enough for a slow runner's local attempt; a paired host's
+            // never comes, so its wait is short.
+            let wait = if paired_host {
+                Duration::from_secs(1)
+            } else {
+                WAIT
+            };
+            let tried = tokio::time::timeout(wait, local.accept()).await.is_ok();
             assert_eq!(tried, !paired_host, "paired {paired_host}");
         });
     }
