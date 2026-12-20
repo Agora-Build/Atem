@@ -123,6 +123,14 @@ pub struct WorkerSpec {
     /// `model` switch may name (§5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// The `credentials` launch mode (designs/agent-auth.md §2): the worker
+    /// runs the session's key proxy, its first credential in `start` (never
+    /// here), and is non-dumpable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credentials: bool,
+    /// The profile a remote launch used (none for a local launch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 impl WorkerSpec {
@@ -148,6 +156,8 @@ impl WorkerSpec {
             no_repo_config: request.no_repo_config,
             model: request.model.clone(),
             models: request.models.clone(),
+            credentials: request.credentials,
+            profile_id: request.profile_id.clone(),
         }
     }
 }
@@ -189,6 +199,58 @@ pub struct WorkerRecord {
     /// The agent said it is signed out (§4), until it answers normally.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sign_in: bool,
+    /// The spec's `credentials`: the worker runs the session's key proxy,
+    /// which a new broker refreshes for `project_key`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credentials: bool,
+    /// The spec's profile: a new broker's refreshes check it still lists
+    /// `credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+}
+
+/// How a `credentials` session's credential goes upstream
+/// (`creds::read::KeyKind`): an API key as `x-api-key`, an auth token as
+/// `Authorization: Bearer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    ApiKey,
+    AuthToken,
+}
+
+/// The account's Anthropic credential for a `credentials` session's key
+/// proxy (designs/agent-auth.md §2; e2e-encryption.md "The `credentials`
+/// launch mode"): only ever in memory and on the worker's socket (`start`,
+/// `credential`), wiped when dropped, never in a `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCredential {
+    pub kind: CredentialKind,
+    /// Its scope's `ANTHROPIC_BASE_URL`, else `https://api.anthropic.com`.
+    pub upstream: String,
+    pub value: zeroize::Zeroizing<String>,
+}
+
+impl WireCredential {
+    /// #237's forms: the value 1 to 4,096 bytes of visible ASCII, the
+    /// upstream at most 2,048 bytes of it (the proxy checks it whole at
+    /// each request).
+    pub fn valid(&self) -> bool {
+        let visible = |t: &str| t.bytes().all(|b| (0x21..=0x7e).contains(&b));
+        (1..=4096).contains(&self.value.len())
+            && visible(&self.value)
+            && (1..=2048).contains(&self.upstream.len())
+            && visible(&self.upstream)
+    }
+}
+
+impl std::fmt::Debug for WireCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let origin = reqwest::Url::parse(&self.upstream)
+            .map(|u| format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")))
+            .unwrap_or_else(|_| "<unparsable>".into());
+        write!(f, "WireCredential({:?}, {origin}, ..)", self.kind)
+    }
 }
 
 /// Broker → worker.
@@ -200,6 +262,10 @@ pub enum BrokerMsg {
     Start {
         #[serde(default)]
         env: Option<LaunchEnv>,
+        /// A `credentials` launch's first credential (its spec says
+        /// `credentials`): the worker's key proxy holds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential: Option<WireCredential>,
     },
     /// Raw terminal input (base64), written only if `input_epoch` is not
     /// older than the worker's current one and, for a remote write,
@@ -318,6 +384,26 @@ pub enum BrokerMsg {
     /// `chat_history_part`s, then `chat_history` with the worker's whole
     /// retained history.
     RequestChatHistory,
+    /// The answer to `credential_refresh` `seq`: the credential resolved
+    /// again, which the key proxy swaps in.
+    Credential {
+        seq: u64,
+        credential: WireCredential,
+    },
+    /// The answer to `credential_refresh` `seq`, or unasked (no `seq`:
+    /// `atem cred lock`, which drops the credential at once): why no
+    /// credential resolved (`no_key` or a `cred_*` refusal).
+    CredentialRefused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        refusal: atem_client::session::agent_options::Refusal,
+        /// Drop the credential at once, whatever the code: the session may
+        /// no longer hold one (its profile no longer lists `credentials`,
+        /// hosting is off, or the host is no longer paired with its list
+        /// pinned).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drop: bool,
+    },
 }
 
 /// The identity and trust generation an Atem session rule was granted
@@ -343,8 +429,13 @@ impl std::fmt::Debug for BrokerMsg {
     // Never prints the environment, input bytes or paste text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BrokerMsg::Start { env } => {
-                write!(f, "Start({:?})", env.as_ref().map(|e| e.0.len()))
+            BrokerMsg::Start { env, credential } => {
+                write!(
+                    f,
+                    "Start({:?}, credential {})",
+                    env.as_ref().map(|e| e.0.len()),
+                    credential.is_some()
+                )
             }
             BrokerMsg::Write {
                 seq,
@@ -400,6 +491,16 @@ impl std::fmt::Debug for BrokerMsg {
             }
             BrokerMsg::ChatCard { message } => write!(f, "ChatCard({})", message.message_id),
             BrokerMsg::RequestChatHistory => f.write_str("RequestChatHistory"),
+            BrokerMsg::Credential { seq, credential } => {
+                write!(f, "Credential({seq}, {credential:?})")
+            }
+            BrokerMsg::CredentialRefused { seq, refusal, drop } => {
+                write!(
+                    f,
+                    "CredentialRefused({seq:?}, {}, drop {drop})",
+                    refusal.as_str()
+                )
+            }
         }
     }
 }
@@ -476,6 +577,11 @@ pub enum WorkerMsg {
         models: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sign_in: bool,
+        /// It runs the session's key proxy (the `credentials` launch
+        /// mode): it asks for `credential_refresh`es. Absent from older
+        /// workers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        credentials: bool,
     },
     /// Raw PTY output (base64) starting at stream position `offset`.
     Output {
@@ -637,6 +743,12 @@ pub enum WorkerMsg {
     ApprovalRuleNotKept {
         request_id: String,
     },
+    /// The key proxy wants its credential resolved again (about every 60 s,
+    /// right after an upstream 401, or while it holds none) →
+    /// `credential` or `credential_refused` with the same `seq`.
+    CredentialRefresh {
+        seq: u64,
+    },
 }
 
 /// What became of a decision the broker sent for a waiting approval.
@@ -685,6 +797,37 @@ pub fn encode_broker(message: &BrokerMsg) -> String {
     encode(message)
 }
 
+/// [`encode_broker`] into one buffer of exactly the line's size (counted
+/// by a first pass that writes nothing, so no growth leaves a copy behind),
+/// wiped when dropped: for the lines that may hold a credential (`start`,
+/// `credential`).
+pub fn encode_broker_wiped(message: &BrokerMsg) -> zeroize::Zeroizing<String> {
+    /// A sink that only counts.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let line = OutLine {
+        v: WORKER_PROTOCOL,
+        message,
+    };
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, &line).expect("worker messages serialize");
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(count.0 + 1));
+    serde_json::to_writer(&mut *bytes, &line).expect("worker messages serialize");
+    bytes.push(b'\n');
+    debug_assert_eq!(bytes.len(), count.0 + 1);
+    // The buffer moves into the string: no copy.
+    let bytes = std::mem::take(&mut *bytes);
+    zeroize::Zeroizing::new(String::from_utf8(bytes).expect("JSON is UTF-8"))
+}
+
 pub fn encode_worker(message: &WorkerMsg) -> String {
     encode(message)
 }
@@ -715,8 +858,16 @@ pub fn decode_broker(line: &str) -> Result<BrokerMsg, String> {
         BrokerMsg::Paste { text, .. } if text.len() > MAX_PASTE => {
             return Err(format!("a paste holds at most {MAX_PASTE} bytes"));
         }
-        BrokerMsg::Start { env: Some(env) } => {
-            crate::session::check_env(&env.to_os())?;
+        BrokerMsg::Start { env, credential } => {
+            if let Some(env) = env {
+                crate::session::check_env(&env.to_os())?;
+            }
+            if credential.as_ref().is_some_and(|c| !c.valid()) {
+                return Err("a credential out of its form".into());
+            }
+        }
+        BrokerMsg::Credential { credential, .. } if !credential.valid() => {
+            return Err("a credential out of its form".into());
         }
         BrokerMsg::ApprovalDecision {
             message: Some(m), ..
@@ -766,13 +917,124 @@ mod tests {
     use super::*;
     use crate::chat::adapter::{Outcome, Part};
 
+    fn credential() -> WireCredential {
+        WireCredential {
+            kind: CredentialKind::ApiKey,
+            upstream: "https://api.anthropic.com".into(),
+            value: "sk-ant-dummy-0001".to_string().into(),
+        }
+    }
+
+    /// A credential out of #237's forms never reaches a worker: a value
+    /// of 0 or 4,097 bytes or with a space, an empty upstream.
+    #[test]
+    fn credentials_are_checked_on_the_wire() {
+        let with = |value: &str, upstream: &str| BrokerMsg::Credential {
+            seq: 1,
+            credential: WireCredential {
+                kind: CredentialKind::AuthToken,
+                upstream: upstream.into(),
+                value: value.to_string().into(),
+            },
+        };
+        let ok = "https://api.anthropic.com";
+        assert!(decode_broker(&encode_broker(&with("k", ok))).is_ok());
+        assert!(decode_broker(&encode_broker(&with(&"k".repeat(4096), ok))).is_ok());
+        for (value, upstream) in [
+            ("", ok),
+            ("a b", ok),
+            ("k\n", ok),
+            (&*"k".repeat(4097), ok),
+            ("k", ""),
+        ] {
+            assert!(
+                decode_broker(&encode_broker(&with(value, upstream))).is_err(),
+                "{value:?} {upstream:?}"
+            );
+        }
+        let start = BrokerMsg::Start {
+            env: None,
+            credential: Some(WireCredential {
+                value: String::new().into(),
+                ..credential()
+            }),
+        };
+        assert!(decode_broker(&encode_broker(&start)).is_err());
+        let line = encode_broker(&BrokerMsg::CredentialRefused {
+            seq: None,
+            refusal: atem_client::session::agent_options::Refusal::CredLocked,
+            drop: false,
+        });
+        assert_eq!(
+            line.trim_end(),
+            r#"{"v":1,"op":"credential_refused","refusal":"cred_locked"}"#
+        );
+    }
+
+    /// A line that may hold a credential is built in one buffer of exactly
+    /// its size (a growth would leave a copy behind), below and above the
+    /// 16 KiB the first build reserved, the same bytes `encode_broker`
+    /// writes.
+    #[test]
+    fn a_wiped_line_is_sized_exactly() {
+        for vars in [0, 1, 200, 2000] {
+            let env: Vec<(String, String)> = (0..vars)
+                .map(|i| (format!("VAR_{i}"), "v".repeat(40)))
+                .collect();
+            let start = BrokerMsg::Start {
+                env: Some(LaunchEnv(env)),
+                credential: Some(credential()),
+            };
+            let wiped = encode_broker_wiped(&start);
+            assert_eq!(wiped.as_str(), encode_broker(&start));
+            assert_eq!(wiped.capacity(), wiped.len(), "{vars} vars");
+            if vars == 2000 {
+                assert!(wiped.len() > 16 * 1024);
+            }
+        }
+        let answer = BrokerMsg::Credential {
+            seq: 1,
+            credential: credential(),
+        };
+        let wiped = encode_broker_wiped(&answer);
+        assert_eq!(wiped.as_str(), encode_broker(&answer));
+        assert_eq!(wiped.capacity(), wiped.len());
+    }
+
     #[test]
     fn broker_messages_round_trip_as_versioned_lines() {
         let messages = vec![
             BrokerMsg::Start {
                 env: Some(LaunchEnv(vec![("PATH".into(), "/bin".into())])),
+                credential: None,
             },
-            BrokerMsg::Start { env: None },
+            BrokerMsg::Start {
+                env: None,
+                credential: None,
+            },
+            BrokerMsg::Start {
+                env: Some(LaunchEnv(vec![("PATH".into(), "/bin".into())])),
+                credential: Some(credential()),
+            },
+            BrokerMsg::Credential {
+                seq: 3,
+                credential: credential(),
+            },
+            BrokerMsg::CredentialRefused {
+                seq: Some(4),
+                refusal: atem_client::session::agent_options::Refusal::CredLocked,
+                drop: false,
+            },
+            BrokerMsg::CredentialRefused {
+                seq: Some(5),
+                refusal: atem_client::session::agent_options::Refusal::CredUnavailable,
+                drop: true,
+            },
+            BrokerMsg::CredentialRefused {
+                seq: None,
+                refusal: atem_client::session::agent_options::Refusal::CredLocked,
+                drop: false,
+            },
             BrokerMsg::write(1, b"hi\r", 3),
             BrokerMsg::Paste {
                 seq: 2,
@@ -866,8 +1128,10 @@ mod tests {
                 model: Some("opus[1m]".into()),
                 models: vec!["sonnet".into(), "opus[1m]".into()],
                 sign_in: true,
+                credentials: true,
             },
             WorkerMsg::SignIn { needed: false },
+            WorkerMsg::CredentialRefresh { seq: 7 },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: false,
@@ -1056,6 +1320,7 @@ mod tests {
         let many = (0..513).map(|i| (format!("K{i}"), "v".into())).collect();
         let start = BrokerMsg::Start {
             env: Some(LaunchEnv(many)),
+            credential: None,
         };
         assert!(decode_broker(&encode_broker(&start)).is_err());
         let long = format!(r#"{{"v":1,"op":"stop","x":"{}"}}"#, "a".repeat(MAX_LINE));
@@ -1076,6 +1341,11 @@ mod tests {
     fn broker_messages_never_print_secrets() {
         let start = BrokerMsg::Start {
             env: Some(LaunchEnv(vec![("API_KEY".into(), "sk-secret".into())])),
+            credential: Some(WireCredential {
+                kind: CredentialKind::AuthToken,
+                upstream: "https://gateway.example.com/secret-path".into(),
+                value: "sk-ant-hunter3".to_string().into(),
+            }),
         };
         let paste = BrokerMsg::Paste {
             seq: 1,
@@ -1097,7 +1367,14 @@ mod tests {
             "{start:?} {paste:?} {:?} {deny:?}",
             BrokerMsg::write(1, b"hunter2", 0)
         );
-        for secret in ["sk-secret", "API_KEY", "hunter2", "aHVudGVyMg"] {
+        for secret in [
+            "sk-secret",
+            "API_KEY",
+            "hunter2",
+            "aHVudGVyMg",
+            "hunter3",
+            "secret-path",
+        ] {
             assert!(!text.contains(secret), "{text}");
         }
     }

@@ -112,7 +112,7 @@ who may give it work.
 | `principals` | Who may launch with it, and list and browse workspaces (below); ≤ 64 |
 | `env_names` | Variable names the agent may receive (≤ 128) |
 | `env_file` | Optional absolute path to a private JSON object of names to string values, or a dotenv file when its name ends in `.env` |
-| `auth` | Optional sign-in modes a launch may choose, 1–3 of `env`, `oauth` and `none`, the first the default; absent: `none` only ([agent-auth.md](agent-auth.md) §1) |
+| `auth` | Optional sign-in modes a launch may choose, 1–4 of `env`, `oauth`, `none` and `credentials` (Claude only), the first the default; absent: `none` only ([agent-auth.md](agent-auth.md) §1) |
 | `model` | Optional default model, passed as `--model` (Claude) or `-m` (Codex) after `args`; in `models` when both are set |
 | `models` | Optional models a launch may pick and a session may switch to (1–32); absent with `model` set: `[model]`. With `model` or `models`, `args` may not choose a model |
 
@@ -341,7 +341,11 @@ names, refuses a key set in Claude Code's settings (`settings_key`) and checks
 the CLI's own sign-in first: signed out, the launch stays `starting` while the
 person launching signs the CLI in through Astation (agent-auth.md §4); a
 launch with no channel behind it (a local launch, a launch on message through
-a local route or by a host sender) fails instead.
+a local route or by a host sender) fails instead; `credentials` removes them
+too, runs the same settings check, and resolves the account's Anthropic
+credential from Atem Credentials before the spawn, the session's worker
+holding the key proxy the agent reaches it through (refused `no_key` or a
+`cred_*` code otherwise; e2e-encryption.md "The `credentials` launch mode").
 The model argument follows the profile's `args`.
 
 The runtime's environment depends on how it started:

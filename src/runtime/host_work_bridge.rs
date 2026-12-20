@@ -195,6 +195,9 @@ pub struct RemoteLaunch {
     /// The managed settings its settings check reads
     /// ([`crate::runtime::agent_auth::managed_settings`]).
     pub managed: Vec<PathBuf>,
+    /// What resolves a `credentials` launch's credential before its spawn
+    /// (`cred_launch`).
+    pub creds: crate::runtime::cred_launch::Resolver,
 }
 
 /// A remote launch accepted, as its record is reserved and as it is handed
@@ -394,6 +397,9 @@ pub(super) struct State {
     refused: HashMap<String, String>,
     /// The sign-ins launches wait on (designs/agent-auth.md §4).
     sign_ins: agent_auth_bridge::SignIns,
+    /// What resolves a `credentials` launch's credential and its
+    /// session's refreshes (`cred_launch`; tests set their own).
+    pub(super) creds: crate::runtime::cred_launch::Resolver,
     /// The delegated clock (host-work-v1 §11.6), beside the store whose
     /// `clock` table holds its record: built with the control feeds on
     /// (`HostFeatures::controls`: opted in, or controls only), or while the
@@ -611,6 +617,7 @@ impl State {
             named: HashSet::new(),
             refused: HashMap::new(),
             sign_ins: Default::default(),
+            creds: crate::runtime::cred_launch::host_resolver(),
             // Constructed once the store is open (`ensure_clock`): with the
             // control feeds on, or while the store holds a delegated task.
             clock: None,
@@ -811,6 +818,7 @@ impl HostBridge {
             after_sign_in: false,
             private: self.sign_in_root(),
             managed: self.managed_settings(),
+            creds: self.cred_resolver(),
         };
         self.work.pending.insert(
             order.request_id.clone(),
@@ -2712,11 +2720,14 @@ impl HostBridge {
                 let mode = p.auth_mode(*auth).map_err(unapproved)?;
                 let launch_model = p.launch_model(model.as_deref()).map_err(unapproved)?;
                 // A settings file in its args, which no settings check
-                // reads, could set a key: no `oauth` for it (§2).
-                if mode == crate::runtime::agent_auth::AuthMode::Oauth && p.passes_settings() {
+                // reads, could set a key: no `oauth` or `credentials` for
+                // it (§2).
+                if p.passes_settings()
+                    && let Some(why) = crate::runtime::agent_auth::settings_arg_refusal(mode)
+                {
                     return Err(HostWorkError {
                         code: "forbidden",
-                        detail: Some(crate::runtime::agent_auth::OAUTH_SETTINGS_ARG.into()),
+                        detail: Some(why.into()),
                     });
                 }
                 // A launch naming neither digests as before them.
@@ -4824,6 +4835,9 @@ mod local_tests {
             workspace: workspace
                 .as_ref()
                 .map(crate::runtime::adopt::SpawnWorkspace::of),
+            cred_rows: Default::default(),
+            credentials: false,
+            profile_id: None,
         }
     }
 

@@ -739,11 +739,11 @@ fn the_exit_codes_through_http() {
         ),
         (
             Answer::json(429, r#"{"error":"rate_limited"}"#).header("Retry-After", "1"),
-            "GET device refused: 429 rate_limited",
+            "GET device refused: 429 rate_limited; retry after 1 s",
         ),
         (
             Answer::new(429, "Too Many Requests").header("x-ratelimit-after", "1"),
-            "GET device refused: 429 rate limited (Too Many Requests)",
+            "GET device refused: 429 rate limited (Too Many Requests); retry after 1 s",
         ),
         (
             Answer::json(503, r#"{"error":"unavailable"}"#),

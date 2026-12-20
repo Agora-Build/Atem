@@ -50,6 +50,11 @@ struct Rig {
     /// Debug-build delegated host-work features
     /// (`ATEM_TEST_HOST_FEATURES`); set before `start`.
     features: Option<&'static str>,
+    /// More of the runtime's environment (debug hooks); set before `start`.
+    extra_env: Vec<(String, String)>,
+    /// The runtime's (and so its workers') soft `RLIMIT_MEMLOCK`, in
+    /// bytes; set before `start`.
+    memlock: Option<u64>,
 }
 
 impl Rig {
@@ -152,6 +157,8 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
             projects: None,
             clock: None,
             features: None,
+            extra_env: Vec::new(),
+            memlock: None,
         }
     }
 
@@ -187,6 +194,27 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         }
         if let Some(features) = self.features {
             command.env("ATEM_TEST_HOST_FEATURES", features);
+        }
+        command.envs(self.extra_env.iter().map(|(k, v)| (k, v)));
+        if let Some(bytes) = self.memlock {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: getrlimit and setrlimit only, between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    let mut limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    limit.rlim_cur = bytes.min(limit.rlim_max);
+                    if libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         // Claude Code's managed settings under the sandbox, never the
         // host's own (designs/agent-auth.md §2; debug builds).
@@ -6112,4 +6140,600 @@ fn a_force_send_after_a_restart_never_goes_into_a_tasks_turn() {
         assert!(Instant::now() < deadline, "never went: {reply}");
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+// ── The `credentials` launch mode (designs/agent-auth.md §2;
+// e2e-encryption.md "The `credentials` launch mode") ──
+
+/// A dummy Anthropic key: the account's credential in these tests.
+const CRED_KEY: &str = "sk-ant-dummy-binary-launch-0001";
+
+/// A host ready for the `credentials` mode: verified as `HOST` with the
+/// credentials vectors' device key (its trust entry's `device_pub`), its
+/// pinned list's Mac signing the Station's statements (the vectors' scope
+/// and index keys, `scenario::Account::for_list`) with `CRED_KEY` in the
+/// global scope, served over HTTP by a fake Station Astation's port
+/// forwards to; a real cred agent, unlocked with that device key unless
+/// `locked`; a Claude profile approving `credentials`, its CLI the fake
+/// agent. In debug builds `upstream` (a fake on 127.0.0.1) is where the
+/// key proxy forwards (`ATEM_TEST_CRED_UPSTREAM`).
+struct CredRig {
+    rig: Rig,
+    agent: Option<support::cred_station::Agent>,
+    station: support::cred_station::fake_http::FakeHttp,
+}
+
+fn credentials_rig(locked: bool, upstream: Option<&str>) -> CredRig {
+    credentials_rig_with(locked, upstream, &[], None)
+}
+
+/// [`credentials_rig`] with more of the runtime's environment (debug
+/// hooks) and its soft `RLIMIT_MEMLOCK` (`memlock`, bytes).
+fn credentials_rig_with(
+    locked: bool,
+    upstream: Option<&str>,
+    env: &[(&str, &str)],
+    memlock: Option<u64>,
+) -> CredRig {
+    use base64::Engine;
+    use support::cred_station::{scenario, start_agent, station_over_http, unlock_agent_as};
+    let mut rig = Rig::prepared("claude", |_| {});
+    let v = scenario::vectors();
+    let device_pub = scenario::device().device_pub;
+    // This device's verified key: the vectors' device key.
+    let trust = support::profile::CredPaths::in_dir(&rig.sandbox.config()).trust;
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&trust).unwrap()).unwrap();
+    state["astations"][ASTATION]["device_pub"] =
+        json!(base64::engine::general_purpose::STANDARD.encode(device_pub));
+    std::fs::write(&trust, state.to_string()).unwrap();
+    let account = scenario::Account::for_list(
+        rig.log.log.clone(),
+        ACCOUNT,
+        MAC,
+        &secret("work astation"),
+        atem_client::credentials::verify::Device {
+            device_id: HOST.into(),
+            device_pub,
+        },
+    );
+    let _ = &v;
+    let doc = scenario::global_doc(&account, &[("ANTHROPIC_API_KEY", CRED_KEY)]);
+    let station = station_over_http(doc);
+    rig.astation.forward_api(&station.base);
+    let agent = (!locked).then(|| {
+        let agent = start_agent(&rig.sandbox);
+        unlock_agent_as(&rig.sandbox, HOST);
+        agent
+    });
+    let dir = rig.sandbox.dir.path().to_path_buf();
+    let bin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals/fake-agent.py");
+    let env_file = dir.join("keyed.json");
+    private(
+        &env_file,
+        &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": rig.fake,
+                "ANTHROPIC_API_KEY": "sk-ant-host-own-key-never-used"})
+        .to_string(),
+    );
+    private(
+        &rig.sandbox.config().join("runtime.toml"),
+        &format!(
+            r#"
+version = 2
+enabled = true
+{workspaces}
+[[profiles]]
+id = "keyed"
+revision = 1
+label = "Keyed"
+provider = "claude"
+principals = ["member:{MAC}"]
+env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "ANTHROPIC_API_KEY"]
+env_file = {env_file:?}
+auth = ["credentials"]
+"#,
+            workspaces = support::workspaces_toml(&rig.sandbox.home),
+            env_file = env_file.to_str().unwrap()
+        ),
+    );
+    if let Some(upstream) = upstream {
+        rig.extra_env
+            .push(("ATEM_TEST_CRED_UPSTREAM".into(), upstream.into()));
+    }
+    rig.extra_env
+        .extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    rig.memlock = memlock;
+    rig.start();
+    CredRig {
+        rig,
+        agent,
+        station,
+    }
+}
+
+/// `dev`'s `credentials` launch of `keyed`: its request id, once its
+/// answer came (`starting`).
+fn launch_keyed(dev: &mut Dev, r: &mut Router, home: &Path) -> String {
+    let rid = uuid();
+    let request = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"keyed","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms+15*60_000,
+        "workspace":home_workspace(home),"auth":"credentials"});
+    let answer = launch_answer(|| dev.request(r, request.clone()));
+    assert_eq!(answer["result"]["launch"]["state"], "starting", "{answer}");
+    rid
+}
+
+/// What the agent's child `argv` printed (the fake agent's `run-<n>`,
+/// written whole before it is seen).
+fn child_run(fake: &Path, n: usize, argv: &[&str]) -> Value {
+    let out = fake.join(format!("run-{n}.out"));
+    let tmp = fake.join(format!("run-{n}.tmp"));
+    std::fs::write(&tmp, json!({"argv": argv}).to_string()).unwrap();
+    std::fs::rename(&tmp, fake.join(format!("run-{n}.json"))).unwrap();
+    within("the agent's child ran", || out.exists());
+    serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap()
+}
+
+/// The agent's child sending one request through its key proxy (its
+/// environment's base URL), with its session token (`right`) or another:
+/// the status and the body.
+const PROXY_REQUEST: &str = r#"
+import json, os, sys, urllib.request, urllib.error
+token = os.environ["ANTHROPIC_AUTH_TOKEN"] if sys.argv[1] == "right" else "not-the-token"
+r = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", data=b"{}",
+    method="POST", headers={"Authorization": "Bearer " + token, "content-type": "application/json"})
+try:
+    with urllib.request.urlopen(r, timeout=10) as a:
+        print(json.dumps([a.status, a.read().decode()]))
+except urllib.error.HTTPError as e:
+    print(json.dumps([e.code, e.read().decode()]))
+"#;
+
+struct AgentRuns {
+    fake: PathBuf,
+    next: usize,
+}
+
+impl AgentRuns {
+    fn run(&mut self, argv: &[&str]) -> Value {
+        self.next += 1;
+        child_run(&self.fake, self.next, argv)
+    }
+
+    /// The agent's environment, whole.
+    fn env(&mut self) -> Value {
+        let out = self.run(&[
+            "python3",
+            "-I",
+            "-c",
+            "import json, os; print(json.dumps(dict(os.environ)))",
+        ]);
+        serde_json::from_str(out["stdout"].as_str().unwrap()).unwrap()
+    }
+
+    /// One request through the proxy: its status and body.
+    fn request(&mut self, token: &str) -> (u64, String) {
+        let out = self.run(&["python3", "-I", "-c", PROXY_REQUEST, token]);
+        let answer: Value = serde_json::from_str(out["stdout"].as_str().unwrap())
+            .unwrap_or_else(|_| panic!("{out}"));
+        (
+            answer[0].as_u64().unwrap(),
+            answer[1].as_str().unwrap().to_string(),
+        )
+    }
+}
+
+/// The `credentials` mode end to end with the real runtime, read path and
+/// cred agent: the launch resolves the account's key before its spawn (the
+/// Station's `GET device`, its manifests and the key's one row) and starts
+/// `key`; the agent's environment holds only its proxy's address and its
+/// session token (the host's own key gone, none of the account's); a
+/// request with another token is the proxy's 401, nothing forwarded;
+/// `atem cred lock` has the runtime drop the credential; a runtime restart
+/// keeps the proxy at its address and token. In debug builds (the
+/// upstream hook) the request reaches a fake upstream with the account's
+/// key as `x-api-key` and never the token; an upstream 401 has the key
+/// resolved again at once with no row read (the kept rows); after the
+/// lock the proxy answers `cred_locked` (503) without the upstream,
+/// across the restart, until an unlock, when it serves again.
+#[test]
+fn a_credentials_launch_runs_through_its_key_proxy() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use support::cred_station::fake_http::{Answer, FakeHttp};
+    let status = Arc::new(AtomicU16::new(200));
+    let answering = status.clone();
+    let upstream = FakeHttp::start(move |_| {
+        Some(Answer::json(
+            answering.load(Ordering::SeqCst),
+            r#"{"from":"upstream"}"#,
+        ))
+    });
+    let debug = cfg!(debug_assertions);
+    let mut cred = credentials_rig(false, debug.then_some(upstream.base.as_str()));
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let home = cred.rig.sandbox.home.clone();
+    let rid = launch_keyed(&mut dev, &mut r, &home);
+    let launched = dev.launched(&mut r, &rid);
+    let sid = launched["session_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        launch_report(&mut dev, &mut r, &rid)["result"]["report"],
+        json!({"request_id":rid,"auth":{"mode":"credentials","check":"key"}}),
+    );
+    // The worker holding the key is non-dumpable (Linux): its /proc files
+    // are root's; the agent's own, after its `exec`, are the user's.
+    let record = worker_record(&cred.rig, &sid);
+    let owner = |pid: u64| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(format!("/proc/{pid}/environ"))
+            .unwrap()
+            .uid()
+    };
+    let me = unsafe { libc::getuid() };
+    if me != 0 {
+        assert_eq!(owner(record["worker_pid"].as_u64().unwrap()), 0, "dumpable");
+        assert_eq!(owner(record["agent_pid"].as_u64().unwrap()), me);
+    }
+    let fetched = support::cred_station::lines(&cred.station.asked());
+    assert_eq!(fetched[0], "device", "{fetched:?}");
+    assert!(fetched[1].starts_with("manifests "), "{fetched:?}");
+    assert_eq!(
+        fetched.iter().filter(|f| f.starts_with("row ")).count(),
+        1,
+        "the key's row only: {fetched:?}"
+    );
+
+    let mut runs = AgentRuns {
+        fake: cred.rig.fake.clone(),
+        next: 0,
+    };
+    let env = runs.env();
+    let text = env.to_string();
+    assert!(!text.contains(CRED_KEY), "the account's key in the agent");
+    assert!(!text.contains("sk-ant-host-own-key-never-used"), "{text}");
+    assert!(env.get("ANTHROPIC_API_KEY").is_none());
+    let base = env["ANTHROPIC_BASE_URL"].as_str().unwrap().to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "{base}");
+    let token = env["ANTHROPIC_AUTH_TOKEN"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        env["NO_PROXY"]
+            .as_str()
+            .unwrap()
+            .split(',')
+            .any(|h| h == "127.0.0.1")
+    );
+    // Neither the token nor the key reached a file of the runtime's.
+    let log = runtime_log(&cred.rig);
+    assert!(!log.contains(CRED_KEY) && !log.contains(&token));
+    let state = cred.rig.sandbox.config().join("runtime");
+    for entry in walkdir(&state) {
+        if let Ok(bytes) = std::fs::read(&entry) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains(CRED_KEY) && !text.contains(&token),
+                "{}",
+                entry.display()
+            );
+        }
+    }
+    let (code, body) = runs.request("wrong");
+    assert_eq!(code, 401, "{body}");
+    assert!(body.contains("invalid session token"), "{body}");
+    assert!(upstream.asked().is_empty(), "nothing forwarded");
+
+    if debug {
+        let (code, body) = runs.request("right");
+        assert_eq!((code, body.as_str()), (200, r#"{"from":"upstream"}"#));
+        let asked = upstream.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].path, "/v1/messages");
+        // The debug hook's dummy for the resolved key, never the key.
+        assert_eq!(
+            asked[0].header("x-api-key"),
+            Some(test_dummy(CRED_KEY).as_str())
+        );
+        assert_eq!(asked[0].header("authorization"), None);
+        // An upstream 401: the key resolved again at once, no row read.
+        let before = cred.station.asked().len();
+        status.store(401, Ordering::SeqCst);
+        assert_eq!(runs.request("right").0, 401);
+        within("a refresh after the 401", || {
+            support::cred_station::lines(&cred.station.asked()[before..])
+                .iter()
+                .any(|f| f == "device")
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let refreshed = support::cred_station::lines(&cred.station.asked()[before..]);
+        assert!(
+            refreshed.iter().all(|f| !f.starts_with("row ")),
+            "a row fetched again: {refreshed:?}"
+        );
+        status.store(200, Ordering::SeqCst);
+        assert_eq!(runs.request("right").0, 200);
+    }
+
+    // `atem cred lock`: the keys wiped, the runtime told.
+    let locked = Command::new(support::atem_bin())
+        .args(["cred", "lock"])
+        .env_clear()
+        .envs(cred.rig.sandbox.env())
+        .output()
+        .unwrap();
+    assert!(locked.status.success(), "{locked:?}");
+    cred.agent = None;
+    within("the runtime dropped the credential", || {
+        runtime_log(&cred.rig).contains("dropped their credential")
+    });
+    // The worker took the drop (its log says so): every build's proxy now
+    // refuses `cred_locked`, nothing forwarded (release builds too: no
+    // request with the key leaves the host after this line).
+    within("the worker dropped the credential", || {
+        worker_log(&cred.rig, &sid)
+            .contains("the credential was dropped (cred_locked: the keys were locked)")
+    });
+    let forwarded = upstream.asked().len();
+    for _ in 0..2 {
+        let (code, body) = runs.request("right");
+        assert_eq!(code, 503, "{body}");
+        assert!(body.contains("cred_locked"), "{body}");
+    }
+    assert_eq!(upstream.asked().len(), forwarded, "forwarded while locked");
+
+    // A runtime restart: the worker, its proxy and its token stay.
+    drop(dev);
+    cred.rig.restart();
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    assert_eq!(launch_state(&mut dev, &mut r, &rid), "started");
+    let again = runs.env();
+    assert_eq!(again["ANTHROPIC_BASE_URL"], json!(base));
+    assert_eq!(again["ANTHROPIC_AUTH_TOKEN"], json!(token));
+    let (code, _) = runs.request("wrong");
+    assert_eq!(
+        code, 401,
+        "the proxy still checks its token after the restart"
+    );
+    assert_eq!(runs.request("right").0, 503, "locked across the restart");
+    if debug {
+        // An unlock: a refresh resolves the key again (every 10 s while
+        // it holds none).
+        cred.agent = Some(support::cred_station::start_agent(&cred.rig.sandbox));
+        support::cred_station::unlock_agent_as(&cred.rig.sandbox, HOST);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (code, _) = runs.request("right");
+            if code == 200 {
+                break;
+            }
+            assert_eq!(code, 503);
+            assert!(Instant::now() < deadline, "never served again");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let last = upstream.asked();
+        assert_eq!(
+            last.last().unwrap().header("x-api-key"),
+            Some(test_dummy(CRED_KEY).as_str())
+        );
+    }
+    drop(dev);
+}
+
+/// The debug upstream hook's dummy for `value` (`cred_launch::test_dummy`:
+/// `atem-test-` and its SHA-256 in hex).
+fn test_dummy(value: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(value.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("atem-test-{hex}")
+}
+
+/// The worker record of `sid` (`<config>/runtime/workers/<sid>.json`).
+fn worker_record(rig: &Rig, sid: &str) -> Value {
+    let path = rig
+        .sandbox
+        .config()
+        .join("runtime/workers")
+        .join(format!("{sid}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The worker log of `sid`.
+fn worker_log(rig: &Rig, sid: &str) -> String {
+    let path = rig
+        .sandbox
+        .config()
+        .join("runtime/workers")
+        .join(format!("{sid}.log"));
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// `atem cred lock` with no runtime (#295 review I1): the runtime gone, no
+/// one to tell; the worker asks the cred agent itself at its next refresh
+/// (the debug builds' `ATEM_TEST_CRED_REFRESH_MS` shortens it; a release
+/// build waits its minute), finds it stopped, and drops the key: its proxy
+/// answers 503 `cred_locked` within one refresh, nothing forwarded.
+#[test]
+fn a_lock_with_no_runtime_stops_the_proxy_within_a_refresh() {
+    let mut cred =
+        credentials_rig_with(false, None, &[("ATEM_TEST_CRED_REFRESH_MS", "1000")], None);
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let home = cred.rig.sandbox.home.clone();
+    let rid = launch_keyed(&mut dev, &mut r, &home);
+    let sid = dev.launched(&mut r, &rid)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(dev);
+    let mut runs = AgentRuns {
+        fake: cred.rig.fake.clone(),
+        next: 0,
+    };
+    assert_eq!(runs.request("wrong").0, 401);
+    // The runtime goes away, not to come back during the test.
+    cred.rig.sandbox.track();
+    let mut runtime = cred.rig.runtime.take().unwrap();
+    runtime.kill().unwrap();
+    runtime.wait().unwrap();
+    let locked = Command::new(support::atem_bin())
+        .args(["cred", "lock"])
+        .env_clear()
+        .envs(cred.rig.sandbox.env())
+        .output()
+        .unwrap();
+    assert!(locked.status.success(), "{locked:?}");
+    cred.agent = None;
+    let refresh = if cfg!(debug_assertions) {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(60)
+    };
+    let deadline = Instant::now() + refresh * 2 + Duration::from_secs(10);
+    while !worker_log(&cred.rig, &sid)
+        .contains("the cred agent is locked or not running: the credential was dropped")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the proxy kept its key with no runtime"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (code, body) = runs.request("right");
+    assert_eq!(code, 503, "{body}");
+    assert!(body.contains("cred_locked"), "{body}");
+}
+
+/// Every file under `dir`, recursively.
+fn walkdir(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(walkdir(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// A locked (here: not running) cred agent refuses a `credentials` launch
+/// at once (`cred_locked`, no unlock asked): nothing spawned, the report
+/// `refused` with the code, the launch `failed` with a detail naming it;
+/// nothing asked of the Station.
+#[test]
+fn a_credentials_launch_with_the_keys_locked_is_refused() {
+    let cred = credentials_rig(true, None);
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let home = cred.rig.sandbox.home.clone();
+    let rid = launch_keyed(&mut dev, &mut r, &home);
+    let report = report_until(&mut dev, &mut r, &rid, |v| v["auth"]["check"] != "pending");
+    assert_eq!(
+        report,
+        json!({"request_id":rid,"auth":{"mode":"credentials","check":"refused"},
+            "refusal":"cred_locked"})
+    );
+    let launch = dev.request(
+        &mut r,
+        json!({"op":"host_launch_query","host":host(),"request_id":rid}),
+    )["result"]["launch"]
+        .clone();
+    assert_eq!(launch["state"], "failed", "{launch}");
+    assert!(
+        launch["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("cred_locked")),
+        "{launch}"
+    );
+    assert!(cred.station.asked().is_empty(), "the Station was asked");
+    assert!(!cred.rig.fake.join("argv").exists(), "the agent started");
+}
+
+/// A worker under a finite `RLIMIT_MEMLOCK` above the cred agent's 512 MiB
+/// (600 MiB) still starts threads and serves (#295 re-review): it locks
+/// only its key's pages, never the whole process (`mlockall` with
+/// `MCL_FUTURE` counted every later thread stack and malloc arena against
+/// the limit until one failed). Its `VmLck` stays tiny, and a burst of the
+/// agent's requests is served (debug builds: through to a fake upstream).
+#[test]
+fn a_worker_under_a_finite_memlock_limit_serves() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use support::cred_station::fake_http::{Answer, FakeHttp};
+    let status = Arc::new(AtomicU16::new(200));
+    let answering = status.clone();
+    let upstream = FakeHttp::start(move |_| {
+        Some(Answer::json(
+            answering.load(Ordering::SeqCst),
+            r#"{"from":"upstream"}"#,
+        ))
+    });
+    let debug = cfg!(debug_assertions);
+    const LIMIT: u64 = 600 << 20;
+    let cred = credentials_rig_with(
+        false,
+        debug.then_some(upstream.base.as_str()),
+        &[],
+        Some(LIMIT),
+    );
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let home = cred.rig.sandbox.home.clone();
+    let rid = launch_keyed(&mut dev, &mut r, &home);
+    let sid = dev.launched(&mut r, &rid)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let worker = worker_record(&cred.rig, &sid)["worker_pid"]
+        .as_u64()
+        .unwrap();
+    let limits = std::fs::read_to_string(format!("/proc/{worker}/limits")).unwrap();
+    let applied = limits
+        .lines()
+        .find(|l| l.starts_with("Max locked memory"))
+        .unwrap()
+        .to_string();
+    // The soft limit as set (the hard one, if that is lower).
+    let mut ours = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut ours) },
+        0
+    );
+    let expected = LIMIT.min(ours.rlim_max);
+    assert!(
+        applied.split_whitespace().nth(3) == Some(&*expected.to_string()),
+        "{applied}"
+    );
+    let mut runs = AgentRuns {
+        fake: cred.rig.fake.clone(),
+        next: 0,
+    };
+    for _ in 0..10 {
+        assert_eq!(runs.request("wrong").0, 401);
+        if debug {
+            assert_eq!(runs.request("right").0, 200);
+        }
+    }
+    let status = std::fs::read_to_string(format!("/proc/{worker}/status")).unwrap();
+    let locked_kb: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmLck:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap();
+    assert!(locked_kb < 1024, "the worker locked {locked_kb} kB");
+    let log = worker_log(&cred.rig, &sid);
+    assert!(!log.contains("not locking memory"), "{log}");
+    assert!(!log.contains("couldn't be locked"), "{log}");
+    drop(dev);
 }

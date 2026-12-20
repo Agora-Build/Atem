@@ -328,6 +328,7 @@ impl HostBridge {
                 after_sign_in: false,
                 private: self.sign_in_root(),
                 managed: self.managed_settings(),
+                creds: self.cred_resolver(),
             });
         }
     }

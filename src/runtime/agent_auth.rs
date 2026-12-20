@@ -100,6 +100,22 @@ impl std::error::Error for Unapproved {}
 pub const OAUTH_SETTINGS_ARG: &str =
     "auth mode `oauth` is not available: the profile's args pass `--settings`";
 
+/// The same for a `credentials` launch: such a file could set a key or a
+/// base URL that takes the agent past its key proxy.
+pub const CREDENTIALS_SETTINGS_ARG: &str =
+    "auth mode `credentials` is not available: the profile's args pass `--settings`";
+
+/// `host_launch`'s `forbidden` detail for a mode whose `args` pass
+/// `--settings` ([`Profile::passes_settings`]): `oauth` and `credentials`
+/// take none (§2); `None` for any other mode.
+pub fn settings_arg_refusal(mode: AuthMode) -> Option<&'static str> {
+    match mode {
+        AuthMode::Oauth => Some(OAUTH_SETTINGS_ARG),
+        AuthMode::Credentials => Some(CREDENTIALS_SETTINGS_ARG),
+        AuthMode::Env | AuthMode::None => None,
+    }
+}
+
 /// What a mode's environment leaves the launch to do (§2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeCheck {
@@ -113,9 +129,14 @@ pub enum ModeCheck {
     NotChecked,
     /// `oauth`: run [`oauth_check`] before launching.
     SignIn,
-    /// `oauth` for a profile whose `args` pass `--settings`
-    /// ([`Profile::passes_settings`]): refused (`settings_key`).
+    /// `oauth` or `credentials` for a profile whose `args` pass
+    /// `--settings` ([`Profile::passes_settings`]): refused
+    /// (`settings_key`).
     SettingsArg,
+    /// `credentials` (Claude Code): the settings check (§2), then the
+    /// account's credential resolved before the spawn
+    /// (`runtime::cred_launch`); check `key`.
+    Credentials,
 }
 
 /// The agent's environment under a mode, and what is left to check.
@@ -230,6 +251,22 @@ impl Profile {
                     ModeCheck::SignIn
                 }
             }
+            // As `oauth` (e2e-encryption.md "The `credentials` launch
+            // mode", "Before the spawn"): the provider key names out,
+            // whatever `env_file` or the runtime's environment holds; the
+            // worker gives the agent the key proxy's two in their place.
+            AuthMode::Credentials => {
+                if provider != Provider::Claude {
+                    return Err(anyhow!("auth mode `credentials` is for Claude Code only"));
+                }
+                env.0
+                    .retain(|(name, _)| !CLAUDE_KEY_NAMES.contains(&name.as_str()));
+                if passes_settings(&effective_args(self, &env)) {
+                    ModeCheck::SettingsArg
+                } else {
+                    ModeCheck::Credentials
+                }
+            }
         };
         Ok(ModeEnv { mode, env, check })
     }
@@ -245,18 +282,22 @@ fn holds_key(env: &LaunchEnv) -> bool {
 /// anything (`Config::validate` names the profile).
 pub(super) fn profile_problem(p: &Profile) -> Option<String> {
     if let Some(auth) = &p.auth {
-        if auth.is_empty() || auth.len() > 3 {
-            return Some("auth must list 1 to 3 modes of `env`, `oauth` and `none`".into());
+        if auth.is_empty() || auth.len() > 4 {
+            return Some(
+                "auth must list 1 to 4 modes of `env`, `oauth`, `none` and `credentials`".into(),
+            );
         }
         let mut seen = BTreeSet::new();
         for mode in auth {
-            if mode == "credentials" {
-                return Some("auth mode `credentials` is not available yet".into());
-            }
             if AuthMode::parse(mode).is_none() {
                 return Some(format!(
-                    "auth mode {mode:?} is not one of `env`, `oauth` and `none`"
+                    "auth mode {mode:?} is not one of `env`, `oauth`, `none` and `credentials`"
                 ));
+            }
+            // The key proxy speaks Anthropic's API (e2e-encryption.md
+            // "The `credentials` launch mode": a Claude Code agent).
+            if AuthMode::parse(mode) == Some(AuthMode::Credentials) && p.provider != "claude" {
+                return Some("auth mode `credentials` is for Claude Code profiles only".into());
             }
             if !seen.insert(mode) {
                 return Some(format!("auth lists `{mode}` twice"));
@@ -662,6 +703,22 @@ pub fn decide(
         ModeCheck::Key => Decision::Spawn(AuthCheck::Key),
         ModeCheck::NoKey => Decision::Refuse(Refusal::NoKey),
         ModeCheck::SettingsArg => Decision::Refuse(Refusal::SettingsKey),
+        // The settings check as `oauth`'s (a key or a base URL in a
+        // settings file would take the agent past its proxy); the
+        // credential itself is resolved by the caller
+        // (`RemoteLaunch::prepare`), which refuses with its code.
+        ModeCheck::Credentials => {
+            if settings_key(
+                &env.env,
+                place.workspace,
+                place.repo_config_loads,
+                place.managed,
+            ) {
+                Decision::Refuse(Refusal::SettingsKey)
+            } else {
+                Decision::Spawn(AuthCheck::Key)
+            }
+        }
         ModeCheck::SignIn => match oauth_check(provider, &env.env, place, timeout) {
             Check::SignedIn => Decision::Spawn(AuthCheck::SignedIn),
             _ if after_sign_in => Decision::Refuse(Refusal::SignInFailed),

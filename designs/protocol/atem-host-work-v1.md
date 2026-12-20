@@ -249,17 +249,17 @@ these only with a host that lists `host.agent_options`; a launch with `auth`
 or `model` also needs `host.workspaces`, and the client core gates both. No
 existing result gains a field.
 
-- `host_launch`'s `auth` is `env`, `oauth` or `none`; `model` is a model
-  name, 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]`. Both are omitted when
-  absent, never `null` or empty. `credentials` is reserved and refused. A
-  mode or model the profile doesn't approve is `forbidden` with its detail
-  (`auth mode is not approved by the profile`, `model is not approved by the
-  profile`), and so is `oauth` (named, or the profile's default) for a
-  profile whose `args` pass `--settings` ("auth mode `oauth` is not
-  available: the profile's args pass `--settings`").
+- `host_launch`'s `auth` is `env`, `oauth`, `none` or `credentials`;
+  `model` is a model name, 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]`. Both are
+  omitted when absent, never `null` or empty. A mode or model the profile
+  doesn't approve is `forbidden` with its detail (`auth mode is not approved
+  by the profile`, `model is not approved by the profile`), and so are
+  `oauth` and `credentials` (named, or the profile's default) for a profile
+  whose `args` pass `--settings` ("auth mode `oauth` is not available: the
+  profile's args pass `--settings`", the same naming `credentials`).
 - `host_agent_options` answers `agent_options`: the profiles `host_profiles`
   lists, in its order, each once and at most 64. Each has exactly
-  `profile_id`, `profile_revision`, `auth` (1–3 distinct modes, `["none"]`
+  `profile_id`, `profile_revision`, `auth` (1–4 distinct modes, `["none"]`
   for a profile without modes), `models` (0–32 distinct names), and the
   default `model` only when it is one of `models`.
 - `host_launch_report` names a launch's `request_id` and answers

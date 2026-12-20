@@ -157,6 +157,10 @@ pub enum ClientMsg {
     /// Re-read credentials and config; a link whose pairing is gone (after
     /// `atem unpair`) is dropped with its attachments.
     Reload,
+    /// `atem cred lock` locked this device's keys: every `credentials`
+    /// session's worker drops its credential at once (designs/agent-auth.md
+    /// §2). → `notice` `Credentials dropped`
+    CredLock,
     /// → `status`: the Astation link, the session attachment, the journal
     /// and the sessions (`atem status`, `atem --version`; read-only).
     Status,
@@ -310,6 +314,7 @@ impl ClientMsg {
             ClientMsg::TaskResolve { .. } => "task_resolve",
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
+            ClientMsg::CredLock => "cred_lock",
             ClientMsg::Status => "status",
             ClientMsg::Restart => "restart",
             ClientMsg::AstationOp { .. } => "astation_op",
@@ -972,6 +977,7 @@ mod tests {
                 session_id: "s".into(),
             },
             ClientMsg::Reload,
+            ClientMsg::CredLock,
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::PairVerify,

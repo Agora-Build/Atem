@@ -80,6 +80,10 @@ pub struct FakeAstation {
     /// `host_route_refused` with `service_suspended` and this text, then
     /// the close (the delegated host-work design III.5, B-1).
     suspension: Suspension,
+    /// Where an HTTP request for the Station's API (`GET /api/…`, `POST
+    /// /api/…`) on Astation's own port goes, byte for byte, once a test
+    /// set it ([`FakeAstation::forward_api`]): a fake HTTP Station.
+    api: Arc<Mutex<Option<String>>>,
 }
 
 /// A relay fake's refusal of every new host connection with
@@ -162,7 +166,37 @@ impl LinkSender {
     }
 }
 
+/// Whether a connection begins an HTTP request for `/api/…` (peeked, so a
+/// WebSocket handshake reads on as before).
+async fn api_request(stream: &tokio::net::TcpStream) -> bool {
+    let mut head = [0u8; 10];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = stream.peek(&mut head).await.unwrap_or(0);
+        let seen = &head[..n];
+        if seen.starts_with(b"GET /api/") || seen.starts_with(b"POST /api/") {
+            return true;
+        }
+        let prefix = |p: &[u8]| p.len() >= seen.len() && p[..seen.len()] == *seen && n < p.len();
+        if n == 0 || !(prefix(b"GET /api/") || prefix(b"POST /api/")) {
+            return false;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 impl FakeAstation {
+    /// Sends every HTTP request for the Station's API (`/api/…`) that
+    /// reaches Astation's port to the fake HTTP server at `base`
+    /// (`http://127.0.0.1:<port>`): a host's relay base and its Station's
+    /// HTTP origin are one, as on station-dev.
+    pub fn forward_api(&self, base: &str) {
+        *self.api.lock().unwrap() = Some(base.trim_start_matches("http://").to_string());
+    }
+
     /// Astation's local link (`ASTATION_WS`, [`FakeAstation::url`]); also
     /// reached as a relay with no challenge ([`FakeAstation::relay_base`]).
     pub fn start() -> Self {
@@ -197,6 +231,8 @@ impl FakeAstation {
         let shared_ended = ended.clone();
         let relay_nonces = RelayNonces::default();
         let rooms = relay_rooms.then(|| relay_nonces.clone());
+        let api: Arc<Mutex<Option<String>>> = Arc::default();
+        let forward = api.clone();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -212,6 +248,19 @@ impl FakeAstation {
                     let Ok((stream, _)) = listener.accept().await else {
                         return;
                     };
+                    // The Station's API over HTTP, when a test set where.
+                    let to = forward.lock().unwrap().clone();
+                    if let Some(to) = to
+                        && api_request(&stream).await
+                    {
+                        tokio::spawn(async move {
+                            if let Ok(mut out) = tokio::net::TcpStream::connect(&to).await {
+                                let mut stream = stream;
+                                let _ = tokio::io::copy_bidirectional(&mut stream, &mut out).await;
+                            }
+                        });
+                        continue;
+                    }
                     next += 1;
                     let n = next;
                     let events = events_tx.clone();
@@ -244,6 +293,7 @@ impl FakeAstation {
             relay_nonces,
             relay: false,
             suspension: Suspension::default(),
+            api,
         }
     }
 
@@ -965,6 +1015,7 @@ impl FakeAstation {
                 relay_nonces,
                 relay: true,
                 suspension,
+                api: Arc::default(),
             },
             relay,
         )

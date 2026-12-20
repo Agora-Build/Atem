@@ -507,6 +507,7 @@ impl HostBridge {
             after_sign_in: false,
             private: self.sign_in_root(),
             managed: self.managed_settings(),
+            creds: self.cred_resolver(),
         };
         self.work.pending.insert(
             status.request_id,

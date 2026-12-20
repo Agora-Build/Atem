@@ -23,6 +23,7 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 /// How long a broker waits for a worker's `hello`.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
@@ -200,6 +201,16 @@ pub struct SpawnRequest {
     /// local launch.
     pub model: Option<String>,
     pub models: Vec<String>,
+    /// The `credentials` launch mode (designs/agent-auth.md §2): its worker
+    /// runs the session's key proxy, the credential handed over in `start`.
+    pub credentials: bool,
+    /// The rows its first credential was read from: its session's
+    /// refreshes start from them (`cred_launch`).
+    pub cred_rows: crate::creds::read::KeptRows,
+    /// The profile it was launched with (a remote launch's; none for a
+    /// local one): a `credentials` session's refreshes check it still
+    /// lists the mode.
+    pub profile_id: Option<String>,
 }
 
 /// What a session's worker is told of its workspace: its record's id, the
@@ -247,6 +258,8 @@ pub struct WorkerInfo {
     pub model: Option<String>,
     pub models: Vec<String>,
     pub sign_in: bool,
+    /// It runs the session's key proxy (the `credentials` launch mode).
+    pub credentials: bool,
 }
 
 /// The broker's connection to one worker. Messages to it go out in the order
@@ -254,8 +267,23 @@ pub struct WorkerInfo {
 /// reaches the worker first.
 pub struct WorkerHandle {
     pub info: WorkerInfo,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<Zeroizing<String>>,
     events: mpsc::Receiver<WorkerMsg>,
+}
+
+/// A clone of a worker connection's sender, for an answer made off the
+/// broker's pass (a `credentials` session's refresh): its lines go out in
+/// order with the handle's own, each wiped once written.
+#[derive(Clone)]
+pub struct WorkerSender(mpsc::UnboundedSender<Zeroizing<String>>);
+
+impl WorkerSender {
+    /// Queues `message` (dropped when the worker is gone).
+    pub fn send(&self, message: &BrokerMsg) {
+        let _ = self
+            .0
+            .send(super::worker_protocol::encode_broker_wiped(message));
+    }
 }
 
 impl std::fmt::Debug for WorkerHandle {
@@ -269,8 +297,13 @@ impl std::fmt::Debug for WorkerHandle {
 impl WorkerHandle {
     fn send(&self, message: &BrokerMsg) -> Result<()> {
         self.tx
-            .send(encode_broker(message))
+            .send(Zeroizing::new(encode_broker(message)))
             .map_err(|_| anyhow!("the worker for {} is gone", self.info.session_id))
+    }
+
+    /// A sender of its own for answers made off the pass.
+    pub fn sender(&self) -> WorkerSender {
+        WorkerSender(self.tx.clone())
     }
 
     /// Terminal input, written if `input_epoch` is still current at the
@@ -454,13 +487,28 @@ impl WorkerHandle {
         expect: &Expect,
         start: Option<Option<LaunchEnv>>,
     ) -> Result<Self> {
+        let start = start.map(|env| Start {
+            env,
+            credential: None,
+        });
+        Self::connect_guarded(socket, expect, start, None).await
+    }
+
+    /// [`WorkerHandle::connect`] with a whole `start` (a `credentials`
+    /// launch's first credential in it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn connect_with(
+        socket: &Path,
+        expect: &Expect,
+        start: Option<Start>,
+    ) -> Result<Self> {
         Self::connect_guarded(socket, expect, start, None).await
     }
 
     async fn connect_guarded(
         socket: &Path,
         expect: &Expect,
-        start: Option<Option<LaunchEnv>>,
+        start: Option<Start>,
         guard: Option<&SpawnGuard>,
     ) -> Result<Self> {
         let stream = UnixStream::connect(socket)
@@ -482,14 +530,15 @@ impl WorkerHandle {
             );
         }
         let (read, mut write) = stream.into_split();
-        if let Some(env) = start {
+        if let Some(Start { env, credential }) = start {
             // Check again after connect/peer verification, at the Start boundary.
             if guard.is_some_and(|g| !g()) {
                 bail!("remote launch authorization changed");
             }
-            write
-                .write_all(encode_broker(&BrokerMsg::Start { env }).as_bytes())
-                .await?;
+            // The line may hold a credential: wiped once written.
+            let line =
+                super::worker_protocol::encode_broker_wiped(&BrokerMsg::Start { env, credential });
+            write.write_all(line.as_bytes()).await?;
         }
         let mut reader = BufReader::new(read);
         let mut line = Vec::new();
@@ -519,6 +568,7 @@ impl WorkerHandle {
                 model,
                 models,
                 sign_in,
+                credentials,
             } => WorkerInfo {
                 session_id,
                 process_gen,
@@ -535,12 +585,13 @@ impl WorkerHandle {
                 model,
                 models,
                 sign_in,
+                credentials,
             },
             WorkerMsg::Error { text } => bail!("the worker refused: {text}"),
             other => bail!("the worker sent {other:?} before hello"),
         };
         expect.check(&info)?;
-        let (tx, mut out) = mpsc::unbounded_channel::<String>();
+        let (tx, mut out) = mpsc::unbounded_channel::<Zeroizing<String>>();
         tokio::spawn(async move {
             while let Some(line) = out.recv().await {
                 if write.write_all(line.as_bytes()).await.is_err() {
@@ -571,6 +622,14 @@ impl WorkerHandle {
         });
         Ok(Self { info, tx, events })
     }
+}
+
+/// What a new worker's `start` carries: the launch environment (`None`:
+/// the worker's own) and a `credentials` launch's first credential.
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    pub env: Option<LaunchEnv>,
+    pub credential: Option<super::worker_protocol::WireCredential>,
 }
 
 /// What a worker's `hello` must say.
@@ -617,7 +676,11 @@ pub async fn spawn(
     request: &SpawnRequest,
     env: Option<LaunchEnv>,
 ) -> Result<WorkerHandle> {
-    spawn_guarded(paths, request, env, None, None).await
+    let start = Start {
+        env,
+        credential: None,
+    };
+    spawn_guarded(paths, request, start, None, None).await
 }
 
 /// `request`'s launch project: its workspace's, as the launch read it from
@@ -693,17 +756,27 @@ pub fn before_spawn(guard: Option<&SpawnGuard>, check: Option<&PreSpawnCheck>) -
 pub async fn spawn_guarded(
     paths: &WorkerPaths,
     request: &SpawnRequest,
-    env: Option<LaunchEnv>,
+    start: Start,
     guard: Option<SpawnGuard>,
     check: Option<PreSpawnCheck>,
 ) -> Result<WorkerHandle> {
-    if let Some(env) = &env {
+    if let Some(env) = &start.env {
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow!(e))?;
     }
     let sid = request.session_id.as_str();
     let project_key = launch_project(request).await;
     // The spawn boundary: nothing is written or spawned before it.
     before_spawn(guard.as_ref(), check.as_ref())?;
+    // A `credentials` launch's worker gets its credential in `start`, and
+    // only such a launch's does. One whose guard refused at its preparation
+    // carries none and, its guard passing by now, waits to be prepared
+    // again (never an unknown outcome: nothing was spawned).
+    if request.credentials && start.credential.is_none() {
+        return Err(NotSpawned::Wait.into());
+    }
+    if !request.credentials && start.credential.is_some() {
+        bail!("a credential for a launch that isn't in the credentials mode");
+    }
     let spec = WorkerSpec::of(
         request,
         paths.socket_dir.join(format!("{sid}.sock")),
@@ -748,7 +821,7 @@ pub async fn spawn_guarded(
             match WorkerHandle::connect_guarded(
                 &spec.socket,
                 &expect,
-                Some(env.clone()),
+                Some(start.clone()),
                 guard.as_ref(),
             )
             .await

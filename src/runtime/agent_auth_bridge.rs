@@ -77,8 +77,9 @@ fn by_sign_in(refusal: Refusal) -> bool {
 pub enum Prepared {
     /// It went on to its spawn after this check.
     Checked(AuthCheck),
-    /// Refused, nothing started.
-    Refused(Refusal),
+    /// Refused, nothing started; a `credentials` launch's with the words
+    /// of why (its launch's `detail`).
+    Refused(Refusal, Option<String>),
     /// Signed out: it waits for a sign-in, nothing started.
     SignIn(Box<SignInWait>),
 }
@@ -101,6 +102,11 @@ pub struct Ready {
     /// With [`agent_auth::Decision::SignIn`], the provider binary the
     /// agent would run, if found: its sign-in runs it.
     pub bin: Option<PathBuf>,
+    /// A `credentials` launch let through: the account's credential, for
+    /// its worker's `start` only (designs/agent-auth.md §2).
+    pub credential: Option<crate::runtime::worker_protocol::WireCredential>,
+    /// A `credentials` launch refused: why, in words (never a value).
+    pub refused: Option<crate::runtime::cred_launch::CredRefused>,
 }
 
 impl RemoteLaunch {
@@ -131,7 +137,9 @@ impl RemoteLaunch {
         // agent.
         if matches!(
             env.check,
-            agent_auth::ModeCheck::SignIn | agent_auth::ModeCheck::SettingsArg
+            agent_auth::ModeCheck::SignIn
+                | agent_auth::ModeCheck::SettingsArg
+                | agent_auth::ModeCheck::Credentials
         ) {
             agent_auth::resolve_identity_paths(&mut env.env, &self.workspace.dir);
         }
@@ -146,11 +154,47 @@ impl RemoteLaunch {
         let bin = (decision == agent_auth::Decision::SignIn)
             .then(|| agent_auth::bin(request.provider, &env.env))
             .flatten();
+        // `credentials`, its settings check passed: the account's
+        // credential for its workspace's project, resolved now, before the
+        // spawn; a refusal spawns nothing (e2e-encryption.md "The
+        // `credentials` launch mode", "Before the spawn").
+        let (decision, credential, refused) = match decision {
+            // A launch its guard already refuses (its sender's authority,
+            // hosting, its approval; a delegated launch's fences and
+            // expiry) reads no key: its spawn refuses it as before. (A
+            // delegated launch's own spawn check, which marks the launch
+            // let go, runs once, at the spawn.)
+            agent_auth::Decision::Spawn(_)
+                if self.auth == agent_auth::AuthMode::Credentials && !(self.guard)() =>
+            {
+                (decision, None, None)
+            }
+            agent_auth::Decision::Spawn(_) if self.auth == agent_auth::AuthMode::Credentials => {
+                let mut rows = crate::creds::read::KeptRows::default();
+                let resolved =
+                    crate::runtime::cred_launch::project_of(self.workspace.project.as_deref())
+                        .and_then(|project| self.creds.resolve(Some(project), &mut rows));
+                match resolved {
+                    Ok(credential) => {
+                        request.cred_rows = rows;
+                        (decision, Some(credential), None)
+                    }
+                    Err(refused) => (
+                        agent_auth::Decision::Refuse(refused.refusal),
+                        None,
+                        Some(refused),
+                    ),
+                }
+            }
+            decision => (decision, None, None),
+        };
         Ok(Ready {
             request,
             env: env.env,
             decision,
             bin,
+            credential,
+            refused,
         })
     }
 }
@@ -691,6 +735,42 @@ impl HostBridge {
         self.dir.parent().unwrap_or(&self.dir).join("sign-in")
     }
 
+    /// What resolves a `credentials` launch's credential and its session's
+    /// refreshes (`cred_launch`).
+    pub fn cred_resolver(&self) -> crate::runtime::cred_launch::Resolver {
+        self.work.creds.clone()
+    }
+
+    /// A launch handed out whose spawn boundary said to wait (a delegated
+    /// launch's check, or a `credentials` launch whose refused guard kept
+    /// its key unread, `adopt::NotSpawned::Wait`): out of the launcher's
+    /// hands, queued again to be prepared again; nothing when it was fenced
+    /// meanwhile (its pending entry gone).
+    pub fn launch_again(&mut self, launch: RemoteLaunch) {
+        self.start_view().forget_launch(&launch.request_id);
+        if self.work.pending.contains_key(&launch.request_id) {
+            self.work.launches.push_back(launch);
+        }
+    }
+
+    /// Whether a `credentials` session launched with `profile` may still
+    /// hold a key (each refresh asks): hosting is on (`runtime.toml`
+    /// loads, `enabled`), the profile is still there listing
+    /// `credentials`, and a device list is pinned and opens. Its launcher's
+    /// own later authority isn't asked (the design's refresh re-checks the
+    /// account's Credentials and the cred agent, not who launched).
+    pub fn credentials_allowed(&self, profile: Option<&str>) -> bool {
+        self.work.config.enabled
+            && self.work.config_problem.is_none()
+            && self.list_pinned()
+            && profile
+                .and_then(|id| self.work.config.profile(id))
+                .is_some_and(|p| {
+                    p.auth_modes()
+                        .contains(&crate::runtime::agent_auth::AuthMode::Credentials)
+                })
+    }
+
     /// The managed settings a launch's settings check reads
     /// ([`agent_auth::managed_settings`]; tests: the bridge's own list,
     /// none unless a test sets it, R2-2).
@@ -1013,18 +1093,24 @@ impl HostBridge {
     }
 
     /// What `request_id`'s launch decided before its spawn. `true`: it
-    /// waits for a sign-in (or failed for want of one), nothing more to
-    /// report of it now.
+    /// waits for a sign-in (or failed for want of one, or its credential:
+    /// failed with its detail), nothing more to report of it now.
     pub fn launch_prepared(&mut self, request_id: &str, outcome: Prepared) -> bool {
         self.work.sign_ins.verifying.remove(request_id);
         match outcome {
             Prepared::Checked(check) => self.update_report(request_id, |r| r.checked(check)),
-            Prepared::Refused(refusal) => {
+            Prepared::Refused(refusal, detail) => {
                 self.update_report(request_id, |r| r.refused(refusal));
                 eprintln!(
                     "atem runtime: launch {request_id} refused before its spawn: {}",
                     refusal.as_str()
                 );
+                // A `credentials` refusal says why in its launch's
+                // `detail` too (`host_launch_query`).
+                if let Some(detail) = detail {
+                    self.launch_refused(request_id, detail);
+                    return true;
+                }
             }
             Prepared::SignIn(wait) => {
                 self.launch_signs_in(*wait);

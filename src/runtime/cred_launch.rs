@@ -1,0 +1,365 @@
+//! The `credentials` launch mode on the runtime's side
+//! (designs/agent-auth.md §2; e2e-encryption.md "The `credentials` launch
+//! mode"): the account's Anthropic credential a launch resolves before its
+//! spawn (`RemoteLaunch::prepare`, off the async threads), handed to its
+//! worker in `start` and nowhere else; the refreshes the worker asks for
+//! (`credential_refresh`), resolved off the async threads with the rows
+//! kept since the last one ([`crate::creds::read::KeptRows`]) and answered
+//! on its socket; and `atem cred lock`'s drop, sent to every worker that
+//! holds one.
+//!
+//! The credential lives only in memory: the resolve, the line to the
+//! worker (wiped once written), and the worker's key proxy. Nothing here
+//! logs it; a refusal's words name scopes and names, never a value.
+use super::broker::BrokerSession;
+use super::worker_protocol::{CredentialKind, WireCredential};
+use crate::creds::read::{KeptRows, KeyKind, LaunchRefusal};
+use crate::session::SessionId;
+use atem_client::session::agent_options::Refusal;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// Why no credential resolved: the launch's refusal code (`no_key` or a
+/// `cred_*` one) and words naming the scope and name (never a value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredRefused {
+    pub refusal: Refusal,
+    pub text: String,
+    /// A refresh drops the session's credential at once, whatever the
+    /// code: the session may no longer hold one (the host is no longer
+    /// paired, verified or with its device list pinned and serving).
+    pub drop: bool,
+}
+
+impl CredRefused {
+    pub fn new(refusal: Refusal, text: impl Into<String>) -> Self {
+        Self {
+            refusal,
+            text: text.into(),
+            drop: false,
+        }
+    }
+
+    /// The failed launch's `detail` (`host_launch_query`): its code, the
+    /// read's own detail word when it has one, and its words, plain and
+    /// within host work's 1,024 bytes.
+    pub fn detail(&self) -> String {
+        let text: String = format!(
+            "the account's credential wasn't resolved ({}): {}",
+            self.refusal.as_str(),
+            self.text
+        )
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+        let mut end = text.len().min(1000);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
+    }
+}
+
+impl From<LaunchRefusal> for CredRefused {
+    fn from(r: LaunchRefusal) -> Self {
+        let refusal = Refusal::parse(r.code).unwrap_or(Refusal::CredUnavailable);
+        let text = match r.detail {
+            Some(detail) => format!("{detail}: {}", r.text),
+            None => r.text,
+        };
+        Self {
+            refusal,
+            text,
+            drop: false,
+        }
+    }
+}
+
+/// Resolves a `credentials` session's credential (blocking: call it off the
+/// async threads).
+pub trait CredResolver: Send + Sync + 'static {
+    /// The credential for a launch, or a session, in `project` (its launch
+    /// project key; none when it couldn't be read: `cred_unavailable`,
+    /// never global alone in its place), reading again only the rows whose
+    /// manifest entry changed since `kept` kept them.
+    fn resolve(
+        &self,
+        project: Option<&str>,
+        kept: &mut KeptRows,
+    ) -> Result<WireCredential, CredRefused>;
+}
+
+pub type Resolver = Arc<dyn CredResolver>;
+
+/// The project a credential is read for: a launch's project key; one that
+/// couldn't be read refuses (a global key in place of the project's would
+/// break the project's isolation, e2e-encryption.md "The scope is one
+/// unit").
+pub fn project_of(project: Option<&str>) -> Result<&str, CredRefused> {
+    project.ok_or_else(|| {
+        CredRefused::new(
+            Refusal::CredUnavailable,
+            "the workspace's project couldn't be read; launch again",
+        )
+    })
+}
+
+/// The host's own resolver: `creds::cmd::refresh_anthropic_at` on this
+/// user's profile (the selected Station over HTTP, one `HttpStation` kept
+/// across refreshes; the running cred agent, never an unlock). Step 1 of
+/// "Reading" (a pairing, this device verified, the pinned device list
+/// serving) failing refuses `cred_unavailable` with `drop`: a session's
+/// credential goes at once once the host is unpaired. In debug builds
+/// `ATEM_TEST_CRED_UPSTREAM` sends a resolved credential to a loopback fake
+/// with a dummy in place of its value (`atem-test-<SHA-256 of it>`: the
+/// test can tell it came from the real one, never sent in clear).
+#[derive(Default)]
+#[cfg_attr(test, allow(dead_code))]
+pub struct HostResolver {
+    stations: crate::creds::cmd::StationCache,
+}
+
+impl CredResolver for HostResolver {
+    fn resolve(
+        &self,
+        project: Option<&str>,
+        kept: &mut KeptRows,
+    ) -> Result<WireCredential, CredRefused> {
+        let project = project_of(project)?;
+        let src = crate::profile::Sources::current().map_err(|e| {
+            CredRefused::new(
+                Refusal::CredUnavailable,
+                format!("the atem config can't be read: {e:#}"),
+            )
+        })?;
+        let local = crate::creds::cmd::local(&src).map_err(|failure| CredRefused {
+            drop: true,
+            ..CredRefused::from(crate::creds::read::LaunchRefusal::from(failure))
+        })?;
+        let resolved = crate::creds::cmd::refresh_anthropic_at(
+            &src,
+            &local,
+            Some(project),
+            kept,
+            &self.stations,
+        )?;
+        #[allow(unused_mut)]
+        let (mut upstream, mut value) = (resolved.upstream, resolved.credential);
+        #[cfg(debug_assertions)]
+        if let Some(fake) = super::test_hooks::cred_upstream() {
+            upstream = fake;
+            value = test_dummy(&value);
+        }
+        Ok(WireCredential {
+            kind: match resolved.kind {
+                KeyKind::ApiKey => CredentialKind::ApiKey,
+                KeyKind::AuthToken => CredentialKind::AuthToken,
+            },
+            upstream,
+            value,
+        })
+    }
+}
+
+/// The value a debug build's fake upstream gets in place of `value`
+/// (`ATEM_TEST_CRED_UPSTREAM`): `atem-test-` and its SHA-256 in hex.
+#[cfg(any(test, debug_assertions))]
+pub fn test_dummy(value: &str) -> zeroize::Zeroizing<String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    zeroize::Zeroizing::new(format!("atem-test-{hex}"))
+}
+
+/// The resolver a runtime runs with: the host's own; tests' answer
+/// `cred_unavailable` unless a test sets one.
+pub fn host_resolver() -> Resolver {
+    #[cfg(not(test))]
+    {
+        Arc::new(HostResolver::default())
+    }
+    #[cfg(test)]
+    {
+        Arc::new(Unresolved)
+    }
+}
+
+/// Tests: refuses every resolution `cred_unavailable`.
+#[cfg(test)]
+pub struct Unresolved;
+
+#[cfg(test)]
+impl CredResolver for Unresolved {
+    fn resolve(&self, _: Option<&str>, _: &mut KeptRows) -> Result<WireCredential, CredRefused> {
+        Err(CredRefused::new(
+            Refusal::CredUnavailable,
+            "no resolver in this test",
+        ))
+    }
+}
+
+/// A `credentials` session as the broker knows it: its launch project, the
+/// rows its credential was read from, the refreshes its worker asked for
+/// and not answered yet, and whether one is being resolved.
+#[derive(Default)]
+pub struct CredSession {
+    pub project: Option<String>,
+    /// The profile it was launched with: each refresh checks it still
+    /// lists `credentials`.
+    pub profile: Option<String>,
+    kept: Arc<Mutex<KeptRows>>,
+    asked: Vec<u64>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CredSession {
+    pub fn new(project: Option<String>, profile: Option<String>) -> Self {
+        Self::with_rows(project, profile, KeptRows::default())
+    }
+
+    /// A launch's session, its refreshes starting from the rows its first
+    /// credential was read from.
+    pub fn with_rows(project: Option<String>, profile: Option<String>, rows: KeptRows) -> Self {
+        Self {
+            project,
+            profile,
+            kept: Arc::new(Mutex::new(rows)),
+            ..Default::default()
+        }
+    }
+
+    /// A refresh is asked and not answered yet.
+    pub fn wants(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// The worker asked for refresh `seq`.
+    pub fn ask(&mut self, seq: u64) {
+        // Only the newest matters: the worker awaits one at a time.
+        self.asked.clear();
+        self.asked.push(seq);
+    }
+}
+
+/// Each `credentials` session's refresh its worker asked for, resolved by
+/// `resolver` on a blocking thread and answered on the worker's socket
+/// (`credential` or `credential_refused`, the same `seq`); one at a time per
+/// session. A session `allowed` refuses (its profile no longer lists
+/// `credentials`, hosting is off, no device list is pinned) is answered
+/// `cred_unavailable` with `drop` at once, nothing read: its credential
+/// goes. (The launcher's own later loss of authority isn't checked: the
+/// design's refresh re-checks the account's Credentials and the cred
+/// agent, not who launched.) Called on every pass.
+pub fn refresh_pass(
+    sessions: &mut BTreeMap<SessionId, BrokerSession>,
+    resolver: &Resolver,
+    allowed: &dyn Fn(&CredSession) -> bool,
+) {
+    use std::sync::atomic::Ordering;
+    for session in sessions.values_mut() {
+        let Some(sender) = session.worker_sender() else {
+            continue;
+        };
+        let Some(cred) = session.cred.as_mut() else {
+            continue;
+        };
+        if cred.asked.is_empty() || cred.busy.swap(true, Ordering::SeqCst) {
+            continue;
+        }
+        let Some(seq) = cred.asked.pop() else {
+            cred.busy.store(false, Ordering::SeqCst);
+            continue;
+        };
+        if !allowed(cred) {
+            sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
+                seq: Some(seq),
+                refusal: Refusal::CredUnavailable,
+                drop: true,
+            });
+            cred.busy.store(false, Ordering::SeqCst);
+            continue;
+        }
+        let (resolver, project, kept, busy) = (
+            resolver.clone(),
+            cred.project.clone(),
+            cred.kept.clone(),
+            cred.busy.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let answer = {
+                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                resolver.resolve(project.as_deref(), &mut kept)
+            };
+            let message = match answer {
+                Ok(credential) => super::worker_protocol::BrokerMsg::Credential { seq, credential },
+                Err(refused) => super::worker_protocol::BrokerMsg::CredentialRefused {
+                    seq: Some(seq),
+                    refusal: refused.refusal,
+                    drop: refused.drop,
+                },
+            };
+            sender.send(&message);
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+/// `atem cred lock`: every worker holding a credential drops it at once
+/// (`credential_refused` `cred_locked`, unasked); the next refresh finds
+/// the cred agent locked until an unlock. How many were told.
+pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>) -> usize {
+    let mut told = 0;
+    for session in sessions.values_mut() {
+        if session.cred.is_none() {
+            continue;
+        }
+        if let Some(sender) = session.worker_sender() {
+            sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
+                seq: None,
+                refusal: Refusal::CredLocked,
+                drop: true,
+            });
+            told += 1;
+        }
+    }
+    told
+}
+
+/// `atem cred lock`, its keys wiped: tells a running runtime (never
+/// starting one) to have every `credentials` session drop its credential,
+/// waiting up to 5 s for its answer. Without a runtime, or with its
+/// message lost, each worker's next refresh drops it (the cred agent is
+/// locked), and none keeps one past 10 minutes without a refresh.
+pub async fn tell_runtime_locked() {
+    let locator = super::client::Locator::default_paths();
+    let Ok(Some(mut client)) = super::client::RuntimeClient::existing_at(&locator, true).await
+    else {
+        return;
+    };
+    if client
+        .send(&super::protocol::ClientMsg::CredLock)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Ok(Some(message)) = client.recv().await {
+            match message {
+                super::protocol::RuntimeMsg::Notice { ref text }
+                    if text == super::server::CREDENTIALS_DROPPED =>
+                {
+                    break;
+                }
+                // A runtime of a build before `cred_lock`.
+                super::protocol::RuntimeMsg::Error { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
+#[path = "cred_launch_tests.rs"]
+mod tests;

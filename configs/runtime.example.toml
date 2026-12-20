@@ -138,7 +138,12 @@ enabled = false
 #                              # "env" a key from env_names/env_file (ANTHROPIC_API_KEY,
 #                              # ANTHROPIC_AUTH_TOKEN or CLAUDE_CODE_OAUTH_TOKEN);
 #                              # "none" (also no auth) the CLI as this host set it up,
-#                              # unchecked (Bedrock, Vertex AI or Foundry use it)
+#                              # unchecked (Bedrock, Vertex AI or Foundry use it);
+#                              # "credentials" (Claude only) the account's Anthropic key
+#                              # from Atem Credentials (`atem cred`), the workspace's
+#                              # project scope then global, through a per-session proxy
+#                              # on 127.0.0.1: the agent never holds the key, and a
+#                              # locked cred agent refuses the launch (`atem cred unlock`)
 # principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID"]  # optional; replaces the paired Astation
 # env_names = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]
 # env_file = "/absolute/private/mobile.env"

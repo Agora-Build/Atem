@@ -238,6 +238,9 @@ pub struct BrokerSession {
     /// An interrupted session's worker and agent as last known, until both
     /// are confirmed gone ([`BrokerSession::may_still_run`]).
     processes: Option<Processes>,
+    /// A `credentials` session's launch project and refreshes
+    /// (`cred_launch`): its worker runs the key proxy.
+    pub cred: Option<super::cred_launch::CredSession>,
     /// Its worker and agent were confirmed gone (a pid never comes back as
     /// the same process): not asked again.
     gone: std::sync::atomic::AtomicBool,
@@ -330,6 +333,7 @@ impl BrokerSession {
             history_parts_turn: None,
             pending_gap: None,
             processes: None,
+            cred: None,
             gone: std::sync::atomic::AtomicBool::new(false),
             model: None,
             models: Vec::new(),
@@ -361,7 +365,22 @@ impl BrokerSession {
         session.connect(handle, fresh);
         // Its chat follows the worker's from the start.
         session.chat_synced = true;
+        if request.credentials {
+            session.cred = Some(super::cred_launch::CredSession::with_rows(
+                request.workspace.as_ref().and_then(|w| w.project.clone()),
+                request.profile_id.clone(),
+                request.cred_rows.clone(),
+            ));
+        }
         session
+    }
+
+    /// A sender to its live worker, for answers made off the pass.
+    pub fn worker_sender(&self) -> Option<adopt::WorkerSender> {
+        self.worker
+            .as_ref()
+            .filter(|_| self.state == SessionState::Running)
+            .map(WorkerHandle::sender)
     }
 
     /// What `runtime.log` says once of a live worker adopted at start that
@@ -408,6 +427,14 @@ impl BrokerSession {
                     && handle.info.agent_pid == record.agent_pid
                 {
                     handle.info.agent_start_time = record.agent_start_time;
+                }
+                // A `credentials` session's worker holds its key proxy:
+                // this broker refreshes it for the launch's project.
+                if handle.info.credentials {
+                    session.cred = Some(super::cred_launch::CredSession::new(
+                        record.project_key.clone(),
+                        record.profile_id.clone(),
+                    ));
                 }
                 session.connect(handle, false);
                 session
@@ -1237,6 +1264,21 @@ impl BrokerSession {
             }
             WorkerMsg::Notice { text } => pumped.notices.push(text),
             WorkerMsg::SignIn { needed } => self.sign_in = needed,
+            // The `credentials` mode's refresh (`cred_launch::refresh_pass`
+            // answers it); a worker the broker knows no credentials of is
+            // answered at once.
+            WorkerMsg::CredentialRefresh { seq } => match self.cred.as_mut() {
+                Some(cred) => cred.ask(seq),
+                None => {
+                    if let Some(sender) = self.worker_sender() {
+                        sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
+                            seq: Some(seq),
+                            refusal: atem_client::session::agent_options::Refusal::CredUnavailable,
+                            drop: true,
+                        });
+                    }
+                }
+            },
             WorkerMsg::PromptsHeld { why, all } => {
                 self.held = why;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);
@@ -1408,7 +1450,13 @@ impl Launcher {
         let handle = match self {
             Launcher::Process(paths) => adopt::spawn(&paths, &request, Some(env)).await?,
             #[cfg(test)]
-            Launcher::InProcess(in_process) => in_process.spawn(request.clone(), env).await?,
+            Launcher::InProcess(in_process) => {
+                let start = adopt::Start {
+                    env: Some(env),
+                    credential: None,
+                };
+                in_process.spawn_with(request.clone(), start).await?
+            }
         };
         let path = super::worker::record_path(&state, request.session_id.as_str());
         let created_at_ms = super::worker::read_record(&path)
@@ -1420,18 +1468,28 @@ impl Launcher {
         self,
         request: SpawnRequest,
         env: LaunchEnv,
+        credential: Option<super::worker_protocol::WireCredential>,
         guard: adopt::SpawnGuard,
         check: Option<adopt::PreSpawnCheck>,
     ) -> anyhow::Result<(WorkerHandle, u64)> {
         let state = self.state().to_path_buf();
+        let start = adopt::Start {
+            env: Some(env),
+            credential,
+        };
         let handle = match self {
             Launcher::Process(paths) => {
-                adopt::spawn_guarded(&paths, &request, Some(env), Some(guard), check).await?
+                adopt::spawn_guarded(&paths, &request, start, Some(guard), check).await?
             }
             #[cfg(test)]
             Launcher::InProcess(in_process) => {
                 adopt::before_spawn(Some(&guard), check.as_ref())?;
-                in_process.spawn(request.clone(), env).await?
+                // As `adopt::spawn_guarded`: a credentials launch without
+                // its credential waits to be prepared again.
+                if request.credentials && start.credential.is_none() {
+                    return Err(adopt::NotSpawned::Wait.into());
+                }
+                in_process.spawn_with(request.clone(), start).await?
             }
         };
         let path = super::worker::record_path(&state, request.session_id.as_str());
@@ -1455,11 +1513,48 @@ pub struct InProcess {
 #[cfg(test)]
 pub const NO_CODEX_HOOKS: &str = "ATEM_TEST_NO_CODEX_HOOKS";
 
+/// In a launch environment: the file the in-process worker reads its cred
+/// agent's state from (`worker_creds::WorkerCreds::from_file`).
+#[cfg(test)]
+pub const CRED_AGENT_FILE: &str = "ATEM_TEST_CRED_AGENT";
+/// In a launch environment: the in-process worker's refresh interval and
+/// answer wait, in ms.
+#[cfg(test)]
+pub const CRED_REFRESH_MS: &str = "ATEM_TEST_CRED_REFRESH_MS";
+
+/// The in-process worker's credentials settings, from `env`'s markers.
+#[cfg(test)]
+fn in_process_creds(env: &LaunchEnv) -> crate::runtime::worker_creds::WorkerCreds {
+    let var = |name: &str| {
+        env.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    let mut times = crate::runtime::worker_creds::CredTimes::default();
+    if let Some(ms) = var(CRED_REFRESH_MS).and_then(|v| v.parse::<u64>().ok()) {
+        times.every = std::time::Duration::from_millis(ms);
+        times.answer_wait = std::time::Duration::from_millis(ms);
+    }
+    crate::runtime::worker_creds::WorkerCreds::from_file(
+        times,
+        var(CRED_AGENT_FILE).map(PathBuf::from),
+    )
+}
+
 #[cfg(test)]
 impl InProcess {
-    async fn spawn(self, request: SpawnRequest, env: LaunchEnv) -> anyhow::Result<WorkerHandle> {
+    async fn spawn_with(
+        self,
+        request: SpawnRequest,
+        start: adopt::Start,
+    ) -> anyhow::Result<WorkerHandle> {
         use super::worker::{self, WorkerOptions};
+        let env = start.env.clone().unwrap_or_default();
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow::anyhow!(e))?;
+        if request.credentials != start.credential.is_some() {
+            anyhow::bail!("a credentials launch carries its credential, and only it");
+        }
         let sid = request.session_id.to_string();
         let project_key = adopt::launch_project(&request).await;
         let spec = super::worker_protocol::WorkerSpec::of(
@@ -1483,6 +1578,7 @@ impl InProcess {
             // so (tests of Codex without chat).
             approval_script: (!env.0.iter().any(|(k, _)| k == NO_CODEX_HOOKS))
                 .then(|| self.chat_root.join("approval-hook.sh")),
+            creds: in_process_creds(&env),
         };
         let socket = spec.socket.clone();
         tokio::spawn(worker::serve(spec, listener, options));
@@ -1492,7 +1588,7 @@ impl InProcess {
             pid,
             start_time: None,
         };
-        WorkerHandle::connect(&socket, &expect, Some(Some(env))).await
+        WorkerHandle::connect_with(&socket, &expect, Some(start)).await
     }
 }
 

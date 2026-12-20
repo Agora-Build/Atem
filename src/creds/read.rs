@@ -41,7 +41,7 @@ use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use zeroize::Zeroizing;
 
-use super::station::{CredStation, StationError};
+use super::station::{CredStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredNameRow, CredScope, LIST_UNAVAILABLE};
 use crate::memory::grant::GrantWire;
@@ -209,10 +209,7 @@ impl KeyKind {
     }
 
     /// How the key proxy sends it upstream (the vectors' `header`).
-    #[allow(
-        dead_code,
-        reason = "the credentials launch mode's key proxy reads it (not built yet)"
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn header(self) -> &'static str {
         match self {
             KeyKind::ApiKey => "x-api-key",
@@ -226,10 +223,6 @@ pub const AUTH_TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
 pub const BASE_URL: &str = "ANTHROPIC_BASE_URL";
 
 /// The launch mode's credential, all from one scope.
-#[allow(
-    dead_code,
-    reason = "the credentials launch mode reads it (not built yet)"
-)]
 pub struct Resolved {
     pub scope: Scope,
     pub kind: KeyKind,
@@ -302,6 +295,63 @@ pub fn scope_words(scope: &Scope) -> String {
     match scope {
         Scope::Global => "the global scope".into(),
         Scope::Project(key) => format!("the project scope ({key})"),
+    }
+}
+
+/// The rows a `credentials` session's credential was last read from, kept
+/// between its refreshes ("The `credentials` launch mode", "While the
+/// session runs"): a refresh reads a row again only when its manifest
+/// entry changed (no fetch logged a minute), else it checks the row it kept
+/// again, its signer at the committed head included, and the cred agent
+/// opens it again. Ciphertexts and signed statements only; the values are
+/// never kept here.
+#[derive(Default, Clone)]
+pub struct KeptRows {
+    rows: BTreeMap<([u8; 32], [u8; 32]), KeptRow>,
+}
+
+impl std::fmt::Debug for KeptRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeptRows({})", self.rows.len())
+    }
+}
+
+#[derive(Clone)]
+struct KeptRow {
+    view: RowView,
+    version: u64,
+    ct_hash: Hash32,
+}
+
+impl KeptRows {
+    /// How many rows are kept.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The kept row of `name_hmac` in `manifest`'s scope, when it is still
+    /// that manifest's entry (its version and `ct_hash`).
+    fn current(&self, manifest: &PinnedManifest, name_hmac: &Hash32) -> Option<&RowView> {
+        let kept = self.rows.get(&(manifest.scope_hmac.0, name_hmac.0))?;
+        let entry = manifest.entry(name_hmac)?;
+        (entry.version == kept.version && entry.ct_hash == kept.ct_hash).then_some(&kept.view)
+    }
+
+    fn keep(&mut self, scope_hmac: &Hash32, name_hmac: &Hash32, view: RowView, row: &Row) {
+        self.rows.insert(
+            (scope_hmac.0, name_hmac.0),
+            KeptRow {
+                view,
+                version: row.version,
+                ct_hash: row.ct_hash,
+            },
+        );
+    }
+
+    /// Only the rows of `used` stay (the resolution's own).
+    fn retain(&mut self, used: &[([u8; 32], [u8; 32])]) {
+        self.rows.retain(|key, _| used.contains(key));
     }
 }
 
@@ -706,13 +756,29 @@ impl Reader<'_> {
         grant: &GrantWire,
         name_hmac: &Hash32,
     ) -> Result<(Row, Zeroizing<String>), Stop> {
-        let served = self
-            .station
-            .row(&manifest.scope_hmac, name_hmac)
-            .map_err(Failure::station)?
-            .ok_or_else(|| {
-                Stop::Stale(Failure::unavailable("the row of a listed name didn't come"))
-            })?;
+        self.value_kept(manifest, grant, name_hmac, None)
+    }
+
+    /// [`Reader::value`], first from `kept` when it holds the row of
+    /// `name_hmac` at its manifest entry (no Station fetch: checked again
+    /// all the same), and keeping the row read there.
+    fn value_kept(
+        &self,
+        manifest: &PinnedManifest,
+        grant: &GrantWire,
+        name_hmac: &Hash32,
+        mut kept: Option<&mut KeptRows>,
+    ) -> Result<(Row, Zeroizing<String>), Stop> {
+        let served = match kept.as_ref().and_then(|k| k.current(manifest, name_hmac)) {
+            Some(view) => view.clone(),
+            None => self
+                .station
+                .row(&manifest.scope_hmac, name_hmac)
+                .map_err(Failure::station)?
+                .ok_or_else(|| {
+                    Stop::Stale(Failure::unavailable("the row of a listed name didn't come"))
+                })?,
+        };
         let row = signed_of(&served.row)?;
         let checked = check_row(
             self.list,
@@ -727,6 +793,9 @@ impl Reader<'_> {
             .agent
             .cred_open(grant, &served.row, &served.value)
             .map_err(Failure::agent)?;
+        if let Some(kept) = kept.as_mut() {
+            kept.keep(&manifest.scope_hmac, name_hmac, served, &checked);
+        }
         Ok((checked, value))
     }
 
@@ -884,7 +953,7 @@ impl Reader<'_> {
     /// `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`;
     /// the credential, its kind and the base URL all from that one scope.
     pub fn resolve_anthropic(&self, order: &[Scope]) -> Result<Resolved, LaunchRefusal> {
-        match self.resolve(order, true)? {
+        match self.resolve(order, true, None)? {
             Resolution::Resolved(r) => Ok(r),
             Resolution::Previewed(_) => unreachable!("values were read"),
         }
@@ -894,13 +963,36 @@ impl Reader<'_> {
     /// same walk on the directory, the grants and the manifests only (no
     /// value read, no fetch logged), so it can't check a value's form.
     pub fn preview_anthropic(&self, order: &[Scope]) -> Result<Previewed, LaunchRefusal> {
-        match self.resolve(order, false)? {
+        match self.resolve(order, false, None)? {
             Resolution::Previewed(p) => Ok(p),
             Resolution::Resolved(_) => unreachable!("no value was read"),
         }
     }
 
-    fn resolve(&self, order: &[Scope], values: bool) -> Result<Resolution, LaunchRefusal> {
+    /// A `credentials` session's refresh ("While the session runs"): the
+    /// whole of [`Reader::resolve_anthropic`] (the directory against the
+    /// floor, this read's grants, the manifest, an unlocked cred agent),
+    /// but a row is fetched again only when its manifest entry changed
+    /// since `kept` kept it; otherwise the kept row is checked again (its
+    /// signer at the committed head included) and opened again. `kept`
+    /// then holds only this resolution's rows.
+    pub fn refresh_anthropic(
+        &self,
+        order: &[Scope],
+        kept: &mut KeptRows,
+    ) -> Result<Resolved, LaunchRefusal> {
+        match self.resolve(order, true, Some(kept))? {
+            Resolution::Resolved(r) => Ok(r),
+            Resolution::Previewed(_) => unreachable!("values were read"),
+        }
+    }
+
+    fn resolve(
+        &self,
+        order: &[Scope],
+        values: bool,
+        mut kept: Option<&mut KeptRows>,
+    ) -> Result<Resolution, LaunchRefusal> {
         const NAMES: [&str; 3] = [API_KEY, AUTH_TOKEN, BASE_URL];
         // The walk's outcome is a decision (a resolution or one of its
         // refusals) or a failure; only failures go through `Stop`.
@@ -946,7 +1038,10 @@ impl Reader<'_> {
                     })));
                 }
                 let key_hmac = &names[if kind == KeyKind::ApiKey { 0 } else { 1 }];
-                let (_, credential) = reader.value(&manifest, &grant, key_hmac).map_err(at)?;
+                let mut used = vec![(scope_hmac.0, key_hmac.0)];
+                let (_, credential) = reader
+                    .value_kept(&manifest, &grant, key_hmac, kept.as_deref_mut())
+                    .map_err(at)?;
                 if !key_ok(&credential) {
                     return Ok(Err(LaunchRefusal::no_key(
                         scope,
@@ -958,7 +1053,10 @@ impl Reader<'_> {
                     )));
                 }
                 let upstream = if url {
-                    let (_, base) = reader.value(&manifest, &grant, &names[2]).map_err(at)?;
+                    used.push((scope_hmac.0, names[2].0));
+                    let (_, base) = reader
+                        .value_kept(&manifest, &grant, &names[2], kept.as_deref_mut())
+                        .map_err(at)?;
                     if !base_url_ok(&base) {
                         return Ok(Err(LaunchRefusal::no_key(
                             scope,
@@ -972,6 +1070,9 @@ impl Reader<'_> {
                 } else {
                     DEFAULT_UPSTREAM.to_string()
                 };
+                if let Some(kept) = kept.as_deref_mut() {
+                    kept.retain(&used);
+                }
                 return Ok(Ok(Resolution::Resolved(Resolved {
                     scope: scope.clone(),
                     kind,

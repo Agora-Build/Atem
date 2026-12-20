@@ -71,6 +71,8 @@ async fn start_with(
         workspace_id: None,
         dir_id: None,
         no_repo_config: false,
+        credentials: false,
+        profile_id: None,
     };
     let listener = worker::listen(&spec.socket).unwrap();
     let extra = extra_env(dir.path());
@@ -85,6 +87,7 @@ async fn start_with(
         linger: Duration::from_secs(2),
         claude_approvals: true,
         approval_script: Some(dir.path().join("approval-hook.sh")),
+        creds: crate::runtime::worker_creds::WorkerCreds::from_file(Default::default(), None),
     };
     let served = tokio::spawn(worker::serve(spec.clone(), listener, options));
     let running = Running { dir, spec, served };
@@ -444,6 +447,8 @@ fn gone_record(state: &Path) -> WorkerRecord {
         exited: None,
         project_key: None,
         workspace_id: None,
+        credentials: false,
+        profile_id: None,
     }
 }
 
@@ -529,6 +534,8 @@ fn records_and_specs_are_private_files() {
         workspace_id: None,
         dir_id: None,
         no_repo_config: false,
+        credentials: false,
+        profile_id: None,
     };
     worker::write_spec(&state, &spec).unwrap();
     let text = std::fs::read_to_string(worker::spec_path(&state, &spec.session_id)).unwrap();
@@ -601,6 +608,8 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         workspace_id: None,
         dir_id: None,
         no_repo_config: false,
+        credentials: false,
+        profile_id: None,
     };
     let listener = worker::listen(&spec.socket).unwrap();
     let options = WorkerOptions {
@@ -614,6 +623,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         linger: Duration::from_secs(2),
         claude_approvals: true,
         approval_script: Some(dir.path().join("approval-hook.sh")),
+        creds: crate::runtime::worker_creds::WorkerCreds::from_file(Default::default(), None),
     };
     let served = tokio::spawn(worker::serve(spec.clone(), listener, options));
     // Connects and says nothing, and stays.

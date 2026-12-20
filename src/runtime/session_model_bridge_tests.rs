@@ -48,6 +48,9 @@ async fn claude(
         cols: 80,
         workspace: None,
         no_repo_config: false,
+        cred_rows: Default::default(),
+        credentials: false,
+        profile_id: None,
     };
     let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat/fake-claude.sh");
     let mut vars = vec![

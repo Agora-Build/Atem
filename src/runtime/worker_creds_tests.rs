@@ -1,0 +1,386 @@
+//! The worker's credential and its refreshes (`worker_creds`), with dummy
+//! keys: what the key proxy is handed, when the broker is asked again, and
+//! what each answer does to the credential held.
+use super::*;
+
+const KEY: &str = "sk-ant-dummy-worker-0001";
+const NEWER: &str = "sk-ant-dummy-worker-0002";
+
+fn credential(value: &str) -> WireCredential {
+    WireCredential {
+        kind: CredentialKind::ApiKey,
+        upstream: "https://api.anthropic.com".into(),
+        value: value.to_string().into(),
+    }
+}
+
+fn value_of(source: &CredSource) -> Option<String> {
+    let key = source.current().ok()?;
+    match &key.header {
+        KeyHeader::XApiKey(v) | KeyHeader::Bearer(v) => Some(v.to_string()),
+    }
+}
+
+/// The launch's credential is handed out as one `Arc` until a refresh
+/// resolves another (the same one again keeps the `Arc`, so the proxy
+/// keeps its client); an auth token goes as `Authorization: Bearer`.
+#[test]
+fn the_credential_is_held_until_a_refresh_changes_it() {
+    let source = CredSource::new(credential(KEY));
+    let first = source.current().unwrap();
+    assert_eq!(value_of(&source).as_deref(), Some(KEY));
+    source.resolved(credential(KEY));
+    assert!(Arc::ptr_eq(&first, &source.current().unwrap()), "kept");
+    source.resolved(credential(NEWER));
+    let newer = source.current().unwrap();
+    assert!(!Arc::ptr_eq(&first, &newer));
+    assert_eq!(value_of(&source).as_deref(), Some(NEWER));
+    source.resolved(WireCredential {
+        kind: CredentialKind::AuthToken,
+        ..credential(NEWER)
+    });
+    assert!(matches!(
+        source.current().unwrap().header,
+        KeyHeader::Bearer(_)
+    ));
+    // The upstream is part of the credential too.
+    let token = source.current().unwrap();
+    source.resolved(WireCredential {
+        kind: CredentialKind::AuthToken,
+        upstream: "https://gateway.example.com/v1".into(),
+        value: NEWER.to_string().into(),
+    });
+    assert!(!Arc::ptr_eq(&token, &source.current().unwrap()));
+    assert_eq!(
+        source.current().unwrap().base_url,
+        "https://gateway.example.com/v1"
+    );
+}
+
+/// `cred_locked`, `cred_no_grant`, `no_key` and `cred_integrity` drop the
+/// credential at once, each answered with its own refusal; a refresh that
+/// resolves again brings it back.
+#[test]
+fn a_hard_refusal_drops_the_credential_at_once() {
+    for (refusal, proxy) in [
+        (Refusal::CredLocked, ProxyRefusal::Locked),
+        (Refusal::CredNoGrant, ProxyRefusal::NoGrant),
+        (Refusal::NoKey, ProxyRefusal::NoKey),
+        (Refusal::CredIntegrity, ProxyRefusal::Integrity),
+    ] {
+        let source = CredSource::new(credential(KEY));
+        source.refused(refusal);
+        assert_eq!(source.current().err(), Some(proxy), "{refusal:?}");
+        assert!(!source.holds());
+        // A request found none: a refresh is wanted.
+        assert_eq!(source.asked(), (false, true));
+        source.resolved(credential(KEY));
+        assert_eq!(value_of(&source).as_deref(), Some(KEY));
+    }
+}
+
+/// `cred_unavailable` keeps the last credential until its window since
+/// the last refresh that resolved it ends, then drops it
+/// (`cred_unavailable`).
+#[test]
+fn unavailable_keeps_the_credential_for_its_window() {
+    let source = CredSource::keeping(credential(KEY), Duration::from_millis(300));
+    source.refused(Refusal::CredUnavailable);
+    assert_eq!(value_of(&source).as_deref(), Some(KEY));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Unavailable));
+    // A resolve restarts the window.
+    source.resolved(credential(KEY));
+    std::thread::sleep(Duration::from_millis(200));
+    source.expire();
+    assert!(source.holds());
+    assert_eq!(KEEP_UNAVAILABLE, Duration::from_secs(600));
+}
+
+/// An upstream 401 for the credential held asks a refresh at once; one for
+/// a credential already swapped out doesn't.
+#[test]
+fn a_401_for_the_held_credential_asks_a_refresh() {
+    let source = CredSource::new(credential(KEY));
+    let old = source.current().unwrap();
+    source.resolved(credential(NEWER));
+    source.invalidate(&old);
+    assert_eq!(source.asked(), (false, false));
+    let held = source.current().unwrap();
+    source.invalidate(&held);
+    assert_eq!(source.asked(), (true, false));
+    source.clear_asked();
+    assert_eq!(source.asked(), (false, false));
+}
+
+fn times(every: Duration, answer_wait: Duration) -> CredTimes {
+    CredTimes {
+        every,
+        answer_wait,
+        keep: KEEP_UNAVAILABLE,
+    }
+}
+
+/// When the broker is asked: every `every`, at once after a 401, soon
+/// (10 s apart) while a request finds none; one at a time. Only the answer
+/// to the refresh awaited applies.
+#[test]
+fn refreshes_are_asked_when_due_and_answered_by_seq() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(
+        source.clone(),
+        times(Duration::from_millis(200), ANSWER_WAIT),
+    );
+    assert_eq!(r.due(true), Due::Nothing, "just resolved");
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert_eq!(r.due(true), Due::Nothing, "one at a time");
+    // Another seq's answer is dropped; its own applies.
+    r.credential(7, credential(NEWER));
+    assert_eq!(value_of(&source).as_deref(), Some(KEY));
+    r.credential(1, credential(NEWER));
+    assert_eq!(value_of(&source).as_deref(), Some(NEWER));
+    // A 401: at once (a minute between periodic ones from here).
+    let mut r = Refreshes::new(source.clone(), CredTimes::default());
+    assert_eq!(r.due(true), Due::Nothing);
+    let held = source.current().unwrap();
+    source.invalidate(&held);
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(r.refused(Some(1), Refusal::CredNoGrant, false));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::NoGrant));
+    // No credential, a request found none: not before WANTED_GAP.
+    assert_eq!(r.due(true), Due::Nothing);
+    // The broker went away: its answer never comes, ask again.
+    let mut r = Refreshes::new(
+        CredSource::new(credential(KEY)),
+        times(Duration::ZERO, ANSWER_WAIT),
+    );
+    assert_eq!(r.due(true), Due::Ask(1));
+    r.disconnected();
+    assert_eq!(r.due(true), Due::Ask(2));
+    assert_eq!(ANSWER_WAIT, Duration::from_secs(30));
+    assert_eq!(REFRESH_EVERY, Duration::from_secs(60));
+}
+
+/// `cred_unavailable` marked `drop` (the session may no longer hold a key)
+/// drops at once; unmarked, it keeps the credential within its window.
+#[test]
+fn an_unavailable_answer_marked_drop_drops_at_once() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(!r.refused(Some(1), Refusal::CredUnavailable, false));
+    assert!(source.holds());
+    // Kept only while the cred agent is unlocked: it is asked next.
+    assert_eq!(r.due(true), Due::Probe);
+    assert!(!r.probed(AgentState::Unlocked));
+    assert_eq!(r.due(true), Due::Ask(2));
+    assert!(r.refused(Some(2), Refusal::CredUnavailable, true));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Unavailable));
+}
+
+/// A `cred_unavailable` answer with the cred agent locked (the runtime
+/// failed before it asked the agent, at the Station's address say): the
+/// worker's own probe drops the key at once.
+#[test]
+fn an_unavailable_answer_with_the_agent_locked_drops_the_key() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(!r.refused(Some(1), Refusal::CredUnavailable, false));
+    assert_eq!(r.due(true), Due::Probe);
+    assert!(r.probed(AgentState::Locked));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Locked));
+}
+
+/// The key's own buffer is locked, best effort, never the process: a
+/// worker holding one keeps a tiny `VmLck` (Linux), and a failure changes
+/// nothing else.
+#[test]
+fn only_the_keys_pages_are_locked() {
+    let source = CredSource::new(credential(KEY));
+    assert!(source.holds());
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let locked_kb: u64 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmLck:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap();
+        assert!(
+            locked_kb < 1024,
+            "VmLck {locked_kb} kB: more than the key's pages"
+        );
+    }
+}
+
+/// No broker to ask (no runtime, or one restarting): the refresh asks the
+/// cred agent itself. Locked or not running drops the credential at once
+/// (`cred_locked`: `atem cred lock` with no runtime) and voids earlier
+/// asks; unlocked, or no answer, keeps it within its window. One probe at
+/// a time.
+#[test]
+fn with_no_broker_the_cred_agent_is_asked() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(false), Due::Probe);
+    assert_eq!(r.due(false), Due::Nothing, "one probe at a time");
+    assert!(!r.probed(AgentState::Unlocked));
+    assert!(source.holds(), "unlocked: a runtime's failure, the window");
+    assert_eq!(r.due(false), Due::Probe);
+    assert!(!r.probed(AgentState::Unknown));
+    assert!(source.holds());
+    assert_eq!(r.due(false), Due::Probe);
+    assert!(r.probed(AgentState::Locked));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Locked));
+    // A probe's answer with no probe asked does nothing.
+    assert!(!r.probed(AgentState::Locked));
+}
+
+/// An asked refresh unanswered for `answer_wait` asks the cred agent: a
+/// locked one drops the credential, and the late answer is ignored.
+#[test]
+fn an_unanswered_refresh_asks_the_cred_agent() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(
+        source.clone(),
+        times(Duration::ZERO, Duration::from_millis(100)),
+    );
+    let Due::Ask(seq) = r.due(true) else {
+        panic!("a refresh is due")
+    };
+    assert_eq!(r.due(true), Due::Nothing);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(r.due(true), Due::Probe);
+    assert!(r.probed(AgentState::Locked));
+    r.credential(seq, credential(KEY));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Locked), "late");
+}
+
+/// A probe that began before a refresh resolved the credential is stale:
+/// its `locked` drops nothing.
+#[test]
+fn a_probe_older_than_a_resolve_drops_nothing() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    assert_eq!(r.due(false), Due::Probe);
+    std::thread::sleep(Duration::from_millis(5));
+    source.resolved(credential(NEWER));
+    assert!(!r.probed(AgentState::Locked));
+    assert_eq!(value_of(&source).as_deref(), Some(NEWER));
+}
+
+/// `atem cred lock` (an unasked `cred_locked`) drops the credential at
+/// once, and an answer to a refresh asked before it (a resolve that
+/// finished just after the lock) never brings it back; the next refresh's
+/// answer does.
+#[test]
+fn a_lock_drops_the_credential_and_outruns_earlier_answers() {
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
+    let Due::Ask(asked) = r.due(true) else {
+        panic!("a refresh is due")
+    };
+    assert!(r.refused(None, Refusal::CredLocked, true));
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Locked));
+    r.credential(asked, credential(KEY));
+    assert_eq!(
+        source.current().err(),
+        Some(ProxyRefusal::Locked),
+        "ignored"
+    );
+    let Due::Ask(next) = r.due(true) else {
+        panic!("a refresh is due")
+    };
+    assert!(next > asked);
+    r.credential(next, credential(KEY));
+    assert_eq!(value_of(&source).as_deref(), Some(KEY));
+}
+
+/// The agent's environment: no provider key name (whatever it held), the
+/// proxy's two, and `NO_PROXY`/`no_proxy` with `127.0.0.1` and `localhost`
+/// added once to what they held.
+#[test]
+fn the_agent_gets_the_proxy_and_no_key() {
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+        ("PATH", "/bin"),
+        ("ANTHROPIC_API_KEY", "sk-real"),
+        ("ANTHROPIC_BASE_URL", "https://elsewhere"),
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("NO_PROXY", "corp.example, localhost"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    let env = agent_env(
+        vars,
+        [
+            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:4242".into()),
+            ("ANTHROPIC_AUTH_TOKEN", "token".into()),
+        ],
+    );
+    let get = |name: &str| -> Vec<String> {
+        env.iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .collect()
+    };
+    assert!(get("ANTHROPIC_API_KEY").is_empty());
+    assert!(get("CLAUDE_CODE_USE_BEDROCK").is_empty());
+    assert_eq!(get("ANTHROPIC_BASE_URL"), ["http://127.0.0.1:4242"]);
+    assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), ["token"]);
+    assert_eq!(get("NO_PROXY"), ["corp.example,localhost,127.0.0.1"]);
+    assert_eq!(get("no_proxy"), ["127.0.0.1,localhost"]);
+    assert_eq!(get("PATH"), ["/bin"]);
+}
+
+/// The proxy takes an `http://` loopback upstream only in a test or debug
+/// build, and only for a credential that names one.
+#[test]
+fn an_http_upstream_is_allowed_only_for_a_loopback_fake() {
+    assert!(
+        proxy_limits(&WireCredential {
+            upstream: "http://127.0.0.1:9".into(),
+            ..credential(KEY)
+        })
+        .allow_http_loopback
+    );
+    assert!(!proxy_limits(&credential(KEY)).allow_http_loopback);
+}
+
+/// The proxy refuses a request with each refusal's status while no
+/// credential is held, without reaching any upstream.
+#[tokio::test]
+async fn the_proxy_answers_a_dropped_credential_with_its_code() {
+    let source = CredSource::new(credential(KEY));
+    let proxy = crate::runtime::key_proxy::start(source.clone(), proxy_limits(&credential(KEY)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (refusal, status, code) in [
+        (Refusal::CredLocked, 503, "cred_locked"),
+        (Refusal::CredNoGrant, 403, "cred_no_grant"),
+        (Refusal::NoKey, 401, "no_key"),
+        (Refusal::CredIntegrity, 403, "cred_integrity"),
+    ] {
+        source.drop_now(refusal);
+        let resp = client
+            .post(format!("http://127.0.0.1:{}/v1/messages", proxy.port()))
+            .bearer_auth(proxy.token())
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{refusal:?}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{code}:")),
+            "{body}"
+        );
+    }
+    proxy.shutdown().await;
+}

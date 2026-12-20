@@ -28,7 +28,7 @@ use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::Exit;
-use super::read::{Failure, LaunchRefusal, Previewed, Reader, Resolved, scope_words};
+use super::read::{Failure, KeptRows, LaunchRefusal, Previewed, Reader, Resolved, scope_words};
 use super::station::{CredStation, DeviceView, HttpStation, NameView, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::CRED_LOCKED;
@@ -250,6 +250,16 @@ fn station(
             .map(|s| Box::new(s) as Box<dyn CredStation + Send>)
             .map_err(Failure::station);
     }
+    let (base, session) = http_target(src)?;
+    HttpStation::new(&base, &local.device.device_id, &session)
+        .map(|s| Box::new(s) as Box<dyn CredStation + Send>)
+        .map_err(Failure::station)
+}
+
+/// The selected Station's origin and the pairing's session.
+fn http_target(
+    src: &crate::profile::Sources,
+) -> Result<(String, zeroize::Zeroizing<String>), Failure> {
     let paired = paired(src)?;
     // The relay `atem_id` the selection was made for (none stored: no
     // selection can be this host's, so `astation_relay_url`).
@@ -259,9 +269,21 @@ fn station(
             "the selected Station can't be read ({e:#})"
         )))
     })?;
-    HttpStation::new(&base, &local.device.device_id, &paired.session_id)
-        .map(|s| Box::new(s) as Box<dyn CredStation + Send>)
-        .map_err(Failure::station)
+    Ok((base, zeroize::Zeroizing::new(paired.session_id)))
+}
+
+/// One `HttpStation` kept across a runtime's `credentials` refreshes (its
+/// runtime and its client's pooled TLS connection), made again when the
+/// Station's origin, this device or the pairing's session changed. One
+/// read at a time uses it (the reads of every session wait their turn).
+#[derive(Default)]
+pub struct StationCache(std::sync::Mutex<Option<CachedStation>>);
+
+pub struct CachedStation {
+    base: String,
+    device_id: String,
+    session: zeroize::Zeroizing<String>,
+    station: HttpStation,
 }
 
 /// A Station whose first `GET device` was taken before the cred agent was
@@ -566,9 +588,11 @@ fn launch_reader<T>(
 /// The `credentials` launch mode's credential for a launch in `project_key`
 /// ("The `credentials` launch mode"; `Reader::resolve_anthropic`), for the
 /// launch to call before its spawn (blocking; never asks for an unlock).
+/// The launch mode itself calls [`refresh_anthropic`], which keeps the rows
+/// for its session's refreshes.
 #[allow(
     dead_code,
-    reason = "the credentials launch mode calls it (not built yet)"
+    reason = "the read path's entry for a caller that keeps no rows"
 )]
 pub fn resolve_anthropic(
     src: &crate::profile::Sources,
@@ -579,11 +603,71 @@ pub fn resolve_anthropic(
     })
 }
 
+/// The `credentials` launch mode's resolution with the rows `kept` kept
+/// (`Reader::refresh_anthropic`): the launch's first one (`kept` empty)
+/// and each refresh of its session (blocking; never asks for an unlock),
+/// step 1 (`local`) taken by the caller, the Station from `cache` (in
+/// debug builds `ATEM_TEST_CRED_STATION`'s stand-in instead, uncached).
+#[cfg_attr(test, allow(dead_code))]
+pub fn refresh_anthropic_at(
+    src: &crate::profile::Sources,
+    local: &Local,
+    project_key: Option<&str>,
+    kept: &mut KeptRows,
+    cache: &StationCache,
+) -> Result<Resolved, LaunchRefusal> {
+    let order = Scope::read_order(project_key).map_err(|r| {
+        LaunchRefusal::from(Failure::new(
+            1,
+            RefusalClass::Malformed.code(),
+            format!("the launch's project key: {}", r.reason),
+        ))
+    })?;
+    // The cred agent first: a locked or stopped one is `cred_locked` before
+    // anything else is set up (a refresh that failed on the Station's
+    // address first would only answer `cred_unavailable`).
+    let agent = ready(running_agent())?;
+    let read =
+        |station: &dyn CredStation, kept: &mut KeptRows| -> Result<Resolved, LaunchRefusal> {
+            Reader {
+                list: &local.list,
+                device: &local.device,
+                cred: &local.cred,
+                station,
+                agent: agent.as_ref(),
+            }
+            .refresh_anthropic(&order, kept)
+        };
+    #[cfg(debug_assertions)]
+    if crate::runtime::test_hooks::cred_station().is_some() {
+        let station = station(src, local)?;
+        return read(station.as_ref(), kept);
+    }
+    let (base, session) = http_target(src)?;
+    let mut slot = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+    let current = slot.as_ref().is_some_and(|c| {
+        c.base == base && c.device_id == local.device.device_id && *c.session == *session
+    });
+    if !current {
+        let station =
+            HttpStation::new(&base, &local.device.device_id, &session).map_err(Failure::station)?;
+        *slot = Some(CachedStation {
+            base,
+            device_id: local.device.device_id.clone(),
+            session,
+            station,
+        });
+    }
+    let cached = slot.as_ref().expect("made above");
+    read(&cached.station, kept)
+}
+
 /// The launch sheet's preview (`Reader::preview_anthropic`): manifests
-/// only, no value read.
+/// only, no value read. Not asked over the wire yet (Astation's launch
+/// sheets may: agent-auth.md §3).
 #[allow(
     dead_code,
-    reason = "the credentials launch mode calls it (not built yet)"
+    reason = "no op asks for the preview yet (designs/agent-auth.md §3)"
 )]
 pub fn preview_anthropic(
     src: &crate::profile::Sources,

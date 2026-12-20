@@ -455,6 +455,9 @@ pub struct WorkerOptions {
     /// The stable hook script Codex's hooks.json names, when Atem's Codex
     /// hooks are on (`[codex] hooks = true`).
     pub approval_script: Option<PathBuf>,
+    /// A `credentials` session's windows and how the worker asks the cred
+    /// agent itself (`worker_creds::WorkerCreds`).
+    pub creds: super::worker_creds::WorkerCreds,
 }
 
 /// One broker connection.
@@ -488,17 +491,15 @@ impl Conn {
         });
         tokio::spawn(async move {
             let mut reader = BufReader::new(read);
-            let mut line = Vec::new();
+            // Wiped when the reader ends, however it ends (the end of the
+            // stream, a line over `MAX_LINE`, an I/O error).
+            let mut line = zeroize::Zeroizing::new(Vec::with_capacity(LINE_RESERVE));
             loop {
-                let (message, last) =
-                    match super::server::read_line_max(&mut reader, &mut line, MAX_LINE).await {
-                        Ok(true) => match std::str::from_utf8(&line) {
-                            Ok(text) => (decode_broker(text), false),
-                            Err(_) => (Err("message isn't UTF-8".to_string()), false),
-                        },
-                        Ok(false) => break,
-                        Err(error) => (Err(error.to_string()), true),
-                    };
+                let (message, last) = match read_line_wiping(&mut reader, &mut line).await {
+                    Ok(true) => (decode_wiping(&mut line), false),
+                    Ok(false) => break,
+                    Err(error) => (Err(error.to_string()), true),
+                };
                 if in_tx.send(message).await.is_err() || last {
                     break;
                 }
@@ -534,6 +535,77 @@ impl Conn {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+}
+
+/// The broker's lines are read into a buffer this large first, so a line
+/// holding a credential (a `start` with its environment, a `credential`)
+/// rarely has it grow at all.
+const LINE_RESERVE: usize = 64 * 1024;
+
+/// One broker line into `line` (up to and including its newline; `false`
+/// at the end), at most `MAX_LINE` bytes: `server::read_line_max`, but a
+/// buffer that must grow is copied into a larger one and the old one wiped
+/// first, so no copy of a line (a credential's) is freed unwiped; a line
+/// cut short (the end of the stream, `MAX_LINE`, an I/O error) is wiped
+/// before the result goes back.
+async fn read_line_wiping(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let read = read_line_growing(reader, line).await;
+    if !matches!(read, Ok(true)) {
+        zeroize::Zeroize::zeroize(&mut line[..]);
+        line.clear();
+    }
+    read
+}
+
+async fn read_line_growing(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncBufReadExt;
+    zeroize::Zeroize::zeroize(&mut line[..]);
+    line.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(false);
+        }
+        let (take, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(end) => (end + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len() + take > line.capacity() {
+            let mut grown = Vec::with_capacity((line.len() + take).max(line.capacity() * 2));
+            grown.extend_from_slice(line);
+            zeroize::Zeroize::zeroize(line);
+            *line = grown;
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if line.len() > MAX_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "message too long",
+            ));
+        }
+        if done {
+            return Ok(true);
+        }
+    }
+}
+
+/// A broker line decoded, then wiped whatever its outcome (a credential's
+/// line that fails to decode included); the reader's own buffer and the
+/// parser's scratch keep copies nobody wipes (the key proxy's residuals).
+fn decode_wiping(line: &mut [u8]) -> Result<BrokerMsg, String> {
+    let message = match std::str::from_utf8(line) {
+        Ok(text) => decode_broker(text),
+        Err(_) => Err("message isn't UTF-8".to_string()),
+    };
+    zeroize::Zeroize::zeroize(line);
+    message
 }
 
 /// The peer runs as `uid`.
@@ -605,14 +677,31 @@ struct Worker {
     sign_in_watch: Option<SignInWatch>,
     /// `model` switches written and not yet answered: seq → model.
     model_writes: std::collections::HashMap<u64, String>,
+    /// A `credentials` session's key proxy and its credential's refreshes
+    /// (`worker_creds`); the proxy lives as long as the worker, so after
+    /// the agent's process group.
+    cred: Option<WorkerCred>,
 }
+
+/// A `credentials` session's key proxy, its credential's refreshes, and a
+/// probe of the cred agent under way.
+struct WorkerCred {
+    /// Held: dropped with the worker.
+    _proxy: super::key_proxy::KeyProxy,
+    refreshes: super::worker_creds::Refreshes,
+    probe: Option<tokio::sync::oneshot::Receiver<super::worker_creds::AgentState>>,
+}
+
+/// What the first broker's `start` carried: the agent's environment
+/// (`None`: the worker's own) and a `credentials` launch's credential.
+type Started = (
+    Option<Vec<(OsString, OsString)>>,
+    Option<super::worker_protocol::WireCredential>,
+);
 
 /// Waits for the broker that started this worker: its first message must be
 /// `start`. Other connections in the meantime are refused.
-async fn first_broker(
-    listener: &UnixListener,
-    options: &WorkerOptions,
-) -> Result<(Conn, Option<Vec<(OsString, OsString)>>)> {
+async fn first_broker(listener: &UnixListener, options: &WorkerOptions) -> Result<(Conn, Started)> {
     let deadline = tokio::time::Instant::now() + options.first_connect;
     loop {
         let (stream, _) = tokio::time::timeout_at(deadline, listener.accept())
@@ -625,8 +714,8 @@ async fn first_broker(
         // A silent peer gets `HANDSHAKE`, not the whole window.
         let handshake = deadline.min(tokio::time::Instant::now() + HANDSHAKE);
         match tokio::time::timeout_at(handshake, conn.rx.recv()).await {
-            Ok(Some(Ok(BrokerMsg::Start { env }))) => {
-                return Ok((conn, env.map(|env| env.to_os())));
+            Ok(Some(Ok(BrokerMsg::Start { env, credential }))) => {
+                return Ok((conn, (env.map(|env| env.to_os()), credential)));
             }
             Ok(Some(Ok(_))) => conn.send(&WorkerMsg::Error {
                 text: "the agent hasn't started: send start first".into(),
@@ -669,8 +758,21 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     if SessionId::parse(&spec.session_id).is_none() {
         bail!("{:?} is not a session id", spec.session_id);
     }
-    let (conn, env) = first_broker(&listener, &options).await?;
+    let (conn, (env, credential)) = first_broker(&listener, &options).await?;
     let (rows, cols) = (spec.rows.clamp(2, 200), spec.cols.clamp(2, 400));
+    // The `credentials` launch mode: the session's key proxy first, its
+    // address and token in the agent's environment in place of any key
+    // (designs/agent-auth.md §2). Nothing starts without both.
+    let (env, cred) = match key_proxy_for(&spec, env, credential, &options).await {
+        Ok(started) => started,
+        Err(error) => {
+            conn.send(&WorkerMsg::Error {
+                text: format!("could not start {}: {error}", spec.provider),
+            });
+            conn.flush().await;
+            return Err(error);
+        }
+    };
     // A workspace's directory as its launch resolved it (by identity), or
     // nothing starts: never the agent somewhere else (`portable-pty` would
     // start it in `$HOME` for a directory that's gone).
@@ -738,6 +840,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         model: spec.model.clone(),
         models: spec.models.clone(),
         sign_in: false,
+        credentials: spec.credentials,
+        profile_id: spec.profile_id.clone(),
     };
     if let Err(error) = write_record(&options.state, &record) {
         let _ = pty.resize_handle.stop();
@@ -785,6 +889,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         options,
         sign_in_watch,
         model_writes: Default::default(),
+        cred,
     };
     worker.connected(conn);
     if let Some(text) = notice {
@@ -797,7 +902,87 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     Ok(())
 }
 
+/// A `credentials` session's key proxy, started before its agent
+/// (`spec.credentials`), and the agent's environment with the proxy's two
+/// entries ([`super::worker_creds::agent_env`]); any other session's
+/// environment as it came. Either both a credentials spec and a credential,
+/// or neither.
+async fn key_proxy_for(
+    spec: &WorkerSpec,
+    env: Option<Vec<(OsString, OsString)>>,
+    credential: Option<super::worker_protocol::WireCredential>,
+    options: &WorkerOptions,
+) -> Result<(Option<Vec<(OsString, OsString)>>, Option<WorkerCred>)> {
+    use super::worker_creds::{CredSource, Refreshes, agent_env, proxy_limits};
+    match (spec.credentials, credential) {
+        (false, None) => Ok((env, None)),
+        (false, Some(_)) => bail!("a credential for a session that isn't in the credentials mode"),
+        (true, None) => bail!("the credentials launch carried no credential"),
+        (true, Some(credential)) => {
+            if spec.provider != Provider::Claude.as_str() {
+                bail!("the credentials mode is for Claude Code only");
+            }
+            let limits = proxy_limits(&credential);
+            let times = options.creds.times;
+            let source = CredSource::keeping(credential, times.keep);
+            let proxy = super::key_proxy::start(source.clone(), limits)
+                .await
+                .context("starting the key proxy")?;
+            let vars = env.unwrap_or_else(|| std::env::vars_os().collect());
+            let vars = agent_env(vars, super::key_proxy::agent_env(&proxy));
+            Ok((
+                Some(vars),
+                Some(WorkerCred {
+                    _proxy: proxy,
+                    refreshes: Refreshes::new(source, times),
+                    probe: None,
+                }),
+            ))
+        }
+    }
+}
+
 impl Worker {
+    /// A `credentials` session asks the broker for its credential again
+    /// when a refresh is due, or, with no broker to ask or its answer not
+    /// come, the cred agent itself (`worker_creds::Refreshes::due`); a
+    /// probe's answer is taken here.
+    fn refresh_credential(&mut self) {
+        use super::worker_creds::{AgentState, Due};
+        use tokio::sync::oneshot::error::TryRecvError;
+        let connected = self.conn.as_ref().is_some_and(|c| !c.tx.is_closed());
+        let agent = self.options.creds.agent.clone();
+        let Some(cred) = self.cred.as_mut() else {
+            return;
+        };
+        if let Some(probe) = cred.probe.as_mut() {
+            let answer = match probe.try_recv() {
+                Ok(state) => Some(state),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Closed) => Some(AgentState::Unknown),
+            };
+            if let Some(state) = answer {
+                cred.probe = None;
+                if cred.refreshes.probed(state) {
+                    eprintln!(
+                        "atem worker: the cred agent is locked or not running: the credential was dropped (cred_locked)"
+                    );
+                }
+            }
+        }
+        match cred.refreshes.due(connected) {
+            Due::Ask(seq) => self.send(&WorkerMsg::CredentialRefresh { seq }),
+            Due::Probe => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(agent());
+                });
+                cred.probe = Some(rx);
+            }
+            Due::Nothing => {}
+        }
+    }
+
     fn send(&mut self, message: &WorkerMsg) {
         if let Some(conn) = &self.conn {
             conn.send(message);
@@ -821,6 +1006,7 @@ impl Worker {
             model: self.record.model.clone(),
             models: self.record.models.clone(),
             sign_in: self.record.sign_in,
+            credentials: self.cred.is_some(),
         }
     }
 
@@ -909,6 +1095,9 @@ impl Worker {
                             // Its approvals went with it: the agent asks.
                             self.release_approvals();
                             self.consume = None;
+                            if let Some(cred) = self.cred.as_mut() {
+                                cred.refreshes.disconnected();
+                            }
                             let heard = self.conn.take().is_some_and(|c| c.exit_sent);
                             if heard {
                                 return true;
@@ -936,6 +1125,7 @@ impl Worker {
                 _ = poll.tick() => {
                     self.poll_chat();
                     self.poll_approvals();
+                    self.refresh_credential();
                     if self.exit_deadline.is_some_and(|at| Instant::now() >= at) && self.conn.is_none() {
                         eprintln!("atem worker: no broker heard the agent's exit; leaving the record");
                         return false;
@@ -965,6 +1155,9 @@ impl Worker {
                 Err(TryRecvError::Disconnected) => {
                     self.release_approvals();
                     self.consume = None;
+                    if let Some(cred) = self.cred.as_mut() {
+                        cred.refreshes.disconnected();
+                    }
                     return self.conn.take().is_some_and(|c| c.exit_sent);
                 }
             }
@@ -1173,6 +1366,27 @@ impl Worker {
             BrokerMsg::Start { .. } => self.send(&WorkerMsg::Error {
                 text: "the agent already started".into(),
             }),
+            BrokerMsg::Credential { seq, credential } => {
+                if let Some(cred) = self.cred.as_mut() {
+                    cred.refreshes.credential(seq, credential);
+                }
+            }
+            BrokerMsg::CredentialRefused { seq, refusal, drop } => {
+                if let Some(cred) = self.cred.as_mut()
+                    && cred.refreshes.refused(seq, refusal, drop)
+                {
+                    // The code only: what the proxy answers now.
+                    eprintln!(
+                        "atem worker: the credential was dropped ({}{})",
+                        refusal.as_str(),
+                        match (seq, drop) {
+                            (None, _) => ": the keys were locked",
+                            (Some(_), true) => ": the session may no longer hold one",
+                            _ => "",
+                        }
+                    );
+                }
+            }
             BrokerMsg::Write {
                 seq,
                 bytes,
@@ -1946,6 +2160,10 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
     };
     let spec = read_spec(&state, &session_id)?;
     let _ = std::fs::remove_file(spec_path(&state, &session_id));
+    // It will hold the account's credential (designs/agent-auth.md §2).
+    if spec.credentials {
+        super::worker_creds::harden();
+    }
     let listener = listen(&spec.socket)?;
     eprintln!(
         "atem worker (pid {pid}) for {session_id} ({}) listening on {}",
@@ -1968,6 +2186,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
         linger: crate::session::EXITED_KEEP,
         claude_approvals: approvals(Agent::Claude),
         approval_script: approvals(Agent::Codex).then(crate::chat::codex::script_path),
+        creds: super::worker_creds::WorkerCreds::host(),
     };
     let served = serve(spec, listener, options).await;
     if std::fs::symlink_metadata(&socket).is_ok_and(|m| {
@@ -2000,6 +2219,86 @@ fn holds(approval: bool, question: bool, ready_question: bool) -> (Option<Held>,
     }
 }
 
+/// A broker line that may carry a credential leaves no copy in the
+/// worker's line buffer: wiped after decoding whatever the outcome, and
+/// copied (the old buffer wiped) when it grows.
+#[cfg(test)]
+mod cred_line_tests {
+    use super::*;
+    use crate::runtime::worker_protocol::{CredentialKind, WireCredential, encode_broker};
+
+    const SECRET: &str = "sk-ant-dummy-line-0001";
+
+    fn credential_line(value: &str) -> String {
+        encode_broker(&BrokerMsg::Credential {
+            seq: 1,
+            credential: WireCredential {
+                kind: CredentialKind::ApiKey,
+                upstream: "https://api.anthropic.com".into(),
+                value: value.to_string().into(),
+            },
+        })
+    }
+
+    /// Decoded or not (a value out of its form, a broken line), the bytes
+    /// are zero afterwards.
+    #[test]
+    fn a_credential_line_is_wiped_whatever_its_decoding() {
+        let good = credential_line(SECRET);
+        let bad = credential_line(&format!("{SECRET} with a space"));
+        let broken = good.replace("\"seq\":1", "\"seq\":\"x\"");
+        for (line, decodes) in [(good, true), (bad, false), (broken, false)] {
+            let mut bytes = line.into_bytes();
+            let decoded = decode_wiping(&mut bytes);
+            assert_eq!(decoded.is_ok(), decodes);
+            assert!(bytes.iter().all(|b| *b == 0), "a byte left");
+        }
+    }
+
+    /// A line cut short (the end of the stream, one over `MAX_LINE`) is
+    /// wiped before the read returns.
+    #[tokio::test]
+    async fn a_cut_line_is_wiped() {
+        let cut = credential_line(SECRET);
+        let cut = &cut[..cut.len() - 5];
+        let mut reader = tokio::io::BufReader::new(cut.as_bytes());
+        let mut line = Vec::new();
+        assert!(!read_line_wiping(&mut reader, &mut line).await.unwrap());
+        assert!(line.is_empty());
+        assert!(line.capacity() > 0);
+        // SAFETY: within the capacity the read wrote; checks it was wiped.
+        let held = unsafe { std::slice::from_raw_parts(line.as_ptr(), cut.len()) };
+        assert!(held.iter().all(|b| *b == 0), "the cut line's bytes left");
+        let long = format!("{}{}", credential_line(SECRET), "x".repeat(MAX_LINE));
+        let mut reader = tokio::io::BufReader::new(long.as_bytes());
+        let mut line = Vec::with_capacity(MAX_LINE + 64 * 1024);
+        assert!(read_line_wiping(&mut reader, &mut line).await.unwrap());
+        let over = "y".repeat(MAX_LINE + 10);
+        let mut reader = tokio::io::BufReader::new(over.as_bytes());
+        assert!(read_line_wiping(&mut reader, &mut line).await.is_err());
+        assert!(line.is_empty());
+        let held = unsafe { std::slice::from_raw_parts(line.as_ptr(), MAX_LINE) };
+        assert!(held.iter().all(|b| *b == 0), "the long line's bytes left");
+    }
+
+    /// A line longer than the buffer moves to a larger one, the old one
+    /// wiped; read lines come out whole, the previous line's bytes wiped
+    /// before the next is read.
+    #[tokio::test]
+    async fn reading_a_longer_line_moves_it() {
+        let long = credential_line(&"k".repeat(4000));
+        let input = format!("{}{long}", credential_line(SECRET));
+        let mut reader = tokio::io::BufReader::with_capacity(64, input.as_bytes());
+        let mut line = Vec::with_capacity(16);
+        assert!(read_line_wiping(&mut reader, &mut line).await.unwrap());
+        assert_eq!(line, credential_line(SECRET).as_bytes());
+        assert!(line.capacity() >= line.len());
+        assert!(read_line_wiping(&mut reader, &mut line).await.unwrap());
+        assert_eq!(line, long.as_bytes());
+        assert!(!read_line_wiping(&mut reader, &mut line).await.unwrap());
+    }
+}
+
 #[cfg(test)]
 mod approval_settings_tests {
     use super::*;
@@ -2020,6 +2319,8 @@ mod approval_settings_tests {
             no_repo_config: false,
             model: None,
             models: Vec::new(),
+            credentials: false,
+            profile_id: None,
         }
     }
 
