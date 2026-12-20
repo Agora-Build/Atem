@@ -28,7 +28,7 @@ use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::Exit;
-use super::read::{Failure, LaunchRefusal, Previewed, Reader, Resolved, scope_words};
+use super::read::{Failure, KeptRows, LaunchRefusal, Previewed, Reader, Resolved, scope_words};
 use super::station::{CredStation, DeviceView, HttpStation, NameView, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::CRED_LOCKED;
@@ -566,9 +566,11 @@ fn launch_reader<T>(
 /// The `credentials` launch mode's credential for a launch in `project_key`
 /// ("The `credentials` launch mode"; `Reader::resolve_anthropic`), for the
 /// launch to call before its spawn (blocking; never asks for an unlock).
+/// The launch mode itself calls [`refresh_anthropic`], which keeps the rows
+/// for its session's refreshes.
 #[allow(
     dead_code,
-    reason = "the credentials launch mode calls it (not built yet)"
+    reason = "the read path's entry for a caller that keeps no rows"
 )]
 pub fn resolve_anthropic(
     src: &crate::profile::Sources,
@@ -579,11 +581,26 @@ pub fn resolve_anthropic(
     })
 }
 
+/// The `credentials` launch mode's resolution with the rows `kept` kept
+/// (`Reader::refresh_anthropic`): the launch's first one (`kept` empty)
+/// and each refresh of its session (blocking; never asks for an unlock).
+#[cfg_attr(test, allow(dead_code))]
+pub fn refresh_anthropic(
+    src: &crate::profile::Sources,
+    project_key: Option<&str>,
+    kept: &mut KeptRows,
+) -> Result<Resolved, LaunchRefusal> {
+    launch_reader(src, project_key, |reader, order| {
+        reader.refresh_anthropic(order, kept)
+    })
+}
+
 /// The launch sheet's preview (`Reader::preview_anthropic`): manifests
-/// only, no value read.
+/// only, no value read. Not asked over the wire yet (Astation's launch
+/// sheets may: agent-auth.md §3).
 #[allow(
     dead_code,
-    reason = "the credentials launch mode calls it (not built yet)"
+    reason = "no op asks for the preview yet (designs/agent-auth.md §3)"
 )]
 pub fn preview_anthropic(
     src: &crate::profile::Sources,

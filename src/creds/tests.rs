@@ -333,6 +333,78 @@ fn the_vectors_resolve_anthropic_cases() {
     }
 }
 
+/// A `credentials` session's refresh (`Reader::refresh_anthropic`): the
+/// first reads both of its scope's rows (the key and the base URL) and
+/// keeps them; the next one, with the same manifest, reads the directory,
+/// the grants and the manifest again but no row (no fetch logged), and
+/// gives the same credential; a manifest whose entries changed (a new
+/// value) has their rows read again.
+#[test]
+fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
+    let v = scenario::vectors();
+    let account = Account::new();
+    let case = &v["resolve_anthropic"][0];
+    assert_eq!(s(&case["case"]), "project key and base URL");
+    let doc = scenario::case_doc(&account, &v, case);
+    let order = case_order(case);
+    let host = Host::new();
+    let mut kept = super::read::KeptRows::default();
+    let rows = |station: &FileStation| {
+        station
+            .fetches()
+            .into_iter()
+            .filter(|f| f.starts_with("row "))
+            .count()
+    };
+    let station = FileStation::new(doc.clone());
+    let first = host
+        .reader(&station, &account.device)
+        .refresh_anthropic(&order, &mut kept)
+        .unwrap();
+    assert_eq!(&*first.credential, "sk-ant-test-dialf");
+    assert_eq!(first.upstream, "https://gateway.example.com/anthropic");
+    assert_eq!((rows(&station), kept.len()), (2, 2));
+    // The same state: no row fetched, the same credential.
+    let station = FileStation::new(doc.clone());
+    let again = host
+        .reader(&station, &account.device)
+        .refresh_anthropic(&order, &mut kept)
+        .unwrap();
+    assert_eq!(&*again.credential, "sk-ant-test-dialf");
+    assert_eq!(again.upstream, first.upstream);
+    assert_eq!(rows(&station), 0, "{:?}", station.fetches());
+    assert!(station.fetches().iter().any(|f| f == "device"));
+    assert!(
+        station
+            .fetches()
+            .iter()
+            .any(|f| f.starts_with("manifests "))
+    );
+    // A new value for the key (a fresh host: a new directory at the same
+    // counter is another's; the scenario seals every value afresh, so the
+    // base URL's entry changed too): both rows read again.
+    let mut changed = case.clone();
+    changed["scopes"]["project"]["entries"]["ANTHROPIC_API_KEY"] = json!("sk-ant-test-rotated");
+    let changed_doc = scenario::case_doc(&account, &v, &changed);
+    let host = Host::new();
+    let station = FileStation::new(changed_doc.clone());
+    let rotated = host
+        .reader(&station, &account.device)
+        .refresh_anthropic(&order, &mut kept)
+        .unwrap();
+    assert_eq!(&*rotated.credential, "sk-ant-test-rotated");
+    assert_eq!(rows(&station), 2, "{:?}", station.fetches());
+    assert_eq!(kept.len(), 2);
+    // Then kept again: the next refresh reads none.
+    let station = FileStation::new(changed_doc);
+    let kept_again = host
+        .reader(&station, &account.device)
+        .refresh_anthropic(&order, &mut kept)
+        .unwrap();
+    assert_eq!(&*kept_again.credential, "sk-ant-test-rotated");
+    assert_eq!(rows(&station), 0, "{:?}", station.fetches());
+}
+
 /// The vectors' floor sequence through `cred/state.json`: each grant and
 /// directory step taken under its lock, the floor after each the vectors'.
 #[test]
@@ -1538,10 +1610,8 @@ fn the_wire_as_agreed() {
         wire::url("https://relay.example", wire::READ_PATH, "精灵 a/b&c"),
         "https://relay.example/api/cred/v1/read?id=%E7%B2%BE%E7%81%B5%20a%2Fb%26c"
     );
-    assert_eq!(
-        wire::authorization("sess-1"),
-        ("Authorization", "session sess-1".to_string())
-    );
+    let (name, value) = wire::authorization("sess-1");
+    assert_eq!((name, value.as_str()), ("Authorization", "session sess-1"));
     let station = FileStation::new(json!({}));
     let h = "ab".repeat(32);
     let ok = format!(r#"{{"v": 1, "form": "manifests", "scopes": ["{h}"]}}"#);
@@ -1869,6 +1939,74 @@ fn over_http_each_request_is_the_wire() {
             "{base}"
         );
     }
+    // Its words name the scheme and host, never user info, a path or a
+    // query (a session or a key may sit there).
+    let refused = HttpStation::new(
+        "https://user:hunter2@station.example:8443/secret-path?token=t0k",
+        "dev-1",
+        "s",
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        refused.contains("(https://station.example:8443)"),
+        "{refused}"
+    );
+    for secret in ["user", "hunter2", "secret-path", "t0k"] {
+        assert!(!refused.contains(secret), "{refused}");
+    }
+    let refused = HttpStation::new("not a url", "dev-1", "s")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("an address that isn't a URL"), "{refused}");
+}
+
+/// `HttpStation` is blocking, and a caller on an async task's thread (a
+/// worker thread of a multi-thread runtime, or a current-thread runtime's
+/// one) never panics for a nested runtime: its request runs on a thread of
+/// its own. So does a caller on a `spawn_blocking` thread, and one with no
+/// runtime at all.
+#[test]
+fn http_station_runs_from_any_thread() {
+    let account = Account::new();
+    let read = |base: &str| {
+        Host::new()
+            .reader(&http_station(base), &account.device)
+            .get(&[Scope::Global], "OPENAI_API_KEY")
+            .map(|f| f.value.to_string())
+    };
+    // No runtime around.
+    let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+    assert_eq!(read(&http.base).unwrap(), "sk-o");
+    for flavor in ["current", "multi"] {
+        let runtime = match flavor {
+            "current" => tokio::runtime::Builder::new_current_thread(),
+            _ => tokio::runtime::Builder::new_multi_thread(),
+        }
+        .enable_all()
+        .build()
+        .unwrap();
+        runtime.block_on(async {
+            // On the async task's own thread.
+            let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+            assert_eq!(read(&http.base).unwrap(), "sk-o", "{flavor}");
+            // Made outside, called inside.
+            let station = http_station(&http.base);
+            let (_, again) = over_http(FileStation::new(found_in_project(&account)));
+            drop(station);
+            let station = http_station(&again.base);
+            assert!(station.device().is_ok(), "{flavor}");
+            // On a blocking thread.
+            let (_, http) = over_http(FileStation::new(found_in_project(&account)));
+            let base = http.base.clone();
+            let device = tokio::task::spawn_blocking(move || http_station(&base).device().is_ok())
+                .await
+                .unwrap();
+            assert!(device, "{flavor}");
+        });
+    }
 }
 
 /// Over HTTP any answer but a 200 is the Station refusing: exit 1
@@ -1895,7 +2033,10 @@ fn over_http_every_refusal_is_exit_1() {
         ),
         (
             Some(Answer::json(401, r#"{"error":"unauthorized"}"#)),
-            "GET device refused: 401 unauthorized".into(),
+            format!(
+                "GET device refused: 401 unauthorized. {}",
+                crate::status::SESSION_GONE
+            ),
         ),
         (
             Some(Answer::json(
@@ -1910,7 +2051,7 @@ fn over_http_every_refusal_is_exit_1() {
         ),
         (
             Some(Answer::json(429, r#"{"error":"rate_limited"}"#).header("Retry-After", "30")),
-            "GET device refused: 429 rate_limited".into(),
+            "GET device refused: 429 rate_limited; retry after 30 s".into(),
         ),
         (
             Some(
@@ -1918,7 +2059,7 @@ fn over_http_every_refusal_is_exit_1() {
                     .header("Content-Type", "text/plain")
                     .header("x-ratelimit-after", "12"),
             ),
-            "GET device refused: 429 rate limited (Too Many Requests)".into(),
+            "GET device refused: 429 rate limited (Too Many Requests); retry after 12 s".into(),
         ),
         (
             Some(Answer::new(429, format!("{osc52}slow down\u{202e}"))),

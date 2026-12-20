@@ -176,9 +176,14 @@ pub mod wire {
     }
 
     /// The session header every request carries, as the relay's other
-    /// APIs: `Authorization: session <session_id>`.
-    pub fn authorization(session_id: &str) -> (&'static str, String) {
-        ("Authorization", format!("session {session_id}"))
+    /// APIs: `Authorization: session <session_id>`, its value wiped when
+    /// dropped (the `HeaderValue` reqwest copies it into is reqwest's: no
+    /// wipe there).
+    pub fn authorization(session_id: &str) -> (&'static str, zeroize::Zeroizing<String>) {
+        let mut value = zeroize::Zeroizing::new(String::with_capacity(8 + session_id.len()));
+        value.push_str("session ");
+        value.push_str(session_id);
+        ("Authorization", value)
     }
 
     /// The most scopes one manifest-only read names.
@@ -440,10 +445,34 @@ pub mod wire {
     /// An HTTP answer's status and body, the body read as it arrives and
     /// refused once it passes [`MAX_RESPONSE_BYTES`] (a `Content-Length`
     /// above it before any byte): never buffered whole first.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn read_response(
-        mut response: reqwest::Response,
+        response: reqwest::Response,
     ) -> Result<(u16, Vec<u8>), StationError> {
+        read_answer_with_wait(response)
+            .await
+            .map(|(status, body, _)| (status, body))
+    }
+
+    /// The seconds a refusal asks to wait before a retry: its
+    /// `Retry-After` (or the relay's own `x-ratelimit-after`), when it is
+    /// 1 to 10 digits; none otherwise.
+    pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        ["retry-after", "x-ratelimit-after"]
+            .iter()
+            .filter_map(|name| headers.get(*name)?.to_str().ok())
+            .map(str::trim)
+            .find(|v| (1..=10).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse().ok())
+    }
+
+    /// [`read_response`] with the seconds its refusal asks to wait
+    /// ([`retry_after`]).
+    pub async fn read_answer_with_wait(
+        mut response: reqwest::Response,
+    ) -> Result<(u16, Vec<u8>, Option<u64>), StationError> {
         let status = response.status().as_u16();
+        let wait = retry_after(response.headers());
         let over = || StationError::new(format!("an answer over {MAX_RESPONSE_BYTES} bytes"));
         if response
             .content_length()
@@ -462,7 +491,7 @@ pub mod wire {
             }
             out.extend_from_slice(&chunk);
         }
-        Ok((status, out))
+        Ok((status, out, wait))
     }
 
     /// `POST read`'s answer (`status`, `body`) as the read takes it.
@@ -559,10 +588,14 @@ fn names_of(names: &[Hash32], answer: &wire::ReadResponse) -> BTreeMap<[u8; 32],
 /// status and words plain); nothing is retried here (a write between a
 /// read's requests is the read's to take care of, `read::Stop::Stale`).
 ///
-/// Blocking, like every `CredStation`: the read calls it off the async
-/// threads (`spawn_blocking`), so each request runs on the tokio runtime
-/// it was made under (`Handle::block_on`), or on a runtime of its own when
-/// it was made outside one. Never call it from an async task.
+/// Blocking, like every `CredStation`: each request runs on a one-thread
+/// tokio runtime of its own (its client's connections stay on it). Called
+/// with no runtime around (a command's blocking thread outside one), it
+/// runs there; called from inside a runtime's context, a worker thread of
+/// an async task or a `spawn_blocking` thread alike, it runs on a plain
+/// thread of its own for the request, so it never nests a runtime (which
+/// panics) and never stalls an async worker's other tasks on its own
+/// runtime's driver. The read still calls it off the async threads.
 pub struct HttpStation {
     base: String,
     atem_device_id: String,
@@ -570,13 +603,40 @@ pub struct HttpStation {
     /// never in a message.
     session_id: zeroize::Zeroizing<String>,
     client: reqwest::Client,
-    exec: Exec,
+    /// Shut down in the background when dropped (a drop inside an async
+    /// context may not block).
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
-/// Where an `HttpStation`'s requests run.
-enum Exec {
-    Handle(tokio::runtime::Handle),
-    Own(tokio::runtime::Runtime),
+impl Drop for HttpStation {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// What a Station's refusal says beside its words: the seconds to wait
+/// (a 429's `Retry-After`), and what to do about a session it refused.
+fn with_advice(error: StationError, status: u16, wait: Option<u64>) -> StationError {
+    match (status, wait) {
+        (429, Some(wait)) => StationError::new(format!("{error}; retry after {wait} s")),
+        (401, _) => StationError::new(format!("{error}. {}", crate::status::SESSION_GONE)),
+        _ => error,
+    }
+}
+
+/// `base`'s scheme and host, for a message: never its user info, path or
+/// query (a session or a key may sit there).
+fn origin_words(base: &str) -> String {
+    match reqwest::Url::parse(base) {
+        Ok(url) => match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+            (Some(host), None) => format!("{}://{host}", url.scheme()),
+            (None, _) => format!("a {} address without a host", url.scheme()),
+        },
+        Err(_) => "an address that isn't a URL".into(),
+    }
 }
 
 impl HttpStation {
@@ -587,28 +647,24 @@ impl HttpStation {
     pub fn new(base: &str, atem_device_id: &str, session_id: &str) -> Result<Self, StationError> {
         let base = atem_client::station_route::normalize_relay(base).map_err(|_| {
             StationError::new(format!(
-                "its address {base:?} isn't an https origin (http only on a loopback address)"
+                "its address ({}) isn't an https origin (http only on a loopback address)",
+                origin_words(base)
             ))
         })?;
         let client = wire::http_client()
             .map_err(|e| StationError::new(format!("the HTTP client can't be made ({e})")))?;
-        let exec = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => Exec::Handle(handle),
-            Err(_) => Exec::Own(
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| {
-                        StationError::new(format!("the HTTP client's runtime can't start ({e})"))
-                    })?,
-            ),
-        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                StationError::new(format!("the HTTP client's runtime can't start ({e})"))
+            })?;
         Ok(Self {
             base,
             atem_device_id: atem_device_id.into(),
             session_id: zeroize::Zeroizing::new(session_id.into()),
             client,
-            exec,
+            runtime: Some(runtime),
         })
     }
 
@@ -619,11 +675,11 @@ impl HttpStation {
         what: &'static str,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<(u16, Vec<u8>), StationError> {
+    ) -> Result<(u16, Vec<u8>, Option<u64>), StationError> {
         let url = wire::url(&self.base, path, &self.atem_device_id);
         let (name, value) = wire::authorization(&self.session_id);
         // Marked sensitive: no `Debug` of the request shows the session.
-        let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+        let mut value = reqwest::header::HeaderValue::from_str(value.as_str()).map_err(|_| {
             StationError::new(format!(
                 "{what}: the pairing's session can't be sent in a header"
             ))
@@ -646,31 +702,45 @@ impl HttpStation {
                     e.without_url()
                 ))
             })?;
-            wire::read_response(response)
+            wire::read_answer_with_wait(response)
                 .await
                 .map_err(|e| StationError::new(format!("{what} ({at}): {e}")))
         };
-        match &self.exec {
-            Exec::Handle(handle) => handle.block_on(answer),
-            Exec::Own(runtime) => runtime.block_on(answer),
-        }
+        let runtime = self.runtime.as_ref().expect("held until dropped");
+        let (status, body, wait) = if tokio::runtime::Handle::try_current().is_ok() {
+            // Inside a runtime's context: its own runtime on a thread of
+            // its own (a nested `block_on` panics).
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| runtime.block_on(answer))
+                    .join()
+                    .unwrap_or_else(|_| {
+                        Err(StationError::new(format!(
+                            "{what}: the request's thread failed"
+                        )))
+                    })
+            })
+        } else {
+            runtime.block_on(answer)
+        }?;
+        Ok((status, body, wait))
     }
 
     /// `POST read` of `form`, its answer read.
     fn read(&self, form: wire::ReadForm) -> Result<wire::ReadResponse, StationError> {
-        let (status, answer) = self.call(
+        let (status, answer, wait) = self.call(
             "POST read",
             wire::READ_PATH,
             Some(wire::request_body(form)?),
         )?;
-        wire::read_answer(status, &answer)
+        wire::read_answer(status, &answer).map_err(|e| with_advice(e, status, wait))
     }
 }
 
 impl CredStation for HttpStation {
     fn device(&self) -> Result<DeviceView, StationError> {
-        let (status, body) = self.call("GET device", wire::DEVICE_PATH, None)?;
-        wire::device_answer(status, &body)
+        let (status, body, wait) = self.call("GET device", wire::DEVICE_PATH, None)?;
+        wire::device_answer(status, &body).map_err(|e| with_advice(e, status, wait))
     }
 
     fn manifests(&self, scopes: &[Hash32]) -> Result<BTreeMap<[u8; 32], SignedWire>, StationError> {
