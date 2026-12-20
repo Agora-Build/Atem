@@ -71,10 +71,13 @@ env:
   JNA_SHA256: "4fb141dd8ef6b0585ffceea4bc49602fbc6312fa977e2c488794ea3e6aafecae"
   # Must equal the wasm-bindgen version crates/atem-client-ffi pins.
   WASM_BINDGEN_VERSION: "0.2.101"
-  # The Android NDK (r28c), installed by the runner's sdkmanager, which
-  # verifies the package's checksum; the packaging script checks its
+  # The Android NDK (r28c): Google's Linux zip, pinned by its SHA-256 (of
+  # the zip whose SHA-1 Google's repository index lists, a7b54a5d…; the
+  # runner image has no r28); the packaging script checks its
   # Pkg.Revision. minSdk of the Android libraries.
   ANDROID_NDK_VERSION: "28.2.13676358"
+  ANDROID_NDK_ZIP: "android-ndk-r28c-linux.zip"
+  ANDROID_NDK_SHA256: "dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f"
   ANDROID_API: "24"
 
 jobs:
@@ -118,20 +121,69 @@ jobs:
             exit 1
           fi
 
+      # The Kotlin compiler and JNA, cached by version and checksum (a run
+      # once failed on GitHub's HTTP 429 for the Kotlin release): fetched
+      # only on a miss, their checksums checked on every run, cached or
+      # fetched. Saved only on main, as the Rust caches are.
+      - name: Restore the Kotlin compiler and JNA
+        id: kotlin-jna
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/kotlin-dl/kotlin.zip
+            ${{ runner.temp }}/jna/jna.jar
+          key: kotlin-${{ env.KOTLIN_VERSION }}-${{ env.KOTLIN_SHA256 }}-jna-${{ env.JNA_VERSION }}-${{ env.JNA_SHA256 }}
+
       - name: Fetch the Kotlin compiler and JNA (checksums verified)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/kotlin-dl" "$RUNNER_TEMP/kotlin" "$RUNNER_TEMP/jna"
-          curl -fsSL --retry 5 --retry-delay 15 --retry-connrefused -o "$RUNNER_TEMP/kotlin-dl/kotlin.zip" \
-            "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip"
+          if [ ! -f "$RUNNER_TEMP/kotlin-dl/kotlin.zip" ]; then
+            curl -fsSL --retry 5 --retry-delay 15 --retry-connrefused -o "$RUNNER_TEMP/kotlin-dl/kotlin.zip" \
+              "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip"
+          fi
           echo "${KOTLIN_SHA256}  $RUNNER_TEMP/kotlin-dl/kotlin.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/kotlin-dl/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
-          curl -fsSL --retry 5 --retry-delay 15 --retry-connrefused -o "$RUNNER_TEMP/jna/jna.jar" \
-            "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar"
+          if [ ! -f "$RUNNER_TEMP/jna/jna.jar" ]; then
+            curl -fsSL --retry 5 --retry-delay 15 --retry-connrefused -o "$RUNNER_TEMP/jna/jna.jar" \
+              "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar"
+          fi
           echo "${JNA_SHA256}  $RUNNER_TEMP/jna/jna.jar" | sha256sum -c -
 
+      - name: Save the Kotlin compiler and JNA
+        if: github.ref == 'refs/heads/main' && steps.kotlin-jna.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/kotlin-dl/kotlin.zip
+            ${{ runner.temp }}/jna/jna.jar
+          key: ${{ steps.kotlin-jna.outputs.cache-primary-key }}
+
+      # The wasm-bindgen CLI, built once per version and runner (`cargo
+      # install --locked`: the crates' registry checksums) and cached; its
+      # version checked on every run. Saved only on main.
+      - name: Restore the wasm-bindgen CLI
+        id: wasm-bindgen
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/wasm-bindgen
+          key: wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
       - name: wasm-bindgen CLI
-        run: cargo install --locked --root "$RUNNER_TEMP/wasm-bindgen" wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+        run: |
+          set -euo pipefail
+          WB="$RUNNER_TEMP/wasm-bindgen/bin/wasm-bindgen"
+          if [ ! -x "$WB" ]; then
+            cargo install --locked --root "$RUNNER_TEMP/wasm-bindgen" wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          fi
+          "$WB" --version | grep -Fqx "wasm-bindgen $WASM_BINDGEN_VERSION"
+
+      - name: Save the wasm-bindgen CLI
+        if: github.ref == 'refs/heads/main' && steps.wasm-bindgen.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/wasm-bindgen
+          key: ${{ steps.wasm-bindgen.outputs.cache-primary-key }}
 
       - name: Kotlin and WASM conformance, binding end to end
         run: |
@@ -199,14 +251,36 @@ jobs:
           # Saved only on main, as in the linux job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Android NDK (pinned)
+      # The NDK's zip, cached by version and checksum: fetched only on a
+      # miss, its checksum checked on every run. Saved only on main.
+      - name: Restore the Android NDK
+        id: ndk
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ndk-dl/${{ env.ANDROID_NDK_ZIP }}
+          key: android-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_NDK_SHA256 }}
+
+      - name: Android NDK (pinned, checksum verified)
         run: |
           set -euo pipefail
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          (yes || true) | "$SDKMANAGER" --install "ndk;${ANDROID_NDK_VERSION}" >/dev/null
-          NDK="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}"
+          ZIP="$RUNNER_TEMP/ndk-dl/$ANDROID_NDK_ZIP"
+          mkdir -p "$RUNNER_TEMP/ndk-dl" "$RUNNER_TEMP/ndk"
+          if [ ! -f "$ZIP" ]; then
+            curl -fsSL --retry 5 --retry-delay 15 --retry-connrefused -o "$ZIP" \
+              "https://dl.google.com/android/repository/$ANDROID_NDK_ZIP"
+          fi
+          echo "${ANDROID_NDK_SHA256}  $ZIP" | sha256sum -c -
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/ndk"
+          NDK="$RUNNER_TEMP/ndk/${ANDROID_NDK_ZIP%-linux.zip}"
           grep -qx "Pkg.Revision = ${ANDROID_NDK_VERSION}" "$NDK/source.properties"
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+
+      - name: Save the Android NDK
+        if: github.ref == 'refs/heads/main' && steps.ndk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ndk-dl/${{ env.ANDROID_NDK_ZIP }}
+          key: ${{ steps.ndk.outputs.cache-primary-key }}
 
       - name: Package version
         run: |
