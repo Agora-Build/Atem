@@ -5075,8 +5075,9 @@ an unlock's ids:
     `cancelled` or `expired`; never `outcome_unknown`, whose alert hint is
     its own;
   - its detail: at most 256 bytes with no control (Cc) or format (Cf)
-    character, empty allowed (a queued task has none). The host leaves
-    those characters out of the task's detail and cuts it back to a whole
+    character, empty allowed (a queued task has none). The host turns a
+    line feed, carriage return or tab into one space, leaves the other
+    such characters out of the task's detail and cuts it back to a whole
     character within 256 bytes (`task_hint_detail`); `work_query` reads it
     whole. **Atem's reading, for Astation's agreement.**
 - **Who and when** (**Atem's readings of the agreed design, for
@@ -5100,8 +5101,12 @@ an unlock's ids:
 - **Identity**: `(account_id, genesis_hash, host_id, host_trust_gen,
   hint_id, created_at)` plus `recipient.device_id`: a task's hints differ
   by their `created_at`, which the host makes strictly increasing per task
-  within a run (1 ms after the previous hint's when its clock reads no
-  later). A `push_ack` entry is `{"kind":"task_status", "account_id",
+  while it tracks the task's hints (1 ms after the previous hint's when its
+  clock reads no later; a task forgotten for room once its hints were all
+  acknowledged keeps its last `created_at` as a floor until that window
+  passes); otherwise, after a suppression, a re-pin, the task's window
+  over or a broker restart, `created_at` is the host's wall clock. A
+  `push_ack` entry is `{"kind":"task_status", "account_id",
   "genesis_hash", "host_id", "host_trust_gen", "hint_id", "created_at",
   "device_id"}` (exactly those eight). **Atem's reading, for Astation's
   agreement.**
@@ -5110,10 +5115,10 @@ an unlock's ids:
   in: a verifier's book that holds the later ignores the earlier
   (`ignored_after_resolved`; the relay acknowledges it), and the relay
   sends nothing more of the earlier one's stages once it accepts the
-  later (`RelayLedger`). Residual: across a broker restart with the host's
-  clock set back, a settling's hint may read as earlier than its
-  admission's and be ignored; `work_query` stays the authority. **Atem's
-  reading, for Astation's agreement.**
+  later (`RelayLedger`). Residual: where `created_at` is the host's wall
+  clock (above) and that clock was set back, a settling's hint may read as
+  earlier than its admission's and be ignored; `work_query` stays the
+  authority. **Atem's reading, for Astation's agreement.**
 - Verification is an alert's hint's, in the same order with the same
   clock rules: exact fields (an unknown field, a `state`, another kind's
   ids, a `hint_id` that isn't a lowercase UUID v4: `malformed`),
@@ -5138,12 +5143,16 @@ an unlock's ids:
   apps take the hint), and never while push is suppressed; resent
   whatever the welcome lists then. A task admitted or settled while it
   isn't listed, while push is suppressed or before a broker restart never
-  gets that hint later. Kept apart from the approvals, alerts and unlocks:
-  at most 64 tasks tracked, one whose hints are published never forgotten
-  for room (a new task finding none goes unhinted, a counted runtime.log
-  line), each forgotten `expires_at + 300 000` after its latest hint (until
-  then its next hint comes after it). The same suppression and message
-  bounds.
+  gets that hint later. While Atem's link is down nothing is signed: each
+  task's latest fact waits and is signed when the link returns, its
+  `created_at` then, so an outage longer than the relay's 120 000 ms skew
+  bound never makes the relay refuse it. Kept apart from the approvals,
+  alerts and unlocks: at most 64 tasks tracked; room is made from the
+  oldest task whose hints are all acknowledged (its last `created_at`
+  kept as a floor), never from one with a published hint still to finish
+  (a new task finding none goes unhinted, a counted runtime.log line);
+  each forgotten `expires_at + 300 000` after its latest hint. The same
+  suppression and message bounds.
 
 **Verification** (relay and clients; `now` is the verifier's clock):
 signature by the newest `add_host` key of `host_id` in its verified log;

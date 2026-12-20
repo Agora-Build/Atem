@@ -8215,12 +8215,17 @@ it, `PushHint::task()`, `HintStateInfo::TaskStatus`,
   `enc_key` from the committed list; a service's, a host sender's, a
   browser grant's or `local`'s task gets none.
 - **On the r9 side** (`HostPush::task_status`): the hint's `created_at`
-  the host clock, after the task's previous hint's (1 ms after it when the
-  clock reads no later), its window exactly 900 s; the same facts as the
-  task's latest hint sign nothing; a later hint replaces what the earlier
-  one still had to send, a resend queued for the link included. At most
-  64 tasks tracked, apart from the approvals, the alerts and the unlocks;
-  one whose hints are published is never forgotten for room.
+  the host clock, after the task's previous hint's while the host tracks
+  the task (1 ms after it when the clock reads no later), its window
+  exactly 900 s; the same facts as the task's latest hint sign nothing; a
+  later hint replaces what the earlier one still had to send, a resend
+  queued for the link included. While the link is down nothing is signed:
+  the task's latest fact waits and is signed when the link returns (its
+  `created_at` then). At most 64 tasks tracked, apart from the approvals,
+  the alerts and the unlocks; room is made from the oldest task whose
+  hints are all acknowledged (its last `created_at` kept as a floor until
+  its window passes), never from one with a published hint still to
+  finish.
 
 **Atem's readings, for Astation's agreement** (offline-tasks.md §4.4
 leaves them open; each is in the shared core, its vectors and the host):
@@ -8235,27 +8240,32 @@ leaves them open; each is in the shared core, its vectors and the host):
    at a device's book and at the relay, whatever order they arrive in:
    the earlier one is `ignored_after_resolved` (acknowledged), and the
    relay sends nothing more of its stages once it holds the later. The
-   host makes `created_at` strictly increasing per task within a run; a
-   clock set back across a broker restart may make a settling's hint read
-   as earlier (residual: `work_query` is the authority).
+   host makes `created_at` strictly increasing per task while it tracks
+   the task's hints (or keeps its floor after they were all acknowledged);
+   otherwise (after a suppression, a re-pin, the window over or a broker
+   restart) it is the host's wall clock, and a clock set back then may
+   make a settling's hint read as earlier (residual: `work_query` is the
+   authority).
 3. **The sealed `state` is the task's state when the hint is signed**,
    any but `outcome_unknown`: an admission's hint may read `queued`,
    `blocked` or a later state; a task settled before then (a closed
    record) gets one hint, settled.
 4. **The sealed `detail`** is at most 256 bytes (an alert's reason's
    bound, a small push payload) with no control or format character,
-   empty allowed: the host leaves such characters out of the task's
-   detail and cuts it back to a whole character within 256 bytes.
+   empty allowed: the host turns a line feed, carriage return or tab into
+   one space, leaves the other such characters out of the task's detail
+   and cuts it back to a whole character within 256 bytes.
 5. **Only while the sender holds `control` at the head**: a sender
    demoted or removed gets no hint, and its unacknowledged ones aren't
    resent.
 6. **Which tasks**: every delegated native task shaped as `work_enqueue`
    (channel, native mailbox, rollback task, closed record); a message's
    task (`message_publish`) gets none.
-7. **The relay's skew bound applies** as for an open hint: a hint first
-   reaching the relay more than 120 s after its `created_at` (the link
-   down meanwhile) is refused `skew`; the phone reads the task over a
-   channel.
+7. **The relay's skew bound applies** as for an open hint, and the host
+   keeps within it: while its link is down it signs nothing, keeps each
+   task's latest fact and signs it when the link returns, so a hint's
+   `created_at` is when it can reach the relay (the relay refuses `skew`
+   only a hint delayed more than 120 s after the link came back).
 
 #### Proposals and questions for Astation (offline tasks, the host's side; rows 4 to 8)
 
