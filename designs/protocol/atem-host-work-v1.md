@@ -59,9 +59,13 @@ for tasks, and one not seeing it (an older host) knows a task waits for
 `work_complete` (designs/task-results.md §1.2).
 `host.routes` is listed with the others, in release builds too, never tied
 to `host.delegated` or `host.senders`.
-`host.delegated`, `host.alerts` and `host.senders` belong to delegated work
-(§11). The host also lists the native manager read `host.senders.status`
-independently of hosting (§11.5).
+`host.delegated`, `host.alerts`, `host.senders`, `host.interrupt_rollback`,
+`host.native_mail` (a phone's sealed tasks and stops through the host's
+native mailbox, §11.5 "Native envelopes"; with `host.delegated`) and
+`host.task_hints` (a native task's `task_status` push hint to its sender,
+§11.5 "The task hint"; behind the debug hook only) belong to delegated
+work (§11). The host also lists the native manager read
+`host.senders.status` independently of hosting (§11.5).
 Clients check the feature before sending. When hosting turns off under an open
 channel, or 64 host-work requests already wait for the host's next pass, a
 request is `busy` ("agent hosting is disabled or busy").
@@ -1822,9 +1826,11 @@ The delegated host-work design ([../delegated-host-work.md](../delegated-host-wo
 agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
 hosts while the sender is offline, and host-to-host senders. Its wire adds
 three features, defined in `atem_client::session::host_work`
-(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), and two more
+(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), two more
 listed beside `host.delegated` (`INTERRUPT_ROLLBACK_FEATURE`, and
-`NATIVE_MAIL_FEATURE` in the on mode, designs/offline-tasks.md §3.1):
+`NATIVE_MAIL_FEATURE` in the on mode, designs/offline-tasks.md §3.1), and
+one the debug hook alone turns on for now (`TASK_HINTS_FEATURE`,
+designs/offline-tasks.md §4.4):
 
 | Feature | Ops |
 |---|---|
@@ -1833,6 +1839,7 @@ listed beside `host.delegated` (`INTERRUPT_ROLLBACK_FEATURE`, and
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"; served with `host.native_mail` too); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 | `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. Only the welcome needs hosting on: the start decides the feature, so the announcement and the key run whenever the start turned it on, paused included, as `host.senders`'s do. **Built (§8 rows 4 to 8):** the welcome, the announcement and the key; the native mailbox read on the receiving host (§11.5, "The native mailbox on the receiving host"), its admission ("Admission of natives' objects") and natives' gate ("Natives' gate"; §11.6's `waiting for the Station's mailbox`); the binary tests (`tests/native_mail_binary.rs`) |
+| `host.task_hints` | No op of its own: the push hint of kind `task_status` (session-v1 R9.9; designs/offline-tasks.md §4.4): a delegated native task's sender device gets one at the task's admission and one at each settling, its task, state and detail sealed to it (§11.5, "The task hint"). Listed beside `host.delegated` with hosting on, only in a debug build whose hook names it (`host.delegated,host.task_hints`), as `host.alerts` is; no release build lists it until Atem and Astation turn it on together, once the relay's verifier and the apps take the hint (a later change). **Built (offline-tasks.md §8 row 9)**, behind that hook |
 
 In an ordinary build, `[host_senders].enabled = true` activates
 `host.senders` and `host.delegated` at startup, and `[delegated].enabled =
@@ -1945,12 +1952,13 @@ store without one never gets them otherwise.
 `runtime.log` names at each start what runs and why. What this section
 marks as built behind the debug-only hook (or "the hook"), written before
 #227, is what an opted-in host runs in every build (the **On** mode); only
-`host.alerts` (§11.3 and its push hints) and the test hooks' crash points
-and holds stay debug-only. In debug builds the
-test hook can also enable delegated features: an `atem runtime` started with
-`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
-environment (no client passes `ATEM_TEST_*` to a runtime it starts) lists
-them in its `welcome` and serves their ops. The hook also accepts
+`host.alerts` (§11.3 and its push hints), `host.task_hints` (§11.5, "The
+task hint") and the test hooks' crash points and holds stay debug-only. In
+debug builds the test hook can also enable delegated features: an `atem
+runtime` started with
+`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.task_hints]` in
+its own environment (no client passes `ATEM_TEST_*` to a runtime it starts)
+lists them in its `welcome` and serves their ops. The hook also accepts
 `host.senders` with `host.delegated`. Its `host.delegated` brings
 `host.native_mail`, as every opt-in does, and `-host.native_mail` beside it
 turns `host.native_mail` off, for tests of the behaviour before it (a
@@ -7605,10 +7613,29 @@ that seals with the shared core).
   its host mailbox; a host link putting an `atem-native-envelope` is
   `forbidden`, and so is a phone putting anything else.
 - **The phone's put** is the `mailbox_put` frame on its HTTPS carrier
-  (`POST /api/remote/v1/logs/:genesis/native-mail`, Astation's), answered
-  with the same frames; `forbidden` is final for those bytes, and a put
-  the reader refuses has no frame (`too_large` is HTTP 413). The shared
-  reader reads a native's object in a put (`MailboxPut::native`).
+  (`POST /api/remote/v1/logs/:genesis/native-mail`, Astation's, with the
+  owner's `astation.remote` token; at most 512 KiB, the mailbox calls'
+  own bound), answered with the same frames; `forbidden` is final for
+  those bytes, and a put the reader refuses has no frame (`too_large` is
+  HTTP 413). The shared reader reads a native's object in a put
+  (`MailboxPut::native`), and the bindings read each answer
+  (`relay_mailbox_decode_to_host`, `relay_mailbox_answers`). **The
+  answers, and what the phone does with each** (offline-tasks.md §2.2,
+  §4.2, §3.8; agreed with Astation, #120 7689760742, item 4):
+  - `mailbox_stored`: stored durably (again for the same bytes while
+    stored, charged nothing); the phone shows "queued on the backend" and
+    keeps its copy until the Station's picked-up notice or a status read
+    over a channel (§2.6 there; no Atem wire);
+  - `mailbox_put_refused` `quota`: nothing stored; the phone keeps the
+    object and puts it again later; it holds only that phone's later tasks
+    to that host, never its stops (a task the Station never stored that
+    the owner stops, with no channel having carried it, is dropped with
+    its stop: no host can have it);
+  - `mailbox_put_refused` `id_reused` (other bytes under `(device_id,
+    id)` while stored), `expired` (past its `expires_at`, or a
+    `created_at` more than 60 s ahead of the Station's clock),
+    `forbidden` (the checks below) and HTTP 413 `too_large`: final for
+    those bytes; the phone says why.
 - **Who may put** (`native_put_check(list, bytes, now)`, in the crate the
   Station links, on its own copy of the device list; the reference
   mailbox runs the same `check_native_put`): the object names the
@@ -8147,6 +8174,88 @@ theirs:
   status). The same holds for the stops, which find the state the first
   left. A request naming an older `host` is `stale_target`, before any
   other check.
+
+#### The task hint (offline-tasks.md §4.4; built behind the debug hook, §8 row 9)
+
+What comes back to a phone while it is offline (offline-tasks.md §4.1:
+the channel read, `work_query` and `reply_query`, stays the authority; the
+hint only points to it): a sealed `task_status` push hint (session-v1 R9.9,
+"`task_status` hint", for its body, seal, verification and delivery),
+behind `host.task_hints`, which only a debug build's hook turns on for now
+(§11's table).
+
+**Built** (`atem_client::push`: `task_hint`, `TaskHint`'s verifier and
+opener, `TaskPlain`, `task_hint_detail`, `task_hint_recipient`,
+`TaskHintKey`, `Identity::Task` and its ack entry, the book's
+`offer_task`, the relay ledger, `Outbox::send_task_hints`; vectors in
+`fixtures/r9-vectors-push-hint.json`'s `task_status*`, run by
+`crates/atem-client/tests/task_hint.rs` and derived independently by
+`scripts/check-r9-vectors.py`; the bindings' `verify_push_hint` reading
+it, `PushHint::task()`, `HintStateInfo::TaskStatus`,
+`HintContent::TaskStatus`; on the host, `r9/push.rs`'s
+`HostPush::task_status`, `R9Host::task_status`,
+`runtime/delegated/task_hints.rs` and the bridge's pass in
+`runtime/delegated/hints.rs`; `tests/delegated_binary.rs`):
+- **The `hint_id`.** A delegated native task (a native member's
+  `work_enqueue`, by channel or from its native mailbox, its rollback
+  tasks and closed records included) gets a fresh UUID v4 at its
+  admission, in its `work` row's `hint_id` column (added to an older table
+  when the store opens; its rows have none), never its task id. Every
+  other task's is null.
+- **When a hint is owed**: at the task's admission (its insert) and at
+  each settling (a write that moves it into `completed`, `failed`,
+  `expired` or `cancelled`, a resolved unknown outcome included; never
+  into `outcome_unknown`, whose alert hint is its own, §11.3). In memory
+  for one run of the store, read by the bridge's pass from committed rows
+  only, as the alerts' hints are (§11.3): a task whose insert or settling
+  rolled back tells nothing, an admission tells the task's state when it
+  is read, and what was owed before a broker restart is never hinted.
+- **To whom**: the task's sender device alone, while it is a native member
+  holding `control` at the host's head (`task_hint_recipient`), its
+  `enc_key` from the committed list; a service's, a host sender's, a
+  browser grant's or `local`'s task gets none.
+- **On the r9 side** (`HostPush::task_status`): the hint's `created_at`
+  the host clock, after the task's previous hint's (1 ms after it when the
+  clock reads no later), its window exactly 900 s; the same facts as the
+  task's latest hint sign nothing; a later hint replaces what the earlier
+  one still had to send, a resend queued for the link included. At most
+  64 tasks tracked, apart from the approvals, the alerts and the unlocks;
+  one whose hints are published is never forgotten for room.
+
+**Atem's readings, for Astation's agreement** (offline-tasks.md §4.4
+leaves them open; each is in the shared core, its vectors and the host):
+1. **The identity carries the hint's `created_at`**: `(account_id,
+   genesis_hash, host_id, host_trust_gen, hint_id, created_at)` plus
+   `recipient.device_id`, so a task's admission and settling hints are two
+   identities for deduplication and acknowledgment, while both collapse
+   on the `hint_id`. The ack entry is exactly `{kind: "task_status",
+   account_id, genesis_hash, host_id, host_trust_gen, hint_id,
+   created_at, device_id}`.
+2. **A later hint dominates an earlier one** of the same task and device,
+   at a device's book and at the relay, whatever order they arrive in:
+   the earlier one is `ignored_after_resolved` (acknowledged), and the
+   relay sends nothing more of its stages once it holds the later. The
+   host makes `created_at` strictly increasing per task within a run; a
+   clock set back across a broker restart may make a settling's hint read
+   as earlier (residual: `work_query` is the authority).
+3. **The sealed `state` is the task's state when the hint is signed**,
+   any but `outcome_unknown`: an admission's hint may read `queued`,
+   `blocked` or a later state; a task settled before then (a closed
+   record) gets one hint, settled.
+4. **The sealed `detail`** is at most 256 bytes (an alert's reason's
+   bound, a small push payload) with no control or format character,
+   empty allowed: the host leaves such characters out of the task's
+   detail and cuts it back to a whole character within 256 bytes.
+5. **Only while the sender holds `control` at the head**: a sender
+   demoted or removed gets no hint, and its unacknowledged ones aren't
+   resent.
+6. **Which tasks**: every delegated native task shaped as `work_enqueue`
+   (channel, native mailbox, rollback task, closed record); a message's
+   task (`message_publish`) gets none.
+7. **The relay's skew bound applies** as for an open hint: a hint first
+   reaching the relay more than 120 s after its `created_at` (the link
+   down meanwhile) is refused `skew`; the phone reads the task over a
+   channel.
 
 #### Proposals and questions for Astation (offline tasks, the host's side; rows 4 to 8)
 

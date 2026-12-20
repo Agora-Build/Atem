@@ -93,7 +93,14 @@ turn once at the restart; a re-verify retiring an unadmitted object;
 SIGKILL after a page's commit, after an admission's, and after a
 rollback's; the feature off and controls only; the gate on a LAN and with
 a native mailbox announced; forged, misrouted and unauthorized objects).
-Rows 4 to 8 are built. The final review's round (2026-12-16): rule 8's
+Rows 4 to 8 are built. **Row 9 is built** (2026-12-20), behind the debug
+hook's `host.task_hints` until Atem and Astation turn it on together: the
+`task_status` push hint (§4.4; session-v1 R9.9, host-work-v1 §11.5 "The
+task hint", whose readings are Atem's, for Astation's agreement: the
+identity carries the hint's `created_at`, a later hint dominates, the
+sealed state and detail's bounds, the recipient rule), with its vectors,
+the independent checker, the bindings and the host; and **row 10**, the
+documents. The final review's round (2026-12-16): rule 8's
 budget shared by the host's two mailboxes (§2.4), a rollback task taking
 its native's early stops (§3.5), a native's waiting objects holding its
 starts (§3.7), and every reading of rows 4 to 8 marked for Astation's
@@ -930,7 +937,17 @@ delegated native task, channel-sent too. It needs the relay's verifier and
 the clients' first, so it ships with its own feature, which Atem and
 Astation enable together. Agreed in principle with Astation, #120
 7689760742 (item 11): it builds on Astation's outcome-hint ingress
-(Astation `remote_api/push_ingress/outcome_stages.rs`).
+(Astation `remote_api/push_ingress/outcome_stages.rs`). **Built (§8 row
+9), behind the debug hook only** (`host.task_hints`; no release build
+lists it yet): the body, its seal, verifiers and vectors in the shared
+core, the bindings' reading of it, and the host (session-v1 R9.9,
+"`task_status` hint"; host-work-v1 §11.5, "The task hint"). Where this
+section is silent, Atem's readings, for Astation's agreement: a hint's
+identity carries its `created_at` (a task's two hints share the `hint_id`
+and differ there; the ack names it), a task's later hint dominates its
+earlier one, the sealed state is the task's when the hint is signed (any
+but `outcome_unknown`), the detail is at most 256 bytes, cut by the host,
+and the hint goes only while the sender holds `control` at the head.
 
 ## 5. Copies
 
@@ -1253,7 +1270,9 @@ answer, #120 7699548079):
     `host_enc_key` signing alone. Production activation is the owner's
     call.
 11. Stage 2's `task_status` hint shape (§4.4): **agreed in principle**, on
-    Astation's outcome-hint ingress.
+    Astation's outcome-hint ingress. Built (§8 row 9) behind the debug
+    hook; its readings, for Astation's agreement, are host-work-v1 §11.5,
+    "The task hint".
 
 **Astation's addition** (no Atem wire): the picked-up notice (§2.6).
 
