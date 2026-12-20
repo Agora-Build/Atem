@@ -7,7 +7,7 @@
 //! [`local_allowed`]; a commit of `true` while the link is local closes
 //! that link once the channel's result was written (at most 5 s).
 //!
-//! A paired host (`App::local_route_proof`: a device list pinned, or the
+//! A paired host (`App::paired_host`: a device list pinned, or the
 //! control feeds on) is relay only too, whatever the policy says (the
 //! owner's decision of 2026-12-20: Astation dropped its local Station proxy,
 //! #234 7879564098): the connect loop skips the local link, and a local
@@ -137,12 +137,12 @@ impl App {
 
     /// A local link that (re)authenticated while the host policy says relay
     /// only (or can't be read), or while the host is paired
-    /// (`local_route_proof`): dropped by the next pass.
+    /// (`paired_host`): dropped by the next pass.
     pub(crate) fn drop_local_link_if_relay_only(&mut self) {
         if self.astation_client.via() != Some(&LinkVia::Local) || self.drop_waits() {
             return;
         }
-        if self.local_route_proof || stored_record().is_err() || !local_allowed() {
+        if self.paired_host || stored_record().is_err() || !local_allowed() {
             self.relay_only_drop = Some(RelayOnlyDrop {
                 link_gen: self.astation_link_gen,
                 barrier: Barrier::None,
@@ -152,11 +152,11 @@ impl App {
     }
 
     /// Whether this host is paired as the link rules read it
-    /// (`local_route_proof`, set again by the broker at every pass): once it
+    /// (`paired_host`, set again by the broker at every pass): once it
     /// is, a local link is dropped as relay only drops one (the owner's
     /// decision of 2026-12-20).
-    pub(crate) fn set_local_route_proof(&mut self, on: bool) {
-        self.local_route_proof = on;
+    pub(crate) fn set_paired_host(&mut self, on: bool) {
+        self.paired_host = on;
         if on {
             self.drop_local_link_if_relay_only();
         }
@@ -206,7 +206,7 @@ impl App {
             self.relay_only_drop = None;
             // Checked again at the close: a later `false` cancels it (never
             // for a paired host).
-            if !self.local_route_proof && stored_record().is_ok() && local_allowed() {
+            if !self.paired_host && stored_record().is_ok() && local_allowed() {
                 return;
             }
             self.drop_astation_link(RELAY_ONLY_RECONNECT.into());

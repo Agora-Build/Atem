@@ -3597,7 +3597,7 @@ fn the_connect_loop_skips_local_while_relay_only() {
 }
 
 /// The owner's decision of 2026-12-20 (Astation dropped its local Station
-/// proxy, #234 7879564098): a paired host (`local_route_proof`: a device
+/// proxy, #234 7879564098): a paired host (`paired_host`: a device
 /// list pinned, or the control feeds on) connects only through the relay,
 /// whatever the host policy says: the connect loop never tries the local
 /// `astation_ws`, even with a local Astation answering. A host that isn't
@@ -3618,7 +3618,7 @@ fn a_paired_host_never_connects_locally() {
             )
             .unwrap();
             let mut app = App::new();
-            app.local_route_proof = paired_host;
+            app.paired_host = paired_host;
             app.spawn_astation_connect();
             // Long enough for a slow runner's local attempt; a paired host's
             // never comes, so its wait is short.
@@ -3643,10 +3643,10 @@ fn a_live_local_link_is_dropped_once_the_host_is_paired() {
         let profile = crate::config::AtemConfig::config_dir();
         paired(&profile);
         let (mut app, _peer) = linked_app(&profile, local_via()).await;
-        app.set_local_route_proof(false);
+        app.set_paired_host(false);
         app.check_relay_only_drop();
         assert!(app.astation_connected, "unpaired: kept");
-        app.set_local_route_proof(true);
+        app.set_paired_host(true);
         app.check_relay_only_drop();
         // Dropped once the result flush is due (no result to deliver).
         let started = Instant::now();
@@ -3661,7 +3661,7 @@ fn a_live_local_link_is_dropped_once_the_host_is_paired() {
         );
         // A relay link is never dropped for it.
         let (mut app, _peer) = linked_app(&profile, relay()).await;
-        app.set_local_route_proof(true);
+        app.set_paired_host(true);
         app.check_relay_only_drop();
         tokio::time::sleep(Duration::from_millis(50)).await;
         app.check_relay_only_drop();

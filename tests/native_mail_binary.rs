@@ -83,9 +83,6 @@ const CANCELLED: &str = "cancelled before submission";
 /// A refused mailbox sync's backoff on the host's monotonic clock (§11.4's
 /// 30 s), and a margin.
 const PAST_BACKOFF: u64 = 31_000;
-/// A fresh local link's grace before "no Station" (row 7: the local route
-/// proof's 35 s), and a margin.
-const PAST_GRACE: u64 = 36_000;
 /// The host the clients name.
 const IDS: HostIds = HostIds {
     account: ACCOUNT,
@@ -660,21 +657,6 @@ fn list_head(rig: &Rig) -> u64 {
     let path = rig.sandbox.config().join("pairing/membership.json");
     let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     state["head"]["seq"].as_u64().unwrap()
-}
-
-/// Astation's `auth_required` on the host's link again: it authenticates
-/// the link again, a new link generation on the same socket (its channels
-/// kept, session-v1 R9.7a item 6).
-fn reauthenticate(rig: &Rig, n: u8) {
-    let generation = rig.dump()["station"]["link"]["gen"].as_u64();
-    assert!(generation.is_some(), "a link generation to move on from");
-    let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
-        "data": {"astation_id": ASTATION, "challenge": format!("{n:x}").repeat(64),
-                 "transport": "relay", "protocol": "2"}}});
-    rig.astation.send(rig.link(), challenge.to_string());
-    rig.within("the next link generation", || {
-        rig.dump()["station"]["link"]["gen"].as_u64() > generation
-    });
 }
 
 // ── The fake Station's native mailbox ──
@@ -1318,48 +1300,6 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
     in_turn(&rig, &next["task_id"], "NATIVE_HELD_BY_RESET");
     assert_eq!(rig.cursor(), Some((new, 1)), "the new mailbox read from 0");
     assert_eq!(rig.station().native_calls_unannounced(), 0);
-}
-
-/// §3.7 (VII.A test 20, delegated-host-work.md:1116-1119; the gate's
-/// ruling): a native on Astation's local link with no Station behind it.
-/// While the host can't tell yet whether a native mailbox is announced (no
-/// sign of a Station on the link's socket, within the first 35 s of its
-/// link generation) the phone's task, enqueued over its caught-up channel,
-/// waits `waiting for the Station's mailbox`; past that grace no native
-/// mailbox is there to wait for, and the caught-up channel alone opens the
-/// phone's gate: it runs. The grace runs on the host's monotonic clock as
-/// `host_now` reads it, the real clock plus the debug hook's offset, so
-/// real time ends it too: the test starts it afresh with a fresh
-/// authentication of the link (a new link generation, the phone's channel
-/// kept) right before it enqueues, so only a channel round trip and a pass
-/// count against it, and ends it by moving the hook's clock 36 s.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_lan_native_runs_on_its_caught_up_channel_once_no_station_shows() {
-    let rig = Rig::start(Some(DELEGATED));
-    let mut r = rig.router();
-    let mut phone = Dev::new_via(&mut r, "direct", IDS, &rig.log, PHONE, false);
-    let launch = phone.session(&mut r, &rig);
-    let t = task(IDS, &launch, "NATIVE_ON_A_LAN", HOUR);
-    let tid = &t["task_id"];
-    // The grace afresh: a new link generation.
-    reauthenticate(&rig, 1);
-    rig.within("no sign of a Station yet", || {
-        rig.native_part() == "closed: waiting for a sign of Astation's Station"
-    });
-    enqueue_direct(&mut phone, &mut r, &t);
-    wait_stored(&rig, tid, "blocked", MAILBOX_WAIT);
-    assert_eq!(
-        rig.native_part(),
-        "closed: waiting for a sign of Astation's Station",
-        "still within the grace"
-    );
-    assert!(attempts(&rig, tid).is_empty());
-    rig.clock.add_mono(PAST_GRACE);
-    in_turn(&rig, tid, "NATIVE_ON_A_LAN");
-    assert_eq!(rig.native_part(), "no_station");
-    complete_turn(&rig, tid);
-    assert_eq!(ends(&rig, tid), [Some("started".to_string())]);
 }
 
 /// §3.7 (Atem's reading, agreed with Astation, #120 7689760742, item 8):

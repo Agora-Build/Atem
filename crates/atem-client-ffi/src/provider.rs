@@ -189,14 +189,12 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // A host's `enc_sig` signs fields, not a body (II.4.1).
         SignLabel::ChannelHost | SignLabel::HostEncKey => (SigningPurpose::HostSigning, None),
         // Signed bodies the host makes with its `host_key`: a host route
-        // proof of either kind (the relay's, or a Station's challenge
-        // through Astation's `:8080`), an envelope and a result between
-        // hosts (II.4.2, II.4.4) too, and a custody copy of its storage
-        // key (e2e-encryption.md "Unlock custody (#234)").
+        // proof, an envelope and a result between hosts (II.4.2, II.4.4)
+        // too, and a custody copy of its storage key (e2e-encryption.md
+        // "Unlock custody (#234)").
         SignLabel::PushHint
         | SignLabel::Seen
         | SignLabel::HostRoute
-        | SignLabel::HostRouteProxy
         | SignLabel::Envelope
         | SignLabel::Result
         | SignLabel::Custody => (SigningPurpose::HostSigning, body()),
@@ -500,7 +498,6 @@ impl AppKeyProvider for SoftwareKeyStore {
             SignLabel::ChannelHost,
             SignLabel::ChannelClient,
             SignLabel::HostRoute,
-            SignLabel::HostRouteProxy,
             SignLabel::HostEncKey,
             SignLabel::HostWorkControl,
             // A host's mail (delegated host work II.4.2, II.4.4; host role,
@@ -669,9 +666,8 @@ mod tests {
             (SignLabel::PushHint, SigningPurpose::HostSigning),
             (SignLabel::Seen, SigningPurpose::HostSigning),
             (SignLabel::ChannelHost, SigningPurpose::HostSigning),
-            // A host route proof of either kind: the host's own signing.
+            // A host route proof: the host's own signing.
             (SignLabel::HostRoute, SigningPurpose::HostSigning),
-            (SignLabel::HostRouteProxy, SigningPurpose::HostSigning),
             // A custody copy of its storage key: the host's own signing
             // (e2e-encryption.md "Unlock custody (#234)").
             (SignLabel::Custody, SigningPurpose::HostSigning),
@@ -900,7 +896,7 @@ mod tests {
         unlabelled.input = atem_client::encoding::enc(&[b"not-a-label", b"{}"]);
         assert!(AppKeyProvider::sign(&*store, unlabelled).is_err());
         // Every label the core signs with: a control record, a host route
-        // of either kind, a service's verifier report, a manager's signer
+        // proof, a service's verifier report, a manager's signer
         // report and Station binding proof (the conformance suites sign them
         // here), and a host's enc_sig over several fields.
         for input in [
@@ -909,7 +905,6 @@ mod tests {
             SigningInput::new(SignLabel::SignerReport, b"{}"),
             SigningInput::new(SignLabel::StationBinding, b"{}"),
             SigningInput::new(SignLabel::HostRoute, b"{}"),
-            SigningInput::new(SignLabel::HostRouteProxy, b"{}"),
             SigningInput::fields(SignLabel::HostEncKey, &[b"acct", &[7u8; 32], b"host-a"]),
         ] {
             let request = sign_request(&KeyId::new("k"), &input);

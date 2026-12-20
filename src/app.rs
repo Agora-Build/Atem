@@ -60,19 +60,15 @@ pub enum MenuAction {
     Exit,
 }
 
-/// Whether the runtime's local link answers the Station's challenge that
-/// Astation's proxy forwards ([`App::local_route_proof`], design I.5.8),
-/// so the Station associates the link's calls: when this runtime reads its
-/// Station's control feed (`HostFeatures::controls`: opted in, or opted out
-/// with a control state kept), and, for unlock custody (#234, in every
-/// build since the cutover), on a host with a pinned device list
-/// (`list_pinned`), whose custody puts the proof is the credential for
-/// (e2e-encryption.md "The Station", "Build change (Atem)"). The rules of
-/// the proof are the same either way. Since the owner's decision of
-/// 2026-12-20 such a host is paired as the link rules read it and connects
-/// only through the relay (`App::set_local_route_proof`), so the local link
-/// no longer carries the proof.
-pub fn local_route_proof_for(
+/// Whether this runtime's host is paired as the link rules read it
+/// ([`App::paired_host`]): a host with a pinned device list
+/// (`list_pinned`; its route proof, custody's puts and its Station's calls
+/// go over the relay), or one that reads its Station's control feed
+/// (`HostFeatures::controls`: opted in, or opted out with a control state
+/// kept). Such a host connects only through the relay (the owner's decision
+/// of 2026-12-20: Astation dropped its local Station proxy, #234
+/// 7879564098; `App::set_paired_host`).
+pub fn paired_host_for(
     features: crate::runtime::test_hooks::HostFeatures,
     list_pinned: bool,
 ) -> bool {
@@ -130,22 +126,15 @@ pub struct App {
     /// The mode runtime startup decided them by, and why (`atem status`'s
     /// `Host senders:` line keeps the start's reason).
     pub host_mode: Option<crate::runtime::host_work::HostMode>,
-    /// Inside `atem runtime` with the control feeds on (opted in, or
-    /// controls only), or for unlock custody on a host with a pinned list
-    /// (see [`local_route_proof_for`]): the
-    /// local link (Astation's `:8080`) answers the Station's
-    /// `host_challenge` that Astation's proxy forwards, from `host_route`
-    /// (§R9.7b; the delegated host-work design I.5.8, "Which host is
-    /// calling"). Off, a local link ignores it, as before. Read when a
-    /// connect starts; the broker sets it again at every pass, as a list is
-    /// pinned or unpinned (`HostBridge::tick`, `App::set_local_route_proof`).
-    /// On, the host is paired as the link rules read it, and connects only
-    /// through the relay (the owner's decision of 2026-12-20: Astation
-    /// dropped its local Station proxy): the connect loop skips the local
-    /// step and a local link up then is dropped as relay only drops one
-    /// (`app/relay_only.rs`), so the local route proof itself waits for its
-    /// follow-up.
-    pub local_route_proof: bool,
+    /// Inside `atem runtime`, the host is paired as the link rules read it
+    /// (see [`paired_host_for`]: a device list pinned, or the control feeds
+    /// on): it connects only through the relay (the owner's decision of
+    /// 2026-12-20: Astation dropped its local Station proxy): the connect
+    /// loop skips the local step and a local link up then is dropped as
+    /// relay only drops one (`app/relay_only.rs`). Read when a connect
+    /// starts; the broker sets it again at every pass, as a list is pinned
+    /// or unpinned (`HostBridge::tick`, `App::set_paired_host`).
+    pub paired_host: bool,
     /// The host became able to answer the relay's challenge (a device list
     /// pinned, a held one reconciled) while its relay link may have answered
     /// none: the link reconnects once to prove its route (§R9.7b), when no
@@ -249,7 +238,7 @@ impl App {
             host_route: crate::session_protocol::r9::route::new_handle(),
             host_features: Default::default(),
             host_mode: None,
-            local_route_proof: false,
+            paired_host: false,
             route_reconnect: None,
             identity_reconnect: None,
             verify_hold: None,
@@ -524,7 +513,7 @@ impl App {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.astation_connect_rx = Some(rx);
         let host_route = self.host_route.clone();
-        let local_route_proof = self.local_route_proof;
+        let paired_host = self.paired_host;
         let host_features = self.host_features;
         let src = crate::profile::Sources {
             config: config.clone(),
@@ -576,7 +565,7 @@ impl App {
             // proxy): the local link is for pairing only.
             let local_allowed = loaded.is_ok()
                 && !direct_blocked
-                && !local_route_proof
+                && !paired_host
                 && relay_only::local_allowed();
             let record = match loaded {
                 Ok(record) => record,
@@ -586,18 +575,12 @@ impl App {
                     return;
                 }
             };
-            // The paired Astation's identity room: the relay link's room,
-            // and the one a local link's route proof is made for.
+            // The paired Astation's identity room: the relay link's room.
             let room = record.map(|record| record.astation_id);
 
             // Local first: the pairing's saved session, else the loopback
-            // bootstrap proof (never pairing). With the control feeds on it
-            // answers the Station's challenge that Astation's proxy forwards
-            // (§R9.7b; design I.5.8), with the relay link's inputs.
+            // bootstrap proof (never pairing).
             if local_allowed {
-                if local_route_proof && let Some(room) = &room {
-                    client = client.with_local_host_route(host_route.clone(), room);
-                }
                 match client.connect_without_pairing(local_url).await {
                     Ok(()) => {
                         let _ = tx.send(Ok((client, Some("local".to_string()))));
@@ -943,9 +926,6 @@ impl App {
             AstationMessage::Relay(text, stamp) => {
                 self.relay_message(text, stamp);
             }
-            AstationMessage::LocalRoute(text, read_at) => {
-                self.local_route_message(&text, read_at);
-            }
             AstationMessage::RelayTooLarge(bytes) => {
                 self.relay_dropped(bytes);
             }
@@ -1033,7 +1013,6 @@ impl App {
             message_count += 1;
         }
         self.check_suspension_drop();
-        self.astation_client.check_local_route();
         self.check_astation_reauth_deadline();
         self.check_relay_only_drop();
         self.check_station_switch();
@@ -1198,13 +1177,11 @@ mod tests {
         assert_eq!(app.selected_index, 6); // clamped to last valid index
     }
 
-    /// Which runtimes' local links answer the Station's challenge
-    /// Astation's proxy forwards: with the control feeds on (design I.5.8),
-    /// whatever the list; for unlock custody (#234, in every build since
-    /// the cutover: "in every mode on a host with a pinned list"), with a
-    /// pinned device list; otherwise never.
+    /// Which runtimes' hosts are paired as the link rules read it (and so
+    /// connect only through the relay): with the control feeds on, whatever
+    /// the list; with a pinned device list; otherwise none.
     #[test]
-    fn the_local_route_proof_is_the_control_feeds_or_custody_with_a_pinned_list() {
+    fn the_paired_host_is_the_control_feeds_or_a_pinned_list() {
         use crate::runtime::test_hooks::HostFeatures;
         let controls = HostFeatures {
             controls: true,
@@ -1217,165 +1194,11 @@ mod tests {
             (controls, true, true),
         ] {
             assert_eq!(
-                local_route_proof_for(features, pinned),
+                paired_host_for(features, pinned),
                 answers,
                 "{features:?} pinned {pinned}"
             );
         }
     }
 
-    /// Design I.5.8 (the control feeds on: `local_route_proof`): the
-    /// runtime's connect gives its local link (Astation's `:8080`) the
-    /// relay link's route inputs, the relay room (the pairing's Astation id)
-    /// and this host's `atem_id`, and once Astation authenticated the link
-    /// the App answers the Station's challenge Astation's proxy forwards
-    /// with a proof the shared verifier takes for them. With the hook off,
-    /// as on main, the local link ignores it.
-    #[test]
-    #[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-    fn the_runtimes_local_link_answers_the_stations_challenge_only_with_the_hook() {
-        use crate::session_protocol::membership::r9log::{TestLog, secret};
-        use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
-        use atem_client::host_route::{
-            HostChallenge, HostRouteRefusal, RouteKind, verify_host_route_message,
-            verify_host_route_message_as,
-        };
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message as WsMessage;
-        const ASTATION: &str = "astation-local-route";
-        const ATEM_ID: &str = "atem-app-local-route";
-        let mut log = TestLog::genesis("acct-1", &secret("app astation"));
-        log.add_host("host-1", 1, &secret("app host"));
-        for hook in [true, false] {
-            let (dir, _profile) = crate::test_profile::temp();
-            let cred = crate::paths::ProfilePaths::in_dir(dir.path()).cred;
-            let _agent = crate::test_profile::use_agent(std::sync::Arc::new(
-                crate::memory::cred_agent::test_agent(&cred),
-            ));
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let routes = runtime.block_on(async {
-                crate::pairing::tests::write_bound(
-                    dir.path(),
-                    ASTATION,
-                    1,
-                    "binding-1",
-                    ("session-1", "token-1"),
-                );
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                std::fs::write(
-                    dir.path().join("config.toml"),
-                    format!(
-                        "astation_ws = \"ws://{}/ws\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n",
-                        listener.local_addr().unwrap()
-                    ),
-                )
-                .unwrap();
-                // Astation authenticates the link, then its proxy forwards
-                // the Station's challenge; what Atem answered comes back.
-                let challenge = HostChallenge::new(ASTATION);
-                let forwarded = challenge.to_json().to_string();
-                let server = tokio::spawn(async move {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    let auth_required = serde_json::json!({"type": "statusUpdate",
-                        "data": {"status": "auth_required", "data": {"astation_id": ASTATION,
-                        "challenge": "a".repeat(64), "transport": "lan", "protocol": "2"}}});
-                    socket.send(WsMessage::Text(auth_required.to_string())).await.unwrap();
-                    let mut routes = Vec::new();
-                    let mut deadline = None;
-                    loop {
-                        // With the hook on, until its answer; then (and with
-                        // it off) 1.5 s more for one that shouldn't come.
-                        let within = deadline.map_or(Duration::from_secs(60), |at: tokio::time::Instant| {
-                            at.saturating_duration_since(tokio::time::Instant::now())
-                        });
-                        let Ok(Some(Ok(WsMessage::Text(text)))) =
-                            tokio::time::timeout(within, socket.next()).await
-                        else {
-                            break;
-                        };
-                        let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                        if value["data"]["status"] == "auth" {
-                            let authenticated = serde_json::json!({"type": "statusUpdate",
-                                "data": {"status": "authenticated", "data": {}}});
-                            socket.send(WsMessage::Text(authenticated.to_string())).await.unwrap();
-                            socket.send(WsMessage::Text(forwarded.clone())).await.unwrap();
-                            if !hook {
-                                deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1_500));
-                            }
-                        } else if value["op"] == "host_route" {
-                            routes.push(text);
-                            deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1_500));
-                        }
-                    }
-                    // The socket goes back with the routes, so the link
-                    // stays open until the test has checked it.
-                    (routes, socket)
-                });
-                let mut app = App::new();
-                app.local_route_proof = hook;
-                let host_key = std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret("app host")));
-                route::set(
-                    &app.host_route,
-                    RouteState::Ready {
-                        id: RouteIdentity {
-                            account_id: "acct-1".into(),
-                            genesis_hash: log.log.genesis_hash(),
-                            host_id: "host-1".into(),
-                            head: log.log.head(),
-                            chain: std::sync::Arc::new(log.log.entries().iter().map(|e| e.hash()).collect()),
-                        },
-                        key: host_key,
-                    },
-                );
-                app.spawn_astation_connect();
-                // The server ends 1.5 s after `authenticated` (it keeps the
-                // socket in its result), which a slow runner may not have
-                // read by then: poll on until the link is up, within bounds.
-                let give_up = tokio::time::Instant::now() + Duration::from_secs(15);
-                while !server.is_finished()
-                    || (!app.astation_connected && tokio::time::Instant::now() < give_up)
-                {
-                    app.poll_astation_connect();
-                    if app.astation_connected {
-                        app.process_astation_messages().await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                assert!(app.astation_connected, "hook {hook}: the local link");
-                let (routes, _socket) = server.await.unwrap();
-                (routes, challenge)
-            });
-            let (routes, challenge) = routes;
-            if hook {
-                assert_eq!(routes.len(), 1, "{routes:?}");
-                assert_eq!(
-                    verify_host_route_message(
-                        &log.log,
-                        routes[0].as_bytes(),
-                        &challenge.nonce,
-                        ASTATION,
-                        ATEM_ID,
-                    ),
-                    Err(HostRouteRefusal::Malformed("type")),
-                    "a proxy proof: never a relay route"
-                );
-                let route = verify_host_route_message_as(
-                    RouteKind::Proxy,
-                    &log.log,
-                    routes[0].as_bytes(),
-                    &challenge.nonce,
-                    ASTATION,
-                    ATEM_ID,
-                )
-                .unwrap();
-                assert_eq!(route.host_id, "host-1");
-            } else {
-                assert!(routes.is_empty(), "the hook off: ignored, as on main");
-            }
-        }
-    }
 }

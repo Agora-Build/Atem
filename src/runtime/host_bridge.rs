@@ -2460,14 +2460,10 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // The local link's proxied route proof follows the list as it is
-        // pinned or unpinned (unlock custody, #234; a constant with the
-        // control feeds alone): the next connect reads it, and a local
-        // link a pin left without its route reconnects once
-        // (`App::route_reconnect_due`).
         // Paired (a list pinned, or the control feeds on): relay only, so a
-        // local link up now is dropped (the owner's decision of 2026-12-20).
-        app.set_local_route_proof(crate::app::local_route_proof_for(
+        // local link up now is dropped (the owner's decision of 2026-12-20);
+        // the next connect reads it.
+        app.set_paired_host(crate::app::paired_host_for(
             self.features,
             self.custody_list(),
         ));
@@ -2480,12 +2476,11 @@ impl HostBridge {
         // that socket is reconnected once, after the re-authentication, so
         // the next link is authenticated, and proves its route, under the
         // new identity. Only the App's socket now: one already gone needs
-        // nothing. Its route proof (on a local link, design I.5.8; on the
-        // relay, a fresh challenge, §R9.7b) answers nothing more on that
-        // socket meanwhile, and a route that found another identity on its
-        // socket itself is reconnected the same way: a local route's, and a
-        // relay link's reader's at a fresh challenge, which is release
-        // behaviour (hook off too).
+        // nothing. Its route proof (a fresh challenge on the relay, §R9.7b)
+        // answers nothing more on that socket meanwhile, and a relay link's
+        // reader that found another identity on its socket at a fresh
+        // challenge is reconnected the same way, which is release behaviour
+        // (hook off too).
         self.station_identity();
         let socket = app.astation_client.socket_id();
         let moved = self
@@ -2496,9 +2491,7 @@ impl HostBridge {
         if moved.is_some() {
             app.astation_client.retire_route();
         }
-        let retired = (app.astation_client.local_route_retired()
-            || app.astation_client.relay_route_retired())
-        .then_some(socket);
+        let retired = app.astation_client.relay_route_retired().then_some(socket);
         if let Some(socket) = moved.or(retired)
             && app.identity_reconnect.is_none_or(|(_, s)| s != socket)
         {
@@ -2799,9 +2792,10 @@ impl HostBridge {
     /// every build since the cutover, row 13) on a host with a pinned
     /// device list ([`HostBridge::custody_list`]), opted in to delegated
     /// work or not: the Station link's device-list part and custody puts
-    /// (`sync_station_link`), the delegated clock (`ensure_clock`) and the
-    /// local link's proxied route proof (`app::local_route_proof_for`).
-    /// None of it turns on the control feeds or a delegated feature.
+    /// (`sync_station_link`) and the delegated clock (`ensure_clock`); the
+    /// host is paired, so it connects only through the relay
+    /// (`app::paired_host_for`). None of it turns on the control feeds or
+    /// a delegated feature.
     pub(super) fn custody_runs(&self) -> bool {
         self.custody_list()
     }

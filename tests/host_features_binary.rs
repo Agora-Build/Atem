@@ -11,11 +11,9 @@
 //! only on one that announced `host.native_mail` (designs/offline-tasks.md
 //! §2.4). Against the fake Station
 //! (tests/support/station.rs): first the fake itself, a raw client playing
-//! the host on Astation's local link; then the real runtime on the relay
-//! with Astation in the room, on a routed relay link and through
-//! Astation's local proxy, a fresh proof on the same connection, a refused
-//! proof, a suspended proof (these with the debug hook, so debug builds
-//! only), and in every build: the hook off and not opted in (the host
+//! the host on a link Astation authenticated; then the real runtime on the
+//! relay with Astation in the room and on a routed relay link (these with
+//! the debug hook, so debug builds only), and in every build: the hook off and not opted in (the host
 //! never announces and no `heads` carries its mailbox), the opt-in through
 //! `runtime.toml` turned on and off across restarts (`host_senders_status`
 //! read each time), the `[delegated]` opt-in alone (`host.delegated` and
@@ -33,7 +31,7 @@ mod support;
 use atem_client::control::{Accept, Heads};
 use atem_client::host_features::HostFeatures;
 use atem_client::host_route::{
-    HostChallenge, HostRouteBody, RelayReply, RouteKind, host_route_message, sign_host_route_as,
+    HostChallenge, HostRouteBody, RelayReply, host_route_message, sign_host_route,
 };
 use atem_client::{KeyId, SoftwareKeys};
 use serde_json::{Value, json};
@@ -60,8 +58,8 @@ const ACCOUNT: &str = "acct-host-features";
 const HOST: &str = "host-features";
 /// The host's `host_channel_key` seed.
 const HOST_SEED: &str = "host features host";
-/// The local link's relay setting (refused: the link is Astation's
-/// `:8080`); the selected Station's origin is this, normalized.
+/// The fake Station's origin when no runtime reaches it (the fake
+/// Station's own test).
 const NO_RELAY: &str = "http://127.0.0.1:1";
 /// The Station's text when it suspends the account (III.5).
 const TEXT: &str = "service suspended: account disabled at Agora.Build";
@@ -108,8 +106,9 @@ fn recorded(link: u64) -> FeaturesSeen {
 
 // ── The fake Station itself ──
 
-/// The host's side of Astation's local link, played by the test: an
-/// authenticated raw client of the fake Astation.
+/// The host's side of a link Astation authenticated, played by the test:
+/// an authenticated raw client of the fake Astation, the Station's
+/// challenges and verdicts on it as in the relay identity room.
 struct RawHost {
     ws: tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>,
     link: u64,
@@ -188,20 +187,21 @@ impl RawHost {
         )
     }
 
-    /// The host's proof of the proxy kind for `challenge`, at `log`'s head,
+    /// The host's relay route proof for `challenge`, at `log`'s head,
     /// naming `atem_id`.
     fn prove(&mut self, log: &TestLog, challenge: &HostChallenge, atem_id: &str) {
         let mut keys = SoftwareKeys::new();
         let key = KeyId::new("host_key");
         keys.insert_ed25519(key.clone(), &secret(HOST_SEED));
         let body = HostRouteBody::at(&log.log, HOST, atem_id, challenge);
-        let proof = sign_host_route_as(RouteKind::Proxy, &keys, &key, &body).unwrap();
+        let proof = sign_host_route(&keys, &key, &body).unwrap();
         self.send(host_route_message(&proof).to_string());
     }
 }
 
 /// The fake Station on its own (no runtime), a raw client playing the host
-/// on Astation's local link: a `host_features` before any proof, or one the
+/// on a link Astation authenticated, which the Station keeps through a
+/// suspension: a `host_features` before any proof, or one the
 /// shared reader refuses, is ignored (kept as ignored); after a verified
 /// proof it is taken and the link's `heads` name the host's mailbox (a
 /// list without `host.senders` is taken but announces nothing); a fresh
@@ -218,12 +218,13 @@ fn the_fake_station_takes_host_features_only_after_a_verified_proof() {
     log.add_host(HOST, 1, &secret(HOST_SEED));
     let mut station = FakeStation::new(&astation, NO_RELAY, &log, HOST, 1);
     station.silence_heads(true);
-    station.require_proof(ASTATION, ATEM_ID);
+    station.require_relay_proof(ASTATION, ATEM_ID);
     let mut host = RawHost::connect(&astation);
     let link = host.link;
     let mailbox_id = station.mailbox_id();
-    // The Station's challenge, once Astation authenticated the link.
+    // The Station's challenge on the link.
     station.on_link(link);
+    station.challenge(link);
     let challenge = host.challenge();
     // Before any proof: ignored, and no mailbox in `heads`.
     host.send(senders());
@@ -291,7 +292,7 @@ fn the_fake_station_takes_host_features_only_after_a_verified_proof() {
     station.heads_now();
     assert_eq!(host.heads(), Some(mailbox_id.clone()));
     // A refused proof (another `atem_id` than the Station expects).
-    station.require_proof(ASTATION, "another-atem-id");
+    station.require_relay_proof(ASTATION, "another-atem-id");
     station.challenge(link);
     let challenge = host.challenge();
     host.prove(&log, &challenge, ATEM_ID);
@@ -310,9 +311,9 @@ fn the_fake_station_takes_host_features_only_after_a_verified_proof() {
     assert!(!station.announced(link, HOST_SENDERS));
     station.heads_now();
     assert_eq!(host.heads(), None);
-    // Verified again, then a suspension (on Astation's local link: the
-    // notice, the link kept) retires it.
-    station.require_proof(ASTATION, ATEM_ID);
+    // Verified again, then a suspension (the notice, the link kept)
+    // retires it.
+    station.require_relay_proof(ASTATION, ATEM_ID);
     station.challenge(link);
     let challenge = host.challenge();
     host.prove(&log, &challenge, ATEM_ID);
@@ -416,11 +417,6 @@ enum Via {
     Relay,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
-    /// Astation's local link (`ASTATION_WS`), through its `:8080` proxy: a
-    /// paired host has none since the owner's decision of 2026-12-20
-    /// (relay only), so only the local route proof's tests use it, ignored
-    /// until its follow-up.
-    Local,
 }
 
 impl Via {
@@ -429,7 +425,6 @@ impl Via {
         match self {
             Via::Relay => "relay",
             Via::Routed => "routed",
-            Via::Local => "local",
         }
     }
 }
@@ -527,19 +522,12 @@ impl Rig {
                 hosting_toml(&sandbox.home, &env_file, &principals)
             ),
         );
-        let (astation, relay_events) = match via {
-            Via::Local => (FakeAstation::start(), None),
-            Via::Relay | Via::Routed => {
-                let astation = via == Via::Relay;
-                let (relay, events) =
-                    FakeAstation::start_relay(move |_| Reply::Station { astation });
-                (relay, Some(events))
-            }
-        };
-        let relay_url = match via {
-            Via::Local => NO_RELAY.to_owned(),
-            Via::Relay | Via::Routed => astation.url.clone(),
-        };
+        let astation_in_the_room = via == Via::Relay;
+        let (astation, relay_events) = FakeAstation::start_relay(move |_| Reply::Station {
+            astation: astation_in_the_room,
+        });
+        let relay_events = Some(relay_events);
+        let relay_url = astation.url.clone();
         let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, 1);
         station.silence_heads(true);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
@@ -586,10 +574,8 @@ impl Rig {
             }
             Hook::Off => {}
         }
-        let local = match self.via {
-            Via::Local => self.astation.url.clone(),
-            Via::Relay | Via::Routed => "ws://127.0.0.1:1/ws".into(),
-        };
+        // A paired host never connects locally: no local Astation.
+        let local = "ws://127.0.0.1:1/ws";
         let faults = self.sandbox.dir.path().join("faults");
         std::fs::create_dir_all(&faults).unwrap();
         command
@@ -680,7 +666,7 @@ impl Rig {
         let deadline = Instant::now() + WAIT;
         let left = || deadline.saturating_duration_since(Instant::now());
         match self.via {
-            Via::Local | Via::Relay => loop {
+            Via::Relay => loop {
                 match self.astation.events.recv_timeout(left()) {
                     Ok(Event::Authenticated(link)) => break link,
                     Ok(_) if !left().is_zero() => {}
@@ -702,10 +688,7 @@ impl Rig {
     fn require(&self) {
         let atem_id = support::station::atem_id(&self.sandbox.config());
         let mut station = self.station();
-        match self.via {
-            Via::Local => station.require_proof(ASTATION, &atem_id),
-            Via::Relay | Via::Routed => station.require_relay_proof(ASTATION, &atem_id),
-        }
+        station.require_relay_proof(ASTATION, &atem_id);
     }
 
     fn station(&self) -> MutexGuard<'_, FakeStation> {
@@ -774,23 +757,6 @@ impl Rig {
         station["mailbox"]["announced"]["mailbox_id"]
             .as_str()
             .map(str::to_owned)
-    }
-
-    /// The host's first `host_route` on its link among the fake Station's
-    /// proofs from `after` on, the Station serving the link meanwhile.
-    #[track_caller]
-    fn proof_seen(&self, after: usize) -> support::station::ProofSeen {
-        let mut found = None;
-        self.within("a route proof", || {
-            let mut station = self.station();
-            station.serve(self.link);
-            found = station.proofs()[after..]
-                .iter()
-                .find(|proof| proof.link == self.link)
-                .cloned();
-            found.is_some()
-        });
-        found.unwrap()
     }
 
     /// A round trip on the host's link that a release build observes too:
@@ -1500,11 +1466,6 @@ impl Drop for Rig {
     }
 }
 
-/// Waits, on the real clock, until `at`.
-fn sleep_until(at: Instant) {
-    std::thread::sleep(at.saturating_duration_since(Instant::now()));
-}
-
 /// On `via`, with `host.senders`: the host announces it once, right after
 /// the Station verified its proof on that link, with `host.native_mail` in
 /// the same message (the exact bytes, taken: never before the verdict,
@@ -1557,137 +1518,6 @@ fn on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_pro
     announces_after_its_verified_proof(Via::Routed);
 }
 
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn through_astations_local_proxy_the_host_announces_host_senders_after_its_verified_proof() {
-    announces_after_its_verified_proof(Via::Local);
-}
-
-/// A fresh proof on the same connection, through Astation's local proxy
-/// (the relay never challenges a routed link again): the Station's fresh
-/// challenge 30 s after the verdict retires the announcement, and its
-/// `heads` right behind it name no mailbox (the host holds none); the host
-/// proves again, announces again on the same socket, and the mailbox's
-/// head is back. No reconnect. On the real clock (the route's 30 s is the
-/// monotonic clock's): about 31 s.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced_again() {
-    let rig = Rig::start(Via::Local, Hook::Senders);
-    rig.require();
-    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    let verdict_seen = Instant::now();
-    let mailbox_id = rig.station().mailbox_id();
-    assert_eq!(rig.heads(), Some(mailbox_id.clone()));
-    // 30 s after the verdict, the Station's fresh challenge with its heads
-    // right behind it.
-    sleep_until(verdict_seen + Duration::from_millis(30_500));
-    let before = rig.dump()["station"]["heads"].as_u64().unwrap();
-    {
-        let mut station = rig.station();
-        station.challenge(rig.link);
-        assert!(
-            !station.announced(rig.link, HOST_SENDERS)
-                && !station.announced(rig.link, HOST_NATIVE_MAIL),
-            "retired at the challenge"
-        );
-        station.heads_now();
-    }
-    rig.within("the heads without the mailbox read", || {
-        let station = rig.dump()["station"].clone();
-        station["heads"].as_u64() > Some(before) && station["mailbox"]["announced"].is_null()
-    });
-    // Proved again and announced again, on the same socket.
-    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    assert_eq!(rig.heads(), Some(mailbox_id));
-    let station = rig.station();
-    assert_eq!(
-        station.host_features(),
-        [recorded_as(rig.link, both()), recorded_as(rig.link, both())]
-    );
-    let proofs: Vec<_> = station.proofs().iter().map(|p| p.link).collect();
-    assert_eq!(proofs, [rig.link, rig.link]);
-    assert!(station.proofs().iter().all(|p| p.verdict.is_ok()));
-    drop(station);
-    assert_eq!(
-        rig.astation.sender().latest(),
-        Some(rig.link),
-        "no reconnect"
-    );
-}
-
-/// A refused proof (the Station expects another `atem_id`) through
-/// Astation's local proxy: the host announces nothing, the Station records
-/// nothing, and its `heads` name no mailbox.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_refused_proof_gets_no_announcement_and_no_mailbox_head() {
-    let rig = Rig::start(Via::Local, Hook::Senders);
-    rig.station().require_proof(ASTATION, "another-atem-id");
-    rig.station().on_link(rig.link);
-    let proof = rig.proof_seen(0);
-    assert!(proof.verdict.is_err(), "{:?}", proof.verdict);
-    rig.within("the refusal's line", || {
-        rig.runtime_log().contains(
-            "host_route refused through Astation's local link: atem_id_mismatch; the link stays",
-        )
-    });
-    rig.two_passes();
-    rig.round_trip();
-    assert_eq!(rig.heads(), None);
-    let mut station = rig.station();
-    assert!(station.host_features().is_empty(), "nothing announced");
-    assert!(!station.announced(rig.link, HOST_SENDERS) && !station.verified(rig.link));
-    assert!(!station.announced(rig.link, HOST_NATIVE_MAIL));
-}
-
-/// A suspended proof (B-1 through Astation's local proxy: the proof
-/// verified, the account suspended): the host announces nothing and the
-/// Station's `heads` name no mailbox. Restored, the Station's fresh
-/// challenge 30 s after that verdict is proved, the host announces, and the
-/// mailbox's head comes. On the real clock: about 31 s.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
-    let rig = Rig::start(Via::Local, Hook::Senders);
-    rig.require();
-    {
-        let mut station = rig.station();
-        station.suspend_at_proof(TEXT);
-        station.on_link(rig.link);
-    }
-    let refused = rig.proof_seen(0);
-    assert!(
-        refused.verdict.is_ok(),
-        "it verified: {:?}",
-        refused.verdict
-    );
-    rig.within("the suspension's line", || {
-        rig.runtime_log().contains(
-            "host_route refused through Astation's local link: service_suspended; the link stays",
-        )
-    });
-    let verdict_seen = Instant::now();
-    rig.two_passes();
-    rig.round_trip();
-    assert_eq!(rig.heads(), None);
-    assert!(
-        rig.station().host_features().is_empty(),
-        "nothing announced"
-    );
-    // Restored: the fresh challenge 30 s after the verdict.
-    rig.station().restore();
-    sleep_until(verdict_seen + Duration::from_millis(30_500));
-    rig.station().challenge(rig.link);
-    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    assert_eq!(
-        rig.station().host_features(),
-        [recorded_as(rig.link, both())]
-    );
-    let mailbox_id = rig.station().mailbox_id();
-    assert_eq!(rig.heads(), Some(mailbox_id));
-}
-
 /// Hook off and not opted in (nothing sets the hook's variable): on the
 /// relay the Station verifies the host's proof and the host sends no
 /// `host_features` after it. The Station records nothing and its `heads`
@@ -1703,26 +1533,6 @@ fn with_the_hook_off_the_host_never_announces_host_senders() {
     station.serve(rig.link);
     assert!(station.host_features().is_empty(), "nothing announced");
     assert!(station.verified(rig.link) && !station.announced(rig.link, HOST_SENDERS));
-    assert!(!station.announced(rig.link, HOST_NATIVE_MAIL));
-}
-
-/// [`with_the_hook_off_the_host_never_announces_host_senders`] through
-/// Astation's local proxy: the host answers the challenge (unlock custody's
-/// route, the custody plan's row 13) and announces nothing after it
-/// either.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn with_the_hook_off_the_host_never_announces_host_senders_through_astations_local_proxy() {
-    let rig = Rig::start(Via::Local, Hook::Off);
-    rig.require();
-    rig.station().on_link(rig.link);
-    serve_until_verified(&rig.station, rig.link, &[]);
-    rig.round_trip();
-    let mut station = rig.station();
-    station.serve(rig.link);
-    assert!(station.verified(rig.link), "the challenge answered");
-    assert!(station.host_features().is_empty(), "nothing announced");
-    assert!(!station.announced(rig.link, HOST_SENDERS));
     assert!(!station.announced(rig.link, HOST_NATIVE_MAIL));
 }
 

@@ -8,8 +8,8 @@
 //! cutover, the custody plan's row 13, on a host with a pinned list),
 //! reaching a fake Station
 //! (tests/support/station.rs, the shared core's reference custody store)
-//! through Astation's local link (the proxied route proof required) or a
-//! routed relay link. The host's state is read from the debug state dump,
+//! through the relay identity room with Astation in it (the relay route
+//! proof required) or a routed relay link. The host's state is read from the debug state dump,
 //! the agent's from its own `custody_status`; the host clock is the debug
 //! one, moved by the tests, never waited for.
 use super::Sandbox;
@@ -470,17 +470,6 @@ impl Rig {
     pub fn prove(&self, announced: &[&str]) {
         let atem_id = super::station::atem_id(&self.sandbox.config());
         self.station().require_relay_proof(ASTATION, &atem_id);
-        super::station::serve_until_verified(&self.station, self.link, announced);
-    }
-
-    /// The Station requires the host's proxy-kind route proof on Astation's
-    /// local link, and serves it until that proof verified (and the host
-    /// announced `announced`): a paired host has no local link since the
-    /// owner's decision of 2026-12-20, so only the local route proof's
-    /// follow-up uses it.
-    pub fn prove_local(&self, announced: &[&str]) {
-        let atem_id = super::station::atem_id(&self.sandbox.config());
-        self.station().require_proof(ASTATION, &atem_id);
         super::station::serve_until_verified(&self.station, self.link, announced);
     }
 

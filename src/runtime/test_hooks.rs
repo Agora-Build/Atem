@@ -259,8 +259,8 @@ pub struct HostFeatures {
     pub native_mail: bool,
     /// The control feeds' enforcement for services (host-work-v1 §11.1,
     /// §11.4): the host's Station link (its `heads`, `control_sync`,
-    /// `control_ack`, `membership_fetch`, the local link's proxied route
-    /// proof), the stored control state loaded, and services refused
+    /// `control_ack`, `membership_fetch`, the relay link's route proof),
+    /// the stored control state loaded, and services refused
     /// while it is unchecked or once revoked or held; delegated tasks
     /// already admitted are finished there (their deadlines, intents and
     /// receipts). With `delegated`, and without it on a host whose store

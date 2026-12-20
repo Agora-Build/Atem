@@ -1357,7 +1357,6 @@ impl Gen {
             ),
             ("signed_under_signer_report_label", SignLabel::SignerReport),
             ("signed_under_route_label", SignLabel::HostRoute),
-            ("signed_under_proxy_route_label", SignLabel::HostRouteProxy),
             ("signed_under_sig_c_label", SignLabel::ChannelClient),
             ("signed_under_control_label", SignLabel::HostWorkControl),
             ("signed_under_entry_label", SignLabel::MembershipEntry),

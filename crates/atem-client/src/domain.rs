@@ -24,11 +24,6 @@ pub enum SignLabel {
     ChannelClient,
     /// `atem-host-route` bodies (§R9.7b).
     HostRoute,
-    /// `atem-host-route-proxy` bodies (§R9.7b, a Station's challenge through
-    /// Astation's `:8080` proxy; agreed with Astation 2026-11-16, #174): the
-    /// host route proof's fields under their own domain, so a proof given
-    /// on a local link is never a relay route.
-    HostRouteProxy,
     /// A host's `enc_sig` inside a `host_enc_key` entry (delegated
     /// host-work design II.4.1): Ed25519 by its `host_key` over
     /// [`SigningInput::fields`], not over a body.
@@ -113,7 +108,6 @@ impl SignLabel {
             SignLabel::ChannelHost => "atem-ch1-host-sig-v1",
             SignLabel::ChannelClient => "atem-ch1-client-sig-v1",
             SignLabel::HostRoute => "atem-host-route-v1",
-            SignLabel::HostRouteProxy => "atem-host-route-proxy-v1",
             SignLabel::HostEncKey => "atem-host-enc-key-v1",
             SignLabel::HostWorkControl => "atem-host-work-control-v1",
             SignLabel::Envelope => "atem-envelope-v1",
@@ -159,7 +153,6 @@ impl SignLabel {
             "atem-push-hint" => Some(SignLabel::PushHint),
             "atem-seen" => Some(SignLabel::Seen),
             "atem-host-route" => Some(SignLabel::HostRoute),
-            "atem-host-route-proxy" => Some(SignLabel::HostRouteProxy),
             "atem-host-work-control" => Some(SignLabel::HostWorkControl),
             "atem-envelope" => Some(SignLabel::Envelope),
             "atem-result" => Some(SignLabel::Result),
@@ -285,7 +278,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 24] = [
+    const LABELS: [SignLabel; 23] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -298,7 +291,6 @@ mod tests {
         SignLabel::HostWorkControl,
         SignLabel::Envelope,
         SignLabel::Result,
-        SignLabel::HostRouteProxy,
         SignLabel::VerifierReport,
         SignLabel::SignerReport,
         SignLabel::StationBinding,
@@ -326,18 +318,17 @@ mod tests {
             SignLabel::HostWorkControl => 9,
             SignLabel::Envelope => 10,
             SignLabel::Result => 11,
-            SignLabel::HostRouteProxy => 12,
-            SignLabel::VerifierReport => 13,
-            SignLabel::SignerReport => 14,
-            SignLabel::StationBinding => 15,
-            SignLabel::CredRow => 16,
-            SignLabel::CredManifest => 17,
-            SignLabel::ScopeDirectory => 18,
-            SignLabel::CredGrant => 19,
-            SignLabel::NativeEnvelope => 20,
-            SignLabel::Custody => 21,
-            SignLabel::UnlockRequest => 22,
-            SignLabel::UnlockGrantV2 => 23,
+            SignLabel::VerifierReport => 12,
+            SignLabel::SignerReport => 13,
+            SignLabel::StationBinding => 14,
+            SignLabel::CredRow => 15,
+            SignLabel::CredManifest => 16,
+            SignLabel::ScopeDirectory => 17,
+            SignLabel::CredGrant => 18,
+            SignLabel::NativeEnvelope => 19,
+            SignLabel::Custody => 20,
+            SignLabel::UnlockRequest => 21,
+            SignLabel::UnlockGrantV2 => 22,
         }
     }
 

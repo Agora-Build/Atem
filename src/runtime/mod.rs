@@ -206,7 +206,7 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     let pinned = profile
         .as_ref()
         .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());
-    app.local_route_proof = crate::app::local_route_proof_for(app.host_features, pinned);
+    app.paired_host = crate::app::paired_host_for(app.host_features, pinned);
     app.spawn_astation_connect();
     let options = server::Options {
         idle: idle_timeout(),

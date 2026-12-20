@@ -385,7 +385,6 @@ fn station_tells_native(rig: &mut LocalRig, native: Option<(&str, u64)>) {
     rig.app
         .astation_client
         .route_contact_for_test(RouteContact {
-            station_seen: true,
             proofs: 1,
             announced: 1,
             announced_proof: 1,
@@ -642,17 +641,13 @@ fn a_withdrawal_for_the_stations_mailbox_is_counted() {
     });
 }
 
-/// The rig's link up as Astation's authenticated link (`local`: its
-/// `:8080` link, else the relay identity link), not routed, on socket 41,
-/// with the phone's caught-up channel on it: the Station link's state as
-/// a pass makes it first (the native mailbox read where the test says).
-fn caught_up_on_astation(
-    rig: &mut LocalRig,
-    log: &TestLog,
-    local: bool,
-) -> atem_client::connect::Attached {
+/// The rig's link up as Astation's authenticated relay identity link, not
+/// routed, on socket 41, with the phone's caught-up channel on it: the
+/// Station link's state as a pass makes it first (the native mailbox read
+/// where the test says).
+fn caught_up_on_astation(rig: &mut LocalRig, log: &TestLog) -> atem_client::connect::Attached {
     passes(rig, 1);
-    rv_astation_link(rig, 7, 41, local);
+    rv_astation_link(rig, 7, 41);
     channel(rig, log, "ph-1", "dev-phone")
 }
 
@@ -682,20 +677,20 @@ async fn waits_for_the_mailbox(rig: &mut LocalRig, task: &str, prompt: &str) {
     assert!(!input(rig).contains(prompt));
 }
 
-/// The review's C1 on `local` (Astation's local link) or the relay link:
-/// while Astation authenticates the link again over its open socket (no
+/// The review's C1 on the relay link: while Astation authenticates the
+/// link again over its open socket (no
 /// Station link, its channels served), the Station is still on the socket
 /// and a native mailbox may hold a stop: not known, so a native's task
 /// behind its caught-up channel waits `waiting for the Station's mailbox`,
 /// and after it on the same socket until the Station's `heads` read the
 /// native mailbox again; then it runs.
-async fn re_authentication_holds_a_caught_up_native(root: &Path, local: bool) {
+async fn re_authentication_holds_a_caught_up_native(root: &Path) {
     use super::delegated_mail_pass::NativePart;
     use crate::runtime::delegated::station::{NATIVE_NO_HEADS, NATIVE_REAUTH};
     let mut rig = LocalRig::new(root).await;
     let os = ManualOs::at(host_now().wall_ms);
     let (phone, log) = delegated(&mut rig, root, &os, false);
-    let _channel = caught_up_on_astation(&mut rig, &log, local);
+    let _channel = caught_up_on_astation(&mut rig, &log);
     // The native mailbox announced and read to its head.
     station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
     let (syncs, _) = mb_out(&mut rig);
@@ -726,25 +721,18 @@ async fn re_authentication_holds_a_caught_up_native(root: &Path, local: bool) {
 
 #[test]
 fn re_authentication_of_the_relay_link_holds_a_caught_up_native() {
-    local_test(async |root| re_authentication_holds_a_caught_up_native(root, false).await);
+    local_test(async |root| re_authentication_holds_a_caught_up_native(root).await);
 }
 
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn re_authentication_of_the_local_link_holds_a_caught_up_native() {
-    local_test(async |root| re_authentication_holds_a_caught_up_native(root, true).await);
-}
-
-/// The re-review's R1 (a local link's fresh proof whose verdict comes
-/// after its 35 s mark, so this host never announces again): the fresh
-/// proof retires the announcement (host-work-v1 §11.5 rule 6), so the
+/// The re-review's R1 (a fresh proof on the relay link whose verdict never
+/// comes, so this host never announces again): the fresh proof retires the
+/// announcement (host-work-v1 §11.5 rule 6), so the
 /// Station's `heads` after it lack the native mailbox while the Station
 /// still holds it. They are never read as a drop: a native's task behind
 /// its caught-up channel waits `waiting for the Station's mailbox` however
 /// many come, until this host's next announcement and `heads` carrying the
 /// native mailbox read to its head; then it runs.
 #[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
     use super::delegated_mail_pass::NativePart;
     use crate::runtime::delegated::station::NATIVE_RETIRED;
@@ -753,14 +741,13 @@ fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, log) = delegated(&mut rig, root, &os, false);
-        let _channel = caught_up_on_astation(&mut rig, &log, true);
+        let _channel = caught_up_on_astation(&mut rig, &log);
         station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
         assert_eq!(native_part(&rig), NativePart::Open);
         // A fresh proof; its verdict never counted, so no announcement.
         let mut contact = RouteContact {
-            station_seen: true,
             proofs: 2,
             announced: 1,
             announced_proof: 1,
@@ -811,7 +798,7 @@ fn a_store_heads_read_while_retired_never_counts_after_the_next_announcement() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, log) = delegated(&mut rig, root, &os, false);
-        let _channel = caught_up_on_astation(&mut rig, &log, false);
+        let _channel = caught_up_on_astation(&mut rig, &log);
         station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
@@ -824,7 +811,6 @@ fn a_store_heads_read_while_retired_never_counts_after_the_next_announcement() {
         // all handed over before one pass, as the link's reader stamped
         // them.
         let retired = RouteContact {
-            station_seen: true,
             proofs: 2,
             announced: 1,
             announced_proof: 1,
@@ -921,91 +907,6 @@ fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
         assert_eq!(schedule(&mut rig), waiting, "a link reading none");
         assert!(attempts(&rig, &task).is_empty());
         assert!(!input(&rig).contains("BEFORE_ANY_LINK"));
-    });
-}
-
-/// The review's I1, no Station behind Astation's local link (VII.A test
-/// 20's host reached only on the local network): a fresh local link with
-/// no sign of a Station isn't known for its first 35 s, so a native's task
-/// behind its caught-up channel waits `waiting for the Station's mailbox`;
-/// past them with none, there is no Station to wait for, and it runs.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_fresh_local_link_without_a_station_opens_after_its_grace() {
-    use super::delegated_mail_pass::NativePart;
-    use crate::runtime::delegated::station::{NATIVE_NO_SIGN, NO_STATION_SIGN_MS};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, log) = delegated(&mut rig, root, &os, false);
-        let _channel = caught_up_on_astation(&mut rig, &log, true);
-        assert_eq!(native_part(&rig), NativePart::Closed(NATIVE_NO_SIGN.into()));
-        let task = enqueue(&mut rig, &phone, "LAN_GRACE");
-        waits_for_the_mailbox(&mut rig, &task, "LAN_GRACE").await;
-        rig.bridge
-            .station
-            .as_mut()
-            .unwrap()
-            .backdate_link_for_test(NO_STATION_SIGN_MS);
-        passes(&mut rig, 1);
-        assert_eq!(native_part(&rig), NativePart::NoStation);
-        rig.until(|r| input(r).contains("LAN_GRACE")).await;
-        complete(&mut rig, &task).await;
-    });
-}
-
-/// The review's I1, a Station behind Astation's local link: once a sign of
-/// it reaches the socket (here its challenge or verdict, as the link's
-/// client reads it), the link is a Station's: the native mailbox isn't
-/// known until its `heads` tell, however long that takes (never "no
-/// Station"), and a native's task behind its caught-up channel waits; read,
-/// it runs.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_fresh_local_link_with_a_station_waits_for_its_heads() {
-    use super::delegated_mail_pass::NativePart;
-    use crate::runtime::delegated::station::{NATIVE_NO_HEADS, NO_STATION_SIGN_MS};
-    use crate::session_protocol::r9::route::RouteContact;
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, log) = delegated(&mut rig, root, &os, false);
-        let _channel = caught_up_on_astation(&mut rig, &log, true);
-        rig.app
-            .astation_client
-            .route_contact_for_test(RouteContact {
-                station_seen: true,
-                proofs: 0,
-                announced: 0,
-                announced_proof: 0,
-                retirements: 0,
-                announced_retirements: 0,
-            });
-        passes(&mut rig, 1);
-        assert_eq!(
-            native_part(&rig),
-            NativePart::Closed(NATIVE_NO_HEADS.into())
-        );
-        let task = enqueue(&mut rig, &phone, "LOCAL_STATION_WAITS");
-        waits_for_the_mailbox(&mut rig, &task, "LOCAL_STATION_WAITS").await;
-        rig.bridge
-            .station
-            .as_mut()
-            .unwrap()
-            .backdate_link_for_test(10 * NO_STATION_SIGN_MS);
-        passes(&mut rig, 1);
-        assert_eq!(
-            native_part(&rig),
-            NativePart::Closed(NATIVE_NO_HEADS.into())
-        );
-        waits_for_the_mailbox(&mut rig, &task, "LOCAL_STATION_WAITS").await;
-        station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
-        let (syncs, _) = mb_out(&mut rig);
-        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
-        assert_eq!(native_part(&rig), NativePart::Open);
-        rig.until(|r| input(r).contains("LOCAL_STATION_WAITS"))
-            .await;
-        complete(&mut rig, &task).await;
     });
 }
 

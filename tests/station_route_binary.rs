@@ -1352,24 +1352,25 @@ fn fake_station_keeps_custody_slots_by_the_shared_rule() {
 }
 
 /// The custody plan's row 7(d) and ruling O20: with
-/// [`FakeStation::require_proof`], a custody put on a link that hasn't
-/// proved its host gets no answer at all (no refusal frame for a put),
-/// while a control call there gets its typed refusal; once the host's
-/// proxy-kind proof verified, its puts are answered. While the account's
+/// [`FakeStation::require_relay_proof`], a custody put on a link that
+/// hasn't proved its host gets no answer at all (no refusal frame for a
+/// put), while a control call there gets its typed refusal; once the
+/// host's route proof verified, its puts are answered. While the account's
 /// service is suspended no put is answered.
 #[test]
 fn fake_station_answers_custody_puts_only_on_a_proved_link() {
     use atem_client::host_route::{
-        HostChallenge, HostRouteBody, RouteKind, host_route_message, sign_host_route_as,
+        HostChallenge, HostRouteBody, host_route_message, sign_host_route,
     };
     const ATEM_ID: &str = "atem-fake-station-custody";
     let astation = FakeAstation::start();
     let log = custody_log();
     let mut station = FakeStation::new(&astation, FS_ORIGIN, &log, FS_HOST, 1);
     station.silence_heads(true);
-    station.require_proof(ASTATION, ATEM_ID);
+    station.require_relay_proof(ASTATION, ATEM_ID);
     let mut host = HostSide::connect(&astation);
     station.on_link(host.link);
+    station.challenge(host.link);
     let challenge = host.text();
     let challenge = HostChallenge::parse(challenge.as_bytes()).expect("the Station's challenge");
 
@@ -1390,12 +1391,12 @@ fn fake_station_answers_custody_puts_only_on_a_proved_link() {
     assert!(station.custody_answers().is_empty());
     assert_eq!(station.custody_slot(FS_HOST, MAC), None);
 
-    // The host proves itself (the proxy kind, at the list's head).
+    // The host proves itself (at the list's head).
     let mut keys = atem_client::SoftwareKeys::new();
     let key = atem_client::KeyId::new("fake station host");
     keys.insert_ed25519(key.clone(), &secret("fake station host"));
     let body = HostRouteBody::at(&log.log, FS_HOST, ATEM_ID, &challenge);
-    let proof = sign_host_route_as(RouteKind::Proxy, &keys, &key, &body).unwrap();
+    let proof = sign_host_route(&keys, &key, &body).unwrap();
     host.ws
         .send(WsMessage::Text(host_route_message(&proof).to_string()))
         .unwrap();

@@ -20,9 +20,11 @@
 //!   `runtime/delegated/station.rs`). The Station closes the socket; if it
 //!   hasn't within [`DROP_AFTER`] the host drops it. Either way the next
 //!   attempt waits [`RETRY_AFTER`].
-//! - **On Astation's local link** (a proxied refusal of the local route's
-//!   proof, or the notice): the text is recorded and the link is kept (with
-//!   `host.delegated`, as a refusal of the link's every call kind).
+//! - **On Astation's local link** (the notice): the text is recorded and
+//!   the link is kept (with `host.delegated`, as a refusal of the link's
+//!   every call kind). A paired host has no local link since the owner's
+//!   decision of 2026-12-20 (it connects only through the relay), and the
+//!   local link no longer carries a route proof.
 //! - **Never** a fence, revoke, unpair, re-pair, reset or identity change,
 //!   nor a route-proof reconnect: no R9 state moves.
 //!
@@ -31,8 +33,8 @@
 //! `service suspended:`, else prefixed, [`shown`]), and with
 //! the control feeds on its `Control feeds:` line too. The text clears at
 //! the next `host_route_ok` or Astation authentication on a relay link; one
-//! read on the local link also when that link ends or its route proof is
-//! accepted; with the control feeds on, any once the Station serves the host
+//! read on the local link also when that link ends; with the control feeds
+//! on, any once the Station serves the host
 //! again (its feed gate open, on whatever link). With them off, a
 //! relay's text while Astation's local link is up is shown as the relay's
 //! last answer ([`Suspension::status_text`]). runtime.log gets one line per
@@ -44,10 +46,7 @@
 //!
 //! The `text` field, the disclosure order and the 10 s drop are **Atem's
 //! proposal (#120 7207832274), agreed with Astation (#120 7212501350 and
-//! 7213560895)**. B-1 on Astation's local link recovers on a fresh
-//! challenge the link's route answers on the same authentication 30 s
-//! after the verdict (`r9/route.rs`; agreed with Astation, #120
-//! 7237859171): the link stays, and its proof accepted lifts the text.
+//! 7213560895)**.
 use super::App;
 use crate::websocket_client::{LinkVia, ServiceSuspendedError};
 use std::collections::VecDeque;
@@ -235,12 +234,6 @@ impl App {
             SuspendedOn::Relay { socket }
         };
         self.suspension_notices += 1;
-        // The Station retired the socket's announcement: counted in the
-        // route's cell now, in order with the announcements this read
-        // handed over (designs/offline-tasks.md §3.7).
-        if local {
-            self.astation_client.note_route_retired();
-        }
         self.record_suspension(Suspension {
             text,
             on,
@@ -256,10 +249,9 @@ impl App {
         }
     }
 
-    /// The Station refused the local link's route proof with
-    /// `service_suspended` (the control feeds on only: the link's route answers
-    /// a challenge only then): recorded; the link stays.
-    pub(super) fn local_route_suspended(&mut self, text: String) {
+    /// A Station's `service_suspended` read while Astation's local link
+    /// connected: recorded; the link stays.
+    fn local_link_suspended(&mut self, text: String) {
         let socket = self.astation_client.socket_id();
         self.record_suspension(Suspension {
             text,
@@ -310,19 +302,7 @@ impl App {
             self.service_suspension = None;
         }
         if let Some(text) = read {
-            self.local_route_suspended(text);
-        }
-    }
-
-    /// The local link's route proof was accepted: a suspension read on it
-    /// is lifted.
-    pub(super) fn local_route_ok(&mut self) {
-        if self
-            .service_suspension
-            .as_ref()
-            .is_some_and(Suspension::local)
-        {
-            self.service_suspension = None;
+            self.local_link_suspended(text);
         }
     }
 
@@ -458,68 +438,6 @@ mod tests {
             lines.due("next 2", t0 + LINE_EVERY),
             Due::Log { suppressed: 0 }
         );
-    }
-
-    /// designs/offline-tasks.md §3.7 (row 7's F3): on Astation's local link
-    /// (which stays), the Station's verdict that let this host announce,
-    /// then its open-link `service_suspended`, read in one App drain: the
-    /// announcement and the retirement are counted in the route's cell in
-    /// that order, so the host's Station link reads the announcement
-    /// retired, never newer than the retirement.
-    #[test]
-    fn a_local_suspension_retires_the_announcement_read_before_it() {
-        use crate::session_protocol::membership::r9log::{TestLog, secret};
-        use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
-        use atem_client::host_route::{HostChallenge, RelayReply};
-        let state = tempfile::tempdir().unwrap();
-        let _profile = crate::test_profile::use_dir(state.path());
-        let mut log = TestLog::genesis("acct-1", &secret("susp astation"));
-        log.add_host("host-1", 1, &secret("susp host"));
-        let handle = route::new_handle();
-        route::set(
-            &handle,
-            RouteState::Ready {
-                id: RouteIdentity {
-                    account_id: "acct-1".into(),
-                    genesis_hash: log.log.genesis_hash(),
-                    host_id: "host-1".into(),
-                    head: log.log.head(),
-                    chain: std::sync::Arc::new(
-                        log.log.entries().iter().map(|e| e.hash()).collect(),
-                    ),
-                },
-                key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(
-                    "susp host",
-                ))),
-            },
-        );
-        let mut app = App::new();
-        app.astation_client = crate::websocket_client::AstationClient::new();
-        app.astation_client.set_via_for_test(LinkVia::Local);
-        app.astation_client.local_route_for_test(handle, "room");
-        app.astation_client
-            .announce_for_test(&[atem_client::host_features::HOST_NATIVE_MAIL]);
-        let _sent = app.astation_client.capture_sent_for_test();
-        app.astation_connected = true;
-        let t0 = Instant::now();
-        let challenge = HostChallenge::new("room").to_json().to_string();
-        let ok = RelayReply::Ok {
-            host_id: "host-1".into(),
-            head: log.log.head(),
-        }
-        .to_json()
-        .to_string();
-        // One drain: the challenge, the verdict (the announcement handed
-        // over), then the notice.
-        app.local_route_message(&challenge, t0);
-        app.local_route_message(&ok, t0 + Duration::from_secs(1));
-        let announced = app.astation_client.route_contact();
-        assert_eq!(announced.announced, 1);
-        assert!(!announced.retired());
-        app.service_suspended("service suspended: account disabled at Agora.Build".into());
-        let contact = app.astation_client.route_contact();
-        assert_eq!(contact.announced, 1, "the same announcement");
-        assert!(contact.retired(), "retired after it: {contact:?}");
     }
 
     fn app_on(socket: u64) -> App {
@@ -682,52 +600,12 @@ mod tests {
         assert_eq!(app.astation_connect_error.as_deref(), Some("the advice"));
     }
 
-    /// Review L7: the local route's verdicts in the App: the Station's
-    /// suspension of the proxy proof records the local link's text, the
-    /// link kept; its `host_route_ok` lifts it; a relay's record survives an
-    /// ok of the local link's (it says nothing of the relay).
-    #[test]
-    fn the_local_routes_verdicts_record_and_lift_the_local_text() {
-        use crate::session_protocol::r9::route::RouteResult;
-        let _profile = crate::test_profile::temp();
-        let mut app = linked(LinkVia::Local, 3);
-        app.local_route_verdict(Some(RouteResult::Suspended(TEXT.into())));
-        assert_eq!(
-            app.service_suspension.as_ref().map(|s| s.on),
-            Some(SuspendedOn::Local { socket: 3 })
-        );
-        assert!(app.astation_connected, "the link stays");
-        assert!(app.suspension_drop.is_none());
-        let routed = RouteResult::Routed {
-            host_id: "host".into(),
-            head: atem_client::membership::Head {
-                seq: 1,
-                hash: atem_client::encoding::Hash32([0; 32]),
-            },
-        };
-        app.local_route_verdict(Some(routed.clone()));
-        assert!(app.service_suspension.is_none());
-        app.service_suspension = Some(Suspension {
-            text: TEXT.into(),
-            on: SuspendedOn::Connect,
-            origin: None,
-            notice: None,
-            link_gen: 0,
-        });
-        app.local_route_verdict(Some(routed));
-        assert!(app.service_suspension.is_some(), "the relay's record stays");
-        app.local_route_verdict(None);
-        assert!(app.service_suspension.is_some());
-    }
-
     #[test]
     fn a_relay_authentication_or_route_lifts_it_and_a_local_link_keeps_a_relay_record() {
         let _profile = crate::test_profile::temp();
         let mut app = app_on(7);
         app.local_link_suspension(None);
         assert!(app.service_suspension.is_some(), "a relay record stays");
-        app.local_route_ok();
-        assert!(app.service_suspension.is_some());
         app.suspension_lifted();
         assert!(app.service_suspension.is_none());
         // One read on a local link goes with that link.
