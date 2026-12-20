@@ -8,9 +8,9 @@
 //! ([`puts`]), which runs without the control feeds when custody runs
 //! (`HostBridge::sync_station_link`), beside its device-list part (the
 //! fetch, `delegated::fetch`); the delegated clock `D` built whenever
-//! custody runs (`HostBridge::ensure_clock`); and the local link's proxied
-//! route proof, the puts' credential on Astation's `:8080`
-//! (`app::local_route_proof_for`).
+//! custody runs (`HostBridge::ensure_clock`); the relay link's route
+//! proof is the puts' credential, and a paired host connects only through
+//! the relay (`app::paired_host_for`).
 //!
 //! Row 9 (the rotation driver): [`driver`] decides when a rotation begins,
 //! which copies to seal and put, what the Station's answers move, the

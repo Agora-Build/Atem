@@ -2382,80 +2382,6 @@ fn a_reload_in_the_window_keeps_the_link_and_its_channels() {
     });
 }
 
-/// §R9.8a during a re-check (session-v1 R9.7a item 6 serves the channels
-/// then): the Mac's kept channel commits `relay_only: true` on a local
-/// link while Astation authenticates it again. No new channel is admitted
-/// on that link (a late `open` is refused `close{closed}`, or finds the
-/// link gone), the result reaches the Mac, and the link is dropped once
-/// its frame was written, never waiting for Astation's answer or its 15 s.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_relay_only_commit_in_the_window_closes_the_local_link_after_its_result() {
-    local(async {
-        let mut rt = Runtime::start_pinned_tweaked(|app| {
-            app.astation_client
-                .set_via_for_test(crate::websocket_client::LinkVia::Local)
-        })
-        .await;
-        // Relay-only decisions read the profile the session host writes.
-        let _profile = crate::test_profile::use_dir(&rt.dir.path().join("profile"));
-        let peer = &mut rt.peer;
-        peer.hello().await;
-        challenge_again(&peer.to_atem, ASTATION, "b");
-        peer.wait(is_auth).await;
-        let started = Instant::now();
-        let rid = uuid::Uuid::new_v4().to_string();
-        let (_, frame) = peer
-            .chan
-            .as_ref()
-            .unwrap()
-            .attached
-            .borrow_mut()
-            .host_policy_set(true, &rid, test_r9::client_ms())
-            .unwrap();
-        peer.to_atem
-            .send(crate::session_protocol::r9::envelope::frame(
-                "mac-1", &frame,
-            ))
-            .unwrap();
-        let result = peer.wait(|v| v["type"] == "host_policy_result").await;
-        assert_eq!(
-            (result["outcome"].as_str(), result["relay_only"].as_bool()),
-            (Some("committed"), Some(true)),
-            "{result}"
-        );
-        // A late channel: its `open` and `init`.
-        let (_, init) = atem_client::connect::Connector::new(DEVICE)
-            .start(&peer.pinned.as_ref().unwrap().log, test_r9::client_ms())
-            .unwrap();
-        let transport = crate::session_protocol::r9::envelope::Transport::Direct;
-        let _ = peer
-            .to_atem
-            .send(crate::session_protocol::r9::envelope::open(
-                "late", transport,
-            ));
-        let _ = peer
-            .to_atem
-            .send(crate::session_protocol::r9::envelope::frame("late", &init));
-        until_link_closed(peer).await;
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "dropped after the result, not at the re-authentication's deadline"
-        );
-        let late: Vec<&Value> = peer
-            .seen
-            .iter()
-            .filter(|v| v["type"] == "channel" && v["channel"] == "late")
-            .collect();
-        assert!(
-            late.iter()
-                .all(|v| v["event"] == "close" && v["reason"] == "closed"),
-            "the late channel was admitted: {late:#?}"
-        );
-        rt.shutdown().await;
-    });
-}
-
 /// A re-authentication that fails ends the link's channels with the link:
 /// Astation's denial, and a challenge from another Astation than the
 /// pinned one (never answered), close the socket (link loss, R9.7a item
@@ -5136,6 +5062,67 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
         None
     );
     drop(bridge);
+}
+
+/// Astation's 6a (the cutover's follow-up): Astation's "Deny and revoke"
+/// commits `remove_host` of this host. The pinned list still opens, but it
+/// no longer holds this host: the route signs no proof the relay would
+/// refuse (`unknown_host`), so nothing reconnects for one, and the device
+/// list's status is `removed`, with the entry and how to re-pair, from the
+/// runtime and from the files alike.
+#[test]
+fn a_host_its_list_removed_answers_no_host_challenge_and_says_so() {
+    use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
+    use crate::session_protocol::membership::{
+        HOST_REMOVED, HostPin, MembershipHost, host_removed_text, passive_status,
+    };
+    use crate::session_protocol::r9::route::{self, LinkRoute, RouteState};
+    use atem_client::host_route::HostChallenge;
+    use atem_client::membership::entry::Action;
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("journal");
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    log.append(
+        MAC,
+        Action::RemoveHost {
+            host_id: DEVICE.into(),
+        },
+    );
+    let removed_at = log.log.head().seq;
+    log.add_native("dev-phone", &["control", "view"]);
+    let pairing = sources.paths.pairing.clone();
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
+    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    assert!(
+        matches!(bridge.route_state(), RouteState::Off(why) if why == HOST_REMOVED),
+        "no proof for a host the list removed"
+    );
+    let handle = route::new_handle();
+    route::set(&handle, bridge.route_state());
+    let text = HostChallenge::new("astation-room").to_json().to_string();
+    assert_eq!(
+        LinkRoute::new(handle, "astation-room", "atem-x").answer(&text),
+        None
+    );
+    let status = bridge.device_list_status().expect("a pinned list");
+    assert_eq!(status.state, "removed");
+    let expected = host_removed_text(removed_at);
+    assert_eq!(
+        expected,
+        format!(
+            "this host was removed from the device list (remove_host at seq {removed_at}); remote access is off; re-pair: atem unpair, then atem pair"
+        )
+    );
+    assert!(status.text.starts_with(&expected), "{}", status.text);
+    // The files, with no runtime: the same.
+    let (state, passive, _, _) = passive_status(&pairing).expect("the files");
+    assert_eq!((state, passive), ("removed", expected));
 }
 
 /// §R9.7b: a frozen device list answers no challenge.

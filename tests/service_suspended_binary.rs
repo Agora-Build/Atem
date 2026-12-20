@@ -4,10 +4,9 @@
 //! 7207832274), agreed with Astation (#120 7212501350 and 7213560895)): the
 //! built-in Station refuses relay service to a disabled or unowned account's
 //! hosts. A temp profile with a pinned device list and agent hosting on; the
-//! fake Astation as a relay that routes the host on its proof (or as
-//! Astation's local link, which a paired host no longer uses since the
-//! owner's decision of 2026-12-20: its test waits for the local route
-//! proof's follow-up); the fake Station's `suspend` and `restore`
+//! fake Astation as a relay that routes the host on its proof (a paired
+//! host connects only through the relay); the fake Station's `suspend` and
+//! `restore`
 //! (tests/support/station.rs), which close the host's channels (B-3), send
 //! the open link's notice (B-2) and refuse the next connections' proofs
 //! (B-1). The host reads it, shows it and retries at the normal pace;
@@ -15,15 +14,14 @@
 //! release builds; only its `Control feeds:` line, and what its Station link
 //! does, need `host.delegated` (the debug hook). The fake Station requires
 //! the host's route proof on each link (the relay's at connect, its verdict
-//! the Station's; the Station's own through Astation's local proxy), so a
-//! host with `host.senders` announces it there as a real host does
+//! the Station's), so a host with `host.senders` announces it there as a
+//! real host does
 //! (`host_features`, #120 7428460136).
 #![cfg(target_os = "linux")]
 mod support;
 
 use atem_client::connect::Identity;
 use atem_client::control::{AckResult, ControlAck, ControlAction, ToStation};
-use atem_client::host_mail::mailbox::MailboxToStation;
 use atem_client::membership::ServiceScope;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -49,9 +47,6 @@ const PHONE: &str = "dev-phone";
 /// feed covers it.
 const SVC: &str = "svc-work";
 const SVC_OPS: [&str; 5] = ["launch", "message", "notify", "prompt", "view"];
-/// The local link's relay setting (refused: the link is Astation's
-/// `:8080`); the selected Station's origin is this, normalized.
-const NO_RELAY: &str = "http://127.0.0.1:1";
 const HOUR: u64 = 3_600_000;
 /// The Station's text (III.5).
 const TEXT: &str = "service suspended: account disabled at Agora.Build";
@@ -66,16 +61,6 @@ const IDS: HostIds = HostIds {
     host: HOST,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Via {
-    /// Astation's local link (`ASTATION_WS`): a paired host has none since
-    /// the owner's decision of 2026-12-20 (relay only), so only the local
-    /// link's test uses it, ignored until the local route proof's follow-up.
-    Local,
-    /// The relay, routed on the host's route proof, no Astation (§R9.7b).
-    Routed,
-}
-
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
@@ -86,7 +71,6 @@ struct Rig {
     clock: HostClock,
     runtime: Option<Child>,
     link: Cell<u64>,
-    via: Via,
     delegated: bool,
     /// `host.senders` too (with `delegated`).
     senders: bool,
@@ -106,14 +90,15 @@ impl HostRig for Rig {
 
 impl Rig {
     /// A verified host whose pinned list is the Mac, this host, the phone
-    /// and [`SVC`]; `delegated`: the `host.delegated` hook on.
-    fn start(via: Via, delegated: bool) -> Rig {
-        Rig::start_with(via, delegated, false)
+    /// and [`SVC`], routed on the relay (§R9.7b, no Astation); `delegated`:
+    /// the `host.delegated` hook on.
+    fn start(delegated: bool) -> Rig {
+        Rig::start_with(delegated, false)
     }
 
     /// [`Rig::start`]; `senders`: `host.senders` on too (announced after
     /// the host's proof: the Station's heads carry the host's mailbox).
-    fn start_with(via: Via, delegated: bool, senders: bool) -> Rig {
+    fn start_with(delegated: bool, senders: bool) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("suspended host");
@@ -146,18 +131,10 @@ impl Rig {
         );
         // The relay's challenge at connect is the Station's: the fake
         // Station verifies the proof and answers the verdict.
-        let (astation, relay_events) = match via {
-            Via::Local => (FakeAstation::start(), None),
-            Via::Routed => {
-                let (relay, events) =
-                    FakeAstation::start_relay(|_| Reply::Station { astation: false });
-                (relay, Some(events))
-            }
-        };
-        let relay_url = match via {
-            Via::Local => NO_RELAY.to_owned(),
-            Via::Routed => astation.url.clone(),
-        };
+        let (astation, relay_events) =
+            FakeAstation::start_relay(|_| Reply::Station { astation: false });
+        let relay_events = Some(relay_events);
+        let relay_url = astation.url.clone();
         let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, 1);
         station.silence_heads(true);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
@@ -171,7 +148,6 @@ impl Rig {
             clock,
             runtime: None,
             link: Cell::new(0),
-            via,
             delegated,
             senders,
             relay_url,
@@ -179,13 +155,10 @@ impl Rig {
         };
         rig.runtime = Some(rig.spawn());
         rig.link.set(rig.next_link(0));
-        // The proof the Station requires on each link, of the link's kind:
-        // the relay's room is the paired Astation's id.
+        // The relay proof the Station requires on each link: the relay's
+        // room is the paired Astation's id.
         let atem_id = support::station::atem_id(&rig.sandbox.config());
-        match via {
-            Via::Local => rig.station().require_proof(ASTATION, &atem_id),
-            Via::Routed => rig.station().require_relay_proof(ASTATION, &atem_id),
-        }
+        rig.station().require_relay_proof(ASTATION, &atem_id);
         rig.prove();
         rig
     }
@@ -193,13 +166,9 @@ impl Rig {
     /// The Station serves the host's link until the host proved itself
     /// there and announced what it runs (`host_features`, #120 7428460136:
     /// `host.native_mail` with `host.delegated`, designs/offline-tasks.md
-    /// §3.1, and `host.senders` with it). With the hook off a local link
-    /// answers no challenge: nothing to wait for.
+    /// §3.1, and `host.senders` with it).
     fn prove(&self) {
         use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
-        if self.via == Via::Local && !self.delegated {
-            return;
-        }
         let announced: &[&str] = match (self.delegated, self.senders) {
             (false, _) => &[],
             (true, false) => &[HOST_NATIVE_MAIL],
@@ -224,10 +193,8 @@ impl Rig {
             };
             command.env("ATEM_TEST_HOST_FEATURES", features);
         }
-        let local = match self.via {
-            Via::Local => self.astation.url.clone(),
-            Via::Routed => "ws://127.0.0.1:1/ws".into(),
-        };
+        // A paired host never connects locally: no local Astation.
+        let local = "ws://127.0.0.1:1/ws";
         let faults = self.sandbox.dir.path().join("faults");
         std::fs::create_dir_all(&faults).unwrap();
         command
@@ -248,29 +215,17 @@ impl Rig {
             .unwrap()
     }
 
-    /// The runtime's next link after `after`: the one Astation
-    /// authenticated (local), or the one the relay took the proof of
-    /// (routed; refused or not).
+    /// The runtime's next link after `after`: the one the relay took the
+    /// proof of (refused or not).
     fn next_link(&self, after: u64) -> u64 {
         let deadline = Instant::now() + WAIT;
         let left = || deadline.saturating_duration_since(Instant::now());
-        match self.via {
-            Via::Local => loop {
-                match self.astation.events.recv_timeout(left()) {
-                    Ok(support::astation::Event::Authenticated(link)) if link > after => {
-                        break link;
-                    }
-                    Ok(_) if !left().is_zero() => {}
-                    _ => panic!("the runtime's link never authenticated"),
-                }
-            },
-            Via::Routed => loop {
-                match self.relay_events.as_ref().unwrap().recv_timeout(left()) {
-                    Ok(RelayEvent::Proof { link, .. }) if link > after => break link,
-                    Ok(_) if !left().is_zero() => {}
-                    _ => panic!("no route proof\n{}", self.runtime_log()),
-                }
-            },
+        loop {
+            match self.relay_events.as_ref().unwrap().recv_timeout(left()) {
+                Ok(RelayEvent::Proof { link, .. }) if link > after => break link,
+                Ok(_) if !left().is_zero() => {}
+                _ => panic!("no route proof\n{}", self.runtime_log()),
+            }
         }
     }
 
@@ -555,7 +510,7 @@ fn names(ack: &ControlAck, record_id: &str) -> bool {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
-    let rig = Rig::start(Via::Routed, true);
+    let rig = Rig::start(true);
     let mut r = Router::on(&rig.astation, rig.link());
     let cover = rig.append(SVC, ControlAction::Cover);
     rig.online();
@@ -670,7 +625,7 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
 /// Restored, the next connect is routed and the text is gone.
 #[test]
 fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
-    let rig = Rig::start(Via::Routed, false);
+    let rig = Rig::start(false);
     rig.status_line("Relay:", "routed via relay");
     let kept = rig.kept();
     let old = rig.link();
@@ -743,7 +698,7 @@ fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retri
 /// host's state stay.
 #[test]
 fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
-    let rig = Rig::start(Via::Routed, false);
+    let rig = Rig::start(false);
     let mut r = Router::on(&rig.astation, rig.link());
     let phone = Identity::native(PHONE, auth(PHONE));
     let mut ph = r.connect("ph-1", &rig.log, HOST, &phone).unwrap();
@@ -773,122 +728,4 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
         "the link stays"
     );
     assert_eq!(rig.kept(), kept);
-}
-
-/// III.5 on Astation's local link with `host.delegated` and
-/// `host.senders`: the Station's notice there keeps the link (no
-/// reconnect), the gate closes as for a refusal of every call kind (the
-/// acks on that connection and the mailbox's dones held), both status lines
-/// show the text, and nothing of the host's state moves. The suspension
-/// retires the link's `host_features` (#120 7428460136): the suspended
-/// Station keeps announcing its heads, with no mailbox (no `mailbox_sync`
-/// reaches it), and refuses the calls the host asks past the backoff; the
-/// holds stay. Restored,
-/// the host asks again after the backoff on its clock, the gate opens, the
-/// text is gone, the Station's fresh challenge 30 s after the link's last
-/// verdict is proved and `host.senders` announced again on the same link,
-/// and the holds end: the held ack goes once on the same link, the dones
-/// may go.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn on_the_local_link_a_suspension_keeps_the_link() {
-    let rig = Rig::start_with(Via::Local, true, true);
-    let cover = rig.append(SVC, ControlAction::Cover);
-    rig.online();
-    rig.status_line("Relay:", "connected locally");
-    rig.within("the cover's ack", || rig.acks_naming(&cover) == 1);
-    let mailbox = |rig: &Rig| rig.dump()["station"]["mailbox"].clone();
-    rig.within("the mailbox read", || mailbox(&rig)["open"] == true);
-    let kept = rig.kept();
-    let link = rig.link();
-    let proofs = rig.station().proofs().len();
-    // The `mailbox_sync`s that reached the Station on the link so far.
-    let syncs = |rig: &Rig| {
-        let mut station = rig.station();
-        station.serve(link);
-        station
-            .mailbox_calls()
-            .iter()
-            .filter(|(on, call)| *on == link && matches!(call, MailboxToStation::Sync(_)))
-            .count()
-    };
-    let syncs_before = syncs(&rig);
-    rig.station().suspend(TEXT, &[]);
-    assert!(
-        !rig.station()
-            .announced(link, support::station::HOST_SENDERS),
-        "a suspension retires it"
-    );
-    rig.within("the gate closed", || {
-        rig.dump()["station"]["feed"]["suspensions"] == 1 && !rig.gate_open()
-    });
-    // As a refusal of every call kind: the acks and the dones held.
-    assert_eq!(rig.dump()["station"]["acks"]["held"], true);
-    assert_eq!(mailbox(&rig)["dones_refused"], true);
-    // The suspended Station still announces its heads, with no mailbox
-    // (the suspension retired the link's `host_features`), and refuses
-    // each call (review N1): past the backoff the host asks again, and its
-    // control sync is refused; the holds stay.
-    rig.clock.add_mono(31_000);
-    rig.within("calls refused while suspended", || {
-        let station = rig.dump()["station"].clone();
-        station["refusals"]["control_sync"].as_u64() >= Some(1)
-            && station["mailbox"]["announced"].is_null()
-    });
-    assert_eq!(rig.dump()["station"]["acks"]["held"], true);
-    assert_eq!(mailbox(&rig)["dones_refused"], true);
-    assert_eq!(rig.acks_naming(&cover), 1);
-    rig.status_line("Relay:", &format!("connected locally ({SHOWN})"));
-    rig.status_line(
-        "Control feeds:",
-        &format!("{GATE_CLOSED} ({NO_RELAY}: {SHOWN}; retrying)"),
-    );
-    // The link stays: no new authentication.
-    std::thread::sleep(Duration::from_secs(2));
-    while let Ok(event) = rig.astation.events.try_recv() {
-        assert!(
-            !matches!(event, support::astation::Event::Authenticated(_)),
-            "the local link reconnected"
-        );
-    }
-    assert_eq!(rig.dump()["station"]["link"]["kind"], "local");
-    // Astation's link refreshes its saved session's activity in the
-    // pairing record; nothing of the trust or the control state moves.
-    let without_pairing = |mut v: Value| {
-        v["pairing"] = Value::Null;
-        v
-    };
-    assert_eq!(without_pairing(rig.kept()), without_pairing(kept));
-    // No `mailbox_sync` reached the Station on the link while suspended:
-    // its `heads` named no mailbox once the announcement was retired.
-    assert_eq!(syncs(&rig), syncs_before, "a mailbox_sync while suspended");
-    rig.station().restore();
-    // The refusal's backoff on the host's clock, then the full sync.
-    rig.clock.add_mono(31_000);
-    rig.within("the gate open again", || rig.gate_open());
-    // The text is lifted with the Station serving the link again.
-    rig.within("the text lifted", || {
-        rig.status_value("Relay:") == "connected locally"
-    });
-    rig.status_line("Control feeds:", "revocations checked");
-    // Review M2: the holds end with the Station serving the link again:
-    // the cover's ack, sent on the suspended connection, goes again on the
-    // same local link, once, and the mailbox's dones may go.
-    rig.within("the cover's ack again", || rig.acks_naming(&cover) == 2);
-    rig.within("the dones' hold ended", || {
-        mailbox(&rig)["dones_refused"] == false
-    });
-    assert_eq!(rig.dump()["station"]["acks"]["held"], false);
-    // On the same link: a fresh proof, and `host.senders` again.
-    rig.within("announced again", || {
-        rig.station()
-            .announced(link, support::station::HOST_SENDERS)
-    });
-    assert_eq!(rig.astation.sender().latest(), Some(link));
-    let station = rig.station();
-    assert!(station.proofs()[proofs..].iter().all(|p| p.link == link));
-    assert!(station.proofs()[proofs..].iter().any(|p| p.verdict.is_ok()));
-    drop(station);
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(rig.acks_naming(&cover), 2, "exactly once");
 }

@@ -1074,10 +1074,6 @@ fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
     let _ = runtime.wait();
     assert_eq!(reconnected.len(), 1, "once: {reconnected:?}\n{text}");
     assert!(astation.sender().ended(local), "the local link dropped");
-    assert!(
-        !text.contains("local link reconnecting to prove its route"),
-        "{text}"
-    );
 }
 
 /// A local Astation that challenges every connection over `loopback` as

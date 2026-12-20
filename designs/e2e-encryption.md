@@ -399,7 +399,12 @@ for two key sets that produce the same short code: it gets one guess with a
     and the account's `K`, rotation history and project names. Only what
     arrives signed is kept.
 11. If the signed state needs `K` and none arrived (or none is stored),
-    atem sends `keyRequest` right after verification. It does the same
+    atem sends `keyRequest` right after verification and waits up to 15 s
+    on the verification's link, applying what comes, until `K` is
+    installed or the signed state needs none (a `keyGrant` with no grant,
+    or one that installs nothing, doesn't end the wait): the host is
+    paired from the pin on, so a local link is dropped once the operation
+    ended (relay only), a grant still on its way with it. It does the same
     when an `encryptionMode` repeats the stored state while `K` is still
     missing.
 
@@ -1316,8 +1321,9 @@ copy's head is older than that removal, until the host rotates.
 **The Station** (**agreed with Astation, #120 7727695614**).
 - **Writing.** A host has no account token. Where it has a pairing
   session, that names an Astation pairing, not the host's device-list
-  identity. Its Station link (relay, routed or Astation's `:8080` proxy) is
-  already bound to `host:<host_id>` by its route proof (§R9.7b), signed by
+  identity. Its Station link (the relay, Astation's in the room or a
+  routed one) is already bound to `host:<host_id>` by its route proof
+  (§R9.7b), signed by
   the same `host_channel_key`. So the host writes over that link, as host
   senders' `mailbox_put` does:
   `{"type":"relay","op":"custody_put","request_id":"<uuid v4>","object":{…}}`.
@@ -1330,29 +1336,27 @@ copy's head is older than that removal, until the host rotates.
     `custody_superseded`, or a refusal below.
   - `stored` is the object the slot holds after the put, verbatim; it is
     absent when the slot is empty.
-  - Astation's `:8080` proxy forwards `custody_put` and
-    `custody_put_result`, as it forwards the host's route proof, and uses
-    the shared core's relay frame decoders as its allowlist.
+  - (Astation's `:8080` proxy forwarded `custody_put` and
+    `custody_put_result`, and the host's route proof; it is dropped, below.)
   - **Build item (Atem).** `custody_put` joins the core's relay frame
     decoders: `relay_decode_to_station` (`relayDecodeToStation`) reads it,
     and `relay_decode_to_host` (`relayDecodeToHost`) reads
     `custody_put_result` (crates/atem-client-ffi/src/station.rs:309,
     :328).
-  - **Build change (Atem).** Today the host answers the proxy-kind route
-    proof only with the control feeds on (`local_route_proof_for`,
-    src/app.rs:68, set at src/runtime/mod.rs:177), so most hosts have no
-    credential for `custody_put` on Astation's local link. Once custody
-    ships, the host answers it in every mode on a host with a pinned list.
-    Built (the custody plan's row 7, `app::local_route_proof_for`; in every
-    build since the cutover, row 13), with the Station link's device-list
-    part and the custody puts on every link kind, the control feeds off
-    included (host-work-v1 §11.4).
+  - **Build change (Atem).** The custody plan's row 7 had the host answer
+    the proxy-kind route proof on Astation's local link in every mode on a
+    host with a pinned list, so its `custody_put` had a credential there.
+    Built (in every build since the cutover, row 13), with the Station
+    link's device-list part and the custody puts, the control feeds off
+    included (host-work-v1 §11.4); superseded by relay only, below.
   - **Relay only (owner decision 2026-12-20).** Astation dropped its local
     Station proxy (#234 7879564098), so a paired host (a pinned list, or
-    the control feeds on) connects only through the relay, and its custody
-    puts go on its relay or routed link: the local link is for pairing
+    the control feeds on: `app::paired_host_for`) connects only through
+    the relay, and its custody puts go on its relay or routed link, whose
+    route proof is their credential: the local link is for pairing
     (designs/astation-connection.md, "Connection order"). The proxy-kind
-    proof stays in the code for its follow-up PR.
+    proof and its local route are removed (Atem's follow-up to the
+    cutover).
 - **Reading.** A custodian reads
   `GET /api/remote/v1/logs/{genesis}/hosts/{host_id}/custody/{device_id}`.
   - It is authorized per custodian device: the caller authenticates as
@@ -1624,9 +1628,9 @@ once; the first valid grant wins.
     everyone else gets `forbidden`, and an unknown or ended `unlock_id` gets
     `stale_target`.
   - The feature is `host.unlock`, listed in every welcome on a host with a
-    pinned list. It is also the trigger for Astation's `:8080` proxy: the
-    Mac opens the proxy for any host whose welcome lists `host.unlock`, as
-    it does today for `host.delegated` (confirmed, #120 7727695614).
+    pinned list. (It was also the trigger for Astation's `:8080` proxy,
+    #120 7727695614, which is dropped since the owner's decision of
+    2026-12-20.)
   - A custodian promoted while an unlock is open may call `unlock_get` for
     it. The host resends the hints when its custodian set changes, so the
     new custodian is asked too.
@@ -2517,7 +2521,11 @@ is never taken up: the next begin abandons it.
   generation G)`; a rotation under way and what it waits for, or what a
   due one waits for; no custodian ("the next restart needs the reset"); an
   agent of another build ("run atem cred lock, then atem cred unlock"); the
-  alarm.
+  alarm; and on a host the committed list no longer holds (a `remove_host`
+  of it, Astation's "Deny and revoke": `this host was removed from the
+  device list: custody stopped; pair again (atem unpair, then atem pair)`,
+  with no rotation begun and no copy sent; Atem's follow-up to the
+  cutover, Astation's 6a).
 - **The idle exit**: with the agent unlocked and a rotation running or
   due, an idle runtime stays up to 30 minutes (`CUSTODY_IDLE_HOLD`) instead
   of 10, so the first rotation after `atem pair` or a keep-alive isn't cut
@@ -2855,9 +2863,9 @@ legacy migration, no `atem pair verify --again`) has since withdrawn item
    follows its own write log.
 6. **The Station** (changed).
    - Writes go over the host's Station link (`custody_put`,
-     `custody_put_result`). Astation's `:8080` proxy forwards both, with
-     the core's relay frame decoders as its allowlist. It opens for any
-     host whose welcome lists `host.unlock`. Every answer carries the
+     `custody_put_result`), its relay link since the owner's decision of
+     2026-12-20 (Astation's `:8080` proxy, which forwarded both, is
+     dropped). Every answer carries the
      slot's object verbatim, and `not_this_host` refuses a put for
      another host.
    - Reads are a `GET` of the exact stored bytes. They are authorized per
@@ -2912,9 +2920,10 @@ legacy migration, no `atem pair verify --again`) has since withdrawn item
 
 **Atem's build items** for custody, besides the shared core
 (`atem_client::custody`) and its bindings:
-- the proxy-kind route proof answered in every mode
-  (`local_route_proof_for`, src/app.rs:68; built, row 7, in every build
-  since the cutover);
+- the proxy-kind route proof answered in every mode (built, row 7, in
+  every build since the cutover; removed with the local route proof since
+  the owner's decision of 2026-12-20: the relay route proof is the puts'
+  credential);
 - the delegated clock built whenever custody runs
   (src/runtime/host_clock/mod.rs; built, row 7, in every build since the
   cutover);

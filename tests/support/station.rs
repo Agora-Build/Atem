@@ -63,36 +63,29 @@
 //!   `service_suspended` (B-3), the host's link gets the `service_suspended`
 //!   notice (B-2) and is closed, and every new host connection's proof is
 //!   refused `service_suspended` with the text (B-1, the relay's own:
-//!   `FakeAstation::suspension`); on Astation's local link the notice, the
-//!   link kept. While suspended the Station still announces its `heads`,
+//!   `FakeAstation::suspension`); on a fake that isn't a relay the notice,
+//!   the link kept. While suspended the Station still announces its `heads`,
 //!   every call gets its typed refusal (a mailbox sync or done too; a put no
 //!   answer), and a proof that verifies gets the suspension's refusal (one
 //!   that doesn't its verifier code). Built from the shared core's builders.
-//! - [`FakeStation::require_proof`]: a Station that requires the host's
-//!   fresh route proof on each link before it serves the link's calls (the
-//!   delegated host-work design I.5.8, "Which host is calling": session-v1
-//!   R9.7b's challenge, carried through Astation's local `:8080` proxy
-//!   unchanged). It challenges a link it hasn't served, verifies the host's
-//!   `host_route` with the shared verifier of the proxy kind (a forwarded
-//!   proof is never a relay route) against its own device list,
-//!   answers the verdict, and only then serves the link's calls and
-//!   announces its `heads` there; until then every call gets its typed
-//!   refusal. Off (the default) it needs no proof, as before.
-//!   [`FakeStation::challenge`] asks a fresh challenge on a link (as
-//!   Astation's forwarder does 30 s after a verdict, agreed on #120
-//!   7237859171), [`FakeStation::suspend_at_proof`] suspends the account
-//!   at the proof only (B-1, no notice: a link that never proved), and
-//!   [`FakeStation::lose_verdicts`] loses the next verdicts on their way
-//!   (none reaches the host, and the link isn't served).
-//!   [`FakeStation::require_relay_proof`] is the same on a relay link, for
-//!   a relay proof: the link's first challenge is the relay's own at
-//!   connect, its verdict the relay plan's (none with
+//! - [`FakeStation::require_relay_proof`]: a Station that requires the
+//!   host's relay route proof on each link before it serves the link's
+//!   calls (the delegated host-work design I.5.8, "Which host is calling";
+//!   session-v1 R9.7b). It verifies the host's `host_route` with the shared
+//!   relay verifier against its own device list, answers the verdict, and
+//!   only then serves the link's calls and announces its `heads` there;
+//!   until then every call gets its typed refusal. Off (the default) it
+//!   needs no proof, as before. The link's first challenge is the relay's
+//!   own at connect, its verdict the relay plan's (none with
 //!   `Reply::AstationFirst { ok: None, .. }`: the Station's admission
 //!   unavailable) or, with `Reply::Station`, the Station's (the relay hands
-//!   it the challenge's nonce and the proof), and the Station challenges
-//!   again on the same socket only when the test says (session-v1 R9.7b's
-//!   fresh challenge, Astation PR #268). On Astation's local link the
-//!   Station's first challenge goes once Astation authenticated the link.
+//!   it the challenge's nonce and the proof). The Station challenges again
+//!   on the same socket only when the test says ([`FakeStation::challenge`],
+//!   session-v1 R9.7b's fresh challenge, Astation PR #268);
+//!   [`FakeStation::suspend_at_proof`] suspends the account at the proof
+//!   only (B-1, no notice: a link that never proved), and
+//!   [`FakeStation::lose_verdicts`] loses the next verdicts on their way
+//!   (none reaches the host, and the link isn't served).
 //! - `host_features` (#120 7428460136, agreed with Astation): the host's
 //!   announcement of what the connection supports, read with the shared
 //!   strict reader (`atem_client::host_features`), taken only on a link
@@ -101,9 +94,9 @@
 //!   refuses is ignored, and kept as ignored
 //!   ([`FakeStation::host_features`]). A new challenge or proof on the
 //!   link, a refusal, a suspension and the link's end retire it. Once a
-//!   suspended account is restored, a link the Station kept (Astation's
-//!   local link) is challenged afresh 30 s after its last verdict (as
-//!   Astation's forwarder does), and again every 5 s until the host
+//!   suspended account is restored, a link the Station kept (a fake that
+//!   isn't a relay keeps its links through a suspension) is challenged
+//!   afresh 30 s after its last verdict, and again every 5 s until the host
 //!   proves: the host proves again and announces again. The nonces of the
 //!   earlier of those challenges stay good until a proof comes, so a slow
 //!   host's proof of one of them isn't refused (the host answers one at a
@@ -118,7 +111,7 @@
 //!   the fake was made for), and answered `custody_put_result` built by the
 //!   shared builder (`CustodyPutResult::of_answer`), `stored` the slot's
 //!   object verbatim. Only on a link the Station serves: with
-//!   [`FakeStation::require_proof`], a link that hasn't proved its host
+//!   [`FakeStation::require_relay_proof`], a link that hasn't proved its host
 //!   gets no answer (no refusal frame for a put, plan ruling O20), and
 //!   while suspended no put is answered. A frame the shared reader refuses
 //!   gets no answer.
@@ -237,7 +230,7 @@ use atem_client::host_mail::mailbox::{
     MailboxToStation, PutRefusal, is_mailbox_op, object_hash,
 };
 use atem_client::host_route::{
-    HostChallenge, HostRoute, HostRouteRefusal, RelayReply, RouteKind, verify_host_route_message_as,
+    HostChallenge, HostRoute, HostRouteRefusal, RelayReply, verify_host_route_message,
 };
 use atem_client::membership::{Head, Membership};
 use atem_client::{KeyProvider, SignedObject, SoftwareKeys};
@@ -258,8 +251,8 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(60);
 
 /// A fresh challenge on a link the Station kept through a suspension goes
-/// this long after the link's last verdict (Astation's forwarder's 30 s,
-/// #120 7237859171, and a margin), and again this often until the host
+/// this long after the link's last verdict (the host's 30 s before a fresh
+/// proof, #120 7237859171, and a margin), and again this often until the host
 /// proves (one it takes as too early is ignored, never queued). The
 /// nonces of the last [`KEPT_NONCES`] such challenges stay good until a
 /// proof comes: a slow host's proof of an earlier one may still be on its
@@ -360,7 +353,7 @@ struct Stored {
     object: SignedObject,
 }
 
-/// A host's `host_route` on a link ([`FakeStation::require_proof`]): the
+/// A host's `host_route` on a link ([`FakeStation::require_relay_proof`]): the
 /// challenge's nonce, the bytes the host sent and the shared verifier's
 /// verdict.
 #[derive(Debug, Clone)]
@@ -397,13 +390,10 @@ pub enum FeaturesTaken {
     Invalid(&'static str),
 }
 
-/// What a link's proof must name ([`FakeStation::require_proof`]), and
-/// its kind: the proxy kind through Astation's local link, the relay kind
-/// on a relay link ([`FakeStation::require_relay_proof`]).
+/// What a link's proof must name ([`FakeStation::require_relay_proof`]).
 struct ProofRule {
     room: String,
     atem_id: String,
-    kind: RouteKind,
 }
 
 /// One account at this Station: its device list and its one control feed
@@ -550,7 +540,7 @@ pub struct FakeStation {
     /// Records signed so far (their `record_id`s).
     minted: u64,
     /// While set, each link must prove its host first
-    /// ([`FakeStation::require_proof`]): the challenges open, by link, the
+    /// ([`FakeStation::require_relay_proof`]): the challenges open, by link, the
     /// links where a proof ever verified (the Station's `heads` go there
     /// from then on, suspended or not; never retired, unlike `verified`
     /// below), and every proof the host sent.
@@ -714,7 +704,7 @@ impl FakeStation {
     /// on a relay fake the channels `channels` names are closed
     /// `service_suspended` (B-3), the host's link gets the notice (B-2) and
     /// is closed, and new host connections are refused at their proof
-    /// (B-1); on Astation's local link the notice, the link kept. Until
+    /// (B-1); on a fake that isn't a relay the notice, the link kept. Until
     /// [`FakeStation::restore`].
     pub fn suspend(&mut self, text: &str, channels: &[&str]) {
         self.suspend_with(text, channels, true);
@@ -757,7 +747,7 @@ impl FakeStation {
     /// B-1): a proof that verifies is refused `service_suspended` with
     /// `text` and the links' calls are refused, with no notice and no link
     /// closed: an account suspended before the link proved its host (on
-    /// Astation's local link, before its first proof). Until
+    /// a kept link, before its first proof). Until
     /// [`FakeStation::restore`].
     pub fn suspend_at_proof(&mut self, text: &str) {
         self.suspended = Some(text.to_owned());
@@ -778,7 +768,7 @@ impl FakeStation {
     /// The account's service again (III.5, "Re-enabling"): new host
     /// connections are routed on their proof again, and the links' calls
     /// served. A link the Station kept through the suspension whose proof
-    /// had verified (Astation's local link) is challenged afresh 30 s after
+    /// had verified (a fake that isn't a relay) is challenged afresh 30 s after
     /// its last verdict (the module docs), as it is served.
     pub fn restore(&mut self) {
         self.suspended = None;
@@ -788,20 +778,6 @@ impl FakeStation {
     /// The account's service is suspended here now.
     pub fn is_suspended(&self) -> bool {
         self.suspended.is_some()
-    }
-
-    /// From now on a link's calls are served only after the host proved on
-    /// it which host it is (the module docs): on a link it hasn't served
-    /// yet the Station sends `host_challenge` for `room` (instead of its
-    /// `heads`) and expects the proof for `room` and `atem_id` (the host's
-    /// relay room and `atem_id`, as a relay checks them).
-    pub fn require_proof(&mut self, room: &str, atem_id: &str) {
-        self.proof = Some(ProofRule {
-            room: room.to_owned(),
-            atem_id: atem_id.to_owned(),
-            kind: RouteKind::Proxy,
-        });
-        self.judge_unruled();
     }
 
     /// On a relay fake: from now on a link's calls are served, and its
@@ -821,7 +797,6 @@ impl FakeStation {
         self.proof = Some(ProofRule {
             room: room.to_owned(),
             atem_id: atem_id.to_owned(),
-            kind: RouteKind::Relay,
         });
         self.judge_unruled();
     }
@@ -838,28 +813,18 @@ impl FakeStation {
     }
 
     /// A fresh `host_challenge` on `link` now, for the room
-    /// [`FakeStation::require_proof`] named (the Station asking again).
+    /// [`FakeStation::require_relay_proof`] named (the Station asking
+    /// again).
     pub fn challenge(&mut self, link: u64) {
         let challenge = self.fresh_challenge(link);
         self.out.send(link, challenge.to_json().to_string());
-    }
-
-    /// `before` (Astation's own message, as its `authenticated`) and right
-    /// behind it a fresh `host_challenge` on `link` (as
-    /// [`FakeStation::challenge`]), in one write: the host reads them
-    /// together, as a challenge Astation's proxy forwards right after
-    /// Astation's reply.
-    pub fn challenge_behind(&mut self, link: u64, before: String) {
-        let challenge = self.fresh_challenge(link);
-        self.out
-            .send_all(link, vec![before, challenge.to_json().to_string()]);
     }
 
     /// A challenge on `link` for the required room, open from now: the
     /// link's announcement retired (#120 7428460136), and a relay's
     /// challenge at connect still open there superseded.
     fn fresh_challenge(&mut self, link: u64) -> HostChallenge {
-        let room = &self.proof.as_ref().expect("require_proof first").room;
+        let room = &self.proof.as_ref().expect("require_relay_proof first").room;
         let challenge = HostChallenge::new(room);
         self.retire(link);
         self.challenged.insert(link);
@@ -1453,20 +1418,6 @@ impl FakeStation {
             self.link = Some(link);
             self.last_heads = None;
         }
-        // Through Astation's local proxy the Station's first challenge on
-        // a link, once Astation authenticated it (its forwarder's); a relay
-        // link's first challenge was the relay's, at connect.
-        if self
-            .proof
-            .as_ref()
-            .is_some_and(|rule| rule.kind == RouteKind::Proxy)
-            && !self.challenged.contains(&link)
-            && !self.ever_verified.contains(&link)
-            && !self.challenges.contains_key(&link)
-            && self.out.authenticated(link)
-        {
-            self.challenge(link);
-        }
         self.challenge_kept_links();
         // No `heads` before the link's proof, when one is required (while
         // suspended they go on: a suspended account's link still hears
@@ -1481,7 +1432,8 @@ impl FakeStation {
     }
 
     /// The Station's own `heads`, on the served link if there is one (and
-    /// it proved its host, when [`FakeStation::require_proof`] says so).
+    /// it proved its host, when [`FakeStation::require_relay_proof`] says
+    /// so).
     fn send_heads(&mut self) {
         if self.link.is_some_and(|link| self.announces(link)) {
             self.heads_now();
@@ -1501,8 +1453,8 @@ impl FakeStation {
     }
 
     /// The host's `host_route` on `link`, checked against the Station's own
-    /// device list (the shared verifier of the required kind, the
-    /// challenge's nonce and the required room and `atem_id`) and answered
+    /// device list (the shared relay verifier, the challenge's nonce and the
+    /// required room and `atem_id`) and answered
     /// with the verdict; a proof
     /// that verifies lets the link's calls be served, and its `heads` go
     /// at once (unless silenced). A challenge takes one proof.
@@ -1523,8 +1475,7 @@ impl FakeStation {
             .remove(&link)
             .or_else(|| self.relay_nonces.lock().unwrap().remove(&link));
         let verify = |nonce: &[u8; 32]| match &self.proof {
-            Some(rule) => verify_host_route_message_as(
-                rule.kind,
+            Some(rule) => verify_host_route_message(
                 &self.own.membership,
                 message.as_bytes(),
                 nonce,
@@ -1636,9 +1587,9 @@ impl FakeStation {
     }
 
     /// A suspension retires every link's announcement (#120 7428460136);
-    /// a link the Station keeps (Astation's local link: a relay fake's are
-    /// closed or dropped) owes a fresh challenge once restored, 30 s after
-    /// its last verdict.
+    /// a link the Station keeps (a fake that isn't a relay keeps its links:
+    /// a relay fake's are closed or dropped) owes a fresh challenge once
+    /// restored, 30 s after its last verdict.
     fn retire_suspended(&mut self) {
         for link in std::mem::take(&mut self.verified) {
             if !self.relay && !self.out.ended(link) {

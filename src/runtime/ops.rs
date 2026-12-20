@@ -176,6 +176,13 @@ pub struct OpEnv {
     /// The unlock record `atem cred unlock` shares with the bridge's r9
     /// carrier (unlock custody, #234; `runtime::custody::unlock`).
     pub unlocks: crate::runtime::custody::unlock::Unlocks,
+    /// How long a verification waits for the `keyGrant` its `keyRequest`
+    /// asked for (`Ceremony::key_grant`).
+    pub key_grant_wait: Duration,
+    /// Tests: how long `atem pair` waits between installing its link and
+    /// the ceremony, so broker passes run in between.
+    #[cfg(test)]
+    pub install_settle: Duration,
 }
 
 impl OpEnv {
@@ -187,6 +194,9 @@ impl OpEnv {
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
+            key_grant_wait: crate::pair_verify::KEY_GRANT_WAIT,
+            #[cfg(test)]
+            install_settle: Duration::ZERO,
         }
     }
 
@@ -199,6 +209,8 @@ impl OpEnv {
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
+            key_grant_wait: crate::pair_verify::KEY_GRANT_WAIT,
+            install_settle: Duration::ZERO,
         }
     }
 
@@ -216,6 +228,21 @@ impl OpEnv {
         self
     }
 
+    /// `atem pair` waits `settle` between installing its link and the
+    /// ceremony (the window broker passes run in).
+    #[cfg(test)]
+    pub fn with_install_settle(mut self, settle: Duration) -> Self {
+        self.install_settle = settle;
+        self
+    }
+
+    /// A verification waits `wait` for the `keyGrant` it asked for.
+    #[cfg(test)]
+    pub fn with_key_grant_wait(mut self, wait: Duration) -> Self {
+        self.key_grant_wait = wait;
+        self
+    }
+
     /// No profile: every operation fails (a runtime that runs none).
     #[cfg(test)]
     pub fn unavailable() -> Self {
@@ -225,6 +252,8 @@ impl OpEnv {
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
+            key_grant_wait: crate::pair_verify::KEY_GRANT_WAIT,
+            install_settle: Duration::ZERO,
         }
     }
 
@@ -288,10 +317,14 @@ pub(super) enum OpCall {
         /// The link, or why the saved session couldn't authenticate it.
         reply: oneshot::Sender<Result<AstationClient, String>>,
     },
-    /// A first pairing's authenticated client becomes the broker's link.
+    /// A first pairing's authenticated client becomes the broker's link,
+    /// and the operation's handle on it (its replies routed to it,
+    /// encryption messages too) in the same step: no broker pass runs
+    /// between the two, so a paired host's local link, which a pass drops
+    /// unless an operation runs on it (relay only), carries the ceremony.
     Install {
         client: Box<AstationClient>,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Option<AstationClient>>,
     },
     /// `atem pair verify`: the link's pairing moves to the next trust
     /// generation before the ceremony (`App::rebind_for_verification`).
@@ -414,6 +447,11 @@ async fn link_routing(
     credentials: bool,
 ) -> Result<AstationClient> {
     let view = link(calls, env.link_wait, encryption, credentials).await?;
+    linked_to(view, astation_id, what)
+}
+
+/// `view`, which must be authenticated with `astation_id` (`what` names it).
+fn linked_to(view: AstationClient, astation_id: &str, what: &str) -> Result<AstationClient> {
     match view.connected_astation_id() {
         Some(id) if id == astation_id => Ok(view),
         other => bail!(
@@ -434,6 +472,51 @@ async fn settle_encryption<U: OpUi>(view: &mut AstationClient, ui: &U) {
             ui.print(PrintLevel::Info, &shown(&status));
         }
     }
+}
+
+/// After a verification's `keyRequest`: applies, in order, the encryption
+/// messages the ceremony held and those that come within `wait` (against
+/// the pins it set, showing what they did), until the newest signed state
+/// no longer needs `K`: a grant that installed it, or a state that needs
+/// none. A `keyGrant` with no grant, or one the device can't use, installs
+/// nothing and the wait goes on. Whether `K` is no longer needed by the
+/// end (false: the wait ended, or the link went).
+async fn await_key<U: OpUi>(
+    client: &mut AstationClient,
+    ui: &U,
+    paths: &CredPaths,
+    agent: &Arc<dyn CredAgentApi>,
+    astation_id: &str,
+    wait: Duration,
+) -> bool {
+    let needed = || {
+        let (paths, agent, astation_id) = (paths.clone(), agent.clone(), astation_id.to_string());
+        async move {
+            blocking(move || {
+                crate::memory::verification::key_needed(&paths, agent.as_ref(), &astation_id)
+            })
+            .await
+            // Unreadable: still needed, as far as this wait knows.
+            .unwrap_or(true)
+        }
+    };
+    let settled = async {
+        loop {
+            for status in client.apply_held_encryption().await {
+                if !status.is_empty() {
+                    ui.print(PrintLevel::Info, &shown(&status));
+                }
+            }
+            if !needed().await {
+                return true;
+            }
+            match client.recv_message_async().await {
+                Some(message) => client.hold_encryption(message),
+                None => return false,
+            }
+        }
+    };
+    tokio::time::timeout(wait, settled).await.unwrap_or(false)
 }
 
 /// The end of `atem pair` and `atem pair verify` after the ceremony:
@@ -501,6 +584,7 @@ async fn pair_verify<U: OpUi>(
     );
     let ceremony = Ceremony {
         first_reply: env.first_reply_wait,
+        key_grant: env.key_grant_wait,
     };
     let verification = verify_device(
         &mut view,
@@ -530,6 +614,9 @@ pub(crate) struct Ceremony {
     /// How long Astation has to answer `verifyCommit`: none answering is a
     /// failure (nothing pinned).
     pub first_reply: Duration,
+    /// How long the operation waits for the `keyGrant` its `keyRequest`
+    /// asked for (`pair_verify::await_key_grant`); none is only a warning.
+    pub key_grant: Duration,
 }
 
 /// `verifyAbort` reason when this host's record of frozen device lists
@@ -869,7 +956,19 @@ pub(crate) async fn verify_device<U: OpUi>(
     ui.custody_pending(host_trust_gen);
     if outcome.key_needed {
         match request_key_after_verification(client, STANDARD.encode(reveal.device_pub)).await {
-            None => ui.print(PrintLevel::Info, "Encryption key requested from Astation"),
+            None => {
+                ui.print(PrintLevel::Info, "Encryption key requested from Astation");
+                // The grant comes back on this link: waited for here, since
+                // the host is paired now and a local link is dropped once
+                // the operation ended (relay only), the grant with it.
+                let settled = tokio::select! {
+                    settled = await_key(client, ui, paths, &raw_agent, astation_id, ceremony.key_grant) => Some(settled),
+                    _ = ui.gone() => None,
+                };
+                if settled == Some(false) {
+                    ui.print(PrintLevel::Warn, crate::pair_verify::KEY_NOT_GRANTED);
+                }
+            }
             Some(warning) => ui.print(PrintLevel::Warn, &format!("⚠️  {warning}")),
         }
     }
@@ -1007,14 +1106,16 @@ async fn pair<U: OpUi>(
             reply,
         })
         .map_err(|_| anyhow!("the atem runtime is stopping"))?;
-    installed
+    let view = installed
         .await
         .map_err(|_| anyhow!("the atem runtime is stopping"))?;
-    let mut view = guard(
-        ui,
-        link_to(calls, env, &astation_id, "the paired Astation", true),
-    )
-    .await?;
+    #[cfg(test)]
+    tokio::time::sleep(env.install_settle).await;
+    let mut view = linked_to(
+        view.ok_or_else(|| anyhow!(NO_LINK))?,
+        &astation_id,
+        "the paired Astation",
+    )?;
     for message in held {
         view.hold_encryption(message);
     }
@@ -1022,6 +1123,7 @@ async fn pair<U: OpUi>(
     // pairing stays saved.
     let ceremony = Ceremony {
         first_reply: env.first_reply_wait,
+        key_grant: env.key_grant_wait,
     };
     let verification = verify_device(
         &mut view,

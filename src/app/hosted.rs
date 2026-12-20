@@ -158,10 +158,9 @@ impl App {
             return;
         }
         // The route counts on the socket when the message was read: the
-        // relay reader's stamp, else (Astation's local link, whose route
-        // moves in this drain) the route's counts now, in order with the
-        // route events this drain handled (designs/offline-tasks.md §3.7).
-        let stamp = stamp.unwrap_or_else(|| self.astation_client.route_contact());
+        // relay reader's stamp, in order with the route events it counted
+        // (designs/offline-tasks.md §3.7); none from a reader with no route.
+        let stamp = stamp.unwrap_or_default();
         let link = self.astation_link_gen;
         let Some(hosted) = self.hosted.as_mut() else {
             return;
@@ -174,41 +173,6 @@ impl App {
             return;
         }
         self.relay_dropped(text.len());
-    }
-
-    /// A `host_challenge` or a verdict the Station sent through Astation's
-    /// local link (the control feeds on; design I.5.8, "Which host is
-    /// calling"): answered or checked by the link's route, in order with
-    /// Astation's messages, only while Astation has authenticated the link
-    /// (otherwise ignored, with the route's runtime.log line). A verdict is
-    /// informational on the host: it changes nothing but that line. An ok
-    /// is the Station's association for the link's calls (the link stays
-    /// Astation's, never routed); a refusal keeps the link, which is
-    /// owner-present Astation's, and the Station refuses the link's calls
-    /// as it does today, so its gate stays closed.
-    pub(super) fn local_route_message(&mut self, text: &str, read_at: Instant) {
-        if !self.astation_connected || self.astation_reauth.is_some() {
-            // Not authenticated now: ignored, with the route's line.
-            self.astation_client.local_route_ignored(text);
-            return;
-        }
-        let verdict = self.astation_client.local_route_message(text, read_at);
-        self.local_route_verdict(verdict);
-    }
-
-    /// The local route's verdict on its proof, if one counted: the
-    /// Station's `service_suspended` refusal (III.5) records its text, the
-    /// link kept; an ok lifts one read on the local link.
-    pub(super) fn local_route_verdict(
-        &mut self,
-        verdict: Option<crate::session_protocol::r9::route::RouteResult>,
-    ) {
-        use crate::session_protocol::r9::route::RouteResult;
-        match verdict {
-            Some(RouteResult::Suspended(text)) => self.local_route_suspended(text),
-            Some(RouteResult::Routed { .. }) => self.local_route_ok(),
-            _ => {}
-        }
     }
 
     /// A relay message dropped unread (over its bound, or past this pass's
@@ -344,22 +308,13 @@ impl App {
     /// reconciled the list), a relay link that proved no route (it answered
     /// no challenge then, or it is an operation's link, which never does)
     /// is dropped and reconnected at once, so the new link answers the
-    /// relay's challenge and is routed. For unlock custody (#234, plan row
-    /// 7(a); in every build since the cutover), so is a local link opened
-    /// without the route
-    /// its proxied proof needs (no list was pinned then), or with it but
-    /// never proved on its socket (the Station's challenge came while the
-    /// list was held or frozen, and Astation's proxy sends no fresh one
-    /// unprompted; row 7's review, M5), once `local_route_proof` says the
-    /// host answers that proof now: the new link answers the Station's
-    /// challenge Astation's proxy forwards. Only
-    /// while the host can still answer one (else the event is dropped,
-    /// logged). Once per event: any other local link, a link that already
-    /// proved, or no link at all (the next connect proves) ends it too, and
-    /// so does a local link relay only is about to drop (a paired host's
-    /// since the owner's decision of 2026-12-20: that drop reconnects
-    /// through the relay, where the new link proves at connect; the local
-    /// branch stays for the local route proof's follow-up).
+    /// relay's challenge and is routed. Only while the host can still
+    /// answer one (else the event is dropped, logged). Once per event: a
+    /// local link, a link that already proved, or no link at all (the next
+    /// connect proves) ends it too. A paired host's local link (`atem
+    /// pair`'s own, once its ceremony pinned the list) is relay only's to
+    /// drop (the owner's decision of 2026-12-20), which reconnects through
+    /// the relay, where the new link proves at connect.
     pub fn route_reconnect_due(&mut self, op_running: bool, admitting: bool) -> bool {
         let Some(since) = self.route_reconnect else {
             return false;
@@ -375,10 +330,7 @@ impl App {
             return false;
         }
         self.route_reconnect = None;
-        let local = self.local_route_proof
-            && (self.astation_client.local_route_missing()
-                || self.astation_client.local_route_unproved());
-        if !self.r9_link_up() || !(self.astation_client.route_unproved() || local) {
+        if !self.r9_link_up() || !self.astation_client.route_unproved() {
             return false;
         }
         let ready = matches!(
@@ -393,13 +345,6 @@ impl App {
         }
         if admitting {
             eprintln!("atem runtime: r9: channels still opening after 30 s; reconnecting anyway");
-        }
-        if local {
-            eprintln!(
-                "atem runtime: r9: local link reconnecting to prove its route through Astation's proxy (unlock custody)"
-            );
-            self.drop_astation_link("The local link reconnects to prove its route".into());
-            return true;
         }
         eprintln!("atem runtime: r9: relay link reconnecting to prove its route");
         self.drop_astation_link("The relay link reconnects to prove its route".into());
@@ -445,9 +390,7 @@ impl App {
     /// then reads the feed from 0. Once per event: no link, or a link on
     /// another socket already (a reconnect came first), ends it unused. Any
     /// link kind: a local link's (`:8080`) authentication is the socket's
-    /// too, and so is the route proof it gave the Station through
-    /// Astation's proxy (design I.5.8), which answers nothing more on that
-    /// socket meanwhile.
+    /// too.
     pub fn identity_reconnect_due(&mut self, op_running: bool, admitting: bool) -> bool {
         let Some((since, socket)) = self.identity_reconnect else {
             return false;
@@ -530,74 +473,27 @@ pub fn error_detail_text(re: Option<String>, code: ErrorCode, detail: Option<&st
 mod tests {
     use super::*;
 
-    /// The re-review's F4 on Astation's local link, whose route the App
-    /// moves in its drain: each Station message is stamped with the route
-    /// counts as the App reads it, in order with the challenges and
-    /// verdicts of the same drain (a `heads` before the proof's ok: no
-    /// announcement; after it: the announcement; after a fresh challenge:
-    /// retired), and a relay link reader's stamp is kept as it came.
+    /// The re-review's F4: each Station message keeps the route counts its
+    /// relay link's reader stamped it with as it read it, in order with the
+    /// route events it counted (designs/offline-tasks.md §3.7); one with no
+    /// stamp (a reader with no route) reads none.
     #[test]
-    fn station_messages_are_stamped_with_the_route_counts_they_were_read_under() {
-        use crate::session_protocol::membership::r9log::{TestLog, secret};
-        use crate::session_protocol::r9::route::{self, RouteContact, RouteIdentity, RouteState};
-        use atem_client::host_route::{HostChallenge, RelayReply};
+    fn station_messages_keep_the_route_counts_their_reader_stamped() {
+        use crate::session_protocol::r9::route::RouteContact;
         let state = tempfile::tempdir().unwrap();
         let _profile = crate::test_profile::use_dir(state.path());
-        let mut log = TestLog::genesis("acct-1", &secret("stamp astation"));
-        log.add_host("host-1", 1, &secret("stamp host"));
-        let handle = route::new_handle();
-        route::set(
-            &handle,
-            RouteState::Ready {
-                id: RouteIdentity {
-                    account_id: "acct-1".into(),
-                    genesis_hash: log.log.genesis_hash(),
-                    host_id: "host-1".into(),
-                    head: log.log.head(),
-                    chain: std::sync::Arc::new(
-                        log.log.entries().iter().map(|e| e.hash()).collect(),
-                    ),
-                },
-                key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(
-                    "stamp host",
-                ))),
-            },
-        );
         let mut app = App::new();
         app.astation_client = crate::websocket_client::AstationClient::new();
-        app.astation_client
-            .set_via_for_test(crate::websocket_client::LinkVia::Local);
-        app.astation_client.local_route_for_test(handle, "room");
-        app.astation_client
-            .announce_for_test(&[atem_client::host_features::HOST_NATIVE_MAIL]);
-        let _sent = app.astation_client.capture_sent_for_test();
         app.astation_connected = true;
         app.hosted = Some(Hosted::default());
-        let t0 = Instant::now();
-        let challenge = HostChallenge::new("room").to_json().to_string();
-        let ok = RelayReply::Ok {
-            host_id: "host-1".into(),
-            head: log.log.head(),
-        }
-        .to_json()
-        .to_string();
         let heads = |n: u64| format!(r#"{{"type":"relay","op":"heads","v":1,"n":{n}}}"#);
-        // One drain: the challenge (answered), a `heads`, the ok (the
-        // announcement handed over), a `heads`, a fresh challenge (too
-        // early: ignored, its retirement counted), a `heads`, and one a
-        // relay link's reader stamped.
-        app.local_route_message(&challenge, t0);
-        app.relay_message(heads(1), None);
-        app.local_route_message(&ok, t0 + std::time::Duration::from_secs(1));
-        app.relay_message(heads(2), None);
-        let fresh = HostChallenge::new("room").to_json().to_string();
-        app.local_route_message(&fresh, t0 + std::time::Duration::from_secs(2));
-        app.relay_message(heads(3), None);
         let reader = RouteContact {
             proofs: 7,
+            retirements: 7,
             ..RouteContact::default()
         };
-        app.relay_message(heads(4), Some(reader));
+        app.relay_message(heads(1), Some(reader));
+        app.relay_message(heads(2), None);
         let stamps: Vec<(String, RouteContact)> = app
             .hosted
             .as_ref()
@@ -606,33 +502,10 @@ mod tests {
             .iter()
             .map(|(_, text, stamp)| (text.clone(), *stamp))
             .collect();
-        let proved = RouteContact {
-            station_seen: true,
-            proofs: 1,
-            retirements: 1,
-            ..RouteContact::default()
-        };
-        let announced = RouteContact {
-            announced: 1,
-            announced_proof: 1,
-            announced_retirements: 1,
-            ..proved
-        };
-        let retired = RouteContact {
-            retirements: 2,
-            ..announced
-        };
         assert_eq!(
             stamps,
-            vec![
-                (heads(1), proved),
-                (heads(2), announced),
-                (heads(3), retired),
-                (heads(4), reader),
-            ]
+            vec![(heads(1), reader), (heads(2), RouteContact::default())]
         );
-        assert!(retired.retired());
-        assert_eq!(app.astation_client.route_contact(), retired);
     }
 
     /// Task 30 re-review N4: a relay message dropped unread is counted
@@ -782,20 +655,17 @@ mod tests {
         assert!(app.astation_reconnect_at.is_none());
     }
 
-    /// Unlock custody (#234, plan row 7(a)): the proxied route proof is
-    /// answered on a host with a pinned list. A local link opened before
-    /// its list was pinned has no route; once a list is pinned (the route
-    /// state now serving, `local_route_proof` set again by the broker) it
-    /// is reconnected once, as a relay link that proved no route is, so the
-    /// new link answers the Station's challenge (in every build since the
-    /// cutover, the control feeds on or not). Never while the list isn't
-    /// pinned, nor for a local link that has its route. Since the owner's
-    /// decision of 2026-12-20 the broker sets `local_route_proof` through
-    /// `set_local_route_proof`, which has relay only drop the local link of
-    /// a paired host instead (this reconnect's local branch kept for the
-    /// local route proof's follow-up).
+    /// A local link proves no route (the owner's decision of 2026-12-20: a
+    /// paired host connects only through the relay; Astation dropped its
+    /// Station proxy, #234 7879564098), so the route reconnect, once a list
+    /// is pinned (the route state serving), never drops one: a host that
+    /// isn't paired keeps its local link (the event consumed), and a paired
+    /// host's (the broker sets it paired, `set_paired_host`, as the list is
+    /// pinned) is left to relay only's drop, which reconnects through the
+    /// relay, where the new link proves at connect (the event consumed, the
+    /// link kept until the drop's own check).
     #[test]
-    fn a_custody_hosts_local_link_without_its_route_reconnects_once_a_list_is_pinned() {
+    fn a_local_link_is_left_to_relay_only_not_the_route_reconnect() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
         use crate::websocket_client::LinkVia;
@@ -814,76 +684,23 @@ mod tests {
                 "custody route host",
             ))),
         };
-        let linked = |controls: bool, pinned: bool| {
+        let linked = || {
             let mut app = App::new();
             app.hosted = Some(Hosted::default());
             app.astation_client.set_via_for_test(LinkVia::Local);
             app.astation_connected = true;
-            app.host_features.controls = controls;
-            app.local_route_proof = crate::app::local_route_proof_for(app.host_features, pinned);
             route::set(&app.host_route, ready.clone());
             app.route_reconnect = Some(Instant::now());
             app
         };
-        // Custody, a list pinned since the link connected: reconnected once.
-        let mut app = linked(false, true);
-        assert!(app.route_reconnect_due(false, false));
-        assert!(!app.astation_connected);
-        assert!(app.astation_reconnect_at.is_some());
-        assert!(app.route_reconnect.is_none(), "consumed");
-        // An operation running holds it, as for a relay link.
-        let mut app = linked(false, true);
-        assert!(!app.route_reconnect_due(true, false));
-        assert!(app.route_reconnect.is_some() && app.astation_connected);
-        // The control feeds on too: the same reconnect.
-        let mut app = linked(true, true);
-        assert!(app.route_reconnect_due(false, false));
-        assert!(!app.astation_connected);
-        for (controls, pinned, why) in [
-            (false, false, "no list pinned"),
-            (true, false, "the control feeds alone, no list pinned"),
-        ] {
-            let mut app = linked(controls, pinned);
-            if !pinned {
-                // No pinned list, no route to prove.
-                route::set(&app.host_route, RouteState::Off("no device list"));
-            }
-            assert!(!app.route_reconnect_due(false, false), "{why}");
-            assert!(app.astation_connected, "{why}");
-            assert!(app.route_reconnect.is_none(), "{why}: consumed");
-        }
-        // Row 7's review, M5: a local link that has its route but never
-        // proved (the challenge came while the list was held or frozen, and
-        // no fresh one followed): reconnected once too.
-        let mut app = linked(false, true);
-        let handle = app.host_route.clone();
-        app.astation_client.local_route_for_test(handle, "room");
-        assert!(app.route_reconnect_due(false, false));
-        assert!(!app.astation_connected);
-        // One that proved: kept.
-        let mut app = linked(false, true);
-        let handle = app.host_route.clone();
-        app.astation_client.local_route_for_test(handle, "room");
-        let _sent = app.astation_client.capture_sent_for_test();
-        let challenge = atem_client::host_route::HostChallenge::new("room")
-            .to_json()
-            .to_string();
-        app.astation_client
-            .local_route_message(&challenge, Instant::now());
+        // Not paired: nothing to prove on it, the link kept.
+        let mut app = linked();
         assert!(!app.route_reconnect_due(false, false));
+        assert!(app.route_reconnect.is_none(), "consumed");
         assert!(app.astation_connected);
-        // With the control feeds on too: custody's rule, the same.
-        let mut app = linked(true, true);
-        let handle = app.host_route.clone();
-        app.astation_client.local_route_for_test(handle, "room");
-        assert!(app.route_reconnect_due(false, false));
-        assert!(!app.astation_connected);
-        // Paired as the broker sets it (`set_local_route_proof`, the owner's
-        // decision of 2026-12-20): relay only drops the local link, and the
-        // route reconnect leaves it to that drop (the event consumed, the
-        // link kept until the drop's own check).
-        let mut app = linked(false, false);
-        app.set_local_route_proof(true);
+        // Paired as the broker sets it: relay only's drop.
+        let mut app = linked();
+        app.set_paired_host(true);
         assert!(!app.route_reconnect_due(false, false));
         assert!(app.route_reconnect.is_none(), "consumed");
         assert!(app.astation_connected, "the drop's, not the reconnect's");

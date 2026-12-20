@@ -46,13 +46,15 @@ fn grow_and_announce(rig: &mut Rig) {
     rig.heads();
 }
 
-/// The Station challenges the host's local link (it requires the proxied
-/// proof) and the link's next round trip shows what the host answered:
-/// here, that it answered nothing.
+/// The Station's challenge on the host's local link (a local link proves
+/// no route: a paired host connects only through the relay, and Astation
+/// forwards no Station challenge there) and the link's next round trip
+/// shows what the host answered: here, nothing.
 #[track_caller]
 fn challenge_unanswered(rig: &Rig) {
     let atem_id = support::station::atem_id(&rig.sandbox.config());
-    rig.station().require_proof(ASTATION, &atem_id);
+    rig.station().require_relay_proof(ASTATION, &atem_id);
+    rig.station().challenge(rig.link);
     rig.station().serve(rig.link);
     // The challenge went before this round trip: anything the host would
     // have answered is on the link before its reply.
@@ -209,7 +211,7 @@ fn custody_puts_go_beside_delegated_work() {
 
 /// What a host where custody doesn't run does on its local link (no list
 /// pinned: not paired as the link rules read it, so it still connects
-/// locally): the Station's forwarded challenge ignored, a `heads` naming a newer list head
+/// locally): a challenge ignored, a `heads` naming a newer list head
 /// fetching nothing, no Station link, no store, no rotation in the agent.
 fn nothing_of_custody(rig: &mut Rig) {
     challenge_unanswered(rig);
@@ -226,9 +228,9 @@ fn nothing_of_custody(rig: &mut Rig) {
     assert_eq!(rig.status_custody(), None, "no Custody: line");
 }
 
-/// No device list pinned: custody doesn't run (it is a pinned host's): the local link has no route, so the Station's forwarded
-/// challenge is ignored and nothing is proved; no Station call, link,
-/// store or clock; no rotation.
+/// No device list pinned: custody doesn't run (it is a pinned host's):
+/// the local link has no route, so a challenge there is ignored and
+/// nothing is proved; no Station call, link, store or clock; no rotation.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -243,7 +245,7 @@ fn custody_needs_a_pinned_list() {
 
 /// The custody plan's row 7(a), "re-evaluated when a list is pinned": a
 /// local link that connected before its host pinned a list has no route,
-/// so it ignores the Station's challenge; once the list is pinned (as a
+/// so it ignores a challenge; once the list is pinned (as a
 /// verification does, mid-run) the host is paired, so the local link is
 /// dropped (the owner's decision of 2026-12-20: a paired host connects
 /// only through the relay) and the relay link proves its route at
@@ -273,11 +275,6 @@ fn a_local_link_from_before_a_pin_gives_way_to_the_relay_which_proves() {
     rig.until_complete(1);
     assert_eq!(rig.outcomes(), ["stored"]);
     assert_eq!(rig.station().sent_on(before), Vec::<String>::new());
-    let log = rig.runtime_log();
-    assert!(
-        !log.contains("local link reconnecting to prove its route"),
-        "{log}"
-    );
     assert!(
         rig.astation.sender().ended(before),
         "the local link dropped"

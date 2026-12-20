@@ -58,8 +58,8 @@ const SENDER_SEED: &str = "host mail sender";
 const SENDER_SEED_2: &str = "host mail sender, verified again";
 /// This host's encryption key (with `host.senders`): set by the list.
 const HOST_ENC_SEED: &str = "host mail host enc";
-/// The local link's relay setting (refused: the link is Astation's
-/// `:8080`); the selected Station's origin is this, normalized.
+/// The fake Station's origin when no runtime reaches it (the fake
+/// mailbox's own tests).
 const NO_RELAY: &str = "http://127.0.0.1:1";
 /// A call's deadline on the host's monotonic clock (the Station's 30 s and
 /// a 5 s grace, §11.5 rule 8).
@@ -88,10 +88,6 @@ fn holds_only(mailbox: &Value, senders: &[&str]) -> bool {
 enum Via {
     /// The relay, Astation authenticating the link in the room.
     Relay,
-    /// Astation's local link (`ASTATION_WS`): a paired host has none since
-    /// the owner's decision of 2026-12-20 (relay only); kept for the local
-    /// route proof's follow-up.
-    Local,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
 }
@@ -268,7 +264,6 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
         // On the relay its challenge at connect is the Station's: the fake
         // Station verifies the proof and answers the verdict.
         let (astation, relay_events) = match via {
-            Via::Local => (FakeAstation::start(), None),
             Via::Relay => {
                 let (relay, events) =
                     FakeAstation::start_relay(|_| Reply::Station { astation: true });
@@ -280,10 +275,7 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
                 (relay, Some(events))
             }
         };
-        let relay_url = match via {
-            Via::Local => NO_RELAY.to_owned(),
-            Via::Relay | Via::Routed => astation.url.clone(),
-        };
+        let relay_url = astation.url.clone();
         // Made before the runtime: it takes the host's calls from the start.
         // Its heads only when a test says.
         let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, 1);
@@ -306,13 +298,10 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
         };
         rig.runtime = Some(rig.spawn());
         rig.link.set(rig.next_link(0));
-        // The proof the Station requires on each link, of the link's kind:
-        // the relay's room is the paired Astation's id.
+        // The relay proof the Station requires on each link: the relay's
+        // room is the paired Astation's id.
         let atem_id = support::station::atem_id(&rig.sandbox.config());
-        match via {
-            Via::Local => rig.station().require_proof(ASTATION, &atem_id),
-            Via::Relay | Via::Routed => rig.station().require_relay_proof(ASTATION, &atem_id),
-        }
+        rig.station().require_relay_proof(ASTATION, &atem_id);
         rig.prove();
         rig
     }
@@ -320,14 +309,9 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
     /// The Station serves the host's link until the host proved itself
     /// there and announced what it runs (`host_features`, #120 7428460136:
     /// `host.native_mail` with `host.delegated`, designs/offline-tasks.md
-    /// §3.1, and `host.senders` with it). With the hook off a local link
-    /// answers no challenge (its Station calls need the hook): nothing to
-    /// wait for.
+    /// §3.1, and `host.senders` with it).
     fn prove(&self) {
         use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
-        if self.via == Via::Local && self.hook == Hook::Off {
-            return;
-        }
         let announced: &[&str] = match self.hook {
             Hook::Off => &[],
             Hook::Delegated => &[HOST_NATIVE_MAIL],
@@ -360,10 +344,8 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
             }
             Hook::Off => {}
         }
-        let local = match self.via {
-            Via::Local => self.astation.url.clone(),
-            Via::Relay | Via::Routed => "ws://127.0.0.1:1/ws".into(),
-        };
+        // A paired host never connects locally: no local Astation.
+        let local = "ws://127.0.0.1:1/ws";
         // A killed runtime's socket file and state dump aren't the new one's.
         let _ = std::fs::remove_file(self.sandbox.config().join("runtime.socket"));
         let _ = std::fs::remove_file(self.dump_file());
@@ -392,7 +374,7 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
     /// one Astation authenticated, or the one the relay routed.
     fn next_link(&self, after: u64) -> u64 {
         match self.via {
-            Via::Local | Via::Relay => loop {
+            Via::Relay => loop {
                 match self.astation.events.recv_timeout(WAIT) {
                     Ok(Event::Authenticated(link)) if link > after => break link,
                     Ok(_) => {}
@@ -957,10 +939,7 @@ fn is_done(call: &MailboxToStation) -> bool {
 /// it, a new link generation on the same socket.
 fn reauthenticate(rig: &Rig, n: u8) {
     let generation = rig.dump()["station"]["link"]["gen"].as_u64().unwrap();
-    let transport = match rig.via {
-        Via::Local => "lan",
-        Via::Relay | Via::Routed => "relay",
-    };
+    let transport = "relay";
     let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
         "data": {"astation_id": ASTATION, "challenge": format!("{n:x}").repeat(64),
                  "transport": transport, "protocol": "2"}}});

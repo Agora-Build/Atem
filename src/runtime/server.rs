@@ -2029,7 +2029,13 @@ impl Server {
             }
             OpCall::Install { client, reply } => {
                 self.app.install_astation_link(*client);
-                let _ = reply.send(());
+                // The operation's handle on it in the same step: no pass
+                // runs between, so a paired host's relay-only drop (which
+                // the next pass schedules) waits for the operation
+                // (`App::op_on_link`) instead of taking the link from it.
+                if let Err(Some(_)) = reply.send(self.app.open_op_route(true, false)) {
+                    self.app.close_op_route();
+                }
             }
             OpCall::Finished {
                 request_id,

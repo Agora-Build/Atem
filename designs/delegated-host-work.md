@@ -1114,7 +1114,10 @@ restart; interrupting a turn that has already ended does nothing.
     association, never a host id the caller picks. Where that association can't be verified, the Station requires a
     fresh host-key challenge proof, which the host answers through the proxy. A native token alone never fetches or
     acknowledges another host's feeds, results or mailbox, and Astation proxies no credentials to an arbitrary
-    Station.
+    Station. **Since the owner's decision of 2026-12-20** Astation has no local Station proxy (#234 7879564098) and
+    a paired host connects only through the relay, so no call comes through `:8080`: Atem's local route proof (the
+    proxy kind, `atem-host-route-proxy`) is removed, and a host's calls run on its relay link, carrier A or a proved
+    route.
   - **Changed for host senders:** records about host principals also arrive over native members' channels (II.3.1).
   - **Changed for host senders (needs agreement):** these calls, the heads and the mailbox calls (II.4.3) also run on
     a *routed* relay link: the one an r9 host holds with no Astation online (session-v1 R9.7b). Today a routed link
@@ -2339,8 +2342,8 @@ most 24 h retention, quotas, acknowledgments and deduplication").
   the positions of objects removed (done) or expired explicitly, so they leave no permanent holes before the cursor.
   The host persists each object it processed but keeps pending before its cursor moves past it.
 - **Who may fetch and mark done.** Only the receiving host's own link: a relay link whose route the host proved for
-  that `host_id` (session-v1 R9.7b) or one its paired Astation authenticated (carrier A, R9.7b), and Astation's
-  `:8080` proxy for that host, identified as I.5.8 says ("Which host is calling"). Any other caller is refused, so
+  that `host_id` (session-v1 R9.7b) or one its paired Astation authenticated (carrier A, R9.7b); Astation's
+  `:8080` proxy for that host is gone since the owner's decision of 2026-12-20 (I.5.8). Any other caller is refused, so
   nobody else who reaches the Station can read the bodies of a host's mail or drop it by marking it done.
 - **Reset.** An unknown `mailbox_id`, or a head below the stored cursor, is a reset: the gate stays closed until the
   host has fetched the new mailbox from position 0 (II.5). Objects lost with the old mailbox come back through the
@@ -3063,8 +3066,9 @@ review.** A disable must reach every account's hosts, including those of an R9 a
     - **Never fill `expected` from the challenge or anything the Station sent:** it always comes from the app's
       own login, for a transfer too, since the new owner is the app's signed-in user; else `binding_mismatch` can
       never fire.
-    - **The host-side link** of a room to an R9 account is R9.7b's route proof (`atem-host-route`,
-      `atem-host-route-proxy`), (a)'s proved routes. The host signs nothing about Agora.Build ownership.
+    - **The host-side link** of a room to an R9 account is R9.7b's route proof (`atem-host-route`; the proxy
+      kind, `atem-host-route-proxy`, removed with Astation's `:8080` proxy, owner decision 2026-12-20), (a)'s proved
+      routes. The host signs nothing about Agora.Build ownership.
   - **When.** Astation creates it automatically at its next sign-in to the built-in Station, with the manager's
     confirmation.
   - **Another account.** A second Agora.Build account that tries to bind an R9 account already bound is refused, and
@@ -3211,14 +3215,13 @@ it (a), and the R9 accounts bound to it (b):
   wire forms (1–256 bytes of UTF-8, nonblank, no Cc, Cf, Zl or Zp: a text of nothing but White_Space is refused by
   the shared reader and builders, Astation's item 3, with its boundary vectors), the route
   proof verified before any reason is disclosed, the open-link notice after the affected channels close, the 10 s
-  close deadline, the normal 30 s retry, the status display, and the Station's two fixed nonblank texts. B-1 on
-  Astation's local link (the initial refusal of a proxy proof) recovers on a fresh challenge answered on the same
-  local authentication generation 30 s after that verdict (**agreed with Astation, #120 7237859171**, on Atem's
-  proposal in 7234876630, Astation's question 7213935951; a lost verdict, a proof with no verdict for 35 s, is
-  **Atem's reading, for Astation's confirmation**: session-v1 R9.7b, "Through Astation's `:8080` proxy"). Shared
+  close deadline, the normal 30 s retry, the status display, and the Station's two fixed nonblank texts. (B-1 on
+  Astation's local link, the refusal of a proxy proof, recovered on a fresh challenge on the same local
+  authentication, agreed with Astation, #120 7237859171; removed with the local route proof since the owner's
+  decision of 2026-12-20.) Shared
   core: `atem_client::host_route::RelayReply::Suspended` and `atem_client::station_notice`; vectors
   `r9-vectors-host-route` (`relay_replies`, `service_suspended`) and `r9-envelope-vectors`; tests
-  `tests/service_suspended_binary.rs` and, for the local link's recovery, `tests/control_feed_binary.rs`.
+  `tests/service_suspended_binary.rs`.
 
 On the hosts, running turns continue. Queued delegated remote tasks wait behind the closed gate, since no heads
 arrive. No R9 state changes. Agora.Build gains no ability to decrypt a message or forge a record. The account's
@@ -3542,8 +3545,10 @@ Nothing is merged or deployed before step 1.
     its launch-on-message task `cancelled`, with no alert and nothing started; a frozen device list, and a faulted or
     held one, end it `failed` at once with `sender's authority changed`. A receipt-database fault still fences it
     `outcome_unknown`, as today.
-20. **A native on a local network.** With no Station reachable, a connected native's task runs once its channel's
-    carriage brought the host up to its head (I.5.8).
+20. **A native on a local network. Retired (owner decision 2026-12-20).** With no Station reachable, a connected
+    native's task ran once its channel's carriage brought the host up to its head (I.5.8). A paired host connects only
+    through the relay now, so with the relay down it has no link at all, and no native reaches it on Astation's
+    local network: the scenario no longer exists.
 21. **A record against a live attempt.** A revoke lands while the task's attempt reaches `executing`: the task never
     shows `cancelled` while its turn runs; it settles from the withdrawal (I.5.5).
 
@@ -3726,7 +3731,7 @@ Station and Astation can show ("joint").
   `fba34eaf-78d8-56b6-8726-5b1d1759595d`, result `65b311be-9384-519e-85ba-71e5f10fb673`). That shows the sending host
   offline while its task runs and a result reaching a sending host that comes back. **Open (joint):** the real Station
   keeping mail for a host away up to 24 h.
-- **23.** `mail::reads_its_mailbox_to_the_head_on_relay_local_and_routed_links` (a forged copy refused, one sealed to
+- **23.** `mail::reads_its_mailbox_to_the_head_on_relay_and_routed_links` (a forged copy refused, one sealed to
   another host's key refused); a re-signed, a redirected and an older-generation copy in the host-envelope vectors;
   `mail::a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances` (a newer generation waits, then
   opens once). **Open (joint):** the copies made against a real Station and device list.
@@ -3817,14 +3822,11 @@ Station and Astation can show ("joint").
   mailbox's vectors. **Open (joint):** the real Station and Astation's app.
 - **37h.** The announcement after a verified proof, on each link:
   `features::on_the_relay_the_host_announces_host_senders_after_its_verified_proof`,
-  `features::on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_proof` and
-  `features::through_astations_local_proxy_the_host_announces_host_senders_after_its_verified_proof`; retired, and no
-  mailbox in `heads`, by a fresh proof, a refusal or a suspension:
-  `features::a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced_again`,
-  `features::a_refused_proof_gets_no_announcement_and_no_mailbox_head`,
-  `features::a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies` and
-  `suspended::on_the_local_link_a_suspension_keeps_the_link` (no `mailbox_sync` while suspended); the fake Station's
-  own rule in `features::the_fake_station_takes_host_features_only_after_a_verified_proof`; a host without
+  `features::on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_proof` (the local link's
+  tests removed with the local route proof, owner decision 2026-12-20); retired, and no mailbox in `heads`, by a
+  fresh proof, a refusal or a suspension: the fake Station's own rule in
+  `features::the_fake_station_takes_host_features_only_after_a_verified_proof`, and the host's in `route.rs`'s unit
+  tests; a host without
   `host.senders` (a step-4 debug host, and a host that isn't opted in, in every build):
   `mail::without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made`,
   `mail::with_the_hook_off_the_host_reads_no_mailbox` and

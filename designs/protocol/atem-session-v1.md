@@ -2230,7 +2230,7 @@ What it does now:
 | `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
-| `atem-host-route-proxy` (agreed with Astation 2026-11-16, #174 comment 6919776085) | `atem-host-route-proxy-v1` | the host's `host_channel_key` (R9.7b, "Through Astation's `:8080` proxy": the host route proof's fields, its own kind, never a relay route) |
+| (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
 | (`enc_sig` inside a `host_enc_key` entry; planned, R9.2 "Host senders and projects") | `atem-host-enc-key-v1` over fields, never a body: `enc([label, account_id, genesis_hash, host_id, u64(host_trust_gen), enc_pub])` | the host's `host_channel_key` (its newest `add_host`'s `host_key`) |
 | `atem-host-work-control` (control records; planned, host-work-v1 §11.1) | `atem-host-work-control-v1` | the principal's own key (a service: an `auth_key` it had in the list, the one the body's `principal_key` names; the Station that hosts the integration holds it), any action; or a native member holding `manage` at the verifier's head (`member:<device_id>`), `revoke` and `interrupt_running` only. A host's key signs none |
 | `atem-envelope` (a host sender's request, cancel or complete; planned, host-work-v1 §11.5) | `atem-envelope-v1`; its sealed part's HPKE `info` begins with the seal label `atem-envelope-seal-v1` | the sending host's `host_channel_key` (its newest `add_host`'s `host_key`) |
@@ -4192,8 +4192,7 @@ the link's latest proof (`host_route_ok`, in either order relative to
 or with `host.native_mail` (designs/offline-tasks.md §2.4, §3.1) listing
 it, both names in one message when both run (`["host.senders",
 "host.native_mail"]`), `host.native_mail` alone with `[delegated]` alone:
-on a relay link, a routed relay link and, through Astation's proxy, the
-local link (its verdict counting as on the local-link rules below). It is
+on a relay link and a routed relay link. It is
 strict (exactly `type`, `op`, `v` and `features`; at most 8 distinct names
 of 1 to 64 bytes of `[a-z0-9._-]`; at most 1,024 bytes; unknown names
 ignored), unsigned and grants nothing: the verified proof is what
@@ -4280,12 +4279,7 @@ disclosure order and the host's 10 s drop are Atem's proposal, #120
 #211**: the text rule in both forms, the route proof verified before any
 reason is disclosed, the open-link notice after the affected channels
 close, the 10 s close deadline, the normal 30 s retry, the status display
-and the Station's two fixed nonblank texts, below; B-1 on Astation's local
-link recovers on a fresh challenge answered on the same local
-authentication generation 30 s after the previous verdict, Atem's
-proposal in #120 7234876630, **agreed with Astation, #120 7237859171**;
-a lost verdict there is Atem's reading, **confirmed by Astation, #120 7250396716**:
-"Through Astation's `:8080` proxy" below).
+and the Station's two fixed nonblank texts, below).
 Three forms, each from the shared core
 (`atem_client::host_route::RelayReply::Suspended`,
 `atem_client::station_notice::ServiceSuspended`):
@@ -4334,7 +4328,6 @@ What the host does:
 | event | the host |
 |---|---|
 | B-1 on a relay link (its own proof's verdict, once, as above) | the connect fails: no route, no Astation authentication on that socket (an authentication waiting for Astation's reply ends there); the text recorded; the next attempt 30 s after it, the normal connect loop's pace after a suspension, never at once; one runtime.log line per text an hour (`relay: service suspended: <text>; retrying`), at most 4 such lines an hour in all |
-| B-1 through Astation's `:8080` proxy (`host.delegated`) | as every refusal there: the link stays, the Station refuses its calls, its gate stays closed; the text recorded. It recovers on the same local authentication generation (**agreed with Astation, #120 7237859171**, on Atem's proposal in 7234876630, Astation's question 7213935951): once the Station serves the account again, Astation's forwarder asks a fresh challenge 30 s after the verdict, the host answers it, the proof verifies, and the host's next paced page reads and opens the gate; no reconnect, no host timer that touches the link, no channel closed. Astation holds the refused forwarding association until a fresh proof on this generation verifies with service restored, or until the next local authentication generation |
 | B-2 on a relay or routed link | the text recorded with its socket; with the control feeds on, every live Station call on that socket retired (the control sync, the device-list fetch, the mailbox's syncs and dones, the puts; the acknowledgments sent on any connection of that socket go again on the next link), the origin's gate closed at once, nothing more asked on that socket and nothing read on it reopening the gate; if the Station hasn't closed the socket within 10 s the host drops it; the next attempt 30 s later, the normal connect loop's pace after a suspension (even when the link had been up for more than 10 s), never at once |
 | B-2 on Astation's local link | as a Station refusal of every call kind (`host.delegated`: retired, the gate closed, the 30 s backoff, acknowledgments held on that connection and mailbox dones held); the text recorded; the link (Astation's) stays; the suspended Station keeps announcing its `heads` and refuses each call, and those refusals are the suspension's (the holds stay the suspension's, and its text the gate's reason); once the Station serves the link again (the first page asked after the latest refusal's backoff that reads) or the link generation ends, the holds end, and what they held goes, once |
 | B-3 | as any router close: only that channel's attachment fenced, a runtime.log line naming the reason |
@@ -4375,8 +4368,7 @@ retrying)`, as the gate's reason only while no Station link is up or for
 the link the suspension came on (never a relay's as the local link's
 reason). `Authorization` keeps its rules. The text clears:
 - at the next `host_route_ok` or Astation authentication on a relay link;
-- one read on the local link, also at the next local connect or when its
-  proof is accepted;
+- one read on the local link, also at the next local connect;
 - with the control feeds on (an opted-in host, or host-work-v1 §11's
   controls-only mode), any (the relay's too) once the Station serves the
   host again: its feed gate open, on whatever link.
@@ -4388,13 +4380,7 @@ service.
 When service returns, the next attempt (within 30 s of the last refusal)
 gets a challenge, proves its route and is routed or authenticated, reads
 `heads`, and the gate opens only after the full sync (the feeds from their
-cursors, the device list to the head, the mailbox): nothing replays. On
-Astation's local link the link stays up: the attempt is Astation's
-forwarder's fresh challenge on the same local authentication generation
-(30 s after the refusal, "Through Astation's `:8080` proxy" below), and
-III.5's "authentication, reconnection and the gate's full sync" reads
-there as a fresh proof verified on the forwarding association, then the
-full sync (**agreed with Astation, #120 7237859171**).
+cursors, the device list to the head, the mailbox): nothing replays.
 **Pace (a flag, no change proposed):** 30 s is about 2,880 attempts a day
 per suspended host; a capped backoff would be a new rule to agree.
 
@@ -4438,9 +4424,7 @@ relay that sends no challenge changes nothing.
   a link Astation authenticated or while Astation still authenticates it
   (a link with neither Astation nor a verdict within 10 s is dropped and
   retried before, as above), and after a fresh proof a verdict answers the
-  fresh one. (A local link's verdict for a proof that counted as
-  unanswered is ignored, below: Astation's forwarder gives no such
-  ordering.) Every interval is on the monotonic clock, from when the
+  fresh one. Every interval is on the monotonic clock, from when the
   link's reader answered the challenge (the reader answers it itself,
   after the at most 5 s wait for the device list at startup), or read the
   verdict, so the Station's challenge 65 s after the proof is answered;
@@ -4460,7 +4444,7 @@ relay that sends no challenge changes nothing.
   re-verify's `host_channel_key`) isn't answered and retires the link's
   route, and so is one on a socket the host's identity rules retired
   (host-work-v1 §11.4, "An identity change": the bridge's `retire_route`,
-  which retires a local link's route and a relay link's reader's alike). A
+  which retires the relay link's reader's route). A
   route that retires itself so has the host reconnect that link once, in
   every build, as §11.4's identity change does (after any running Astation
   operation, and only while it is still the current socket), so the new
@@ -4477,156 +4461,16 @@ relay that sends no challenge changes nothing.
   lost verdicts at the Station's pace, or challenges while the device list
   can't serve, spend no lines.
 
-A local (loopback/LAN) link never answers the relay's challenge (it gets
-none); with the control feeds on (an opted-in host, or host-work-v1 §11's
-controls-only mode) it answers a Station's that Astation's proxy forwards,
-below.
-
-**Through Astation's `:8080` proxy** (**Atem's reading** of the delegated
-host-work design I.5.8, "Which host is calling": where a call through
-`:8080` can't be tied to its host, the Station requires a fresh host-key
-challenge proof, which the host answers through the proxy; built with
-the control feeds on: an opted-in host, or one in host-work-v1 §11's
-controls-only mode). **Not used since the owner's decision of
-2026-12-20** (Astation dropped its local Station proxy, #234
-7879564098): a paired host (a pinned list, or the control feeds on)
-connects only through the relay, its local link for pairing only
-(designs/astation-connection.md, "Connection order"); what follows stays
-built until its follow-up PR.
-On Astation's local link, Astation's proxy forwards the selected
-Station's `host_challenge{nonce, room}`, the host's `host_route{proof}`
-and the Station's verdict unchanged; a native login or session proof is
-never promoted into host authority.
-
-- **A proof of its own kind** (**agreed with Astation 2026-11-16, #174 comment 6919776085**).
-  The host answers through the same code and for the same inputs as its
-  relay link (`room` the relay room, the pairing's Astation id, a
-  challenge naming another room ignored with one runtime.log line;
-  `atem_id` its own; signed at its device list's head on the same
-  conditions: a pinned list that can serve), but with a proof of the
-  **proxy kind**: a signed object of type `atem-host-route-proxy`, exactly
-  the fields of the relay proof's body above, signed by the
-  `host_channel_key` over `enc(["atem-host-route-proxy-v1", jcs(body)])`.
-  The kinds are domain separated: the relay's verifier refuses a proxy
-  proof (`malformed`, its type) and the proxy verifier
-  (`atem_client::host_route::verify_host_route_message_as(RouteKind::Proxy,
-  …)`) refuses a relay proof; a body relabelled to the other kind keeps no
-  valid signature (`bad_signature`). The Station accepts a proxy proof
-  only on Astation's native-bound forwarding connection (the one bound to
-  the selected Station, the paired native session and the local socket
-  generation), never as a relay route. Why: Atem doesn't authenticate its
-  peer on the local link (Astation's `authenticated` reply carries no
-  proof, the Session host's limits), so whoever holds the host's local
-  link can have it sign a proof for a nonce of its choosing; of the proxy
-  kind, such a proof never routes a relay connection as this host, and
-  using it needs a Station connection that already carries the account's
-  native session. Vectors: `r9-vectors-host-route`'s `proxy`.
-- **After Astation's authentication only.** The local link answers once
-  Astation (the paired Astation, the room the proof is made for)
-  authenticated it (`auth_required`, then its proof accepted: the saved
-  session's, or on loopback the local bootstrap proof); never before,
-  never while Astation authenticates it again, judged in order with
-  Astation's messages on the link (the host's client answers it, not the
-  link's reader, so a challenge forwarded right after Astation's reply is
-  judged after that reply). One that comes before or meanwhile is ignored
-  with one runtime.log line (`host_challenge ignored: Astation hasn't
-  authenticated this local link`), within the link's bounds: 8 lines per
-  authentication (so a long-lived local link keeps logging its answers and
-  verdicts) and 32 per socket. A local link another Astation authenticated
-  (the loopback bootstrap proof names any Astation id) answers none.
-- **One proof at a time in an authenticated link generation** (**agreed
-  with Astation, #120 7237859171**, on Atem's proposal in 7234876630). A
-  generation answers its first challenge at once, and a re-authentication
-  on the same socket is a new generation, which answers a fresh challenge
-  at once. In one generation the host answers a fresh challenge only once
-  the generation's previous proof has its verdict and at least 30 s have
-  passed since that verdict, on the monotonic clock (the relay's retry
-  pace after a suspension), measured between when the link's reader read
-  the verdict and the challenge (the host's client takes both in a later
-  pass, with those times, so a pass that handles the verdict late never
-  makes the forwarder's next challenge early); one that comes earlier (no
-  verdict yet, or within 30 s of it) is ignored with a line saying why,
-  never queued. So in a generation the host gives at most one proof every
-  30 s and never has two outstanding; it starts nothing itself (no
-  reconnect, no timer that touches the link). This is how a Station that
-  refused the generation's proof (B-1, "Service suspended" above), or
-  whose association a transfer or a release cleared or whose forwarding
-  connection was established again upstream, gets a fresh proof on the
-  same local generation: Astation's forwarder asks for it (when and how
-  often is Astation's). Whoever holds the local link can already get a
-  proof per re-authentication, and a proxy proof is accepted only on
-  Astation's native-bound forwarding connection, so one answer per
-  verdict, 30 s apart, adds no reach. A verdict counts once, and only for
-  the generation's latest proof: one that comes after that proof's
-  verdict, or for an earlier generation's proof, is ignored with a line.
-  An `ok` names its proof's head (step 3 above), so one naming another
-  head than the generation's latest proof's is an earlier proof's, held
-  back past the latest proof's answer: ignored with a line (`host_route ok
-  ignored: a verdict for an earlier proof`), the latest proof still
-  waiting for its own. A refusal names no proof, so the first refusal
-  after a fresh proof went is that proof's, and so is an earlier proof's
-  `ok` at the same head: the limit (full correlation would need the
-  Station to echo the nonce).
-- **A lost verdict** (Atem's reading, **confirmed by Astation, #120
-  7250396716**). A proof with no verdict 35 s after the link's
-  reader read its challenge (the host's client hands the proof to the
-  link's writer in the pass that takes it; the Station calls' retirement
-  window, host-work-v1 §11.4) counts as unanswered: a verdict the link's
-  reader reads for it later is ignored (it is no longer the generation's
-  live proof; one read before the mark counts, even when the host's pass
-  found the mark first), and a fresh challenge is answered once 30 s have
-  passed since that 35 s mark, so the pace stays at most one proof every
-  30 s. The host logs it once (`host_route proof unanswered for 35 s; a
-  fresh challenge is answered from 30 s after that`), at that mark, from
-  its own pass (no message on the link needed). Astation holds the
-  forwarding attempt after a lost verdict (#120 7237859171), so a fresh
-  challenge comes only when its forwarder asks again.
-- **The lines.** Within the link's bounds (8 per authentication, 32 per
-  socket), a fresh proof's answer and outcome lines that repeat the
-  previous proof's in the same generation aren't written again, nor a
-  challenge's `not answered` or early line (`ignored: … no verdict yet`,
-  `ignored: within 30 s …`) that the latest proof's or the previous
-  proof's lines already hold (each carried to the next proof): a Station
-  refusing at its 30 s pace for days, asking while the device list is
-  held, or asking early in a loop spends no lines, and what changes (an
-  `ok` once service returns, another code, a proof gone unanswered) is
-  still written.
-- **The verdict is informational on the host:** it changes nothing there
-  but a runtime.log line. With `host.senders` on, the verdict that
-  counts for the latest proof also sends the `host_features` announcement
-  on that socket (above), and a refusal or a fresh proof retires it.
-  `host_route_ok` is the Station's association for the Station calls on
-  that link (host-work-v1 §11.4): the link stays an
-  Astation-authenticated local link, never routed (`host_route ok at head
-  N through Astation's local link`). `host_route_refused` keeps the link,
-  which is owner-present Astation's (`host_route refused through
-  Astation's local link: <code>; the link stays, and the Station refuses
-  its calls`); the Station refuses that link's calls as it refuses any
-  caller it can't tie to a host, so the host's revocation gate for that
-  Station stays closed until a fresh proof on the generation verifies
-  (above), and `atem status`'s `Control feeds:` line shows
-  the Station's refusal (on the relay a refused proof closes the link, and
-  the line says there is no Station link; neither names the proof).
-- **An identity change** (host-work-v1 §11.4). A change the host's
-  identity rules see (a re-verify, a new trust generation, account,
-  genesis or `host_channel_key`), while the link is up, before Astation
-  authenticates it again or while it does (a trust generation alone
-  included), retires the socket's proof: nothing more is answered on that
-  socket, whatever its later authentication. The route also checks its
-  own identity at each challenge and each re-authentication: the account,
-  genesis, host and `host_channel_key`, and, since a proof names no trust
-  generation, the pairing's host trust generation its socket was first
-  authenticated under (the link's capture, which `atem pair verify`'s
-  rebind moves). One that moved retires it the same way, so a challenge
-  read with Astation's re-authentication reply is never answered after
-  the pairing's trust generation moved, even before the host has taken
-  it. Either way the host reconnects that link as §11.4 says, and the new
-  socket answers under the new identity.
-
-With the control feeds off (a host that isn't opted in and keeps
-nothing, host-work-v1 §11) a local link ignores the challenge, as before (one
-runtime.log line per link): it gives no proof, so no fresh challenge is
-answered either.
+A local (loopback/LAN) link never answers a challenge (one that comes
+there is ignored with one runtime.log line): a paired host connects only
+through the relay (**owner decision 2026-12-20**: Astation dropped its
+local Station proxy, #234 7879564098; designs/astation-connection.md,
+"Connection order"), its local link for pairing only. The local route
+proof through Astation's `:8080` proxy (Atem's reading of the delegated
+host-work design I.5.8, "Which host is calling", with its own proof kind,
+`atem-host-route-proxy`, agreed with Astation 2026-11-16, #174 comment
+6919776085) is removed, with that kind in the shared core and its
+vectors (`r9-vectors-host-route`'s `proxy`).
 
 A held, frozen or faulted host answers no challenge, so it proves no
 route and only has carrier (A): reconciling a held host (R9.3, a

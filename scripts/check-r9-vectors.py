@@ -12,9 +12,8 @@ parts of the push hints and of the envelopes and results between hosts
 (RFC 9180 base mode, written here: opened, and sealed again from the
 ephemeral to the same bytes). It derives no verifier's verdict, but for
 `r9-vectors-host-envelope`, whose every check's verdict and reason it
-derives from the bytes, and `r9-vectors-host-route`'s refusals across the
-two kinds of proof (relay and proxy), which follow from a proof's type and
-signature, and its relay replies and `service_suspended` notices, read with
+derives from the bytes, and `r9-vectors-host-route`'s relay replies and
+`service_suspended` notices, read with
 readers written here from R9.7b and the delegated host-work design III.5,
 the device list and the receiver (II.4.2's checks 1
 to 6 and II.4.4's, written here from host-work-v1 §11.5), and
@@ -6010,22 +6009,16 @@ def check_mailbox_calls(file, data, report, context):
 
 # ------------------------------------------------- r9-vectors-host-route
 
-# The two kinds of host route proof (session-v1 R9.7b): their body `type` and
-# signing label. The proxy kind (a Station's challenge through Astation's
-# `:8080`) is agreed with Astation (2026-11-16, #174 comment 6919776085).
-ROUTE_KINDS = {
-    "relay": ("atem-host-route", "atem-host-route-v1"),
-    "proxy": ("atem-host-route-proxy", "atem-host-route-proxy-v1"),
-}
+# The host route proof (session-v1 R9.7b): its body `type` and signing label.
+ROUTE_BODY_TYPE = "atem-host-route"
+ROUTE_LABEL = "atem-host-route-v1"
 ROUTE_BODY_FIELDS = {"type", "v", "account_id", "genesis_hash", "host_id", "atem_id", "room", "nonce", "head"}
 
 
 def check_host_route(file, data, report, context):
     """Recomputes every valid proof's jcs and signing input and verifies its
     signature with the host's key at the verifier's head (log L's add_host,
-    then the case's `chain`), for both kinds; checks that a proof never
-    verifies under the other kind's label and type, and that each `cross`
-    case's code follows from its type and signature."""
+    then the case's `chain`)."""
     mlog = context["membership_log"]
     extra = {e["label"]: e["entry"]["body"] for e in data["entries"]}
     challenge = data["challenge"]
@@ -6040,16 +6033,13 @@ def check_host_route(file, data, report, context):
                 key = None
         return key
 
-    def kind_of(body):
-        return next((k for k, (t, _) in ROUTE_KINDS.items() if body.get("type") == t), None)
-
     def signed(body, label, sig, key):
         return key is not None and verify("ed25519", key, sig, enc([label, jcs(body)]))
 
-    def check_valid(case, vector, kind):
+    def check_valid(case, vector):
         proof = vector["message"]["proof"]
         body, sig = proof["body"], b64u_decode(proof["sig"])
-        body_type, label = ROUTE_KINDS[kind]
+        body_type, label = ROUTE_BODY_TYPE, ROUTE_LABEL
         case.equal(sorted(vector["message"]), ["op", "proof", "type", "v"], "message fields")
         case.equal((vector["message"]["type"], vector["message"]["op"], vector["message"]["v"]), ("relay", "host_route", 1), "a host_route relay message")
         case.equal(set(body), ROUTE_BODY_FIELDS, "the body's fields")
@@ -6061,50 +6051,10 @@ def check_host_route(file, data, report, context):
         case.equal(enc([label, text]).hex(), vector["signing_input_hex"], "signing input")
         key = host_key(body["host_id"], vector["chain"])
         case.check(signed(body, label, sig, key), f"signature by {context['keys'].name_of(key)} over {label}")
-        for other, (other_type, other_label) in ROUTE_KINDS.items():
-            if other != kind:
-                relabelled = dict(body, type=other_type)
-                case.check(not signed(relabelled, other_label, sig, key), f"never valid as the {other} kind")
-                case.check(not signed(body, other_label, sig, key), f"not over {other_label}")
-        return body
 
-    relay_bodies = {}
     for vector in data["valid"]:
         with report.case(file, f"valid {vector['label']}") as case:
-            relay_bodies[vector["label"]] = check_valid(case, vector, "relay")
-    proxy = data["proxy"]
-    for vector in proxy["valid"]:
-        with report.case(file, f"proxy valid {vector['label']}") as case:
-            body = check_valid(case, vector, "proxy")
-            case.equal(dict(body, type="atem-host-route"), relay_bodies.get(vector["label"]), "the relay case's body but its type")
-            case.equal(vector["chain"], next(v["chain"] for v in data["valid"] if v["label"] == vector["label"]), "the relay case's chain")
-    codes = set()
-    for vector in proxy["cross"]:
-        with report.case(file, f"proxy cross {vector['label']}") as case:
-            verifier = vector["verifier"]
-            body = vector["message"]["proof"]["body"]
-            sig = b64u_decode(vector["message"]["proof"]["sig"])
-            kind = kind_of(body)
-            case.check(kind is not None, "a host route type")
-            if kind != verifier:
-                case.equal(vector["code"], "malformed", f"a {kind} proof to the {verifier} verifier: its type")
-            else:
-                label = ROUTE_KINDS[verifier][1]
-                key = host_key(body["host_id"], vector["chain"])
-                case.check(not signed(body, label, sig, key), f"its signature isn't over {label}")
-                # A genuine relabel: restored to the other kind's type, the
-                # signature verifies over that kind's label.
-                original = next(k for k in ROUTE_KINDS if k != verifier)
-                original_type, original_label = ROUTE_KINDS[original]
-                case.check(
-                    signed(dict(body, type=original_type), original_label, sig, key),
-                    f"a genuine {original} proof relabelled (its signature verifies as {original_type} over {original_label})",
-                )
-                case.equal(vector["code"], "bad_signature", "relabelled: bad_signature")
-            codes.add((verifier, vector["code"]))
-    with report.case(file, "proxy coverage") as case:
-        case.equal(sorted(v["label"] for v in proxy["valid"]), sorted(relay_bodies), "every valid relay case has its proxy case")
-        case.equal(codes, {(v, c) for v in ROUTE_KINDS for c in ("malformed", "bad_signature")}, "each verifier refuses the other kind and a relabelled proof")
+            check_valid(case, vector)
     check_route_replies(file, data, report)
 
 
@@ -7589,7 +7539,6 @@ SB_LABELS = {
     "signed_under_verifier_report_label": VR_LABEL,
     "signed_under_signer_report_label": "atem-signer-report-v2",
     "signed_under_route_label": "atem-host-route-v1",
-    "signed_under_proxy_route_label": "atem-host-route-proxy-v1",
     "signed_under_sig_c_label": "atem-ch1-client-sig-v1",
     "signed_under_control_label": "atem-host-work-control-v1",
     "signed_under_entry_label": "atem-membership-entry-v1",

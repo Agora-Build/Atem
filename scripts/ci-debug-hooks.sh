@@ -5,10 +5,8 @@
 # run in parallel on Linux x86_64. Every test binary with debug-only `#[ignore]` tests (they
 # need the test hooks in src/runtime/test_hooks.rs and the r9 host clock, which release
 # builds leave out, so the Test workflow's release run ignores them) runs in a debug build,
-# each test named in the log, and the shard fails if any of them is still ignored, except the
-# tests ignored as `local link follow-up:` (a paired host connects only through the relay
-# since the owner's decision of 2026-12-20; the local route proof's tests wait for its
-# follow-up). Find them with
+# each test named in the log, and the shard fails if any of them is still ignored. Find them
+# with
 #   grep -rlzP 'cfg_attr\(\s*not\(debug_assertions\),\s*ignore' tests
 # The atem binary's debug-only unit tests run in shard 2 (UNITS_SHARD), each by its exact
 # name: the shard fails unless every one of them ran and passed.
@@ -129,7 +127,7 @@ fi
 
 log="debug-hook-tests-$shard.log"
 cargo test --no-fail-fast "${args[@]}" -- --format pretty 2>&1 | tee "$log"
-ignored=$(grep -E '^test .* \.\.\. ignored' "$log" | grep -vF 'ignored, local link follow-up:' || true)
+ignored=$(grep -E '^test .* \.\.\. ignored' "$log" || true)
 if [ -n "$ignored" ]; then
   printf '%s\n' "$ignored"
   echo "::error::tests were ignored in the debug build"

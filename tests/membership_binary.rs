@@ -46,6 +46,21 @@ fn vector(label: &str) -> Value {
     panic!("no vector {label}")
 }
 
+/// An entry of `r9-vectors-host-route` by label (on log L, as E7 is).
+fn host_route_vector(label: &str) -> Value {
+    let file: Value = serde_json::from_slice(
+        &std::fs::read(fixtures().join("r9-vectors-host-route.json")).unwrap(),
+    )
+    .unwrap();
+    file["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["label"] == label)
+        .map(|v| v["entry"].clone())
+        .unwrap_or_else(|| panic!("no vector {label}"))
+}
+
 fn hash(label: &str) -> String {
     StrictValue::parse(vector(label).to_string().as_bytes(), usize::MAX)
         .map(|s| Entry::from_strict(&s).unwrap().hash().to_hex())
@@ -476,6 +491,33 @@ fn losing_one_fault_record_keeps_the_runtime_held() {
         b.until("the restart", || b.log().contains("held ("));
         b.stop();
     }
+}
+
+/// Astation's 6a (the custody cutover's follow-up): a carriage commits
+/// `remove_host` of this host (Astation's "Deny and revoke"). `atem status`
+/// asks the running runtime: its `Device list:` line says the host was
+/// removed, with the entry and how to re-pair, and `Authorization:` that
+/// it isn't authorized; with no runtime the files say the same.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
+fn a_committed_removal_of_this_host_is_what_atem_status_says() {
+    const REMOVED: &str = "this host was removed from the device list (remove_host at seq 7); remote access is off; re-pair: atem unpair, then atem pair";
+    const NOT_AUTHORIZED: &str = "not authorized (this host was removed from the device list)";
+    let mut b = Box_::new();
+    let entries = json!({ "entries": [host_route_vector("H7_remove_host")] });
+    b.mark("carry.json", &entries.to_string());
+    b.start(false);
+    b.until("the removal committed", || b.head_seq() == 7);
+    b.until("atem status saying so", || {
+        let (out, _, _) = b.sandbox.atem(&["status"]);
+        out.contains(REMOVED) && out.contains(NOT_AUTHORIZED)
+    });
+    b.stop();
+    let (out, err, _) = b.sandbox.atem(&["status"]);
+    assert!(
+        out.contains(&format!("{REMOVED} (from disk; no runtime running)")),
+        "{out}{err}"
+    );
 }
 
 /// A pin read while it is still being written (its key first, the list

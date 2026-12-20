@@ -1193,7 +1193,6 @@ fn a_label_collision_is_impossible() {
         SignLabel::ChannelHost,
         SignLabel::ChannelClient,
         SignLabel::HostRoute,
-        SignLabel::HostRouteProxy,
         SignLabel::HostEncKey,
         SignLabel::HostWorkControl,
         SignLabel::Envelope,

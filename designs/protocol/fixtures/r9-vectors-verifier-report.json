@@ -2219,23 +2219,6 @@
         "slot": "astation-ios"
       },
       "code": "bad_signature",
-      "label": "signed_under_proxy_route_label",
-      "note": "the report's body signed by dev-phone under another label",
-      "now_ms": 1793264001000,
-      "report": "{\"body\":{\"account_id\":\"acct-test-1\",\"challenge\":{\"connection\":3,\"expires_at\":1793264030000,\"issued_at\":1793264000000,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://station-dev.agora.build\"},\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"process\":\"dmVjdG9ycy1wcm9jZXNzIQ\",\"signer\":\"member:dev-phone\",\"slot\":\"astation-ios\",\"type\":\"atem-verifier-report\",\"v\":1,\"verifier\":{\"actions\":[\"add\",\"add_host\",\"genesis\",\"host_enc_key\",\"host_sender_readmit\",\"host_sender_revoke\",\"k_backup\",\"project_remove\",\"project_set\",\"recovery_add\",\"recovery_approve\",\"recovery_veto\",\"remove\",\"remove_host\",\"set_recovery_key\",\"set_roles\"],\"version\":2}},\"sig\":\"qhAcAQ7KFtIKwkj2iqr3xRJzZy5WQiCB7sEQibjovVlTGSFmpY1Pkj4SjwmpjYfzCEJb4XVxZrfTJhYUL3ti3A\"}"
-    },
-    {
-      "chain": [],
-      "challenge": {
-        "connection": 3,
-        "expires_at": 1793264030000,
-        "issued_at": 1793264000000,
-        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-        "origin": "https://station-dev.agora.build",
-        "signer": "member:dev-phone",
-        "slot": "astation-ios"
-      },
-      "code": "bad_signature",
       "label": "signed_under_sig_c_label",
       "note": "the report's body signed by dev-phone under another label",
       "now_ms": 1793264001000,

@@ -87,7 +87,6 @@ fn mb_host_with(
     // (designs/offline-tasks.md §3.7: a native mailbox's `heads` tell only
     // after an announcement).
     station.on_route(crate::session_protocol::r9::route::RouteContact {
-        station_seen: true,
         proofs: 1,
         retirements: 1,
         announced: 1,

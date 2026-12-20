@@ -3770,7 +3770,7 @@ impl HostMode {
                 Self::kept(kept)
             ),
             HostMode::ControlsOnly(Err(error)) => format!(
-                "controls only (not opted in; the host-work store can't be read at the start ({error}): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
+                "controls only (not opted in; the host-work store can't be read at the start ({error}): for this run the Station link (its messages and device-list fetch), the relay link's route proof and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
             ),
             HostMode::Off => "off (not opted in; nothing kept from an earlier opt-in)".into(),
         }
@@ -3826,9 +3826,9 @@ impl HostMode {
 ///   why. Services are refused (`busy`) while the runtime's own open can't
 ///   read the store (a revoked service is never revived by damage), and
 ///   follow what that open finds once it can; for the run, the Station link
-///   (its messages and device-list fetch), the proxied route proof on
-///   Astation's local link and the delegated clock run; nothing delegated
-///   is admitted or advertised, and no control table is made;
+///   (its messages and device-list fetch), the relay link's route proof and
+///   the delegated clock run; nothing delegated is admitted or advertised,
+///   and no control table is made;
 /// - otherwise [`HostMode::Off`]: host work v1, no Station control call.
 ///
 /// Decided at the start only: what a run keeps meanwhile (a release, the
@@ -8867,7 +8867,7 @@ enabled = true
         );
         assert!(
             why.ends_with(
-                "): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
+                "): for this run the Station link (its messages and device-list fetch), the relay link's route proof and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
             ),
             "{why}"
         );

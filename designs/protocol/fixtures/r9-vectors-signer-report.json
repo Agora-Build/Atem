@@ -8060,39 +8060,6 @@
         "ZWFybGllci1wcm9jZXNzIQ",
         "dmVjdG9ycy1wcm9jZXNzIQ"
       ],
-      "label": "signed_under_proxy_route_label",
-      "note": "the report's body signed by dev-phone under another label",
-      "now_ms": 1793264001000,
-      "report": "{\"body\":{\"account_id\":\"acct-test-1\",\"challenge\":{\"connection\":3,\"expires_at\":1793264030000,\"issued_at\":1793264000000,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://station-dev.agora.build\"},\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"journal\":{\"drafts\":1,\"drafts_hash\":\"1af0327862586b88e64249b1f7f5522a4e20033067a43548361b0949e2116677\",\"id\":\"dmVjdG9ycy1qb3VybmFsIQ\",\"processes\":2,\"processes_hash\":\"8168298ef408a62c59ab95fe13a376af3cb3c91e6d43c94fdcbebd57d0bbdf62\",\"records\":3,\"records_hash\":\"434cbc05c4d052a91a75f8d1b0182b79b7926baa7f982f611a536ae7ec336bc3\",\"revision\":118,\"since\":4},\"process\":\"dmVjdG9ycy1wcm9jZXNzIQ\",\"recovery\":{\"candidate_feed_id\":\"7a2d3c4b-5e6f-4071-9b8c-0d1e2f3a4b5c\",\"evidence_hash\":\"e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7\",\"generation\":\"7\",\"plan_id\":\"5b7c9d1e-2f3a-4b5c-8d6e-7f8091a2b3c4\",\"source_hash\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"},\"signer\":\"member:dev-phone\",\"slot\":\"astation-ios\",\"type\":\"atem-signer-report\",\"v\":2},\"sig\":\"5STfr9ob71Nr68Uhpx9Wt3uGwrqwHo0g4CWupl4pBcUYJUYuV-4Jef72qQVNi0j4lM1_2iEmHOaOOjc5Zfh-sA\"}"
-    },
-    {
-      "chain": [],
-      "challenge": {
-        "connection": 3,
-        "expires_at": 1793264030000,
-        "issued_at": 1793264000000,
-        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-        "origin": "https://station-dev.agora.build",
-        "recovery": {
-          "candidate_feed_id": "7a2d3c4b-5e6f-4071-9b8c-0d1e2f3a4b5c",
-          "evidence_hash": "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7",
-          "generation": "7",
-          "plan_id": "5b7c9d1e-2f3a-4b5c-8d6e-7f8091a2b3c4",
-          "source_hash": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
-        },
-        "signer": "member:dev-phone",
-        "slot": "astation-ios"
-      },
-      "code": "bad_signature",
-      "exported": [
-        "{\"body\":{\"about\":{\"by\":\"owner\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"revoke\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"interrupt_running\":true,\"issued_at\":1793263940001,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000001\",\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"dbiU7uX2HbtKDaMmORgf7CGD3FX-G4ZLkO8lYb3fO00nZ5uaC9nnJDZMi9hrm_R7UBYio1Il9ypg6ZqUJfmQWQ\"}",
-        "{\"body\":{\"about\":{\"by\":\"owner\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793263940002,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000002\",\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"ku1tx8zefDJcMoLUvAlHt69AYHZ_rIOvFT1EFQ8N3BYcrVEkOTulSddfFX9U7W3tm_loC68j6pQ3KB0iQQX7mg\"}",
-        "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793263940003,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000003\",\"revoke_seq\":7,\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"4X7TNtj2aoSESNl8wt9CkhyrIrgwAJ1WPwk4s6kFPKgtqdWIPy97Za8YBFaRwflaX-eTtZ1GT6Xthhc5qJAwyw\"}"
-      ],
-      "exported_processes": [
-        "ZWFybGllci1wcm9jZXNzIQ",
-        "dmVjdG9ycy1wcm9jZXNzIQ"
-      ],
       "label": "signed_under_sig_c_label",
       "note": "the report's body signed by dev-phone under another label",
       "now_ms": 1793264001000,

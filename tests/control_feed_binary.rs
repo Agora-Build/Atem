@@ -6,8 +6,9 @@
 //! `host.delegated` hook (step 4's Decision 11). A temp profile with a
 //! pinned device list and agent hosting on (`runtime.toml`: a profile and a
 //! route for the Mac, the phone and the service, the fake Claude); the
-//! fake Astation as the local link, or as the relay with Astation in the
-//! room or routing the link on its host route proof (§R9.7b); encrypted r9
+//! fake Astation as the relay with Astation in the room (a paired host
+//! connects only through the relay), or routing the link on its host route
+//! proof (§R9.7b); encrypted r9
 //! clients through `atem-client`; the host's state read from the debug
 //! state dump, its store and `atem status`; its clocks moved on the debug
 //! host clock, never by waiting. The fake Station answers only when a test
@@ -52,9 +53,6 @@ const PHONE: &str = "dev-phone";
 const SVC: &str = "svc-work";
 /// [`SVC`]'s ops in [`Rig::full`].
 const SVC_OPS: [&str; 5] = ["launch", "message", "notify", "prompt", "view"];
-/// The local link's relay setting (refused: the link is Astation's
-/// `:8080`); the selected Station's origin is this, normalized.
-const NO_RELAY: &str = "http://127.0.0.1:1";
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
 /// What a delegated task waits with while its sender's gate is closed.
@@ -109,10 +107,6 @@ const IDS: HostIds = HostIds {
 /// How the host reaches its Station.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Via {
-    /// Astation's local link (`ASTATION_WS`): a paired host has none since
-    /// the owner's decision of 2026-12-20 (relay only), so only the local
-    /// route proof's tests use it, ignored until its follow-up.
-    Local,
     /// Astation as a paired host meets it (`FakeAstation::start_with_relay`):
     /// the relay identity room with Astation in it, the Station's challenge
     /// at connect, its proof the fake Station's to judge.
@@ -126,7 +120,6 @@ enum Via {
 impl Via {
     fn kind(self) -> &'static str {
         match self {
-            Via::Local => "local",
             Via::Astation | Via::Relay => "relay",
             Via::Routed => "routed",
         }
@@ -135,7 +128,7 @@ impl Via {
 
 struct Rig {
     sandbox: Sandbox,
-    /// The fake Astation (`Local`, `Astation`) or relay (`Relay`, `Routed`).
+    /// The fake Astation (`Astation`) or relay (`Relay`, `Routed`).
     astation: FakeAstation,
     relay_events: Option<mpsc::Receiver<RelayEvent>>,
     /// The account's device list: pinned at the start, then grown where the
@@ -215,7 +208,6 @@ impl Rig {
         let head = log.log.head();
         let head = json!({"seq": head.seq, "hash": head.hash.to_hex()});
         let (astation, relay_events) = match via {
-            Via::Local => (FakeAstation::start(), None),
             Via::Astation => (FakeAstation::start_with_relay(), None),
             Via::Relay => {
                 let (relay, events) = FakeAstation::start_relay(|_| Reply::AstationFirst {
@@ -233,7 +225,6 @@ impl Rig {
             }
         };
         let relay_url = match via {
-            Via::Local => NO_RELAY.to_owned(),
             Via::Astation => astation.relay_base(),
             Via::Relay | Via::Routed => astation.url.clone(),
         };
@@ -277,7 +268,7 @@ impl Rig {
             command.env("ATEM_TEST_HOST_FEATURES", "host.delegated");
         }
         let local = match self.via {
-            Via::Local | Via::Astation => self.astation.url.clone(),
+            Via::Astation => self.astation.url.clone(),
             Via::Relay | Via::Routed => "ws://127.0.0.1:1/ws".into(),
         };
         // A killed runtime's socket file and state dump aren't the new one's.
@@ -311,7 +302,7 @@ impl Rig {
         let deadline = Instant::now() + WAIT;
         let left = || deadline.saturating_duration_since(Instant::now());
         match self.via {
-            Via::Local | Via::Astation | Via::Relay => loop {
+            Via::Astation | Via::Relay => loop {
                 match self.astation.events.recv_timeout(left()) {
                     Ok(Event::Authenticated(link)) if link > after => break link,
                     Ok(_) if !left().is_zero() => {}
@@ -912,13 +903,9 @@ fn reauthenticate(rig: &Rig, n: u8) {
 /// Astation's `auth_required` on the host's link again, with challenge `n`
 /// (a new one: one answered is spent), answered as the fake's `auth` says.
 fn auth_required_again(rig: &Rig, n: u8) {
-    let transport = match rig.via {
-        Via::Local => "lan",
-        Via::Astation | Via::Relay | Via::Routed => "relay",
-    };
     let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
         "data": {"astation_id": ASTATION, "challenge": format!("{n:x}").repeat(64),
-                 "transport": transport, "protocol": "2"}}});
+                 "transport": "relay", "protocol": "2"}}});
     rig.astation.send(rig.link(), challenge.to_string());
 }
 
@@ -1073,16 +1060,16 @@ fn fetch_refused_advances_nothing_and_retries() {
 }
 
 /// §11.4 "Transport", design I.5.8: the fetch runs over whichever link the
-/// host has: Astation's local link, the relay with Astation in the room,
-/// and a routed relay link with no Astation (§R9.7b, where relay messages
-/// already pass). The Station link is the selected Station's normalized
+/// host has (a paired host's are the relay's): the relay with Astation in
+/// the room, and a routed relay link with no Astation (§R9.7b, where relay
+/// messages already pass). The Station link is the selected Station's normalized
 /// origin.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn fetch_runs_on_relay_local_and_routed_links() {
+fn fetch_runs_on_relay_and_routed_links() {
     for via in [Via::Astation, Via::Relay, Via::Routed] {
         let mut rig = Rig::start(via, true, true);
         rig.log.add_native("dev-tablet", &["view"]);
@@ -1152,9 +1139,9 @@ fn a_fetch_result_over_256_kib_is_dropped_unread() {
 }
 
 /// Decision 11: with `host.delegated` off the host makes no control
-/// feed's call, agent hosting on or not and whatever its link (Astation's
-/// local link, a routed relay link: §R9.7b, where today's relay is the
-/// peer): a feed announced in heads is read and dropped. Since unlock
+/// feed's call, agent hosting on or not and whatever its link (the relay
+/// with Astation in the room, a routed relay link: §R9.7b, where today's
+/// relay is the peer): a feed announced in heads is read and dropped. Since unlock
 /// custody's cutover (the custody plan's row 13) its Station link runs for
 /// custody alone on a pinned host: its device-list fetch and custody puts,
 /// nothing else (`feeds` off). No feed state, no control table.
@@ -4600,208 +4587,8 @@ fn with_the_hook_off_a_reverify_reconnects_the_link_once() {
     assert_eq!(connections.latest(), Some(new_link));
 }
 
-// ── Which host is calling, through Astation's local proxy (design I.5.8) ──
+// ── A fresh challenge on the same relay connection ──
 
-/// The runtime.log line of a local link's challenge ignored once the
-/// host's identity changed on its socket (`route.rs`).
-const IDENTITY_IGNORED: &str = "host_challenge ignored: this host's identity changed on this link";
-
-/// Design I.5.8, "Which host is calling", through Astation's local `:8080`
-/// proxy (session-v1 R9.7b, Atem's reading for a local link; behind
-/// `host.delegated`), on a real local transport: a Station that requires a
-/// fresh host-key challenge proof sends its challenge through the fake
-/// Astation's authenticated local link; the host answers it with the relay
-/// link's proof (the relay room, the pairing's Astation id, and its
-/// `atem_id`), which the Station verifies with the shared verifier against
-/// its own device list; only then does the Station serve the link's calls,
-/// and the feed is read to its head and the gate opens. The verdict leaves
-/// the link Astation's local link. Then a re-verify on the live link
-/// retires the old proof (a fresh challenge on the old socket gets no
-/// answer, and nothing more is asked there); once the operation ends the
-/// link reconnects, once, the new socket proves itself under the new
-/// identity (the old proof no longer verifies: its key isn't the host's
-/// now), and the new identity's store reads the feed from 0 before the
-/// gate opens.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn through_astations_local_proxy_the_host_proves_itself_to_a_station_that_requires_it() {
-    use atem_client::host_route::{
-        HostRouteRefusal, RouteKind, verify_host_route_message, verify_host_route_message_as,
-    };
-    let mut rig = Rig::full(Via::Local);
-    let old_link = rig.link();
-    let atem_id = rig.atem_id();
-    rig.station().require_proof(ASTATION, &atem_id);
-    // The Station's challenge, through Astation's local link.
-    rig.station().on_link(old_link);
-    // The host answers; the Station verifies it against its own list.
-    let old_proof = rig.proof_seen(old_link, 0);
-    let old_head = rig.log.log.head();
-    let route = old_proof.verdict.clone().expect("the Station verified it");
-    assert_eq!((route.host_id.as_str(), route.head), (HOST, old_head));
-    // A proxy proof: the relay's verifier refuses it, so whoever holds the
-    // host's local link can't route a relay connection as this host with it.
-    assert_eq!(
-        verify_host_route_message(
-            &rig.log.log,
-            old_proof.message.as_bytes(),
-            &old_proof.nonce.unwrap(),
-            ASTATION,
-            &atem_id,
-        )
-        .map(|_| ()),
-        Err(HostRouteRefusal::Malformed("type")),
-        "never a relay route"
-    );
-    assert!(rig.station().sent().is_empty(), "no call before the proof");
-    assert!(!rig.gate_open());
-    // Only then the calls: the feed read to its head, the gate open.
-    rig.cover_and_open();
-    assert!(
-        rig.runtime_log().contains(&format!(
-            "host_route ok at head {} through Astation's local link",
-            old_head.seq
-        )),
-        "{}",
-        rig.runtime_log()
-    );
-    assert_eq!(
-        rig.dump()["station"]["link"]["kind"],
-        "local",
-        "never routed"
-    );
-    // A re-verify on the live link.
-    let verify = start_reverify(&rig);
-    finish_reverify(&mut rig);
-    rig.until_feed("the old association ended", |f| f["identity_moves"] == 1);
-    // The old proof is retired: a fresh challenge on the old socket gets
-    // no answer, and nothing more is asked there.
-    let seen = rig.station().proofs().len();
-    let sent_before = rig.station().sent_on(old_link).len();
-    rig.station().challenge(old_link);
-    rig.within("the challenge ignored", || {
-        rig.runtime_log().contains(IDENTITY_IGNORED)
-    });
-    rig.clock.add_mono(2_000);
-    rig.station().heads_now();
-    rig.two_passes();
-    rig.station().serve(old_link);
-    assert_eq!(rig.station().proofs().len(), seen, "nothing answered there");
-    assert_eq!(rig.station().sent_on(old_link).len(), sent_before);
-    assert!(!rig.gate_open());
-    // The operation ends: the link reconnects, once.
-    end_reverify(&rig, verify, old_link);
-    let new_link = rig.next_link(old_link);
-    assert_eq!(new_link, old_link + 1, "no other connection between");
-    rig.link.set(new_link);
-    rig.station().reassociate(2, new_link);
-    // The new socket proves itself under the new identity.
-    rig.station().on_link(new_link);
-    let new_proof = rig.proof_seen(new_link, seen);
-    assert_eq!(
-        new_proof.verdict.as_ref().map(|route| route.head.seq),
-        Ok(old_head.seq + 1)
-    );
-    assert_eq!(
-        verify_host_route_message_as(
-            RouteKind::Proxy,
-            &rig.log.log,
-            old_proof.message.as_bytes(),
-            &old_proof.nonce.unwrap(),
-            ASTATION,
-            &atem_id,
-        )
-        .map(|_| ()),
-        Err(HostRouteRefusal::BadSignature),
-        "the old link's proof isn't the host's now"
-    );
-    // The new identity's store reads the feed from 0, then the gate opens.
-    rig.clock.add_mono(1_000);
-    let from_0 = {
-        let mut station = rig.station();
-        station.heads_now();
-        station.hold_call(new_link)
-    };
-    assert_eq!(sync_of(&from_0), rig.sync(0));
-    rig.two_passes();
-    assert!(!rig.gate_open(), "closed until the read");
-    rig.station().answer_held(from_0).unwrap();
-    rig.serve_until("the new store read", |rig| {
-        rig.cursor() == Some(1) && rig.gate_open()
-    });
-    assert_eq!(
-        rig.station().proofs().len(),
-        seen + 1,
-        "one proof per socket"
-    );
-}
-
-/// The Station refusing the local link's proof (here: another `atem_id`
-/// than it expects): the link is kept, since it is owner-present
-/// Astation's (no reconnect, one runtime.log line), and the Station
-/// refuses the link's calls as before, so the gate stays closed and `atem
-/// status` says why.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_refused_local_proof_keeps_the_link_and_its_calls_are_refused() {
-    use atem_client::host_route::HostRouteRefusal;
-    let rig = Rig::full(Via::Local);
-    let link = rig.link();
-    rig.station().require_proof(ASTATION, "another-atem-id");
-    rig.station().on_link(link);
-    let proof = rig.proof_seen(link, 0);
-    assert_eq!(proof.verdict, Err(HostRouteRefusal::AtemIdMismatch));
-    rig.within("the refusal's line", || {
-        rig.runtime_log().contains(
-            "host_route refused through Astation's local link: atem_id_mismatch; the link stays",
-        )
-    });
-    // The Station's calls on the link: refused, the gate closed.
-    rig.announce();
-    rig.serve_until("the link's call refused", |rig| {
-        rig.dump()["station"]["refusals"]["control_sync"].as_u64() >= Some(1)
-    });
-    rig.status_feeds(&format!("{GATE_CLOSED} ({REFUSED})"));
-    assert!(!rig.gate_open());
-    assert_eq!(rig.dump()["station"]["link"]["kind"], "local");
-    // Kept: no other connection.
-    let quiet = Instant::now() + Duration::from_secs(2);
-    while let Ok(event) = rig
-        .astation
-        .events
-        .recv_timeout(quiet.saturating_duration_since(Instant::now()))
-    {
-        assert!(
-            !matches!(event, Event::Authenticated(n) if n > link),
-            "reconnected\n{}",
-            rig.runtime_log()
-        );
-    }
-    assert_eq!(rig.astation.sender().latest(), Some(link));
-}
-
-/// The hook off: since unlock custody's cutover (the custody plan's row
-/// 13) a pinned host's local link answers the challenge Astation's proxy
-/// forwards, as with the control feeds on (custody's puts need the route;
-/// it used to be ignored): a proxy-kind proof the Station verifies.
-/// Release builds run it too.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn with_the_hook_off_a_local_link_answers_the_stations_challenge_for_custody() {
-    let rig = Rig::start(Via::Local, false, false);
-    let atem_id = rig.atem_id();
-    rig.station().require_proof(ASTATION, &atem_id);
-    rig.station().on_link(rig.link());
-    let proof = rig.proof_seen(rig.link(), 0);
-    let route = proof.verdict.expect("the Station verified it");
-    assert_eq!(route.host_id, HOST);
-    assert!(rig.runtime_log().contains("host_challenge answered"));
-}
-
-// ── A fresh challenge on the same local authentication (B-1) ──
-
-/// The Station's text when it suspends the account (III.5).
-const SUSPENDED_TEXT: &str = "service suspended: account disabled at Agora.Build";
 /// The route's line for a proof whose verdict never came (`route.rs`).
 const UNANSWERED_PROOF: &str =
     "host_route proof unanswered for 35 s; a fresh challenge is answered from 30 s after that";
@@ -4810,143 +4597,6 @@ const UNANSWERED_PROOF: &str =
 fn sleep_until(at: Instant) {
     std::thread::sleep(at.saturating_duration_since(Instant::now()));
 }
-
-/// B-1 through Astation's `:8080` proxy (the delegated host-work design
-/// III.5), recovered on the same local authentication (session-v1 R9.7b,
-/// agreed with Astation, #120 7237859171): the Station, the account
-/// suspended, refuses the local link's first proof `service_suspended`; a
-/// challenge it sends at once is ignored (within 30 s of that verdict).
-/// Restored, it sends a fresh challenge 30 s after the verdict on the same
-/// socket; the host answers, the proof verifies, the next page reads and
-/// the gate opens. Meanwhile no reconnect (the same socket and the same
-/// Astation authentication) and the phone's r9 channel on the link stays
-/// open. On the real clock: the route's 30 s is the monotonic clock's,
-/// which the debug host clock doesn't move.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_local_proof_refused_service_suspended_recovers_on_a_fresh_challenge_30_s_later() {
-    let rig = Rig::full(Via::Local);
-    let link = rig.link();
-    let atem_id = rig.atem_id();
-    let mut r = Router::on(&rig.astation, link);
-    let mut phone = Dev::new_via(&mut r, "direct", IDS, &rig.log, PHONE, false);
-    {
-        let mut station = rig.station();
-        station.require_proof(ASTATION, &atem_id);
-        station.suspend_at_proof(SUSPENDED_TEXT);
-        station.on_link(link);
-    }
-    // B-1: the proof verified, and the Station refused it for the account.
-    let refused = rig.proof_seen(link, 0);
-    assert_eq!(
-        refused.verdict.as_ref().map(|route| route.host_id.as_str()),
-        Ok(HOST)
-    );
-    rig.within("the suspension's line", || {
-        rig.runtime_log().contains(
-            "host_route refused through Astation's local link: service_suspended; the link stays",
-        )
-    });
-    let verdict_seen = Instant::now();
-    let generation = rig.dump()["station"]["link"]["gen"].clone();
-    // A challenge at once: ignored, never queued.
-    rig.station().challenge(link);
-    rig.within("the early challenge ignored", || {
-        rig.runtime_log().contains(
-            "host_challenge ignored: within 30 s of the verdict on this authentication's proof",
-        )
-    });
-    rig.station().serve(link);
-    assert_eq!(rig.station().proofs().len(), 1, "nothing answered early");
-    assert!(!rig.gate_open());
-    // Restored: a fresh challenge 30 s after the verdict, the same socket.
-    rig.station().restore();
-    sleep_until(verdict_seen + Duration::from_millis(30_500));
-    rig.station().challenge(link);
-    let fresh = rig.proof_seen(link, 1);
-    let route = fresh.verdict.clone().expect("the Station verified it");
-    assert_eq!(
-        (route.host_id.as_str(), route.head),
-        (HOST, rig.log.log.head())
-    );
-    rig.within("the ok's line", || {
-        rig.runtime_log().contains(&format!(
-            "host_route ok at head {} through Astation's local link",
-            route.head.seq
-        ))
-    });
-    // The next page reads and the gate opens.
-    rig.cover_and_open();
-    // No reconnect: the same socket and Astation authentication.
-    assert_eq!(rig.astation.sender().latest(), Some(link));
-    let station_link = rig.dump()["station"]["link"].clone();
-    assert_eq!(station_link["gen"], generation, "the same authentication");
-    assert_eq!(station_link["kind"], "local");
-    // The phone's channel on the link is still open.
-    phone.send(&mut r, json!({"op": "list"}));
-    phone.wait(&mut r, |v| v["op"] == "sessions");
-    assert_eq!(rig.station().proofs().len(), 2, "one proof at a time");
-}
-
-/// A lost verdict on Astation's local link (Atem's reading, for
-/// Astation's confirmation): the Station verifies the link's first proof
-/// but its verdict never reaches the host (the forwarding attempt held:
-/// the link's calls stay refused). 35 s after the proof the host counts it
-/// unanswered (one line, from the pass's own check: nothing came on the
-/// link); a fresh challenge within 30 s of that mark is ignored, and one
-/// from then is answered, its verdict comes, the next page reads and the
-/// gate opens. Never two proofs outstanding, no reconnect. On the real
-/// clock.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_local_proof_whose_verdict_is_lost_counts_as_unanswered_after_35_s() {
-    let rig = Rig::full(Via::Local);
-    let link = rig.link();
-    let atem_id = rig.atem_id();
-    let challenged = Instant::now();
-    {
-        let mut station = rig.station();
-        station.require_proof(ASTATION, &atem_id);
-        station.lose_verdicts(1);
-        station.on_link(link);
-    }
-    let first = rig.proof_seen(link, 0);
-    let proof_seen = Instant::now();
-    assert!(first.verdict.is_ok(), "{:?}", first.verdict);
-    rig.within("the proof unanswered", || {
-        rig.runtime_log().contains(UNANSWERED_PROOF)
-    });
-    assert!(
-        challenged.elapsed() >= Duration::from_secs(35),
-        "unanswered after {:?}",
-        challenged.elapsed()
-    );
-    // Within 30 s of that mark: ignored.
-    rig.station().challenge(link);
-    rig.within("the early challenge ignored", || {
-        rig.runtime_log().contains(
-            "host_challenge ignored: within 30 s of this authentication's proof counting as unanswered",
-        )
-    });
-    rig.station().serve(link);
-    assert_eq!(rig.station().proofs().len(), 1, "nothing answered early");
-    assert!(!rig.gate_open());
-    // From 30 s after the mark: answered, and this verdict comes.
-    sleep_until(proof_seen + Duration::from_millis(65_500));
-    rig.station().challenge(link);
-    let fresh = rig.proof_seen(link, 1);
-    assert!(fresh.verdict.is_ok(), "{:?}", fresh.verdict);
-    rig.cover_and_open();
-    assert_eq!(rig.station().proofs().len(), 2, "one proof at a time");
-    assert_eq!(rig.astation.sender().latest(), Some(link), "no reconnect");
-    assert_eq!(
-        rig.runtime_log().matches(UNANSWERED_PROOF).count(),
-        1,
-        "logged once"
-    );
-}
-
-// ── A fresh challenge on the same relay connection ──
 
 /// A lost verdict on the relay (session-v1 R9.7b, agreed with Astation,
 /// #120 7273981239; the Station's side, Astation PR #268): the relay
@@ -5037,8 +4687,7 @@ fn a_relay_proof_whose_verdict_is_lost_recovers_on_a_fresh_challenge_and_the_gat
 // ── An identity change while Astation authenticates the link again ──
 
 /// Astation's item 15 (#120) across a re-authentication, on the relay
-/// (Astation in the room) and on Astation's local `:8080` link (the
-/// Station requiring the host's proof through its proxy). `atem pair
+/// (Astation in the room). `atem pair
 /// verify` on the live link moves the pairing to trust generation 2 before
 /// its `verifyCommit` (`OpCall::Rebind`); the code is refused, so the
 /// ceremony ends with no new list or key, and nothing reads the host's
@@ -5051,28 +4700,24 @@ fn a_relay_proof_whose_verdict_is_lost_recovers_on_a_fresh_challenge_and_the_gat
 /// and the device verified again, as a `deviceVerified` still in flight
 /// leaves them. The move counts against the re-authenticating socket.
 /// Once Astation answers, the link comes back on that socket with the
-/// Station's `heads` right behind it (and on the local link a fresh
-/// challenge): nothing is asked, acknowledged or proved there, and the link
+/// Station's `heads` right behind it: nothing is asked, acknowledged or
+/// proved there, and the link
 /// reconnects once, after Astation's answer. The new
 /// socket proves itself at the grown list's head and the new identity's
 /// store reads the feed from 0 before the gate opens; its acks are trust
 /// generation 2's.
-fn an_identity_moving_in_a_reauthentication_window(via: Via) {
-    let mut rig = Rig::full(via);
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_trust_generation_moving_while_astation_reauthenticates_the_relay_link_reconnects_it() {
+    let mut rig = Rig::full(Via::Relay);
     let old_link = rig.link();
     let connections = rig.astation.sender();
     let old_head = rig.log.log.head().seq;
     let seed = secret("control feed host");
-    let old_proof = match via {
-        Via::Relay => Some(proof_on(&rig, old_link)),
-        _ => {
-            let atem_id = rig.atem_id();
-            rig.station().require_proof(ASTATION, &atem_id);
-            rig.station().on_link(old_link);
-            assert!(rig.proof_seen(old_link, 0).verdict.is_ok());
-            None
-        }
-    };
+    let old_proof = proof_on(&rig, old_link);
     rig.cover_and_open();
     let verify = start_reverify(&rig);
     end_reverify(&rig, verify, old_link);
@@ -5099,14 +4744,8 @@ fn an_identity_moving_in_a_reauthentication_window(via: Via) {
     // `heads` right behind.
     *rig.astation.auth.lock().unwrap() = AuthReply::Authenticated;
     let sent_before = rig.station().sent_on(old_link).len();
-    // Through Astation's local link the Station challenges the old socket
-    // again, right behind the answer (read with it, before the pass that
-    // reconnects): never answered there.
     let answer = support::astation::authenticated().to_string();
-    match via {
-        Via::Local => rig.station().challenge_behind(old_link, answer),
-        _ => rig.astation.send(old_link, answer),
-    }
+    rig.astation.send(old_link, answer);
     rig.station().heads_now();
     // The link reconnects, once, after Astation's answer.
     let new_link = rig.next_link(old_link);
@@ -5121,44 +4760,17 @@ fn an_identity_moving_in_a_reauthentication_window(via: Via) {
         sent_before,
         "nothing asked or acknowledged on the old association"
     );
-    if via == Via::Local {
-        rig.within("the old socket's challenge ignored", || {
-            rig.runtime_log().contains(IDENTITY_IGNORED)
-        });
-    }
     rig.link.set(new_link);
     rig.station().reassociate(2, new_link);
     // The new socket proves itself at the grown list's head.
-    match old_proof {
-        Some(old_proof) => {
-            let new_proof = proof_on(&rig, new_link);
-            assert_eq!(route_head(&rig.log, &new_proof), Ok(old_head + 1));
-            assert_eq!(
-                route_head(&rig.log, &old_proof),
-                Ok(old_head),
-                "the same key: the old proof alone doesn't tell"
-            );
-            rig.station().on_link(new_link);
-        }
-        None => {
-            let seen = rig.station().proofs().len();
-            rig.station().on_link(new_link);
-            let new_proof = rig.proof_seen(new_link, seen);
-            assert_eq!(
-                new_proof.verdict.as_ref().map(|route| route.head.seq),
-                Ok(old_head + 1)
-            );
-            assert_eq!(
-                rig.station()
-                    .proofs()
-                    .iter()
-                    .filter(|proof| proof.link == old_link)
-                    .count(),
-                1,
-                "one proof on the old socket: the challenge after the window unanswered"
-            );
-        }
-    }
+    let new_proof = proof_on(&rig, new_link);
+    assert_eq!(route_head(&rig.log, &new_proof), Ok(old_head + 1));
+    assert_eq!(
+        route_head(&rig.log, &old_proof),
+        Ok(old_head),
+        "the same key: the old proof alone doesn't tell"
+    );
+    rig.station().on_link(new_link);
     // The new identity's store reads the feed from 0, then the gate opens.
     rig.clock.add_mono(1_000);
     let from_0 = {
@@ -5203,22 +4815,4 @@ fn an_identity_moving_in_a_reauthentication_window(via: Via) {
     );
     assert_eq!(rig.feed()["identity_moves"], 1, "{}", rig.feed());
     assert_eq!(rig.feed()["identity_moved"], false, "{}", rig.feed());
-}
-
-/// [`an_identity_moving_in_a_reauthentication_window`] on the relay.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
-fn a_trust_generation_moving_while_astation_reauthenticates_the_relay_link_reconnects_it() {
-    an_identity_moving_in_a_reauthentication_window(Via::Relay);
-}
-
-/// [`an_identity_moving_in_a_reauthentication_window`] on Astation's local
-/// link.
-#[test]
-#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
-fn a_trust_generation_moving_while_astation_reauthenticates_the_local_link_reconnects_it() {
-    an_identity_moving_in_a_reauthentication_window(Via::Local);
 }

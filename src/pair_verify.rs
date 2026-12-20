@@ -592,6 +592,15 @@ pub(crate) async fn request_key_after_verification(
     }
 }
 
+/// How long `atem pair` and `atem pair verify` wait for the `keyGrant`
+/// their `keyRequest` asked for (as `atem cred unlock` does).
+pub(crate) const KEY_GRANT_WAIT: Duration = Duration::from_secs(15);
+
+/// The warning when no `K` came in time after `keyRequest`: only what
+/// happens next (`handle_encryption_message` asks again when an
+/// `encryptionMode` finds `K` still missing; `atem cred unlock` asks too).
+pub(crate) const KEY_NOT_GRANTED: &str = "⚠️  Astation didn't send the encryption key in time. atem asks for it again when Astation sends its encryption state on a later connection, or when you run `atem cred unlock`.";
+
 /// What `atem pair` and `atem pair verify` end with when the verification
 /// failed. True for both: `atem pair` saved the pairing before it verified,
 /// and `atem pair verify` only runs on a pairing that exists. The reason is

@@ -141,6 +141,21 @@ pub struct ListFacts {
     pub unreconciled: Option<String>,
 }
 
+impl ListFacts {
+    /// This host isn't in the list at its head (a `remove_host` of it,
+    /// `membership::host_removed_at`): custody stopped, no copy goes and no
+    /// rotation begins; `atem status` says to pair again.
+    pub fn removed(&self) -> bool {
+        self.host_trust_gen.is_none()
+    }
+
+    /// No copy may be written on it now: not reconciled (ruling O3), or
+    /// this host removed from it.
+    fn blocks_copies(&self) -> bool {
+        self.unreconciled.is_some() || self.removed()
+    }
+}
+
 /// The Station link, as custody reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinkFacts {
@@ -600,9 +615,10 @@ impl Driver {
                 self.full_now = true;
             }
             self.head_seq = Some(list.head_seq);
-            if list.unreconciled.is_some() && self.run.is_some() {
+            if list.blocks_copies() && self.run.is_some() {
                 // No copy goes on a list that isn't reconciled (ruling O3;
-                // row 9's review, M6): one not sent is taken back.
+                // row 9's review, M6), or that no longer holds this host:
+                // one not sent is taken back.
                 out.push(Out::Unsend);
             }
             self.follow_list(list, facts, &mut out);
@@ -709,9 +725,9 @@ impl Driver {
                 }
             }
         }
-        // Nothing written on a list that isn't reconciled (ruling O3); the
-        // completion waits too.
-        if list.unreconciled.is_some() {
+        // Nothing written on a list that isn't reconciled (ruling O3), or
+        // that no longer holds this host; the completion waits too.
+        if list.blocks_copies() {
             return None;
         }
         if Self::may_complete(run, list, facts.mono_ms) {
@@ -824,7 +840,7 @@ impl Driver {
         !status.via_prev
             && !self.before_custody()
             && self.alarmed(facts).is_none()
-            && list.unreconciled.is_none()
+            && !list.blocks_copies()
             && !list.custodians.is_empty()
             && status.list.state == "open"
             && facts.link.ready
@@ -1236,11 +1252,9 @@ impl Driver {
         let mut copies = Vec::new();
         let mut lost = false;
         let mut not_this_hosts = false;
-        // A list that stopped being reconciled meanwhile: none goes now.
-        let hold = facts
-            .list
-            .as_ref()
-            .is_some_and(|l| l.unreconciled.is_some());
+        // A list that stopped being reconciled meanwhile (or no longer
+        // holds this host): none goes now.
+        let hold = facts.list.as_ref().is_some_and(ListFacts::blocks_copies);
         for (device, result) in results {
             let wait = self.wait_now(facts, "");
             let Some(run) = self.run.as_mut() else {
@@ -1517,6 +1531,11 @@ impl Driver {
     pub fn status_line(&self, facts: &Facts) -> String {
         if self.before_custody() {
             return crate::memory::custody::BEFORE_CUSTODY_LINE.into();
+        }
+        // Removed from its own list: whatever it sealed last, custody
+        // stopped.
+        if facts.list.as_ref().is_some_and(ListFacts::removed) {
+            return crate::session_protocol::membership::HOST_REMOVED_CUSTODY.into();
         }
         let pending = |text: String| {
             if self.pending() {

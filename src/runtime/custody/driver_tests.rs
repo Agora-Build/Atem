@@ -1564,6 +1564,53 @@ fn gone_is_retried_unsent_copies_are_taken_back_and_a_repair_is_pairing() {
     ));
 }
 
+/// Astation's 6a (the cutover's follow-up): a committed `remove_host` of
+/// this host (the list at the head no longer holds it,
+/// `ListFacts::removed`) stops custody. No rotation begins however much is
+/// due (pending, an unlock owed, the keep-alive past), a running one's
+/// unsent copies are taken back and none goes, and the `Custody:` line
+/// says it stopped and to pair again, whatever it sealed last.
+#[test]
+fn a_host_removed_from_its_list_begins_nothing_and_says_to_pair_again() {
+    use crate::session_protocol::membership::HOST_REMOVED_CUSTODY;
+    let removed = |mono| {
+        let mut f = facts(mono, 6, &[MAC, PHONE]);
+        f.list.as_mut().unwrap().host_trust_gen = None;
+        f
+    };
+    let f = removed(0);
+    let owed = || {
+        let mut st = status(6, &[MAC, PHONE], None);
+        st.unlock_owed = true;
+        st
+    };
+    let mut d = looked(owed(), &f);
+    for mono in [0, 60_000, 25 * 3_600_000] {
+        let g = removed(mono);
+        let asked = job(&d.step(&g, &Slots::default()));
+        assert!(
+            !matches!(asked, Some(Job::Begin { .. })),
+            "at {mono}: {asked:?}"
+        );
+        if matches!(asked, Some(Job::Look { .. })) {
+            d.on_done(seen(owed()), &g);
+        }
+    }
+    assert_eq!(d.status_line(&f), HOST_REMOVED_CUSTODY);
+    // Sealed for its custodians before the removal: the same line.
+    let sealed = status(6, &[MAC, PHONE], Some(held(1, KID, D0, &[MAC, PHONE])));
+    assert_eq!(looked(sealed, &f).status_line(&f), HOST_REMOVED_CUSTODY);
+    // A rotation running when the removal is committed: what wasn't sent
+    // is taken back, nothing more goes.
+    let g = facts(0, 5, &[MAC, PHONE]);
+    let mut d = looked(status(5, &[MAC, PHONE], None), &g);
+    begin(&mut d, &g, 1, KID, &[MAC, PHONE]);
+    let outs = d.step(&removed(1_000), &Slots::default());
+    assert!(outs.contains(&Out::Unsend), "{outs:?}");
+    assert!(puts(&outs).is_empty(), "{outs:?}");
+    assert_eq!(d.status_line(&removed(1_000)), HOST_REMOVED_CUSTODY);
+}
+
 /// Row 9's review, M1/M2: custody holds the runtime's idle exit (for a
 /// bounded time, the server's) only with the agent unlocked and a rotation
 /// running or due.

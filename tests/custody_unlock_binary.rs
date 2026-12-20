@@ -3,7 +3,8 @@
 //! host with a pinned
 //! device list whose first custody rotation completed (row 9's rig,
 //! tests/support/custody.rs: the real cred agent, the fake Station's
-//! custody slots, Astation's local link), its agent then locked, and `atem
+//! custody slots, the relay identity room with Astation in it), its agent
+//! then locked, and `atem
 //! cred unlock` run as the owner runs it. The custodians are the shared
 //! core (tests/support/custodian.rs): each opens its `unlock_requested`
 //! hint from the relay messages on the link, fetches the request over its
