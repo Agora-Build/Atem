@@ -1343,6 +1343,20 @@ impl HostBridge {
         Some(status)
     }
 
+    /// Paired during the account's recovery (#234 item 2) and still waiting
+    /// for it (or about to apply the entries held behind it): the runtime
+    /// stays up, so the wait's time is persisted while the host runs and
+    /// the host becomes usable when it ends, with no command run.
+    pub fn recovery_holds_runtime(&self) -> bool {
+        use crate::session_protocol::membership::RecoveryWait;
+        self.membership.as_ref().is_some_and(|m| {
+            matches!(
+                m.recovery_wait(&host_now()),
+                Some(RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect)
+            )
+        })
+    }
+
     /// Whether the relay link answers a `host_challenge` now (§R9.7b): only
     /// with a pinned device list that can serve (not frozen, faulted or
     /// held; the journal not halted; the host channel key loaded) and that

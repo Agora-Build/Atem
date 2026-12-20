@@ -483,6 +483,9 @@ pub struct MembershipHost {
     /// the account's pending recovery, this host's own `add_host` among
     /// them, until every one is committed.
     held_tail: Option<HeldTail>,
+    /// Applying the held entries stopped at one of them in this run
+    /// ([`MembershipHost::apply_held`]): tried no more until a restart.
+    held_failed: bool,
     /// Host-work's start view of the list (Decision 16).
     publisher: Option<Publisher>,
     /// Told each commit that moves the head, before it is written.
@@ -603,21 +606,39 @@ pub fn host_removed_text(removed: HostRemoved) -> String {
 /// any pending recovery's does. Until the recovery takes effect here its
 /// `add_host` isn't in its committed list: it serves no r9 client, proves
 /// no route and starts no custody rotation.
+///
+/// The wait counts time this host runs: within one boot from the pin,
+/// across a reboot only what was persisted (§R9.5 "Timing"; the runtime
+/// stays up while it waits, `HostBridge::recovery_holds_runtime`).
+///
+/// An older build reads such a `membership.json` without its `held` (an
+/// unknown field) and drops it at its next write: the host is then one its
+/// list doesn't hold (fails closed) and is paired again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryWait {
-    /// The recovery is pending here: paired, waiting; usable at about
-    /// `effective_at` (wall ms, the host clock's estimate, R9.5), or once
-    /// another manager's approval reaches it.
-    Waiting { effective_at: u64 },
+    /// The recovery `entry_hash` is pending here: paired, waiting; usable at
+    /// about `effective_at` (wall ms, the host clock's estimate, R9.5), or
+    /// once another manager's approval reaches it.
+    Waiting {
+        entry_hash: Hash32,
+        effective_at: u64,
+    },
     /// The recovery took effect here; the held entries apply at the next
     /// pass.
     TakingEffect,
     /// The recovery was vetoed here: the held entries never apply; the host
     /// is paired again once the account is secure.
     Vetoed,
+    /// The recovery was cancelled by the replacement of the Recovery Kit
+    /// that signed it (§R9.5, `kit_replaced`): the held entries never apply.
+    KitReplaced,
     /// The list holds another entry where a held one goes (it moved on
     /// without them): they never apply.
     Diverged,
+    /// The recovery took effect, but the held entries didn't apply (one is
+    /// invalid there, or waits again): this run tries no more
+    /// ([`MembershipHost::apply_held`]); the host is paired again.
+    NotApplied,
 }
 
 /// `atem status`'s and runtime.log's words for a host waiting for the
@@ -625,8 +646,12 @@ pub enum RecoveryWait {
 pub const RECOVERY_WAIT_ROUTE: &str = "waiting for the account's recovery";
 /// The route's reason on a host whose held entries never apply.
 pub const RECOVERY_VETOED_ROUTE: &str = "the account's recovery was vetoed";
+/// The route's reason on a host whose recovery a kit replacement cancelled.
+pub const RECOVERY_KIT_REPLACED_ROUTE: &str = "the account's recovery was cancelled";
 /// The route's reason on a host whose list moved on without its entries.
 pub const RECOVERY_DIVERGED_ROUTE: &str = "the device list moved on without this host";
+/// The route's reason on a host whose held entries didn't apply.
+pub const RECOVERY_NOT_APPLIED_ROUTE: &str = "this host's held entries didn't apply";
 /// The r9 refusal's detail (`busy`) on a waiting host.
 pub const DETAIL_RECOVERY_WAIT: &str = "this host waits for the account's recovery";
 /// The r9 refusal's detail (`busy`) on a host whose held entries never
@@ -647,7 +672,7 @@ impl RecoveryWait {
     pub fn state(self) -> &'static str {
         match self {
             RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect => "waiting",
-            RecoveryWait::Vetoed | RecoveryWait::Diverged => "unusable",
+            _ => "unusable",
         }
     }
 
@@ -656,7 +681,9 @@ impl RecoveryWait {
         match self {
             RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect => RECOVERY_WAIT_ROUTE,
             RecoveryWait::Vetoed => RECOVERY_VETOED_ROUTE,
+            RecoveryWait::KitReplaced => RECOVERY_KIT_REPLACED_ROUTE,
             RecoveryWait::Diverged => RECOVERY_DIVERGED_ROUTE,
+            RecoveryWait::NotApplied => RECOVERY_NOT_APPLIED_ROUTE,
         }
     }
 
@@ -664,50 +691,74 @@ impl RecoveryWait {
     pub fn detail(self) -> &'static str {
         match self {
             RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect => DETAIL_RECOVERY_WAIT,
-            RecoveryWait::Vetoed | RecoveryWait::Diverged => DETAIL_RECOVERY_UNUSABLE,
+            _ => DETAIL_RECOVERY_UNUSABLE,
+        }
+    }
+
+    /// What the host's state means for a person, after the subject ("this
+    /// host can't be used; …" or the wait's words).
+    fn unusable(self) -> &'static str {
+        match self {
+            RecoveryWait::Vetoed => {
+                "the account's recovery was vetoed: this host can't be used; pair it again once the account is secure"
+            }
+            RecoveryWait::KitReplaced => {
+                "the account's recovery was cancelled (its Recovery Kit was replaced): this host can't be used; pair it again"
+            }
+            RecoveryWait::Diverged => {
+                "the device list moved on without this host's add_host: this host can't be used; pair it again"
+            }
+            RecoveryWait::NotApplied => {
+                "the entries held behind the account's recovery didn't apply: this host can't be used; pair it again"
+            }
+            RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect => "",
         }
     }
 
     /// `atem status`'s `Device list:` text.
     pub fn list_text(self, now_wall: u64) -> String {
         match self {
-            RecoveryWait::Waiting { effective_at } => format!(
-                "paired, waiting for the recovery (usable in about {} h)",
+            RecoveryWait::Waiting { effective_at, .. } => format!(
+                "paired, waiting for the recovery (usable after about {} h more of this host running)",
                 hours_until(effective_at, now_wall)
             ),
             RecoveryWait::TakingEffect => {
-                "paired; the account's recovery took effect and this host's entries apply now".into()
+                "paired; the account's recovery took effect and this host's entries apply now"
+                    .into()
             }
-            RecoveryWait::Vetoed => "the account's recovery was vetoed: this host can't be used; pair it again once the account is secure: atem unpair, then atem pair".into(),
-            RecoveryWait::Diverged => "the device list moved on without this host's add_host: this host can't be used; pair it again: atem unpair, then atem pair".into(),
+            other => format!("{}: atem unpair, then atem pair", other.unusable()),
         }
     }
 
     /// `atem status`'s `Authorization:` text.
     pub fn authorization_text(self, now_wall: u64) -> String {
         match self {
-            RecoveryWait::Waiting { effective_at } => format!(
-                "not authorized (paired, waiting for the account's recovery: usable in about {} h, or once another manager approves it)",
+            RecoveryWait::Waiting { effective_at, .. } => format!(
+                "not authorized (paired, waiting for the account's recovery: usable after about {} h more of this host running, or once another manager approves it)",
                 hours_until(effective_at, now_wall)
             ),
             RecoveryWait::TakingEffect => {
                 "not authorized yet (the account's recovery took effect; this host's entries apply now)".into()
             }
             RecoveryWait::Vetoed => "not authorized (the account's recovery was vetoed; pair this host again once the account is secure)".into(),
+            RecoveryWait::KitReplaced => "not authorized (the account's recovery was cancelled; pair this host again)".into(),
             RecoveryWait::Diverged => "not authorized (the device list moved on without this host; pair it again)".into(),
+            RecoveryWait::NotApplied => "not authorized (this host's held entries didn't apply; pair it again)".into(),
         }
     }
 
     /// `atem status`'s `Custody:` text.
     pub fn custody_text(self, now_wall: u64) -> String {
         match self {
-            RecoveryWait::Waiting { effective_at } => format!(
-                "waits for the account's recovery (usable in about {} h); the first rotation begins once it takes effect",
+            RecoveryWait::Waiting { effective_at, .. } => format!(
+                "waits for the account's recovery (usable after about {} h more of this host running); the first rotation begins once it takes effect",
                 hours_until(effective_at, now_wall)
             ),
             RecoveryWait::TakingEffect => "the account's recovery took effect; the first rotation begins once this host's entries apply".into(),
-            RecoveryWait::Vetoed => "the account's recovery was vetoed: custody never began; pair again once the account is secure (atem unpair, then atem pair)".into(),
-            RecoveryWait::Diverged => "the device list moved on without this host: custody never began; pair again (atem unpair, then atem pair)".into(),
+            other => format!(
+                "custody never began: {} (atem unpair, then atem pair)",
+                other.unusable()
+            ),
         }
     }
 }
@@ -724,14 +775,20 @@ pub fn recovery_wait_of(
         return None;
     }
     let record = m.record(&held.on);
-    if record.is_some_and(|r| r.state() == RecoveryState::Cancelled) {
-        return Some(RecoveryWait::Vetoed);
+    if let Some(decision) = record.and_then(|r| r.decision.as_ref())
+        && decision.state == RecoveryState::Cancelled
+    {
+        return Some(match decision.reason {
+            atem_client::membership::RecoveryReason::KitReplaced => RecoveryWait::KitReplaced,
+            _ => RecoveryWait::Vetoed,
+        });
     }
     if held.diverged_in(m) {
         return Some(RecoveryWait::Diverged);
     }
     Some(match record {
         Some(r) if r.state() == RecoveryState::Pending => RecoveryWait::Waiting {
+            entry_hash: held.on,
             effective_at: r.clock.effective_at(now),
         },
         Some(_) => RecoveryWait::TakingEffect,
@@ -1129,6 +1186,7 @@ impl MembershipHost {
             persist_deferred: false,
             deferred_unreadable: None,
             held_tail,
+            held_failed: false,
             publisher: None,
             commit_watch: watch,
             #[cfg(test)]
@@ -1276,7 +1334,10 @@ impl MembershipHost {
     /// Where a pairing's held tail stands (#234 item 2): `None` on a host
     /// that holds nothing (or whose held entries all applied).
     pub fn recovery_wait(&self, now: &HostNow) -> Option<RecoveryWait> {
-        recovery_wait_of(&self.m, self.held_tail.as_ref(), now)
+        match recovery_wait_of(&self.m, self.held_tail.as_ref(), now)? {
+            RecoveryWait::TakingEffect if self.held_failed => Some(RecoveryWait::NotApplied),
+            wait => Some(wait),
+        }
     }
 
     /// A pairing's held tail, while one is kept.
@@ -1297,7 +1358,7 @@ impl MembershipHost {
             RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect => {
                 self.held_tail.as_ref()?.add_host(&self.pin.host_id)
             }
-            RecoveryWait::Vetoed | RecoveryWait::Diverged => None,
+            _ => None,
         }
     }
 
@@ -1339,7 +1400,9 @@ impl MembershipHost {
     /// manager's approval), the held entries are applied as a carriage
     /// (§R9.3: recorded, evaluated, committed), at most a carriage's bounds
     /// a pass; the commit that holds the last one drops the held tail.
-    /// `None` when there is nothing to apply.
+    /// `None` when there is nothing to apply. A carriage of them that stops
+    /// at one of them invalid there ends the attempts of this run (`RecoveryWait::NotApplied`, one runtime.log
+    /// line; the next start tries once more): such a host is paired again.
     pub fn apply_held(&mut self, now: &HostNow, fences: &mut dyn Fences) -> Option<CarriageResult> {
         if self.recovery_wait(now) != Some(RecoveryWait::TakingEffect) {
             return None;
@@ -1370,7 +1433,24 @@ impl MembershipHost {
             carried.len(),
             if carried.len() == 1 { "y" } else { "ies" }
         ));
-        Some(self.apply_carriage(&carried, now, fences))
+        let result = self.apply_carriage(&carried, now, fences);
+        // Invalid where it stands: final (a deferral waits on, a conflict
+        // is the list moving on: `RecoveryWait::Diverged`).
+        let stopped = result
+            .evaluation
+            .as_ref()
+            .and_then(|eval| eval.stop.as_ref())
+            .filter(|stop| matches!(stop, Stop::Invalid { .. }));
+        if let Some(stop) = stopped
+            && self.recovery_wait(now) == Some(RecoveryWait::TakingEffect)
+        {
+            log(&format!(
+                "the entries held behind the account's recovery didn't apply ({stop:?}); this host can't be used: pair it again (atem unpair, then atem pair)"
+            ));
+            self.held_failed = true;
+            self.publish();
+        }
+        Some(result)
     }
 
     /// Where the host's last carriage stopped at a deferred entry, while

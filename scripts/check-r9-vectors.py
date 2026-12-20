@@ -11,6 +11,10 @@ hashes, key derivations, every Ed25519 and P-256 signature (P-256 as
 parts of the push hints and of the envelopes and results between hosts
 (RFC 9180 base mode, written here: opened, and sealed again from the
 ephemeral to the same bytes). It derives no verifier's verdict, but for
+`r9-vectors-held-tail` (a pairing's list held behind a pending
+`recovery_add`, #234 item 2), whose every chain's stop, held tail's
+verdict, decision and preview head, refusal and carriage outcome it derives
+with a model of R9.5's standing written here (`HeldModel`), and
 `r9-vectors-host-envelope`, whose every check's verdict and reason it
 derives from the bytes, and `r9-vectors-host-route`'s relay replies and
 `service_suspended` notices, read with
@@ -9917,12 +9921,302 @@ def check_identity(file, data, report):
             case.check(any(c.get("at") == f"U+{ord(bidi):04X}" for c in cases), f"U+{ord(bidi):04X} refused")
 
 
+# ------------------------------------------------ r9-vectors-held-tail
+
+
+class HeldModel:
+    """R9.5's standing on one verifier, enough for r9-vectors-held-tail
+    (#234 item 2): members (key, roles, kind, standing), the current
+    recovery key and a `kit: "lost"` replacement's pending key, recovery
+    records, hosts. `check` judges the next entry as the shared core's
+    `check_next` does for the actions these vectors use (valid, deferred on
+    a pending record, or invalid with the reason), `apply` appends it."""
+
+    def __init__(self, account_id, genesis_hash, genesis):
+        member = genesis["body"]["member"]
+        self.account_id, self.genesis_hash = account_id, genesis_hash
+        self.members = {member["device_id"]: self._member(member, "active")}
+        self.recovery = genesis["body"]["recovery_key"]
+        self.pending_keys = {}  # record hash -> the key it would make current
+        self.records = {}  # pending-type entry hash -> {state, reason, signer, subject}
+        self.hosts = {}  # host_id -> (host_trust_gen, host_key)
+        self.head = (1, entry_hash_of(genesis))
+
+    @staticmethod
+    def _member(member, status):
+        return {"key": member["auth_key"], "roles": set(member["roles"]), "native": member["kind"] == "native", "status": status}
+
+    def copy(self):
+        other = HeldModel.__new__(HeldModel)
+        other.account_id, other.genesis_hash = self.account_id, self.genesis_hash
+        other.members = {k: dict(v, roles=set(v["roles"])) for k, v in self.members.items()}
+        other.recovery = self.recovery
+        other.pending_keys = dict(self.pending_keys)
+        other.records = {k: dict(v) for k, v in self.records.items()}
+        other.hosts = dict(self.hosts)
+        other.head = self.head
+        return other
+
+    def manager(self, device):
+        m = self.members.get(device)
+        return m is not None and m["native"] and "manage" in m["roles"] and m["status"] == "active"
+
+    def check(self, entry):
+        body, wire = entry["body"], entry
+        if body["seq"] != self.head[0] + 1 or body["prev_hash"] != self.head[1]:
+            return ("invalid", "wrong_seq_or_prev_hash")
+        signing_input = enc(["atem-membership-entry-v1", jcs(body)])
+        sig = b64u_decode(wire["sig"])
+        deferred = None
+        if body["signer"] == "recovery":
+            if not verify(self.recovery["alg"], b64u_decode(self.recovery["pub"]), sig, signing_input):
+                on = next(
+                    (h for h, key in self.pending_keys.items() if verify(key["alg"], b64u_decode(key["pub"]), sig, signing_input)),
+                    None,
+                )
+                if on is None:
+                    return ("invalid", "bad_signature")
+                deferred = on
+        else:
+            signer = self.members.get(body["signer"])
+            if signer is None or not signer["native"] or "manage" not in signer["roles"]:
+                return ("invalid", "signer_not_manager")
+            if signer["status"] == "pending":
+                deferred = signer["record"]
+            elif signer["status"] != "active":
+                return ("invalid", "signer_not_manager")
+            if not verify(signer["key"]["alg"], b64u_decode(signer["key"]["pub"]), sig, signing_input):
+                return ("invalid", "bad_signature")
+        action = body["action"]
+        if action in ("add", "recovery_add"):
+            if body["member"]["device_id"] in self.members:
+                return ("invalid", "device_id_reused")
+        elif action in ("remove", "set_roles"):
+            target = self.members.get(body["device_id"])
+            if target is None or target["status"] in ("removed", "cancelled"):
+                return ("invalid", "not_a_member")
+            if target["status"] == "pending" and deferred is None:
+                deferred = target["record"]
+        elif action in ("recovery_approve", "recovery_veto"):
+            record = self.records.get(body["target"])
+            if record is None:
+                return ("invalid", "not_a_recovery_entry")
+            if action == "recovery_approve" and record["signer"] == body["signer"]:
+                return ("invalid", "self_approval")
+        elif action == "host_enc_key":
+            host = self.hosts.get(body["host_id"])
+            if host is None or host[0] != body["host_trust_gen"]:
+                return ("invalid", "not_a_host")
+            enc_input = enc(
+                ["atem-host-enc-key-v1", self.account_id, unhex(self.genesis_hash), body["host_id"],
+                 u64(body["host_trust_gen"]), b64u_decode(body["enc_key"]["pub"])]
+            )
+            if not verify("ed25519", b64u_decode(host[1]["pub"]), b64u_decode(body["enc_sig"]), enc_input):
+                return ("invalid", "bad_enc_sig")
+        elif action not in ("add_host", "set_recovery_key"):
+            return ("invalid", f"not modelled: {action}")
+        return ("deferred", deferred) if deferred else ("valid",)
+
+    def decide(self, on, state, reason):
+        record = self.records[on]
+        record["state"], record["reason"] = state, reason
+        if record["subject"] is not None:
+            self.members[record["subject"]]["status"] = state  # "active" or "cancelled"
+        elif state == "active":  # a kit replacement taking effect
+            self.recovery = self.pending_keys[on]
+        self.pending_keys.pop(on, None)
+
+    def apply(self, entry):
+        body = entry["body"]
+        h = entry_hash_of(entry)
+        action = body["action"]
+        if action == "add":
+            self.members[body["member"]["device_id"]] = self._member(body["member"], "active")
+        elif action == "recovery_add":
+            member = self._member(body["member"], "pending")
+            member["record"] = h
+            self.members[body["member"]["device_id"]] = member
+            self.records[h] = {"state": "pending", "reason": None, "signer": body["signer"], "subject": body["member"]["device_id"]}
+        elif action == "remove":
+            self.members[body["device_id"]]["status"] = "removed"
+        elif action == "set_roles":
+            self.members[body["device_id"]]["roles"] = set(body["roles"])
+        elif action == "add_host":
+            self.hosts[body["host"]["host_id"]] = (body["host"]["host_trust_gen"], body["host"]["host_key"])
+        elif action == "set_recovery_key" and body["kit"] == "lost":
+            self.pending_keys[h] = body["recovery_key"]
+            self.records[h] = {"state": "pending", "reason": None, "signer": body["signer"], "subject": None}
+        elif action in ("recovery_approve", "recovery_veto"):
+            record = self.records[body["target"]]
+            if record["state"] == "pending":
+                state, reason = ("active", "approved") if action == "recovery_approve" else ("cancelled", "vetoed")
+                self.decide(body["target"], state, reason)
+        self.head = (body["seq"], h)
+
+
+def entry_hash_of(wire):
+    return sha256(enc(["atem-membership-hash-v1", jcs(wire["body"])])).hex()
+
+
+def held_decision(base, on, entry):
+    """What `entry` decides of the pending recovery `on` on the base list: a
+    decision of it by a native manager in effect there (the subject, pending,
+    and a manager the held entries add are not)."""
+    body = entry["body"]
+    if body["action"] not in ("recovery_approve", "recovery_veto") or body["target"] != on:
+        return None
+    if not base.manager(body["signer"]):
+        return None
+    return "active" if body["action"] == "recovery_approve" else "cancelled"
+
+
+def check_held_model(base, on, tail):
+    """Membership::check_held, derived: ("held", decision, preview) or
+    ("refused", code, index, detail)."""
+    record = base.records.get(on)
+    if record is None or record["state"] != "pending":
+        return ("refused", "not_pending", None, None)
+    if record["subject"] is None:
+        return ("refused", "not_a_recovery", None, None)
+    if not tail:
+        return ("refused", "not_deferred", None, None)
+    first = base.check(tail[0])
+    if first[0] == "valid":
+        return ("refused", "not_deferred", None, None)
+    if first[0] == "invalid":
+        return ("refused", "invalid", 0, first[1])
+    if first[1] != on:
+        return ("refused", "deferred_again", 0, first[1])
+    preview = base.copy()
+    preview.decide(on, "active", "approved")
+    decision = None
+    for index, entry in enumerate(tail):
+        verdict = preview.check(entry)
+        if verdict[0] == "deferred":
+            return ("refused", "deferred_again", index, verdict[1])
+        if verdict[0] == "invalid":
+            return ("refused", "invalid", index, verdict[1])
+        if decision is None:
+            state = held_decision(base, on, entry)
+            decision = (index, state) if state else None
+        preview.apply(entry)
+    return ("held", decision, preview)
+
+
+def check_held_tail(file, data, report, context):
+    log = context["membership_log"]
+    account_id, genesis_hash = log["account_id"], log["genesis_hash"]
+    by_label = {v["label"]: v["entry"] for v in log["log"] + log["others"]}
+    own = {}
+    for vector in data["entries"]:
+        with report.case(file, vector["label"]) as case:
+            case.check(vector["label"] not in by_label and vector["label"] not in own, "a label of its own")
+            wire = vector["entry"]
+            body = wire["body"]
+            case.equal((body["account_id"], body["genesis_hash"]), (account_id, genesis_hash), "log L's account and genesis")
+            # A forged twin (another signature on the same body) has the
+            # same entry_hash: any of them is the predecessor.
+            prev = [label for label, w in list(by_label.items()) + list(own.items()) if entry_hash_of(w) == body["prev_hash"]]
+            case.check(bool(prev), f"prev_hash names an entry ({prev[0] if prev else None})")
+            if prev:
+                prior = by_label.get(prev[0]) or own[prev[0]]
+                case.equal(body["seq"], prior["body"]["seq"] + 1, f"seq after {prev[0]}")
+            case.check(len(jcs(body).encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
+            own[vector["label"]] = wire
+    entries = dict(by_label, **own)
+
+    def replay(labels):
+        model = HeldModel(account_id, genesis_hash, entries[labels[0]])
+        for index, label in enumerate(labels[1:], start=1):
+            verdict = model.check(entries[label])
+            if verdict[0] != "valid":
+                return model, index, verdict
+            model.apply(entries[label])
+        return model, None, None
+
+    for vector in data["chains"]:
+        with report.case(file, vector["case"]) as case:
+            labels = vector["chain"]
+            base, index, verdict = replay(labels)
+            case.check(verdict is not None and verdict[0] == "deferred", f"the chain stops at a deferred entry ({verdict})")
+            if verdict is None or verdict[0] != "deferred":
+                continue
+            case.equal(index, vector["stop"]["index"], "stop index")
+            case.equal(verdict[1], entry_hash_of(entries[vector["stop"]["on"]]), "deferred on")
+            got = check_held_model(base, verdict[1], [entries[l] for l in labels[index:]])
+            want = vector["held"]
+            if want["result"] == "held":
+                case.equal(got[0], "held", "held")
+                if got[0] == "held":
+                    decision = want["decision"]
+                    case.equal(got[1], (decision["index"], decision["state"]) if decision else None, "decision")
+                    case.equal(got[2].head[1], entry_hash_of(entries[want["preview_head"]]), "preview head")
+            else:
+                case.equal(got[:2], ("refused", want["refusal"]), "refused")
+                if "index" in want:
+                    case.equal(got[2], want["index"], "refused at")
+                if "reason" in want:
+                    case.equal(got[3], want["reason"], "reason")
+                if "on" in want:
+                    case.equal(got[3], entry_hash_of(entries[want["on"]]), "deferred again on")
+
+    for vector in data["refusals"]:
+        with report.case(file, vector["case"]) as case:
+            base, index, verdict = replay(vector["base"])
+            case.check(verdict is None, "a clean base")
+            got = check_held_model(base, entry_hash_of(entries[vector["on"]]), [entries[l] for l in vector["tail"]])
+            case.equal(got[:2], ("refused", vector["refusal"]), "refused")
+
+    base_labels = ["E1", "E2", "E3", "E4", "E5", "E6", "R7"]
+    on = entry_hash_of(entries["R7"])
+    for vector in data["carriages"]:
+        with report.case(file, vector["case"]) as case:
+            base, _, verdict = replay(base_labels)
+            case.check(verdict is None, "a clean base")
+            carried = [entries[l] for l in vector["carry"]]
+            stop = None
+            for index, entry in enumerate(carried):
+                verdict = base.check(entry)
+                if verdict[0] != "valid":
+                    stop = (index, verdict)
+                    break
+                base.apply(entry)
+            model = base
+            if stop is not None and stop[1] == ("deferred", on):
+                at = next((i for i, e in enumerate(carried[stop[0]:]) if held_decision(base, on, e)), None)
+                if at is not None:
+                    held = check_held_model(base, on, carried[stop[0] : stop[0] + at + 1])
+                    if held[0] == "held" and held[1] is not None:
+                        model = base.copy()
+                        model.decide(on, held[1][1], "approved" if held[1][1] == "active" else "vetoed")
+                        start, stop = stop[0], None
+                        for index, entry in enumerate(carried[start:], start=start):
+                            verdict = model.check(entry)
+                            if verdict[0] != "valid":
+                                stop = (index, verdict)
+                                break
+                            model.apply(entry)
+            case.equal(model.head[1], entry_hash_of(entries[vector["head"]]), "head")
+            record = model.records[on]
+            case.equal(record["state"], vector["recovery"]["state"], "the recovery's state")
+            if "reason" in vector["recovery"]:
+                case.equal(record["reason"], vector["recovery"]["reason"], "decided")
+            want = vector["stop"]
+            if want is None:
+                case.equal(stop, None, "no stop")
+            elif want["kind"] == "deferred":
+                case.equal(stop, (want["index"], ("deferred", entry_hash_of(entries[want["on"]]))), "stop")
+            else:
+                case.equal(stop, (want["index"], ("invalid", want["reason"])), "stop")
+
+
 # ---------------------------------------------------------------------- main
 
 # In order: a checker may use what an earlier one recorded in `context`.
 CHECKERS = [
     ("r9-vectors-keys", check_keys),
     ("r9-vectors-membership-log", check_membership_log),
+    ("r9-vectors-held-tail", check_held_tail),
     ("r9-vectors-host-route", check_host_route),
     ("r9-vectors-host-work-control", check_host_work_control),
     ("r9-vectors-push-hint", check_push_hint),

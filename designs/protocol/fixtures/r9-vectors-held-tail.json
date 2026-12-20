@@ -68,6 +68,94 @@
         "kind": "deferred",
         "on": "R7"
       }
+    },
+    {
+      "carry": [
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "X11_forged_approve"
+      ],
+      "case": "the held entries and a forged approval",
+      "head": "R7",
+      "recovery": {
+        "state": "pending"
+      },
+      "stop": {
+        "index": 0,
+        "kind": "deferred",
+        "on": "R7"
+      }
+    },
+    {
+      "carry": [
+        "N8",
+        "S9_add_sock",
+        "A10_sock_approve"
+      ],
+      "case": "a manager the held entries add, approving",
+      "head": "R7",
+      "recovery": {
+        "state": "pending"
+      },
+      "stop": {
+        "index": 0,
+        "kind": "deferred",
+        "on": "R7"
+      }
+    },
+    {
+      "carry": [
+        "N8",
+        "D9_remove_phone",
+        "V10_removed_phone_veto"
+      ],
+      "case": "a manager the held entries remove, vetoing",
+      "head": "R7",
+      "recovery": {
+        "state": "pending"
+      },
+      "stop": {
+        "index": 0,
+        "kind": "deferred",
+        "on": "R7"
+      }
+    },
+    {
+      "carry": [
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "V11_veto",
+        "A12_approve_after_veto"
+      ],
+      "case": "a veto then an approval: the veto wins",
+      "head": "R7",
+      "recovery": {
+        "reason": "vetoed",
+        "state": "cancelled"
+      },
+      "stop": {
+        "index": 0,
+        "kind": "invalid",
+        "reason": "signer_not_manager"
+      }
+    },
+    {
+      "carry": [
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "A11_approve",
+        "V12_veto_after_approve"
+      ],
+      "case": "an approval then a veto: the approval wins, the veto a late decision",
+      "head": "V12_veto_after_approve",
+      "recovery": {
+        "reason": "approved",
+        "state": "active"
+      },
+      "stop": null
     }
   ],
   "chains": [
@@ -87,7 +175,7 @@
       ],
       "held": {
         "decision": null,
-        "in_effect_head": "H10_host_enc_key_b",
+        "preview_head": "H10_host_enc_key_b",
         "result": "held"
       },
       "stop": {
@@ -115,7 +203,7 @@
           "index": 3,
           "state": "active"
         },
-        "in_effect_head": "A11_approve",
+        "preview_head": "A11_approve",
         "result": "held"
       },
       "stop": {
@@ -143,7 +231,7 @@
           "index": 3,
           "state": "cancelled"
         },
-        "in_effect_head": "V11_veto",
+        "preview_head": "V11_veto",
         "result": "held"
       },
       "stop": {
@@ -168,7 +256,113 @@
       ],
       "held": {
         "decision": null,
-        "in_effect_head": "A11_newmac",
+        "preview_head": "A11_newmac",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a manager the held entries add approves: it decides nothing",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "S9_add_sock",
+        "A10_sock_approve"
+      ],
+      "held": {
+        "decision": null,
+        "preview_head": "A10_sock_approve",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a manager the held entries add vetoes: it decides nothing",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "S9_add_sock",
+        "V10_sock_veto"
+      ],
+      "held": {
+        "decision": null,
+        "preview_head": "V10_sock_veto",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a veto then an approval behind the held entries: the veto, first, decides",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "V11_veto",
+        "A12_approve_after_veto"
+      ],
+      "held": {
+        "decision": {
+          "index": 3,
+          "state": "cancelled"
+        },
+        "preview_head": "A12_approve_after_veto",
+        "result": "held"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "an approval then a veto behind the held entries: the approval, first, decides",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "A11_approve",
+        "V12_veto_after_approve"
+      ],
+      "held": {
+        "decision": {
+          "index": 3,
+          "state": "active"
+        },
+        "preview_head": "V12_veto_after_approve",
         "result": "held"
       },
       "stop": {
@@ -192,6 +386,82 @@
       "held": {
         "index": 1,
         "reason": "bad_signature",
+        "refusal": "invalid",
+        "result": "refused"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a forged approval behind the held entries: refused",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "H9_add_host_b",
+        "H10_host_enc_key_b",
+        "X11_forged_approve"
+      ],
+      "held": {
+        "index": 3,
+        "reason": "bad_signature",
+        "refusal": "invalid",
+        "result": "refused"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a manager the held entries remove, then vetoing: refused",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "D9_remove_phone",
+        "V10_removed_phone_veto"
+      ],
+      "held": {
+        "index": 2,
+        "reason": "signer_not_manager",
+        "refusal": "invalid",
+        "result": "refused"
+      },
+      "stop": {
+        "index": 7,
+        "on": "R7"
+      }
+    },
+    {
+      "case": "a manager the held entries demote, then approving: refused",
+      "chain": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "N8",
+        "D9_demote_phone",
+        "A10_demoted_phone_approve"
+      ],
+      "held": {
+        "index": 2,
+        "reason": "signer_not_manager",
         "refusal": "invalid",
         "result": "refused"
       },
@@ -477,10 +747,289 @@
       },
       "label": "T10_tablet",
       "note": "add_host host-b on R9_tablet signed by dev-tablet: deferred on R9_tablet even once R7 is in effect"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_approve",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "seq": 11,
+          "signed_at": 1793264100000,
+          "signer": "dev-phone",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "-xl9q-UJEpt9dmdTLXmcjUlQZB2FJWkPNhKAbmHyGDcCVxykq7eoaKvOdeXJjxc20ZZenK2hw88_lTAkEr4wzw"
+      },
+      "label": "X11_forged_approve",
+      "note": "A11_approve with the last byte of its signature flipped: a forged decision, invalid even once R7 is in effect, so it decides nothing"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "add",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "member": {
+            "auth_key": {
+              "alg": "p256",
+              "pub": "BGHvfcwAzX21tE5G_IMNMXHuvpmaEMVRPxp4gbnGWGEbinjKVDN0xR2ZanXa8pIJXYle82o8SdTS_I4DB0S3GJU"
+            },
+            "device_id": "dev-sock",
+            "enc_key": {
+              "alg": "x25519",
+              "pub": "RuTeaapyEz0YLHS52Rx0UjSKfrinZsJNdCS5QjHlEnA"
+            },
+            "kind": "native",
+            "roles": [
+              "control",
+              "manage",
+              "view"
+            ]
+          },
+          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "seq": 9,
+          "signed_at": 1793264100000,
+          "signer": "dev-newmac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "s2NwGKh3zcClSrUoJPszDjiFhMLCVVBuOa19gzfMxwY-EEkC0pCCqMCoW5UcFNg3KlRdlYZAVLj3r_VJVd76ZA"
+      },
+      "label": "S9_add_sock",
+      "note": "add of dev-sock (dev-evil's keys), a native manager, on N8 signed by dev-newmac: a manager the held entries add"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_approve",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "fe2c8df4d4a7bc555daa1a8eb1336096b17c4c5586a333a1a3cd7f5cfa1ca9ba",
+          "seq": 10,
+          "signed_at": 1793264100000,
+          "signer": "dev-sock",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "0bz8UlcwSZWOkX8JFNXVJq7HHOkwIm7dNuZFw15wEvJYpoq9s1WyjJ1K3mQ9709L0WotXOUAiGuuFtn0GKDD7A"
+      },
+      "label": "A10_sock_approve",
+      "note": "recovery_approve of R7 by dev-sock on S9_add_sock: valid once R7 is in effect, but dev-sock holds nothing at a host's committed head where R7 is pending, so it decides nothing"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_veto",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "fe2c8df4d4a7bc555daa1a8eb1336096b17c4c5586a333a1a3cd7f5cfa1ca9ba",
+          "seq": 10,
+          "signed_at": 1793264100000,
+          "signer": "dev-sock",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "HF3z2GAJgsLPuyyy0FSVAfssGkUdWAmc1S1vODX39AoE17ZgBT2ImPivawoa6z7iqBGrkNJi97HHeZymv6OAhw"
+      },
+      "label": "V10_sock_veto",
+      "note": "recovery_veto of R7 by dev-sock on S9_add_sock: decides nothing, as A10_sock_approve"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "remove",
+          "device_id": "dev-phone",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "seq": 9,
+          "signed_at": 1793264100000,
+          "signer": "dev-newmac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "l4uy286T6X6bDAFdhoO_IrxVPfo-L3sCX6_OzKzxPQkmRBV0p3BTljZWDqOFAM3kiULWX3xmqSwTiJQTEcxmJA"
+      },
+      "label": "D9_remove_phone",
+      "note": "remove of dev-phone on N8 signed by dev-newmac: a manager in effect at the base head removed by the held entries"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_veto",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "d342ef911031feaded2234720e0249528ec5b7fd489757f84c0e719ff5c00b72",
+          "seq": 10,
+          "signed_at": 1793264100000,
+          "signer": "dev-phone",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "6csdQMUDucPBEeTwkA-0AOxsbPr0lLfTPrQDnfZsqBwneJ2jf2TX3dYWc-Al6rdgBZ7tk_ZOApaTFFARxDBS8A"
+      },
+      "label": "V10_removed_phone_veto",
+      "note": "recovery_veto of R7 by dev-phone on D9_remove_phone: dev-phone is removed there, so it is invalid once R7 is in effect (signer_not_manager)"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "set_roles",
+          "device_id": "dev-phone",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "roles": [
+            "control",
+            "view"
+          ],
+          "seq": 9,
+          "signed_at": 1793264100000,
+          "signer": "dev-newmac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "7esSYM-aHNLUCixOl1Ca5JkBgOA2u8tj3UbaF22K_kV2k1plXTTfWp1L7CdZd72wvxiayHQPR9NXDBJJ8N3amw"
+      },
+      "label": "D9_demote_phone",
+      "note": "set_roles of dev-phone to [control, view] on N8 signed by dev-newmac: a manager in effect at the base head demoted by the held entries"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_approve",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "8fe9fe97ec77f17f6116e1f3eef8c87cffe37a64c5c5d23d3346b2f13227d258",
+          "seq": 10,
+          "signed_at": 1793264100000,
+          "signer": "dev-phone",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "09XfeiDKUKot09lu3MVBI7UFOEbw8mB5GUIiROY7G5kuk0_CdBzCh8fdD0awvuJhzPApNlcXdjt9TwGeQsQutA"
+      },
+      "label": "A10_demoted_phone_approve",
+      "note": "recovery_approve of R7 by dev-phone on D9_demote_phone: dev-phone holds no manage there, so it is invalid once R7 is in effect (signer_not_manager)"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_approve",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "7b4df7dafc42ac11ac3da99dbd04c0cd5f24fdf6c61af5770dd8fe65fe70015b",
+          "seq": 12,
+          "signed_at": 1793264100000,
+          "signer": "dev-mac",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "-W1eUZLWNtl2xNJMkFYAXholF3gHZJ7h_gB5Zc4HOUV4GbOM7ztc-bFnLMYmKcDoE29wfxZikZ1Fob5FrvEkWA"
+      },
+      "label": "A12_approve_after_veto",
+      "note": "recovery_approve of R7 by dev-mac on V11_veto: behind the held entries after a veto, the veto (first) wins"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "recovery_veto",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "936d3839252da9030e628da381f131cd9297a87888503de8f252938e7d9e4582",
+          "seq": 12,
+          "signed_at": 1793264100000,
+          "signer": "dev-mac",
+          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "K-qfeGHkEMnF7HvzFO05-ukT8WzzFLDQRLfUecZXkNAm9qQ9n0xhWObsc6SFEUlq-shblxAZH7Tjbi-Te3oylg"
+      },
+      "label": "V12_veto_after_approve",
+      "note": "recovery_veto of R7 by dev-mac on A11_approve: behind the held entries after an approval, the approval (first) wins; the veto is then a late decision with no effect"
     }
   ],
   "kind": "vectors",
   "name": "r9-vectors-held-tail",
-  "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac) and N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, its first decision of the recovery signed by a manager in effect at the head (index within the tail, state), and the list's head once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: a decision of R7 by a manager in effect there, carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); anything else stops at the deferred entry as any carriage does. Atem's reading of how such a decision applies, for Astation's information (nothing changes on the wire).",
+  "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire.",
+  "refusals": [
+    {
+      "base": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7",
+        "A8"
+      ],
+      "case": "a recovery already in effect holds nothing",
+      "on": "R7",
+      "refusal": "not_pending",
+      "tail": [
+        "N8"
+      ]
+    },
+    {
+      "base": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7"
+      ],
+      "case": "an entry that isn't a pending recovery holds nothing",
+      "on": "E6",
+      "refusal": "not_pending",
+      "tail": [
+        "N8"
+      ]
+    },
+    {
+      "base": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7"
+      ],
+      "case": "a first entry that isn't deferred isn't a held tail",
+      "on": "R7",
+      "refusal": "not_deferred",
+      "tail": [
+        "A8"
+      ]
+    },
+    {
+      "base": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6",
+        "R7"
+      ],
+      "case": "no entry isn't a held tail",
+      "on": "R7",
+      "refusal": "not_deferred",
+      "tail": []
+    }
+  ],
   "requires": "r9"
 }

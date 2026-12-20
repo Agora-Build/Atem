@@ -5385,9 +5385,9 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
     let status = bridge.device_list_status().expect("a pinned list");
     assert_eq!(status.state, "waiting");
     assert!(
-        status
-            .text
-            .starts_with("paired, waiting for the recovery (usable in about 24 h)"),
+        status.text.starts_with(
+            "paired, waiting for the recovery (usable after about 24 h more of this host running)"
+        ),
         "{}",
         status.text
     );
@@ -5396,7 +5396,7 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
             .authorization
             .as_deref()
             .is_some_and(|a| a.starts_with(
-                "not authorized (paired, waiting for the account's recovery: usable in about 24 h"
+                "not authorized (paired, waiting for the account's recovery: usable after about 24 h more of this host running"
             )),
         "{status:?}"
     );
@@ -5405,7 +5405,7 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
     assert_eq!(state, "waiting");
     assert_eq!(
         passive,
-        "paired, waiting for the recovery (usable in about 24 h)"
+        "paired, waiting for the recovery (usable after about 24 h more of this host running)"
     );
     assert!(passive_recovery_wait(&pairing).is_some());
 }

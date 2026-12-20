@@ -735,7 +735,8 @@ fn a_pin_read_mid_write_still_moves_the_host_to_its_identity() {
 /// #234 item 2 (option B; owner decision 2026-12-20): a host paired during
 /// the account's recovery, its own `add_host` held behind the kit manager's
 /// `recovery_add`, waits its own 24 h from the pin on its clock: `atem
-/// status` says paired, waiting (usable in about N h) and not authorized,
+/// status` says paired, waiting (usable after about N h more of this host
+/// running) and not authorized,
 /// from the runtime and from the files; the held entries are kept in
 /// `membership.json`. The time waited is persisted, a restart in another
 /// boot keeps the wait's start (and what it waited), and once 24 h of host
@@ -752,7 +753,7 @@ fn a_host_paired_during_a_recovery_waits_its_own_24_h_across_a_restart() {
     let record = |b: &Box_| b.state()["recovery"][0].clone();
     b.until("atem status: waiting", || {
         b.status_line("Device list").is_some_and(|l| {
-            l.starts_with("paired, waiting for the recovery (usable in about 24 h)")
+            l.starts_with("paired, waiting for the recovery (usable after about 24 h more of this host running)")
         })
     });
     // Read until a passive look answers in time (a busy runtime may miss
@@ -760,7 +761,7 @@ fn a_host_paired_during_a_recovery_waits_its_own_24_h_across_a_restart() {
     b.until("atem status: not authorized while waiting", || {
         b.status_line("Authorization").is_some_and(|a| {
             a.starts_with(
-                "not authorized (paired, waiting for the account's recovery: usable in about 24 h",
+                "not authorized (paired, waiting for the account's recovery: usable after about 24 h more of this host running",
             )
         })
     });
@@ -773,14 +774,14 @@ fn a_host_paired_during_a_recovery_waits_its_own_24_h_across_a_restart() {
     });
     b.until("atem status: 14 h left", || {
         b.status_line("Device list").is_some_and(|l| {
-            l.starts_with("paired, waiting for the recovery (usable in about 14 h)")
+            l.starts_with("paired, waiting for the recovery (usable after about 14 h more of this host running)")
         })
     });
     b.stop();
     // The files say the same with no runtime.
     let line = b.status_line("Device list").unwrap();
     assert!(
-        line.starts_with("paired, waiting for the recovery (usable in about 14 h) (from disk; no runtime running)"),
+        line.starts_with("paired, waiting for the recovery (usable after about 14 h more of this host running) (from disk; no runtime running)"),
         "{line}"
     );
     // A restart in another boot: the wait goes on from what it waited, its

@@ -18,7 +18,7 @@
 //! -p atem-client --test held_tail -- --ignored` writes it.
 use atem_client::canonical::StrictValue;
 use atem_client::encoding::{Hash32, b64u};
-use atem_client::membership::entry::{Action, HostRecord, Member, MemberKind, Role};
+use atem_client::membership::entry::{Action, HostRecord, Member, MemberKind, Role, RolesChange};
 use atem_client::membership::{
     Entry, HeldTail, HostNow, Membership, RecoveryState, Stop, draft_on, host_enc_key, sign_entry,
     sign_host_enc_key,
@@ -82,7 +82,7 @@ fn log_entries() -> BTreeMap<String, Value> {
 fn keys() -> SoftwareKeys {
     let file = load("r9-vectors-keys")["keys"].clone();
     let mut keys = SoftwareKeys::new();
-    for device in ["dev-newmac", "dev-phone", "dev-evil"] {
+    for device in ["dev-mac", "dev-newmac", "dev-phone", "dev-evil"] {
         let auth = &file[device]["auth"];
         assert_eq!(auth["alg"], "p256", "{device}");
         keys.insert_p256(
@@ -219,6 +219,83 @@ fn generate() -> Vec<(&'static str, &'static str, Value)> {
         "dev-evil/auth",
         Action::AddHost { host: host_b },
     );
+    // The negative cases of a decision behind the held entries (review I2).
+    let flipped = |entry: &Entry| -> Value {
+        let mut wire = entry.object().to_json();
+        let sig = wire["sig"].as_str().unwrap().to_owned();
+        let mut bytes = atem_client::encoding::b64u_decode(&sig).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        wire["sig"] = json!(b64u(&bytes));
+        wire
+    };
+    let x11_forged = flipped(&a11);
+    let sock = Member {
+        device_id: "dev-sock".into(),
+        auth_key: keys.public_key(&KeyId::new("dev-evil/auth")).unwrap(),
+        kind: MemberKind::Native {
+            enc_key: keys.public_key(&KeyId::new("dev-evil/enc")).unwrap(),
+            roles: [Role::Control, Role::Manage, Role::View].into(),
+        },
+    };
+    let s9_sock = on(
+        &n8,
+        "dev-newmac",
+        "dev-newmac/auth",
+        Action::Add { member: sock },
+    );
+    let a10_sock = on(
+        &s9_sock,
+        "dev-sock",
+        "dev-evil/auth",
+        Action::RecoveryApprove { target },
+    );
+    let v10_sock = on(
+        &s9_sock,
+        "dev-sock",
+        "dev-evil/auth",
+        Action::RecoveryVeto { target },
+    );
+    let d9_remove = on(
+        &n8,
+        "dev-newmac",
+        "dev-newmac/auth",
+        Action::Remove {
+            device_id: "dev-phone".into(),
+        },
+    );
+    let v10_removed = on(
+        &d9_remove,
+        "dev-phone",
+        "dev-phone/auth",
+        Action::RecoveryVeto { target },
+    );
+    let d9_demote = on(
+        &n8,
+        "dev-newmac",
+        "dev-newmac/auth",
+        Action::SetRoles {
+            device_id: "dev-phone".into(),
+            change: RolesChange::Native([Role::Control, Role::View].into()),
+        },
+    );
+    let a10_demoted = on(
+        &d9_demote,
+        "dev-phone",
+        "dev-phone/auth",
+        Action::RecoveryApprove { target },
+    );
+    let a12_after_veto = on(
+        &v11,
+        "dev-mac",
+        "dev-mac/auth",
+        Action::RecoveryApprove { target },
+    );
+    let v12_after_approve = on(
+        &a11,
+        "dev-mac",
+        "dev-mac/auth",
+        Action::RecoveryVeto { target },
+    );
     vec![
         (
             "H9_add_host_b",
@@ -265,6 +342,56 @@ fn generate() -> Vec<(&'static str, &'static str, Value)> {
             "add_host host-b on R9_tablet signed by dev-tablet: deferred on R9_tablet even once R7 is in effect",
             t10_tablet.object().to_json(),
         ),
+        (
+            "X11_forged_approve",
+            "A11_approve with the last byte of its signature flipped: a forged decision, invalid even once R7 is in effect, so it decides nothing",
+            x11_forged,
+        ),
+        (
+            "S9_add_sock",
+            "add of dev-sock (dev-evil's keys), a native manager, on N8 signed by dev-newmac: a manager the held entries add",
+            s9_sock.object().to_json(),
+        ),
+        (
+            "A10_sock_approve",
+            "recovery_approve of R7 by dev-sock on S9_add_sock: valid once R7 is in effect, but dev-sock holds nothing at a host's committed head where R7 is pending, so it decides nothing",
+            a10_sock.object().to_json(),
+        ),
+        (
+            "V10_sock_veto",
+            "recovery_veto of R7 by dev-sock on S9_add_sock: decides nothing, as A10_sock_approve",
+            v10_sock.object().to_json(),
+        ),
+        (
+            "D9_remove_phone",
+            "remove of dev-phone on N8 signed by dev-newmac: a manager in effect at the base head removed by the held entries",
+            d9_remove.object().to_json(),
+        ),
+        (
+            "V10_removed_phone_veto",
+            "recovery_veto of R7 by dev-phone on D9_remove_phone: dev-phone is removed there, so it is invalid once R7 is in effect (signer_not_manager)",
+            v10_removed.object().to_json(),
+        ),
+        (
+            "D9_demote_phone",
+            "set_roles of dev-phone to [control, view] on N8 signed by dev-newmac: a manager in effect at the base head demoted by the held entries",
+            d9_demote.object().to_json(),
+        ),
+        (
+            "A10_demoted_phone_approve",
+            "recovery_approve of R7 by dev-phone on D9_demote_phone: dev-phone holds no manage there, so it is invalid once R7 is in effect (signer_not_manager)",
+            a10_demoted.object().to_json(),
+        ),
+        (
+            "A12_approve_after_veto",
+            "recovery_approve of R7 by dev-mac on V11_veto: behind the held entries after a veto, the veto (first) wins",
+            a12_after_veto.object().to_json(),
+        ),
+        (
+            "V12_veto_after_approve",
+            "recovery_veto of R7 by dev-mac on A11_approve: behind the held entries after an approval, the approval (first) wins; the veto is then a late decision with no effect",
+            v12_after_approve.object().to_json(),
+        ),
     ]
 }
 
@@ -288,24 +415,45 @@ fn file() -> Value {
         "name": NAME,
         "kind": "vectors",
         "requires": "r9",
-        "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac) and N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, its first decision of the recovery signed by a manager in effect at the head (index within the tail, state), and the list's head once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: a decision of R7 by a manager in effect there, carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); anything else stops at the deferred entry as any carriage does. Atem's reading of how such a decision applies, for Astation's information (nothing changes on the wire).",
+        "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire.",
         "entries": entries,
         "chains": [
             {"case": "the subject's add_host and host_enc_key wait behind R7: held",
              "chain": with(&[]), "stop": {"index": 7, "on": "R7"},
-             "held": {"result": "held", "decision": null, "in_effect_head": "H10_host_enc_key_b"}},
+             "held": {"result": "held", "decision": null, "preview_head": "H10_host_enc_key_b"}},
             {"case": "a manager's approval behind the held entries decides R7",
              "chain": with(&["A11_approve"]), "stop": {"index": 7, "on": "R7"},
-             "held": {"result": "held", "decision": {"index": 3, "state": "active"}, "in_effect_head": "A11_approve"}},
+             "held": {"result": "held", "decision": {"index": 3, "state": "active"}, "preview_head": "A11_approve"}},
             {"case": "a manager's veto behind the held entries decides R7",
              "chain": with(&["V11_veto"]), "stop": {"index": 7, "on": "R7"},
-             "held": {"result": "held", "decision": {"index": 3, "state": "cancelled"}, "in_effect_head": "V11_veto"}},
+             "held": {"result": "held", "decision": {"index": 3, "state": "cancelled"}, "preview_head": "V11_veto"}},
             {"case": "the subject's own approval decides nothing on a host where R7 is pending",
              "chain": with(&["A11_newmac"]), "stop": {"index": 7, "on": "R7"},
-             "held": {"result": "held", "decision": null, "in_effect_head": "A11_newmac"}},
+             "held": {"result": "held", "decision": null, "preview_head": "A11_newmac"}},
+            {"case": "a manager the held entries add approves: it decides nothing",
+             "chain": chain(&["N8", "S9_add_sock", "A10_sock_approve"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": null, "preview_head": "A10_sock_approve"}},
+            {"case": "a manager the held entries add vetoes: it decides nothing",
+             "chain": chain(&["N8", "S9_add_sock", "V10_sock_veto"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": null, "preview_head": "V10_sock_veto"}},
+            {"case": "a veto then an approval behind the held entries: the veto, first, decides",
+             "chain": with(&["V11_veto", "A12_approve_after_veto"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": {"index": 3, "state": "cancelled"}, "preview_head": "A12_approve_after_veto"}},
+            {"case": "an approval then a veto behind the held entries: the approval, first, decides",
+             "chain": with(&["A11_approve", "V12_veto_after_approve"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "held", "decision": {"index": 3, "state": "active"}, "preview_head": "V12_veto_after_approve"}},
             {"case": "a held entry with a broken signature: refused",
              "chain": chain(&["N8", "X9_badsig"]), "stop": {"index": 7, "on": "R7"},
              "held": {"result": "refused", "refusal": "invalid", "index": 1, "reason": "bad_signature"}},
+            {"case": "a forged approval behind the held entries: refused",
+             "chain": with(&["X11_forged_approve"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "refused", "refusal": "invalid", "index": 3, "reason": "bad_signature"}},
+            {"case": "a manager the held entries remove, then vetoing: refused",
+             "chain": chain(&["N8", "D9_remove_phone", "V10_removed_phone_veto"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "refused", "refusal": "invalid", "index": 2, "reason": "signer_not_manager"}},
+            {"case": "a manager the held entries demote, then approving: refused",
+             "chain": chain(&["N8", "D9_demote_phone", "A10_demoted_phone_approve"]), "stop": {"index": 7, "on": "R7"},
+             "held": {"result": "refused", "refusal": "invalid", "index": 2, "reason": "signer_not_manager"}},
             {"case": "a deferral on a kit replacement isn't held",
              "chain": ["E1", "E2", "E3", "E4", "E5", "E6", "K7_lost", "R8_kit2_on_lost"],
              "stop": {"index": 7, "on": "K7_lost"},
@@ -313,6 +461,16 @@ fn file() -> Value {
             {"case": "a held entry deferred on a second recovery: refused",
              "chain": chain(&["N8", "R9_tablet", "T10_tablet"]), "stop": {"index": 7, "on": "R7"},
              "held": {"result": "refused", "refusal": "deferred_again", "index": 2, "on": "R9_tablet"}},
+        ],
+        "refusals": [
+            {"case": "a recovery already in effect holds nothing",
+             "base": chain(&["A8"]), "on": "R7", "tail": ["N8"], "refusal": "not_pending"},
+            {"case": "an entry that isn't a pending recovery holds nothing",
+             "base": chain(&[]), "on": "E6", "tail": ["N8"], "refusal": "not_pending"},
+            {"case": "a first entry that isn't deferred isn't a held tail",
+             "base": chain(&[]), "on": "R7", "tail": ["A8"], "refusal": "not_deferred"},
+            {"case": "no entry isn't a held tail",
+             "base": chain(&[]), "on": "R7", "tail": [], "refusal": "not_deferred"},
         ],
         "carriages": [
             {"case": "the held entries and a manager's approval behind them",
@@ -328,6 +486,22 @@ fn file() -> Value {
             {"case": "the held entries and the subject's own approval",
              "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "A11_newmac"],
              "head": "R7", "recovery": {"state": "pending"}, "stop": {"kind": "deferred", "index": 0, "on": "R7"}},
+            {"case": "the held entries and a forged approval",
+             "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "X11_forged_approve"],
+             "head": "R7", "recovery": {"state": "pending"}, "stop": {"kind": "deferred", "index": 0, "on": "R7"}},
+            {"case": "a manager the held entries add, approving",
+             "carry": ["N8", "S9_add_sock", "A10_sock_approve"],
+             "head": "R7", "recovery": {"state": "pending"}, "stop": {"kind": "deferred", "index": 0, "on": "R7"}},
+            {"case": "a manager the held entries remove, vetoing",
+             "carry": ["N8", "D9_remove_phone", "V10_removed_phone_veto"],
+             "head": "R7", "recovery": {"state": "pending"}, "stop": {"kind": "deferred", "index": 0, "on": "R7"}},
+            {"case": "a veto then an approval: the veto wins",
+             "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "V11_veto", "A12_approve_after_veto"],
+             "head": "R7", "recovery": {"state": "cancelled", "reason": "vetoed"},
+             "stop": {"kind": "invalid", "index": 0, "reason": "signer_not_manager"}},
+            {"case": "an approval then a veto: the approval wins, the veto a late decision",
+             "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "A11_approve", "V12_veto_after_approve"],
+             "head": "V12_veto_after_approve", "recovery": {"state": "active", "reason": "approved"}, "stop": null},
         ],
     })
 }
@@ -418,22 +592,30 @@ fn chains() {
                     )
                 });
                 assert_eq!(check.decision, want, "{name}");
-                let head = check.in_effect.head();
+                let preview = check.preview();
                 assert_eq!(
-                    head.hash,
-                    hash(held["in_effect_head"].as_str().unwrap()),
+                    preview.head().hash,
+                    hash(held["preview_head"].as_str().unwrap()),
                     "{name}"
                 );
                 // With the recovery in effect, its subject is a manager and
-                // the held add_host makes host-b a current host.
+                // a held add_host makes its host a current host.
                 assert!(
-                    check.in_effect.current_manager_key("dev-newmac").is_some(),
+                    preview.current_manager_key("dev-newmac").is_some(),
                     "{name}"
                 );
-                assert!(check.in_effect.host("host-b").is_some(), "{name}");
                 assert_eq!(
+                    preview.host("host-b").map(|h| h.host_trust_gen),
                     tail.add_host("host-b").map(|h| h.host_trust_gen),
-                    Some(1),
+                    "{name}"
+                );
+                // The preview is the approved list only with an approval.
+                let approved = matches!(want, Some((_, RecoveryState::Active)));
+                assert_eq!(check.approved().is_some(), approved, "{name}");
+                // The base list is never decided by a check.
+                assert_eq!(
+                    verified.membership.record(&on).unwrap().state(),
+                    RecoveryState::Pending,
                     "{name}"
                 );
             }
@@ -455,7 +637,7 @@ fn chains() {
         }
         ran += 1;
     }
-    assert_eq!(ran, 7);
+    assert_eq!(ran, 14);
 }
 
 #[test]
@@ -525,38 +707,34 @@ fn carriages() {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         ran += 1;
     }
-    assert_eq!(ran, 4);
+    assert_eq!(ran, 9);
 }
 
-/// A decision found behind the held entries is recorded as a host records
-/// any (`approved` or `vetoed`, at the head): `decide_held` acts only on a
-/// `recovery_add` pending here.
 #[test]
-fn decide_held_acts_only_on_a_pending_recovery_add() {
-    let by = log_entries();
-    let entries: Vec<Entry> = ["E1", "E2", "E3", "E4", "E5", "E6", "K7_lost"]
-        .iter()
-        .map(|l| parse(&by[*l]))
-        .collect();
-    let mut m = Membership::verify_chain(&account(), &genesis(), &entries, &now())
-        .unwrap()
-        .membership;
-    let k7 = parse(&by["K7_lost"]).hash();
-    assert!(m.decide_held(&k7, RecoveryState::Active, &now()).is_empty());
-    assert_eq!(m.record(&k7).unwrap().state(), RecoveryState::Pending);
-    let entries: Vec<Entry> = E.iter().map(|l| parse(&by[*l])).collect();
-    let mut m = Membership::verify_chain(&account(), &genesis(), &entries, &now())
-        .unwrap()
-        .membership;
-    let r7 = parse(&by["R7"]).hash();
-    assert!(
-        m.decide_held(&r7, RecoveryState::Pending, &now())
-            .is_empty()
-    );
-    assert!(
-        !m.decide_held(&r7, RecoveryState::Cancelled, &now())
-            .is_empty()
-    );
-    assert_eq!(m.record(&r7).unwrap().state(), RecoveryState::Cancelled);
-    assert!(m.decide_held(&r7, RecoveryState::Active, &now()).is_empty());
+fn refusals() {
+    let file = load(NAME);
+    let by = all_entries(&file);
+    let mut ran = 0;
+    for case in file["refusals"].as_array().unwrap() {
+        let name = case["case"].as_str().unwrap();
+        let labels = |key: &str| -> Vec<Entry> {
+            case[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| parse(&by[l.as_str().unwrap()]))
+                .collect()
+        };
+        let base = Membership::verify_chain(&account(), &genesis(), &labels("base"), &now())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(base.deferred.is_none(), "{name}");
+        let tail = HeldTail {
+            on: parse(&by[case["on"].as_str().unwrap()]).hash(),
+            entries: labels("tail"),
+        };
+        let refusal = base.membership.check_held(&tail, &now()).expect_err(name);
+        assert_eq!(refusal.code(), case["refusal"].as_str().unwrap(), "{name}");
+        ran += 1;
+    }
+    assert_eq!(ran, 4);
 }

@@ -903,7 +903,12 @@ impl Server {
     /// No live session, no launch under way and no client: the runtime may
     /// exit (workers that ended or can't be adopted stay on disk).
     fn idle_expired(&mut self) -> bool {
-        let idle = !self.bridge.as_ref().is_some_and(|b| b.hosting_enabled())
+        // A host paired during the account's recovery waits for it with
+        // the runtime up (#234 item 2).
+        let idle = !self
+            .bridge
+            .as_ref()
+            .is_some_and(|b| b.hosting_enabled() || b.recovery_holds_runtime())
             && self.live_count() == 0
             && self.launching == 0
             && !self.adopting

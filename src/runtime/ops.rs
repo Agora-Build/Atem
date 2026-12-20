@@ -987,11 +987,13 @@ pub(crate) const CUSTODY_FIRST_ROTATION: &str = "This device's storage key goes 
 pub(crate) const CUSTODY_AFTER_RECOVERY: &str = "This device's storage key goes to its custodians with the runtime's first custody rotation, once the account's recovery takes effect on this host; until then, custody is pending.";
 
 /// The line a pairing during the account's recovery ends with (#234 item
-/// 2): when this host is usable, in whole hours on its own clock.
+/// 2): when this host is usable, in whole hours of it running (the wait
+/// counts on its own clock: time while it is off never counts, and across a
+/// reboot only what was persisted; R9.5).
 pub(crate) fn recovering_line(effective_at: u64, now_wall: u64) -> String {
     let hours = crate::session_protocol::membership::hours_until(effective_at, now_wall);
     format!(
-        "This account is recovering; this host is usable in about {hours} hour{} (or once another manager approves the recovery).",
+        "This account is recovering; this host is usable after about {hours} more hour{} of running (time while it's off doesn't count), or once another manager approves the recovery.",
         if hours == 1 { "" } else { "s" }
     )
 }

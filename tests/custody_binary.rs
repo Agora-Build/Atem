@@ -1123,7 +1123,7 @@ fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rot
     for line in [
         "Device verified with Astation",
         "This device's storage key goes to its custodians with the runtime's first custody rotation, once the account's recovery takes effect on this host; until then, custody is pending.",
-        "This account is recovering; this host is usable in about 24 hours (or once another manager approves the recovery).",
+        "This account is recovering; this host is usable after about 24 more hours of running (time while it's off doesn't count), or once another manager approves the recovery.",
     ] {
         assert!(written.contains(line), "{line:?} in:\n{written}");
     }
@@ -1142,7 +1142,9 @@ fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rot
     assert!(rig.station().proofs().is_empty(), "no route proof");
     assert_eq!(rig.puts(), 0);
     rig.custody_line("waiting for the account's recovery", |l| {
-        l.starts_with("waits for the account's recovery (usable in about 24 h)")
+        l.starts_with(
+            "waits for the account's recovery (usable after about 24 h more of this host running)",
+        )
     });
     // Read until the runtime answered the passive look (a busy runtime may
     // miss its 500 ms).
@@ -1160,11 +1162,11 @@ fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rot
     for (name, start) in [
         (
             "Device list",
-            "paired, waiting for the recovery (usable in about 24 h);",
+            "paired, waiting for the recovery (usable after about 24 h more of this host running);",
         ),
         (
             "Authorization",
-            "not authorized (paired, waiting for the account's recovery: usable in about 24 h, or once another manager approves it)",
+            "not authorized (paired, waiting for the account's recovery: usable after about 24 h more of this host running, or once another manager approves it)",
         ),
         ("Relay", "connected via relay ("),
     ] {
@@ -1178,7 +1180,7 @@ fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rot
     assert_eq!(
         written.trim_end().lines().last(),
         Some(
-            "This account is recovering; this host is usable in about 24 hours (or once another manager approves the recovery)."
+            "This account is recovering; this host is usable after about 24 more hours of running (time while it's off doesn't count), or once another manager approves the recovery."
         ),
         "the last line"
     );

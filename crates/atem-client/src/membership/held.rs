@@ -15,19 +15,29 @@
 //!   any entry, only the deferral on that recovery allowed. A deferral on
 //!   anything else (a `kit: "lost"` `set_recovery_key`, a second recovery),
 //!   or an entry that is invalid even then, refuses it.
-//! - **A decision behind the held entries** (Atem's reading, for the waiting
-//!   host only): a `recovery_approve` or `recovery_veto` of the held
-//!   recovery, signed by a manager in effect at this head (never its
-//!   subject, who holds nothing here yet), carried after the held entries,
-//!   decides the recovery at this head at once ([`Membership::decide_held`],
-//!   [`Membership::evaluate_holding`]). In chain order it would wait behind
-//!   the deferred entries until the wait ends here, so an approval could
-//!   never end this host's wait early, nor a veto cancel it. An approval
-//!   ends the same as the wait's end (the held entries apply; the approval
-//!   itself is then a valid entry with no effect); a veto cancels the
-//!   recovery here, so its subject's entries, this host's `add_host` among
-//!   them, never apply: the host is left unusable and is paired again once
-//!   the account is secure.
+//! - **A decision behind the held entries** (Atem's reading, for
+//!   Astation's agreement; a newly paired, waiting host only): a
+//!   `recovery_approve` or `recovery_veto` of the held recovery, signed by a
+//!   native manager in effect at this host's committed head (never its
+//!   subject, who holds nothing here yet, nor a manager the held entries
+//!   add), valid where it stands once the recovery is in effect, and
+//!   carried after the held entries, decides the recovery at this head at
+//!   once ([`Membership::evaluate_holding`]; only the first decision by such a
+//!   manager: if that one isn't valid there, none applies).
+//!   **This departs from R9.5's "decisions apply in chain order"** on such a
+//!   host: in chain order the decision would wait behind the deferred
+//!   entries until the wait ends here, so an approval could never end this
+//!   host's wait early, nor a veto cancel it. The owner's decision
+//!   (2026-12-20, option B) has the wait end at the host's own 24 hours or
+//!   another manager's approval, so the approval half is the owner's; an
+//!   approval ends as the wait's end would (the held entries apply; the
+//!   approval itself is then a valid entry with no effect). A veto cancels
+//!   the recovery here, so its subject's entries, this host's `add_host`
+//!   among them, never apply: the host is left unusable (fails closed) and
+//!   is paired again once the account is secure. An existing host that
+//!   first saw the recovery late still follows chain order: whether to
+//!   align it is a separate question for Astation, and nothing here changes
+//!   it.
 //!
 //! Pure, like the rest of the module: the host keeps the held tail durable
 //! beside its list and decides when to apply it.
@@ -132,15 +142,29 @@ impl std::fmt::Display for HeldRefusal {
 /// What a held tail will do ([`Membership::check_held`]).
 #[derive(Debug, Clone)]
 pub struct HeldCheck {
-    /// The list as it will stand: the recovery in effect (recorded as
-    /// approved at this head) and every held entry appended. With an
-    /// approval among the held entries ([`Self::decision`]) this is the
-    /// list the decision commits; otherwise it is a preview, never stored.
-    pub in_effect: Membership,
+    /// The list as it will stand once the recovery takes effect, every held
+    /// entry appended: a preview to read, never to pin or store (its record
+    /// of the recovery reads `approved` only so the held entries verify).
+    preview: Membership,
     /// The first decision of the recovery among the held entries signed by
     /// a manager in effect at this head: its index and the state it
     /// decides (module docs).
     pub decision: Option<(usize, RecoveryState)>,
+}
+
+impl HeldCheck {
+    /// The list as it will stand once the recovery takes effect (the
+    /// pairing checks read it): never to pin or store.
+    pub fn preview(&self) -> &Membership {
+        &self.preview
+    }
+
+    /// The list a manager's approval among the held entries commits (the
+    /// recovery `approved` at this head, every held entry appended): `None`
+    /// unless the first decision is an approval.
+    pub fn approved(self) -> Option<Membership> {
+        matches!(self.decision, Some((_, RecoveryState::Active))).then_some(self.preview)
+    }
 }
 
 impl Membership {
@@ -215,17 +239,20 @@ impl Membership {
             }
             preview.append(entry.clone(), now, &mut Vec::new());
         }
-        Ok(HeldCheck {
-            in_effect: preview,
-            decision,
-        })
+        Ok(HeldCheck { preview, decision })
     }
 
     /// Decides the pending recovery `on` at this head: `Active`
-    /// (`approved`) or `Cancelled` (`vetoed`), for a decision found behind
-    /// its held entries ([`Self::check_held`]). Nothing for any other
-    /// state, or when `on` isn't a `recovery_add` pending here.
-    pub fn decide_held(&mut self, on: &Hash32, state: RecoveryState, now: &HostNow) -> Vec<Effect> {
+    /// (`approved`) or `Cancelled` (`vetoed`), for a signed decision found
+    /// behind its held entries ([`Self::check_held`]; only
+    /// [`Self::evaluate_holding`] calls it). Nothing for any other state, or
+    /// when `on` isn't a `recovery_add` pending here.
+    pub(crate) fn decide_held(
+        &mut self,
+        on: &Hash32,
+        state: RecoveryState,
+        now: &HostNow,
+    ) -> Vec<Effect> {
         let mut effects = Vec::new();
         let reason = match state {
             RecoveryState::Active => RecoveryReason::Approved,
@@ -310,5 +337,95 @@ fn shifted(stop: Stop, by: usize) -> Stop {
             index: index + by,
             outcome,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// Log L, R7 (the kit's `recovery_add` of dev-newmac) and K7_lost of
+    /// `r9-vectors-membership-log`, by label.
+    fn vector(label: &str) -> Entry {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../designs/protocol/fixtures/r9-vectors-membership-log.json"
+        );
+        let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let wire = ["log", "others"]
+            .iter()
+            .flat_map(|list| file[*list].as_array().unwrap().iter())
+            .find(|v| v["label"] == label)
+            .map(|v| v["entry"].clone())
+            .unwrap();
+        Entry::from_strict(&StrictValue::parse(wire.to_string().as_bytes(), usize::MAX).unwrap())
+            .unwrap()
+    }
+
+    fn list(labels: &[&str]) -> Membership {
+        let entries: Vec<Entry> = labels.iter().map(|l| vector(l)).collect();
+        Membership::verify_chain("acct-test-1", &entries[0].hash(), &entries, &now())
+            .unwrap()
+            .membership
+    }
+
+    fn now() -> HostNow {
+        HostNow {
+            wall_ms: 1_793_264_200_000,
+            mono_ms: 5_000,
+            boot_id: "boot".into(),
+        }
+    }
+
+    const L: [&str; 6] = ["E1", "E2", "E3", "E4", "E5", "E6"];
+
+    /// A decision found behind the held entries is recorded as a host
+    /// records any (`approved` or `vetoed`, at the head), and only on a
+    /// `recovery_add` pending here: never a kit replacement, a state that
+    /// decides nothing, or a recovery already decided.
+    #[test]
+    fn decide_held_acts_only_on_a_pending_recovery_add() {
+        let mut m = list(&[L.as_slice(), &["K7_lost"]].concat());
+        let k7 = vector("K7_lost").hash();
+        assert!(m.decide_held(&k7, RecoveryState::Active, &now()).is_empty());
+        assert_eq!(m.record(&k7).unwrap().state(), RecoveryState::Pending);
+        let mut m = list(&[L.as_slice(), &["R7"]].concat());
+        let r7 = vector("R7").hash();
+        assert!(
+            m.decide_held(&r7, RecoveryState::Pending, &now())
+                .is_empty()
+        );
+        assert!(
+            !m.decide_held(&r7, RecoveryState::Cancelled, &now())
+                .is_empty()
+        );
+        let record = m.record(&r7).unwrap();
+        assert_eq!(record.state(), RecoveryState::Cancelled);
+        assert_eq!(
+            record.decision.as_ref().map(|d| (d.reason, d.at_seq)),
+            Some((RecoveryReason::Vetoed, 7))
+        );
+        assert!(m.decide_held(&r7, RecoveryState::Active, &now()).is_empty());
+    }
+
+    /// The preview never reads as an approval: without a decision among the
+    /// held entries, `approved` gives nothing.
+    #[test]
+    fn a_preview_without_an_approval_is_never_the_approved_list() {
+        let base = list(&[L.as_slice(), &["R7"]].concat());
+        let held = HeldTail {
+            on: vector("R7").hash(),
+            entries: vec![vector("N8")],
+        };
+        let check = base.check_held(&held, &now()).unwrap();
+        assert_eq!(check.decision, None);
+        assert_eq!(check.preview().head().seq, 8);
+        assert!(check.approved().is_none());
+        // The base list is never decided by a check.
+        assert_eq!(
+            base.record(&held.on).unwrap().state(),
+            RecoveryState::Pending
+        );
     }
 }

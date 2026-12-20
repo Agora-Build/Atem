@@ -634,12 +634,13 @@ fn a_list_held_behind_the_accounts_recovery_is_pinned_and_waits_its_own_24_h() {
     assert_eq!(
         wait,
         RecoveryWait::Waiting {
+            entry_hash: held.on,
             effective_at: now.wall_ms + RECOVERY_WAIT_MS
         }
     );
     assert_eq!(
         wait.list_text(now.wall_ms),
-        "paired, waiting for the recovery (usable in about 24 h)"
+        "paired, waiting for the recovery (usable after about 24 h more of this host running)"
     );
     assert_eq!(host.head().seq, 3);
     assert_eq!(host.applied().head.seq, 3);
@@ -671,6 +672,7 @@ fn a_list_held_behind_the_accounts_recovery_is_pinned_and_waits_its_own_24_h() {
     assert_eq!(
         host.recovery_wait(&later),
         Some(RecoveryWait::Waiting {
+            entry_hash: case.log.entries[2].hash(),
             effective_at: now.wall_ms + RECOVERY_WAIT_MS
         })
     );
@@ -859,4 +861,163 @@ fn a_deferral_on_a_kit_replacement_is_still_refused() {
         "device list entry 2 waits for a pending kit replacement; pair again later"
     );
     assert!(!case.pairing.membership.exists());
+}
+
+/// The end-of-list rule holds with a held tail too (review M7), read on the
+/// list as it will stand: an entry after this host's key entry, or a held
+/// tail whose `add_host` is another host's, is refused; nothing is pinned.
+#[test]
+fn a_held_list_ending_anywhere_else_is_refused() {
+    let mut case = recovering(|_| {});
+    case.log.add_native_by(KIT, "dev-tablet", &["view"]);
+    let e = case
+        .verify_log(Some(&case.membership()), |_| {})
+        .unwrap_err();
+    assert_eq!(
+        e,
+        "the device list must end at this host's add_host or at its host_enc_key right after it"
+    );
+    // The held add_host names another host: this one isn't in the list.
+    let case = recovering(|_| {});
+    let e = case
+        .verify_log(Some(&case.membership()), |i| i.host_id = "host-y")
+        .unwrap_err();
+    assert!(e.contains("host not in the device list"), "{e}");
+    assert!(!case.pairing.membership.exists());
+}
+
+/// `membership.json`'s held entries are checked again when the list opens
+/// (review M7): a held entry that was changed (its signature), a `held`
+/// that doesn't read (its `on`, its entries), or held entries that no
+/// longer verify behind the pending recovery fail the open closed
+/// (damaged), never a host that serves.
+#[test]
+fn a_changed_or_unreadable_held_tail_fails_the_open() {
+    let edits: [(&str, fn(&mut Value)); 4] = [
+        ("a held entry's signature changed", |state| {
+            let sig = state["held"]["entries"][0]["sig"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut bytes = atem_client::encoding::b64u_decode(&sig).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            state["held"]["entries"][0]["sig"] = json!(atem_client::encoding::b64u(&bytes));
+        }),
+        ("an unreadable on", |state| {
+            state["held"]["on"] = json!("zz")
+        }),
+        ("entries that aren't a list", |state| {
+            state["held"]["entries"] = json!({})
+        }),
+        ("held entries out of order", |state| {
+            let entries = state["held"]["entries"].as_array_mut().unwrap();
+            entries.reverse();
+        }),
+    ];
+    for (what, edit) in edits {
+        let case = recovering(|_| {});
+        let now = case.log.now.clone();
+        drop(pin_held(&case, &now));
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&case.pairing.membership).unwrap()).unwrap();
+        edit(&mut state);
+        crate::paths::write_test_file(&case.pairing.membership, state.to_string().as_bytes());
+        let opened = MembershipHost::open(
+            &case.pairing,
+            &journal_of(&case.pairing),
+            2,
+            &now,
+            &mut super::tests::RecFences::default(),
+        );
+        let e = opened.err().unwrap_or_else(|| panic!("{what}: opened"));
+        assert!(e.contains("is damaged"), "{what}: {e}");
+    }
+}
+
+/// A recovery the replacement of its Recovery Kit cancels (§R9.5,
+/// `kit_replaced`) is reported as such, not as a veto (review M6): a manager
+/// in effect here replaces the kit with the current one's co-signature on
+/// this host's head, so the held entries never apply.
+#[test]
+fn a_recovery_cancelled_by_a_kit_replacement_is_said_so() {
+    let case = recovering(|_| {});
+    let now = case.log.now.clone();
+    let mut host = pin_held(&case, &now);
+    let mut keys = atem_client::SoftwareKeys::new();
+    let kit2 = atem_client::KeyId::new("kit 2");
+    keys.insert_ed25519(kit2.clone(), &secret("kit 2"));
+    let action = Action::SetRecoveryKey {
+        recovery_key: atem_client::KeyProvider::public_key(&keys, &kit2).unwrap(),
+        kit: atem_client::membership::KitMode::Current,
+    };
+    let body = host
+        .membership()
+        .draft(super::r9log::MAC, now.wall_ms, &action);
+    let entry = atem_client::membership::sign_entry_cosigned(
+        &case.log.keys,
+        &super::r9log::auth(super::r9log::MAC),
+        &case.log.keys,
+        &atem_client::KeyId::new("recovery"),
+        body,
+    )
+    .unwrap();
+    let carried = strict_of(&[entry.object().to_json()]);
+    let result = host.apply_carriage(&carried, &now, &mut super::tests::RecFences::default());
+    assert_eq!(result.carried, Carried::Committed);
+    let wait = host.recovery_wait(&now).unwrap();
+    assert_eq!(wait, RecoveryWait::KitReplaced);
+    assert!(
+        wait.list_text(now.wall_ms)
+            .starts_with("the account's recovery was cancelled (its Recovery Kit was replaced)"),
+        "{}",
+        wait.list_text(now.wall_ms)
+    );
+    assert!(host.own_host().is_none());
+}
+
+/// Held entries that don't apply once the recovery took effect (one
+/// invalid there: here one changed on disk after the wait ended, when the
+/// open no longer checks it) end the attempts of the run (review M2): the
+/// host is `NotApplied` (pair again), and the next pass applies nothing
+/// and records no carriage again.
+#[test]
+fn held_entries_that_dont_apply_end_the_attempts() {
+    let case = recovering(|_| {});
+    let now = case.log.now.clone();
+    let mut host = pin_held(&case, &now);
+    let day = hours_later(&now, 25);
+    let mut fences = super::tests::RecFences::default();
+    host.advance(&day, &mut fences);
+    assert_eq!(host.recovery_wait(&day), Some(RecoveryWait::TakingEffect));
+    drop(host);
+    let mut state: Value =
+        serde_json::from_slice(&std::fs::read(&case.pairing.membership).unwrap()).unwrap();
+    let sig = state["held"]["entries"][1]["sig"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut bytes = atem_client::encoding::b64u_decode(&sig).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    state["held"]["entries"][1]["sig"] = json!(atem_client::encoding::b64u(&bytes));
+    crate::paths::write_test_file(&case.pairing.membership, state.to_string().as_bytes());
+    let mut host = MembershipHost::open(
+        &case.pairing,
+        &journal_of(&case.pairing),
+        2,
+        &day,
+        &mut fences,
+    )
+    .unwrap()
+    .unwrap()
+    .0;
+    let result = host.apply_held(&day, &mut fences).expect("tried once");
+    assert!(matches!(
+        result.evaluation.and_then(|e| e.stop),
+        Some(atem_client::membership::Stop::Invalid { .. })
+    ));
+    // The add_host applied; the changed key entry didn't.
+    assert_eq!(host.head().seq, 4);
+    assert_eq!(host.recovery_wait(&day), Some(RecoveryWait::NotApplied));
+    assert!(host.apply_held(&day, &mut fences).is_none(), "no retry");
+    assert!(!case.pairing.carriage.exists());
 }

@@ -184,7 +184,41 @@ impl Rig {
             host_id: host_id.into(),
             host_trust_gen,
         };
-        MembershipHost::pin(&profile.pairing, &journal, &pin, &log.log, &host_seed).unwrap();
+        // A list that stops at an entry deferred behind a pending
+        // `recovery_add` is pinned as a pairing during the account's
+        // recovery pins it (#234 item 2): up to the recovery, the rest held.
+        let verified = Membership::verify_chain(
+            &log.account,
+            &log.genesis_hash(),
+            &log.entries,
+            &r9log::host_now(),
+        )
+        .unwrap();
+        match verified.deferred {
+            Some((index, on)) => {
+                let held = atem_client::membership::HeldTail {
+                    on,
+                    entries: log.entries[index..].to_vec(),
+                };
+                verified
+                    .membership
+                    .check_held(&held, &r9log::host_now())
+                    .unwrap();
+                MembershipHost::pin_locked(
+                    &profile.pairing,
+                    &journal,
+                    &pin,
+                    &verified.membership,
+                    Some(&held),
+                    &host_seed,
+                    None,
+                )
+                .unwrap();
+            }
+            None => {
+                MembershipHost::pin(&profile.pairing, &journal, &pin, &log.log, &host_seed).unwrap()
+            }
+        }
         let now = now();
         let setup = json!({
             "host": {"account_id": log.account, "atem_device_id": host_id,

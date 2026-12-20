@@ -138,19 +138,24 @@ pub fn verify_pairing_log(
                     );
                 }
                 // A manager approved it: in effect at once, nothing held.
-                Some(_) => (
-                    PairingLog {
-                        list: check.in_effect.clone(),
-                        held: None,
-                    },
-                    check.in_effect,
-                ),
+                Some(_) => {
+                    let approved = check.approved().expect("an approval");
+                    (
+                        PairingLog {
+                            list: approved.clone(),
+                            held: None,
+                        },
+                        approved,
+                    )
+                }
+                // Held: the pin is the list up to the recovery; the checks
+                // read the preview, which is never pinned.
                 None => (
                     PairingLog {
                         list: verified.membership,
                         held: Some(tail),
                     },
-                    check.in_effect,
+                    check.preview().clone(),
                 ),
             }
         }
