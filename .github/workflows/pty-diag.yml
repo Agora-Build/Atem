@@ -35,7 +35,8 @@ jobs:
         shell: bash
         run: |
           cargo test --release --target ${{ matrix.target }} --bin atem --no-run 2>&1 | tee build.log
-          grep -o 'target/[^)]*/deps/atem-[0-9a-f]*' build.log | head -1 > bin.txt
+          sed -n 's/.*Executable unittests src\/main.rs (\(.*\))$/\1/p' build.log | head -1 > bin.txt
+          test -s bin.txt
           cat bin.txt
       - name: Run the unit tests with PTY sampling
         shell: bash
