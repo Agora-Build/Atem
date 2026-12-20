@@ -344,7 +344,10 @@ fn pairing_lines(src: &Sources, pairing: Option<&Pairing>) -> (Line, Line) {
     }
     let trust = trust_note(src, astation_id);
     let verification = match verification(&src.paths.cred, astation_id) {
-        Verification::Verified { safety_code } => format!("verified (safety code {safety_code})"),
+        Verification::Verified { safety_code } if verified_this_pairing(src, astation_id) => {
+            format!("verified (safety code {safety_code})")
+        }
+        Verification::Verified { .. } => IN_PROGRESS.into(),
         Verification::NotVerified => "not verified".into(),
         Verification::Revoked { by } => format!("revoked by {by}"),
         Verification::Unknown(error) => format!("unknown ({error})"),
@@ -360,6 +363,33 @@ fn pairing_lines(src: &Sources, pairing: Option<&Pairing>) -> (Line, Line) {
         )),
         Line::new(verification),
     )
+}
+
+/// The Verification line of a verification this pairing hasn't pinned yet
+/// (Astation's 6b: `atem unpair`, then `atem pair` with the same Astation,
+/// whose old verification stays in `cred/state.json` until the new
+/// ceremony's pin).
+pub const IN_PROGRESS: &str = "not verified (pairing in progress; if it stopped: atem pair verify)";
+
+/// Whether the verification recorded for `astation_id` is this pairing's:
+/// a device list is pinned (`membership::peek_pin`) in the binding's host
+/// trust generation, for the device that verification names. A pin of an
+/// earlier pairing (or none yet) leaves an old verification the new
+/// pairing's ceremony hasn't replaced. Read only; no fallback for state
+/// from before device lists were pinned.
+fn verified_this_pairing(src: &Sources, astation_id: &str) -> bool {
+    let Ok(Some(binding)) = crate::pairing::load(src).map(|state| state.binding) else {
+        return false;
+    };
+    let Some((_, pin)) = crate::session_protocol::membership::peek_pin(&src.paths.pairing) else {
+        return false;
+    };
+    let entry = TrustStore::load_from(&src.paths.cred.trust)
+        .ok()
+        .and_then(|trust| trust.verified(astation_id).map(|e| e.device_id.clone()));
+    entry.is_some_and(|device_id| {
+        pin.host_trust_gen == binding.host_trust_gen && pin.host_id == device_id
+    })
 }
 
 /// The Pairing line's trust generation: `, trust gen N` for the binding with
@@ -1783,6 +1813,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
         write_trust(dir.path(), Some(ASTATION), None);
+        pin_list_for(dir.path(), "account", "device");
         write_device_keys(dir.path());
         let src = Sources::in_dir(dir.path());
         let report = gather_with(&src, None);
@@ -1803,6 +1834,66 @@ pub(crate) mod tests {
                 .credentials
                 .value,
             "unlocked"
+        );
+    }
+
+    /// Astation's 6b: `atem unpair`, then `atem pair` with the same
+    /// Astation. The old verification stays in `cred/state.json` until the
+    /// new ceremony's pin, so until then the Verification line says the
+    /// pairing is in progress, never the old safety code; once the new
+    /// list is pinned (the binding's trust generation, the device the
+    /// verification names), verified with the new code. A pin of another
+    /// device is no verification of this pairing either.
+    #[test]
+    fn a_new_pairing_shows_no_old_verification_until_its_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION, later());
+        write_trust(dir.path(), Some(ASTATION), None);
+        pin_list_for(dir.path(), "account", "device");
+        assert_eq!(
+            report(dir.path()).verification.value,
+            "verified (safety code MN3H-A74N-FJE4)"
+        );
+        let src = Sources::in_dir(dir.path());
+        crate::pairing::unpair(&src).unwrap();
+        crate::pairing::tests::bound_profile(dir.path(), ASTATION);
+        let generation = crate::pairing::load(&src)
+            .unwrap()
+            .binding
+            .unwrap()
+            .host_trust_gen;
+        assert!(generation > 1, "the next trust generation");
+        // The old entry is still there, and no pin yet.
+        assert!(matches!(
+            verification(&src.paths.cred, ASTATION),
+            Verification::Verified { .. }
+        ));
+        assert_eq!(
+            report(dir.path()).verification.value,
+            "not verified (pairing in progress; if it stopped: atem pair verify)"
+        );
+        // Another device's pin, or one of an earlier trust generation: the
+        // same.
+        pin_list_at(dir.path(), "account", "another-device", generation, false);
+        assert_eq!(report(dir.path()).verification.value, IN_PROGRESS);
+        pin_list_at(dir.path(), "account", "device", generation - 1, false);
+        assert_eq!(report(dir.path()).verification.value, IN_PROGRESS);
+        // The new ceremony's pin and its safety code.
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        let mut store: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        store["astations"][ASTATION]["safety_code"] = serde_json::json!("NEWC-ODE2-XYZW");
+        crate::paths::write_test_file(&path, store.to_string());
+        pin_list_at(dir.path(), "account", "device", generation, false);
+        assert_eq!(
+            report(dir.path()).verification.value,
+            "verified (safety code NEWC-ODE2-XYZW)"
+        );
+        // A revocation still wins.
+        write_trust(dir.path(), Some(ASTATION), Some(ASTATION));
+        assert_eq!(
+            report(dir.path()).verification.value,
+            "revoked by astation-1"
         );
     }
 
@@ -2202,7 +2293,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
         write_trust(dir.path(), Some(ASTATION), Some("astation-9"));
-        pin_list(dir.path());
+        pin_list_for(dir.path(), "account", "device");
         let src = Sources::in_dir(dir.path());
         assert_eq!(
             report(dir.path()).verification.value,
