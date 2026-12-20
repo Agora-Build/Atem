@@ -1337,6 +1337,11 @@ impl R9Host {
             self.push_recipients(parts);
             self.push
                 .link_up(push_suppressed(parts), parts.now.host.wall_ms);
+            // The tasks' facts kept while the link was down: signed now, as
+            // each would have been (`task_status` reads its rules again).
+            for fact in self.push.take_pending_tasks() {
+                self.task_status(&fact, parts);
+            }
         }
         effects
     }
@@ -3516,7 +3521,10 @@ impl R9Host {
     /// `push::task_hint_detail`) sealed to it (R9.9). Only while the welcome
     /// lists `host.task_hints` ([`R9Host::task_hints_advertised`]), and never
     /// while push is suppressed (`push_suppressed`). A task admitted or
-    /// settled while either holds is never hinted for it later.
+    /// settled while either holds is never hinted for it later. While the
+    /// link is down nothing is signed: the task's latest fact waits and is
+    /// signed when the link returns ([`R9Host::link_up`]), its `created_at`
+    /// then, so the relay's skew bound never refuses it for the outage.
     pub fn task_status<J: Journal>(
         &mut self,
         fact: &push::TaskStatusFact,
@@ -3526,6 +3534,10 @@ impl R9Host {
             return;
         }
         self.push.suppress(push_suppressed(parts));
+        if !self.push.link_is_up() {
+            self.push.defer_task(fact.clone());
+            return;
+        }
         let wall = parts.now.host.wall_ms;
         let DeviceList::Open { m, .. } = &parts.list else {
             return;

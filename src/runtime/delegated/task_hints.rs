@@ -149,6 +149,12 @@ impl Store {
     /// read while nothing is owed. After a failed read the next look tries
     /// again.
     pub fn task_hint_changes(&self) -> Result<Vec<TaskStatusFact>> {
+        // Committed rows only: no transaction of this connection is open
+        // (a pass step ends its own before the hint pass reads).
+        debug_assert!(
+            self.db.is_autocommit(),
+            "task hints are read from committed rows only"
+        );
         let owed = self.task_hints.owed.borrow().clone();
         if owed.is_empty() {
             return Ok(Vec::new());

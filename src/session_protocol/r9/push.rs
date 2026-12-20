@@ -99,18 +99,24 @@
 //! `enc_key`, its window [`TASK_HINT_LIFETIME_MS`]. A task's later hint
 //! replaces what its earlier one still had to send (a resend queued for
 //! the link taken back too), and its `created_at` is after the earlier
-//! one's (bumped by 1 ms when the clock reads the same, or less), so the
-//! relay and the device take the later one as the task's: it dominates.
-//! The same facts again sign nothing. Delivered as an alert's: the same
-//! bytes every 10 s and at each reconnect until the relay acknowledges
-//! each, or `expires_at + 300 s` passes; no guard on Atem's side. Signed
-//! and first sent only while the welcome lists `host.task_hints` (`R9Host`
-//! checks it), resent whatever it lists then. Kept apart from the
-//! approvals, the alerts and the unlocks (by `hint_id`): at most
-//! [`MAX_TASKS`], one whose hints are published never forgotten for room
-//! (a new task finding none gets no hint, a counted runtime.log line;
-//! `work_query` still reads it); a task is forgotten `expires_at + 300 s`
-//! after its latest hint. The same suppression and message bounds; a
+//! one's (bumped by 1 ms when the clock reads the same, or less) while the
+//! host tracks the task, its acknowledged hints' floor included, so the
+//! relay and the device take the later one as the task's: it dominates;
+//! otherwise it is the host's wall clock. The same facts again sign
+//! nothing. While the link is down nothing is signed: each task's latest
+//! fact waits ([`HostPush::defer_task`]) and is signed at the link's
+//! return, so a long outage never leaves a hint the relay refuses `skew`.
+//! Delivered as an alert's: the same bytes every 10 s and at each reconnect
+//! until the relay acknowledges each, or `expires_at + 300 s` passes; no
+//! guard on Atem's side. Signed and first sent only while the welcome
+//! lists `host.task_hints` (`R9Host` checks it), resent whatever it lists
+//! then. Kept apart from the approvals, the alerts and the unlocks (by
+//! `hint_id`): at most [`MAX_TASKS`]; to make room the oldest task whose
+//! hints are all acknowledged is forgotten (its last `created_at` kept as
+//! a floor until its window passes), never one with a published hint still
+//! to finish (a new task finding none gets no hint, a counted runtime.log
+//! line; `work_query` still reads it); a task is forgotten `expires_at +
+//! 300 s` after its latest hint. The same suppression and message bounds; a
 //! broker restart ends them (a task's next hint is then signed afresh).
 use super::HostKey;
 use atem_client::PublicKey;
@@ -154,6 +160,11 @@ pub const MAX_TASKS: usize = 64;
 /// A task hint's window (`expires_at − created_at`): the longest a hint may
 /// have (designs/offline-tasks.md §4.4: "a window of 900 s").
 pub const TASK_HINT_LIFETIME_MS: u64 = push::MAX_HINT_LIFETIME_MS;
+/// Tasks' facts kept for the link's return at most (the oldest dropped,
+/// counted as unhinted).
+pub const MAX_PENDING_TASKS: usize = 1024;
+/// `created_at` floors of tasks forgotten for room kept at most.
+const MAX_TASK_FLOORS: usize = 4096;
 
 /// What a `task_status` hint tells, as the runtime hands it over
 /// (designs/offline-tasks.md §4.4): a delegated native task's `hint_id`
@@ -285,8 +296,18 @@ pub struct HostPush {
     /// The tasks' `task_status` hints, by `hint_id`.
     tasks: BTreeMap<String, TrackedTask>,
     task_order: VecDeque<String>,
-    /// New tasks that got no hint because every tracked one is published.
+    /// New tasks that got no hint because every tracked one still had a
+    /// hint to finish.
     unhinted_tasks: u64,
+    /// The last `created_at` and `expires_at` of tasks forgotten for room
+    /// once their hints were all acknowledged, by `hint_id`, until that
+    /// window passes: a later hint of the task still comes after it.
+    task_floor: BTreeMap<String, (u64, u64)>,
+    /// The tasks' latest facts handed over while the link was down, signed
+    /// only at the link's return (`R9Host` re-reads each then): a hint
+    /// signed long before the link came back would be refused `skew` by the
+    /// relay.
+    task_pending: VecDeque<TaskStatusFact>,
 }
 
 /// What signing needs: the verified log, the host's key.
@@ -863,15 +884,22 @@ impl HostPush {
         if previous.is_some_and(|t| t.plain == plain && t.device_id == device_id && t.key == key) {
             return;
         }
-        let created_at = previous.map_or(now, |t| now.max(t.created_at.saturating_add(1)));
+        // After the task's previous hint: the one tracked, else the floor a
+        // task forgotten for room left (else the host's clock alone).
+        let floor = previous
+            .map(|t| t.created_at)
+            .or_else(|| self.task_floor.get(&hint_id).map(|(at, _)| *at));
+        let created_at = floor.map_or(now, |at| now.max(at.saturating_add(1)));
         let expires_at = created_at.saturating_add(TASK_HINT_LIFETIME_MS);
+        // The relay may hold the earlier hint: the task stays published.
+        let was_published = previous.is_some_and(|t| t.published);
         if previous.is_none() && self.tasks.len() >= MAX_TASKS && !self.make_task_room() {
-            // Every tracked task's hints are published: the new one goes
-            // unhinted (`work_query` reads it as always).
+            // Every tracked task has a published hint still to finish: the
+            // new one goes unhinted (`work_query` reads it as always).
             self.unhinted_tasks += 1;
             if self.unhinted_tasks.is_power_of_two() {
                 log(&format!(
-                    "task hint {hint_id}: no hint ({MAX_TASKS} published task hints tracked; {} unhinted so far)",
+                    "task hint {hint_id}: no hint ({MAX_TASKS} tasks' published hints unacknowledged; {} unhinted so far)",
                     self.unhinted_tasks
                 ));
             }
@@ -923,14 +951,57 @@ impl HostPush {
             created_at,
             expires_at,
             unacked: BTreeMap::from([(hint.identity(), now)]),
-            published: self.link,
+            published: self.link || was_published,
         };
         let message = self
             .outbox
             .send_task_hints(std::slice::from_ref(&hint), now);
         self.queue(message);
         log(&format!("task hint {hint_id}: a sealed hint ({state})"));
+        self.task_floor.remove(&hint_id);
         self.tasks.insert(hint_id, tracked);
+    }
+
+    /// Whether Atem's link is up (what is signed now can reach the relay).
+    pub fn link_is_up(&self) -> bool {
+        self.link
+    }
+
+    /// A task's fact handed over while the link is down: kept, its latest
+    /// fact only (a newer one replaces it in its place), and signed at the
+    /// link's return ([`HostPush::take_pending_tasks`]), so its hint's
+    /// `created_at` is when it can go. Nothing is kept while push is
+    /// suppressed. At most [`MAX_PENDING_TASKS`] (the oldest dropped,
+    /// counted).
+    pub fn defer_task(&mut self, fact: TaskStatusFact) {
+        if let Some(why) = self.suppressed {
+            log(&format!("task hint {}: no hint ({why})", fact.hint_id));
+            return;
+        }
+        if let Some(kept) = self
+            .task_pending
+            .iter_mut()
+            .find(|f| f.hint_id == fact.hint_id)
+        {
+            *kept = fact;
+            return;
+        }
+        self.task_pending.push_back(fact);
+        if self.task_pending.len() > MAX_PENDING_TASKS
+            && let Some(dropped) = self.task_pending.pop_front()
+        {
+            self.unhinted_tasks += 1;
+            log(&format!(
+                "task hint {}: no hint ({MAX_PENDING_TASKS} tasks wait for the link)",
+                dropped.hint_id
+            ));
+        }
+    }
+
+    /// The tasks' facts kept while the link was down, oldest first, to be
+    /// signed now (the link is back).
+    pub fn take_pending_tasks(&mut self) -> Vec<TaskStatusFact> {
+        std::mem::take(&mut self.task_pending).into()
     }
 
     /// The relay's `push_ack` (any other relay message is ignored): each
@@ -1293,6 +1364,12 @@ impl HostPush {
         self.unhinted_tasks
     }
 
+    /// The facts waiting for the link (tests).
+    #[cfg(test)]
+    pub fn pending_tasks(&self) -> usize {
+        self.task_pending.len()
+    }
+
     // ── Internal ──
 
     fn usable<'a>(&mut self, signer: Option<Signer<'a>>) -> Option<Signer<'a>> {
@@ -1386,19 +1463,39 @@ impl HostPush {
         for id in over {
             self.forget_task(&id);
         }
+        self.task_floor
+            .retain(|_, (_, expires_at)| now < expires_at.saturating_add(RESEND_AFTER_EXPIRY_MS));
     }
 
-    /// Forgets one tracked task to make room, never one whose hints are
-    /// published (the relay may hold them, and the task's next hint must
-    /// come after them): the oldest whose hints never went out. False when
-    /// there is none.
+    /// Forgets one tracked task to make room, never one with a published
+    /// hint still to finish (the relay may hold it): the oldest whose hints
+    /// are all acknowledged (its last `created_at` kept as its floor until
+    /// its window passes, so its next hint still comes after it), else the
+    /// oldest whose hints never went out. False when there is none.
     fn make_task_room(&mut self) -> bool {
-        let Some(victim) = self
-            .task_order
-            .iter()
-            .find(|id| self.tasks.get(*id).is_some_and(|t| !t.published))
-            .cloned()
-        else {
+        let pick = |want: &dyn Fn(&TrackedTask) -> bool| {
+            self.task_order
+                .iter()
+                .find(|id| self.tasks.get(*id).is_some_and(want))
+                .cloned()
+        };
+        if let Some(victim) = pick(&|t: &TrackedTask| t.unacked.is_empty()) {
+            let t = &self.tasks[&victim];
+            let floor = (t.created_at, t.expires_at);
+            self.forget_task(&victim);
+            self.task_floor.insert(victim, floor);
+            if self.task_floor.len() > MAX_TASK_FLOORS
+                && let Some(oldest) = self
+                    .task_floor
+                    .iter()
+                    .min_by_key(|(_, (_, expires_at))| *expires_at)
+                    .map(|(id, _)| id.clone())
+            {
+                self.task_floor.remove(&oldest);
+            }
+            return true;
+        }
+        let Some(victim) = pick(&|t: &TrackedTask| !t.published) else {
             return false;
         };
         log(&format!(
