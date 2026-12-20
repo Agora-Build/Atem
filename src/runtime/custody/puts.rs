@@ -50,8 +50,8 @@
 //! - **The Station's repeated `heads`.** A slot whose put went unanswered
 //!   waits for the link's next `heads`, and a retry after a
 //!   `not_a_custodian` for a fresh one: both rely on the Station sending
-//!   `heads` after the route proof and every 30 s, on the relay and through
-//!   Astation's proxy (Astation's item 5, #234 7777373284). A Station that
+//!   `heads` after the route proof and every 30 s, on the relay (Astation's
+//!   item 5, #234 7777373284). A Station that
 //!   stops repeating them stalls these retries; check a change there
 //!   against this.
 use crate::runtime::delegated::station::StationLink;

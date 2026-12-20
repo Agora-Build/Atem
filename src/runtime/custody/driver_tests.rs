@@ -39,6 +39,7 @@ fn facts(mono: u64, head: u64, custodians: &[&str]) -> Facts {
         list: Some(ListFacts {
             head_seq: head,
             host_trust_gen: Some(1),
+            host_removed: false,
             custodians: custodians.iter().map(|d| d.to_string()).collect(),
             unreconciled: None,
         }),
@@ -60,6 +61,7 @@ fn status(head: u64, custodians: &[&str], last: Option<HeldFile>) -> Box<Status>
             state: "open".into(),
             head_seq: Some(head),
             host_trust_gen: Some(1),
+            host_removed: false,
             custodians: custodians.iter().map(|d| d.to_string()).collect(),
             text: None,
         },
@@ -1575,7 +1577,9 @@ fn a_host_removed_from_its_list_begins_nothing_and_says_to_pair_again() {
     use crate::session_protocol::membership::HOST_REMOVED_CUSTODY;
     let removed = |mono| {
         let mut f = facts(mono, 6, &[MAC, PHONE]);
-        f.list.as_mut().unwrap().host_trust_gen = None;
+        let list = f.list.as_mut().unwrap();
+        list.host_trust_gen = None;
+        list.host_removed = true;
         f
     };
     let f = removed(0);
@@ -1609,6 +1613,70 @@ fn a_host_removed_from_its_list_begins_nothing_and_says_to_pair_again() {
     assert!(outs.contains(&Out::Unsend), "{outs:?}");
     assert!(puts(&outs).is_empty(), "{outs:?}");
     assert_eq!(d.status_line(&removed(1_000)), HOST_REMOVED_CUSTODY);
+    // Stopped at a deferred entry, the committed head still open: removed.
+    let mut deferred = removed(1_000);
+    deferred.list.as_mut().unwrap().unreconciled = Some(DEFERRED_STOP.into());
+    assert_eq!(d.status_line(&deferred), HOST_REMOVED_CUSTODY);
+}
+
+/// #292's review: the list's own state (frozen, held, faulted) is said
+/// before "removed", which is a reading of an open committed head, as the
+/// `Device list:` line says it: the `Custody:` line never claims the
+/// removal of a frozen or held list. Nothing more begins either way.
+#[test]
+fn a_removal_on_a_frozen_or_held_list_is_said_as_the_lists_state() {
+    use crate::session_protocol::membership::HOST_REMOVED_CUSTODY;
+    for state in ["frozen", "held", "faulted"] {
+        let mut f = facts(0, 6, &[MAC, PHONE]);
+        let list = f.list.as_mut().unwrap();
+        list.host_trust_gen = None;
+        list.host_removed = true;
+        list.unreconciled = Some(state.into());
+        let sealed = status(6, &[MAC, PHONE], Some(held(1, KID, D0, &[MAC, PHONE])));
+        let mut d = looked(sealed, &f);
+        let line = d.status_line(&f);
+        assert_ne!(line, HOST_REMOVED_CUSTODY, "{state}");
+        assert!(
+            line.starts_with("sealed for 2 custodians"),
+            "{state}: {line}"
+        );
+        let asked = job(&d.step(&f, &Slots::default()));
+        assert!(
+            !matches!(asked, Some(Job::Begin { .. })),
+            "{state}: {asked:?}"
+        );
+    }
+}
+
+/// #292's review: on a removed host a rotation the agent still holds in
+/// another generation is no "next rotation"'s to abandon: none begins.
+#[test]
+fn a_removed_host_says_the_agents_rotation_is_left_as_it_is() {
+    let mut f = facts(0, 6, &[MAC, PHONE]);
+    let list = f.list.as_mut().unwrap();
+    list.host_trust_gen = None;
+    list.host_removed = true;
+    let st = live(status(6, &[MAC, PHONE], None), 1, KID, &[MAC, PHONE], &[]);
+    let mut d = Driver::new();
+    assert_eq!(
+        job(&d.step(&f, &Slots::default())),
+        Some(Job::Look { full: true })
+    );
+    let outs = d.on_done(seen(st), &f);
+    let said: Vec<&String> = outs
+        .iter()
+        .filter_map(|o| match o {
+            Out::Line(line) => Some(line),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        said.iter().any(|l| l.ends_with(
+            "is left as it is: this host was removed from the device list, so no rotation begins"
+        )),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|l| l.contains("abandons")), "{said:?}");
 }
 
 /// Row 9's review, M1/M2: custody holds the runtime's idle exit (for a

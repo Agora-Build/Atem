@@ -1336,9 +1336,10 @@ impl HostBridge {
     }
 
     /// Whether the relay link answers a `host_challenge` now (§R9.7b): only
-    /// with a pinned device list that can serve (not held, frozen or
-    /// faulted; the journal not halted; the host channel key loaded) and
-    /// still holds this host (no `remove_host` of it), at its head. Push's suppression rules (§R9.9) with the same words.
+    /// with a pinned device list that can serve (not frozen, faulted or
+    /// held; the journal not halted; the host channel key loaded) and that
+    /// still holds this host (no `remove_host` of it), at its head. Push's
+    /// suppression rules (§R9.9) with the same words.
     pub(super) fn route_state(&self) -> RouteState {
         if self.host.journal_halted() {
             return RouteState::Off("journal halted");
@@ -1352,18 +1353,8 @@ impl HostBridge {
         if m.unpaired() {
             return RouteState::Off(r9host::push::NO_LIST);
         }
-        // Removed from its own list (a `remove_host` of it committed; its
-        // key no longer the list's after a restart): a proof would be
-        // refused (`unknown_host`), so none is signed and nothing
-        // reconnects for one.
-        if crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-            .is_some()
-        {
-            return RouteState::Off(crate::session_protocol::membership::HOST_REMOVED);
-        }
-        let Some(key) = &self.host_key else {
-            return RouteState::Off("no host channel key");
-        };
+        // The list's own state first: "removed" is a reading of an open
+        // committed head.
         if m.is_frozen() {
             return RouteState::Off("device list frozen");
         }
@@ -1373,6 +1364,18 @@ impl HostBridge {
         if m.held().is_some() {
             return RouteState::Off("device list held");
         }
+        // Removed from its own list (a `remove_host` of it committed; its
+        // key no longer the list's after a restart, so before the key's
+        // check): a proof would be refused (`unknown_host`), so none is
+        // signed and nothing reconnects for one.
+        if crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
+            .is_some()
+        {
+            return RouteState::Off(crate::session_protocol::membership::HOST_REMOVED);
+        }
+        let Some(key) = &self.host_key else {
+            return RouteState::Off("no host channel key");
+        };
         let log = m.membership();
         let head = m.head();
         let mut cached = self.route_chain.borrow_mut();
@@ -5505,7 +5508,8 @@ pub(crate) fn device_list_status_of(
     const REPAIR: &str = "re-pair this host from a device you trust: atem unpair, then atem pair";
     // Removed from its own list (a `remove_host` of it committed): said so
     // whatever followed from it (its key no longer the list's after a
-    // restart: the key's error).
+    // restart: the key's error), once the list's own state (frozen, paused,
+    // held) is said first.
     let removed = m.and_then(|m| {
         crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
     });
@@ -5558,10 +5562,10 @@ pub(crate) fn device_list_status_of(
             _ => "held (a device-list write fault was recorded); remote access waits until a managing device (Astation on your Mac or phone) connects to reconcile".to_string(),
         };
         ("held", text, Some("Remote held"))
-    } else if let Some(seq) = removed {
+    } else if let Some(removed) = removed {
         (
             "removed",
-            crate::session_protocol::membership::host_removed_text(seq),
+            crate::session_protocol::membership::host_removed_text(removed),
             Some("Remote removed"),
         )
     } else {

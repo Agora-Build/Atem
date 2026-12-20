@@ -13,7 +13,9 @@
 //! plan's fix to row 9): a copy the agent never wrote, stored at the
 //! Station, would read as one the host never wrote (an alarm).
 use super::*;
-use crate::runtime::custody::driver::{AnswerJob, Facts, LinkFacts, ListFacts, Out, Puts};
+use crate::runtime::custody::driver::{
+    AnswerJob, DEFERRED_STOP, Facts, LinkFacts, ListFacts, Out, Puts,
+};
 use crate::runtime::custody::puts::{Answered, CustodyPuts};
 use atem_client::custody::Slot;
 
@@ -141,7 +143,7 @@ impl HostBridge {
     }
 
     /// What the host knows now, for the driver.
-    fn custody_facts(&mut self, now_mono: u64) -> Facts {
+    pub(in crate::runtime::host_bridge) fn custody_facts(&mut self, now_mono: u64) -> Facts {
         let deferred = self.list_deferral();
         let list = self.membership.as_ref().map(|m| {
             let membership = m.membership();
@@ -159,15 +161,18 @@ impl HostBridge {
             } else if m.faulted().is_some() {
                 Some("faulted")
             } else if m.deferred_stop().is_some() {
-                Some("stopped at a deferred entry")
+                Some(DEFERRED_STOP)
             } else {
                 None
             };
+            let host_id = &m.pin_of().host_id;
             ListFacts {
                 head_seq: head.seq,
-                host_trust_gen: membership
-                    .host(&m.pin_of().host_id)
-                    .map(|h| h.host_trust_gen),
+                host_trust_gen: membership.host(host_id).map(|h| h.host_trust_gen),
+                host_removed: crate::session_protocol::membership::host_removed_at(
+                    membership, host_id,
+                )
+                .is_some(),
                 custodians,
                 unreconciled: unreconciled.map(str::to_string),
             }

@@ -1070,9 +1070,9 @@ mod tests {
         let features = crate::runtime::test_hooks::host_features();
         assert_eq!(features, HostFeatures::default());
         assert!(!features.senders);
-        // A local link answers a Station's challenge (design I.5.8) only for
-        // unlock custody, on a host with a pinned list (#234, in every build
-        // since the cutover), never for the control feeds.
+        // The hook off, a host is paired as the link rules read it (relay
+        // only, the owner's decision of 2026-12-20) only with a pinned
+        // list, never for the control feeds.
         assert!(!crate::app::paired_host_for(features, false));
         assert!(crate::app::paired_host_for(features, true));
         let mut r9 = R9Host::default();

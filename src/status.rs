@@ -331,10 +331,13 @@ fn pairing_lines(src: &Sources, pairing: Option<&Pairing>) -> (Line, Line) {
     }
     let trust = trust_note(src, astation_id);
     let verification = match verification(&src.paths.cred, astation_id) {
-        Verification::Verified { safety_code } if verified_this_pairing(src, astation_id) => {
-            format!("verified (safety code {safety_code})")
-        }
-        Verification::Verified { .. } => IN_PROGRESS.into(),
+        Verification::Verified { safety_code } => match this_pairing(src, astation_id) {
+            ThisPairing::Verified => format!("verified (safety code {safety_code})"),
+            ThisPairing::ListUnread => {
+                format!("verified (safety code {safety_code}); {LIST_UNREAD}")
+            }
+            ThisPairing::InProgress => IN_PROGRESS.into(),
+        },
         Verification::NotVerified => "not verified".into(),
         Verification::Revoked { by } => format!("revoked by {by}"),
         Verification::Unknown(error) => format!("unknown ({error})"),
@@ -358,25 +361,56 @@ fn pairing_lines(src: &Sources, pairing: Option<&Pairing>) -> (Line, Line) {
 /// ceremony's pin).
 pub const IN_PROGRESS: &str = "not verified (pairing in progress; if it stopped: atem pair verify)";
 
+/// What the Verification line adds to a verification whose device list
+/// is there but doesn't read (a damaged `membership.json`, or list files
+/// without it): the verification as it stands (`atem pair verify` says
+/// "Already verified" too), the damage on the `Device list:` line.
+pub const LIST_UNREAD: &str = "its device list doesn't read: see Device list";
+
+/// Whether the verification recorded for an Astation is this pairing's
+/// ([`this_pairing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThisPairing {
+    /// Its device list is pinned for this pairing.
+    Verified,
+    /// Device-list files are there, but no pin reads from them: the
+    /// verification stands, as `atem pair verify` takes it
+    /// ([`has_device_list`]).
+    ListUnread,
+    /// No pin yet, or one of an earlier pairing: the new pairing's ceremony
+    /// hasn't replaced the old verification.
+    InProgress,
+}
+
 /// Whether the verification recorded for `astation_id` is this pairing's:
 /// a device list is pinned (`membership::peek_pin`) in the binding's host
 /// trust generation, for the device that verification names. A pin of an
 /// earlier pairing (or none yet) leaves an old verification the new
-/// pairing's ceremony hasn't replaced. Read only; no fallback for state
-/// from before device lists were pinned.
-fn verified_this_pairing(src: &Sources, astation_id: &str) -> bool {
+/// pairing's ceremony hasn't replaced. Device-list files with no pin that
+/// reads are a list that doesn't read, not a pairing in progress (`atem
+/// unpair` removes them all). Read only; no fallback for state from before
+/// device lists were pinned.
+fn this_pairing(src: &Sources, astation_id: &str) -> ThisPairing {
     let Ok(Some(binding)) = crate::pairing::load(src).map(|state| state.binding) else {
-        return false;
+        return ThisPairing::InProgress;
     };
     let Some((_, pin)) = crate::session_protocol::membership::peek_pin(&src.paths.pairing) else {
-        return false;
+        return if has_device_list(src) {
+            ThisPairing::ListUnread
+        } else {
+            ThisPairing::InProgress
+        };
     };
     let entry = TrustStore::load_from(&src.paths.cred.trust)
         .ok()
         .and_then(|trust| trust.verified(astation_id).map(|e| e.device_id.clone()));
-    entry.is_some_and(|device_id| {
+    if entry.is_some_and(|device_id| {
         pin.host_trust_gen == binding.host_trust_gen && pin.host_id == device_id
-    })
+    }) {
+        ThisPairing::Verified
+    } else {
+        ThisPairing::InProgress
+    }
 }
 
 /// The Pairing line's trust generation: `, trust gen N` for the binding with
@@ -735,9 +769,11 @@ fn passive_custody_line(
     if matches!(status.list.state.as_str(), "not_verified" | "not_pinned") {
         return None;
     }
-    // A list read that no longer holds this host (a `remove_host` of it):
-    // custody stopped.
-    if status.list.head_seq.is_some() && status.list.host_trust_gen.is_none() {
+    // A list read that no longer holds this host (a `remove_host` of it,
+    // `membership::host_removed_at`): custody stopped. Said only of an
+    // open list: a frozen or held one, or one with a write to replay, is
+    // that first (the `Device list:` line).
+    if status.list.state == "open" && status.list.host_removed {
         return Some(Line::new(
             crate::session_protocol::membership::HOST_REMOVED_CUSTODY,
         ));
@@ -867,6 +903,8 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
     // host-work design III.5), as the runtime shows it; and on a removed
     // host, that its link is Astation's at most, never an r9 route.
     let suspended = status.suspended.as_deref();
+    let routed_removed =
+        removed.then_some(crate::session_protocol::membership::HOST_REMOVED_ROUTED);
     let removed = removed.then_some(crate::session_protocol::membership::HOST_REMOVED_RELAY);
     let note = |parts: &[Option<&str>]| {
         let parts: Vec<&str> = parts.iter().flatten().copied().collect();
@@ -883,7 +921,7 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
                 status.relay.as_deref(),
                 Some("no Astation"),
                 suspended,
-                removed
+                routed_removed
             ])
         ),
         (true, Some(Transport::Relay)) => format!(
@@ -1881,6 +1919,48 @@ pub(crate) mod tests {
         );
     }
 
+    /// #292's review: device-list files whose `membership.json` doesn't
+    /// read (damaged, or left without it) are no pairing in progress. The
+    /// Verification line shows the verification as it stands, as `atem
+    /// pair verify` takes it ("Already verified"), and points to the
+    /// `Device list:` line, which names the damage.
+    #[test]
+    fn a_damaged_device_list_keeps_the_verification_and_points_to_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION);
+        write_trust(dir.path(), Some(ASTATION), None);
+        pin_list_for(dir.path(), "account", "device");
+        let pairing = ProfilePaths::in_dir(dir.path()).pairing;
+        let verified = format!("verified (safety code MN3H-A74N-FJE4); {LIST_UNREAD}");
+        // A damaged list.
+        crate::paths::write_test_file(&pairing.membership, b"{damaged");
+        let damaged = report(dir.path());
+        assert_eq!(damaged.verification.value, verified);
+        let list = damaged.device_list.expect("a Device list line").value;
+        assert!(list.starts_with("failed ("), "{list}");
+        let src = Sources::in_dir(dir.path());
+        assert!(matches!(
+            verify_start(&src),
+            Ok(VerifyStart::AlreadyVerified(_))
+        ));
+        // List files without the list: the same.
+        std::fs::remove_file(&pairing.membership).unwrap();
+        assert!(crate::session_protocol::membership::has_device_list_files(
+            &pairing
+        ));
+        let leftovers = report(dir.path());
+        assert_eq!(leftovers.verification.value, verified);
+        let list = leftovers.device_list.expect("a Device list line").value;
+        assert!(
+            list.starts_with("failed (device-list files without the list)"),
+            "{list}"
+        );
+        assert!(matches!(
+            verify_start(&src),
+            Ok(VerifyStart::AlreadyVerified(_))
+        ));
+    }
+
     #[test]
     fn revoked_is_shown_with_the_revoking_astation() {
         let dir = tempfile::tempdir().unwrap();
@@ -2747,6 +2827,45 @@ pub(crate) mod tests {
                 "this host was removed from the device list: custody stopped; pair again (atem unpair, then atem pair)"
             ))
         );
+        // #292's review: frozen as well, the list's state comes first, on
+        // both lines (the custody line no longer claims the removal).
+        let pairing = ProfilePaths::in_dir(dir.path()).pairing;
+        crate::paths::write_test_file(&pairing.freeze, b"{damaged");
+        let frozen = self::report(dir.path());
+        let list = frozen.device_list.expect("a Device list line").value;
+        assert!(list.starts_with("frozen ("), "{list}");
+        assert_ne!(
+            frozen.custody.map(|line| line.value).as_deref(),
+            Some(crate::session_protocol::membership::HOST_REMOVED_CUSTODY)
+        );
+    }
+
+    /// #292's review: a link the relay routed (no Astation) before this
+    /// host was removed from its list: the relay holds it, nothing is
+    /// served on it; never "Astation only" beside "no Astation".
+    #[test]
+    fn a_routed_link_of_a_removed_host_says_nothing_is_served() {
+        use crate::runtime::protocol::DeviceListStatus;
+        let routed = RuntimeStatus {
+            astation: false,
+            routed: true,
+            list_pinned: true,
+            device_list: Some(DeviceListStatus {
+                state: "removed".into(),
+                ..Default::default()
+            }),
+            ..connected(Transport::Relay)
+        };
+        let [authorization, relay, _] = lines(&running(routed));
+        assert_eq!(
+            authorization,
+            "not authorized (this host was removed from the device list)"
+        );
+        assert_eq!(
+            relay,
+            "routed via relay (station.agora.build as Genie-dc1649f-956631ec; no Astation; nothing served: removed from the device list)"
+        );
+        assert!(!relay.contains("Astation only"), "{relay}");
     }
 
     /// §R9.7b: a relay link routed for r9 only, no Astation.
