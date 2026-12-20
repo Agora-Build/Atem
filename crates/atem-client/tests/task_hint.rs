@@ -272,7 +272,11 @@ fn the_sealed_plaintext() {
     assert!(sign(&plain(TASK_ID, WorkState::Failed, &detail_at_the_bound())).is_ok());
     // The host's cut: control and format characters left out, then back to
     // a whole character within 256 bytes.
-    assert_eq!(push::task_hint_detail("a\u{7}b\u{200b}c\nd"), "abcd");
+    assert_eq!(push::task_hint_detail("a\u{7}b\u{200b}c\nd"), "abc d");
+    assert_eq!(
+        push::task_hint_detail("two\r\n\tlines, \nthen\tone"),
+        "two lines, then one"
+    );
     let long = "é".repeat(200);
     let cut = push::task_hint_detail(&long);
     assert_eq!(cut.len(), 256);

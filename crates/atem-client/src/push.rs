@@ -2229,17 +2229,22 @@ pub struct TaskPlain {
     pub detail: String,
 }
 
-/// The `detail` a host seals for a task whose detail is `detail`: every
-/// control (Cc) and format (Cf) character left out, then cut back to a
-/// whole character within [`MAX_TASK_DETAIL_BYTES`] (Atem's reading, for
-/// Astation's agreement: the hint is a notification; `work_query` reads the
-/// detail whole).
+/// The `detail` a host seals for a task whose detail is `detail`: a line
+/// feed, carriage return or tab becomes a space (a run of them, or one
+/// after a space, one space), every other control (Cc) and format (Cf)
+/// character is left out, then the text is cut back to a whole character
+/// within [`MAX_TASK_DETAIL_BYTES`] (Atem's reading, for Astation's
+/// agreement: the hint is a notification; `work_query` reads the detail
+/// whole).
 pub fn task_hint_detail(detail: &str) -> String {
     let mut out = String::new();
-    for c in detail
-        .chars()
-        .filter(|c| !c.is_control() && !crate::session::framing::is_format(*c))
-    {
+    for c in detail.chars() {
+        let c = match c {
+            '\n' | '\r' | '\t' if out.ends_with(' ') => continue,
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() || crate::session::framing::is_format(c) => continue,
+            c => c,
+        };
         if out.len() + c.len_utf8() > MAX_TASK_DETAIL_BYTES {
             break;
         }

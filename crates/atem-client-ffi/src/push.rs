@@ -15,7 +15,7 @@
 //! returns each kind's own sealed content. A task's later hint dominates its
 //! earlier one in a `PushHintBook` (`IgnoredAfterResolved`).
 //!
-//! The third kind, `unlock_requested` (unlock custody, e2e-encryption.md
+//! The fourth kind, `unlock_requested` (unlock custody, e2e-encryption.md
 //! "Unlock custody (#234)": an unlock custodian is asked to answer one
 //! unlock request), has its own verifier and object, `verify_unlock_hint`
 //! and `UnlockHint` (`verify_push_hint` refuses it `malformed`, as the

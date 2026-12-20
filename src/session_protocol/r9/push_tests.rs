@@ -1887,8 +1887,8 @@ fn a_task_hint_needs_host_task_hints_and_a_recipient() {
 }
 
 /// A detail longer than the hint's bound is cut back to a whole character
-/// within 256 bytes, its control and format characters left out; the task's
-/// own detail stays whole (`work_query`).
+/// within 256 bytes, a line break a space and its other control and format
+/// characters left out; the task's own detail stays whole (`work_query`).
 #[test]
 fn a_task_hint_cuts_a_long_detail() {
     let mut rig = task_rig();
@@ -1902,7 +1902,7 @@ fn a_task_hint_cuts_a_long_detail() {
     let opened = task_hints(&rig, &out[0])[0]
         .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
         .unwrap();
-    assert!(opened.detail.starts_with("twolinesé"));
+    assert!(opened.detail.starts_with("two linesé"));
     assert!(opened.detail.len() <= 256 && opened.detail.len() >= 255);
 }
 
