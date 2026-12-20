@@ -488,6 +488,178 @@ struct Host<'a> {
     registry_seq: Option<u64>,
     registry_dropped: u64,
     registry_error: Option<String>,
+    /// The host's chat heartbeats, treated as never sent.
+    heartbeats: Heartbeats,
+}
+
+/// The host's chat status resend (`HostBridge::heartbeats`' `HEARTBEAT`):
+/// on real time, 15 s after a conversation opened and 15 s after each
+/// resend, whatever else it got meanwhile.
+const HOST_HEARTBEAT: Duration = Duration::from_secs(15);
+/// What the runner allows a heartbeat to come early by, as it times them.
+const HEARTBEAT_SLACK: Duration = Duration::from_secs(2);
+
+/// The host's chat heartbeat, which the scenarios don't model and a long
+/// scenario on a loaded runner meets (fixtures/schema.md "Chat
+/// heartbeats"): a `status` is treated as never sent when, and only when,
+/// it equals the conversation's status as last sent (its `opened`'s or its
+/// last `status`'s: state, `since` and detail; a real change always moves
+/// one of them), its `sequence` is exactly one above the conversation's
+/// last, and it comes no earlier than its place in the host's schedule:
+/// the k-th one at least k × [`HOST_HEARTBEAT`] after the runner sent the
+/// conversation's `open` (the host opened it after that), less
+/// [`HEARTBEAT_SLACK`]. It is dropped, and the conversation's later
+/// sequences are lowered by the heartbeats dropped, so the fixtures'
+/// sequences hold; an `opened` starts the stream afresh. Anything else (an
+/// early or repeated status, one out of sequence) stays queued: the
+/// scenario fails unless it expects it.
+#[derive(Default)]
+struct Heartbeats {
+    /// When the runner sent each conversation's latest `open`.
+    opening: HashMap<String, Instant>,
+    conversations: HashMap<String, Beats>,
+}
+
+/// One conversation, since its `opened`.
+struct Beats {
+    /// When the runner sent its `open` (else when it read the `opened`).
+    opened_at: Instant,
+    /// Its status as last sent.
+    status: Value,
+    /// Its last sequence, as sent.
+    sequence: u64,
+    /// The heartbeats dropped.
+    dropped: u64,
+}
+
+impl Heartbeats {
+    /// The runner sends `conversation`'s `open` at `now`.
+    fn opening(&mut self, conversation: &str, now: Instant) {
+        self.opening.insert(conversation.to_string(), now);
+    }
+
+    /// True for a heartbeat (`value`, an agentChat message read at `now`,
+    /// dropped); any other has its sequence lowered.
+    fn take(&mut self, value: &mut Value, now: Instant) -> bool {
+        let data = &mut value["data"];
+        let conversation = data["conversationId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let status = |d: &Value| json!([d["state"], d["since"], d.get("detail")]);
+        let sequence = data["sequence"].as_u64();
+        if data["op"] == "opened" {
+            let opened_at = self.opening.remove(&conversation).unwrap_or(now);
+            self.conversations.insert(
+                conversation,
+                Beats {
+                    opened_at,
+                    status: status(&data["status"]),
+                    sequence: sequence.unwrap_or(0),
+                    dropped: 0,
+                },
+            );
+            return false;
+        }
+        let Some(beats) = self.conversations.get_mut(&conversation) else {
+            return false;
+        };
+        if data["op"] == "status" {
+            let now_status = status(data);
+            let due = beats.opened_at + HOST_HEARTBEAT * (beats.dropped as u32 + 1);
+            if now_status == beats.status
+                && sequence == Some(beats.sequence + 1)
+                && now + HEARTBEAT_SLACK >= due
+            {
+                beats.sequence += 1;
+                beats.dropped += 1;
+                return true;
+            }
+            beats.status = now_status;
+        }
+        if let Some(seq) = sequence {
+            beats.sequence = seq;
+            data["sequence"] = json!(seq.saturating_sub(beats.dropped));
+        }
+        false
+    }
+}
+
+/// The chat heartbeat as the runner reads it: a status repeated unchanged,
+/// in sequence and on the host's schedule, is dropped and the later
+/// sequences lowered; an early repeat, one out of sequence, a changed
+/// status and another conversation's are kept; a new `opened` starts
+/// afresh.
+#[test]
+fn a_chat_heartbeat_is_treated_as_never_sent() {
+    let chat = |conv: &str, data: Value| {
+        let mut data = data;
+        data["conversationId"] = json!(conv);
+        json!({"type": "agentChat", "data": data})
+    };
+    let ready = json!({"state": "ready", "since": 5});
+    let status = |seq: u64| {
+        chat(
+            "c1",
+            json!({"op": "status", "sequence": seq, "state": "ready", "since": 5}),
+        )
+    };
+    let t0 = Instant::now();
+    let at = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut h = Heartbeats::default();
+    h.opening("c1", t0);
+    let mut opened = chat(
+        "c1",
+        json!({"op": "opened", "sequence": 0, "status": ready}),
+    );
+    assert!(!h.take(&mut opened, at(1)));
+    let mut end = chat("c1", json!({"op": "history_end", "sequence": 1}));
+    assert!(!h.take(&mut end, at(1)));
+    // Too early for the host's schedule: kept, nothing lowered.
+    let mut early = status(2);
+    assert!(!h.take(&mut early, at(5)), "an early repeat");
+    assert_eq!(early["data"]["sequence"], 2);
+    // On schedule (15 s after the open, less the slack): dropped.
+    let mut beat = status(3);
+    assert!(h.take(&mut beat, at(13)), "the first heartbeat");
+    let mut message = chat("c1", json!({"op": "message", "sequence": 4}));
+    assert!(!h.take(&mut message, at(14)));
+    assert_eq!(message["data"]["sequence"], 3, "lowered");
+    // Out of sequence (one skipped), on schedule: kept.
+    let mut skipped = status(6);
+    assert!(!h.take(&mut skipped, at(29)), "out of sequence");
+    assert_eq!(skipped["data"]["sequence"], 5);
+    // The second heartbeat: 30 s after the open, not 15 s after the first.
+    let mut second = status(7);
+    assert!(!h.take(&mut second, at(20)), "before its place");
+    let mut third = status(8);
+    assert!(h.take(&mut third, at(29)), "the second heartbeat");
+    // A change is kept, and is the status a heartbeat repeats from then.
+    let mut working = chat(
+        "c1",
+        json!({"op": "status", "sequence": 9, "state": "working", "since": 9}),
+    );
+    assert!(!h.take(&mut working, at(40)), "a change");
+    assert_eq!(working["data"]["sequence"], 7);
+    let mut again = chat(
+        "c1",
+        json!({"op": "status", "sequence": 10, "state": "working", "since": 9}),
+    );
+    assert!(h.take(&mut again, at(44)), "the third heartbeat");
+    // Another conversation's sequences are its own.
+    let mut other = chat("c2", json!({"op": "message", "sequence": 6}));
+    assert!(!h.take(&mut other, at(44)));
+    assert_eq!(other["data"]["sequence"], 6);
+    // A reopen starts afresh: its first repeat is early again.
+    h.opening("c1", at(50));
+    let mut reopened = chat(
+        "c1",
+        json!({"op": "opened", "sequence": 0, "status": ready}),
+    );
+    assert!(!h.take(&mut reopened, at(50)));
+    let mut first = status(1);
+    assert!(!h.take(&mut first, at(51)), "early after the reopen");
+    assert_eq!(first["data"]["sequence"], 1, "a new stream");
 }
 
 fn replace_strings(v: &mut Value, pairs: &[(String, String)], forward: bool) {
@@ -779,6 +951,7 @@ impl<'a> Host<'a> {
             registry_seq: None,
             registry_dropped: 0,
             registry_error: None,
+            heartbeats: Heartbeats::default(),
         };
         me.wait_sessions_ready()?;
         let attachment = me.client_setup["attachment_gen"]
@@ -983,6 +1156,9 @@ impl<'a> Host<'a> {
         if family == "terminal" && op == "frame" {
             return;
         }
+        if family == "agentChat" && self.heartbeats.take(&mut value, Instant::now()) {
+            return;
+        }
         if family == "session"
             && matches!(op.as_str(), "sessions" | "session_changed")
             && self.last_message_only(&mut value)
@@ -1130,6 +1306,12 @@ impl<'a> Host<'a> {
 
     fn send(&mut self, json: &Value) {
         let mut message = json.clone();
+        if message["type"] == "agentChat" && message["data"]["op"] == "open" {
+            let conversation = message["data"]["conversationId"]
+                .as_str()
+                .unwrap_or_default();
+            self.heartbeats.opening(conversation, Instant::now());
+        }
         if message["type"] == "agentChat" && message["data"]["op"] == "close" {
             let conversation = &message["data"]["conversationId"];
             self.conversations.retain(|c| conversation != c.as_str());
@@ -1557,8 +1739,30 @@ impl<'a> Host<'a> {
     /// r8 `recover` (as the core runner does it): sends `request`, takes
     /// its pages following each `history_end`'s `next` until `end`, checks
     /// each page's sequences and bounds; the messages must be
-    /// `message_ids` exactly.
+    /// `message_ids` exactly. r8 §B: a page is built in one step, its
+    /// envelopes at consecutive sequences with no live event between them;
+    /// a live event before a page's first envelope (a `status`, a live
+    /// `message`) is legal, sequenced before that envelope. It is set
+    /// aside and queued again once the pages are read, for the scenario to
+    /// expect (or `finish` to report); fixtures/schema.md `recover`. Any
+    /// other message there, or a live event sequenced after the page's
+    /// first envelope, fails.
     fn recover(&mut self, step: &Map<String, Value>) -> Result<(), String> {
+        let mut aside = Vec::new();
+        let result = self.recover_pages(step, &mut aside);
+        for msg in aside.into_iter().rev() {
+            self.queue.push_front(msg);
+        }
+        result
+    }
+
+    /// [`Host::recover`], the live events read before a page's first
+    /// envelope put in `aside`.
+    fn recover_pages(
+        &mut self,
+        step: &Map<String, Value>,
+        aside: &mut Vec<Value>,
+    ) -> Result<(), String> {
         let request = step["request"].clone();
         let data = request["data"].clone();
         let want = step["message_ids"].clone();
@@ -1584,13 +1788,33 @@ impl<'a> Host<'a> {
             let mut ids = Vec::new();
             let (mut content, mut wire) = (0u64, 0u64);
             let mut sequence: Option<u64> = None;
+            // This page's live events read before its first envelope.
+            let before = aside.len();
             let end = loop {
                 let msg = self.next_chat()?;
-                wire += serde_json::to_vec(&msg).map_or(0, |v| v.len()) as u64;
                 let d = &msg["data"];
+                let paged = matches!(d["op"].as_str(), Some("message") if d["history"] == true)
+                    || d["op"] == "history_end";
+                let live = matches!(d["op"].as_str(), Some("message") if d["history"] != true)
+                    || d["op"] == "status";
+                if sequence.is_none() && live {
+                    aside.push(msg);
+                    continue;
+                }
+                wire += serde_json::to_vec(&msg).map_or(0, |v| v.len()) as u64;
                 let seq = d["sequence"].as_u64().ok_or(format!("unsequenced {msg}"))?;
                 if sequence.is_some_and(|s| seq != s + 1) {
                     return Err(format!("sequence {seq} after {sequence:?}"));
+                }
+                if sequence.is_none()
+                    && paged
+                    && let Some(late) = aside[before..]
+                        .iter()
+                        .find(|m| m["data"]["sequence"].as_u64().is_none_or(|s| s >= seq))
+                {
+                    return Err(format!(
+                        "a live event read before the page, not sequenced before its first envelope ({seq}): {late}"
+                    ));
                 }
                 sequence = Some(seq);
                 match d["op"].as_str() {

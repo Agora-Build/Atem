@@ -81,20 +81,29 @@ fn a_hard_refusal_drops_the_credential_at_once() {
 
 /// `cred_unavailable` keeps the last credential until its window since
 /// the last refresh that resolved it ends, then drops it
-/// (`cred_unavailable`).
+/// (`cred_unavailable`); a resolve starts the window again. Time is moved
+/// (`advance_clock`), never slept on: a loaded runner overshoots a sleep,
+/// and the window's real length leaves minutes for any stall.
 #[test]
 fn unavailable_keeps_the_credential_for_its_window() {
-    let source = CredSource::keeping(credential(KEY), Duration::from_millis(300));
+    assert_eq!(KEEP_UNAVAILABLE, Duration::from_secs(600));
+    let half = KEEP_UNAVAILABLE / 2;
+    let source = CredSource::new(credential(KEY));
     source.refused(Refusal::CredUnavailable);
     assert_eq!(value_of(&source).as_deref(), Some(KEY));
-    std::thread::sleep(Duration::from_millis(400));
+    advance_clock(half);
+    assert_eq!(value_of(&source).as_deref(), Some(KEY), "within its window");
+    advance_clock(half);
     assert_eq!(source.current().err(), Some(ProxyRefusal::Unavailable));
-    // A resolve restarts the window.
+    // A resolve restarts the window: kept half of it on (the first
+    // resolve's window long over), dropped at its end.
     source.resolved(credential(KEY));
-    std::thread::sleep(Duration::from_millis(200));
+    advance_clock(half);
     source.expire();
-    assert!(source.holds());
-    assert_eq!(KEEP_UNAVAILABLE, Duration::from_secs(600));
+    assert!(source.holds(), "the window restarted");
+    advance_clock(half);
+    source.expire();
+    assert!(!source.holds(), "and ends");
 }
 
 /// An upstream 401 for the credential held asks a refresh at once; one for
@@ -127,12 +136,9 @@ fn times(every: Duration, answer_wait: Duration) -> CredTimes {
 #[test]
 fn refreshes_are_asked_when_due_and_answered_by_seq() {
     let source = CredSource::new(credential(KEY));
-    let mut r = Refreshes::new(
-        source.clone(),
-        times(Duration::from_millis(200), ANSWER_WAIT),
-    );
+    let mut r = Refreshes::new(source.clone(), times(REFRESH_EVERY, ANSWER_WAIT));
     assert_eq!(r.due(true), Due::Nothing, "just resolved");
-    std::thread::sleep(Duration::from_millis(250));
+    advance_clock(REFRESH_EVERY);
     assert_eq!(r.due(true), Due::Ask(1));
     assert_eq!(r.due(true), Due::Nothing, "one at a time");
     // Another seq's answer is dropped; its own applies.
@@ -243,15 +249,12 @@ fn with_no_broker_the_cred_agent_is_asked() {
 #[test]
 fn an_unanswered_refresh_asks_the_cred_agent() {
     let source = CredSource::new(credential(KEY));
-    let mut r = Refreshes::new(
-        source.clone(),
-        times(Duration::ZERO, Duration::from_millis(100)),
-    );
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
     let Due::Ask(seq) = r.due(true) else {
         panic!("a refresh is due")
     };
     assert_eq!(r.due(true), Due::Nothing);
-    std::thread::sleep(Duration::from_millis(150));
+    advance_clock(ANSWER_WAIT);
     assert_eq!(r.due(true), Due::Probe);
     assert!(r.probed(AgentState::Locked));
     r.credential(seq, credential(KEY));
@@ -265,7 +268,7 @@ fn a_probe_older_than_a_resolve_drops_nothing() {
     let source = CredSource::new(credential(KEY));
     let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT));
     assert_eq!(r.due(false), Due::Probe);
-    std::thread::sleep(Duration::from_millis(5));
+    advance_clock(Duration::from_millis(5));
     source.resolved(credential(NEWER));
     assert!(!r.probed(AgentState::Locked));
     assert_eq!(value_of(&source).as_deref(), Some(NEWER));

@@ -1,9 +1,16 @@
 //! The `credentials` launch mode end to end in this process: a session
 //! whose worker (served here, `Launcher::InProcess`) runs the key proxy, a
-//! `/bin/sh` agent that records its environment and sends requests through
-//! the proxy with Python's `urllib`, a fake upstream on 127.0.0.1 (`http`,
-//! which test builds allow), and a fake resolver for the refreshes. Dummy
-//! keys only.
+//! `/bin/sh` agent that records its environment, requests sent through the
+//! proxy with that environment (as the agent's own client sends them), a
+//! fake upstream on 127.0.0.1 (`http`, which test builds allow), and a fake
+//! resolver for the refreshes. Dummy keys only.
+//!
+//! The agent runs shell builtins only and the requests go from this
+//! process, so no program starts after the agent's shell. The agent used to
+//! send them with Python: on the macOS x86_64 job (Rosetta on an arm64
+//! runner) the suite's first starts of `/usr/bin/python3` take about a
+//! minute, the agent-auth tests' fake CLIs starting it at the same time,
+//! and the first request's 60 s wait ran out with nothing wrong in Atem.
 use super::*;
 use crate::runtime::adopt::{Adoption, SpawnRequest, SpawnWorkspace};
 use crate::runtime::broker::{BrokerSession, InProcess, Launcher, SessionState};
@@ -113,37 +120,13 @@ fn credential(value: &str, upstream: &str) -> WireCredential {
     }
 }
 
-/// The agent: records its environment (written whole, then renamed: the
-/// test waits for the file, and a redirect alone creates it before `env`
-/// writes a byte), then for each `req-<n>` file sends
-/// one request through the key proxy (`ANTHROPIC_BASE_URL`, its
-/// `ANTHROPIC_AUTH_TOKEN` as a bearer token, `NO_PROXY` honoured) and
-/// writes `resp-<n>` with its status and body.
+/// The agent: records its pid and its environment (`export -p`, then a
+/// marker once it is whole), then waits for its end. Shell builtins only:
+/// it starts no other program.
 const AGENT: &str = r#"#!/bin/sh
-env > "$AGENT_DIR/env.tmp" && mv "$AGENT_DIR/env.tmp" "$AGENT_DIR/env.txt"
-exec python3 -I -c '
-import os, sys, time, urllib.request, urllib.error
-d = os.environ["AGENT_DIR"]
-n = 1
-while True:
-    q = os.path.join(d, "req-%d" % n)
-    if not os.path.exists(q):
-        time.sleep(0.05)
-        continue
-    r = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", data=b"{}", method="POST",
-        headers={"Authorization": "Bearer " + os.environ["ANTHROPIC_AUTH_TOKEN"], "content-type": "application/json"})
-    try:
-        with urllib.request.urlopen(r, timeout=10) as a:
-            out = "%d %s" % (a.status, a.read().decode())
-    except urllib.error.HTTPError as e:
-        out = "%d %s" % (e.code, e.read().decode())
-    except Exception as e:
-        out = "0 %s" % e
-    with open(os.path.join(d, "resp-%d.tmp" % n), "w") as f:
-        f.write(out)
-    os.replace(os.path.join(d, "resp-%d.tmp" % n), os.path.join(d, "resp-%d" % n))
-    n += 1
-'
+echo $$ > "$AGENT_DIR/pid"
+export -p > "$AGENT_DIR/env.txt" && : > "$AGENT_DIR/env.done"
+while read -r line; do :; done
 "#;
 
 struct Rig {
@@ -152,6 +135,12 @@ struct Rig {
     sessions: BTreeMap<SessionId, BrokerSession>,
     sid: SessionId,
     next: usize,
+    /// What the upstream saw (for a wait's report).
+    seen: Arc<Mutex<Vec<Seen>>>,
+    /// The agent's client: straight to the proxy (never a proxy of the
+    /// host's: the agent's `NO_PROXY` names it), a fresh connection per
+    /// request.
+    client: reqwest::Client,
 }
 
 impl Rig {
@@ -227,14 +216,26 @@ impl Rig {
             sessions: BTreeMap::from([(sid.clone(), session)]),
             sid,
             next: 1,
+            seen: upstream.seen.clone(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(0)
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap(),
         };
-        rig.until(|r| r.agent_dir.join("env.txt").exists()).await;
+        rig.until("the agent's environment", |r| {
+            r.agent_dir.join("env.done").exists()
+        })
+        .await;
         rig
     }
 
-    /// Pumps the sessions and runs the refresh pass until `done` holds.
+    /// Pumps the sessions and runs the refresh pass until `done` holds;
+    /// past 60 s, a panic naming `what` and saying what the rig sees.
     async fn until_with(
         &mut self,
+        what: &str,
         resolver: Option<&Resolver>,
         mut done: impl FnMut(&Self) -> bool,
     ) {
@@ -249,25 +250,117 @@ impl Rig {
             if done(self) {
                 return;
             }
-            assert!(tokio::time::Instant::now() < deadline, "not reached");
+            if tokio::time::Instant::now() >= deadline {
+                panic!("{what}: not reached in 60 s\n{}", self.report());
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    async fn until(&mut self, done: impl FnMut(&Self) -> bool) {
-        self.until_with(None, done).await;
+    async fn until(&mut self, what: &str, done: impl FnMut(&Self) -> bool) {
+        self.until_with(what, None, done).await;
     }
 
-    /// One request of the agent's through the proxy: its status and body.
+    /// What a wait that timed out leaves to go on: the agent's files,
+    /// whether it and the key proxy are alive, each session's state and
+    /// refreshes, what reached the upstream. Never a key.
+    fn report(&self) -> String {
+        let mut out = String::new();
+        let read = |name: &str| std::fs::read_to_string(self.agent_dir.join(name)).ok();
+        let mut files: Vec<String> = std::fs::read_dir(&self.agent_dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        out += &format!("agent files: {files:?}\n");
+        let pid = read("pid").and_then(|p| p.trim().parse::<libc::pid_t>().ok());
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = pid.map(|p| unsafe { libc::kill(p, 0) } == 0);
+        out += &format!("agent pid: {pid:?}, alive: {alive:?}\n");
+        let base = read("env.txt").and_then(|env| {
+            var(&env, "ANTHROPIC_BASE_URL").map(|b| b.trim_start_matches("http://").to_owned())
+        });
+        let proxy = base.as_deref().map(|addr| {
+            match addr
+                .parse::<std::net::SocketAddr>()
+                .map(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(1)))
+            {
+                Ok(Ok(_)) => format!("{addr} accepts connections"),
+                Ok(Err(e)) => format!("{addr}: {e}"),
+                Err(e) => format!("{addr}: {e}"),
+            }
+        });
+        out += &format!("key proxy: {proxy:?}\n");
+        for (sid, s) in &self.sessions {
+            out += &format!(
+                "session {sid}: {:?} ({:?}), worker connected: {}, cred: {}\n",
+                s.state,
+                s.exit_status,
+                s.worker_sender().is_some(),
+                s.cred.as_ref().map_or("none".to_string(), |c| format!(
+                    "project {:?}, refresh asked {:?}, resolving {}",
+                    c.project,
+                    c.asked,
+                    c.busy.load(Ordering::SeqCst)
+                )),
+            );
+        }
+        let seen: Vec<String> = self
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let key = match s.api_key.as_deref() {
+                    Some(KEY) => "KEY",
+                    Some(NEWER) => "NEWER",
+                    Some(_) => "another key",
+                    None => "no key",
+                };
+                format!("{} with {key}", s.path)
+            })
+            .collect();
+        out += &format!("upstream saw: {seen:?}");
+        out
+    }
+
+    /// One request through the key proxy as the agent's client sends one:
+    /// to its `ANTHROPIC_BASE_URL`, its `ANTHROPIC_AUTH_TOKEN` as a bearer
+    /// token. Its status and body (status 0 and the error when no answer
+    /// came).
     async fn request(&mut self, resolver: Option<&Resolver>) -> (u16, String) {
         let n = self.next;
         self.next += 1;
-        std::fs::write(self.agent_dir.join(format!("req-{n}")), "").unwrap();
-        let resp = self.agent_dir.join(format!("resp-{n}"));
-        self.until_with(resolver, |_| resp.exists()).await;
-        let text = std::fs::read_to_string(&resp).unwrap();
-        let (status, body) = text.split_once(' ').unwrap();
-        (status.parse().unwrap(), body.to_string())
+        let env = self.env_text();
+        let base = var(&env, "ANTHROPIC_BASE_URL").expect("the agent's base URL");
+        let token = var(&env, "ANTHROPIC_AUTH_TOKEN").expect("the agent's token");
+        let sent = self
+            .client
+            .post(format!("{base}/v1/messages"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send();
+        let answer: Arc<Mutex<Option<(u16, String)>>> = Arc::default();
+        let out = answer.clone();
+        tokio::spawn(async move {
+            let got = match sent.await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    (status, resp.text().await.unwrap_or_else(|e| e.to_string()))
+                }
+                Err(e) => (0, e.to_string()),
+            };
+            *out.lock().unwrap() = Some(got);
+        });
+        self.until_with(&format!("request {n}"), resolver, |_| {
+            answer.lock().unwrap().is_some()
+        })
+        .await;
+        answer.lock().unwrap().take().unwrap()
     }
 
     fn env_text(&self) -> String {
@@ -279,18 +372,58 @@ impl Rig {
     }
 }
 
-fn var<'a>(env: &'a str, name: &str) -> Option<&'a str> {
-    env.lines()
-        .find_map(|line| line.strip_prefix(&format!("{name}=")))
+/// `name`'s value in the agent's `export -p` (each shell's form: dash's
+/// and zsh's `export NAME='value'`, bash's `export NAME="value"` or
+/// `declare -x NAME="value"`).
+fn var(env: &str, name: &str) -> Option<String> {
+    env.lines().find_map(|line| {
+        let line = line
+            .strip_prefix("export ")
+            .or_else(|| line.strip_prefix("declare -x "))?;
+        let (n, value) = line.split_once('=')?;
+        (n == name).then(|| unquote(value))
+    })
+}
+
+/// One shell word as `export -p` quotes it: `'…'` as it is; `"…"` with
+/// a backslash dropped before `$`, a backtick, `"` or a backslash; a
+/// character a bare backslash escapes as itself.
+fn unquote(word: &str) -> String {
+    let mut out = String::new();
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => out.extend(chars.by_ref().take_while(|&c| c != '\'')),
+            '"' => {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some(e @ ('$' | '`' | '"' | '\\')) => out.push(e),
+                            Some(e) => {
+                                out.push('\\');
+                                out.push(e);
+                            }
+                            None => out.push('\\'),
+                        },
+                        c => out.push(c),
+                    }
+                }
+            }
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The agent sees only the proxy's address and its session token (no key
-/// anywhere in its environment, `NO_PROXY` kept and extended); its request
-/// reaches the upstream with the real key as `x-api-key` and never its
-/// token; an upstream 401 has the worker ask for the credential again at
-/// once, and the next request carries the one resolved; `atem cred lock`
-/// (`drop_all`) has the proxy refuse `cred_locked` (503) without reaching
-/// the upstream.
+/// anywhere in its environment, `NO_PROXY` kept and extended); a request
+/// with them reaches the upstream with the real key as `x-api-key` and
+/// never the token; an upstream 401 has the worker ask for the credential
+/// again at once, and the next request carries the one resolved; `atem
+/// cred lock` (`drop_all`) has the proxy refuse `cred_locked` (503) without
+/// reaching the upstream.
 #[tokio::test]
 async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
     let upstream = Upstream::start().await;
@@ -299,11 +432,11 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
     assert!(!env.contains(KEY), "the key in the agent's environment");
     let base = var(&env, "ANTHROPIC_BASE_URL").unwrap();
     assert!(base.starts_with("http://127.0.0.1:"), "{base}");
-    let token = var(&env, "ANTHROPIC_AUTH_TOKEN").unwrap().to_string();
+    let token = var(&env, "ANTHROPIC_AUTH_TOKEN").unwrap();
     assert_eq!(token.len(), 64, "128+ random bits");
     assert!(var(&env, "ANTHROPIC_API_KEY").is_none());
     assert_eq!(
-        var(&env, "NO_PROXY"),
+        var(&env, "NO_PROXY").as_deref(),
         Some("corp.example,127.0.0.1,localhost")
     );
     assert!(rig.session().cred.is_some());
@@ -323,7 +456,7 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
     upstream.status.store(401, Ordering::SeqCst);
     let (status, _) = rig.request(Some(&as_resolver)).await;
     assert_eq!(status, 401);
-    rig.until_with(Some(&as_resolver), |_| {
+    rig.until_with("the refresh the 401 asks for", Some(&as_resolver), |_| {
         resolver.calls.load(Ordering::SeqCst) >= 1
     })
     .await;
@@ -371,8 +504,10 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
     }
     assert!(served, "an unlock didn't bring the credential back");
     rig.session().stop().unwrap();
-    rig.until(|r| r.sessions[&r.sid].state != SessionState::Running)
-        .await;
+    rig.until("the agent's stop", |r| {
+        r.sessions[&r.sid].state != SessionState::Running
+    })
+    .await;
 }
 
 /// A refresh refused `cred_no_grant` drops the credential: the proxy
@@ -442,7 +577,7 @@ async fn a_new_broker_keeps_the_sessions_proxy() {
     let as_resolver: Resolver = resolver.clone();
     upstream.status.store(401, Ordering::SeqCst);
     assert_eq!(rig.request(Some(&as_resolver)).await.0, 401);
-    rig.until_with(Some(&as_resolver), |_| {
+    rig.until_with("the adopted session's refresh", Some(&as_resolver), |_| {
         resolver.calls.load(Ordering::SeqCst) >= 1
     })
     .await;
