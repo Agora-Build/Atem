@@ -464,6 +464,7 @@ fn the_git_of_a_set_of_jobs_is_killed_together() {
 /// are empty, never until their holder lets go (30 s here).
 #[test]
 fn a_killed_call_waits_for_nothing_that_escaped_the_kill() {
+    crate::test_profile::python_ready();
     use super::git::Groups;
     let fx = Fx::new();
     let (_, bare) = cloned(&fx);

@@ -952,6 +952,7 @@ struct Wrapper {
 impl Wrapper {
     fn start() -> Self {
         use std::io::BufRead;
+        crate::test_profile::python_ready();
         let mut real = Command::new("python3")
             .args([
                 "-I",

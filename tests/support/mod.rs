@@ -458,3 +458,32 @@ impl Drop for Frontend {
         let _ = self.child.wait();
     }
 }
+
+/// Starts `/usr/bin/python3 -I` once per process and waits for it (bounded:
+/// 300 s), before a test's own timer starts. Under Rosetta (x86_64 macOS on
+/// an arm64 runner) a first start takes about a minute.
+pub fn python_ready() {
+    static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    READY.get_or_init(|| {
+        let mut child = std::process::Command::new("python3")
+            .args(["-I", "-c", "import json, os, subprocess, sys, time"])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("the tests need python3");
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            match child.try_wait().unwrap() {
+                Some(status) => {
+                    assert!(status.success(), "python3 failed: {status}");
+                    break;
+                }
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("python3 did not start within 300 s");
+                }
+            }
+        }
+    });
+}
