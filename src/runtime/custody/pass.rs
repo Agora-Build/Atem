@@ -36,8 +36,8 @@ impl Puts for SlotsOf<'_> {
 
 impl HostBridge {
     /// The rotation driver's pass (the module docs), at the pass's
-    /// monotonic time `now_mono`. With custody stopped (its gate off, no
-    /// list pinned) the driver starts afresh, and a reply of its earlier
+    /// monotonic time `now_mono`. With custody stopped (no list pinned)
+    /// the driver starts afresh, and a reply of its earlier
     /// requests is never read.
     pub(in crate::runtime::host_bridge) fn custody_drive(&mut self, now_mono: u64) {
         let on = self.custody_runs() && self.station.as_ref().is_some_and(|s| s.custody_on());

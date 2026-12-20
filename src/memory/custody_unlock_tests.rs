@@ -62,7 +62,7 @@ struct CustodianLink {
     script: VecDeque<Script>,
     inbox: VecDeque<AstationMessage>,
     /// Every request seen, with its `unlock_id`.
-    requests: Vec<(SignedWire, Option<String>)>,
+    requests: Vec<(SignedWire, String)>,
     /// Everything else sent.
     other: Vec<AstationMessage>,
     printed: Vec<String>,
@@ -137,8 +137,8 @@ impl AstationLink for CustodianLink {
                 self.inbox.push_back(answer(&self.custodian));
             }
             Script::Only(make) => {
-                let id = unlock_id.unwrap_or_default();
-                self.inbox.extend(make(&self.custodian, &request, &id));
+                self.inbox
+                    .extend(make(&self.custodian, &request, &unlock_id));
             }
             Script::Silent => {}
         }
@@ -346,14 +346,14 @@ async fn a_custodians_grant_on_the_link_unlocks() {
     );
     let link = out.link();
     assert_eq!(link.requests.len(), 1);
-    let unlock_id = link.requests[0].1.clone().unwrap();
+    let unlock_id = link.requests[0].1.clone();
     assert_eq!(
         uuid::Uuid::parse_str(&unlock_id).unwrap().get_version_num(),
         4
     );
     assert!(link.other.is_empty(), "{:?}", link.other.len());
     let status = rig.agent.status().unwrap();
-    assert!(status.unlocked && status.escrowed);
+    assert!(status.unlocked && status.custodian_held);
     assert!(out.printed.is_empty(), "{:?}", out.printed);
 }
 
@@ -394,15 +394,16 @@ async fn grants_that_dont_unlock_are_skipped_and_the_wait_goes_on() {
     );
     let v1 = AstationMessage::UnlockGrant {
         grant: SignedWire {
-            statement: b64(&crate::memory::statements::UnlockGrant {
-                account: crate::memory::fake_astation::ACCOUNT.into(),
-                sign_gen: 1,
-                device_id: crate::memory::fake_astation::DEVICE_ID.into(),
-                storage_kid: KID.into(),
-                request_hash: [1; 32],
-                sealed_hash: [2; 32],
-            }
-            .encode()),
+            // v1's `atem-unlock-grant-v1` (retired at the cutover).
+            statement: b64(&crate::memory::encoding::enc(&[
+                b"atem-unlock-grant-v1",
+                crate::memory::fake_astation::ACCOUNT.as_bytes(),
+                &crate::memory::encoding::u64_field(1),
+                crate::memory::fake_astation::DEVICE_ID.as_bytes(),
+                KID.as_bytes(),
+                &[1; 32],
+                &[2; 32],
+            ])),
             signature: b64(&[1; 64]),
         },
         encapped_key: b64(&[2; 32]),
@@ -478,13 +479,15 @@ async fn the_owners_denial_ends_the_unlock() {
     assert!(rig.revoked());
 }
 
-/// Plan-fixes row 10 (row 3's review R25): today's `revoked` (the flag, or
-/// a reason saying so) is recorded before the run judges the denial,
-/// whatever its code; an automatic code is recorded by the run and ends
-/// nothing (the run drops `revoked` beside it), and the unlock waits for
-/// the other custodians until it expires.
+/// Plan-fixes row 10 (row 3's review R25): today's `revoked` flag is
+/// recorded before the run judges the denial, whatever its code; an
+/// automatic code is recorded by the run and ends nothing (the run drops
+/// `revoked` beside it), and the unlock waits for the other custodians
+/// until it expires. A reason that only says so, with no flag, records
+/// nothing (no compatibility with Astations that didn't send the flag,
+/// the owner's decision of 2026-12-19).
 #[tokio::test]
-async fn a_legacy_revoked_is_recorded_before_the_run_judges_it() {
+async fn a_revoked_flag_is_recorded_before_the_run_judges_it() {
     for (code, revoked, reason) in [
         (Some("no_custody"), true, "refused"),
         (
@@ -505,8 +508,12 @@ async fn a_legacy_revoked_is_recorded_before_the_run_judges_it() {
             }],
         );
         let error = rig.unlock_for(link, SHORT).await.error();
-        assert!(rig.revoked(), "{code:?}");
-        assert!(error.contains("this device was revoked"), "{error}");
+        assert_eq!(rig.revoked(), revoked, "{code:?}");
+        assert_eq!(
+            error.contains("this device was revoked"),
+            revoked,
+            "{error}"
+        );
         assert!(error.starts_with("The keys stay locked"), "{error}");
     }
 }

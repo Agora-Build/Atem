@@ -26,13 +26,16 @@
 //!   reconciled by the Mac's channel over that link;
 //! - after a pin or that reconciliation, the relay link (no proof on it)
 //!   reconnects once, after any running Astation operation, proves its
-//!   route and stays routed with the Mac gone; a local link never does;
+//!   route and stays routed with the Mac gone; a local link is dropped
+//!   instead and the host reconnects through the relay (a paired host
+//!   connects only through the relay: the owner's decision of 2026-12-20);
 //! - a proof the relay never answers counts as unanswered after 35 s, and a
 //!   fresh challenge on the same socket 65 s after it is answered, even
 //!   with Astation authenticating the link meanwhile; its `ok` is taken,
 //!   with no reconnect.
 //! - a local Astation other than the paired one (its `loopback` challenge)
-//!   gets no proof, and the same connect attempt goes to the relay.
+//!   gets no proof, and the same connect attempt goes to the relay; with a
+//!   list pinned the host never tries the local Astation at all.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -1009,17 +1012,20 @@ fn a_running_astation_operation_delays_the_reconnect() {
     rig.reconnected_to_prove();
 }
 
-/// Task 12 (d): a local (loopback) Astation link never answers challenges
-/// and never reconnects for a pin.
+/// Task 12 (d), as the owner's decision of 2026-12-20 leaves it (a paired
+/// host connects only through the relay; Astation dropped its local Station
+/// proxy): a local (loopback) Astation link that connected before its host
+/// pinned a list is dropped once the list is pinned, and the host
+/// reconnects through the relay, once (no local reconnect for the route).
 #[test]
-fn a_local_link_never_reconnects_for_a_pin() {
+fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
     let sandbox = Sandbox::new();
     write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
     let host_seed = secret("route host seed");
     let mut log = TestLog::genesis(ACCOUNT, &secret("route astation"));
     log.add_host(HOST, 1, &host_seed);
     log.add_native("dev-phone", &["control", "view"]);
-    let astation = FakeAstation::start();
+    let astation = FakeAstation::start_with_relay();
     let output = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
     let mut runtime = Command::new(env!("CARGO_BIN_EXE_atem"))
         .arg("runtime")
@@ -1028,7 +1034,7 @@ fn a_local_link_never_reconnects_for_a_pin() {
         .env("HOME", &sandbox.home)
         .env("XDG_RUNTIME_DIR", &sandbox.run)
         .env("ASTATION_WS", &astation.url)
-        .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+        .env("ASTATION_RELAY_URL", astation.relay_base())
         .stdin(Stdio::null())
         .stdout(output.try_clone().unwrap())
         .stderr(output)
@@ -1036,7 +1042,8 @@ fn a_local_link_never_reconnects_for_a_pin() {
         .unwrap();
     let runtime_log =
         || std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap_or_default();
-    let _router = Router::new(&astation);
+    let router = Router::new(&astation);
+    let local = router.link;
     // The pin comes while the runtime runs: only once its bridge has
     // opened with no list (it says so on a paired host), or a pin written
     // before that open is opened silently at the start and the reopen this
@@ -1049,20 +1056,28 @@ fn a_local_link_never_reconnects_for_a_pin() {
         runtime_log().contains("device list: opened at seq")
     });
     let until = Instant::now() + Duration::from_secs(4);
-    let mut reconnected = None;
+    let mut reconnected = Vec::new();
     while let Ok(event) = astation
         .events
         .recv_timeout(until.saturating_duration_since(Instant::now()))
     {
         if let Event::Authenticated(n) = event {
-            reconnected = Some(n);
+            reconnected.push(n);
         }
     }
+    within("the relay link", || {
+        let (out, err, _) = sandbox.atem(&["status"]);
+        format!("{out}{err}").contains("connected via relay (")
+    });
     let text = runtime_log();
     let _ = runtime.kill();
     let _ = runtime.wait();
-    assert!(reconnected.is_none(), "{text}");
-    assert!(!text.contains("reconnecting to prove"), "{text}");
+    assert_eq!(reconnected.len(), 1, "once: {reconnected:?}\n{text}");
+    assert!(astation.sender().ended(local), "the local link dropped");
+    assert!(
+        !text.contains("local link reconnecting to prove its route"),
+        "{text}"
+    );
 }
 
 /// A local Astation that challenges every connection over `loopback` as
@@ -1115,19 +1130,35 @@ fn loopback_astation(astation_id: &'static str) -> (String, mpsc::Receiver<Value
 
 /// A host paired with another Astation than the local one (a phone's
 /// pairing, on a machine running the Mac app; found answering Astation,
-/// #120 7808168234): the local Astation's loopback challenge is refused
-/// before any proof, with one runtime.log line, and the same connect
-/// attempt goes on to the paired Astation's relay room, well before the
-/// 30 s retry; the local Astation never gets an `auth`.
+/// #120 7808168234), no device list pinned yet (it still tries the local
+/// link first): the local Astation's loopback challenge is refused before
+/// any proof, with one runtime.log line, and the same connect attempt goes
+/// on to the paired Astation's relay room, well before the 30 s retry; the
+/// local Astation never gets an `auth`.
 #[test]
 fn a_local_astation_other_than_the_paired_one_is_refused_for_the_relay() {
+    local_astation_other_than_the_paired_one(false);
+}
+
+/// [`a_local_astation_other_than_the_paired_one_is_refused_for_the_relay`]
+/// with the device list pinned: a paired host connects only through the
+/// relay (the owner's decision of 2026-12-20), so it never tries the local
+/// Astation at all: no frame, no refusal, the relay in the first attempt.
+#[test]
+fn a_paired_host_never_tries_the_local_astation() {
+    local_astation_other_than_the_paired_one(true);
+}
+
+fn local_astation_other_than_the_paired_one(pinned: bool) {
     let sandbox = Sandbox::new();
     write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
     let host_seed = secret("route host seed");
     let mut log = TestLog::genesis(ACCOUNT, &secret("route astation"));
     log.add_host(HOST, 1, &host_seed);
     log.add_native("dev-phone", &["control", "view"]);
-    write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
+    if pinned {
+        write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
+    }
     let (local, local_seen) = loopback_astation("astation-mac");
     let head = head_json(&log);
     let (relay, _seen) = FakeAstation::start_relay(move |n| astation_only(n, head.clone()));
@@ -1158,7 +1189,9 @@ fn a_local_astation_other_than_the_paired_one_is_refused_for_the_relay() {
     };
     let line =
         format!("the local Astation is astation-mac, not the paired {ASTATION}: using the relay");
-    within("the refusal's line", || runtime_log().contains(&line));
+    if !pinned {
+        within("the refusal's line", || runtime_log().contains(&line));
+    }
     let status = || {
         let (out, err, _) = sandbox.atem(&["status"]);
         format!("{out}{err}")
@@ -1174,12 +1207,17 @@ fn a_local_astation_other_than_the_paired_one_is_refused_for_the_relay() {
         Some(1),
         "the relay in the same attempt: {text}"
     );
-    assert_eq!(text.matches(&line).count(), 1, "{text}");
     let frames: Vec<Value> = local_seen.try_iter().collect();
-    assert!(
-        frames.iter().all(|f| f["data"]["status"] != "auth"),
-        "no proof to the local Astation: {frames:?}"
-    );
+    if pinned {
+        assert_eq!(text.matches(&line).count(), 0, "{text}");
+        assert!(frames.is_empty(), "never the local Astation: {frames:?}");
+    } else {
+        assert_eq!(text.matches(&line).count(), 1, "{text}");
+        assert!(
+            frames.iter().all(|f| f["data"]["status"] != "auth"),
+            "no proof to the local Astation: {frames:?}"
+        );
+    }
 }
 
 /// Fix round 1 (H1): the first enrollment through the real `atem pair`

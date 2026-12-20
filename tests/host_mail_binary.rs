@@ -5,11 +5,12 @@
 //! fake Station's mailbox (tests/support/station.rs). A temp profile with a
 //! pinned device list (this host, a sending host and another host) and
 //! agent hosting on (the host-work store, where the mailbox commits, opens
-//! only then); the fake Astation as the relay with Astation in the room,
-//! as Astation's local link, or as the relay routing the link on its host
+//! only then); the fake Astation as the relay with Astation in the room
+//! (a paired host connects only through the relay since the owner's
+//! decision of 2026-12-20), or as the relay routing the link on its host
 //! route proof (§R9.7b); the fake Station requires the host's route proof
-//! on each link (the relay's at connect, its verdict the Station's, or the
-//! Station's own through Astation's local proxy) and serves the host's
+//! on each link (the relay's at connect, its verdict the Station's) and
+//! serves the host's
 //! mailbox only on a link that announced `host.senders` after it
 //! (`host_features`, #120 7428460136). The sending host is the test's
 //! (tests/support/sender.rs): it seals with the shared core and puts
@@ -87,7 +88,9 @@ fn holds_only(mailbox: &Value, senders: &[&str]) -> bool {
 enum Via {
     /// The relay, Astation authenticating the link in the room.
     Relay,
-    /// Astation's local link (`ASTATION_WS`).
+    /// Astation's local link (`ASTATION_WS`): a paired host has none since
+    /// the owner's decision of 2026-12-20 (relay only); kept for the local
+    /// route proof's follow-up.
     Local,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
@@ -140,14 +143,15 @@ impl Rig {
         Rig::build(via, hook, None)
     }
 
-    /// [`Rig::start`] on Astation's local link with `host.senders`, for
+    /// [`Rig::start`] on the relay with Astation in the room (a paired
+    /// host's only link) with `host.senders`, for
     /// admission: the sending host has an encryption key in the list (so
     /// statuses go back to it) and shares project [`PROJECT`] with this
     /// host, granting a task's ops; the route `backend` consents to
     /// `project:hm` too, and `collab` is `runtime.toml`'s `[collab]` table
     /// (empty: the defaults). Admission runs.
     fn admitting(collab: &str) -> Rig {
-        Rig::build(Via::Local, Hook::Senders, Some(collab))
+        Rig::build(Via::Relay, Hook::Senders, Some(collab))
     }
 
     /// [`Rig::admitting`], this host sending too: `[collab] send = true`,
@@ -156,7 +160,7 @@ impl Rig {
     /// sent the message (design II.4.4).
     fn sending() -> Rig {
         Rig::build_with(
-            Via::Local,
+            Via::Relay,
             Hook::Senders,
             Some("[collab]\nsend = true"),
             true,
@@ -167,7 +171,7 @@ impl Rig {
     /// [`Rig::admitting`], the other host ([`OTHER_HOST`]) a second sending
     /// host: project [`PROJECT`] lists it too.
     fn admitting_two() -> Rig {
-        Rig::build_with(Via::Local, Hook::Senders, Some(""), false, true)
+        Rig::build_with(Via::Relay, Hook::Senders, Some(""), false, true)
     }
 
     fn build(via: Via, hook: Hook, admitting: Option<&str>) -> Rig {
@@ -1193,15 +1197,16 @@ fn the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account() {
 /// Answered, the owed dones go and the Station's mailbox is empty; the
 /// opened request holds host senders' gate until admission takes it. An
 /// object addressed to another host is stored in that host's mailbox and
-/// never reaches this one. On the relay with Astation in the room, on
-/// Astation's local link and on a routed link.
+/// never reaches this one. On the relay with Astation in the room and on a
+/// routed link (a paired host has no local link since the owner's decision
+/// of 2026-12-20).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn reads_its_mailbox_to_the_head_on_relay_local_and_routed_links() {
-    for via in [Via::Relay, Via::Local, Via::Routed] {
+fn reads_its_mailbox_to_the_head_on_relay_and_routed_links() {
+    for via in [Via::Relay, Via::Routed] {
         let rig = Rig::start(via, Hook::Senders);
         let to = rig.receiver(1);
         let head = rig.log.log.head();
@@ -2620,7 +2625,7 @@ fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
 fn without_host_senders_a_revoke_entry_is_no_acknowledgment() {
     use atem_client::control::AckResult;
     use atem_client::membership::host_sender_revoke;
-    let mut rig = Rig::start(Via::Local, Hook::Delegated);
+    let mut rig = Rig::start(Via::Relay, Hook::Delegated);
     rig.online();
     rig.within("the feed's cursor acknowledged", || {
         !rig.station().acks_sent().is_empty()

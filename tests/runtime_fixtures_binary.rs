@@ -122,7 +122,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use support::astation::{Event, FakeAstation, write_verified_pairing};
+use support::astation::{Event, FakeAstation, relay_base, write_verified_pairing};
 use support::r9::{Router, client_ms, write_pin};
 use support::r9log::{TestLog, auth, secret};
 
@@ -343,7 +343,9 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("XDG_RUNTIME_DIR", &self.run)
             .env("ASTATION_WS", astation)
-            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+            // A paired host connects only through the relay (the owner's
+            // decision of 2026-12-20): the fake Astation is its relay too.
+            .env("ASTATION_RELAY_URL", relay_base(astation))
             .env("ATEM_TEST_CLOCK_FILE", &self.clock)
             .env("ATEM_TEST_PTY_FAULTS", &self.faults)
             .stdin(Stdio::null())
@@ -850,7 +852,9 @@ impl<'a> Host<'a> {
             .iter()
             .chain(r9::R9_FEATURES)
             .copied()
-            .chain([atem_client::session::host_senders_status::FEATURE]);
+            .chain([atem_client::session::host_senders_status::FEATURE])
+            // Unlock custody's carrier: every pinned host since its cutover.
+            .chain([atem_client::session::unlock::UNLOCK_FEATURE]);
         if welcome.revision != r9::REVISION
             || !welcome.features.iter().map(String::as_str).eq(features)
         {

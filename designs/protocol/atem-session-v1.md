@@ -2227,7 +2227,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by a host behind its debug-only custody gate until the cutover, R9.15) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | `atem-host-route-proxy` (agreed with Astation 2026-11-16, #174 comment 6919776085) | `atem-host-route-proxy-v1` | the host's `host_channel_key` (R9.7b, "Through Astation's `:8080` proxy": the host route proof's fields, its own kind, never a relay route) |
@@ -4487,7 +4487,12 @@ host-work design I.5.8, "Which host is calling": where a call through
 `:8080` can't be tied to its host, the Station requires a fresh host-key
 challenge proof, which the host answers through the proxy; built with
 the control feeds on: an opted-in host, or one in host-work-v1 §11's
-controls-only mode).
+controls-only mode). **Not used since the owner's decision of
+2026-12-20** (Astation dropped its local Station proxy, #234
+7879564098): a paired host (a pinned list, or the control feeds on)
+connects only through the relay, its local link for pairing only
+(designs/astation-connection.md, "Connection order"); what follows stays
+built until its follow-up PR.
 On Astation's local link, Astation's proxy forwards the selected
 Station's `host_challenge{nonce, room}`, the host's `host_route{proof}`
 and the Station's verdict unchanged; a native login or session proof is
@@ -5067,7 +5072,7 @@ custody (#234)", "Unlock requests: the carrier"; **agreed with Astation,
 Astation, #234 7777373284**; built in the shared core, `atem_client::push`,
 row 4 of the custody build, exported by the bindings as
 `verify_unlock_hint`, `UnlockHint` and `PushHintBook::offer_unlock`; sent
-by the host behind its debug-only custody gate until the cutover, row 11,
+by the host since row 11, in every build since the cutover, row 13,
 R9.15). A locked host
 asks every unlock custodian at its committed head (a native member in
 effect holding `manage` with a P-256 `auth_key`) to answer one unlock
@@ -6263,7 +6268,7 @@ ops, one that lists neither it nor `host.native_mail`).
   observes is in their `expect` steps. Atem's unit tests pin what the
   fixtures can't show (the turn check coming first, the 60 s bound).
 
-### R9.15 Unlock custody's carrier (`host.unlock`; built, behind the host's debug-only custody gate until the cutover)
+### R9.15 Unlock custody's carrier (`host.unlock`; built)
 
 A locked host asks every unlock custodian at its committed head to release
 its storage key (e2e-encryption.md "Unlock custody (#234)", "Unlock
@@ -6280,12 +6285,12 @@ refusal is §7's `error{re, code, detail?}`. There is no `request_id`: the
 it (`ClientConnection::send_unlock_get` with the hint's `UnlockPlain`,
 `send_unlock_answer`, the messages' builders and readers;
 atem-client-bindings.md "Unlock custody (#234)"). The host's side is built
-(row 11 of the custody build, behind the debug-only custody gate, the hook
-`host.unlock`, until the cutover; "The host" below).
+(row 11 of the custody build; in every build since the cutover, row 13;
+"The host" below).
 
 - **The feature** is `host.unlock`, listed in every welcome on a host with
-  a pinned list once the host serves it (behind a debug-only hook until
-  the custody cutover). A host that doesn't list it refuses both ops
+  a pinned list (every build since the custody cutover). A host that
+  doesn't list it refuses both ops
   `unsupported_version` (detail `host.unlock is not advertised`), and the
   client core sends neither to it ("host feature not available").
 - **`unlock_get{id, unlock_id}` → `unlock_pending{re, unlock_id, request,
@@ -6380,11 +6385,11 @@ atem-client-bindings.md "Unlock custody (#234)"). The host's side is built
   fields) and lossless (`revoked` and `held` kept as sent), so the same
   digest means the same fields the host judges.
 
-**The host** (built, row 11 of the custody build, behind the debug-only
-custody gate until the cutover; `runtime/custody/{unlock,carrier}.rs`,
+**The host** (built, row 11 of the custody build; in every build since the
+cutover, row 13; `runtime/custody/{unlock,carrier}.rs`,
 `custody/unlock_pass.rs`, `r9/mod.rs`'s `unlock_op`):
-- The welcome lists `host.unlock` while the runtime's custody runs (its
-  gate on a host with a pinned list), hosting on or off. `R9Host` refuses in
+- The welcome lists `host.unlock` while the runtime's custody runs (on a
+  host with a pinned list), hosting on or off. `R9Host` refuses in
   R31's order, the custodian checked with the key it was admitted with, and
   hands each op to the runtime, which holds the unlock (more than 64 ops
   waiting: `busy`, a host failure).

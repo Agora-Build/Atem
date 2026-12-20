@@ -43,29 +43,16 @@ pub struct AstationTrust {
 pub struct TrustStore {
     #[serde(default = "store_version")]
     version: u8,
-    /// The Astation that holds this device's storage key: its first verified
-    /// one. Unlock and storage-key rotation go only through it.
+    /// The home Astation: the one this device's current keys were verified
+    /// with (every pairing's verification draws fresh keys and makes the
+    /// Astation it pairs with the home: the custody plan's row 12). Kept at
+    /// unlock custody's cutover (plan ruling O13): `atem cred unlock` and
+    /// the plain-file seal name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home_astation: Option<String>,
-    /// The last storage key id Astation is known to hold (set at every
-    /// confirmed escrow or rotation, and by an unlock that opened the current
-    /// file). Lets a restart tell an escrowed sealed file from a freshly
-    /// migrated one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    escrowed_storage_kid: Option<String>,
-    /// Every storage key id this device signed an abandon for. A replayed
-    /// abandon would drop a pending key with that id at Astation, so no new
-    /// storage key may ever use one.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    abandoned_kids: BTreeSet<String>,
-    /// The home Astation never answered this device's first escrow (most
-    /// likely it doesn't support storage keys yet). Cleared by the first
-    /// confirmed escrow.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    escrow_unanswered: bool,
-    /// The home Astation answered an unlock with "denied and revoked": it
-    /// dropped this device's storage key, so these keys can never unlock
-    /// again. `atem unpair` then sets them aside; `atem pair` verifies new ones.
+    /// The paired Astation answered an unlock with "denied and revoked":
+    /// these keys can never unlock again. `atem unpair` then sets them
+    /// aside; `atem pair` verifies new ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoked: Option<RevokedBy>,
     /// The accounts the verifications `forget_retired_keys` forgot named
@@ -241,10 +228,6 @@ impl TrustStore {
         }
     }
 
-    pub fn escrowed_kid(&self) -> Option<&str> {
-        self.escrowed_storage_kid.as_deref()
-    }
-
     /// Unlock custody's state as stored (custody.rs reads it).
     pub fn custody(&self) -> Option<&serde_json::Value> {
         self.custody.as_ref()
@@ -255,60 +238,26 @@ impl TrustStore {
         self.custody = Some(custody);
     }
 
-    pub fn set_escrowed_kid(&mut self, storage_kid: &str) {
-        self.escrowed_storage_kid = Some(storage_kid.into());
-        self.escrow_unanswered = false;
+    /// No custody state (tests: a host paired before the cutover).
+    #[cfg(test)]
+    pub(crate) fn clear_custody_for_test(&mut self) {
+        self.custody = None;
     }
 
-    /// Whether the home Astation left this device's first escrow unanswered
-    /// (and none has been confirmed since).
-    pub fn escrow_unanswered(&self) -> bool {
-        self.escrow_unanswered && self.escrowed_storage_kid.is_none()
-    }
-
-    /// Records that the first escrow got no answer, unless one was confirmed.
-    pub fn record_escrow_unanswered(&mut self) {
-        if self.escrowed_storage_kid.is_none() {
-            self.escrow_unanswered = true;
-        }
-    }
-
-    /// Records a storage key id this device signed an abandon for.
-    pub fn record_abandoned(&mut self, storage_kid: &str) {
-        self.abandoned_kids.insert(storage_kid.into());
-    }
-
-    pub fn was_abandoned(&self, storage_kid: &str) -> bool {
-        self.abandoned_kids.contains(storage_kid)
-    }
-
-    /// A new storage key id from `next` that is neither `current`, the last
-    /// one Astation is known to hold, nor one this device ever abandoned.
-    pub fn pick_storage_kid(&self, current: &str, mut next: impl FnMut() -> String) -> String {
-        loop {
-            let kid = next();
-            if kid != current && self.escrowed_kid() != Some(&kid) && !self.was_abandoned(&kid) {
-                return kid;
-            }
-        }
-    }
-
-    /// [`TrustStore::pick_storage_kid`] that also avoids `avoid` (the kids
-    /// custody's records name, `custody::recorded_kids`), drawing at most
-    /// [`MAX_KID_DRAWS`] times; `None` when no draw was free (the caller
-    /// fails rather than loop).
+    /// A new storage key id from `next` that is neither `current` nor one
+    /// of `avoid` (the kids custody's records name, `custody::recorded_kids`,
+    /// and the sealed files' on disk), drawing at most [`MAX_KID_DRAWS`]
+    /// times; `None` when no draw was free (the caller fails rather than
+    /// loop).
     pub fn pick_storage_kid_avoiding(
         &self,
         current: &str,
         avoid: &BTreeSet<String>,
         mut next: impl FnMut() -> String,
     ) -> Option<String> {
-        (0..MAX_KID_DRAWS).map(|_| next()).find(|kid| {
-            kid != current
-                && self.escrowed_kid() != Some(kid)
-                && !self.was_abandoned(kid)
-                && !avoid.contains(kid)
-        })
+        (0..MAX_KID_DRAWS)
+            .map(|_| next())
+            .find(|kid| kid != current && !avoid.contains(kid))
     }
 
     /// Records that `astation_id` revoked this device at `at` (Unix seconds).
@@ -325,31 +274,14 @@ impl TrustStore {
         self.revoked.as_ref()
     }
 
-    /// Forgets the revoking Astation's verification of the old keys: its
-    /// verified entry, the home, the escrowed storage kid, the unanswered
-    /// escrow note and the revocation itself. Abandoned kids stay (a replayed
-    /// abandon must still never hit a new key).
-    pub fn forget_revoked_keys(&mut self) -> Option<RevokedBy> {
-        let revoked = self.revoked.take()?;
-        self.astations.remove(&revoked.astation_id);
-        if self.home_astation.as_deref() == Some(revoked.astation_id.as_str()) {
-            self.home_astation = None;
-        }
-        self.escrowed_storage_kid = None;
-        self.escrow_unanswered = false;
-        Some(revoked)
-    }
-
     /// Unlock custody's fresh device keys (plan row 12, the ruling of
     /// 2026-12-17): the keys every verification pinned are about to be
-    /// retired, so every verification, the home, the escrowed storage kid,
-    /// the unanswered escrow note and a revocation (all about those keys)
-    /// are forgotten. Done durably before the new device list is pinned
-    /// (the review's I1), so no crash can leave a pin of the old keys
+    /// retired, so every verification, the home and a revocation (all about
+    /// those keys) are forgotten. Done durably before the new device list is
+    /// pinned (the review's I1), so no crash can leave a pin of the old keys
     /// beside the new generation's list. Pending entries stay (the
-    /// ceremony's own is one), and so do abandoned kids (a replayed abandon
-    /// must still never hit a new key) and custody's state (its records
-    /// are per generation).
+    /// ceremony's own is one), and so does custody's state (its records are
+    /// per generation).
     pub fn forget_retired_keys(&mut self) {
         self.retired_accounts.extend(
             self.astations
@@ -359,13 +291,11 @@ impl TrustStore {
         );
         self.astations.clear();
         self.home_astation = None;
-        self.escrowed_storage_kid = None;
-        self.escrow_unanswered = false;
         self.revoked = None;
     }
 
     /// The accounts `forget_retired_keys` forgot verifications of, since the
-    /// last verification saved under custody's gate.
+    /// last verification saved.
     pub fn retired_accounts(&self) -> &BTreeSet<String> {
         &self.retired_accounts
     }
@@ -378,7 +308,7 @@ impl TrustStore {
     /// The home Astation, or, for a step-1 store whose home was never set,
     /// the first verified Astation by id (used once, to migrate a plain
     /// `device_keys`). A home that is set but no longer verified gives
-    /// `None`: fail closed rather than escrow to another Astation.
+    /// `None`: fail closed rather than seal under another Astation's pins.
     pub fn home_or_first_verified(&self) -> Option<String> {
         match &self.home_astation {
             Some(_) => self.home().map(str::to_string),
@@ -601,7 +531,7 @@ mod tests {
             .to_string(),
         );
         TrustStore::update(&path, |store| {
-            store.record_abandoned("0a0b0c0d");
+            store.record_revoked("astation-1", 7);
             Ok(())
         })
         .unwrap();
@@ -610,7 +540,7 @@ mod tests {
         assert_eq!(kept["later_field"], later);
         assert_eq!(kept["later_flag"], true);
         assert_eq!(kept["home_astation"], "astation-1");
-        assert_eq!(kept["abandoned_kids"], serde_json::json!(["0a0b0c0d"]));
+        assert_eq!(kept["revoked"]["at"], 7);
         // Known fields are never duplicated into the extras.
         let store = TrustStore::load_from(&path).unwrap();
         assert_eq!(
@@ -633,7 +563,7 @@ mod tests {
         })
         .unwrap();
         TrustStore::update(&path, |store| {
-            store.record_abandoned("0a0b0c0d");
+            store.record_revoked("astation-1", 7);
             Ok(())
         })
         .unwrap();
@@ -660,7 +590,9 @@ mod tests {
                 std::thread::spawn(move || {
                     for n in 0..50 {
                         TrustStore::update(&path, |store| {
-                            store.record_abandoned(&format!("{writer:04x}{n:04x}"));
+                            store
+                                .extra
+                                .insert(format!("{writer:04x}{n:04x}"), true.into());
                             Ok(())
                         })
                         .unwrap();
@@ -672,7 +604,7 @@ mod tests {
             writer.join().unwrap();
         }
         let store = TrustStore::load_from(&path).unwrap();
-        assert_eq!(store.abandoned_kids.len(), 200);
+        assert_eq!(store.extra.len(), 200);
         assert_eq!(
             std::fs::metadata(path.with_extension("lock"))
                 .unwrap()
@@ -975,33 +907,21 @@ mod tests {
         );
     }
 
+    /// A fresh storage kid is never the current one nor one to avoid.
     #[test]
-    fn the_escrowed_storage_kid_is_never_picked_again() {
-        let mut store = TrustStore::default();
-        store.set_escrowed_kid("cccccccc");
-        let mut offered = ["cccccccc", "dddddddd"].into_iter().map(String::from);
-        assert_eq!(
-            store.pick_storage_kid("", || offered.next().unwrap()),
-            "dddddddd"
-        );
-    }
-
-    #[test]
-    fn abandoned_storage_kids_are_kept_and_never_picked_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
-        let mut store = TrustStore::default();
-        store.record_abandoned("aaaaaaaa");
-        store.save_to(&path).unwrap();
-        let loaded = TrustStore::load_from(&path).unwrap();
-        assert!(loaded.was_abandoned("aaaaaaaa"));
-        assert!(!loaded.was_abandoned("bbbbbbbb"));
+    fn a_picked_storage_kid_avoids_the_current_and_the_recorded_ones() {
+        let store = TrustStore::default();
+        let avoid = BTreeSet::from(["aaaaaaaa".to_string()]);
         let mut offered = ["aaaaaaaa", "0a1b2c3d", "bbbbbbbb"]
             .into_iter()
             .map(String::from);
         assert_eq!(
-            loaded.pick_storage_kid("0a1b2c3d", || offered.next().unwrap()),
-            "bbbbbbbb"
+            store.pick_storage_kid_avoiding("0a1b2c3d", &avoid, || offered.next().unwrap()),
+            Some("bbbbbbbb".into())
+        );
+        assert_eq!(
+            store.pick_storage_kid_avoiding("0a1b2c3d", &avoid, || "aaaaaaaa".into()),
+            None
         );
     }
 

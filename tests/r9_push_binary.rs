@@ -98,7 +98,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1");
+            .env("ASTATION_RELAY_URL", self.astation.relay_base());
         if let Some(clock) = &self.clock {
             // The per-link one-init-a-second limit (checked by the engine
             // tests) could refuse an init the test spaced 1.1 s apart on a
@@ -852,7 +852,7 @@ fn after_a_suspend_displayed_times_follow_the_wall_clock() {
 }
 
 /// Unlock custody's `unlock_requested` hints (R9.9's third kind; the custody
-/// plan's row 11), behind the custody gate on a host whose first rotation
+/// plan's row 11), on a host whose first rotation
 /// completed and whose agent is then locked (tests/support/custody.rs's rig,
 /// Astation's local link playing the relay): `atem cred unlock`'s hints go
 /// to the custodians at the committed head only (the Mac and a keeper,

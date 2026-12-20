@@ -730,6 +730,7 @@ fn re_authentication_of_the_relay_link_holds_a_caught_up_native() {
 }
 
 #[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn re_authentication_of_the_local_link_holds_a_caught_up_native() {
     local_test(async |root| re_authentication_holds_a_caught_up_native(root, true).await);
 }
@@ -743,6 +744,7 @@ fn re_authentication_of_the_local_link_holds_a_caught_up_native() {
 /// many come, until this host's next announcement and `heads` carrying the
 /// native mailbox read to its head; then it runs.
 #[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
     use super::delegated_mail_pass::NativePart;
     use crate::runtime::delegated::station::NATIVE_RETIRED;
@@ -928,6 +930,7 @@ fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
 /// behind its caught-up channel waits `waiting for the Station's mailbox`;
 /// past them with none, there is no Station to wait for, and it runs.
 #[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_fresh_local_link_without_a_station_opens_after_its_grace() {
     use super::delegated_mail_pass::NativePart;
     use crate::runtime::delegated::station::{NATIVE_NO_SIGN, NO_STATION_SIGN_MS};
@@ -958,6 +961,7 @@ fn a_fresh_local_link_without_a_station_opens_after_its_grace() {
 /// Station"), and a native's task behind its caught-up channel waits; read,
 /// it runs.
 #[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_fresh_local_link_with_a_station_waits_for_its_heads() {
     use super::delegated_mail_pass::NativePart;
     use crate::runtime::delegated::station::{NATIVE_NO_HEADS, NO_STATION_SIGN_MS};

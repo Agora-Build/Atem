@@ -1008,7 +1008,6 @@ mod tests {
             senders: true,
             native_mail: true,
             controls: true,
-            custody: true,
         };
         for req in &ops() {
             assert_eq!(request(HostFeatures::default(), req), busy(), "{req:?}");
@@ -1065,15 +1064,17 @@ mod tests {
         unsafe {
             std::env::set_var(
                 "ATEM_TEST_HOST_FEATURES",
-                "host.delegated,host.alerts,host.senders,host.unlock",
+                "host.delegated,host.alerts,host.senders",
             )
         };
         let features = crate::runtime::test_hooks::host_features();
         assert_eq!(features, HostFeatures::default());
-        assert!(!features.senders && !features.custody);
-        // No local link answers a Station's challenge (design I.5.8), a
-        // pinned list or not (unlock custody's plumbing is off, #234).
-        assert!(!crate::app::local_route_proof_for(features, true));
+        assert!(!features.senders);
+        // A local link answers a Station's challenge (design I.5.8) only for
+        // unlock custody, on a host with a pinned list (#234, in every build
+        // since the cutover), never for the control feeds.
+        assert!(!crate::app::local_route_proof_for(features, false));
+        assert!(crate::app::local_route_proof_for(features, true));
         let mut r9 = R9Host::default();
         r9.enable_host_work(true);
         r9.set_delegated_features(features.delegated, features.alerts);

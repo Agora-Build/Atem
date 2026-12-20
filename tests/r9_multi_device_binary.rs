@@ -97,7 +97,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+            .env("ASTATION_RELAY_URL", self.astation.relay_base())
             .env("ATEM_TEST_PTY_FAULTS", &self.faults)
             .envs(
                 self.projects
@@ -1176,7 +1176,7 @@ fn the_macs_re_check_keeps_a_phones_channel_its_lease_and_its_stream() {
     within("the status to show the re-authentication", || {
         let (out, _, _) = rig.sandbox.atem(&["status"]);
         line(&out, "Authorization:") == "not authorized (Astation is authenticating the link again)"
-            && line(&out, "Relay:") == "connected locally"
+            && line(&out, "Relay:").starts_with("connected via relay (")
     });
     // The window: the phone's prompt is accepted under its lease, and its
     // input written.
@@ -1206,7 +1206,7 @@ fn the_macs_re_check_keeps_a_phones_channel_its_lease_and_its_stream() {
         let (out, _, _) = rig.sandbox.atem(&["status"]);
         line(&out, "Authorization:")
             == "r9 only (each client's channel is authorized by the device list)"
-            && line(&out, "Relay:") == "connected locally"
+            && line(&out, "Relay:").starts_with("connected via relay (")
     });
     let r = rid.clone();
     p.wait(&mut router, move |v| {

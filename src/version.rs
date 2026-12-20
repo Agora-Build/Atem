@@ -182,11 +182,11 @@ mod tests {
             AgentStatus {
                 unlocked,
                 storage_kid: None,
-                escrowed: true,
+                custodian_held: true,
                 older_build: build != OWN,
                 build: build.into(),
                 creds: true,
-                custody: false,
+                custody: true,
             },
             pid,
         )))

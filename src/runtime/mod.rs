@@ -77,6 +77,14 @@ pub fn in_runtime() -> bool {
     IN_RUNTIME.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The runtime.log line a host paired before unlock custody gets at the
+/// runtime's start (`custody::paired_before_custody`; the custody plan's row
+/// 13): none for any other host.
+pub(crate) fn before_custody_line(cred: &crate::paths::CredPaths) -> Option<&'static str> {
+    crate::memory::custody::paired_before_custody(cred)
+        .then_some(crate::memory::custody::BEFORE_CUSTODY_TEXT)
+}
+
 /// `ATEM_RUNTIME_IDLE_SECS` (for tests), else 10 minutes.
 fn idle_timeout() -> Duration {
     std::env::var("ATEM_RUNTIME_IDLE_SECS")
@@ -172,19 +180,29 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     // The identity the host starts under, read before the Astation connect
     // starts writing to the profile (`instance_id`, `atem_id`).
     let profile = crate::profile::Sources::current().ok();
+    // A host paired before unlock custody (the custody plan's row 13: its
+    // keys were never custody's) keeps working until it locks, then pairs
+    // again: said once, here.
+    if let Some(line) = profile
+        .as_ref()
+        .and_then(|p| before_custody_line(&p.paths.cred))
+    {
+        eprintln!("atem runtime: {line}");
+    }
     let mut app = crate::app::App::new();
     let (features, mode) = host_work::startup_features(&config_dir);
     app.host_features = features;
     app.host_mode = Some(mode);
     // With the control feeds on (opted in; or not, with something kept
-    // from an earlier opt-in or a store that can't be read), or unlock
-    // custody's plumbing on a host with a pinned list (#234), its local
+    // from an earlier opt-in or a store that can't be read), or for unlock
+    // custody on a host with a pinned list (#234), its local
     // link answers the Station's challenge that Astation's proxy forwards
     // (design I.5.8). The broker sets it again at every pass, from the
     // list as it opened (`HostBridge::custody_list`): only this first
     // connect reads the pin file alone, and a list that then doesn't open
     // (or an unpairing's leftover) answers no proof anyway (its route
-    // state is off).
+    // state is off). Set, the host is paired and connects only through the
+    // relay (the owner's decision of 2026-12-20), this first connect too.
     let pinned = profile
         .as_ref()
         .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());
@@ -196,7 +214,7 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
         launcher: broker::Launcher::Process(paths),
         profile,
         clock: host_bridge::Clock::default(),
-        ops: ops::OpEnv::for_user().with_custody(features.custody),
+        ops: ops::OpEnv::for_user(),
     };
     let served = server::serve(app, listener, options, shutdown).await;
     // A clean exit takes its pid out of the lock and removes its socket.

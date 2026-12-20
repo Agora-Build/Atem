@@ -256,18 +256,18 @@ fn a_client_keeps_json_lines_with_an_agent_that_offers_no_frames() {
 /// v0.8.3's `Reply`, as a released client reads a `status` answer.
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(dead_code)]
 enum ReleasedReply {
     Status {
         unlocked: bool,
-        #[allow(dead_code)]
         storage_kid: Option<String>,
-        #[allow(dead_code)]
         escrowed: bool,
         build: String,
     },
 }
 
 #[derive(serde::Deserialize)]
+#[allow(dead_code)]
 struct ReleasedResponse {
     ok: bool,
     reply: Option<ReleasedReply>,
@@ -290,19 +290,17 @@ fn a_released_client_gets_json_lines_from_this_agent() {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    // Its build check: the answer offers frames, and a released client's
-    // `Reply` reads it all the same (unknown fields are skipped).
+    // Its build check: the answer offers frames, as a JSON line. A released
+    // client's `Reply` no longer reads it whole (its `escrowed` is this
+    // build's `custodian_held` since unlock custody's cutover, review R1:
+    // a newer build replaces an older one's agent, never the reverse), so
+    // a released client goes on unchecked; `unlocked` and `build` are
+    // where they always were.
     let status = line_round_trip(&stream, "{\"op\":\"status\",\"v\":2}\n");
     assert_eq!(status["reply"]["frames"], 1, "{status}");
-    let released: ReleasedResponse = serde_json::from_value(status).unwrap();
-    let Some(ReleasedReply::Status {
-        unlocked, build, ..
-    }) = released.reply
-    else {
-        panic!("a status");
-    };
-    assert!(released.ok && unlocked);
-    assert_eq!(build, build_id());
+    assert!(serde_json::from_value::<ReleasedResponse>(status.clone()).is_err());
+    assert_eq!(status["reply"]["unlocked"], true, "{status}");
+    assert_eq!(status["reply"]["build"], build_id(), "{status}");
     // It never sends a frame: its `Crypt` lines are answered as lines, on
     // the same connection.
     let seal = serde_json::json!({
@@ -775,7 +773,7 @@ fn start_frame_scripted_agent(
     make_private(socket.parent().unwrap());
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let status = format!(
-        r#"{{"v":2,"ok":true,"reply":{{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"{}","frames":1}}}}"#,
+        r#"{{"v":2,"ok":true,"reply":{{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","custodian_held":true,"build":"{}","frames":1}}}}"#,
         build_id()
     );
     let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));

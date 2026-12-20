@@ -416,7 +416,10 @@ enum Via {
     Relay,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
-    /// Astation's local link (`ASTATION_WS`), through its `:8080` proxy.
+    /// Astation's local link (`ASTATION_WS`), through its `:8080` proxy: a
+    /// paired host has none since the owner's decision of 2026-12-20
+    /// (relay only), so only the local route proof's tests use it, ignored
+    /// until its follow-up.
     Local,
 }
 
@@ -1197,11 +1200,13 @@ fn config_with(base: &str, host_senders: Option<bool>) -> String {
 }
 
 /// #227 review I2, every build: a host that never opted in, its store
-/// keeping nothing of delegated work, runs host work v1. Its link reads no
-/// Station `heads` for itself: no `control_sync` for a record its feed
-/// holds, no `membership_fetch` for a head beyond its list. Its welcome
-/// lists neither `host.delegated` nor `host.senders`, services are
-/// admitted, its store has no control table, and runtime.log says why.
+/// keeping nothing of delegated work, runs host work v1. Its link makes no
+/// control feed call: no `control_sync` for a record its feed holds, no
+/// `control_ack`; only unlock custody's own (every pinned host since its
+/// cutover, the custody plan's row 13: a `membership_fetch` for a head
+/// beyond its list, custody's puts). Its welcome lists neither
+/// `host.delegated` nor `host.senders`, services are admitted, its store
+/// has no control table, and runtime.log says why.
 #[test]
 fn a_never_opted_in_host_runs_v1_and_makes_no_station_control_call() {
     use atem_client::control::ControlAction;
@@ -1222,7 +1227,7 @@ fn a_never_opted_in_host_runs_v1_and_makes_no_station_control_call() {
     std::thread::sleep(Duration::from_secs(1));
     rig.station().heads_now();
     rig.round_trip();
-    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+    custody_calls_only(&rig.calls());
     let mut router = Router::on(&rig.astation, rig.link);
     pace();
     let mac = Dev::new(&mut router, IDS, &rig.log, MAC, false);
@@ -1252,7 +1257,20 @@ fn a_never_opted_in_host_runs_v1_and_makes_no_station_control_call() {
         "{}",
         rig.runtime_log()
     );
-    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+    custody_calls_only(&rig.calls());
+}
+
+/// Only unlock custody's Station calls (its device-list fetch and puts:
+/// every pinned host since the custody cutover), never a control feed's.
+fn custody_calls_only(calls: &[atem_client::control::ToStation]) {
+    use atem_client::control::ToStation;
+    assert!(
+        calls.iter().all(|call| matches!(
+            call,
+            ToStation::MembershipFetch(_) | ToStation::CustodyPut(_)
+        )),
+        "{calls:?}"
+    );
 }
 
 /// #227 review I2 (the owner's decision, 2026-12-06), every build: a host
@@ -1540,10 +1558,7 @@ fn on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_pro
 }
 
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn through_astations_local_proxy_the_host_announces_host_senders_after_its_verified_proof() {
     announces_after_its_verified_proof(Via::Local);
 }
@@ -1556,10 +1571,7 @@ fn through_astations_local_proxy_the_host_announces_host_senders_after_its_verif
 /// head is back. No reconnect. On the real clock (the route's 30 s is the
 /// monotonic clock's): about 31 s.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced_again() {
     let rig = Rig::start(Via::Local, Hook::Senders);
     rig.require();
@@ -1608,10 +1620,7 @@ fn a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced
 /// Astation's local proxy: the host announces nothing, the Station records
 /// nothing, and its `heads` name no mailbox.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_refused_proof_gets_no_announcement_and_no_mailbox_head() {
     let rig = Rig::start(Via::Local, Hook::Senders);
     rig.station().require_proof(ASTATION, "another-atem-id");
@@ -1638,10 +1647,7 @@ fn a_refused_proof_gets_no_announcement_and_no_mailbox_head() {
 /// challenge 30 s after that verdict is proved, the host announces, and the
 /// mailbox's head comes. On the real clock: about 31 s.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
     let rig = Rig::start(Via::Local, Hook::Senders);
     rig.require();
@@ -1684,30 +1690,37 @@ fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
 
 /// Hook off and not opted in (nothing sets the hook's variable): on the
 /// relay the Station verifies the host's proof and the host sends no
-/// `host_features` after it; through Astation's local proxy the host
-/// answers no challenge at all. The Station records nothing and its
-/// `heads` never carry the host's mailbox. Observed through the link (a
-/// round trip after the verdict), so a release build runs it too.
+/// `host_features` after it. The Station records nothing and its `heads`
+/// never carry the host's mailbox. Observed through the link (a round trip
+/// after the verdict), so a release build runs it too.
 #[test]
 fn with_the_hook_off_the_host_never_announces_host_senders() {
     let rig = Rig::start(Via::Relay, Hook::Off);
     rig.require();
     serve_until_verified(&rig.station, rig.link, &[]);
     rig.round_trip();
-    {
-        let mut station = rig.station();
-        station.serve(rig.link);
-        assert!(station.host_features().is_empty(), "nothing announced");
-        assert!(station.verified(rig.link) && !station.announced(rig.link, HOST_SENDERS));
-        assert!(!station.announced(rig.link, HOST_NATIVE_MAIL));
-    }
+    let mut station = rig.station();
+    station.serve(rig.link);
+    assert!(station.host_features().is_empty(), "nothing announced");
+    assert!(station.verified(rig.link) && !station.announced(rig.link, HOST_SENDERS));
+    assert!(!station.announced(rig.link, HOST_NATIVE_MAIL));
+}
+
+/// [`with_the_hook_off_the_host_never_announces_host_senders`] through
+/// Astation's local proxy: the host answers the challenge (unlock custody's
+/// route, the custody plan's row 13) and announces nothing after it
+/// either.
+#[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
+fn with_the_hook_off_the_host_never_announces_host_senders_through_astations_local_proxy() {
     let rig = Rig::start(Via::Local, Hook::Off);
     rig.require();
     rig.station().on_link(rig.link);
+    serve_until_verified(&rig.station, rig.link, &[]);
     rig.round_trip();
     let mut station = rig.station();
     station.serve(rig.link);
-    assert!(station.proofs().is_empty(), "no challenge answered");
+    assert!(station.verified(rig.link), "the challenge answered");
     assert!(station.host_features().is_empty(), "nothing announced");
     assert!(!station.announced(rig.link, HOST_SENDERS));
     assert!(!station.announced(rig.link, HOST_NATIVE_MAIL));

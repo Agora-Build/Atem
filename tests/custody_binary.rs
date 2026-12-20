@@ -1,10 +1,11 @@
 //! Unlock custody's rotation driver in the real runtime (#234, the custody
-//! plan's row 9), behind its debug-only gate
-//! (`ATEM_TEST_HOST_FEATURES=host.unlock`), with the real cred agent
-//! (row 8) unlocked on a verified host with a pinned device list, against
-//! the fake Station's custody slots (the shared core's reference store):
-//! the first rotation through Astation's local link with the proxied
-//! route proof required, and on a routed relay link; a lost answer, then
+//! plan's row 9; in every build since the cutover, row 13), with the real
+//! cred agent (row 8) unlocked on a verified host with a pinned device
+//! list, against the fake Station's custody slots (the shared core's
+//! reference store):
+//! the first rotation through the relay link with Astation in the room
+//! and the route proof required (a paired host's only link since the
+//! owner's decision of 2026-12-20), and on a routed relay link; a lost answer, then
 //! `unchanged`; the 24-hour keep-alive on `D`; a Station restored from a
 //! backup; a restored `cred/state.json` (`custody_superseded`, then the
 //! next epoch); a forged copy (the alarm, and no copies after it); a
@@ -38,9 +39,9 @@ fn first_rotation(rig: &Rig) {
     rig.until_complete(1);
 }
 
-/// The custody plan's row 9 on Astation's local link, the proxied route
-/// proof required (ruling O7: the first rotation waits for the link's
-/// proof and the Station's `heads`): custody pending in `atem status`
+/// The custody plan's row 9 on the paired host's relay link (Astation in
+/// the room), the route proof required (ruling O7: the first rotation
+/// waits for the link's proof and the Station's `heads`): custody pending in `atem status`
 /// until then (Astation's item 7); then the first rotation (`pairing`),
 /// its `created_at` a reading of `D`, the Mac's copy taken from the
 /// agent's `custody_seal_for`, signed with `host_channel_key`, put and
@@ -50,10 +51,10 @@ fn first_rotation(rig: &Rig) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_first_rotation_waits_for_the_proof_and_completes() {
-    let rig = Rig::start(Setup::custody(Via::Local));
+    let rig = Rig::start(Setup::custody(Via::Astation));
     rig.serve_until("custody pending in atem status", |rig| {
         rig.status_custody()
             .is_some_and(|line| line.starts_with("pending: no custodian holds"))
@@ -61,7 +62,7 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
     rig.custody_line("waiting for the Station link", |l| {
         l.contains("waits for the Station link")
     });
-    rig.prove_local(&[]);
+    rig.prove(&[]);
     assert_eq!(rig.puts(), 0, "nothing before the Station's heads");
     let before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -115,7 +116,7 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_first_rotation_goes_on_a_routed_link() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -132,7 +133,7 @@ fn the_first_rotation_goes_on_a_routed_link() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_lost_answer_is_put_again_and_unchanged() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -180,7 +181,7 @@ fn slot_of(device: &str) -> atem_client::custody::Slot {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_keep_alive_rotates_daily_and_a_restored_station_takes_the_next_epoch() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -221,7 +222,7 @@ fn the_keep_alive_rotates_daily_and_a_restored_station_takes_the_next_epoch() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_restored_state_is_superseded_and_goes_on_past_the_stations_epoch() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -275,7 +276,7 @@ fn a_restored_state_is_superseded_and_goes_on_past_the_stations_epoch() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_forged_copy_raises_the_alarm_and_stops_the_copies() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -322,7 +323,7 @@ fn a_forged_copy_raises_the_alarm_and_stops_the_copies() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_agent_restarted_mid_rotation_rotates_again_after_the_unlock() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -364,7 +365,7 @@ fn an_agent_restarted_mid_rotation_rotates_again_after_the_unlock() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_demotion_and_a_removal_rotate_at_once_and_delete_the_previous_file() {
     let mut setup = Setup::custody(Via::Routed);
@@ -411,7 +412,7 @@ fn a_demotion_and_a_removal_rotate_at_once_and_delete_the_previous_file() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kit_manager_becomes_a_custodian_on_the_hosts_clock() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -458,7 +459,7 @@ fn a_kit_manager_becomes_a_custodian_on_the_hosts_clock() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_runtime_killed_at_each_crash_point_finishes_the_agents_rotation() {
     for (point, outcomes) in [
@@ -505,7 +506,7 @@ fn the_runtime_killed_at_each_crash_point_finishes_the_agents_rotation() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_frozen_list_writes_no_copies() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -533,7 +534,7 @@ fn a_frozen_list_writes_no_copies() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_repair_mid_rotation_completes_the_new_pairings_first_rotation() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -589,7 +590,7 @@ fn a_repair_mid_rotation_completes_the_new_pairings_first_rotation() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn custody_pending_shows_with_the_agent_stopped_or_locked() {
     let mut setup = Setup::custody(Via::Routed);
@@ -628,7 +629,7 @@ fn custody_pending_shows_with_the_agent_stopped_or_locked() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_runtime_restart_rotates_only_when_an_unlock_is_owed() {
     let mut rig = Rig::start(Setup::custody(Via::Routed));
@@ -671,7 +672,7 @@ fn a_runtime_restart_rotates_only_when_an_unlock_is_owed() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_rotation_that_cant_complete_is_superseded_after_a_day() {
     let rig = Rig::start(Setup::custody(Via::Routed));
@@ -725,12 +726,14 @@ fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
 }
 
 /// `atem pair` through the real binary on the rig's unpaired profile (the
-/// custody plan's row 12), its runtime behind the custody gate: the
+/// custody plan's row 12): the
 /// pairing-code link Astation grants, the ceremony on it (the account's
 /// list grown with this host's `add_host` and `host_enc_key`), the codes
 /// confirmed, the certificate sent; then the Station serves the account's
-/// list and requires the proxied proof, and the runtime's next link (the
-/// operation's proves no route, ruling O7) becomes the rig's. The CLI, the
+/// list and requires the relay proof, and the runtime's next link becomes
+/// the rig's: the operation's local link is dropped once it ended (a
+/// paired host connects only through the relay: the owner's decision of
+/// 2026-12-20), and the relay link proves its route at connect. The CLI, the
 /// reveal, and the types of what the runtime sent Astation meanwhile.
 fn pair(
     rig: &mut Rig,
@@ -751,7 +754,7 @@ fn pair(
     rig.astation.send(link, certificate.to_string());
     std::mem::swap(&mut rig.log, &mut ceremony.log);
     rig.station().set_log(&rig.log);
-    rig.station().require_proof(ASTATION, HOST);
+    rig.station().require_relay_proof(ASTATION, HOST);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     rig.link = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -784,8 +787,8 @@ fn cli_wrote(cli: &support::Frontend, text: &str) {
     }
 }
 
-/// The custody plan's row 12 through the real `atem pair`, behind the
-/// gate, on a profile an earlier pairing (generation 1) left its keys and a
+/// The custody plan's row 12 through the real `atem pair`, on a profile
+/// an earlier pairing (generation 1) left its keys and a
 /// custody alarm on, the real cred agent still unlocked with those keys:
 /// the ceremony reveals fresh device keys, not the ones pinned before; the
 /// agent ends holding the new ones; at the pin the old key files are retired
@@ -798,7 +801,7 @@ fn cli_wrote(cli: &support::Frontend, text: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
     let mut rig = Rig::start(Setup::pairing(2));
@@ -887,8 +890,8 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
     );
 }
 
-/// The custody plan's row 12, ruling O7: `atem pair` on a fresh profile
-/// behind the gate, its runtime's next link never served by the Station (no
+/// The custody plan's row 12, ruling O7: `atem pair` on a fresh profile,
+/// its runtime's next link never served by the Station (no
 /// proof, no `heads`): at the end of its wait (60 s; 3 s here, the debug
 /// hook `ATEM_TEST_CUSTODY_WAIT_MS`) the CLI says custody is pending, with the
 /// runtime's `Custody:` line (waiting for the Station link) and that `atem
@@ -898,7 +901,7 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
     let mut rig = Rig::start(Setup::pairing(1));
@@ -936,5 +939,157 @@ fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
     rig.custody_line("sealed for the Mac", |l| {
         l == "sealed for 1 custodian (epoch 1, generation 1)"
     });
+    assert!(!rig.plain_keys());
+}
+
+/// Review M5: unlock custody end to end in every build (no debug hook: the
+/// host's clock is the OS's in a release build, and everything is read from
+/// the files, the agent and `atem status`): `atem pair` on an unpaired
+/// profile, the Station serving the runtime's next link, the first
+/// rotation completes within the CLI's wait, which says so; the plain
+/// `device_keys` file goes, and `atem status`'s `Custody:` line names the
+/// custodian. No `storageKeyRotate` goes.
+#[test]
+fn atem_pair_completes_its_first_rotation_in_every_build() {
+    let mut rig = Rig::start(Setup::pairing(1));
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    let (mut cli, _, seen) = pair(&mut rig, &mut ceremony, &[]);
+    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.heads();
+    rig.until_complete(1);
+    cli_wrote(&cli, "Custody complete");
+    assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
+    assert!(
+        !rig.plain_keys(),
+        "the plain file goes at the first rotation"
+    );
+    assert_eq!(rig.custody_status()["pending"], false);
+    rig.custody_line("sealed for the Mac", |l| {
+        l == "sealed for 1 custodian (epoch 1, generation 1)"
+    });
+    assert!(
+        !seen.iter().any(|kind| kind == "storageKeyRotate"),
+        "{seen:?}"
+    );
+}
+
+/// Review M4, the custody plan's row 13, in every build: a host paired
+/// before custody (keys and pins, no custody state) running the real
+/// runtime and cred agent. runtime.log says to pair again once, at the
+/// start; no rotation begins, its link proved and the Station's heads
+/// read; `atem status`'s `Custody:` line says to pair again; and `atem cred
+/// unlock` refuses with that text, its agent unlocked.
+#[test]
+fn a_host_paired_before_custody_is_told_to_pair_again() {
+    const TEXT: &str = "custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
+    let rig = Rig::start(Setup {
+        before_custody: true,
+        ..Setup::custody(Via::Astation)
+    });
+    rig.serve_until("the start line", |rig| rig.runtime_log().contains(TEXT));
+    rig.prove(&[]);
+    rig.heads();
+    rig.serve_for(3_000);
+    assert_eq!(
+        rig.runtime_log()
+            .matches(&format!("atem runtime: {TEXT}"))
+            .count(),
+        1,
+        "{}",
+        rig.runtime_log()
+    );
+    assert!(rig.begun().is_empty(), "{:?}", rig.custody_lines());
+    assert_eq!(
+        rig.status_custody().as_deref(),
+        Some(&TEXT["custody: ".len()..])
+    );
+    let (out, err, ok) = rig.sandbox.atem(&["cred", "unlock"]);
+    assert!(!ok, "{out}{err}");
+    assert!(format!("{out}{err}").contains(TEXT), "{out}{err}");
+}
+
+/// A previous release's cred agent, unlocked, on `run`'s agent socket: it
+/// answers `status` as released agents do (`escrowed`, another build) and
+/// a stopping lock with `done`, then goes (its socket removed); any other
+/// request as an unknown one. The ops it was asked, in order.
+fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{BufRead, BufReader, Write};
+    let socket = support::profile::agent_sock(run);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        socket.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (seen, socket) = (seen.clone(), socket.clone());
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let request: Value = serde_json::from_str(&line).unwrap_or_default();
+                    let op = request["op"].as_str().unwrap_or_default().to_string();
+                    let stops = op == "lock" && request["stop"] == true;
+                    seen.lock().unwrap().push(if stops {
+                        "lock stop".into()
+                    } else {
+                        op.clone()
+                    });
+                    let reply = match op.as_str() {
+                        "status" => {
+                            r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+older"}}"#
+                        }
+                        "lock" => r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#,
+                        _ => {
+                            r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant"}"#
+                        }
+                    };
+                    let _ = writeln!(writer, "{reply}");
+                    if stops {
+                        let _ = std::fs::remove_file(&socket);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    asked
+}
+
+/// Review R1 of the custody plan's row 13, in every build: at the cutover
+/// a host still runs its previous release's cred agent, unlocked, which
+/// answers `status` with `escrowed` (this build's `custodian_held`).
+/// `atem status` shows it as another build's (the other-build note, never
+/// `unknown`), and `atem pair` stops it as `atem cred lock` does (at the
+/// pin's forget) and succeeds: this build's agent takes the new keys, and
+/// the first rotation completes.
+#[test]
+fn atem_pair_stops_a_previous_releases_agent_and_completes() {
+    let mut rig = Rig::start(Setup::pairing(1));
+    let asked = previous_release_agent(&rig.sandbox.run);
+    let (out, err, _) = rig.sandbox.atem(&["status"]);
+    let credentials = out
+        .lines()
+        .find(|l| l.starts_with("Credentials:"))
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        credentials.contains("unlocked (started by another atem build"),
+        "{out}{err}"
+    );
+    assert!(!credentials.contains("unknown"), "{credentials}");
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    let (mut cli, _, _) = pair(&mut rig, &mut ceremony, &[]);
+    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.heads();
+    rig.until_complete(1);
+    cli_wrote(&cli, "Custody complete");
+    assert!(cli.exits(), "the pairing succeeded: {}", cli.written());
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked.iter().any(|op| op == "lock stop"), "{asked:?}");
+    assert!(!asked.iter().any(|op| op == "load_unlocked"), "{asked:?}");
     assert!(!rig.plain_keys());
 }

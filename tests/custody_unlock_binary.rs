@@ -1,6 +1,6 @@
 //! Unlock custody's r9 carrier in the real runtime (#234, the custody
-//! plan's row 11), behind its debug-only gate
-//! (`ATEM_TEST_HOST_FEATURES=host.unlock`): a verified host with a pinned
+//! plan's row 11; in every build since the cutover, row 13): a verified
+//! host with a pinned
 //! device list whose first custody rotation completed (row 9's rig,
 //! tests/support/custody.rs: the real cred agent, the fake Station's
 //! custody slots, Astation's local link), its agent then locked, and `atem
@@ -39,7 +39,7 @@ const PHONE: &str = "dev-phone";
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_custodians_grant_over_r9_ends_the_unlock() {
     let rig = locked_host(vec![KEEPER], false);
@@ -100,7 +100,7 @@ fn a_custodians_grant_over_r9_ends_the_unlock() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn no_custody_then_a_grant_and_resends_get_their_first_outcome() {
     let rig = locked_host(vec![KEEPER], false);
@@ -156,7 +156,7 @@ fn no_custody_then_a_grant_and_resends_get_their_first_outcome() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_owners_denial_ends_the_unlock() {
     let rig = locked_host(vec![], false);
@@ -192,7 +192,7 @@ fn the_owners_denial_ends_the_unlock() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn automatic_refusals_only_until_it_expires() {
     let rig = locked_host(vec![KEEPER], false);
@@ -244,7 +244,7 @@ fn automatic_refusals_only_until_it_expires() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_custodian_promoted_mid_unlock_is_hinted_and_asked() {
     let mut rig = locked_host(vec![], false);
@@ -283,7 +283,7 @@ fn a_custodian_promoted_mid_unlock_is_hinted_and_asked() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn forbidden_and_stale_target() {
     let mut rig = locked_host(vec![], false);
@@ -332,7 +332,7 @@ fn forbidden_and_stale_target() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn both_paths_at_once_the_first_grant_wins() {
     let rig = locked_host(vec![KEEPER], true);
@@ -391,7 +391,7 @@ fn both_paths_at_once_the_first_grant_wins() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_frozen_list_takes_the_link_path_only() {
     let mut rig = locked_host(vec![], true);
@@ -440,7 +440,7 @@ fn a_frozen_list_takes_the_link_path_only() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_retrys_two_unlock_ids_are_both_resolved() {
     let rig = locked_host(vec![KEEPER], false);

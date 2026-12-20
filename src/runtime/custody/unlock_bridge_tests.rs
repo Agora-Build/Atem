@@ -6,7 +6,6 @@
 // custodians' ops end to end are `tests/custody_unlock_binary.rs`'s.
 
 use crate::runtime::custody::unlock::{Event, Unlocks};
-use crate::runtime::test_hooks::HostFeatures;
 use crate::session_protocol::membership::r9log::MAC;
 use atem_client::push::{UnlockHint, UnlockHintState, Verifier};
 
@@ -46,11 +45,16 @@ fn unlock_hints(
         .collect()
 }
 
+/// Custody runs on a host with a pinned list (in every build since the
+/// cutover, the custody plan's row 13): before a list is pinned the
+/// welcome doesn't list `host.unlock` and a run gets no hint (the
+/// operation is told why); once one is, it does.
 #[test]
 fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (log, _) = pin_phone_log(&mut rig, root);
+        // The rig's stand-in for a pinned list runs no custody.
+        assert!(rig.bridge.list_pinned());
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
@@ -64,9 +68,9 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
                 .iter()
                 .any(|f| f == "host.unlock")
         };
-        assert!(!listed(&rig), "the gate off");
+        assert!(!listed(&rig), "no list pinned");
 
-        // The gate off: a run gets no hint, and the operation is told why.
+        // No list pinned: a run gets no hint, and the operation is told why.
         let request = unlocks.request(
             uuid::Uuid::new_v4().to_string(),
             b"a request".to_vec(),
@@ -80,14 +84,11 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
             &unlocks.take_events(off)[..],
             [Event::NotHinted { why, .. }] if why.contains("doesn't run")
         ));
-        assert!(unlock_hints(&mut sent, &log.log).is_empty());
 
-        rig.bridge.features = HostFeatures {
-            custody: true,
-            ..HostFeatures::default()
-        };
+        let (log, _) = pin_phone_log(&mut rig, root);
+        assert!(unlock_hints(&mut sent, &log.log).is_empty());
         pass(&mut rig);
-        assert!(listed(&rig), "custody runs: the gate and a pinned list");
+        assert!(listed(&rig), "custody runs: a pinned list");
 
         // A run the operation starts: its hint to the one custodian (the
         // genesis Mac; the phone holds no `manage`).
@@ -120,10 +121,5 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
         let hints = unlock_hints(&mut sent, &log.log);
         assert_eq!(hints.len(), 1, "{hints:?}");
         assert!(matches!(hints[0].state(), UnlockHintState::Resolved { .. }));
-
-        // The gate off again: no longer listed.
-        rig.bridge.features = HostFeatures::default();
-        pass(&mut rig);
-        assert!(!listed(&rig));
     });
 }

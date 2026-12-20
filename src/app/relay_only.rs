@@ -6,6 +6,13 @@
 //! it. The connect loop (`App::spawn_astation_connect`) reads it with
 //! [`local_allowed`]; a commit of `true` while the link is local closes
 //! that link once the channel's result was written (at most 5 s).
+//!
+//! A paired host (`App::local_route_proof`: a device list pinned, or the
+//! control feeds on) is relay only too, whatever the policy says (the
+//! owner's decision of 2026-12-20: Astation dropped its local Station proxy,
+//! #234 7879564098): the connect loop skips the local link, and a local
+//! link that is up or comes up is dropped the same way. The local link is
+//! for pairing only (`atem pair` with no pairing record).
 use super::App;
 use crate::websocket_client::{DeliveryReceipt, LinkVia};
 use std::time::{Duration, Instant};
@@ -129,17 +136,29 @@ impl App {
     }
 
     /// A local link that (re)authenticated while the host policy says relay
-    /// only (or can't be read): dropped by the next pass.
-    pub(super) fn drop_local_link_if_relay_only(&mut self) {
+    /// only (or can't be read), or while the host is paired
+    /// (`local_route_proof`): dropped by the next pass.
+    pub(crate) fn drop_local_link_if_relay_only(&mut self) {
         if self.astation_client.via() != Some(&LinkVia::Local) || self.drop_waits() {
             return;
         }
-        if stored_record().is_err() || !local_allowed() {
+        if self.local_route_proof || stored_record().is_err() || !local_allowed() {
             self.relay_only_drop = Some(RelayOnlyDrop {
                 link_gen: self.astation_link_gen,
                 barrier: Barrier::None,
                 due: None,
             });
+        }
+    }
+
+    /// Whether this host is paired as the link rules read it
+    /// (`local_route_proof`, set again by the broker at every pass): once it
+    /// is, a local link is dropped as relay only drops one (the owner's
+    /// decision of 2026-12-20).
+    pub(crate) fn set_local_route_proof(&mut self, on: bool) {
+        self.local_route_proof = on;
+        if on {
+            self.drop_local_link_if_relay_only();
         }
     }
 
@@ -156,7 +175,7 @@ impl App {
     }
 
     /// Whether a drop of the current link is still waiting.
-    fn drop_waits(&self) -> bool {
+    pub(super) fn drop_waits(&self) -> bool {
         self.relay_only_drop
             .as_ref()
             .is_some_and(|pending| pending.link_gen == self.astation_link_gen)
@@ -166,7 +185,7 @@ impl App {
     /// on that link and the result was written (at most `RESULT_FLUSH`
     /// after that, never waiting in the pass); forgotten when the link
     /// already went, or when the policy allows local again by then.
-    pub(super) fn check_relay_only_drop(&mut self) {
+    pub(crate) fn check_relay_only_drop(&mut self) {
         if self.relay_only_drop.is_none() {
             return;
         }
@@ -185,8 +204,9 @@ impl App {
             .get_or_insert_with(|| Instant::now() + RESULT_FLUSH);
         if pending.delivered() || Instant::now() >= due {
             self.relay_only_drop = None;
-            // Checked again at the close: a later `false` cancels it.
-            if stored_record().is_ok() && local_allowed() {
+            // Checked again at the close: a later `false` cancels it (never
+            // for a paired host).
+            if !self.local_route_proof && stored_record().is_ok() && local_allowed() {
                 return;
             }
             self.drop_astation_link(RELAY_ONLY_RECONNECT.into());

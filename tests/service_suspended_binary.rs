@@ -5,7 +5,9 @@
 //! built-in Station refuses relay service to a disabled or unowned account's
 //! hosts. A temp profile with a pinned device list and agent hosting on; the
 //! fake Astation as a relay that routes the host on its proof (or as
-//! Astation's local link); the fake Station's `suspend` and `restore`
+//! Astation's local link, which a paired host no longer uses since the
+//! owner's decision of 2026-12-20: its test waits for the local route
+//! proof's follow-up); the fake Station's `suspend` and `restore`
 //! (tests/support/station.rs), which close the host's channels (B-3), send
 //! the open link's notice (B-2) and refuse the next connections' proofs
 //! (B-1). The host reads it, shows it and retries at the normal pace;
@@ -66,7 +68,9 @@ const IDS: HostIds = HostIds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Via {
-    /// Astation's local link (`ASTATION_WS`).
+    /// Astation's local link (`ASTATION_WS`): a paired host has none since
+    /// the owner's decision of 2026-12-20 (relay only), so only the local
+    /// link's test uses it, ignored until the local route proof's follow-up.
     Local,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
@@ -660,8 +664,10 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
 /// open link gets the notice and the Station leaves the link open. The
 /// host drops it 10 s later (not before), the next connect waits the usual
 /// 30 s and is refused at its proof; the Relay line shows the text, there
-/// is no Control feeds line, and the host makes no Station call. Restored,
-/// the next connect is routed and the text is gone.
+/// is no Control feeds line, and the host makes no control feed call
+/// (unlock custody's own, its device-list fetch and custody puts, aside:
+/// every pinned host since its cutover, the custody plan's row 13).
+/// Restored, the next connect is routed and the text is gone.
 #[test]
 fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
     let rig = Rig::start(Via::Routed, false);
@@ -703,9 +709,24 @@ fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retri
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
     let status = rig.status();
     assert!(!status.contains("Control feeds:"), "{status}");
+    let calls: Vec<ToStation> = rig
+        .station()
+        .sent()
+        .iter()
+        .filter_map(|b| ToStation::decode(b.as_bytes()).ok())
+        .collect();
     assert!(
-        rig.station().sent().is_empty(),
-        "no Station call with the hook off"
+        calls
+            .iter()
+            .all(|c| matches!(c, ToStation::MembershipFetch(_) | ToStation::CustodyPut(_))),
+        "no control feed call with the hook off: {calls:?}"
+    );
+    assert!(
+        rig.station()
+            .sent()
+            .iter()
+            .all(|b| !b.contains("\"control_")),
+        "no control feed call with the hook off"
     );
     assert_eq!(rig.kept(), kept, "no trust or state change");
     rig.station().restore();
@@ -769,10 +790,7 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
 /// and the holds end: the held ack goes once on the same link, the dones
 /// may go.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn on_the_local_link_a_suspension_keeps_the_link() {
     let rig = Rig::start_with(Via::Local, true, true);
     let cover = rig.append(SVC, ControlAction::Cover);

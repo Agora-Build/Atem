@@ -249,7 +249,7 @@ fn harness() {
         .env("HOME", &sandbox.home)
         .env("XDG_RUNTIME_DIR", &sandbox.run)
         .env("ASTATION_WS", &astation.url)
-        .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+        .env("ASTATION_RELAY_URL", astation.relay_base())
         .stdin(Stdio::null())
         .stdout(out.try_clone().unwrap())
         .stderr(out)

@@ -23,7 +23,7 @@
 //! only read, never written or removed.
 //!
 //! Asynchronous Astation work (authentication, re-authentication,
-//! verification, unlock, rotation, escrow, credential reports, credentials
+//! verification, unlock, credential reports, credentials
 //! Astation sends) captures the state when it starts (`Captured`) and applies
 //! a reply only while the state is still the captured one, under the
 //! `trust_gen.lock` (`Captured::apply`): a delayed reply never refreshes a
@@ -740,6 +740,10 @@ impl BoundAgent {
 impl CredAgentApi for BoundAgent {
     fn call(&self, request: Request) -> Result<Reply> {
         self.captured.apply(|| self.inner.call(request))
+    }
+
+    fn lock_and_stop(&self) -> Result<bool> {
+        self.captured.apply(|| self.inner.lock_and_stop())
     }
 }
 

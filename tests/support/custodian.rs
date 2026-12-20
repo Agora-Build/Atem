@@ -174,9 +174,9 @@ pub fn unlock_seed() -> [u8; 32] {
 pub fn locked_host(managers: Vec<&'static str>, link: bool) -> Rig {
     let mut rig = Rig::start(Setup {
         managers,
-        ..Setup::custody(Via::Local)
+        ..Setup::custody(Via::Astation)
     });
-    rig.prove_local(&[]);
+    rig.prove(&[]);
     rig.heads();
     rig.until_complete(1);
     rig.stop_agent();

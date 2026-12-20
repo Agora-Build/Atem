@@ -104,7 +104,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+            .env("ASTATION_RELAY_URL", self.astation.relay_base())
             .envs(
                 self.projects
                     .iter()
@@ -878,8 +878,15 @@ fn a_service_is_refused_as_the_reconciler_of_a_held_host() {
     assert!(fault.exists());
     let status = rig.status();
     assert!(status.contains("Device list:    held ("), "{status}");
-    let _m = Dev::connect(&mut router, "mac", &rig.log, &mac());
+    let m = Dev::connect(&mut router, "mac", &rig.log, &mac());
     assert!(!fault.exists());
+    // The reconciled list serves: the local link, which proved no route,
+    // reconnects once to prove it through Astation's proxy (unlock custody,
+    // every pinned host since its cutover); the service connects on the
+    // new link.
+    drop(m);
+    drop(router);
+    let mut router = Router::new(&rig.astation);
     next_init();
     let bot = Dev::connect(&mut router, "bot-2", &rig.log, &service("svc-bot"));
     assert_eq!(bot.a.welcome().principal, "service:svc-bot");

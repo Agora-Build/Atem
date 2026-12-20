@@ -37,10 +37,6 @@ const PHONE: &str = "dev-phone";
 /// The service the tests launch sessions with (`svc-work`); delegated only
 /// while the fake Station's feed covers it.
 const SVC: &str = "svc-work";
-/// The relay setting the rig gives the runtime (its link is the fake
-/// Astation's local one): the selected Station's origin, normalized, so the
-/// fake Station's ([`Rig::with_station`]): the host's own Station.
-const STATION: &str = "http://127.0.0.1:1";
 /// After a fetch whose carriage moved nothing, the host fetches nothing at
 /// a `heads` for this long (its monotonic clock).
 const STALL_PAUSE: u64 = 30_000;
@@ -139,7 +135,10 @@ impl Rig {
         private(&sandbox.config().join("runtime.toml"), &toml);
         Rig {
             sandbox,
-            astation: FakeAstation::start(),
+            // A paired host connects only through the relay (the owner's
+            // decision of 2026-12-20): Astation's fake is its relay identity
+            // room too, the Station's challenge at connect.
+            astation: FakeAstation::start_with_relay(),
             log,
             runtime: None,
             fake,
@@ -157,15 +156,23 @@ impl Rig {
         }
     }
 
-    /// The fake Station of [`STATION`] on the link, holding the rig's list
+    /// The fake Station of [`Rig::station_origin`] on the link, holding the rig's list
     /// and an empty control feed, announcing only when a test says (made
     /// before the runtime: it takes the host's calls from the start), and
     /// the state dump on (where the gate shows).
     fn with_station(&mut self) {
-        let mut station = FakeStation::new(&self.astation, STATION, &self.log, HOST, 1);
+        let mut station =
+            FakeStation::new(&self.astation, &self.station_origin(), &self.log, HOST, 1);
         station.silence_heads(true);
         self.station = Some(Arc::new(Mutex::new(station)));
         self.dump = true;
+    }
+
+    /// The relay setting the rig gives the runtime (Astation's fake, its
+    /// relay identity room): the selected Station's origin, normalized, so
+    /// the fake Station's ([`Rig::with_station`]): the host's own Station.
+    fn station_origin(&self) -> String {
+        self.astation.relay_base()
     }
 
     fn station(&self) -> MutexGuard<'_, FakeStation> {
@@ -180,8 +187,8 @@ impl Rig {
     /// answers every call of the host's newest link and announces `heads`
     /// (on a new link at once, then every second), with `cover`, its feed
     /// covering [`SVC`] first. As a real Station does, it serves a link
-    /// once the host proved on it which host it is, through Astation's
-    /// local proxy (its `heads` carry the host's native mailbox once the
+    /// once the host proved on it which host it is, at the relay link's
+    /// connect (its `heads` carry the host's native mailbox once the
     /// host announced `host.native_mail` there, designs/offline-tasks.md
     /// §2.4: natives' gate reads it, §3.7). Then waits until the host's own
     /// Station's gate is open (its feed read to the announced head, the
@@ -195,7 +202,7 @@ impl Rig {
                 station.append(record);
             }
             let atem_id = support::station::atem_id(&self.sandbox.config());
-            station.require_proof(support::astation::ASTATION, &atem_id);
+            station.require_relay_proof(support::astation::ASTATION, &atem_id);
             station.silence_heads(false);
         }
         let station = self.station.clone().expect("the fake Station");
@@ -293,7 +300,7 @@ impl Rig {
                 .env("XDG_RUNTIME_DIR", &self.sandbox.run)
                 .env("PATH", "/usr/bin:/bin")
                 .env("ASTATION_WS", &self.astation.url)
-                .env("ASTATION_RELAY_URL", STATION)
+                .env("ASTATION_RELAY_URL", self.station_origin())
                 .env("ATEM_RUNTIME_IDLE_SECS", "1")
                 .env("ATEM_TEST_NO_INIT_LIMIT", "1")
                 .stdin(Stdio::null())
@@ -572,7 +579,11 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
             format!("service:{SVC}"),
             "{admission}"
         );
-        assert_eq!(admission["feed"]["origin"], STATION, "{admission}");
+        assert_eq!(
+            admission["feed"]["origin"],
+            rig.station_origin(),
+            "{admission}"
+        );
     }
     in_turn(&rig, &first["task_id"], "EXPIRY_FIRST");
     wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
@@ -766,6 +777,11 @@ fn local_tasks_never_wait_for_a_gate() {
     let mut rig = Rig::prepared(4 * HOUR, true);
     // The state dump: where the host's channels show.
     rig.dump = true;
+    // No native mailbox (`-host.native_mail`): a paired host's only link is
+    // the relay (the owner's decision of 2026-12-20), where with one a
+    // native's task waits for the Station's mailbox; without, the phone's
+    // caught-up channel alone opens its gate, as before it.
+    rig.native_mail = false;
     rig.start();
     let mut r = Router::new(&rig.astation);
     // No Station: services wait for the host's first read of its feed
@@ -988,10 +1004,7 @@ fn a_freeze_at_the_start_fails_the_attempt() {
 /// the wait, but the phone hasn't carried the host to its head since, so
 /// the task waits for its gate; once the phone carries the head, it runs.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn native_on_a_lan_runs_after_its_carriage() {
     use atem_client::membership::entry::Action;
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1138,7 +1151,7 @@ fn stored_cursor(rig: &Rig) -> Option<u64> {
     host_db(rig)
         .query_row(
             "SELECT cursor FROM control_feeds WHERE origin=?1",
-            [STATION],
+            [rig.station_origin()],
             |r| r.get::<_, i64>(0),
         )
         .ok()
@@ -1791,12 +1804,12 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     let mut r = Router::new(&rig.astation);
     let link = r.link;
     // As a real Station does, it serves the link once the host proved on
-    // it which host it is and announced what it runs, through Astation's
-    // local proxy: its `heads` then carry the host's native mailbox, which
+    // it which host it is (at the relay link's connect) and announced what
+    // it runs: its `heads` then carry the host's native mailbox, which
     // natives' gate reads (designs/offline-tasks.md §3.7).
     let atem_id = support::station::atem_id(&rig.sandbox.config());
     rig.station()
-        .require_proof(support::astation::ASTATION, &atem_id);
+        .require_relay_proof(support::astation::ASTATION, &atem_id);
     support::station::serve_until_verified(
         rig.station.as_ref().unwrap(),
         link,

@@ -5,8 +5,8 @@ account state and plain-text rejection (fixes to #36), and device
 verification (commit-then-reveal safety code, signed device certificate,
 signed account state, signed RFC 9180 HPKE grants for `K`). Build step 2a
 is built on the atem side (2026-10-10): `device_keys.sealed` under a
-storage key held by the home Astation (superseded, when built, by the
-device list's custodians: "Unlock custody (#234)"), the cred agent (`atem cred-agent`),
+storage key held by the home Astation (superseded since the cutover, plan
+row 13, by the device list's custodians: "Unlock custody (#234)"), the cred agent (`atem cred-agent`),
 Touch ID unlock through Astation, storage-key rotation at every unlock,
 and `atem cred unlock|lock` (the key state is now shown by `atem status`;
 there is no `atem cred status`). The Astation side of steps 0–2a was
@@ -42,9 +42,11 @@ open questions (#236)": two of them (who signs, and recovery) are owner
 decisions of 2026-12-13, the other five Atem's readings, agreed with
 Astation, #236 7671136081 (question 7's guard: none, owner decision
 2026-12-14).
-**Agreed with Astation (Atem #234; #120 7727695614); not implemented:**
-unlock custody follows the device list (owner decision 2026-12-12; agreed
-with Astation, #120 7645289934). The custody object a host writes to the
+**Agreed with Astation (Atem #234; #120 7727695614); built on the Atem side
+(the cutover, plan row 13: in every build, v1's unlock and escrow retired,
+every host paired before it pairs again):** unlock custody follows the
+device list (owner decision 2026-12-12; agreed with Astation, #120
+7645289934). The custody object a host writes to the
 Station for each custodian at every rotation, the Station's order of
 copies, the `atem-unlock-grant-v2` a custodian signs back, the carrier of
 unlock requests over r9 and the host's lifecycle are in "Unlock custody
@@ -125,7 +127,7 @@ only while the signed mode is `on`; see "Injection into agents by mode" and
 | Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, project hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record id and field only (`account_keys::field_aad`); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
 | Valid pairing session on an unverified device | protected | Astation seals keys only to verified device keys. **Not implemented:** other devices dropping writes without a certified device signature (step 3). Today an unverified device can't read, and its plain text is rejected while encryption is on. |
 | Another non-root user on the box | protected | Files are 0600. The cred agent socket is 0600 and checks the caller's UID (`SO_PEERCRED`). |
-| Copied disk, VM snapshot or backup of a box | protected with Touch ID unlock; mostly protected with auto-unlock | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded when unlock custody is built** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
+| Copied disk, VM snapshot or backup of a box | protected with Touch ID unlock; mostly protected with auto-unlock | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded by unlock custody, built (the cutover, plan row 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
 | Revoked device | partial | Its pairing session is killed and `K` is rotated by Astation (the index key and scope keys belong to credentials, step 5, not implemented). **Not implemented:** its writes being rejected by every device (signed writes and the revocation list, step 3). It keeps what it already read. Every value in its scopes is listed for rotation at the provider. |
 | Root or malware on a granted device | exposed | Out of scope. Limited to what that device was granted. |
 | A compromised current manager (credentials; not implemented) | exposed until it is removed | Any current P-256 manager signs credential statements (owner decision 2026-12-13), so hosts accept what it signs: it can replace a scope's entries with values of its choosing and set a scope's `ANTHROPIC_BASE_URL` to its own server, which then receives the provider credential of every `credentials`-mode session that resolves to that scope. A host refuses its statements once the host's committed device-list head includes its removal or demotion. Then rotate every credential it could reach. This is the trust a manager already holds: it can add devices (account-trust.md §3.5). |
@@ -149,7 +151,7 @@ only while the signed mode is `on`; see "Injection into agents by mode" and
 | Signing key | Secure Enclave P-256 (or the platform keystore on phones). Each signature needs the owner's confirmation in Astation (Touch ID or Face ID, with the device password as fallback). Astation enforces it; the Secure Enclave key is bound to the device and can't be exported, but has no biometric flag of its own (Astation's wording, agreed on #236, comment 7671136081: adding the flag would mean new keys on every manager and a device-list change for each). |
 | Device verification | Required once per device, before any sync: commit-then-reveal safety code, confirmed on **both** sides (`atem pair` asks `codes match? [y/N]`, Astation asks for Touch ID). |
 | One rule for every key | No key of any kind (`K`, scope keys, index key, storage key) goes to an unverified device. Every grant is signed. |
-| Keys on disk (atem) | The device keys are sealed (`device_keys.sealed`) by a storage key held only by Astation, rotated at every unlock. No passphrase. (Superseded when built: the storage key is held by the device list's custodians, "Unlock custody (#234)".) |
+| Keys on disk (atem) | The device keys are sealed (`device_keys.sealed`) by a storage key held only by Astation, rotated at every unlock. No passphrase. (Superseded since the cutover, plan row 13: the storage key is held by the device list's custodians, "Unlock custody (#234)".) |
 | Unlock after reboot | Touch ID by default. Auto-unlock is a per-device opt-in, guarded by checks. Unlock requests are signed by a per-device unlock-auth key. |
 | Device key | atem's own X25519 key, generated fresh at verification, never the system SSH keys. |
 | Credential names | `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Spelling kept for display; unique and looked up case-insensitively. |
@@ -181,7 +183,7 @@ holding `K` never opens a credential.
 | Device key | X25519, generated on the device | Opens keys sealed to this device | The device only, inside `device_keys.sealed` |
 | Device signing key | Ed25519, generated on the device | Signs this device's memory, skill and vault writes, ticket rolls and storage-key rotations | The device only, inside `device_keys.sealed`; public half certified by Astation |
 | Unlock-auth key | Ed25519, generated on the device | Signs unlock requests while the device key is still locked | The device, **unsealed** on disk (0600); public half pinned by Astation |
-| Storage key | 256-bit random, one per device, replaced at every unlock | Seals `device_keys.sealed` on disk | Astation Keychain only; agent memory while unlocked. **Agreed for #234, not implemented:** every custodian (a current P-256 manager), sealed to it through the Station ("Unlock custody (#234)") |
+| Storage key | 256-bit random, one per device, replaced at every unlock | Seals `device_keys.sealed` on disk | Every custodian (a current P-256 manager), sealed to it through the Station ("Unlock custody (#234)"; the home Astation's Keychain only, until the cutover, plan row 13); agent memory while unlocked |
 | Recovery secret `R` | 256-bit random | Root of recovery. See "Recovery kit" | The recovery kit only |
 
 Scope keys and the index key on Atem's side (credentials, build step 5):
@@ -308,14 +310,14 @@ exact fields are in "Credentials formats (build step 5)".
 | `atem-cred-manifest-v1` | a current manager's `auth_key` | account, signer, scope_hmac, kid, counter, [(name_hmac, version, ct_hash)] | Every credential in a scope; the counter never restarts for a `scope_hmac` (across `kid` rotations, and after the scope is removed and made again), and the directory pins the manifest by counter, hash and kid. |
 | `atem-revoked-v1` | signing key | account, sign_gen, epoch, [device_id] | Devices whose writes are rejected and whose grants are void. |
 | `atem-mem-write-v1` | device signing key | account, device_id, record id, kind, scope, project_hmac, version or entry number, validity (valid_at, invalid_at, superseded_by), SHA-256(each encrypted field) | One memory, skill or vault write, including invalidations. |
-| `atem-unlock-request-v1` | unlock-auth key | account, device_id, boot_id, ticket (empty until auto-unlock), e_pub, nonce, time (Unix seconds), storage_kid | Asks the home Astation to release this device's storage key, sealed to the single-use `e_pub`. |
-| `atem-unlock-grant-v1` | signing key | account, sign_gen, device_id, storage_kid, SHA-256(request statement bytes), SHA-256(sealed storage key) | Astation's answer to exactly one unlock request; the device opens the seal only if it matches. |
-| `atem-storage-rotate-v1` | device signing key | account, device_id, old_storage_kid (empty at first sealing), new_storage_kid, SHA-256(sealed new storage key) | Hands Astation the next storage key (sealed to `astation_enc_pub`) while it keeps the old one. |
-| `atem-storage-ack-v1` | signing key | account, sign_gen, device_id, new_storage_kid | Astation stored the new storage key as pending. |
-| `atem-storage-confirm-v1` | device signing key | account, device_id, new_storage_kid | The device switched to the new storage key; Astation may drop the old one. |
-| `atem-storage-abandon-v1` | device signing key | account, device_id, storage_kid | The device gives up a pending storage key it holds no file for; Astation drops its pending key only if it is exactly this one. |
-| `atem-custody` (an r9 signed object, label `atem-custody-v1`; agreed for #234) | the host's `host_channel_key` (its `add_host`'s `host_key`) | account_id, genesis_hash, host_id, host_trust_gen, unlock_auth_pub, custodian {device_id, enc_kid}, epoch, storage_kid, prev_storage_kid, key_check, created_at, signed_at_head, sealed_hash | A copy of the host's new storage key for one custodian, sealed to its `enc_key`, kept by the Station ("Unlock custody (#234)"). |
-| `atem-unlock-grant-v2` (agreed for #234) | a custodian's `auth_key` (P-256, `manage` at the host's committed head) | account, signer, device_id, storage_kid, SHA-256(request statement bytes), SHA-256(sealed storage key) | A custodian's answer to exactly one unlock request; replaces `atem-unlock-grant-v1`. |
+| `atem-unlock-request-v1` | unlock-auth key | account, device_id, boot_id, ticket (empty until auto-unlock), e_pub, nonce, time (Unix seconds), storage_kid | Asks the host's unlock custodians to release this device's storage key, sealed to the single-use `e_pub` (the home Astation until unlock custody's cutover). |
+| `atem-unlock-grant-v1` | signing key | account, sign_gen, device_id, storage_kid, SHA-256(request statement bytes), SHA-256(sealed storage key) | **Retired at unlock custody's cutover** (plan row 13): the home Astation's answer to one unlock request. A grant under this label is refused `malformed`. |
+| `atem-storage-rotate-v1` | device signing key | account, device_id, old_storage_kid (empty at first sealing), new_storage_kid, SHA-256(sealed new storage key) | **Retired at the cutover:** handed the home Astation the next storage key (sealed to `astation_enc_pub`) while it kept the old one. |
+| `atem-storage-ack-v1` | signing key | account, sign_gen, device_id, new_storage_kid | **Retired at the cutover:** Astation stored the new storage key as pending. |
+| `atem-storage-confirm-v1` | device signing key | account, device_id, new_storage_kid | **Retired at the cutover:** the device switched to the new storage key; Astation could drop the old one. |
+| `atem-storage-abandon-v1` | device signing key | account, device_id, storage_kid | **Retired at the cutover:** the device gave up a pending storage key it held no file for. |
+| `atem-custody` (an r9 signed object, label `atem-custody-v1`; agreed for #234) | the host's `host_channel_key` (its `add_host`'s `host_key`) | account_id, genesis_hash, host_id, host_trust_gen, unlock_auth_pub, custodian {device_id, enc_kid}, epoch, storage_kid, prev_storage_kid, key_check, created_at, signed_at_head, sealed_hash | A copy of the host's new storage key for one custodian, sealed to its `enc_key`, kept by the Station ("Unlock custody (#234)"). Built. |
+| `atem-unlock-grant-v2` (agreed for #234) | a custodian's `auth_key` (P-256, `manage` at the host's committed head) | account, signer, device_id, storage_kid, SHA-256(request statement bytes), SHA-256(sealed storage key) | A custodian's answer to exactly one unlock request; replaces `atem-unlock-grant-v1`. Built. |
 | `atem-migration-complete-v1` | device signing key | account, sign_gen, device_id, target (`on` / `off`), kid, state_epoch, stores, remaining, key_proof | Attests completion of a migration under an Astation-approved pending state; see "Migration completion lifecycle". |
 | `atem-sign-rotate-v1` | — | — | Withdrawn: recovery is the r9 membership-log `recovery_add` with a 24-hour wait, and the kit is replaced with `set_recovery_key` ("Recovery kit"). |
 | `atem-sign-veto-v1` | current signing key | account, sign_gen, vetoed new_gen | Cancels a pending replacement from the current Mac. |
@@ -328,10 +330,14 @@ its Station calls over HTTP). **Not implemented:**
 `atem-revoked-v1`,
 `atem-mem-write-v1` and
 `atem-sign-veto-v1` (build steps 3–5; the veto went with the withdrawn
-signing-key rotation, r9 vetoes are device-list entries), and `atem-custody`
-and `atem-unlock-grant-v2` (agreed for #234, which retires
-`atem-unlock-grant-v1` and the four `atem-storage-*` statements). atem signs
-or verifies every other statement above.
+signing-key rotation, r9 vetoes are device-list entries). Built for unlock
+custody (#234; in every build since the cutover, plan row 13):
+`atem-custody` and `atem-unlock-grant-v2`, in the shared core
+(`atem_client::custody`) and its bindings (`atem-client-ffi`'s
+custody.rs). Retired at the cutover: `atem-unlock-grant-v1` and the four
+`atem-storage-*` statements (no code signs or reads them; a v1 grant is
+refused as `malformed`). atem signs or verifies every other statement
+above.
 
 ## Devices
 
@@ -467,6 +473,15 @@ without one are ignored.
 
 ### Keys on disk (atem)
 
+**Retired in part at unlock custody's cutover** (plan row 13): the home
+Astation's hold of the storage key, the escrow and the rotation below
+(`storageKeyRotate` … `storageKeyAbandon`, the v1 unlock grant,
+`escrowed_storage_kid`, `abandoned_kids`, `escrow_unanswered`) are v1's,
+kept here as the design they were. Since the cutover the storage key is
+held by the device list's custodians and rotated by the runtime ("Unlock
+custody (#234)"); the sealed file, `unlock_auth_key`, the cred agent and
+the files' names stay.
+
 Every file below lives in `~/.config/atem/cred/` (0700). Build step 1 kept
 the device keys in a plain `device_keys` file, protected only by mode 0600,
 so a copied disk could use them. Build step 2a replaces it with:
@@ -488,8 +503,8 @@ Properties:
   Astation's encryption key, signed by the device signing key. Astation
   keeps the old storage key until it gets the confirmation, then deletes it.
   A copy of the disk from before the latest unlock can't be opened, even by
-  someone who stole an earlier storage key. (**Superseded when unlock
-  custody is built**, "Unlock custody (#234)", agreed with Astation, #120
+  someone who stole an earlier storage key. (**Superseded by unlock
+  custody, built** (the cutover, plan row 13), "Unlock custody (#234)", agreed with Astation, #120
   7727695614: custodians hold the key through the Station, which can keep
   one of them stale. A copy of the
   disk no older than the window W then opens through that custodian with
@@ -707,8 +722,9 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   verified Astation and recorded as `home_astation` in `cred/state.json`;
   the home never moves. Unlock and rotation go only through the home
   Astation; grants from any verified Astation are opened by the unlocked
-  agent. (**Agreed for #234, not implemented:** the home gives way to the
-  device list's custodians, "Unlock custody (#234)".)
+  agent. (**Retired at the cutover** (plan row 13): the home gives way to
+  the device list's custodians, "Unlock custody (#234)"; `home_astation`
+  stays in `cred/state.json`, but no storage key goes to it.)
 - **First sealing.** On the home Astation's first verification, `atem pair`
   seals the fresh keys under a new storage key, also writes them to a plain
   `device_keys` file (0600, atomically), hands the unlocked keys to the
@@ -899,8 +915,9 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
     asked for again (`keyRequest`); previous keys held only there may not
     be re-grantable.
   - A step-2a binary refuses a v2 `device_keys.sealed` (see above). To
-    downgrade after a `K` was installed, follow the reset steps that
-    `atem status` prints, or wait for a fresh grant.
+    downgrade after a `K` was installed, wait for a fresh grant. (Since
+    unlock custody's cutover there is no downgrade: Atem and Astation
+    update together.)
   - A cred agent left running across the upgrade speaks protocol v1; the
     new atem tells you to stop it. After the upgrade a verified device needs
     `atem cred unlock` once (protocol v2 agent starts locked) before sync
@@ -908,8 +925,8 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
 
 ### Unlock policy
 
-**Superseded in part when unlock custody is built** ("Unlock custody
-(#234)", agreed with Astation, #120 7727695614):
+**Superseded in part by unlock custody, built (the cutover, plan row
+13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614):
 - Any custodian answers, not the one home Astation, and it checks a request
   against the `unlock_auth_pub` in the custody copy it holds, not a pinned
   key.
@@ -943,7 +960,9 @@ The unlock request is signed by the unlock-auth key and bound to its reply:
    request carries its own `E_pub`, nonce and storage_kid, the hashes match
    and the signature is the pinned home Astation's; `E` is used once. A
    relay that swaps `E_pub` breaks the unlock-auth signature; a replayed
-   reply doesn't match a new request.
+   reply doesn't match a new request. (Since the cutover the grant is a
+   custodian's `atem-unlock-grant-v2`, checked at the host's committed
+   head: "The grant back" in "Unlock custody (#234)".)
 
 Policy:
 
@@ -1018,25 +1037,29 @@ could also hide a network change. Neither applies with Touch ID.
 the same unlock as credentials, because `K` and the device signing key sit
 behind the same sealed file.
 
-### Unlock custody (#234) (not implemented)
+### Unlock custody (#234)
 
-**Agreed with Astation (Atem #234; #120 7727695614); not implemented,
-but for the shared core's object and reader (row 1 of the build), the
-Station's put rule, the relay frames and the host's reading of the answers
-(row 2), and the unlock statements, a custodian's checks of a request, the
-time bound and which answers end an unlock (row 3): `atem_client::custody`,
-below; and the cred agent's part (row 8: its own reading of the list, the
-rotation's requests, the custody state and the file rules,
-`src/memory/custody.rs`, served only by debug builds until the cutover),
-"The cred agent reads the list itself" below; the host's acceptance of
-custodians' `atem-unlock-grant-v2` and `atem cred unlock` on the Astation
-link (row 10: `src/memory/custody_grant.rs`, `src/memory/custody_unlock.rs`,
-behind the runtime's debug-only custody gate until the cutover), "The grant
-back" and "Unlock requests: the carrier" below; and the runtime's rotation
+**Agreed with Astation (Atem #234; #120 7727695614); built on the Atem
+side, in every build since the cutover (plan row 13: custody runs on every
+host with a pinned device list; v1's unlock and storage-key escrow are
+retired, "The cutover" below):** the shared core's object and reader (row
+1 of the build), the Station's put rule, the relay frames and the host's
+reading of the answers (row 2), and the unlock statements, a custodian's
+checks of a request, the time bound and which answers end an unlock (row
+3): `atem_client::custody`, below; the cred agent's part (row 8: its own
+reading of the list, the rotation's requests, the custody state and the
+file rules, `src/memory/custody.rs`), "The cred agent reads the list
+itself" below; the host's acceptance of custodians' `atem-unlock-grant-v2`
+and `atem cred unlock` on the Astation link (row 10:
+`src/memory/custody_grant.rs`, `src/memory/custody_unlock.rs`), "The grant
+back" and "Unlock requests: the carrier" below; the runtime's rotation
 driver (row 9: when a rotation begins, its puts and answers, completion,
-the alarm and `atem status`'s `Custody:` line, `src/runtime/custody/`,
-behind the runtime's debug-only custody gate until the cutover), "Built in
-the runtime" under "The host's lifecycle" below.**
+the alarm and `atem status`'s `Custody:` line, `src/runtime/custody/`),
+"Built in the runtime" under "The host's lifecycle" below; the r9 carrier
+(row 11) and `atem pair`'s first rotation with fresh device keys (row 12);
+and the shared core's bindings of the custody checks (row 5,
+`crates/atem-client-ffi/src/custody.rs`: UniFFI and the Kotlin, Swift and JS
+packages).
 The owner decided on 2026-12-12 that unlock custody follows the device
 list. Astation agreed and proposed the carrier (#120 7645289934, section
 3), which Atem took in that shape (#120 7699548079). Astation asked Atem to
@@ -1054,13 +1077,13 @@ images ("Old disk images: the time bound"): W = 7 days (owner decision,
 through a custodian the Station kept stale, with the owner's approval. The
 bound's mechanism is agreed with Astation too.
 
-What it replaces ("Keys on disk (atem)", "Unlock policy"):
-- one home Astation holds a host's storage key (`home_astation`, set once:
-  src/memory/trust.rs:219);
-- rotations are sealed to that Astation's encryption key
-  (`atem-storage-rotate-v1`, src/memory/statements.rs:342);
-- grants and acks verify only with its pinned key
-  (src/memory/storage_key.rs:204–266).
+What it replaced ("Keys on disk (atem)", "Unlock policy"; all of it
+deleted at the cutover, plan row 13):
+- one home Astation held a host's storage key (`home_astation`, then set
+  once; it stays only as the Astation the keys were verified with);
+- rotations were sealed to that Astation's encryption key
+  (`atem-storage-rotate-v1`);
+- grants and acks verified only with its pinned key.
 
 `K` grants (`atem-grant-v1`) don't change here. The formats get one
 definition in the shared core, `atem_client::custody` (built in the shared
@@ -1074,7 +1097,8 @@ definition, which the host's `src/memory/` re-exports) with
 `atem-unlock-info-v1`, `atem-unlock-grant-v2` (the custodian's builder and
 the host's check at its committed head), a custodian's checks of a
 request, the time bound's window, stale-key facts and release log, and
-which answers end an unlock; its UniFFI exports are still to be written),
+which answers end an unlock; its UniFFI exports are built too, row 5,
+`atem-client-ffi`'s custody.rs),
 as credentials get `atem_client::credentials`: the host
 builds the object, the Station checks it, and the Mac and the phones read
 it through the bindings. The bindings give the checks (a read's, a put's, a
@@ -1319,10 +1343,16 @@ copy's head is older than that removal, until the host rotates.
     src/app.rs:68, set at src/runtime/mod.rs:177), so most hosts have no
     credential for `custody_put` on Astation's local link. Once custody
     ships, the host answers it in every mode on a host with a pinned list.
-    Built behind the debug-only gate `host.unlock` (the custody plan's row
-    7, `app::local_route_proof_for`), with the Station link's device-list
+    Built (the custody plan's row 7, `app::local_route_proof_for`; in every
+    build since the cutover, row 13), with the Station link's device-list
     part and the custody puts on every link kind, the control feeds off
     included (host-work-v1 §11.4).
+  - **Relay only (owner decision 2026-12-20).** Astation dropped its local
+    Station proxy (#234 7879564098), so a paired host (a pinned list, or
+    the control feeds on) connects only through the relay, and its custody
+    puts go on its relay or routed link: the local link is for pairing
+    (designs/astation-connection.md, "Connection order"). The proxy-kind
+    proof stays in the code for its follow-up PR.
 - **Reading.** A custodian reads
   `GET /api/remote/v1/logs/{genesis}/hosts/{host_id}/custody/{device_id}`.
   - It is authorized per custodian device: the caller authenticates as
@@ -1603,8 +1633,8 @@ once; the first valid grant wins.
   - On a frozen or held list, push is suppressed and remote channels are
     fenced (§R9.4, §R9.9). Then only the Astation-link path to a custodian
     (below) can carry an unlock.
-  - Built on the host (plan row 11, behind the debug-only custody gate
-    until the cutover): `R9Host` lists `host.unlock` while custody runs and
+  - Built on the host (plan row 11; in every build since the cutover,
+    row 13): `R9Host` lists `host.unlock` while custody runs and
     refuses the ops in `host_enc_key_get`'s order; the bridge's carrier
     (`runtime/custody/carrier.rs`) answers them from the command's run
     (`unlock_pending` from the request's exact bytes; a grant judged by the
@@ -1633,9 +1663,8 @@ once; the first valid grant wins.
     says so.
 
   Built for the Astation link (plan row 10, `src/memory/custody_unlock.rs`
-  and the runtime's `cred_unlock`, behind its debug-only custody gate,
-  `host.unlock`, until the cutover; with the gate off, today's v1 unlock is
-  unchanged): `unlockRequest` carries `unlock_id` (a fresh UUID v4 per
+  and the runtime's `cred_unlock`; in every build since the cutover, row
+  13, which retired v1's unlock): `unlockRequest` carries `unlock_id` (a fresh UUID v4 per
   request) and `unlockDenied` is read with `code` and `held` (Astation's
   answer on #234 7777373284, item 1). The paired Astation is asked only
   when it is a custodian at the committed head (its pinned
@@ -1644,9 +1673,9 @@ once; the first valid grant wins.
   what ends the unlock, told a grant only once the cred agent accepted it
   (its key opened the sealed file: "The grant back" below). A
   `storage_kid_not_current` whose `held` kid a file of the host carries is
-  asked again once as a new unlock (O10). Today's `revoked` on this link
-  (the flag, or a reason saying "revoked" or "does not belong to this
-  verified device") is recorded in `cred/state.json` before the run judges
+  asked again once as a new unlock (O10). Today's `revoked` flag on this
+  link (the flag only since the cutover: no reason is read for it, the
+  owner's decision of 2026-12-19) is recorded in `cred/state.json` before the run judges
   the denial, whatever its code (O16; Astation's item 8: kept while it
   guards something); the run keeps `revoked` only beside `owner_denied`. A
   grant that answers no request of the run is skipped; one that isn't v2,
@@ -1660,8 +1689,8 @@ once; the first valid grant wins.
   driver's (row 9).
 
   Built for both paths at once (plan row 11, `src/memory/custody_unlock.rs`,
-  `src/runtime/custody/{unlock,carrier}.rs`, `custody/unlock_pass.rs`,
-  behind the same gate): one run per command, shared by the link and the
+  `src/runtime/custody/{unlock,carrier}.rs`, `custody/unlock_pass.rs`):
+  one run per command, shared by the link and the
   r9 carrier (`Unlocks`, the core's `UnlockRun` with each request's exact
   bytes, the memo, the hints' orders). The command starts the run and its
   hints at once; it asks for the paired Astation's link without waiting
@@ -1683,7 +1712,10 @@ once; the first valid grant wins.
   the revocation; Atem's reading of O16). **A runtime restart ends the
   unlock** (Atem's decision): the record is in memory, the command runs
   inside the runtime and ends with it, and the agent's `E` of it is
-  dropped by the next unlock's begin.
+  dropped by the next unlock's begin. A run that ends otherwise than with a
+  grant (the owner's denial, expiry, the command gone) has the cred agent
+  drop its `E`s at once (`custody_unlock_end{requests}`, naming the run's
+  requests; plan row 13), so no single-use key outlives its unlock.
 
 **A custodian's checks of an unlock request** (**agreed with Astation, #120
 7727695614**). `atem-unlock-request-v1` is unchanged: account, device_id,
@@ -1788,8 +1820,7 @@ pairs again at the switch-over (`atem unpair`, then `atem pair`; "The
 cutover" below), and that pairing's first rotation seals its key to
 the custodians; `K` is granted again at the verification, so no data is
 lost. That pairing draws fresh device keys (the plan owner's ruling of
-2026-12-17, plan row 12; built behind the custody gate: "Built in `atem
-pair`" below).
+2026-12-17, plan row 12: "Built in `atem pair`" below).
 
 **The grant back: `atem-unlock-grant-v2`** (**agreed with Astation, #120
 7727695614**). The grant names its signer instead of a `sign_gen`, as the
@@ -1826,11 +1857,42 @@ atem-unlock-grant-v2 = enc(label, account, signer, device_id, storage_kid,
     unlock and the storage-key escrow above, on both sides. Astation
     answers `unlockRequest` with v2 only.
   - Every existing host pairs again: `atem unpair`, then `atem pair`,
-    with fresh device keys (plan row 12, built behind the custody gate).
-    Its custodians
+    with fresh device keys (plan row 12). Its custodians
     need the v2 signer: the Mac, iPhone and Android apps alike.
   - The Atem CLI release is held until Astation confirms its builds on
     Truck and Wraith (agreed, #120 7727695614).
+  - **Built on the Atem side** (plan row 13). Custody runs in every build
+    on a host with a pinned device list (no gate: `host.unlock` is no
+    longer a debug hook name). The v1 code is gone, with no compatibility
+    (the owner's decision of 2026-12-19: Atem and Astation update
+    together): the storage-key messages above are unknown messages, which
+    the link's reader drops unanswered; an `unlockGrant` is judged as v2
+    only; `unlockRequest` always carries `unlock_id`; an `unlockDenied`'s
+    `revoked` is its flag alone (no reason is read for it); and the cred
+    agent has no v1 unlock, rotation, escrow or abandon request.
+    `cred/state.json`'s `escrowed_storage_kid`, `abandoned_kids` and
+    `escrow_unanswered` are no fields any more (a store that has them
+    keeps them as unknown fields; `home_astation` stays: the paired
+    Astation's key still answers `pair verify` and revocations). A
+    verification always draws fresh device keys and starts the pairing's
+    custody state (an empty `custody` object in `cred/state.json`, written
+    with the pins). The cred agent's `status` names `custodian_held` (a
+    previous release's agent: `escrowed`); a client reads another build's
+    `status` for its build only, so a previous release's agent, still
+    running at the cutover, is recognized and handled by the build rules,
+    and `atem pair` and `atem unpair` stop it as `atem cred lock` does
+    (review R1).
+  - **A host paired before custody** (verified pins and key files, but no
+    custody state and no `cred/custody_floor`): the cred agent refuses it
+    custody (`custody_begin`, `custody_unlock_begin`: `before_custody`) and
+    its `custody_status` says `before_custody`: no custody copy is ever
+    written for its keys (that would be the migration the owner dropped),
+    and nothing else keeps it running (the owner's decision of 2026-12-19).
+    `atem status` shows `Custody: not set up on this host (paired before
+    custody): let running work finish, then `atem unpair`, then `atem
+    pair``, the runtime's log says `custody: …` once at its start, and
+    `atem cred unlock` on it fails with that text. The re-pair draws fresh
+    keys (row 12).
 
 The host accepts a grant in this order:
 1. `malformed`: not the v2 label, not seven fields, an id outside the id
@@ -1883,9 +1945,9 @@ pinned by a test. **Atem's readings, for Astation's agreement:**
   the alarm stops new copies, not unlocks).
 
 Built in the cred agent (plan row 10, `src/memory/custody_grant.rs`;
-protocol v2, no bump; served only by a build that serves custody, a debug
-build until the cutover, `custody_off` otherwise; `already_unlocked` once
-unlocked: the first grant won):
+protocol v2, no bump; served in every build since the cutover, row 13;
+`already_unlocked` once unlocked: the first grant won; `before_custody` on
+a host paired before custody):
 - **`custody_unlock_begin{retry_kid?}`.** A request's single-use `E` and
   nonce for the newest sealed file's kid (`.next` first, then the current
   file, then a lone `.prev`; a current file that doesn't read fails closed),
@@ -1916,11 +1978,16 @@ unlocked: the first grant won):
   doesn't parse, `no_file`, `keys_not_pinned`: a resend is judged afresh).
   A sealed file that doesn't read is passed over when the grant's kid is
   sought, as the request's begin passes over a damaged `.next`.
-- A finished unlock leaves no single-use key of either path: custody's
-  drops the v1 flow's, and the v1 unlock drops custody's.
+- **`custody_unlock_end{requests}`** (plan row 13): an unlock that ended
+  otherwise than with a grant (the owner's denial, expiry, the command
+  gone) drops the `E`s of the requests it names at once; the runtime sends
+  it as the run ends. Answers `done`, whatever it found.
+- A finished unlock leaves no single-use key (the v1 flow, which had its
+  own, is retired).
 - The verified signer goes back with the unlock (`signer`, its
-  device-list id). No escrow field is written: the agent's `escrowed`
-  means the key is held outside the host (row 8's R42).
+  device-list id). No escrow field is written: the agent's `custodian_held`
+  (`escrowed` until the cutover renamed it) means a custodian holds the key
+  (row 8's R42).
 
 **The cred agent reads the list itself** (**agreed with Astation, #120
 7727695614**). The cred agent holds the keys, so it decides who receives
@@ -1941,10 +2008,11 @@ them and whose grants count. Its caller, the runtime, doesn't.
   shared core's reader, the one hosts and apps already run.
 
 Built in the cred agent (plan row 8, `src/memory/custody.rs`; protocol
-v2, no bump; `"custody": 1` in the agent's `status` only in a build that
-serves the requests, which until the cutover is a debug build, as the
-runtime's custody gate is; a release build refuses them `custody_off`; a
-locked agent refuses all but `custody_status`, `cred_locked`):
+v2, no bump; `"custody": 1` in the agent's `status`, every build since the
+cutover, row 13, which removed `custody_off`; a locked agent refuses all
+but `custody_status`, `cred_locked`; a host paired before custody is
+refused `custody_begin` with `before_custody`, which its `custody_status`
+reports too):
 - **The list.** `membership::committed_head`: `membership.json`, its
   freeze marker and fault record (never the carriage or the intent), at the
   last committed head whatever its state, with why it isn't reconciled
@@ -1981,9 +2049,9 @@ locked agent refuses all but `custody_status`, `cred_locked`):
   custodian's newest copy may name its kid (the file table's "the
   unfinished `.next` becomes `.prev`"); the epoch (one past the larger of
   the write log's highest for this generation and the floor's, the highest
-  kept through every pruning) and a kid never used here (not the current,
-  escrowed or abandoned kids, nor any the custody state, its floor or a
-  sealed file names) are drawn; one copy is sealed per custodian at the
+  kept through every pruning) and a kid never used here (not the current
+  kid, nor any the custody state, its floor or a sealed file names) are
+  drawn; one copy is sealed per custodian at the
   committed head (`custody::seal_rotation`); the floor, then the rotation
   and every copy's write-log entry (generation, epoch, kid, `sealed_hash`,
   custodian) are written; then `.next` (with the account keys); then the
@@ -2047,7 +2115,7 @@ locked agent refuses all but `custody_status`, `cred_locked`):
   never retried for good. A step that fails in a running agent:
   `custody_complete` again finishes it. `follow_up` when a custodian it
   sealed for left: another rotation follows. The agent then holds the new
-  key, `escrowed` in its `status`.
+  key, `custodian_held` in its `status`.
 - **`custody_status`** (read only, resent on a dropped connection): the
   list's state (`open`, `frozen`, `held`, `replay`, `not_pinned`,
   `failed`, `not_verified`), head, this host's generation and the
@@ -2207,8 +2275,7 @@ owner's decisions of 2026-12-12):
   alarm doesn't fire again; its first rotation seals the host's key to the
   custodians under the new generation. That pairing draws fresh device
   keys too, so the image's unlock-auth key signs nothing a new copy names
-  (the plan owner's ruling of 2026-12-17, plan row 12; built behind the
-  custody gate). Until the host
+  (the plan owner's ruling of 2026-12-17, plan row 12). Until the host
   pairs again, the cred agent writes no copies in the alarmed generation
   (`custody_alarm`). It is the remedy wherever this design says to pair
   again: the write log's alarm, and a pairing cut short ("The signature").
@@ -2221,9 +2288,9 @@ owner's decisions of 2026-12-12):
      `created_at`, which the runtime fills in as it builds the bodies, is
      a reading of the delegated clock `D`. **Build change:** the runtime
      builds that clock (src/runtime/host_clock/mod.rs) whenever custody
-     runs, not only with the control feeds on (built behind the debug-only
-     gate `host.unlock`, row 7: the host-work store opened for it with
-     agent hosting off).
+     runs, not only with the control feeds on (built, row 7, in every
+     build since the cutover: the host-work store opened for it with agent
+     hosting off).
   2. It builds one copy per custodian at the committed head, logs each,
      and puts each. A custodian that joins meanwhile gets this epoch too;
      one that leaves gets no more puts.
@@ -2370,13 +2437,14 @@ owner's decisions of 2026-12-12):
   is a recorded custody file (a host paired again), never a key the home
   Astation held ("Who holds which file's key"). Until it completes,
   custody is pending (`custody_status.pending`, "custody pending" in
-  `atem status`). `home_astation`, `escrowed_storage_kid`,
-  `abandoned_kids` and `escrow_unanswered` leave `cred/state.json` with v1
-  ("The cutover").
+  `atem status`). `escrowed_storage_kid`, `abandoned_kids` and
+  `escrow_unanswered` left `cred/state.json` with v1 ("The cutover": no
+  fields any more); `home_astation` stays (plan ruling O13).
 
 **Built in the runtime** (plan row 9 and its review; `src/runtime/custody/driver.rs`,
-`jobs.rs`, `pass.rs`; behind the debug-only custody gate `host.unlock`
-until the cutover, on a host with a pinned list). The rotation driver runs
+`jobs.rs`, `pass.rs`; in every build since the cutover, row 13, on a host
+with a pinned list; never on a host paired before custody, whose
+`Custody:` line says to pair again). The rotation driver runs
 in the bridge's Station step each pass and never waits there: its cred
 agent requests (`custody_status`, `custody_begin`, `custody_seal_for`,
 `custody_answer`, `custody_complete`) run one at a time on a thread of
@@ -2461,15 +2529,16 @@ is never taken up: the next begin abandons it.
   at a head the runtime counts it a custodian at is sealed again after 10
   minutes; a lost Station-origin hint costs at most the keep-alive's day.
 
-**Built in `atem pair`** (plan row 12; behind the debug-only custody gate
-until the cutover, `OpEnv::custody`; the plan owner's ruling of
-2026-12-17 on fresh device keys, ruling O7 on the wait).
+**Built in `atem pair`** (plan row 12; in every build since the cutover,
+row 13; the plan owner's ruling of 2026-12-17 on fresh device keys, ruling
+O7 on the wait).
 - **Fresh device keys.** Every verification (`atem pair`, and every `atem
-  pair verify`, a rerun included: under the gate a rerun is only ever the
-  retry of a re-pair whose ceremony failed or was cancelled, since `atem
-  unpair` keeps cred/state.json; row 12's review, C1) draws fresh device
+  pair verify`, a rerun included: a rerun is only ever the retry of a
+  re-pair whose ceremony failed or was cancelled, since `atem unpair` keeps
+  cred/state.json, or of a host verified before device lists were pinned;
+  row 12's review, C1) draws fresh device
   keys: X25519, Ed25519 signing and unlock-auth
-  (`VerificationKeys::Custody`), whatever key files the device has and
+  (`Handshake::start(DeviceKeys::generate())`), whatever key files the device has and
   whatever the cred agent holds, which is asked nothing before the codes
   are confirmed; no legacy rerun note or question is shown. A cancelled
   ceremony, or one that fails before Astation's certificate is applied,
@@ -2492,7 +2561,7 @@ until the cutover, `OpEnv::custody`; the plan owner's ruling of
      retired sealed files stay aside (the coordinator's ruling M3: they
      can be deleted once the new pairing works). A retired plain file a
      crash left before this step is deleted, overwritten first, at the
-     cred agent's next start or the next gated verification (its keys have
+     cred agent's next start or the next verification (its keys have
      no pin by then; row 12's re-review, M8).
 
   The project names remembered for the accounts the forgotten
@@ -2530,9 +2599,9 @@ until the cutover, `OpEnv::custody`; the plan owner's ruling of
   generation is cleared by the new one; the agent writes copies again in
   it (its alarm is per generation).
 
-With the gate off `atem pair` is unchanged: it reuses this device's
-sealed keys when it has them and escrows the storage key with the home
-Astation, until the cutover (plan row 13).
+The cutover (plan row 13) removed the earlier path, which reused this
+device's sealed keys and escrowed the storage key with the home Astation;
+a rerun no longer asks the rerun question, and nothing is escrowed.
 
 **What remains.**
 - **Old disk images.** An image no older than W, a custodian the Station
@@ -2844,18 +2913,19 @@ legacy migration, no `atem pair verify --again`) has since withdrawn item
 **Atem's build items** for custody, besides the shared core
 (`atem_client::custody`) and its bindings:
 - the proxy-kind route proof answered in every mode
-  (`local_route_proof_for`, src/app.rs:68; built behind the debug-only
-  gate, row 7);
+  (`local_route_proof_for`, src/app.rs:68; built, row 7, in every build
+  since the cutover);
 - the delegated clock built whenever custody runs
-  (src/runtime/host_clock/mod.rs; built behind the gate, row 7);
+  (src/runtime/host_clock/mod.rs; built, row 7, in every build since the
+  cutover);
 - `custody_put` and `custody_put_result` in the relay frame decoders
   (crates/atem-client-ffi/src/station.rs:309, :328);
 - the cred agent's own reading of the list.
 
 ### Revoking a device
 
-**Superseded in part when unlock custody is built** ("Unlock custody
-(#234)", agreed with Astation, #120 7727695614). A host's storage key is held by its custodians, not by
+**Superseded in part by unlock custody, built (the cutover, plan row
+13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614). A host's storage key is held by its custodians, not by
 one Astation, so there is no one storage key to delete: removing the host
 from the device list (`remove_host`) makes the Station delete its custody
 copies and every custodian refuse it. A revoked or removed *manager* is a
@@ -4750,14 +4820,19 @@ Android; owner decision 2026-12-13):**
 **atem (`~/.config/atem/cred/`, directory 0700, all files 0600; `CredPaths` in `src/paths.rs` is the one definition):**
 - `device_keys.sealed`: the device key, the device signing key and the
   account keys (`K` and its previous keys, step 2b), encrypted with the
-  current storage key.
-- `device_keys`: the same keys in plain, only until the home Astation is
-  known to hold the first storage key (a build-step-1 device, or a fresh
-  device between `atem pair` and its confirmed escrow, normally the same
-  run).
-- `device_keys.sealed.next`: exists only between rotation phases 1 and 3;
-  `device_keys.sealed.prev`: the file a rotation replaced, kept until an
-  unlock proves Astation holds the current key.
+  current storage key, which the device list's custodians hold (unlock
+  custody).
+- `device_keys`: the same keys in plain, only from `atem pair` until its
+  first custody rotation completes.
+- `device_keys.sealed.next`: exists only during a custody rotation (from
+  its begin to its completion); `device_keys.sealed.prev`: the file a
+  rotation replaced, kept while a custodian may hold only its key ("Who
+  holds which file's key"), deleted after a rotation that followed a
+  custodian's removal or demotion; `device_keys.sealed.swap` only during an
+  unlock's swap of `.prev` back in.
+- `custody_floor`: unlock custody's floor (its highest epoch, latest
+  rotation and alarm), only rising, which a rewritten `state.json` can't
+  lower.
 - `unlock_auth_key`: unsealed Ed25519 key that can only ask for an unlock.
 - `project_names.json`: the readable project key of each `h1.` project
   hash, per account. No secrets.
@@ -4774,8 +4849,9 @@ Android; owner decision 2026-12-13):**
 - `cred/state.json`: pinned Astation keys and generation (and a pending
   replacement, if any), the account epoch floor, highest `blob_version` seen, the current unlock ticket, the
   latest signed account state, scope directory and revocation list, the
-  home Astation that holds the storage key, the last storage kid it is
-  known to hold, and every storage kid the device abandoned. Every
+  home Astation (the one the current keys were verified with), and unlock
+  custody's state (its write log, rotation, who holds which file's key,
+  alarm; started at every pairing's pin). Every
   read-modify-write of it holds an `flock` on `cred/state.lock`, so the cred
   agent and other atem commands never drop each other's changes.
 - `cred/cred_floors.json`: the credentials floor per account (`(counter,
@@ -5536,67 +5612,67 @@ than comparing bytes. Everything else must match exactly.
 
 ## Wire messages (build step 2a)
 
-**Superseded in part when unlock custody is built** ("Unlock custody
-(#234)", agreed with Astation, #120 7727695614):
+**Superseded in part by unlock custody, built (the cutover, plan row
+13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614):
 - `unlockGrant` carries `atem-unlock-grant-v2` and is accepted from any
   custodian, not only the home Astation.
-- `unlockRequest` gains `unlock_id`, and `unlockDenied` gains `code` and
-  `held`. Astation answers v2 only: v1 is retired outright at the
-  switch-over, with no coexistence (owner decision 2026-12-16).
-- Built behind the runtime's debug-only custody gate (plan row 10): the
+- `unlockRequest` gains `unlock_id` (required since the cutover), and
+  `unlockDenied` gains `code` and `held`. Astation answers v2 only: v1 is
+  retired outright at the switch-over, with no coexistence (owner decision
+  2026-12-16).
+- Built (plan row 10; in every build since the cutover, row 13): the
   fields on the wire (`src/websocket_client.rs`), and a request with
-  `unlock_id` accepting only a custodian's v2 grant. With the gate off,
-  everything below is unchanged until the cutover retires it.
-- The five `storageKey*` messages are retired.
+  `unlock_id` accepting only a custodian's v2 grant. What below is v1's
+  (the grant v1, the escrow) is retired.
+- The five `storageKey*` messages are retired: unknown messages since the
+  cutover, dropped unanswered by the link's reader.
 - Requests and grants also travel over r9 (`unlock_get`, `unlock_answer`).
 
 Same envelope as steps 0–1 (`{"type": …, "data": {…}}`, snake_case
-fields, base64 binary; `SignedWire` is `{statement, signature}`). atem sends
-all of them to, and accepts them only from, its home Astation.
+fields, base64 binary; `SignedWire` is `{statement, signature}`). Since the
+cutover atem sends `unlockRequest` to the paired Astation only when it is an
+unlock custodian at the committed head, and takes its grants and denials
+as any custodian's.
 
 | Type | Direction | Data |
 |---|---|---|
-| `unlockRequest` | atem → Astation | `request` (the `atem-unlock-request-v1` statement bytes), `signature` (Ed25519 by the unlock-auth key, 64 bytes) |
-| `unlockGrant` | Astation → atem | `grant: SignedWire` (`atem-unlock-grant-v1`), `encapped_key`, `ciphertext` (the storage key sealed to the request's `e_pub`) |
-| `unlockDenied` | Astation → atem | `reason`, optional `revoked` (true when the user chose Deny and revoke) |
-| `storageKeyRotate` | atem → Astation | `rotate: SignedWire` (`atem-storage-rotate-v1`, Ed25519 by the device signing key), `encapped_key`, `ciphertext` (the new storage key sealed to Astation's encryption key) |
-| `storageKeyAck` | Astation → atem | `ack: SignedWire` (`atem-storage-ack-v1`) |
-| `storageKeyRejected` | Astation → atem | `reason`, optional `pending_kid` (set only when the rotate was refused because Astation holds that pending key) |
-| `storageKeyConfirm` | atem → Astation | `confirm: SignedWire` (`atem-storage-confirm-v1`, Ed25519 by the device signing key); no reply |
-| `storageKeyAbandon` | atem → Astation | `abandon: SignedWire` (`atem-storage-abandon-v1`, Ed25519 by the device signing key); no reply |
+| `unlockRequest` | atem → Astation | `request` (the `atem-unlock-request-v1` statement bytes), `signature` (Ed25519 by the unlock-auth key, 64 bytes), `unlock_id` (required) |
+| `unlockGrant` | Astation → atem | `grant: SignedWire` (`atem-unlock-grant-v2`), `encapped_key`, `ciphertext` (the storage key sealed to the request's `e_pub`) |
+| `unlockDenied` | Astation → atem | `reason`, optional `revoked` (true when the user chose Deny and revoke), `code`, `held`, `unlock_id` |
+| `storageKeyRotate`, `storageKeyAck`, `storageKeyRejected`, `storageKeyConfirm`, `storageKeyAbandon` | — | **Retired at the cutover** (plan row 13): unknown messages, dropped unanswered |
 
-`unlockDenied` and `storageKeyRejected` are unsigned. That costs only
-liveness (a relay that can forge one can as well drop every reply): neither
-unlocks, rotates or abandons anything by itself, and atem gives up a pending
-key named by `pending_kid` only if no file of its own uses that key. atem
-skips any `unlockGrant` or `storageKeyAck` that doesn't verify against the
-request in flight (a stale or replayed reply) and keeps waiting, up to 300 s
-for an unlock and 60 s for a rotation. It strips control, bidi and invisible
-format characters from `reason` and `pending_kid` and shows at most 200
+`unlockDenied` is unsigned. That costs only liveness (a relay that can
+forge one can as well drop every reply): it unlocks nothing by itself, and
+only `owner_denied` ends an unlock. atem skips any `unlockGrant` that
+doesn't verify against a request of the unlock in flight (a stale or
+replayed reply) and keeps waiting, up to 300 s. It strips control, bidi
+and invisible format characters from `reason` and shows at most 200
 characters.
-An `unlockDenied` with `revoked: true` (or, from an Astation that doesn't
-send the flag yet, "revoked" or "does not belong to this verified device" in
-`reason`, the answer of an Astation that has forgotten the device) is recorded in `cred/state.json`;
-`atem status` shows it ("revoked by <id>" for the paired Astation) and
-`atem pair verify` refuses; `atem unpair` with the agent locked renames the
-old key files to `<name>.revoked-<stamp>`, and the next `atem pair` verifies
-with new keys. Verification itself never sets keys aside. The signal is unsigned too, but acting on it only renames old files
+An `unlockDenied` with `revoked: true` (the flag only, the owner's decision
+of 2026-12-19) is recorded in `cred/state.json`; `atem status` shows it
+("revoked by <id>" for the paired Astation) and `atem pair verify`
+refuses; `atem unpair` with the agent locked renames the old key files to
+`<name>.revoked-<stamp>` and forgets every pin of them, and the next `atem
+pair` verifies with new keys. Verification itself never sets keys aside. The signal is unsigned too, but acting on it only renames old files
 aside and re-verifies with a fresh safety code, so a forged "revoked" can
 cost a re-pair but never keys or trust.
 
 ### Astation work for step 2a
 
-atem can't unlock against a real Astation until these land. atem doesn't
-need them to ship first: against an Astation without them, verification
-works as in step 1, the first escrow doesn't complete, and the device keeps
-its plain `device_keys` file (re-sealed at each agent start) until it does.
-Such an Astation drops the new message types without a word, so atem
-can't tell it from a slow one: each escrow attempt waits the full 60 s.
-atem then records that the first escrow went unanswered, and `atem cred
-status` says the key is handed over (at the next `atem pair` or `atem cred
-unlock`) once Astation supports it.
-`src/memory/fake_astation.rs` (test-only) implements the same rules and is
-the reference behaviour.
+**Retired at unlock custody's cutover** (plan row 13): this is the v1
+design, kept as the history of what Astation built for step 2a. No Atem
+build sends `storageKey*` or takes an `atem-unlock-grant-v1` any more, and
+nothing in Atem implements these rules: `src/memory/fake_astation.rs` now
+plays the custodian of "Unlock custody (#234)" (its `FakeKeyServer` signs
+`atem-unlock-grant-v2`). What Astation builds today is in "Unlock custody
+(#234)": the custodian's checks, the grant back and the Station's slots.
+
+atem couldn't unlock against a real Astation until these landed. Against an
+Astation without them, verification worked as in step 1, the first escrow
+didn't complete, and the device kept its plain `device_keys` file
+(re-sealed at each agent start) until it did. Such an Astation dropped the
+new message types without a word, so atem couldn't tell it from a slow
+one: each escrow attempt waited the full 60 s.
 
 **Astation (macOS):**
 1. **Storage keys.** Per verified device keep, in the Keychain
@@ -5733,26 +5809,23 @@ Station take only the host's newest generation: after the reset's `atem
 pair`, nothing sealed under the old keys is released again.
 
 If this device's keys can't be unlocked (the sealed file or
-`unlock_auth_key` is damaged or missing, or Astation lost the storage key),
-`atem status` and
-`atem cred unlock` print:
+`unlock_auth_key` is damaged or missing, or no custodian holds the storage
+key), `atem status` and `atem cred unlock` print (`cred_agent::RESET`):
 
-> To set this device up again: move ~/.config/atem/cred/device_keys,
-> device_keys.sealed, device_keys.sealed.next, device_keys.sealed.prev,
-> unlock_auth_key, custody_floor and cred/state.json into a backup folder
-> (don't delete them:
-> device_keys.sealed holds the memory encryption key and its older keys, which
-> older data may need), then run `atem unpair` and `atem pair`. Astation grants
-> the current memory key again; older keys come back only from that backup.
+> To set this device up again: run `atem unpair`, then `atem pair`. The new
+> pairing draws fresh device keys and sets these key files aside as
+> <name>.retired-<stamp> (keep them a while: they hold older memory keys,
+> which older data may need); Astation grants the current memory key again.
 
-(The agent's own text, `cred_agent::RESET`, moves the whole of
-`~/.config/atem/cred`, the custody floor with it. A `custody_floor` left
-behind is harmless: it counts only in its own generation, and the reset's
-pairing starts a newer one.)
+Since unlock custody's cutover (plan rows 12 and 13) pairing again is the
+whole reset: nothing in `~/.config/atem/cred` is moved by hand (the reset
+before it did, which also lost `cred_floors.json`, `custody_floor` and
+`project_names.json`). The `custody_floor` stays: it counts only in its own
+generation, and the new pairing starts a newer one.
 
-Key files are never deleted as routine recovery: setting a device up again
-moves them aside, and `atem unpair` / `atem pair` establish the new trust
-explicitly (verification never replaces trusted keys on its own).
+Key files are never deleted as routine recovery: a pairing sets them aside,
+and `atem unpair` / `atem pair` establish the new trust explicitly
+(verification never replaces trusted keys on its own).
 
 An Astation rolled back or restored from a backup to an older storage key
 counts as having lost it: the storage key rotates at every unlock, so the
@@ -5768,6 +5841,14 @@ Synced data stays on the relay; `K` arrives again with the new
 verification's grant.
 
 ### Test vectors (step 2a)
+
+**Retired in part at unlock custody's cutover** (plan row 13): the rows of
+`atem-unlock-grant-v1`, the `atem-storage-*` statements, their signatures,
+the storage-key `info` and the fixed rotate are v1's, kept here as history
+and no longer tested (`kat_tests.rs` keeps the unlock request, its
+signature, the unlock `info`, the sealed-file AAD and the unlock seal, which
+custody still uses; `atem-unlock-grant-v2`'s vectors are
+`protocol/fixtures/custody/custody-v1.json`).
 
 `src/memory/kat_tests.rs` checks these too. Inputs are the step 0–1 inputs
 plus: X25519 secret `E` = 32 × `aa`, unlock nonce = 32 × `bb`, boot_id
@@ -5844,7 +5925,9 @@ Suggested build order:
 2. Sealed device keys, cred agent, signed unlock with storage-key rotation,
    Touch ID unlock. Split: 2a (built on atem) seals the device keys and
    opens grants in the agent; 2b (built on atem) moves `K` and `data_keys.enc` behind the
-   agent.
+   agent. Since unlock custody's cutover (built, plan row 13) the storage
+   key is held by the device list's custodians, not the home Astation, and
+   v1's escrow is retired ("Unlock custody (#234)").
 3. **Not implemented:** Device-signed memory writes, bound associated data,
    revocation list, `K` subkeys. (Rotating `K` works: the agent keeps the
    previous keys, see "Rotation".) **Planned (owner decision 2026-11-08), not implemented:** required, together with the

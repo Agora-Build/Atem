@@ -6,9 +6,9 @@
 //! committed device list, which this agent reads itself: no home's branch
 //! (owner decision 2026-12-16, no legacy migration), no `v1` grant.
 //!
-//! Two requests, refused `custody_off` unless this build serves custody
-//! (`custody::served`: debug builds until the cutover, as the runtime's
-//! custody gate is), and `already_unlocked` once the keys are unlocked:
+//! Three requests, served by every build since the cutover (the custody
+//! plan's row 13), refused `already_unlocked` once the keys are unlocked
+//! (but for the end):
 //! - `custody_unlock_begin{retry_kid?}`: a request's single-use X25519 key
 //!   `E` and nonce, for the newest sealed file's kid (`.next` first, then
 //!   the current file, then a lone `.prev`; "The unlock request names the
@@ -19,6 +19,9 @@
 //!   3): a new request beside the first, which stays open, for a kid a
 //!   custodian named as held (`storage_kid_not_current`) that a file of the
 //!   host carries and that wasn't asked yet.
+//!   On a host paired before custody (`custody::paired_before_custody`)
+//!   it is refused `before_custody`: nothing ever unlocks it, it pairs
+//!   again.
 //! - `custody_unlock_finish{request, grant}`: the grant for one of the
 //!   requests in flight (the host's own statement, read with the shared
 //!   core's one strict reader, `UnlockRequest::parse`: the host's `atem_id`
@@ -32,6 +35,13 @@
 //!   (plan ruling O12, and its spirit for the file, plan-fixes row 10): a
 //!   grant refused at any step, or whose key opens `E`'s seal but not the
 //!   file, leaves the unlock as it was for the next grant.
+//! - `custody_unlock_end{requests}`: the unlock those requests (the host's
+//!   own statements, base64) belong to ended otherwise (denied, expired,
+//!   cancelled): their `E`s are dropped before the end is reported (the
+//!   custody plan's row 11 review, I1; row 13), so the agent itself orders
+//!   "end" against "finish": a grant for one of them after it is
+//!   `no_unlock`. A request not in flight is no error (the end is said
+//!   again, or a grant won first).
 //!
 //! **The refusals** (each a `cred_keys::Coded`): a grant's own, by the
 //! core's codes (`malformed`, `signer_unknown`, `signer_not_p256`,
@@ -304,13 +314,13 @@ pub fn begin(
     locked: bool,
     retry_kid: Option<&str>,
 ) -> Result<Challenge> {
-    custody::gate()?;
     if !locked {
         return Err(Coded::error(
             ALREADY_UNLOCKED,
             "this device's keys are already unlocked",
         ));
     }
+    custody::refuse_before_custody(paths)?;
     recover_swap(paths)?;
     let (newest, file_kids) = newest(paths)?;
     let read = account_of(paths, &newest.device_id)?;
@@ -367,6 +377,30 @@ pub fn begin(
         account,
         file_kids,
     })
+}
+
+/// `custody_unlock_end` (module docs): drops the `E` of each of
+/// `requests` (the host's own statements, standard base64) still in
+/// flight; with none left, what a swap of the unlock left goes too. How
+/// many were dropped.
+pub fn end(unlocking: &mut Unlocking, requests: &[String]) -> usize {
+    let before = unlocking.requests.len();
+    for request in requests {
+        let Some(sent) = STANDARD
+            .decode(request)
+            .ok()
+            .and_then(|bytes| UnlockRequest::parse(&bytes).ok())
+        else {
+            continue;
+        };
+        unlocking
+            .requests
+            .retain(|p| !(p.e_pub == sent.e_pub && p.nonce == sent.nonce));
+    }
+    if unlocking.requests.is_empty() {
+        unlocking.swapped = None;
+    }
+    before - unlocking.requests.len()
 }
 
 /// The shared core's `GrantWire`, built from the link message's own fields
@@ -431,7 +465,6 @@ pub fn finish(
     request: &str,
     grant: &UnlockGrantWire,
 ) -> Result<Opened> {
-    custody::gate()?;
     if !locked {
         return Err(Coded::error(
             ALREADY_UNLOCKED,

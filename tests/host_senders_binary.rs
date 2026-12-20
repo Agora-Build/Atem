@@ -3,11 +3,13 @@
 //! hook (`host.delegated,host.senders`): host A and host B, each a real
 //! runtime on its own temp profile whose pinned device list gives each an
 //! encryption key and a shared project (`pair`, every op), each with a fake
-//! agent on its route and Astation's local link to a fake Station of its
-//! own; the two fake Stations are one Station (the same origin and
-//! account), what one host puts for the other moved between them
-//! ([`Courier`]). Both Stations are online ([`Pump`]) and require each
-//! host's route proof through Astation's local proxy: a host announces
+//! agent on its route and its relay link (Astation in the room: a paired
+//! host connects only through the relay since the owner's decision of
+//! 2026-12-20) to a fake Station of its own; the two fake Stations are one
+//! Station (the same account; each reached at its own fake's address),
+//! what one host puts for the other moved between them ([`Courier`]). Both
+//! Stations are online ([`Pump`]) and require each host's relay route
+//! proof at connect: a host announces
 //! `host.senders` after it (`host_features`, #120 7428460136), and only
 //! then do its Station's `heads` carry its mailbox. The hosts' clocks
 //! are the real ones, moved only where a test says (its 35 s retries).
@@ -34,8 +36,6 @@ const A: &str = "host-a";
 const B: &str = "host-b";
 /// The project both hosts share, granting every op (a launch included).
 const PROJECT: &str = "pair";
-/// Astation's local link's relay setting: the one Station's origin.
-const NO_RELAY: &str = "http://127.0.0.1:1";
 /// A call's deadline on a host's monotonic clock (§11.5 rule 8), and a
 /// little more.
 const RETRY_MS: u64 = 36_000;
@@ -189,8 +189,8 @@ results = true
         );
         private(&config.join("runtime.toml"), &toml);
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
-        let astation = FakeAstation::start();
-        let station = FakeStation::new(&astation, NO_RELAY, log, id, 1);
+        let astation = FakeAstation::start_with_relay();
+        let station = FakeStation::new(&astation, &astation.relay_base(), log, id, 1);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
         let mut host = Host {
             id,
@@ -205,10 +205,10 @@ results = true
         };
         host.runtime = Some(host.spawn());
         host.link = host.next_link(0);
-        // The Station's challenge through Astation's local proxy on each
-        // link, for this host's relay room and `atem_id`.
+        // The Station's challenge at each relay link's connect, for this
+        // host's relay room and `atem_id`.
         let atem_id = support::station::atem_id(&host.sandbox.config());
-        host.station().require_proof(ASTATION, &atem_id);
+        host.station().require_relay_proof(ASTATION, &atem_id);
         host.pump = Some(Pump::every(host.station.clone(), Duration::from_millis(10)));
         host.prove();
         host
@@ -216,7 +216,7 @@ results = true
 
     /// With the hook on: the host proved itself on its link and announced
     /// `host.senders` there (its Station serves it, [`Pump`]). With it off
-    /// the host answers no local challenge (nothing to wait for).
+    /// it announces nothing (nothing to wait for).
     fn prove(&self) {
         if self.hook != Hook::Off {
             support::station::serve_until_verified(
@@ -250,7 +250,7 @@ results = true
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", NO_RELAY)
+            .env("ASTATION_RELAY_URL", self.astation.relay_base())
             .env(
                 "ATEM_TEST_STATE_DUMP",
                 self.sandbox.dir.path().join("state.json"),
@@ -614,6 +614,7 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
             .env_clear()
             .envs(host.sandbox.env())
             .env("ASTATION_WS", &host.astation.url)
+            .env("ASTATION_RELAY_URL", host.astation.relay_base())
             .output()
             .unwrap();
         host.sandbox.track();

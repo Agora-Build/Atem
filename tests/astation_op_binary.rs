@@ -317,13 +317,10 @@ fn pair_verify_keeps_the_encryption_key_it_revealed() {
         cli.shows("Does the code on your Mac match? Type y or n:");
         cli.send(b"y\r");
         astation.send(link, certificate.to_string());
-        // The first escrow: refused (the storage key stays on the device).
-        astation_saw(&astation, "storageKeyRotate");
-        astation.send(
-            link,
-            json!({"type": "storageKeyRejected", "data": {"reason": "not now"}}).to_string(),
-        );
-        assert!(cli.exits(), "{key_entry}: {}", cli.written());
+        // No escrow (unlock custody's cutover): the verification is done
+        // and the CLI waits for the runtime's first custody rotation, which
+        // this sandbox's Station never lets complete.
+        cli.shows("for the first custody rotation");
         assert!(
             cli.written().contains("Device verified"),
             "{}",
@@ -352,16 +349,16 @@ fn pair_verify_keeps_the_encryption_key_it_revealed() {
         );
         assert_eq!(key["current"]["pub"], atem_client::encoding::b64u(&enc_pub));
         assert_eq!(read(&pairing.host_enc_generated), Some(recorded));
-        // The cred agent the escrow started stops (it holds this sandbox's
-        // keys).
+        // The cred agent the verification started stops (it holds this
+        // sandbox's keys).
         let (_, _, locked) = sandbox.atem(&["cred", "lock"]);
         assert!(locked, "{key_entry}");
     }
 }
 
 /// A device's keys from fixed secrets: the plain `cred/device_keys` file
-/// (before its first escrow; the cred agent seals it when it starts) and
-/// the public keys a verification pinned (base64).
+/// (the cred agent seals it when it starts) and the public keys a
+/// verification pinned (base64).
 struct Keys {
     device_pub: String,
     device_sign_pub: String,
@@ -417,51 +414,39 @@ fn verified_before_lists(config: &std::path::Path, code: &str, keys: Option<&Key
     std::fs::write(&trust.trust, store.to_string()).unwrap();
 }
 
-/// The note `atem pair verify` prints before a rerun, line by line.
-const RERUN_NOTE_START: &str =
-    "This device was verified before device lists were pinned; verifying again pins one.";
-
-/// Owner decision 2026-11-08 (#128): `atem pair verify` on a pairing
-/// verified before device lists were pinned (no device-list file) says
-/// why and what starting does, asks to continue, then runs the ceremony
-/// again in the next trust generation with the device's own keys: the
-/// cred agent the runtime starts seals the plain key file and reveals the
-/// keys Astation pinned (never fresh ones). Refused at the code here, it
-/// keeps the earlier verification, and the last line says the device
-/// stays verified with no list yet.
+/// Owner decision 2026-11-08 (#128), as unlock custody's cutover left it
+/// (the custody plan's rows 12 and 13): `atem pair verify` on a pairing
+/// verified before device lists were pinned (no device-list file; a host
+/// paired before custody too) runs the ceremony again in the next trust
+/// generation like any verification: no note or question first, and fresh
+/// device keys, never the ones Astation pinned. Refused at the code here,
+/// it keeps the earlier verification and pins nothing.
 #[test]
-fn pair_verify_verifies_again_with_the_devices_own_keys() {
+fn pair_verify_verifies_again_with_fresh_keys() {
     let sandbox = Sandbox::new();
     paired(&sandbox.config());
     let keys = device_keys(&sandbox.config());
     verified_before_lists(&sandbox.config(), "MN3H-A74N-FJE4", Some(&keys), false);
     let (url, seen) = fake_astation();
     let mut cli = sandbox.spawn(&["pair", "verify"], &sandbox.home, &[("ASTATION_WS", &url)]);
-    cli.shows("Continue? [y/N]");
-    let written = cli.written();
-    assert!(written.contains(RERUN_NOTE_START), "{written}");
-    assert!(written.contains("even if you cancel"), "{written}");
-    cli.send(b"y\r");
     let commit = saw(&seen, "verifyCommit");
     assert_eq!(commit["host_trust_gen"], 2, "{commit}");
     let reveal = saw(&seen, "verifyReveal");
-    // The keys Astation pinned, from the cred agent: never fresh ones.
-    assert_eq!(reveal["device_pub"], keys.device_pub.as_str(), "{reveal}");
-    assert_eq!(reveal["device_sign_pub"], keys.device_sign_pub.as_str());
-    assert_eq!(reveal["unlock_auth_pub"], keys.unlock_auth_pub.as_str());
+    // Fresh keys, not the ones Astation pinned.
+    assert_ne!(reveal["device_pub"], keys.device_pub.as_str(), "{reveal}");
+    assert_ne!(reveal["device_sign_pub"], keys.device_sign_pub.as_str());
+    assert_ne!(reveal["unlock_auth_pub"], keys.unlock_auth_pub.as_str());
     cli.shows("Does the code on your Mac match? Type y or n:");
     cli.send(b"n\r");
     let abort = saw(&seen, "verifyAbort");
     assert_eq!(abort["reason"], "codes didn't match on atem");
     assert!(!cli.exits(), "a refused code fails the command");
     let written = cli.written();
+    assert!(!written.contains("Continue?"), "{written}");
     assert!(
-        written.contains(
-            "This device stays verified, but no device list is pinned yet. Fix the problem above, then run 'atem pair verify'."
-        ),
+        !written.contains("verified before device lists were pinned"),
         "{written}"
     );
-    assert!(!written.contains("isn't verified yet"), "{written}");
     // The earlier verification is kept; nothing is pinned.
     let trust: Value = serde_json::from_slice(
         &std::fs::read(support::profile::CredPaths::in_dir(&sandbox.config()).trust).unwrap(),
@@ -475,39 +460,20 @@ fn pair_verify_verifies_again_with_the_devices_own_keys() {
         trust["astations"][ASTATION]["device_pub"],
         keys.device_pub.as_str()
     );
-    assert!(
-        trust["pending"].as_object().is_none_or(|p| p.is_empty()),
-        "{trust}"
-    );
     assert!(!sandbox.config().join("pairing/membership.json").exists());
-    assert!(
-        sandbox.cred_agent_pid().is_some(),
-        "the runtime's cred agent"
-    );
 }
 
-/// A rerun never makes fresh keys: a verified pairing with no key files at
-/// all (an old store, no home recorded) is refused before anything moves,
-/// with the reset steps; Astation gets no `verifyCommit`.
+/// A verification needs none of the device's old key files (it draws
+/// fresh keys): a verified pairing with no key files at all (an old store,
+/// no home recorded) is verified again; Astation gets its `verifyCommit`.
 #[test]
-fn pair_verify_never_reruns_with_fresh_keys() {
+fn pair_verify_needs_no_old_key_files() {
     let sandbox = Sandbox::new();
     paired(&sandbox.config());
     verified_before_lists(&sandbox.config(), "MN3H-A74N-FJE4", None, false);
     let (url, seen) = fake_astation();
-    let mut cli = sandbox.spawn(&["pair", "verify"], &sandbox.home, &[("ASTATION_WS", &url)]);
-    assert!(!cli.exits(), "refused");
-    let written = cli.written();
-    assert!(written.contains(RERUN_NOTE_START), "{written}");
-    assert!(written.contains("no key files on disk"), "{written}");
-    assert!(
-        written.contains("then run `atem unpair` and `atem pair`"),
-        "{written}"
-    );
-    assert!(!written.contains("Continue?"), "{written}");
-    assert!(
-        !seen.try_iter().any(|(kind, _)| kind == "verifyCommit"),
-        "no verifyCommit"
-    );
-    assert!(!sandbox.config().join("cred/device_keys.sealed").exists());
+    let cli = sandbox.spawn(&["pair", "verify"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let commit = saw(&seen, "verifyCommit");
+    assert_eq!(commit["host_trust_gen"], 2, "{commit}");
+    assert!(!cli.written().contains("no key files on disk"));
 }

@@ -1508,7 +1508,7 @@ mod tests {
     }
 
     /// Unlock custody's answer (#234) has no client on a link where custody
-    /// doesn't run (its gate off, or no list pinned): one is dropped and
+    /// doesn't run (no list pinned): one is dropped and
     /// counted as a message the link doesn't read, whatever else the host
     /// runs; nothing else moves.
     #[test]

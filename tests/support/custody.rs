@@ -4,8 +4,9 @@
 //! (the Mac a custodian), its keys pinned in `cred/state.json` and a sealed
 //! file under [`OLD_KID`], the real cred agent started on its profile and
 //! unlocked with that file's key (`load_unlocked`, as a verification
-//! does), and the real runtime behind the debug-only custody gate
-//! (`ATEM_TEST_HOST_FEATURES=host.unlock`), reaching a fake Station
+//! does), and the real runtime (custody runs in every build since the
+//! cutover, the custody plan's row 13, on a host with a pinned list),
+//! reaching a fake Station
 //! (tests/support/station.rs, the shared core's reference custody store)
 //! through Astation's local link (the proxied route proof required) or a
 //! routed relay link. The host's state is read from the debug state dump,
@@ -33,9 +34,6 @@ use std::time::{Duration, Instant};
 
 pub const ACCOUNT: &str = "acct-custody";
 pub const HOST: &str = "host-custody";
-/// The local link's relay setting (refused: the link is Astation's
-/// `:8080`); the selected Station's origin is this, normalized.
-pub const NO_RELAY: &str = "http://127.0.0.1:1";
 /// The custody puts' window for an answer (`sync::SYNC_TIMEOUT_MS`).
 pub const PUT_DEADLINE: u64 = 35_000;
 /// A day of the host clock.
@@ -61,8 +59,13 @@ pub fn host_seed() -> [u8; 32] {
 /// How the host reaches its Station.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
-    /// Astation's local link: the Station requires the proxied proof.
-    Local,
+    /// Astation as a paired host meets it (one fake,
+    /// `FakeAstation::start_with_relay`): the relay identity room with
+    /// Astation in it, the Station's challenge at connect (a paired host
+    /// connects only through the relay: the owner's decision of
+    /// 2026-12-20), and its local link, which only an unpaired host's
+    /// `atem pair` (or a host with no list pinned) uses.
+    Astation,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
 }
@@ -89,35 +92,41 @@ pub struct Setup {
     /// The host trust generation the Station associates the host's links
     /// with.
     pub generation: u64,
+    /// A host paired before unlock custody (the custody plan's row 13): its
+    /// keys and pins with no custody state in `cred/state.json`.
+    pub before_custody: bool,
 }
 
 impl Setup {
-    /// Custody's gate, a pinned list, the agent unlocked, through `via`.
+    /// A pinned list, the agent unlocked, through `via`.
     pub fn custody(via: Via) -> Setup {
         Setup {
             via,
-            hook: Some("host.unlock"),
+            hook: None,
             pinned: true,
             hosting: false,
             agent: true,
             managers: Vec::new(),
             pairing: false,
             generation: 1,
+            before_custody: false,
         }
     }
 
-    /// Custody's gate on an unpaired profile `atem pair` pairs in
-    /// `generation` through Astation's local link (`Setup::pairing`).
+    /// An unpaired profile `atem pair` pairs in
+    /// `generation` through Astation's local link (`Setup::pairing`); the
+    /// paired host then connects through the relay.
     pub fn pairing(generation: u64) -> Setup {
         Setup {
-            via: Via::Local,
-            hook: Some("host.unlock"),
+            via: Via::Astation,
+            hook: None,
             pinned: false,
             hosting: false,
             agent: false,
             managers: Vec::new(),
             pairing: true,
             generation,
+            before_custody: false,
         }
     }
 }
@@ -144,7 +153,7 @@ impl Rig {
         let sandbox = Sandbox::new();
         let mut log = TestLog::genesis(ACCOUNT, &secret("custody astation"));
         if setup.pairing {
-            assert_eq!(setup.via, Via::Local, "a pairing rig is local");
+            assert_eq!(setup.via, Via::Astation, "a pairing rig is Astation's");
             // Top-level keys first: the sandbox's config opens a table.
             let path = sandbox.config().join("config.toml");
             let text = std::fs::read_to_string(&path).unwrap();
@@ -158,7 +167,7 @@ impl Rig {
             if setup.pinned {
                 write_pin(&sandbox.config(), &log, HOST, 1, &host_seed());
             }
-            write_custody_keys(&sandbox);
+            write_custody_keys(&sandbox, setup.before_custody);
         }
         if setup.hosting {
             let fake = sandbox.dir.path().join("fake");
@@ -178,8 +187,8 @@ impl Rig {
         let head = log.log.head();
         let head = json!({"seq": head.seq, "hash": head.hash.to_hex()});
         let (astation, relay_events) = match setup.via {
-            Via::Local => {
-                let astation = FakeAstation::start();
+            Via::Astation => {
+                let astation = FakeAstation::start_with_relay();
                 if setup.pairing {
                     // `atem pair`'s pairing-code `auth` is granted a session.
                     *astation.auth.lock().unwrap() = AuthReply::Grant {
@@ -198,7 +207,7 @@ impl Rig {
             }
         };
         let relay_url = match setup.via {
-            Via::Local => NO_RELAY.to_owned(),
+            Via::Astation => astation.relay_base(),
             Via::Routed => astation.url.clone(),
         };
         // Made before the runtime: it takes the host's calls from the
@@ -255,7 +264,7 @@ impl Rig {
             command.env("ATEM_TEST_HOST_FEATURES", hook);
         }
         let local = match self.via {
-            Via::Local => self.astation.url.clone(),
+            Via::Astation => self.astation.url.clone(),
             Via::Routed => "ws://127.0.0.1:1/ws".into(),
         };
         command
@@ -370,7 +379,7 @@ impl Rig {
         let deadline = Instant::now() + WAIT;
         let left = || deadline.saturating_duration_since(Instant::now());
         match self.via {
-            Via::Local => loop {
+            Via::Astation => loop {
                 match self.astation.events.recv_timeout(left()) {
                     Ok(Event::Authenticated(link)) if link > after => break link,
                     Ok(_) if !left().is_zero() => {}
@@ -454,9 +463,21 @@ impl Rig {
         }
     }
 
-    /// The Station requires the host's proxy-kind route proof on the local
-    /// link, and serves it until that proof verified (and the host
-    /// announced `announced`).
+    /// The Station requires the host's relay route proof (the paired
+    /// host's link, the relay identity room's challenge at connect), and
+    /// serves the link until that proof verified (and the host announced
+    /// `announced`).
+    pub fn prove(&self, announced: &[&str]) {
+        let atem_id = super::station::atem_id(&self.sandbox.config());
+        self.station().require_relay_proof(ASTATION, &atem_id);
+        super::station::serve_until_verified(&self.station, self.link, announced);
+    }
+
+    /// The Station requires the host's proxy-kind route proof on Astation's
+    /// local link, and serves it until that proof verified (and the host
+    /// announced `announced`): a paired host has no local link since the
+    /// owner's decision of 2026-12-20, so only the local route proof's
+    /// follow-up uses it.
     pub fn prove_local(&self, announced: &[&str]) {
         let atem_id = super::station::atem_id(&self.sandbox.config());
         self.station().require_proof(ASTATION, &atem_id);
@@ -722,7 +743,7 @@ pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(Pa
     std::fs::create_dir_all(dir).unwrap();
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::write(&pairing.trust_gen, format!("{trust_gen}\n")).unwrap();
-    write_custody_keys(sandbox);
+    write_custody_keys(sandbox, false);
     let cred = super::profile::CredPaths::in_dir(&sandbox.config());
     if alarm {
         let mut trust: Value =
@@ -744,10 +765,11 @@ pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(Pa
 }
 
 /// The profile's custody keys: this device's keys pinned by the verified
-/// Astation (`cred/state.json`, in the list's account, as `HOST`), and the
-/// current sealed file's header under [`OLD_KID`] (custody reads only its
-/// kid; the agent is unlocked with `load_unlocked`).
-fn write_custody_keys(sandbox: &Sandbox) {
+/// Astation (`cred/state.json`, in the list's account, as `HOST`, its
+/// custody state started), and the current sealed file's header under
+/// [`OLD_KID`] (custody reads only its kid; the agent is unlocked with
+/// `load_unlocked`).
+fn write_custody_keys(sandbox: &Sandbox, before_custody: bool) {
     let cred = super::profile::CredPaths::in_dir(&sandbox.config());
     std::fs::create_dir_all(&cred.dir).unwrap();
     std::fs::set_permissions(
@@ -762,7 +784,7 @@ fn write_custody_keys(sandbox: &Sandbox) {
             .verifying_key()
             .to_bytes()
     };
-    let trust = json!({
+    let mut trust = json!({
         "version": 1,
         "astations": {ASTATION: {
             "device_id": HOST, "data_account": ACCOUNT, "sign_gen": 1,
@@ -773,8 +795,14 @@ fn write_custody_keys(sandbox: &Sandbox) {
             "safety_code": "AAAA-BBBB-CCCC", "transcript": "", "epoch_floor": 1,
             "account_state": null, "account_epoch": 0
         }},
-        "pending": {}
+        "pending": {},
+        // As every pairing since the cutover starts it (the custody plan's
+        // row 13): the keys are custody's.
+        "custody": {"v": 1}
     });
+    if before_custody {
+        trust.as_object_mut().unwrap().remove("custody");
+    }
     private(&cred.trust, &trust.to_string());
     private(
         &cred.device_keys_sealed,

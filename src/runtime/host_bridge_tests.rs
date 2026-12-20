@@ -2008,7 +2008,7 @@ fn an_unpinned_host_refuses_r8_and_names_the_missing_pin() {
 /// paired (`atem pair verify` would answer "Not paired").
 #[test]
 fn the_runtime_says_why_once_at_start() {
-    use super::{R8_REFUSED, R8_REFUSED_NO_PIN};
+    use super::R8_REFUSED;
     let said = || super::NO_LIST_SAID.with(std::cell::Cell::get);
     local(async {
         super::NO_LIST_SAID.with(|n| n.set(0));
@@ -2040,9 +2040,11 @@ fn the_runtime_says_why_once_at_start() {
         })
         .await
         .expect("the list went away unsaid");
-        let id = rt.peer.request("hello", json!({"revision": 8}));
-        assert_eq!(rt.peer.reply(&id).await["detail"], R8_REFUSED_NO_PIN);
-        rt.peer.drain(Duration::from_millis(500)).await;
+        // Unlock custody's Station link (every build since the cutover)
+        // loses its identity with the list: the link reconnects (§11.4 "An
+        // identity change"), which this sandbox never does.
+        until_link_closed(&mut rt.peer).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(said(), 1, "once when the list went away");
         rt.shutdown().await;
     });
@@ -2147,10 +2149,13 @@ async fn until_link_closed(peer: &mut Peer) {
 #[test]
 fn an_unchanged_re_authentication_keeps_the_links_channels() {
     local(async {
-        // Astation's local link, as the Mac's re-check comes on.
+        // The relay link (a paired host's only link since the owner's
+        // decision of 2026-12-20), as the Mac's re-check comes on.
         let mut rt = Runtime::start_pinned_tweaked(|app| {
             app.astation_client
-                .set_via_for_test(crate::websocket_client::LinkVia::Local)
+                .set_via_for_test(crate::websocket_client::LinkVia::Relay {
+                    label: "relay".into(),
+                })
         })
         .await;
         let mut client = rt.client().await;
@@ -2200,7 +2205,7 @@ fn an_unchanged_re_authentication_keeps_the_links_channels() {
         assert!(status.reauthenticating && !status.astation, "{status:?}");
         assert_eq!(
             status.transport,
-            Some(crate::runtime::protocol::Transport::Local),
+            Some(crate::runtime::protocol::Transport::Relay),
             "{status:?}"
         );
         assert!(!status.retrying, "{status:?}");
@@ -2223,8 +2228,9 @@ fn an_unchanged_re_authentication_keeps_the_links_channels() {
 /// host runs under (here the device verified under another account
 /// meanwhile) ends the link's channels once Astation accepts it: each
 /// live handle gets `close{closed}` on the same socket, before anything
-/// is served under the new identity. Nothing ends while Astation is still
-/// to answer: the identity is read with its answer.
+/// is served under the new identity, then the socket reconnects (unlock
+/// custody's Station link). Nothing ends while Astation is still to answer:
+/// the identity is read with its answer.
 #[test]
 fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
     use crate::runtime::test_r9::Next;
@@ -2272,25 +2278,20 @@ fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
             Next::Closed(reason) => assert_eq!(reason.as_deref(), Some("closed")),
             other => panic!("the channel outlived the identity change: {other:?}"),
         }
-        // Nothing is served on it afterwards: its handle is unknown.
-        let request = list();
-        channels.send(&link, "mac-1", &mut attached, &request);
-        match channels.next(&mut link, "mac-1", &mut attached, WAIT).await {
-            Next::Closed(reason) => assert_eq!(reason.as_deref(), Some("unknown_channel")),
-            other => panic!("served after the close: {other:?}"),
-        }
-        assert!(matches!(
-            channels
-                .next(
-                    &mut link,
-                    "mac-1",
-                    &mut attached,
-                    Duration::from_millis(500)
-                )
-                .await,
-            Next::Timeout
-        ));
         drop(link);
+        // Then the socket itself goes (§11.4 "An identity change": unlock
+        // custody's Station link, in every build since the cutover), so the
+        // next link is authenticated under the new identity; nothing more
+        // of the channel came before it.
+        let from = rt.peer.seen.len();
+        until_link_closed(&mut rt.peer).await;
+        assert!(
+            !rt.peer.seen[from..]
+                .iter()
+                .any(|v| v["type"] == "channel" && v["event"] == "frame"),
+            "{:#?}",
+            &rt.peer.seen[from..]
+        );
         rt.shutdown().await;
     });
 }
@@ -2388,6 +2389,7 @@ fn a_reload_in_the_window_keeps_the_link_and_its_channels() {
 /// link gone), the result reaches the Mac, and the link is dropped once
 /// its frame was written, never waiting for Astation's answer or its 15 s.
 #[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_relay_only_commit_in_the_window_closes_the_local_link_after_its_result() {
     local(async {
         let mut rt = Runtime::start_pinned_tweaked(|app| {

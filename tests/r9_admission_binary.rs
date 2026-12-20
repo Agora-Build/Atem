@@ -84,7 +84,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+            .env("ASTATION_RELAY_URL", self.astation.relay_base())
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -513,7 +513,7 @@ fn held_frozen_and_failed_lists_refuse_r9_and_say_so() {
         )
     );
     next_init();
-    let mut mac = router
+    let mac = router
         .connect("mac", &rig.log, HOST, &Identity::native(MAC, auth(MAC)))
         .expect("the Mac reconciles");
     let status = rig.status();
@@ -522,13 +522,28 @@ fn held_frozen_and_failed_lists_refuse_r9_and_say_so() {
         "{status}"
     );
     assert!(!fault.exists());
+    // The reconciled list serves: the relay link, which proved no route
+    // (no challenge in this harness), reconnects once to prove it; the Mac
+    // connects again on the new link.
+    drop(mac);
+    drop(router);
+    let mut router = Router::new(&rig.astation);
+    next_init();
+    let mut mac = router
+        .connect(
+            "mac-again",
+            &rig.log,
+            HOST,
+            &Identity::native(MAC, auth(MAC)),
+        )
+        .expect("the Mac on the new link");
 
     // Frozen: a conflicting entry by a current manager.
     let conflict = rig.log.conflicting_add("dev-x");
     let (_, frame) = mac
         .send_membership(&[signed(&conflict)], client_ms())
         .unwrap();
-    let _ = router.round("mac", &mut mac, &frame);
+    let _ = router.round("mac-again", &mut mac, &frame);
     within("the freeze", || {
         rig.status().contains("Device list:    frozen (")
     });
@@ -581,8 +596,10 @@ fn a_pending_recovery_shows_in_the_welcome_and_atem_status() {
 /// A device list pinned while the runtime runs is picked up: before it,
 /// r9 is refused (`stale_target`: nothing pinned) and the link's r8 hello
 /// too, naming the missing pin (every host refuses r8; runtime.log said so
-/// at the start); after it, the phone is admitted and the link's r8 hello
-/// refused naming the list.
+/// at the start); after it (and the link's reconnect: the local link a
+/// paired host no longer keeps, the owner's decision of 2026-12-20), the
+/// phone is admitted and the link's r8 hello
+/// refused naming the list; a re-pin ends the channel and the link.
 #[test]
 fn a_pin_while_the_runtime_runs_is_picked_up() {
     const NO_PIN: &str =
@@ -610,9 +627,14 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
     let log = rig.runtime_log();
     assert_eq!(log.matches(NO_PIN_LINE).count(), 1, "{log}");
     write_pin(&rig.sandbox.config(), &rig.log, HOST, 1, &rig.host_seed);
-    // The very first connect after the pin is served: the pin is seen
-    // before the envelopes of that pass, which are never dropped. (Spaced
-    // a second from the last init: one init a second per link.)
+    // The pinned list serves: the host is paired now, so its local link is
+    // dropped (the owner's decision of 2026-12-20: a paired host connects
+    // only through the relay). The very first connect on the new relay
+    // link is served: the pin is seen before the envelopes of that
+    // pass, which are never dropped. (Spaced a second from the last init:
+    // one init a second per link.)
+    drop(router);
+    let mut router = Router::new(&rig.astation);
     next_init();
     let started = Instant::now();
     let mut ph = match router.connect("c2", &rig.log, HOST, &phone()) {
@@ -658,6 +680,11 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
             panic!("a record instead of the close: {events:?}");
         }
     }
+    // Then the socket goes (§11.4 "An identity change": unlock custody's
+    // Station link, every pinned host since its cutover): the next link is
+    // authenticated under the new list.
+    drop(router);
+    let mut router = Router::new(&rig.astation);
     next_init();
     let ph2 = router
         .connect("c3", &other, HOST, &phone())

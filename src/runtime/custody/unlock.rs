@@ -1,8 +1,8 @@
 //! One `atem cred unlock`, shared by its two paths (e2e-encryption.md
 //! "Unlock custody (#234)", "Unlock requests: the carrier", "`atem cred
 //! unlock`"; the custody plan's row 11, and its fixes "Row 11 (from row
-//! 4)" and "Row 11 (from row 10's report)"). Behind the debug-only gate
-//! `HostFeatures::custody` (the hook's `host.unlock`) until the cutover.
+//! 4)" and "Row 11 (from row 10's report)"). In every build since the
+//! cutover (row 13), on a host with a pinned list.
 //!
 //! A locked host asks every unlock custodian at its committed head at
 //! once, over two paths:
@@ -34,9 +34,13 @@
 //! passed meanwhile, resolving every unlock of the run (a retry's too);
 //! the held denials then get `ended`. When every grant out was refused,
 //! the end that waited applies (the denial `accepted`). The hold is
-//! bounded by the agent's judgement. (Row 13's follow-up, plan-fixes: an
-//! agent-side `custody_unlock_end` that drops the run's `E`s, so the agent
-//! itself orders "end" against "finish".)
+//! bounded by the agent's judgement. An end that isn't a grant (denied,
+//! expired, cancelled) drops the run's `E`s in the agent too
+//! (`custody_unlock_end`, [`Unlocks::requests_of`]; the custody plan's row
+//! 13): the operation asks it before it reports the end, and a run the
+//! operation left (its CLI gone) asks it as it goes, so the agent itself
+//! orders "end" against "finish" and no `E` outlives a run that ended
+//! otherwise.
 //!
 //! **Expiry.** Each request lasts `UNLOCK_TTL_MS` (300 s) from its
 //! `created_at` on the host clock (`host_now`, §R9.5's wall ms, the clock
@@ -863,6 +867,22 @@ impl Unlocks {
     /// How the run ended, once it did (never while a grant of it is out).
     pub fn outcome(&self, id: RunId) -> Option<Outcome> {
         self.state().run_mut(id).and_then(|run| run.outcome.clone())
+    }
+
+    /// The run's cred agent and its requests' statements (standard base64,
+    /// as `custody_unlock_end` takes them): what an end that isn't a grant
+    /// drops in the agent (the custody plan's row 13; row 11's review, I1).
+    pub fn requests_of(&self, id: RunId) -> Option<(Arc<dyn CredAgentApi>, Vec<String>)> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        self.state().run_mut(id).map(|run| {
+            (
+                run.agent.clone(),
+                run.requests
+                    .iter()
+                    .map(|r| STANDARD.encode(&r.statement))
+                    .collect(),
+            )
+        })
     }
 
     /// Recorded automatic refusals, each custodian's latest per request.
