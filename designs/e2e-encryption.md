@@ -4579,14 +4579,21 @@ constant time.
   one again, the proxy answers the agent's requests with an error naming
   the code (the response's shape is key_proxy.rs's).
 - `cred_unavailable` keeps the last credential for at most 10 minutes after
-  the last refresh that resolved, then drops it (Atem's reading: a Station
+  the last refresh that resolved, the host's cred agent unlocked, then drops
+  it (Atem's reading: a Station
   outage doesn't stop a running session at once, and a removed grant still
   ends it within that bound once the Station serves the new state; a
   Station that withholds it keeps the old one resolving: withholding, see
   "Floors").
 - `atem cred lock` tells a running runtime (never starting one), which tells
-  every worker holding a credential to drop it at once; without a runtime,
-  or if that message is lost, the next refresh drops it.
+  every worker holding a credential to drop it at once. Without a runtime,
+  or if that message is lost, the worker's next refresh drops it (within
+  about a minute): a refresh no runtime can be asked for, or that the
+  runtime leaves unanswered for 30 s, has the worker ask the cred agent
+  itself, and a locked or stopped one (`atem cred lock` stops it) drops the
+  credential at once (`cred_locked`); only an unlocked agent (a runtime or
+  Station failure alone) keeps it within the 10 minutes (#295 review I1,
+  the coordinator's ruling).
 
 **As built** (Atem's readings where the text above leaves a case open,
 for Astation's confirmation):
@@ -4610,18 +4617,49 @@ for Astation's confirmation):
   naming the scope and name; never a value; at most 1,000 bytes, plain);
   `runtime.log` names the code.
 - **The hand-off.** The credential goes to the worker in its `start` (the
-  line built in a buffer sized up front and wiped once written), and later
-  in `credential` answers, on the worker's same-user socket. The proxy's
-  address and token are the worker's: the runtime never learns the token,
-  and neither goes into `spec.json`, the worker record or argv. The worker
-  sets `PR_SET_DUMPABLE=0` (Linux) as soon as it reads a `credentials`
-  spec; the agent, a fresh `exec`, is dumpable as usual.
+  line built in one buffer of exactly its size, counted first, and wiped
+  once written), and later in `credential` answers, on the worker's
+  same-user socket; the worker wipes every line it read once decoded,
+  whatever the outcome, and copies (wiping the old) a line buffer that
+  must grow. The proxy's address and token are the worker's: the runtime
+  never learns the token, and neither goes into `spec.json`, the worker
+  record or argv. The worker sets `PR_SET_DUMPABLE=0` (Linux) as soon as
+  it reads a `credentials` spec, and locks its memory as the cred agent
+  does (`mlockall`, only when `RLIMIT_MEMLOCK` is unlimited or at least
+  512 MiB); the agent, a fresh `exec`, is dumpable as usual and inherits no
+  lock. Residuals: the reader's and the JSON parser's buffers, hyper's,
+  reqwest's and the TLS stack's.
+- **One Station client.** The runtime keeps one `HttpStation` (its runtime
+  and pooled TLS connection) across the refreshes of every session, made
+  again when the Station's origin, this device or the pairing's session
+  changes; one read uses it at a time.
 - **Refreshes.** The worker asks (`credential_refresh`, one at a time,
   answered by its `seq`) every 60 s, at once after an upstream 401 (the
   proxy invalidates at most once in 10 s), and every 10 s while it holds no
   credential and requests come (so an unlock serves again within about 10
-  s). An ask the runtime doesn't answer in 30 s counts as
-  `cred_unavailable`. The runtime resolves each off its async threads with
+  s). With no runtime to ask, or an ask unanswered for 30 s, it asks the
+  cred agent itself instead (its `status`, never starting one): locked or
+  not running drops the credential at once (`cred_locked`, voiding earlier
+  asks; a probe older than a resolve that came meanwhile drops nothing),
+  unlocked or no answer counts as `cred_unavailable`. The 10 minutes and
+  the 30 s run on the boot-time counter, which counts a suspend, as the
+  delegated clock does.
+- **Still allowed?** Each refresh first checks that the session may still
+  hold a key: hosting on (`runtime.toml` loads, `enabled`), the profile it
+  was launched with (recorded in the worker's record) still listing
+  `credentials`, a device list pinned and opening; and the resolve's step
+  1 (paired, verified, the list serving). Otherwise the answer is
+  `cred_unavailable` marked `drop`: the credential goes at once, nothing
+  read (`atem unpair` included). The launcher's own later loss of
+  authority isn't checked: the refresh re-checks the account's
+  Credentials and the cred agent, as above, not who launched (Atem's
+  reading of this section).
+- **The launch's guard first.** A launch whose spawn guard already refuses
+  it (its sender's authority, hosting, its approval; a delegated launch's
+  fences and expiry) reads no key: the resolve is skipped and the spawn
+  refuses it as before. A delegated launch's own spawn check (revocations
+  among its conditions), which marks the launch let go, runs once, at the
+  spawn. The runtime resolves each off its async threads with
   the rows kept since the session's launch (`KeptRows`: the signed rows and
   their `c1.` texts, never a value); a row whose manifest entry (version,
   `ct_hash`) is unchanged is checked again by the core's `check_row` and
@@ -4636,7 +4674,10 @@ for Astation's confirmation):
   just after the lock never brings the key back.
 - **Debug builds only:** `ATEM_TEST_CRED_UPSTREAM=http://127.0.0.1:<port>`,
   read once by the runtime, points a resolved credential at a loopback fake
-  (the worker's proxy then allows `http` to it), for the binary tests.
+  (the worker's proxy then allows `http` to it) with a dummy value,
+  `atem-test-<SHA-256 of the value>`, never the value itself; and
+  `ATEM_TEST_CRED_REFRESH_MS`, read by the worker, shortens its refresh and
+  its answer wait; both for the binary tests.
 - **Not done:** Claude Code's background sessions (a process the worker
   doesn't own) that outlive the worker find no proxy at their
   `ANTHROPIC_BASE_URL`; a 0600 Unix socket (`ANTHROPIC_UNIX_SOCKET`) in

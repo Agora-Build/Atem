@@ -153,8 +153,9 @@ proxy and a random per-session token; the proxy, held by the session's
 worker (so it survives `atem runtime restart`), checks the token, adds the
 real key and forwards to the real endpoint. It is the safer of the two: the
 key never enters the agent, and a changed or revoked key applies within a
-refresh (about a minute; at once after an upstream 401 or `atem cred
-lock`). The contract, its refreshes and Atem's readings are in
+refresh (about a minute; at once after an upstream 401, and after `atem
+cred lock` through a running runtime; without one, the worker finds the
+cred agent locked at its next refresh). The contract, its refreshes and Atem's readings are in
 [e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode".
 
 **`none`** (also a profile without `auth`): the environment is built as

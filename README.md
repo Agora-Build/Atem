@@ -289,8 +289,10 @@ the account's Anthropic key from Atem Credentials (`atem cred`, the
 workspace's project scope, then global), given to the agent only through a
 per-session proxy on 127.0.0.1, so the key never enters the agent's
 environment. A `credentials` launch needs this device's keys unlocked (`atem
-cred unlock`; a locked one refuses it `cred_locked`), and `atem cred lock`
-stops every such proxy from serving until an unlock.
+cred unlock`; a locked one refuses it `cred_locked`). `atem cred lock` stops
+every such proxy from serving until an unlock: at once through a running
+runtime, and with no runtime within one refresh (about a minute), when each
+session's worker finds the cred agent locked or stopped.
 
 A remote launch can also create its workspace: an empty directory, or a
 fresh worktree of a repo you list under `[[repos]]` (its `repo` key, the
