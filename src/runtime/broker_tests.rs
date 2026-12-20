@@ -36,6 +36,8 @@ async fn launch(body: &str) -> Setup {
         cols: 80,
         workspace: None,
         no_repo_config: false,
+        cred_rows: Default::default(),
+        credentials: false,
     };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
@@ -175,6 +177,8 @@ async fn the_first_chat_snapshot_names_the_chat_capabilities() {
         cols: 80,
         workspace: None,
         no_repo_config: false,
+        cred_rows: Default::default(),
+        credentials: false,
     };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),

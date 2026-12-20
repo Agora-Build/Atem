@@ -49,17 +49,16 @@
 //! since the request body last moved (a chunk handed to reqwest), not since
 //! the last byte left the socket.
 //!
-//! Wiring prerequisites (the PR that starts it in a worker; recorded here,
-//! not built):
-//! - The worker stops the agent's process group before it closes the proxy.
-//!   Check whether Claude Code's background sessions carry
-//!   `ANTHROPIC_BASE_URL` into a process the worker doesn't own.
-//! - The agent's `NO_PROXY` and `no_proxy` get `127.0.0.1,localhost`
-//!   appended to the existing value, de-duplicated, never replaced.
-//! - The worker runs with `PR_SET_DUMPABLE=0`; the token never goes into
-//!   `spec.json`, argv or the broker.
-//! - To evaluate: `ANTHROPIC_UNIX_SOCKET` with a 0600 socket instead of a
-//!   TCP port, keeping the token as a second check.
+//! Wired into the `credentials` launch mode by the session's worker
+//! (`worker_creds`): the worker stops the agent's process group before the
+//! proxy goes (the proxy lives as long as the worker); the agent's
+//! `NO_PROXY` and `no_proxy` get `127.0.0.1,localhost` appended; the worker
+//! runs with `PR_SET_DUMPABLE=0`; the token never goes into `spec.json`,
+//! argv or the broker. Not done: whether Claude Code's background sessions
+//! carry `ANTHROPIC_BASE_URL` into a process the worker doesn't own (one
+//! that outlives the worker finds no proxy there); `ANTHROPIC_UNIX_SOCKET`
+//! with a 0600 socket in place of a TCP port, keeping the token as a second
+//! check.
 use anyhow::{Context, bail};
 use futures_util::stream;
 use hyper::body::{Bytes, HttpBody};
@@ -139,8 +138,9 @@ pub struct ProxyLimits {
     /// Paths forwarded: exact, or ending in `/*` for exactly one more segment
     /// of `[A-Za-z0-9._:@-]`. Queries pass through unchecked.
     pub allowed_paths: Vec<String>,
-    /// Lets the fake upstream be `http://` on loopback.
-    #[cfg(test)]
+    /// Lets the fake upstream be `http://` on loopback (tests, and the
+    /// debug builds' `ATEM_TEST_CRED_UPSTREAM`).
+    #[cfg(any(test, debug_assertions))]
     pub(crate) allow_http_loopback: bool,
 }
 
@@ -151,7 +151,7 @@ impl Default for ProxyLimits {
             max_connections: 64,
             idle_timeout: Duration::from_secs(600),
             allowed_paths: DEFAULT_PATHS.iter().map(|p| p.to_string()).collect(),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             allow_http_loopback: false,
         }
     }
@@ -162,11 +162,15 @@ impl Default for ProxyLimits {
 pub struct KeyProxy {
     addr: SocketAddr,
     token: Zeroizing<String>,
+    /// Held: dropping it stops the accept loop.
+    #[cfg_attr(not(test), allow(dead_code))]
     stop: watch::Sender<()>,
+    #[cfg_attr(not(test), allow(dead_code))]
     task: JoinHandle<()>,
 }
 
 impl KeyProxy {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -180,6 +184,7 @@ impl KeyProxy {
     }
 
     /// Stops the proxy and waits until the listener and connections are gone.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn shutdown(self) {
         let KeyProxy { stop, task, .. } = self;
         drop(stop);
@@ -316,13 +321,13 @@ fn upstream_client(limits: &ProxyLimits) -> anyhow::Result<reqwest::Client> {
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(60)));
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let builder = if limits.allow_http_loopback {
         builder.no_proxy()
     } else {
         builder.https_only(true)
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, debug_assertions)))]
     let builder = {
         let _ = limits;
         builder.https_only(true)
@@ -616,12 +621,12 @@ fn key_header(key: &KeyHeader) -> Option<(HeaderName, HeaderValue)> {
     Some((name, value))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn http_loopback(limits: &ProxyLimits) -> bool {
     limits.allow_http_loopback
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, debug_assertions)))]
 fn http_loopback(_: &ProxyLimits) -> bool {
     false
 }

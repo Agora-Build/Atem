@@ -90,6 +90,10 @@ fn spawning(in_flight: &mut Option<InFlight>, on: bool) {
     }
 }
 
+/// The answer to `cred_lock`: every `credentials` session's worker was
+/// told to drop its credential.
+pub const CREDENTIALS_DROPPED: &str = "Credentials dropped";
+
 /// A remote launch its sign-in mode refused before its spawn (its report
 /// says why).
 #[derive(Debug)]
@@ -1301,6 +1305,8 @@ impl Server {
                     cols: cols.clamp(2, 400),
                     workspace: None,
                     no_repo_config: false,
+                    credentials: false,
+                    cred_rows: Default::default(),
                 };
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
@@ -1825,6 +1831,20 @@ impl Server {
                     },
                 );
             }
+            ClientMsg::CredLock => {
+                let told = super::cred_launch::drop_all(&mut self.sessions);
+                if told > 0 {
+                    eprintln!(
+                        "atem runtime: the keys were locked: {told} credentials session(s) dropped their credential"
+                    );
+                }
+                self.send(
+                    id,
+                    &RuntimeMsg::Notice {
+                        text: CREDENTIALS_DROPPED.into(),
+                    },
+                );
+            }
             ClientMsg::Status => {
                 let status = self.status();
                 self.send(id, &RuntimeMsg::Status { status });
@@ -2222,6 +2242,20 @@ impl Server {
                 }
             }
         }
+        // The `credentials` sessions' refreshes their workers asked for,
+        // resolved off the async threads (`cred_launch`).
+        if self
+            .sessions
+            .values()
+            .any(|s| s.cred.as_ref().is_some_and(|c| c.wants()))
+        {
+            let resolver = self
+                .bridge
+                .as_ref()
+                .map(|b| b.cred_resolver())
+                .unwrap_or_else(super::cred_launch::host_resolver);
+            super::cred_launch::refresh_pass(&mut self.sessions, &resolver);
+        }
         // The route state now holds the list a verification pinned: a
         // reconnect it held goes on at the next tick.
         self.app.verify_hold_pass();
@@ -2265,6 +2299,8 @@ impl Server {
                 cols: 100,
                 workspace: Some(workspace.clone()),
                 no_repo_config: launch.workspace.no_repo_config,
+                credentials: launch.auth == super::agent_auth::AuthMode::Credentials,
+                cred_rows: Default::default(),
             };
             self.launching += 1;
             let launcher = self.options.launcher.clone();
@@ -2306,6 +2342,7 @@ impl Server {
                             request: checked,
                             env,
                             decision: Decision::Spawn(check),
+                            credential,
                             ..
                         })) => {
                             spawning(&mut in_flight, true);
@@ -2313,6 +2350,7 @@ impl Server {
                                 .spawn_guarded(
                                     checked.clone(),
                                     env,
+                                    credential,
                                     launch.guard.clone(),
                                     launch.check.clone(),
                                 )
@@ -2322,12 +2360,13 @@ impl Server {
                         }
                         Ok(Ok(Ready {
                             decision: Decision::Refuse(refusal),
+                            refused,
                             ..
                         })) => (
                             request,
                             Err(AuthRefused.into()),
                             true,
-                            Some(Prepared::Refused(refusal)),
+                            Some(Prepared::Refused(refusal, refused.map(|r| r.detail()))),
                         ),
                         Ok(Ok(Ready {
                             env,

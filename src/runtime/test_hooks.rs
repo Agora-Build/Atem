@@ -643,6 +643,18 @@ mod imp {
         std::env::var_os("ATEM_TEST_CRED_STATION").map(PathBuf::from)
     }
 
+    /// Read once: an `http://127.0.0.1:<port>` origin only.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn cred_upstream() -> Option<String> {
+        static CELL: OnceLock<Option<String>> = OnceLock::new();
+        CELL.get_or_init(|| {
+            std::env::var("ATEM_TEST_CRED_UPSTREAM")
+                .ok()
+                .filter(|u| u.starts_with("http://127.0.0.1:"))
+        })
+        .clone()
+    }
+
     fn faults_dir() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_PTY_FAULTS", &CELL)
@@ -1027,6 +1039,17 @@ pub fn clock_ms() -> Option<u64> {
 pub fn cred_station() -> Option<std::path::PathBuf> {
     #[cfg(debug_assertions)]
     return imp::cred_station();
+    #[cfg(not(debug_assertions))]
+    None
+}
+
+/// The upstream a `credentials` session's key proxy forwards to in place
+/// of the credential's own (`ATEM_TEST_CRED_UPSTREAM`, read once by the
+/// runtime: an `http://127.0.0.1:<port>` fake), in debug builds only.
+#[cfg_attr(any(test, not(debug_assertions)), allow(dead_code))]
+pub fn cred_upstream() -> Option<String> {
+    #[cfg(debug_assertions)]
+    return imp::cred_upstream();
     #[cfg(not(debug_assertions))]
     None
 }

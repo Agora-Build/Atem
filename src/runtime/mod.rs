@@ -10,6 +10,7 @@ pub mod client;
 pub mod collab;
 pub mod collab_context;
 pub mod commands;
+pub mod cred_launch;
 pub mod custody;
 pub mod delegated;
 mod dotenv;
@@ -17,8 +18,6 @@ mod host_attachments;
 pub mod host_bridge;
 pub mod host_clock;
 pub mod host_work;
-// Wired into launches with the `credentials` sign-in mode.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod key_proxy;
 pub mod op_client;
 pub mod ops;
@@ -36,6 +35,7 @@ pub mod turn_results;
 pub mod worker;
 pub mod worker_approvals;
 pub mod worker_chat;
+pub mod worker_creds;
 pub mod worker_protocol;
 pub mod workspace_launch;
 pub mod workspaces;

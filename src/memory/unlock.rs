@@ -237,6 +237,9 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
         CredCommands::Lock => {
             let message = blocking(|| lock_keys_message(running_agent().as_deref())).await?;
             println!("{message}");
+            // The keys are wiped: the `credentials` sessions' key proxies
+            // drop their credential too (designs/agent-auth.md §2).
+            crate::runtime::cred_launch::tell_runtime_locked().await;
             Ok(())
         }
         CredCommands::Get { .. } | CredCommands::List { .. } => unreachable!("handled above"),

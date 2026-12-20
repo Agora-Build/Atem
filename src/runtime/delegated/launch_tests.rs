@@ -131,6 +131,8 @@ fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
         cols: 80,
         workspace: Some(crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace)),
         no_repo_config: launch.workspace.no_repo_config,
+        cred_rows: Default::default(),
+        credentials: false,
     }
 }
 
@@ -157,6 +159,7 @@ async fn spawn(rig: &mut LocalRig, root: &Path, launch: &RemoteLaunch) -> Option
                 ("CLAUDE_CLI_BIN".into(), bin.display().to_string()),
                 ("FAKE_DIR".into(), fake.display().to_string()),
             ]),
+            None,
             launch.guard.clone(),
             launch.check.clone(),
         )
@@ -247,7 +250,7 @@ fn a_delegated_launch_is_checked_before_the_spawn() {
         let error = adopt::spawn_guarded(
             &paths,
             &spawn_request(&launches[0]),
-            None,
+            adopt::Start::default(),
             Some(launches[0].guard.clone()),
             Some(check.clone()),
         )

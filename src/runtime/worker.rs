@@ -455,6 +455,9 @@ pub struct WorkerOptions {
     /// The stable hook script Codex's hooks.json names, when Atem's Codex
     /// hooks are on (`[codex] hooks = true`).
     pub approval_script: Option<PathBuf>,
+    /// How often a `credentials` session's credential is resolved again
+    /// (`worker_creds::REFRESH_EVERY`).
+    pub cred_refresh: Duration,
 }
 
 /// One broker connection.
@@ -605,14 +608,22 @@ struct Worker {
     sign_in_watch: Option<SignInWatch>,
     /// `model` switches written and not yet answered: seq → model.
     model_writes: std::collections::HashMap<u64, String>,
+    /// A `credentials` session's key proxy and its credential's refreshes
+    /// (`worker_creds`); the proxy lives as long as the worker, so after
+    /// the agent's process group.
+    cred: Option<(super::key_proxy::KeyProxy, super::worker_creds::Refreshes)>,
 }
+
+/// What the first broker's `start` carried: the agent's environment
+/// (`None`: the worker's own) and a `credentials` launch's credential.
+type Started = (
+    Option<Vec<(OsString, OsString)>>,
+    Option<super::worker_protocol::WireCredential>,
+);
 
 /// Waits for the broker that started this worker: its first message must be
 /// `start`. Other connections in the meantime are refused.
-async fn first_broker(
-    listener: &UnixListener,
-    options: &WorkerOptions,
-) -> Result<(Conn, Option<Vec<(OsString, OsString)>>)> {
+async fn first_broker(listener: &UnixListener, options: &WorkerOptions) -> Result<(Conn, Started)> {
     let deadline = tokio::time::Instant::now() + options.first_connect;
     loop {
         let (stream, _) = tokio::time::timeout_at(deadline, listener.accept())
@@ -625,8 +636,8 @@ async fn first_broker(
         // A silent peer gets `HANDSHAKE`, not the whole window.
         let handshake = deadline.min(tokio::time::Instant::now() + HANDSHAKE);
         match tokio::time::timeout_at(handshake, conn.rx.recv()).await {
-            Ok(Some(Ok(BrokerMsg::Start { env }))) => {
-                return Ok((conn, env.map(|env| env.to_os())));
+            Ok(Some(Ok(BrokerMsg::Start { env, credential }))) => {
+                return Ok((conn, (env.map(|env| env.to_os()), credential)));
             }
             Ok(Some(Ok(_))) => conn.send(&WorkerMsg::Error {
                 text: "the agent hasn't started: send start first".into(),
@@ -669,8 +680,21 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     if SessionId::parse(&spec.session_id).is_none() {
         bail!("{:?} is not a session id", spec.session_id);
     }
-    let (conn, env) = first_broker(&listener, &options).await?;
+    let (conn, (env, credential)) = first_broker(&listener, &options).await?;
     let (rows, cols) = (spec.rows.clamp(2, 200), spec.cols.clamp(2, 400));
+    // The `credentials` launch mode: the session's key proxy first, its
+    // address and token in the agent's environment in place of any key
+    // (designs/agent-auth.md §2). Nothing starts without both.
+    let (env, cred) = match key_proxy_for(&spec, env, credential, &options).await {
+        Ok(started) => started,
+        Err(error) => {
+            conn.send(&WorkerMsg::Error {
+                text: format!("could not start {}: {error}", spec.provider),
+            });
+            conn.flush().await;
+            return Err(error);
+        }
+    };
     // A workspace's directory as its launch resolved it (by identity), or
     // nothing starts: never the agent somewhere else (`portable-pty` would
     // start it in `$HOME` for a directory that's gone).
@@ -738,6 +762,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         model: spec.model.clone(),
         models: spec.models.clone(),
         sign_in: false,
+        credentials: spec.credentials,
     };
     if let Err(error) = write_record(&options.state, &record) {
         let _ = pty.resize_handle.stop();
@@ -785,6 +810,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         options,
         sign_in_watch,
         model_writes: Default::default(),
+        cred,
     };
     worker.connected(conn);
     if let Some(text) = notice {
@@ -797,7 +823,57 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     Ok(())
 }
 
+/// A `credentials` session's key proxy, started before its agent
+/// (`spec.credentials`), and the agent's environment with the proxy's two
+/// entries ([`super::worker_creds::agent_env`]); any other session's
+/// environment as it came. Either both a credentials spec and a credential,
+/// or neither.
+async fn key_proxy_for(
+    spec: &WorkerSpec,
+    env: Option<Vec<(OsString, OsString)>>,
+    credential: Option<super::worker_protocol::WireCredential>,
+    options: &WorkerOptions,
+) -> Result<(
+    Option<Vec<(OsString, OsString)>>,
+    Option<(super::key_proxy::KeyProxy, super::worker_creds::Refreshes)>,
+)> {
+    use super::worker_creds::{CredSource, Refreshes, agent_env, proxy_limits};
+    match (spec.credentials, credential) {
+        (false, None) => Ok((env, None)),
+        (false, Some(_)) => bail!("a credential for a session that isn't in the credentials mode"),
+        (true, None) => bail!("the credentials launch carried no credential"),
+        (true, Some(credential)) => {
+            if spec.provider != Provider::Claude.as_str() {
+                bail!("the credentials mode is for Claude Code only");
+            }
+            let limits = proxy_limits(&credential);
+            let source = CredSource::new(credential);
+            let proxy = super::key_proxy::start(source.clone(), limits)
+                .await
+                .context("starting the key proxy")?;
+            let vars = env.unwrap_or_else(|| std::env::vars_os().collect());
+            let vars = agent_env(vars, super::key_proxy::agent_env(&proxy));
+            Ok((
+                Some(vars),
+                Some((proxy, Refreshes::new(source, options.cred_refresh))),
+            ))
+        }
+    }
+}
+
 impl Worker {
+    /// A `credentials` session asks the broker for its credential again
+    /// when a refresh is due (`worker_creds::Refreshes::due`).
+    fn refresh_credential(&mut self) {
+        let connected = self.conn.as_ref().is_some_and(|c| !c.tx.is_closed());
+        let Some((_, refreshes)) = self.cred.as_mut() else {
+            return;
+        };
+        if let Some(seq) = refreshes.due(connected) {
+            self.send(&WorkerMsg::CredentialRefresh { seq });
+        }
+    }
+
     fn send(&mut self, message: &WorkerMsg) {
         if let Some(conn) = &self.conn {
             conn.send(message);
@@ -821,6 +897,7 @@ impl Worker {
             model: self.record.model.clone(),
             models: self.record.models.clone(),
             sign_in: self.record.sign_in,
+            credentials: self.cred.is_some(),
         }
     }
 
@@ -909,6 +986,9 @@ impl Worker {
                             // Its approvals went with it: the agent asks.
                             self.release_approvals();
                             self.consume = None;
+                            if let Some((_, refreshes)) = self.cred.as_mut() {
+                                refreshes.disconnected();
+                            }
                             let heard = self.conn.take().is_some_and(|c| c.exit_sent);
                             if heard {
                                 return true;
@@ -936,6 +1016,7 @@ impl Worker {
                 _ = poll.tick() => {
                     self.poll_chat();
                     self.poll_approvals();
+                    self.refresh_credential();
                     if self.exit_deadline.is_some_and(|at| Instant::now() >= at) && self.conn.is_none() {
                         eprintln!("atem worker: no broker heard the agent's exit; leaving the record");
                         return false;
@@ -965,6 +1046,9 @@ impl Worker {
                 Err(TryRecvError::Disconnected) => {
                     self.release_approvals();
                     self.consume = None;
+                    if let Some((_, refreshes)) = self.cred.as_mut() {
+                        refreshes.disconnected();
+                    }
                     return self.conn.take().is_some_and(|c| c.exit_sent);
                 }
             }
@@ -1173,6 +1257,16 @@ impl Worker {
             BrokerMsg::Start { .. } => self.send(&WorkerMsg::Error {
                 text: "the agent already started".into(),
             }),
+            BrokerMsg::Credential { seq, credential } => {
+                if let Some((_, refreshes)) = self.cred.as_mut() {
+                    refreshes.credential(seq, credential);
+                }
+            }
+            BrokerMsg::CredentialRefused { seq, refusal } => {
+                if let Some((_, refreshes)) = self.cred.as_mut() {
+                    refreshes.refused(seq, refusal);
+                }
+            }
             BrokerMsg::Write {
                 seq,
                 bytes,
@@ -1946,6 +2040,10 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
     };
     let spec = read_spec(&state, &session_id)?;
     let _ = std::fs::remove_file(spec_path(&state, &session_id));
+    // It will hold the account's credential (designs/agent-auth.md §2).
+    if spec.credentials {
+        super::worker_creds::harden();
+    }
     let listener = listen(&spec.socket)?;
     eprintln!(
         "atem worker (pid {pid}) for {session_id} ({}) listening on {}",
@@ -1968,6 +2066,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
         linger: crate::session::EXITED_KEEP,
         claude_approvals: approvals(Agent::Claude),
         approval_script: approvals(Agent::Codex).then(crate::chat::codex::script_path),
+        cred_refresh: super::worker_creds::REFRESH_EVERY,
     };
     let served = serve(spec, listener, options).await;
     if std::fs::symlink_metadata(&socket).is_ok_and(|m| {
@@ -2020,6 +2119,7 @@ mod approval_settings_tests {
             no_repo_config: false,
             model: None,
             models: Vec::new(),
+            credentials: false,
         }
     }
 

@@ -148,29 +148,36 @@ fn names(env: &LaunchEnv) -> BTreeSet<&str> {
 }
 
 #[test]
-fn auth_lists_one_to_three_distinct_modes() {
+fn auth_lists_one_to_four_distinct_modes() {
     for auth in [
         r#"["env"]"#,
         r#"["oauth", "env"]"#,
         r#"["none", "oauth", "env"]"#,
+        r#"["credentials"]"#,
+        r#"["credentials", "oauth", "env", "none"]"#,
     ] {
         assert_eq!(problem("claude", &format!("auth = {auth}")), None, "{auth}");
     }
-    let count = "profile `agent`: auth must list 1 to 3 modes of `env`, `oauth` and `none`";
+    let count =
+        "profile `agent`: auth must list 1 to 4 modes of `env`, `oauth`, `none` and `credentials`";
+    let modes = "`env`, `oauth`, `none` and `credentials`";
     for (auth, error) in [
         ("[]", count.to_string()),
-        (r#"["env", "oauth", "none", "env"]"#, count.to_string()),
         (
-            r#"["oauth", "credentials"]"#,
-            "profile `agent`: auth mode `credentials` is not available yet".into(),
+            r#"["env", "oauth", "none", "credentials", "env"]"#,
+            count.to_string(),
         ),
         (
             r#"["native"]"#,
-            "profile `agent`: auth mode \"native\" is not one of `env`, `oauth` and `none`".into(),
+            format!("profile `agent`: auth mode \"native\" is not one of {modes}"),
         ),
         (
             r#"["default"]"#,
-            "profile `agent`: auth mode \"default\" is not one of `env`, `oauth` and `none`".into(),
+            format!("profile `agent`: auth mode \"default\" is not one of {modes}"),
+        ),
+        (
+            r#"["Credentials"]"#,
+            format!("profile `agent`: auth mode \"Credentials\" is not one of {modes}"),
         ),
         (
             r#"["env", "env"]"#,
@@ -300,10 +307,74 @@ fn a_mode_resolves_from_what_the_profile_approves() {
         Unapproved::Auth.to_string(),
         "auth mode is not approved by the profile"
     );
-    for mode in [AuthMode::None, AuthMode::Env, AuthMode::Oauth] {
+    for mode in [
+        AuthMode::None,
+        AuthMode::Env,
+        AuthMode::Oauth,
+        AuthMode::Credentials,
+    ] {
         assert_eq!(AuthMode::parse(mode.as_str()), Some(mode));
     }
-    assert_eq!(AuthMode::parse("credentials"), None);
+    let keyed = profile("claude", r#"auth = ["credentials", "oauth"]"#);
+    assert_eq!(keyed.auth_mode(None), Ok(AuthMode::Credentials));
+    assert_eq!(
+        both.auth_mode(Some(AuthMode::Credentials)),
+        Err(Unapproved::Auth)
+    );
+}
+
+/// `credentials` is for Claude Code: a Codex profile listing it doesn't
+/// load (the key proxy speaks Anthropic's API).
+#[test]
+fn credentials_is_for_claude_profiles_only() {
+    assert_eq!(problem("claude", r#"auth = ["credentials"]"#), None);
+    assert_eq!(
+        problem("codex", r#"auth = ["oauth", "credentials"]"#).as_deref(),
+        Some("profile `agent`: auth mode `credentials` is for Claude Code profiles only")
+    );
+}
+
+/// A `credentials` launch's environment (e2e-encryption.md "Before the
+/// spawn"): every Claude Code provider key name out, whatever the profile's
+/// environment holds (the worker adds the proxy's two); its check runs the
+/// settings check, then the credential is resolved by its caller; a
+/// profile passing `--settings` is refused `settings_key`.
+#[test]
+fn a_credentials_launch_drops_the_key_names_and_checks_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, runtime) = keyed(dir.path(), "claude", r#"["credentials"]"#);
+    let var = |name: &str| runtime.get(name).cloned();
+    let full = p.env_with(var).unwrap();
+    for name in CLAUDE_KEY_NAMES {
+        assert!(names(&full).contains(name), "{name}");
+    }
+    let env = p.launch_env_with(AuthMode::Credentials, var).unwrap();
+    assert_eq!(
+        (env.mode, env.check),
+        (AuthMode::Credentials, ModeCheck::Credentials)
+    );
+    for name in CLAUDE_KEY_NAMES {
+        assert!(!names(&env.env).contains(name), "{name}");
+    }
+    for name in CODEX_KEY_NAMES.iter().chain(&["OTHER", "HOME"]) {
+        assert!(names(&env.env).contains(name), "{name}");
+    }
+    let settings = profile(
+        "claude",
+        "auth = [\"credentials\"]\nargs = [\"--settings\", \"/etc/agent.json\"]",
+    );
+    assert_eq!(
+        settings
+            .launch_env_with(AuthMode::Credentials, |_| None)
+            .unwrap()
+            .check,
+        ModeCheck::SettingsArg
+    );
+    assert_eq!(
+        super::settings_arg_refusal(AuthMode::Credentials),
+        Some(super::CREDENTIALS_SETTINGS_ARG)
+    );
+    assert_eq!(super::settings_arg_refusal(AuthMode::Env), None);
 }
 
 #[test]
@@ -1298,6 +1369,46 @@ fn decide_carries_out_each_modes_check() {
             after_sign_in,
             "{state} after a sign-in"
         );
+    }
+}
+
+/// `credentials` (§2): the settings check as `oauth`'s, no status check
+/// (the credential is resolved by the launch next): `key`, or
+/// `settings_key` for a settings file that sets a key or a base URL (which
+/// would take the agent past its proxy); after a sign-in the same.
+#[test]
+fn decide_checks_a_credentials_launchs_settings() {
+    for (settings, want) in [
+        (None, Decision::Spawn(AuthCheck::Key)),
+        (
+            Some(r#"{"env": {"ANTHROPIC_BASE_URL": "https://elsewhere.example"}}"#),
+            Decision::Refuse(Refusal::SettingsKey),
+        ),
+        (
+            Some(r#"{"apiKeyHelper": "/opt/key"}"#),
+            Decision::Refuse(Refusal::SettingsKey),
+        ),
+    ] {
+        let (dir, home, workspace) = settings_home(settings);
+        let private = private_root(dir.path());
+        let env = ModeEnv {
+            mode: AuthMode::Credentials,
+            env: env(&[("HOME", home.to_str().unwrap())]),
+            check: ModeCheck::Credentials,
+        };
+        for after in [false, true] {
+            assert_eq!(
+                decide(
+                    Provider::Claude,
+                    &env,
+                    place(&workspace, true, &private),
+                    after,
+                    Duration::from_millis(500),
+                ),
+                want,
+                "{settings:?}"
+            );
+        }
     }
 }
 

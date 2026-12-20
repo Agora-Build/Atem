@@ -652,7 +652,7 @@ fn aa_a_report_follows_its_launch() {
         let no_key = aa_launch(&mut rig, &phone, "claude", Some(AuthMode::Env), None);
         assert!(
             !rig.bridge
-                .launch_prepared(&no_key, Prepared::Refused(Refusal::NoKey))
+                .launch_prepared(&no_key, Prepared::Refused(Refusal::NoKey, None))
         );
         let error = anyhow::anyhow!("refused");
         rig.bridge.launch_finished(&no_key, Err(&error), true);
@@ -686,6 +686,177 @@ fn aa_a_report_follows_its_launch() {
         assert_eq!(
             aa_ask(&mut rig, &phone, &req),
             Err(aa_refused("forbidden", None))
+        );
+    });
+}
+
+/// A resolver answering `answer` and keeping the projects it was asked for.
+struct AaCreds {
+    answer: std::sync::Mutex<
+        Result<
+            crate::runtime::worker_protocol::WireCredential,
+            crate::runtime::cred_launch::CredRefused,
+        >,
+    >,
+    asked: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl crate::runtime::cred_launch::CredResolver for AaCreds {
+    fn resolve(
+        &self,
+        project: Option<&str>,
+        _: &mut crate::creds::read::KeptRows,
+    ) -> Result<
+        crate::runtime::worker_protocol::WireCredential,
+        crate::runtime::cred_launch::CredRefused,
+    > {
+        self.asked.lock().unwrap().push(project.map(str::to_owned));
+        self.answer.lock().unwrap().clone()
+    }
+}
+
+/// The `credentials` mode as the bridge serves it (designs/agent-auth.md
+/// §2, §3; e2e-encryption.md "The `credentials` launch mode"): listed in
+/// the profile's options; a launch resolves the account's credential
+/// before its spawn, for its workspace's project, and hands it on with a
+/// request in the mode (check `key`); each refusal (`no_key` and the
+/// `cred_*` codes) spawns nothing, reports its code and fails the launch
+/// with its words; a key in the settings refuses `settings_key` before any
+/// read; a profile passing `--settings` takes no `credentials` launch.
+#[test]
+fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
+    use crate::runtime::cred_launch::CredRefused;
+    use crate::runtime::worker_protocol::{CredentialKind, WireCredential};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let claude_env = rig.root.join("claude.env");
+        aa_configure_with(
+            &mut rig,
+            &format!(
+                "[[profiles]]\nid = \"keyed\"\nrevision = 1\nlabel = \"Keyed\"\nprovider = \
+                 \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"credentials\", \
+                 \"oauth\"]\nenv_names = [\"HOME\", \"CLAUDE_CLI_BIN\", \"FAKE_AUTH_FILE\", \
+                 \"FAKE_LOGIN_CODE\"]\nenv_file = {claude_env:?}\n[[profiles]]\nid = \"set\"\nrevision \
+                 = 1\nlabel = \"Set\"\nprovider = \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth \
+                 = [\"credentials\"]\nargs = [\"--settings\", \"/etc/agent.json\"]\n"
+            ),
+        );
+        let creds = Arc::new(AaCreds {
+            answer: std::sync::Mutex::new(Ok(WireCredential {
+                kind: CredentialKind::ApiKey,
+                upstream: "https://api.anthropic.com".into(),
+                value: "sk-ant-dummy-aa-0001".to_string().into(),
+            })),
+            asked: Default::default(),
+        });
+        rig.bridge.work.creds = creds.clone();
+        let phone = aa_phone(&mut rig);
+        let asked = hw::Request::AgentOptions {
+            v: 1,
+            id: aa_id(),
+            host: rig.bridge.work_host(),
+        };
+        let options = aa_ask(&mut rig, &phone, &asked).unwrap();
+        let ResultBody::AgentOptions { options } = options else {
+            panic!("{options:?}")
+        };
+        let keyed = options.iter().find(|o| o.profile_id == "keyed").unwrap();
+        assert_eq!(keyed.auth, [AuthMode::Credentials, AuthMode::Oauth]);
+
+        let prepare = |rig: &mut LocalRig| {
+            let id = aa_launch(rig, &phone, "keyed", None, None);
+            let launch = aa_take(rig, &id);
+            assert_eq!(launch.auth, AuthMode::Credentials, "the profile's default");
+            let ready = launch
+                .prepare(
+                    crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace),
+                    crate::runtime::agent_auth::STATUS_TIMEOUT,
+                )
+                .unwrap();
+            (id, launch, ready)
+        };
+        let (id, launch, ready) = prepare(&mut rig);
+        assert_eq!(ready.decision, Decision::Spawn(AuthCheck::Key));
+        assert!(ready.request.credentials);
+        assert_eq!(
+            ready.credential.as_ref().map(|c| c.value.as_str()),
+            Some("sk-ant-dummy-aa-0001")
+        );
+        assert!(ready.refused.is_none());
+        // The workspace's project, as the launch read it; no key name in
+        // the agent's environment.
+        assert_eq!(
+            creds.asked.lock().unwrap().last().unwrap(),
+            &launch.workspace.project
+        );
+        assert!(launch.workspace.project.is_some());
+        for name in crate::runtime::agent_auth::CLAUDE_KEY_NAMES {
+            assert!(ready.env.0.iter().all(|(k, _)| k != name), "{name}");
+        }
+        assert!(
+            !rig.bridge
+                .launch_prepared(&id, Prepared::Checked(AuthCheck::Key))
+        );
+        assert_eq!(aa_report(&mut rig, &phone, &id).auth.check, AuthCheck::Key);
+
+        for refusal in [
+            Refusal::NoKey,
+            Refusal::CredLocked,
+            Refusal::CredNoGrant,
+            Refusal::CredIntegrity,
+            Refusal::CredUnavailable,
+        ] {
+            *creds.answer.lock().unwrap() = Err(CredRefused::new(refusal, "the global scope: why"));
+            let (id, _, ready) = prepare(&mut rig);
+            assert_eq!(ready.decision, Decision::Refuse(refusal), "{refusal:?}");
+            assert!(ready.credential.is_none());
+            let detail = ready.refused.unwrap().detail();
+            assert!(
+                rig.bridge
+                    .launch_prepared(&id, Prepared::Refused(refusal, Some(detail.clone())))
+            );
+            assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
+            let report = aa_report(&mut rig, &phone, &id);
+            assert_eq!(
+                (report.auth.mode, report.auth.check, report.refusal),
+                (AuthMode::Credentials, AuthCheck::Refused, Some(refusal))
+            );
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            let failed = store.launch(&id).unwrap().unwrap().status.detail.unwrap();
+            assert_eq!(failed, detail);
+            assert!(failed.contains(refusal.as_str()), "{failed}");
+        }
+
+        // A key in the user's settings: refused before any read.
+        let reads = creds.asked.lock().unwrap().len();
+        std::fs::write(
+            rig.root.join("home/.claude/settings.json"),
+            r#"{"apiKeyHelper": "/opt/key"}"#,
+        )
+        .unwrap();
+        let (_, _, ready) = prepare(&mut rig);
+        assert_eq!(ready.decision, Decision::Refuse(Refusal::SettingsKey));
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
+        std::fs::remove_file(rig.root.join("home/.claude/settings.json")).unwrap();
+
+        // `--settings` in the args: no `credentials` launch.
+        let id = aa_id();
+        let req = aa_launch_req(&rig, &id, "set", Some(AuthMode::Credentials), None);
+        assert_eq!(
+            aa_ask(&mut rig, &phone, &req),
+            Err(aa_refused(
+                "forbidden",
+                Some(crate::runtime::agent_auth::CREDENTIALS_SETTINGS_ARG)
+            ))
+        );
+        // A mode the profile doesn't list.
+        let req = aa_launch_req(&rig, &aa_id(), "claude", Some(AuthMode::Credentials), None);
+        assert_eq!(
+            aa_ask(&mut rig, &phone, &req),
+            Err(aa_refused(
+                "forbidden",
+                Some("auth mode is not approved by the profile")
+            ))
         );
     });
 }
