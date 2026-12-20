@@ -275,7 +275,8 @@ fn the_store_owes_a_hint_from_committed_rows_only() {
         store.save_work(&record).unwrap();
         assert!(store.task_hint_changes().unwrap().is_empty());
         // A task of unknown outcome: nothing (its alert hint is its own);
-        // its resolution to `completed`: a settling.
+        // its resolution to `completed` (`resolve`, as `work_resolve` and
+        // the owner's `atem task resolve` do): one settling.
         let mut unknown = template.clone();
         let other = uuid::Uuid::new_v4().to_string();
         unknown.task.task_id = other.clone();
@@ -286,6 +287,82 @@ fn the_store_owes_a_hint_from_committed_rows_only() {
         unknown.status.detail = details::AGENT_EXITED.into();
         store.save_work(&unknown).unwrap();
         assert!(store.task_hint_changes().unwrap().is_empty());
+        let tx = store.immediate().unwrap();
+        crate::runtime::delegated::resolve::resolve(
+            &store,
+            &tx,
+            &other,
+            "local",
+            &done_with("the owner's answer", 1),
+            host_now().wall_ms,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let facts = store.task_hint_changes().unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .map(|f| (f.task_id.as_str(), f.state))
+                .collect::<Vec<_>>(),
+            [(other.as_str(), WorkState::Completed)]
+        );
+        // A closed record (`insert_closed`, a native mailbox's task refused at
+        // admission): one fact, settled.
+        let mut closed = template.clone();
+        let closed_id = uuid::Uuid::new_v4().to_string();
+        closed.task.task_id = closed_id.clone();
+        closed.status.task_id = closed_id.clone();
+        closed.status.state = WorkState::Failed;
+        closed.status.detail = "not admitted: target session ended".into();
+        store.insert_closed(&closed).unwrap();
+        assert!(store.task_hint_id(&closed_id).unwrap().is_some());
+        let facts = store.task_hint_changes().unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .map(|f| (f.task_id.as_str(), f.state, f.detail.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                closed_id.as_str(),
+                WorkState::Failed,
+                "not admitted: target session ended"
+            )]
+        );
+        // A task admitted from the native mailbox, and a rollback task: each
+        // owes its admission's fact.
+        let mut mailed = template.clone();
+        let mailed_id = uuid::Uuid::new_v4().to_string();
+        mailed.task.task_id = mailed_id.clone();
+        mailed.status.task_id = mailed_id.clone();
+        mailed.status.state = WorkState::Queued;
+        mailed.delegated.as_mut().unwrap().mailbox =
+            Some(crate::runtime::delegated::MailboxProvenance {
+                object_id: uuid::Uuid::new_v4().to_string(),
+                signed_seq: 3,
+            });
+        assert!(store.enqueue(&mailed).unwrap());
+        let mut rollback = template.clone();
+        let rollback_id = uuid::Uuid::new_v4().to_string();
+        rollback.task.task_id = rollback_id.clone();
+        rollback.status.task_id = rollback_id.clone();
+        rollback.status.state = WorkState::Queued;
+        rollback.rollback_of = Some(crate::runtime::host_work::RollbackOf {
+            task_id: mailed_id.clone(),
+        });
+        assert!(store.enqueue(&rollback).unwrap());
+        let mut facts: Vec<(String, WorkState)> = store
+            .task_hint_changes()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.task_id, f.state))
+            .collect();
+        facts.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut want = vec![
+            (mailed_id, WorkState::Queued),
+            (rollback_id, WorkState::Queued),
+        ];
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(facts, want);
         // A v1 task: no hint_id, nothing owed.
         let mut v1 = template.clone();
         v1.delegated = None;

@@ -6731,7 +6731,8 @@ mod tests {
     /// A v0.8.2 `host-work.sqlite` (its five tables and rows as v0.8.2
     /// wrote them) opens and works unchanged: its records load and answer,
     /// a retry is deduplicated, their payloads go a day past their deadline
-    /// with every key of each record kept, and no v0.8.2 table changes.
+    /// with every key of each record kept, and no v0.8.2 table changes but
+    /// `work`'s nullable `hint_id`, which v0.8.2's statements never name.
     #[test]
     fn a_v082_database_opens_and_works_unchanged() {
         let dir = tempfile::tempdir().unwrap();
