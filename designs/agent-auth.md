@@ -2,8 +2,9 @@
 
 **Status: being implemented** (owner decision, Astation #327, 2026-12-12).
 The runtime serves §1 to §5, apart from §4's sign-in of a session that turns
-out signed out and its restart with `--resume` (not implemented), and the
-reserved `credentials` mode.
+out signed out and its restart with `--resume` (not implemented). The
+`credentials` mode is built (#236 item 5; its contract and Atem's readings:
+[e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode").
 Extends [agent-hosting.md](agent-hosting.md) §2 and §5,
 [host-work v1](protocol/atem-host-work-v1.md) and
 [session v1](protocol/atem-session-v1.md).
@@ -19,13 +20,13 @@ per profile, a list a launch may pick from, and a switch after launch.
 | `env` | The profile's environment: `env_file`, then the runtime's own environment, as before this design |
 | `oauth` | The provider CLI's own browser sign-in on the host: for Claude a Claude subscription, an Anthropic Console account or SSO; for Codex a ChatGPT sign-in. If it is signed out, the sign-in link goes to Astation |
 | `none` | Atem doesn't handle sign-in. The agent runs Claude or Codex exactly as the host has it set up: an existing login, Bedrock, Vertex AI, Microsoft Foundry, or a key in the CLI's own settings. The person running the host takes care of it |
-| `credentials` | Reserved for account Credentials through a per-session key proxy. Refused until it exists |
+| `credentials` | The account's Anthropic credential from Atem Credentials (the workspace's project scope, then global), through a per-session key proxy on the host: the agent never holds it. Claude Code only |
 
 ## 1. Profile fields (`runtime.toml`)
 
 | Field | Rule |
 |---|---|
-| `auth` | Optional list of 1–3 distinct modes from `env`, `oauth` and `none`. The first is the default. `credentials` is refused ("not available yet"). Absent: the same as `["none"]`, which is the behavior from before this design |
+| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. `credentials` only for a `claude` profile (a `codex` profile listing it doesn't load). Absent: the same as `["none"]`, which is the behavior from before this design |
 | `model` | Optional model name, the default at launch. Must be in `models` when `models` is set |
 | `models` | Optional list of 1–32 distinct model names a launch may pick and a session may switch to. With `model` set and `models` absent, the list is `[model]` |
 
@@ -69,7 +70,7 @@ Provider key names, removed or required below:
 **`env`.** The environment is built as before. For `claude`, the launch is
 refused (`no_key`) unless the agent's environment holds `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`; the check is `key`.
-`env` (and later `credentials`) covers Anthropic keys for now. Claude Code's
+`env` (and `credentials`) covers Anthropic keys for now. Claude Code's
 third-party platforms (Bedrock, Microsoft Foundry, Vertex AI) are not covered
 by `env` or `oauth`; a host set up for them uses `none`.
 `codex` is not checked (`not_checked`): Codex reads keys through its own
@@ -134,15 +135,27 @@ Then:
    sent: Codex's status can show part of a key.
 3. `signed_out` starts sign-in (§4). `signed_in` and `not_checked` launch.
 
-**`credentials`** (once it exists) takes the same keys as `env`, under the
-same names and with the same `no_key` check. Only the source and the delivery
-differ: the key comes from the account's Atem Credentials (the workspace's
-project scope, then global) instead of the host, and it reaches the agent
-through a per-session local proxy instead of its environment. The agent gets
-`ANTHROPIC_BASE_URL` pointing at the proxy and a random per-session token;
-the proxy checks the token, adds the real key and forwards to the real
-endpoint. It is the safer of the two: the key never enters the agent, and a
-changed or revoked key applies at once.
+**`credentials`** (Claude Code) takes the same keys as `env`, under the same
+names. Only the source and the delivery differ: the key comes from the
+account's Atem Credentials (the workspace's project scope, then global)
+instead of the host, and it reaches the agent through a per-session local
+proxy instead of its environment. As for `oauth`, the provider key names are
+removed from the agent's environment, the settings check runs (a key, a
+helper or a base URL in a settings file refuses it `settings_key`), and a
+profile whose `args` pass `--settings` takes no `credentials` launch
+(`forbidden`, "auth mode `credentials` is not available: the profile's args
+pass `--settings`"). Then the credential is resolved before the spawn (the
+check `key`); a refusal spawns nothing and is one of `no_key`,
+`cred_locked` (the host's cred agent locked or not running: refused at
+once, no unlock asked), `cred_no_grant`, `cred_integrity` or
+`cred_unavailable`. The agent gets `ANTHROPIC_BASE_URL` pointing at the
+proxy and a random per-session token; the proxy, held by the session's
+worker (so it survives `atem runtime restart`), checks the token, adds the
+real key and forwards to the real endpoint. It is the safer of the two: the
+key never enters the agent, and a changed or revoked key applies within a
+refresh (about a minute; at once after an upstream 401 or `atem cred
+lock`). The contract, its refreshes and Atem's readings are in
+[e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode".
 
 **`none`** (also a profile without `auth`): the environment is built as
 before this design, with no removals and no checks. Whatever the host's CLI
@@ -180,13 +193,13 @@ each profile that `host_profiles` lists to this caller:
 
 ### `host_launch`: `auth` and `model`
 
-Two optional fields, omitted when absent: `auth` (`env`, `oauth` or `none`) and
-`model` (a model name). A launch carrying either needs `host.agent_options`
+Two optional fields, omitted when absent: `auth` (`env`, `oauth`, `none` or
+`credentials`) and `model` (a model name). A launch carrying either needs `host.agent_options`
 as well as `host.workspaces`; the client core gates it. A mode or model the
 profile doesn't approve (a profile without `auth` approves only `none`), or a
 model named for a profile without `models`, is `forbidden` (`auth mode is not approved by the profile`,
-`model is not approved by the profile`), and so is `oauth` for a profile
-whose `args` pass `--settings` (§2). Both enter the request digest, so a
+`model is not approved by the profile`), and so are `oauth` and
+`credentials` for a profile whose `args` pass `--settings` (§2). Both enter the request digest, so a
 repeated `request_id` with other values is `request_id_reused`.
 
 ### `host_launch_report`
@@ -208,16 +221,20 @@ sign-in just failed), so a launch can be signed in from another device:
 }}
 ```
 
-- `auth.mode`: `none`, `env` or `oauth` (`none` for a launch recorded before
-  the host served reports).
-- `auth.check`: `pending` (not run yet), `key`, `signed_in`, `signing_in`,
-  `not_checked`, or `refused`. A launch no longer `starting` whose check
+- `auth.mode`: `none`, `env`, `oauth` or `credentials` (`none` for a launch
+  recorded before the host served reports).
+- `auth.check`: `pending` (not run yet), `key` (`env`; `credentials`: the
+  account's credential resolved), `signed_in`, `signing_in`, `not_checked`,
+  or `refused`. There is no `unlocking`: a `credentials` launch never waits
+  for an unlock. A launch no longer `starting` whose check
   never ran (it failed or was fenced first) reports `not_checked`, never
   `pending`.
 - `model`: the model the launch used; omitted with none.
 - `refusal`: with `check: "refused"`, one of `no_key`, `settings_key`,
   `sign_in_failed`, `sign_in_expired`, `sign_in_link_rejected`,
-  `sign_in_canceled`.
+  `sign_in_canceled`, and for `credentials` `cred_locked`, `cred_no_grant`,
+  `cred_integrity`, `cred_unavailable` (e2e-encryption.md "The
+  `credentials` launch mode", "Refusals").
 - `sign_in`: with `check: "signing_in"` (§4). The sign-in's link and
   user code go only to the principal whose launch started it and to native
   managers; a launch of another principal sharing it sees it as `opening`,
@@ -233,7 +250,9 @@ exactly as for `host_launch_query`. `busy` (the work database not open,
 
 A launch that fails for its sign-in carries a `detail` in `host_launch_query`
 (host-work §3, Stage 2's): `the agent's sign-in ended (<refusal>)`, or for the
-cases below their own.
+cases below their own. A `credentials` launch refused carries `the account's
+credential wasn't resolved (<refusal>): <words>` (the read's detail, such as
+`both_kinds` or `no_index_grant`, and the scope and name; never a value).
 
 ### `host_launch_sign_in`
 

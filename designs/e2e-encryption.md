@@ -32,11 +32,12 @@ memory writes and bound associated data, the revocation list, `atem cred
 add`, auto-unlock and ticket rolling (`atem cred unlock|lock|projects` are
 built, and so is the host's credentials read path with its Station calls
 over HTTP: the cred agent's credential ops, the floor, `atem cred get|list`
-and `resolve_anthropic`; "Reading").
+and `resolve_anthropic`; "Reading"; and the `credentials` launch mode, "The
+`credentials` launch mode").
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081):** the
 credential formats are pinned, with vectors, in "Credentials formats (build
 step 5)" and "Test vectors (build step 5)"; the `credentials` launch mode's
-contract, which agent-auth.md will reference, is in "The `credentials`
+contract, which agent-auth.md references, is in "The `credentials`
 launch mode"; Atem's answers to #236's seven questions are in "Credentials:
 open questions (#236)": two of them (who signs, and recovery) are owner
 decisions of 2026-12-13, the other five Atem's readings, agreed with
@@ -3723,8 +3724,9 @@ side on station-dev since Astation #345; debug builds can read a stand-in
 instead, `ATEM_TEST_CRED_STATION`). A value read end to end waits for
 Astation's credential editor (its step 5): until a manager commits a
 directory, `GET device` answers `"directory": null` and a read is exit 3.
-**Not implemented:** `atem cred add` (build step 8); the `credentials`
-launch mode. The formats, the read rules and the `credentials`
+The `credentials` launch mode is built too ("The `credentials` launch
+mode", #236 item 5). **Not implemented:** `atem cred add` (build step 8).
+The formats, the read rules and the `credentials`
 launch mode below were updated for Atem #236 (2026-12-13), and again after
 an independent review of that draft (the "review" findings cited below),
 and are agreed with Astation (#236 7671136081); the owner decided questions 2
@@ -4436,14 +4438,16 @@ until then an agent told to run it would only get exit 3).
 ### The `credentials` launch mode
 
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081);
-not implemented, except `resolve_anthropic` and its manifest-only preview
-(`src/creds/read.rs`, `creds::cmd::resolve_anthropic`, run against the
-vectors' 39 cases) for the mode to call.** agent-auth.md (Astation's sign-in PR, not on Atem's main
-yet) defines the sign-in modes a profile allows (`none`, `env`, `oauth`,
-`credentials`), the ops that carry them and how a launch reports a refusal.
-This section is the `credentials` mode's contract; agent-auth.md references
-it once it lands. It needs the read path above and no Station change beyond
-it.
+built (#236 item 5):** `resolve_anthropic` and its manifest-only preview
+(`src/creds/read.rs`, run against the vectors' 39 cases), the launch's
+resolve and its refusals (`runtime/agent_auth.rs`,
+`runtime/agent_auth_bridge.rs`), the refreshes (`creds::read::KeptRows`,
+`runtime/cred_launch.rs`), and the worker's key proxy
+(`runtime/worker_creds.rs` over `runtime/key_proxy.rs`); "As built" below.
+agent-auth.md defines the sign-in modes a profile allows (`none`, `env`,
+`oauth`, `credentials`), the ops that carry them and how a launch reports a
+refusal; this section is the `credentials` mode's contract. It needs the
+read path above and no Station change beyond it.
 
 In this mode a Claude Code agent gets its Anthropic credential from the
 account's Credentials, through a per-session proxy on 127.0.0.1 held by the
@@ -4583,6 +4587,61 @@ constant time.
 - `atem cred lock` tells a running runtime (never starting one), which tells
   every worker holding a credential to drop it at once; without a runtime,
   or if that message is lost, the next refresh drops it.
+
+**As built** (Atem's readings where the text above leaves a case open,
+for Astation's confirmation):
+- **The project.** The workspace's project as the launch read it (its
+  record's, `SpawnWorkspace::project`); one the launch couldn't read is
+  `cred_unavailable` ("the workspace's project couldn't be read"), never
+  global alone in its place. An adopted session's refreshes use the project
+  its worker's record names.
+- **Which launches.** Every launch of a profile listing `credentials`:
+  `host_launch` (naming it or defaulting to it), a local route's or a host
+  sender's launch on message, a delegated sender's launch. A Codex profile
+  listing it doesn't load; a profile whose `args` pass `--settings` takes
+  no `credentials` launch (`forbidden`, "auth mode `credentials` is not
+  available: the profile's args pass `--settings`"), as `oauth`. The
+  settings check also refuses a settings file setting `ANTHROPIC_BASE_URL`
+  (it is one of the provider key names): it would take the agent past its
+  proxy.
+- **A refusal.** The report says `check: "refused"` with the code; the
+  launch is `failed` with the detail `the account's credential wasn't
+  resolved (<code>): <words>` (the read's detail word, then its words
+  naming the scope and name; never a value; at most 1,000 bytes, plain);
+  `runtime.log` names the code.
+- **The hand-off.** The credential goes to the worker in its `start` (the
+  line built in a buffer sized up front and wiped once written), and later
+  in `credential` answers, on the worker's same-user socket. The proxy's
+  address and token are the worker's: the runtime never learns the token,
+  and neither goes into `spec.json`, the worker record or argv. The worker
+  sets `PR_SET_DUMPABLE=0` (Linux) as soon as it reads a `credentials`
+  spec; the agent, a fresh `exec`, is dumpable as usual.
+- **Refreshes.** The worker asks (`credential_refresh`, one at a time,
+  answered by its `seq`) every 60 s, at once after an upstream 401 (the
+  proxy invalidates at most once in 10 s), and every 10 s while it holds no
+  credential and requests come (so an unlock serves again within about 10
+  s). An ask the runtime doesn't answer in 30 s counts as
+  `cred_unavailable`. The runtime resolves each off its async threads with
+  the rows kept since the session's launch (`KeptRows`: the signed rows and
+  their `c1.` texts, never a value); a row whose manifest entry (version,
+  `ct_hash`) is unchanged is checked again by the core's `check_row` and
+  opened again by the cred agent, not fetched. A new runtime keeps no rows:
+  its first refresh of an adopted session reads them again (one fetch-log
+  entry per row).
+- **`atem cred lock`** locks the keys, then sends a running runtime
+  `cred_lock` (never starting one; it waits up to 5 s for `Credentials
+  dropped`), which sends every `credentials` session's worker an unasked
+  `credential_refused` `cred_locked`: the credential goes at once, and an
+  answer to a refresh asked before it is ignored, so a resolve that finished
+  just after the lock never brings the key back.
+- **Debug builds only:** `ATEM_TEST_CRED_UPSTREAM=http://127.0.0.1:<port>`,
+  read once by the runtime, points a resolved credential at a loopback fake
+  (the worker's proxy then allows `http` to it), for the binary tests.
+- **Not done:** Claude Code's background sessions (a process the worker
+  doesn't own) that outlive the worker find no proxy at their
+  `ANTHROPIC_BASE_URL`; a 0600 Unix socket (`ANTHROPIC_UNIX_SOCKET`) in
+  place of the loopback port; the launch sheet's preview has no op on the
+  wire yet (`preview_anthropic` is there for one).
 
 **What it doesn't change.** The agent still runs with the user's
 permissions. It can run `atem cred get ANTHROPIC_API_KEY`, or speak to the
@@ -5950,9 +6009,9 @@ Suggested build order:
    WASM exports; the host's read path (`src/creds/`: the cred agent's ops,
    the floor, `atem cred get/list` with their exit codes,
    `resolve_anthropic`), run against the vectors' reads, `cred_get` and
-   `resolve_anthropic` cases. **Not implemented:** the read path's Station
-   calls (the API's wire isn't agreed), relay tables, and, after Astation's
-   sign-in PR, the `credentials` launch mode.
+   `resolve_anthropic` cases; its Station calls over HTTP; the
+   `credentials` launch mode (#236 item 5). **Not implemented:** relay
+   tables (Astation's).
 6. Astation Credentials and Devices tabs (Astation's; its Credentials editor
    today is a local Keychain store, see `docs/credentials.md`).
 7. **Not implemented:** Auto-unlock, its checks and ticket rolling.

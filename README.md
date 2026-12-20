@@ -280,6 +280,18 @@ service installation and boot startup. See
 [agent hosting](designs/agent-hosting.md) for the design and the
 [host-work contract](designs/protocol/atem-host-work-v1.md) for the wire.
 
+A profile lists how its agent signs in (`auth`, see
+[runtime.example.toml](configs/runtime.example.toml) and
+[agent sign-in modes](designs/agent-auth.md)): `none` (the CLI as this host
+set it up), `env` (a key from the profile's environment), `oauth` (the CLI's
+own sign-in, which Astation can complete) or, for Claude Code, `credentials`:
+the account's Anthropic key from Atem Credentials (`atem cred`, the
+workspace's project scope, then global), given to the agent only through a
+per-session proxy on 127.0.0.1, so the key never enters the agent's
+environment. A `credentials` launch needs this device's keys unlocked (`atem
+cred unlock`; a locked one refuses it `cred_locked`), and `atem cred lock`
+stops every such proxy from serving until an unlock.
+
 A remote launch can also create its workspace: an empty directory, or a
 fresh worktree of a repo you list under `[[repos]]` (its `repo` key, the
 `url` to clone with your own Git credentials, and the `refs` patterns it may
