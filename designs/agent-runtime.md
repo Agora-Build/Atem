@@ -104,9 +104,10 @@ differ:
   are removed with no compatibility. A host without a pinned device list
   serves no remote client until `atem pair verify` pins one; `atem status` and
   runtime.log say why (since v0.9.0, #128: no r8 admission).
-- **Operations.** `atem pair`, `atem pair verify`, `atem cred unlock|projects`
-  and the paired-token refresh run in the broker on its link, as described
-  below; `atem unpair` and `atem logout` tell a running runtime, which drops the link of a changed pairing.
+- **Operations.** `atem pair`, `atem pair verify` and `atem cred
+  unlock|projects` run in the broker on its link, as described below (the
+  paired-token refresh went with `credentialSync`: owner decision
+  2026-12-12, #234 item 3); `atem unpair` and `atem logout` tell a running runtime, which drops the link of a changed pairing.
 - **Session logs** are written by the worker when an agent that printed
   something ends (`<config>/logs/<session_id>/session.ansi`, `summary.md`).
 
@@ -187,12 +188,10 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
   with live sessions it refuses with "stop your sessions (`atem agent list`)
   or use the atem that started them".
 - The runtime owns what `App` owns today for Astation and agents: the Astation
-  connection (local or relay, re-authentication, credential sync, encryption
-  messages), the session registry (session-v1), every session's PTY (in its worker), canonical
+  connection (local or relay, re-authentication, encryption messages), the session registry (session-v1), every session's PTY (in its worker), canonical
   screen and terminal-v1 sharing, the chat-v1 adapters and sessions, mark
   tasks, voice requests and `AgentInput`/`AgentPrompt` routing (removed in atem-session r6; see designs/protocol/atem-session-v1.md: voice requests, `AgentInput`/`AgentPrompt`). It uses the key
-  agent for keys exactly as `App` does now. Its own paired-token refresh uses
-  the current in-process path (no IPC to itself).
+  agent for keys exactly as `App` does now.
 - Without a pairing the runtime runs local-only (sessions and frontends, no
   Astation), as `atem agent launch` works without Astation today.
 - Each session's tasks and each client's handler run isolated: a panic ends
@@ -313,9 +312,8 @@ it drains (input is never dropped silently).
 
 ### Astation operations through the runtime
 
-Only the runtime opens Astation WebSockets. `atem pair`, `atem cred
-unlock|projects` and paired-token refresh become runtime clients (starting it
-if needed). If the runtime can't be started or reached, or speaks another
+Only the runtime opens Astation WebSockets. `atem pair` and `atem cred
+unlock|projects` become runtime clients (starting it if needed). If the runtime can't be started or reached, or speaks another
 protocol version with live sessions, these commands fail with a clear message;
 they never fall back to their own socket.
 
@@ -357,7 +355,7 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
      device verification on its current authenticated connection; sessions,
      terminal viewers and chats stay connected.
   2. First pairing, or pairing with a different Astation: the runtime pairs
-     (pairing code, credential sync, relay identity) and then replaces its own
+     (pairing code, relay identity) and then replaces its own
      connection with the new one. Terminal viewers and chats on the old
      connection close (they would anyway: it's another Astation); sessions
      keep running and appear in the new Astation's list.
