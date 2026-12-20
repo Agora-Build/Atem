@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -81,46 +81,56 @@ pub fn check_parent_dir(dir: &Path, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// The socket's own directory: created if missing, never a symlink, owned by
-/// `uid`; then tightened to 0700.
+/// The socket's own directory: created if missing (0700 from the start),
+/// never a symlink, owned by `uid`; then tightened to 0700. Daemons starting
+/// together on a fresh runtime dir (the runtime and a cred agent) can both
+/// find it missing: the one whose create comes second checks the directory
+/// the other made, as one that was there, instead of failing on it.
 pub fn prepare_socket_dir(dir: &Path, uid: u32) -> io::Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(refuse(format!(
-                    "{} is a symlink; refusing to put the socket there",
-                    dir.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(refuse(format!("{} is not a directory", dir.display())));
-            }
-            if meta.uid() != uid {
-                return Err(refuse(format!(
-                    "{} is owned by another user",
-                    dir.display()
-                )));
-            }
-            if meta.mode() & 0o022 != 0 {
-                // Others could already have planted entries in it.
-                return Err(refuse(format!(
-                    "{} can be written by other users; refusing to use it (make it private with `chmod 700` after checking its contents)",
-                    dir.display()
-                )));
-            }
-        }
+    let existing = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => Some(meta),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = dir.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::create_dir(dir).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("could not create {}: {error}", dir.display()),
-                )
-            })?;
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => None,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Some(std::fs::symlink_metadata(dir)?)
+                }
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("could not create {}: {error}", dir.display()),
+                    ));
+                }
+            }
         }
         Err(error) => return Err(error),
+    };
+    if let Some(meta) = existing {
+        if meta.file_type().is_symlink() {
+            return Err(refuse(format!(
+                "{} is a symlink; refusing to put the socket there",
+                dir.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(refuse(format!("{} is not a directory", dir.display())));
+        }
+        if meta.uid() != uid {
+            return Err(refuse(format!(
+                "{} is owned by another user",
+                dir.display()
+            )));
+        }
+        if meta.mode() & 0o022 != 0 {
+            // Others could already have planted entries in it.
+            return Err(refuse(format!(
+                "{} can be written by other users; refusing to use it (make it private with `chmod 700` after checking its contents)",
+                dir.display()
+            )));
+        }
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
@@ -574,6 +584,36 @@ mod tests {
         let fresh = dir.path().join("fresh");
         prepare_socket_dir(&fresh, uid).unwrap();
         assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+    }
+
+    /// Two daemons starting together on a fresh runtime dir (the runtime and
+    /// the cred agent it starts, or one a test starts beside it) both find
+    /// the socket directory missing: whichever creates it second takes the
+    /// other's directory, never fails on it (seen as a cred agent that never
+    /// listened on a loaded CI runner).
+    #[test]
+    fn daemons_starting_together_share_a_new_socket_directory() {
+        let uid = own_uid();
+        for round in 0..100 {
+            let dir = short_dir();
+            let fresh = dir.path().join(format!("fresh-{round}"));
+            let start = std::sync::Barrier::new(8);
+            let results: Vec<io::Result<()>> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            prepare_socket_dir(&fresh, uid)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for result in results {
+                assert!(result.is_ok(), "round {round}: {result:?}");
+            }
+            assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        }
     }
 
     #[test]
