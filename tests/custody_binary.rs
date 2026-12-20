@@ -3,8 +3,9 @@
 //! cred agent (row 8) unlocked on a verified host with a pinned device
 //! list, against the fake Station's custody slots (the shared core's
 //! reference store):
-//! the first rotation through Astation's local link with the proxied
-//! route proof required, and on a routed relay link; a lost answer, then
+//! the first rotation through the relay link with Astation in the room
+//! and the route proof required (a paired host's only link since the
+//! owner's decision of 2026-12-20), and on a routed relay link; a lost answer, then
 //! `unchanged`; the 24-hour keep-alive on `D`; a Station restored from a
 //! backup; a restored `cred/state.json` (`custody_superseded`, then the
 //! next epoch); a forged copy (the alarm, and no copies after it); a
@@ -38,9 +39,9 @@ fn first_rotation(rig: &Rig) {
     rig.until_complete(1);
 }
 
-/// The custody plan's row 9 on Astation's local link, the proxied route
-/// proof required (ruling O7: the first rotation waits for the link's
-/// proof and the Station's `heads`): custody pending in `atem status`
+/// The custody plan's row 9 on the paired host's relay link (Astation in
+/// the room), the route proof required (ruling O7: the first rotation
+/// waits for the link's proof and the Station's `heads`): custody pending in `atem status`
 /// until then (Astation's item 7); then the first rotation (`pairing`),
 /// its `created_at` a reading of `D`, the Mac's copy taken from the
 /// agent's `custody_seal_for`, signed with `host_channel_key`, put and
@@ -53,7 +54,7 @@ fn first_rotation(rig: &Rig) {
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_first_rotation_waits_for_the_proof_and_completes() {
-    let rig = Rig::start(Setup::custody(Via::Local));
+    let rig = Rig::start(Setup::custody(Via::Astation));
     rig.serve_until("custody pending in atem status", |rig| {
         rig.status_custody()
             .is_some_and(|line| line.starts_with("pending: no custodian holds"))
@@ -61,7 +62,7 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
     rig.custody_line("waiting for the Station link", |l| {
         l.contains("waits for the Station link")
     });
-    rig.prove_local(&[]);
+    rig.prove(&[]);
     assert_eq!(rig.puts(), 0, "nothing before the Station's heads");
     let before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -729,8 +730,10 @@ fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
 /// pairing-code link Astation grants, the ceremony on it (the account's
 /// list grown with this host's `add_host` and `host_enc_key`), the codes
 /// confirmed, the certificate sent; then the Station serves the account's
-/// list and requires the proxied proof, and the runtime's next link (the
-/// operation's proves no route, ruling O7) becomes the rig's. The CLI, the
+/// list and requires the relay proof, and the runtime's next link becomes
+/// the rig's: the operation's local link is dropped once it ended (a
+/// paired host connects only through the relay: the owner's decision of
+/// 2026-12-20), and the relay link proves its route at connect. The CLI, the
 /// reveal, and the types of what the runtime sent Astation meanwhile.
 fn pair(
     rig: &mut Rig,
@@ -751,7 +754,7 @@ fn pair(
     rig.astation.send(link, certificate.to_string());
     std::mem::swap(&mut rig.log, &mut ceremony.log);
     rig.station().set_log(&rig.log);
-    rig.station().require_proof(ASTATION, HOST);
+    rig.station().require_relay_proof(ASTATION, HOST);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     rig.link = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -981,10 +984,10 @@ fn a_host_paired_before_custody_is_told_to_pair_again() {
     const TEXT: &str = "custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
     let rig = Rig::start(Setup {
         before_custody: true,
-        ..Setup::custody(Via::Local)
+        ..Setup::custody(Via::Astation)
     });
     rig.serve_until("the start line", |rig| rig.runtime_log().contains(TEXT));
-    rig.prove_local(&[]);
+    rig.prove(&[]);
     rig.heads();
     rig.serve_for(3_000);
     assert_eq!(

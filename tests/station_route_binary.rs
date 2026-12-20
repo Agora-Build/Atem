@@ -49,6 +49,29 @@ fn start(sandbox: &Sandbox, source: &FakeAstation, fallback: &FakeAstation) -> R
     Runtime(child)
 }
 
+/// [`start`] for a paired host: `direct` its local Astation (never tried:
+/// a paired host connects only through the relay, the owner's decision of
+/// 2026-12-20), `relay` its configured relay.
+fn start_relay(sandbox: &Sandbox, direct: &FakeAstation, relay: &FakeAstation) -> Runtime {
+    let log = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_atem"))
+        .arg("runtime")
+        .env_clear()
+        .envs(sandbox.env())
+        .env("ASTATION_WS", &direct.url)
+        .env("ASTATION_RELAY_URL", origin(relay))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    within("runtime socket", || {
+        sandbox.config().join("runtime.socket").exists()
+    });
+    sandbox.track();
+    Runtime(child)
+}
+
 fn origin(peer: &FakeAstation) -> String {
     peer.url
         .replace("ws://", "http://")
@@ -143,12 +166,15 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     let mut log = TestLog::genesis(ACCOUNT, &secret("selected relay native"));
     log.add_host(HOST, 1, &seed);
     write_pin(&sandbox.config(), &log, HOST, 1, &seed);
-    let (source, selected, fallback) = (
+    // A paired host connects only through the relay (the owner's decision
+    // of 2026-12-20): its link is the configured relay's (`source`, the
+    // fake Astation as the relay), never the local Astation (`direct`).
+    let (direct, source, selected) = (
         FakeAstation::start(),
         FakeAstation::start(),
         FakeAstation::start(),
     );
-    let mut runtime = start(&sandbox, &source, &fallback);
+    let mut runtime = start_relay(&sandbox, &direct, &source);
     let runtime_pid = runtime.0.id();
     let mut router = Router::new(&source);
     let route_request = request(&mut router);
@@ -222,7 +248,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     let input_before = std::fs::read(fake.join("input")).unwrap();
     assert!(String::from_utf8_lossy(&input_before).contains("one prompt across a Station switch"));
 
-    let forged = Offer::sign(route_request.clone(), &origin(&fallback), true, b"forged").unwrap();
+    let forged = Offer::sign(route_request.clone(), &origin(&direct), true, b"forged").unwrap();
     router.send_raw(
         Message::Offer {
             v: 1,
@@ -232,8 +258,8 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     );
     std::thread::sleep(Duration::from_millis(100));
     assert!(!sandbox.config().join("pairing/station_route.json").exists());
-    // Stage the selected endpoint before R9 relay-only closes the direct
-    // socket. Native can commit policy only after verifying the durable ACK.
+    // The selected endpoint: the relay link switches to it once the
+    // acceptance was written.
     let offer = Offer::sign(route_request, &origin(&selected), false, b"token-1").unwrap();
     let stale_offer = Message::Offer {
         v: 1,
@@ -242,24 +268,6 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     .to_json();
     router.send_raw(stale_offer.clone());
     accepted(&mut router, &offer, false);
-    assert!(
-        selected.events.try_recv().is_err(),
-        "staging keeps the direct socket"
-    );
-    let (_, frame) = attached
-        .host_policy_set(true, &uuid::Uuid::new_v4().to_string(), client_ms())
-        .unwrap();
-    router.frame("before", &frame);
-    let deadline = Instant::now() + WAIT;
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "relay-only policy result was not delivered"
-        );
-        if router.events("before", &mut attached).unwrap().iter().any(|e|
-            matches!(e, ClientEvent::HostPolicy { result, .. } if result.policy.relay_only && result.outcome.confirms()))
-        { break; }
-    }
 
     let mut migrated = Router::new(&selected);
     let next_request = request(&mut migrated);
@@ -299,15 +307,15 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
         Some("session-1")
     );
     assert!(
-        fallback.events.try_recv().is_err(),
-        "configured default never contacted"
+        direct.events.try_recv().is_err(),
+        "the local Astation never contacted"
     );
     assert!(
         source
             .events
             .try_iter()
             .all(|e| !matches!(e, Event::Authenticated(_))),
-        "blocked direct link never reconnected"
+        "the configured relay never reconnected"
     );
 
     // A second selection replaces the first relay while the agent runs.
@@ -336,20 +344,8 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert_eq!(receipts["receipts"][0]["state"], "completed");
     assert_eq!(std::fs::read(fake.join("input")).unwrap(), input_before);
 
-    // Only a durable R9 manager decision can reopen the direct route.
-    // An unchanged true keeps the policy aligned before a newer false.
-    let (_, frame) = attached.host_policy_get(false, client_ms()).unwrap();
-    migrated.frame("custom", &frame);
-    let deadline = Instant::now() + WAIT;
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "current policy was not delivered"
-        );
-        if migrated.events("custom", &mut attached).unwrap().iter().any(|e|
-            matches!(e, ClientEvent::HostPolicy { result, .. } if result.policy.revision == 1 && result.policy.relay_only))
-        { break; }
-    }
+    // A manager's relay only on and off again never reopens the direct
+    // route for a paired host: its link stays the selected relay's.
     for relay_only in [true, false] {
         let (_, frame) = attached
             .host_policy_set(relay_only, &uuid::Uuid::new_v4().to_string(), client_ms())
@@ -363,8 +359,15 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
             { break; }
         }
     }
-    let mut direct = Router::new(&source);
-    assert_eq!(request(&mut direct).route_revision, 2);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        direct.events.try_recv().is_err(),
+        "the local Astation never contacted"
+    );
+    assert_eq!(
+        migrated.list("custom", &mut attached),
+        std::slice::from_ref(&sid)
+    );
     assert_eq!(workers(&sandbox), before);
 }
 

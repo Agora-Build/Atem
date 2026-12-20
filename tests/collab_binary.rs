@@ -122,7 +122,7 @@ paths = ["{route}"]
                 .arg("runtime")
                 .envs(self.sandbox.env())
                 .env("ASTATION_WS", &self.astation.url)
-                .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+                .env("ASTATION_RELAY_URL", self.astation.relay_base())
                 .env("ATEM_TEST_NO_INIT_LIMIT", "1")
                 .stdin(Stdio::null())
                 .stdout(output.try_clone().unwrap())

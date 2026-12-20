@@ -201,7 +201,8 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     // list as it opened (`HostBridge::custody_list`): only this first
     // connect reads the pin file alone, and a list that then doesn't open
     // (or an unpairing's leftover) answers no proof anyway (its route
-    // state is off).
+    // state is off). Set, the host is paired and connects only through the
+    // relay (the owner's decision of 2026-12-20), this first connect too.
     let pinned = profile
         .as_ref()
         .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());

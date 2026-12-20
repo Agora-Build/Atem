@@ -109,8 +109,14 @@ const IDS: HostIds = HostIds {
 /// How the host reaches its Station.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Via {
-    /// Astation's local link (`ASTATION_WS`).
+    /// Astation's local link (`ASTATION_WS`): a paired host has none since
+    /// the owner's decision of 2026-12-20 (relay only), so only the local
+    /// route proof's tests use it, ignored until its follow-up.
     Local,
+    /// Astation as a paired host meets it (`FakeAstation::start_with_relay`):
+    /// the relay identity room with Astation in it, the Station's challenge
+    /// at connect, its proof the fake Station's to judge.
+    Astation,
     /// The relay, Astation authenticating the link in the room.
     Relay,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
@@ -121,7 +127,7 @@ impl Via {
     fn kind(self) -> &'static str {
         match self {
             Via::Local => "local",
-            Via::Relay => "relay",
+            Via::Astation | Via::Relay => "relay",
             Via::Routed => "routed",
         }
     }
@@ -129,7 +135,7 @@ impl Via {
 
 struct Rig {
     sandbox: Sandbox,
-    /// The fake Astation (`Local`) or relay (`Relay`, `Routed`).
+    /// The fake Astation (`Local`, `Astation`) or relay (`Relay`, `Routed`).
     astation: FakeAstation,
     relay_events: Option<mpsc::Receiver<RelayEvent>>,
     /// The account's device list: pinned at the start, then grown where the
@@ -210,6 +216,7 @@ impl Rig {
         let head = json!({"seq": head.seq, "hash": head.hash.to_hex()});
         let (astation, relay_events) = match via {
             Via::Local => (FakeAstation::start(), None),
+            Via::Astation => (FakeAstation::start_with_relay(), None),
             Via::Relay => {
                 let (relay, events) = FakeAstation::start_relay(|_| Reply::AstationFirst {
                     ok: None,
@@ -227,6 +234,7 @@ impl Rig {
         };
         let relay_url = match via {
             Via::Local => NO_RELAY.to_owned(),
+            Via::Astation => astation.relay_base(),
             Via::Relay | Via::Routed => astation.url.clone(),
         };
         // Made before the runtime: it takes the host's calls from the start.
@@ -269,7 +277,7 @@ impl Rig {
             command.env("ATEM_TEST_HOST_FEATURES", "host.delegated");
         }
         let local = match self.via {
-            Via::Local => self.astation.url.clone(),
+            Via::Local | Via::Astation => self.astation.url.clone(),
             Via::Relay | Via::Routed => "ws://127.0.0.1:1/ws".into(),
         };
         // A killed runtime's socket file and state dump aren't the new one's.
@@ -303,7 +311,7 @@ impl Rig {
         let deadline = Instant::now() + WAIT;
         let left = || deadline.saturating_duration_since(Instant::now());
         match self.via {
-            Via::Local | Via::Relay => loop {
+            Via::Local | Via::Astation | Via::Relay => loop {
                 match self.astation.events.recv_timeout(left()) {
                     Ok(Event::Authenticated(link)) if link > after => break link,
                     Ok(_) if !left().is_zero() => {}
@@ -447,43 +455,6 @@ impl Rig {
         station["feed"]["open"] == true && station["list_part"] == true
     }
 
-    /// A round trip on the host's link that a release build observes too
-    /// (no state dump): a session `hello` the host must answer (an r9 host
-    /// with a pinned list refuses it, `unsupported_version`), sent again
-    /// each second until its answer comes back. The link is one ordered
-    /// socket: whatever the host sent for an earlier message on it (a
-    /// `host_route` for a challenge) came before that answer, so once the
-    /// answer is here the fake Station's tap holds it too.
-    #[track_caller]
-    fn round_trip(&self) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let id = uuid();
-            let hello = json!({"type": "session",
-                "data": {"v": 1, "op": "hello", "id": id, "revision": 8}});
-            self.astation.send(self.link(), hello.to_string());
-            let answered = Instant::now() + Duration::from_secs(1);
-            while let Ok(event) = self
-                .astation
-                .events
-                .recv_timeout(answered.saturating_duration_since(Instant::now()))
-            {
-                if let Event::Message(link, reply) = event
-                    && link == self.link()
-                    && reply["type"] == "session"
-                    && reply["data"]["re"] == id.as_str()
-                {
-                    return;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the host never answered a hello\n{}",
-                self.runtime_log()
-            );
-        }
-    }
-
     /// Waits for two passes of the broker begun after now.
     fn two_passes(&self) {
         let pass = |rig: &Rig| rig.dump()["pass"].as_u64().unwrap_or(0);
@@ -495,17 +466,17 @@ impl Rig {
         self.station.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// As a real Station does, the Station serves the host's local link
-    /// once the host proved on it which host it is, through Astation's
-    /// proxy, and announced what it runs: its `heads` then carry the host's
-    /// native mailbox, which natives' gate reads (designs/offline-tasks.md
-    /// §3.7: a native's task never starts while the host can't tell whether
-    /// one is announced). For the tests whose native member's tasks start
-    /// at the Station's gate.
-    fn prove_local(&self) {
+    /// As a real Station does, the Station serves the host's relay link
+    /// (Astation in the room) once the host proved on it which host it is,
+    /// at connect, and announced what it runs: its `heads` then carry the
+    /// host's native mailbox, which natives' gate reads
+    /// (designs/offline-tasks.md §3.7: a native's task never starts while
+    /// the host can't tell whether one is announced). For the tests whose
+    /// native member's tasks start at the Station's gate.
+    fn prove(&self) {
         let atem_id = support::station::atem_id(&self.sandbox.config());
         self.station()
-            .require_proof(support::astation::ASTATION, &atem_id);
+            .require_relay_proof(support::astation::ASTATION, &atem_id);
         support::station::serve_until_verified(
             &self.station,
             self.link(),
@@ -943,7 +914,7 @@ fn reauthenticate(rig: &Rig, n: u8) {
 fn auth_required_again(rig: &Rig, n: u8) {
     let transport = match rig.via {
         Via::Local => "lan",
-        Via::Relay | Via::Routed => "relay",
+        Via::Astation | Via::Relay | Via::Routed => "relay",
     };
     let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
         "data": {"astation_id": ASTATION, "challenge": format!("{n:x}").repeat(64),
@@ -971,7 +942,7 @@ fn admission(rig: &Rig, tid: &Value) -> Value {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn fetch_applies_entries_as_a_carriage() {
-    let mut rig = Rig::start(Via::Local, true, true);
+    let mut rig = Rig::start(Via::Astation, true, true);
     let mut router = Router::on(&rig.astation, rig.link());
     let mut phone = router
         .connect("ph", &rig.log, HOST, &Identity::native(PHONE, auth(PHONE)))
@@ -1015,7 +986,7 @@ fn fetch_applies_entries_as_a_carriage() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn fetch_again_while_behind_the_announced_head() {
-    let mut rig = Rig::start(Via::Local, true, true);
+    let mut rig = Rig::start(Via::Astation, true, true);
     let mut n = 0;
     rig.log.grow(|log, head| {
         n += 1;
@@ -1043,7 +1014,7 @@ fn fetch_again_while_behind_the_announced_head() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_STATE_DUMP and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn fetch_refused_advances_nothing_and_retries() {
-    let mut rig = Rig::start(Via::Local, true, true);
+    let mut rig = Rig::start(Via::Astation, true, true);
     rig.log.add_native("dev-tablet", &["view"]);
     rig.station().set_log(&rig.log);
     rig.station().refuse(RefusedCall::MembershipFetch, true);
@@ -1112,7 +1083,7 @@ fn fetch_refused_advances_nothing_and_retries() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn fetch_runs_on_relay_local_and_routed_links() {
-    for via in [Via::Local, Via::Relay, Via::Routed] {
+    for via in [Via::Astation, Via::Relay, Via::Routed] {
         let mut rig = Rig::start(via, true, true);
         rig.log.add_native("dev-tablet", &["view"]);
         rig.station().set_log(&rig.log);
@@ -1134,7 +1105,7 @@ fn fetch_runs_on_relay_local_and_routed_links() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_fetch_result_over_256_kib_is_dropped_unread() {
-    let mut rig = Rig::start(Via::Local, true, true);
+    let mut rig = Rig::start(Via::Astation, true, true);
     let mut big = 0;
     rig.log.grow(|log, head| {
         big += 1;
@@ -1193,7 +1164,7 @@ fn a_fetch_result_over_256_kib_is_dropped_unread() {
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn no_control_feed_call_without_host_delegated() {
-    for via in [Via::Local, Via::Routed] {
+    for via in [Via::Astation, Via::Routed] {
         let mut rig = Rig::start(via, false, true);
         let link = rig.link();
         let mut router = Router::on(&rig.astation, link);
@@ -1305,6 +1276,8 @@ fn the_hosts_station_calls_match_the_goldens() {
     }
     let golden_feed = after_2["fields"]["feed_id"].as_str().unwrap().to_string();
     let golden_origin = after_2["fields"]["origin"].as_str().unwrap().to_string();
+    let mut rig = Rig::start(Via::Astation, true, false);
+    let host_origin = rig.origin();
     // A case's wire with the host's origin and `request_id` (its own,
     // fresh for every call: wire rule 11).
     let sync_wire = |case: &Value, request_id: &str| {
@@ -1314,11 +1287,10 @@ fn the_hosts_station_calls_match_the_goldens() {
         let id_field = format!("\"request_id\":\"{golden_id}\"");
         assert_eq!(wire.matches(&origin_field).count(), 1, "{wire}");
         assert_eq!(wire.matches(&id_field).count(), 1, "{wire}");
-        wire.replace(&origin_field, &format!("\"origin\":\"{NO_RELAY}\""))
+        wire.replace(&origin_field, &format!("\"origin\":\"{host_origin}\""))
             .replace(&id_field, &format!("\"request_id\":\"{request_id}\""))
     };
 
-    let mut rig = Rig::start(Via::Local, true, false);
     assert_eq!(rig.head(), 2);
     {
         let mut station = rig.station();
@@ -1414,8 +1386,8 @@ fn the_hosts_station_calls_match_the_goldens() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
-    let rig = Rig::full(Via::Local);
-    rig.prove_local();
+    let rig = Rig::full(Via::Astation);
+    rig.prove();
     // Proved, no `heads` yet: the feed part and the native mailbox's part
     // (designs/offline-tasks.md §3.7) wait for them, as `atem status` says.
     let line = rig.status_feeds(&format!("{GATE_CLOSED} (waiting for the Station's heads)"));
@@ -1476,7 +1448,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     rig.station().answer_held(held).unwrap();
     in_turn(&rig, &native["task_id"], "GATE_NATIVE");
     complete_turn(&rig, &native["task_id"]);
-    rig.status_feeds(&format!("revocations checked ({NO_RELAY})"));
+    rig.status_feeds(&format!("revocations checked ({})", rig.origin()));
 
     // A feed covering the service from now on: its tasks are delegated,
     // waiting for its coverage's origin's gate.
@@ -1493,7 +1465,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
         format!("service:{SVC}"),
         "{admitted}"
     );
-    assert_eq!(admitted["feed"]["origin"], NO_RELAY, "{admitted}");
+    assert_eq!(admitted["feed"]["origin"], rig.origin(), "{admitted}");
     wait_stored(&rig, &covered["task_id"], "blocked", GATE_CLOSED);
     rig.status_feeds(&format!("{GATE_CLOSED} ({NO_HEADS_60S})"));
     rig.two_passes();
@@ -1521,7 +1493,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn another_accounts_records_apply_nothing() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let mut r = Router::on(&rig.astation, rig.link());
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
@@ -1617,7 +1589,7 @@ fn each_refusal_keeps_the_gate_closed_and_advances_nothing() {
         RefusedCall::MembershipFetch,
         RefusedCall::ControlAck,
     ] {
-        let mut rig = Rig::full(Via::Local);
+        let mut rig = Rig::full(Via::Astation);
         rig.cover_and_open();
         let link = rig.link();
         let name = match call {
@@ -1735,7 +1707,7 @@ fn each_refusal_keeps_the_gate_closed_and_advances_nothing() {
 )]
 fn a_refusal_of_another_call_leaves_the_sync_live_and_its_page_ends_nothing() {
     for call in [RefusedCall::MembershipFetch, RefusedCall::ControlAck] {
-        let rig = Rig::full(Via::Local);
+        let rig = Rig::full(Via::Astation);
         rig.cover_and_open();
         let link = rig.link();
         let name = match call {
@@ -1797,7 +1769,7 @@ fn a_refusal_of_another_call_leaves_the_sync_live_and_its_page_ends_nothing() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_reference_ledger_counts_each_effect_once() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     rig.cover_and_open();
     let link = rig.link();
     let revoke = ControlAction::Revoke {
@@ -2101,7 +2073,7 @@ fn a_later_interrupt_running_record_interrupts_a_routed_hosts_turn_after_a_takeo
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_unchecked() {
-    let mut rig = Rig::full(Via::Local);
+    let mut rig = Rig::full(Via::Astation);
     let principal = format!("service:{SVC}");
     let busy = (
         "busy".to_string(),
@@ -2180,7 +2152,7 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_host_that_keeps_no_control_state_refuses_no_service() {
-    let mut rig = Rig::full(Via::Local);
+    let mut rig = Rig::full(Via::Astation);
     rig.kill();
     std::fs::remove_file(rig.sandbox.config().join("runtime.toml")).unwrap();
     // The store, if the first run made one before the kill.
@@ -2223,7 +2195,7 @@ fn a_host_that_keeps_no_control_state_refuses_no_service() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_station_clock_a_year_ahead_closes_the_gate_alerts_once_and_expires_nothing() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let mut r = Router::on(&rig.astation, rig.link());
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
@@ -2307,7 +2279,7 @@ fn a_station_restored_from_backup_resyncs_from_its_snapshot() {
 }
 
 fn restored_from_backup(mode: StaleFeed) {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let link = rig.link();
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
@@ -2413,7 +2385,7 @@ fn restored_from_backup(mode: StaleFeed) {
 }
 
 fn rolled_back_across_a_crash() {
-    let mut rig = Rig::full(Via::Local);
+    let mut rig = Rig::full(Via::Astation);
     let feed;
     let t;
     {
@@ -2441,7 +2413,7 @@ fn rolled_back_across_a_crash() {
             station.hold_call(link)
         };
         assert_eq!(sync_of(&call), rig.sync(0));
-        assert_eq!(rig.reset_marks(), [(NO_RELAY.to_string(), String::new())]);
+        assert_eq!(rig.reset_marks(), [(rig.origin(), String::new())]);
         t = task(IDS, &launch, "AFTER_THE_ROLLBACK", HOUR);
         enqueue(&mut svc, &mut r, &t);
         wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
@@ -2449,7 +2421,7 @@ fn rolled_back_across_a_crash() {
         drop(call);
     }
     rig.kill();
-    assert_eq!(rig.reset_marks(), [(NO_RELAY.to_string(), String::new())]);
+    assert_eq!(rig.reset_marks(), [(rig.origin(), String::new())]);
     // The feed regrows past the old cursor (3), a revoke at 2.
     rig.append(
         SVC,
@@ -2502,7 +2474,7 @@ fn rolled_back_across_a_crash() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
-    let mut rig = Rig::full(Via::Local);
+    let mut rig = Rig::full(Via::Astation);
     let principal = format!("service:{SVC}");
     let launch = {
         let mut r = Router::on(&rig.astation, rig.link());
@@ -2544,7 +2516,7 @@ fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
     enqueue(&mut svc, &mut r, &t);
     let admitted = admission(&rig, &t["task_id"]);
     assert_eq!(admitted["principal"], principal, "{admitted}");
-    assert_eq!(admitted["feed"]["origin"], NO_RELAY, "{admitted}");
+    assert_eq!(admitted["feed"]["origin"], rig.origin(), "{admitted}");
     in_turn(&rig, &t["task_id"], "AFTER_THE_REPAIR");
 }
 
@@ -2561,7 +2533,7 @@ fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     rig.cover_and_open();
     rig.append("svc-other", ControlAction::Cover);
     rig.append("svc-third", ControlAction::Cover);
@@ -2635,7 +2607,7 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn same_cursor_retries_apply_only_the_live_ids_page() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let link = rig.link();
     rig.cover_and_open();
     let principal = format!("service:{SVC}");
@@ -2658,7 +2630,8 @@ fn same_cursor_retries_apply_only_the_live_ids_page() {
     rig.status_feeds(&format!("{GATE_CLOSED} ({UNANSWERED})"));
     within("the alert", || {
         rig.runtime_log().contains(&format!(
-            "a control_sync to {NO_RELAY} went unanswered for 35 s"
+            "a control_sync to {} went unanswered for 35 s",
+            rig.origin()
         ))
     });
     // B unanswered too (the Station's heads keep coming): C.
@@ -2706,7 +2679,7 @@ fn same_cursor_retries_apply_only_the_live_ids_page() {
 fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
     // F: 64-record pages, the revoke on the third.
     {
-        let rig = Rig::full(Via::Local);
+        let rig = Rig::full(Via::Astation);
         let link = rig.link();
         let mut r = Router::on(&rig.astation, link);
         rig.cover_and_open();
@@ -2765,7 +2738,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
     // G: a rollback found on the new generation; the old continuation's
     // page from the regrown feed.
     {
-        let rig = Rig::full(Via::Local);
+        let rig = Rig::full(Via::Astation);
         let link = rig.link();
         let mut r = Router::on(&rig.astation, link);
         rig.cover_and_open();
@@ -2801,7 +2774,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
             station.hold_call(link)
         };
         assert_eq!(sync_of(&new), rig.sync(0), "the read from 0");
-        assert_eq!(rig.reset_marks(), [(NO_RELAY.to_string(), String::new())]);
+        assert_eq!(rig.reset_marks(), [(rig.origin(), String::new())]);
         rig.until_feed("the reset", |f| f["closed"] == RESET);
         // Regrown with other records, a revoke at 2; then the old call's
         // page: drained.
@@ -2817,7 +2790,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
         rig.station().answer_held(old).unwrap();
         rig.until_feed("the old page drained", |f| f["drained"] == 1);
         assert_eq!(rig.cursor(), Some(3));
-        assert_eq!(rig.reset_marks(), [(NO_RELAY.to_string(), String::new())]);
+        assert_eq!(rig.reset_marks(), [(rig.origin(), String::new())]);
         // The read from 0.
         rig.station().answer_held(new).unwrap();
         rig.serve_until("read from 0", |rig| {
@@ -2893,7 +2866,7 @@ fn a_routed_upgrade_retires_the_call_and_asks_afresh() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reset_between_call_and_result_is_read_from_0() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let link = rig.link();
     rig.cover_and_open();
     rig.append("svc-other", ControlAction::Cover);
@@ -2919,7 +2892,7 @@ fn a_reset_between_call_and_result_is_read_from_0() {
         station.hold_call(link)
     };
     assert_eq!(sync_of(&from_0), rig.sync(0), "the read from 0, at once");
-    assert_eq!(rig.reset_marks(), [(NO_RELAY.to_string(), String::new())]);
+    assert_eq!(rig.reset_marks(), [(rig.origin(), String::new())]);
     assert_eq!(rig.cursor(), Some(3), "never moved on that page");
     rig.until_feed("the reset", |f| f["closed"] == RESET);
     assert!(!rig.gate_open());
@@ -2948,7 +2921,7 @@ fn a_reset_between_call_and_result_is_read_from_0() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let link = rig.link();
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
@@ -3087,7 +3060,7 @@ fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_page_that_doesnt_read_applies_nothing_and_retires_the_call() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let link = rig.link();
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
@@ -3163,7 +3136,7 @@ fn a_page_that_doesnt_read_applies_nothing_and_retires_the_call() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_late_refusal_retires_the_live_call_and_costs_liveness_only() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let link = rig.link();
     rig.cover_and_open();
     let principal = format!("service:{SVC}");
@@ -3360,8 +3333,8 @@ fn resume_host_work(rig: &Rig) {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_without_interrupt_lets_the_running_turn_finish() {
-    let rig = Rig::full(Via::Local);
-    rig.prove_local();
+    let rig = Rig::full(Via::Astation);
+    rig.prove();
     let link = rig.link();
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
@@ -3480,7 +3453,7 @@ fn revoke_without_interrupt_lets_the_running_turn_finish() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_with_interrupt_after_a_native_takeover() {
-    let mut rig = Rig::full(Via::Local);
+    let mut rig = Rig::full(Via::Astation);
     let principal = format!("service:{SVC}");
     let (first, second, revoke) = {
         let mut r = Router::on(&rig.astation, rig.link());
@@ -3584,7 +3557,7 @@ fn revoke_with_interrupt_after_a_native_takeover() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_while_offline_then_reconnect_never_starts() {
-    let rig = Rig::full(Via::Local);
+    let rig = Rig::full(Via::Astation);
     let dropped = rig.link();
     let (running, queued) = {
         let mut r = Router::on(&rig.astation, dropped);
@@ -3679,8 +3652,8 @@ fn revoke_while_offline_then_reconnect_never_starts() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn kill_during_the_sync_and_repeat() {
-    let mut rig = Rig::full(Via::Local);
-    rig.prove_local();
+    let mut rig = Rig::full(Via::Astation);
+    rig.prove();
     let principal = format!("service:{SVC}");
     let (launch, running, v1, queued, covered, at, revoke) = {
         let mut r = Router::on(&rig.astation, rig.link());
@@ -3885,7 +3858,7 @@ fn paused() -> (String, Option<String>) {
 )]
 fn a_hold_fences_the_services_session_v1_until_its_release_and_across_a_crash() {
     let mut rig = Rig::full_ops(
-        Via::Local,
+        Via::Astation,
         &["launch", "message", "notify", "prompt", "terminal", "view"],
     );
     let principal = format!("service:{SVC}");
@@ -4090,9 +4063,6 @@ fn stored_tasks_none(rig: &Rig) -> bool {
     task_ids(rig).is_empty()
 }
 
-/// Station B, the host's other Station in [`relay_switch_waits_for_the_new_feed`].
-const OTHER_STATION: &str = "http://127.0.0.1:2";
-
 /// VII.A test 10, part 2 (design I.5.2, I.5.8; §11.4 "Only the announced
 /// feed"; Task 36 review notes 7 and 8): the host's relay changes to
 /// another Station, B (the selection changed and the runtime restarted).
@@ -4112,7 +4082,7 @@ const OTHER_STATION: &str = "http://127.0.0.1:2";
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn relay_switch_waits_for_the_new_feed() {
-    let mut rig = Rig::full(Via::Local);
+    let mut rig = Rig::full(Via::Astation);
     // Station A: covers the service and holds it; covers and revokes
     // another.
     let (held, a_ids, other_revoke) = {
@@ -4149,7 +4119,11 @@ fn relay_switch_waits_for_the_new_feed() {
     );
     // The switch: Station B, its feed the account's snapshot there.
     rig.kill();
-    let mut b = FakeStation::new(&rig.astation, OTHER_STATION, &rig.log, HOST, 1);
+    // Station B: another relay (a paired host connects only through the
+    // relay since the owner's decision of 2026-12-20), Astation in its room.
+    let b_astation = FakeAstation::start_with_relay();
+    let other = b_astation.relay_base();
+    let mut b = FakeStation::new(&b_astation, &other, &rig.log, HOST, 1);
     b.silence_heads(true);
     for action in [ControlAction::Cover, ControlAction::Hold] {
         let record = b.record_for(SVC, action);
@@ -4161,9 +4135,11 @@ fn relay_switch_waits_for_the_new_feed() {
     }
     let head = 72;
     rig.station = Arc::new(Mutex::new(b));
-    rig.relay_url = OTHER_STATION.into();
+    rig.astation = b_astation;
+    rig.relay_url = other.clone();
+    rig.link.set(0);
     rig.start_again();
-    rig.until_station("the link to B", |s| s["link"]["origin"] == OTHER_STATION);
+    rig.until_station("the link to B", |s| s["link"]["origin"] == other.as_str());
     rig.two_passes();
     assert!(!rig.gate_open());
     assert_eq!(stored(&rig, &held["task_id"])["state"], "blocked");
@@ -4197,7 +4173,7 @@ fn relay_switch_waits_for_the_new_feed() {
     let b_ids: Vec<String> = (1..=head).map(|seq| record_id_at(&rig, seq)).collect();
     let check_b_acks = |rig: &Rig| {
         for ack in rig.station().acks_sent() {
-            assert_eq!(ack.origin, OTHER_STATION);
+            assert_eq!(ack.origin, other);
             for result in &ack.results {
                 let AckResult::Record { record_id, .. } = result else {
                     panic!("no entry results in step 4");
@@ -4216,7 +4192,7 @@ fn relay_switch_waits_for_the_new_feed() {
     // B's `heads` on the new link, which the acks wait for (§11.4 "Only
     // after the link's `heads`").
     rig.until_station("the link to B again", |s| {
-        s["link"]["origin"] == OTHER_STATION
+        s["link"]["origin"] == other.as_str()
     });
     rig.announce();
     rig.serve_until("B's results again", |rig| {
@@ -4647,10 +4623,7 @@ const IDENTITY_IGNORED: &str = "host_challenge ignored: this host's identity cha
 /// now), and the new identity's store reads the feed from 0 before the
 /// gate opens.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn through_astations_local_proxy_the_host_proves_itself_to_a_station_that_requires_it() {
     use atem_client::host_route::{
         HostRouteRefusal, RouteKind, verify_host_route_message, verify_host_route_message_as,
@@ -4769,10 +4742,7 @@ fn through_astations_local_proxy_the_host_proves_itself_to_a_station_that_requir
 /// refuses the link's calls as before, so the gate stays closed and `atem
 /// status` says why.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_refused_local_proof_keeps_the_link_and_its_calls_are_refused() {
     use atem_client::host_route::HostRouteRefusal;
     let rig = Rig::full(Via::Local);
@@ -4816,6 +4786,7 @@ fn a_refused_local_proof_keeps_the_link_and_its_calls_are_refused() {
 /// it used to be ignored): a proxy-kind proof the Station verifies.
 /// Release builds run it too.
 #[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn with_the_hook_off_a_local_link_answers_the_stations_challenge_for_custody() {
     let rig = Rig::start(Via::Local, false, false);
     let atem_id = rig.atem_id();
@@ -4852,10 +4823,7 @@ fn sleep_until(at: Instant) {
 /// open. On the real clock: the route's 30 s is the monotonic clock's,
 /// which the debug host clock doesn't move.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_local_proof_refused_service_suspended_recovers_on_a_fresh_challenge_30_s_later() {
     let rig = Rig::full(Via::Local);
     let link = rig.link();
@@ -4930,10 +4898,7 @@ fn a_local_proof_refused_service_suspended_recovers_on_a_fresh_challenge_30_s_la
 /// gate opens. Never two proofs outstanding, no reconnect. On the real
 /// clock.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_local_proof_whose_verdict_is_lost_counts_as_unanswered_after_35_s() {
     let rig = Rig::full(Via::Local);
     let link = rig.link();
@@ -5253,10 +5218,7 @@ fn a_trust_generation_moving_while_astation_reauthenticates_the_relay_link_recon
 /// [`an_identity_moving_in_a_reauthentication_window`] on Astation's local
 /// link.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_trust_generation_moving_while_astation_reauthenticates_the_local_link_reconnects_it() {
     an_identity_moving_in_a_reauthentication_window(Via::Local);
 }

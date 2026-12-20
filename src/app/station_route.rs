@@ -394,6 +394,7 @@ impl App {
                 self.astation_client.via(),
                 Some(crate::websocket_client::LinkVia::Relay { .. })
             )
+            && !self.local_route_proof
             && super::relay_only::local_allowed()
             && self
                 .astation_client

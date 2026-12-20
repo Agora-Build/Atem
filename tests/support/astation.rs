@@ -45,6 +45,13 @@ pub enum AuthReply {
     Withhold,
 }
 
+/// The relay base URL (`http://host:port`) of a fake Astation's local URL
+/// (`ws://host:port/ws`): the fake takes a host's relay connection too.
+pub fn relay_base(url: &str) -> String {
+    let base = url.replacen("ws://", "http://", 1);
+    base.strip_suffix("/ws").unwrap_or(&base).to_owned()
+}
+
 /// Astation's `authenticated`, as the fake answers an accepted `auth`.
 pub fn authenticated() -> Value {
     json!({"type": "statusUpdate", "data": {"status": "authenticated", "data": {}}})
@@ -156,7 +163,27 @@ impl LinkSender {
 }
 
 impl FakeAstation {
+    /// Astation's local link (`ASTATION_WS`, [`FakeAstation::url`]); also
+    /// reached as a relay with no challenge ([`FakeAstation::relay_base`]).
     pub fn start() -> Self {
+        Self::start_inner(false)
+    }
+
+    /// Astation as a paired host meets it (the owner's decision of
+    /// 2026-12-20: a paired host connects only through the relay, the
+    /// local link pairs): its local link (`ASTATION_WS`,
+    /// [`FakeAstation::url`]) for `atem pair`, and the relay identity room
+    /// (`ASTATION_RELAY_URL`, [`FakeAstation::relay_base`]) with Astation
+    /// in it: a host connection there (`/ws?role=atem&code=…`) gets the
+    /// Station's `host_challenge` for its `code` at connect, its nonce
+    /// handed to the fake Station (as [`Reply::Station`] does; the fake
+    /// Station's `require_relay_proof` checks the proof), then Astation's
+    /// `auth_required` at once.
+    pub fn start_with_relay() -> Self {
+        Self::start_inner(true)
+    }
+
+    fn start_inner(relay_rooms: bool) -> Self {
         let (url_tx, url_rx) = mpsc::channel();
         let (events_tx, events) = mpsc::channel();
         let links: Arc<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Cmd>>>> =
@@ -168,6 +195,8 @@ impl FakeAstation {
         let shared_tap = tap.clone();
         let ended: LinkSet = Arc::default();
         let shared_ended = ended.clone();
+        let relay_nonces = RelayNonces::default();
+        let rooms = relay_rooms.then(|| relay_nonces.clone());
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -193,8 +222,8 @@ impl FakeAstation {
                         stream,
                         events,
                         cmd_rx,
-                        answers.clone(),
-                        shared_tap.clone(),
+                        (answers.clone(), shared_tap.clone()),
+                        rooms.clone(),
                     );
                     let ended = shared_ended.clone();
                     tokio::spawn(async move {
@@ -212,7 +241,7 @@ impl FakeAstation {
             links,
             ended,
             tap,
-            relay_nonces: RelayNonces::default(),
+            relay_nonces,
             relay: false,
             suspension: Suspension::default(),
         }
@@ -221,6 +250,17 @@ impl FakeAstation {
     /// A relay fake ([`FakeAstation::start_relay`]).
     pub fn is_relay(&self) -> bool {
         self.relay
+    }
+
+    /// The relay base URL that reaches this fake (`ASTATION_RELAY_URL`): a
+    /// paired host connects only through the relay (the owner's decision of
+    /// 2026-12-20), so a test's paired host reaches Astation's fake there,
+    /// and the local link (`ASTATION_WS`, [`FakeAstation::url`]) only pairs.
+    pub fn relay_base(&self) -> String {
+        if self.relay {
+            return self.url.clone();
+        }
+        relay_base(&self.url)
     }
 
     /// The relay's suspension of new host connections (III.5's B-1), which
@@ -272,12 +312,49 @@ async fn link(
     stream: tokio::net::TcpStream,
     events: mpsc::Sender<Event>,
     commands: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
-    auth: Arc<Mutex<AuthReply>>,
-    tap: Tap,
+    (auth, tap): (Arc<Mutex<AuthReply>>, Tap),
+    rooms: Option<RelayNonces>,
 ) {
-    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+    let mut query = String::new();
+    // tungstenite's own callback signature (its error a whole response).
+    #[allow(clippy::result_large_err)]
+    let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                    response| {
+        query = request.uri().query().unwrap_or_default().to_owned();
+        Ok(response)
+    };
+    let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
         return;
     };
+    let query: Vec<(String, String)> = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_owned(), urlencoding::decode(v).unwrap().into_owned()))
+        .collect();
+    let room_link = query.iter().any(|(k, v)| k == "role" && v == "atem");
+    // The relay identity room ([`FakeAstation::start_with_relay`]): the
+    // Station's challenge at connect, then Astation's `auth_required`.
+    if let Some(nonces) = rooms.filter(|_| room_link) {
+        let room = query
+            .iter()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        QUERIES.lock().unwrap().push(query);
+        let challenge = atem_client::host_route::HostChallenge::new(&room);
+        nonces.lock().unwrap().insert(n, challenge.nonce);
+        for message in [challenge.to_json(), auth_required("relay")] {
+            if socket
+                .send(Message::Text(message.to_string()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        serve(n, socket, events, commands, auth, tap).await;
+        return;
+    }
     if socket
         .send(Message::Text(auth_required("lan").to_string()))
         .await

@@ -555,6 +555,10 @@ pub struct FakeStation {
     /// from then on, suspended or not; never retired, unlike `verified`
     /// below), and every proof the host sent.
     proof: Option<ProofRule>,
+    /// Proofs that came while no proof was required (a relay identity
+    /// room's at connect, `FakeAstation::start_with_relay`): unanswered,
+    /// kept for a rule set later, which judges them then.
+    unruled: Vec<(u64, String)>,
     challenges: HashMap<u64, [u8; 32]>,
     ever_verified: HashSet<u64>,
     proofs: Vec<ProofSeen>,
@@ -670,6 +674,7 @@ impl FakeStation {
             retired_below: 0,
             minted: 0,
             proof: None,
+            unruled: Vec::new(),
             challenges: HashMap::new(),
             ever_verified: HashSet::new(),
             proofs: Vec::new(),
@@ -796,6 +801,7 @@ impl FakeStation {
             atem_id: atem_id.to_owned(),
             kind: RouteKind::Proxy,
         });
+        self.judge_unruled();
     }
 
     /// On a relay fake: from now on a link's calls are served, and its
@@ -817,6 +823,18 @@ impl FakeStation {
             atem_id: atem_id.to_owned(),
             kind: RouteKind::Relay,
         });
+        self.judge_unruled();
+    }
+
+    /// The proofs kept while no proof was required, judged now under the
+    /// rule just set (a relay identity room's proof at connect, the host's
+    /// link still up).
+    fn judge_unruled(&mut self) {
+        for (link, message) in std::mem::take(&mut self.unruled) {
+            if !self.out.ended(link) {
+                self.on_proof(link, message);
+            }
+        }
     }
 
     /// A fresh `host_challenge` on `link` now, for the room
@@ -1489,6 +1507,13 @@ impl FakeStation {
     /// that verifies lets the link's calls be served, and its `heads` go
     /// at once (unless silenced). A challenge takes one proof.
     fn on_proof(&mut self, link: u64, message: String) {
+        // No proof required (yet): a relay identity room's proof at connect
+        // (`FakeAstation::start_with_relay`) is kept unanswered, as a
+        // Station that serves the link without it, for a rule set later.
+        if self.proof.is_none() && self.relay_nonces.lock().unwrap().contains_key(&link) {
+            self.unruled.push((link, message));
+            return;
+        }
         // A new proof retires the link's announcement (#120 7428460136).
         self.retire(link);
         self.reprove.remove(&link);

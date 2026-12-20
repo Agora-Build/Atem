@@ -8,10 +8,12 @@
 //! host reads, admits and runs them on the fake agent. A temp profile with
 //! a pinned device list (the Mac, this host and its `host_enc_key`, another
 //! host, the phone, a tablet and a viewer without `control`) and agent
-//! hosting on; the fake Astation's local link, the fake Station behind it
-//! requiring the host's route proof through Astation's proxy (as a Station
-//! associates a link only after it: its `heads` carry the native mailbox
-//! once the host announced `host.native_mail` there). `host.delegated` (and
+//! hosting on; the host's relay link with the fake Astation in the room (a
+//! paired host connects only through the relay since the owner's decision
+//! of 2026-12-20), the fake Station behind it requiring the host's route
+//! proof at connect (as a Station associates a link only after it: its
+//! `heads` carry the native mailbox once the host announced
+//! `host.native_mail` there). `host.delegated` (and
 //! with it `host.native_mail`) comes from the debug hook
 //! (`ATEM_TEST_HOST_FEATURES`). The host's state is read from the debug
 //! state dump, its store (`runtime/host-work.sqlite`) and the phone's own
@@ -60,9 +62,8 @@ const HOST_SEED: &str = "native mail host";
 const HOST_ENC_SEED: &str = "native mail host enc";
 const OTHER_SEED: &str = "native mail other host";
 const OTHER_ENC_SEED: &str = "native mail other host enc";
-/// The relay setting the rig gives the runtime (its link is the fake
-/// Astation's local one): the selected Station's origin, normalized, so the
-/// fake Station's: the host's own Station.
+/// A fake Station's origin where no runtime runs (the rig's is its relay
+/// setting, [`Rig::origin`]).
 const STATION: &str = "http://127.0.0.1:1";
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
@@ -135,7 +136,7 @@ impl Rig {
     /// tablet; natives' tasks name the implied route `direct`), its
     /// encryption key the one the list sets, the runtime running with the
     /// debug hook's `features`. The fake Station holds the same list and
-    /// requires the host's proof through Astation's proxy; it answers only
+    /// requires the host's relay proof at connect; it answers only
     /// once a test puts it online ([`Rig::online`]).
     fn start(features: Option<&'static str>) -> Rig {
         let rig = Rig::prepared(features);
@@ -177,9 +178,12 @@ impl Rig {
             &hosting_toml(&sandbox.home, &env_file, &principals),
         );
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
-        let astation = FakeAstation::start();
+        // A paired host connects only through the relay (the owner's
+        // decision of 2026-12-20): Astation's fake is its relay identity
+        // room too, the Station's challenge at connect.
+        let astation = FakeAstation::start_with_relay();
         // Made before the runtime: it takes the host's calls from the start.
-        let mut station = FakeStation::new(&astation, STATION, &log, HOST, 1);
+        let mut station = FakeStation::new(&astation, &astation.relay_base(), &log, HOST, 1);
         station.silence_heads(true);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
         Rig {
@@ -202,8 +206,15 @@ impl Rig {
         self.runtime = Some(self.spawn());
         self.link.set(self.next_link(0));
         let atem_id = support::station::atem_id(&self.sandbox.config());
-        self.station().require_proof(ASTATION, &atem_id);
+        self.station().require_relay_proof(ASTATION, &atem_id);
         self
+    }
+
+    /// The relay setting the rig gives the runtime (Astation's fake, its
+    /// relay identity room): the selected Station's origin, normalized, so
+    /// the fake Station's: the host's own Station.
+    fn origin(&self) -> String {
+        self.astation.relay_base()
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to
@@ -229,7 +240,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", STATION)
+            .env("ASTATION_RELAY_URL", self.origin())
             .env("ATEM_TEST_STATE_DUMP", self.dump_file())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)
             .env("ATEM_TEST_NO_INIT_LIMIT", "1")
@@ -659,7 +670,7 @@ fn reauthenticate(rig: &Rig, n: u8) {
     assert!(generation.is_some(), "a link generation to move on from");
     let challenge = json!({"type": "statusUpdate", "data": {"status": "auth_required",
         "data": {"astation_id": ASTATION, "challenge": format!("{n:x}").repeat(64),
-                 "transport": "lan", "protocol": "2"}}});
+                 "transport": "relay", "protocol": "2"}}});
     rig.astation.send(rig.link(), challenge.to_string());
     rig.within("the next link generation", || {
         rig.dump()["station"]["link"]["gen"].as_u64() > generation
@@ -1323,10 +1334,7 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
 /// kept) right before it enqueues, so only a channel round trip and a pass
 /// count against it, and ends it by moving the hook's clock 36 s.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_lan_native_runs_on_its_caught_up_channel_once_no_station_shows() {
     let rig = Rig::start(Some(DELEGATED));
     let mut r = rig.router();

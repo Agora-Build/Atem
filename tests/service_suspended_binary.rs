@@ -5,7 +5,9 @@
 //! built-in Station refuses relay service to a disabled or unowned account's
 //! hosts. A temp profile with a pinned device list and agent hosting on; the
 //! fake Astation as a relay that routes the host on its proof (or as
-//! Astation's local link); the fake Station's `suspend` and `restore`
+//! Astation's local link, which a paired host no longer uses since the
+//! owner's decision of 2026-12-20: its test waits for the local route
+//! proof's follow-up); the fake Station's `suspend` and `restore`
 //! (tests/support/station.rs), which close the host's channels (B-3), send
 //! the open link's notice (B-2) and refuse the next connections' proofs
 //! (B-1). The host reads it, shows it and retries at the normal pace;
@@ -66,7 +68,9 @@ const IDS: HostIds = HostIds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Via {
-    /// Astation's local link (`ASTATION_WS`).
+    /// Astation's local link (`ASTATION_WS`): a paired host has none since
+    /// the owner's decision of 2026-12-20 (relay only), so only the local
+    /// link's test uses it, ignored until the local route proof's follow-up.
     Local,
     /// The relay, routed on the host's route proof, no Astation (§R9.7b).
     Routed,
@@ -786,10 +790,7 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
 /// and the holds end: the held ack goes once on the same link, the dones
 /// may go.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
-)]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn on_the_local_link_a_suspension_keeps_the_link() {
     let rig = Rig::start_with(Via::Local, true, true);
     let cover = rig.append(SVC, ControlAction::Cover);

@@ -68,7 +68,10 @@ pub enum MenuAction {
 /// build since the cutover), on a host with a pinned device list
 /// (`list_pinned`), whose custody puts the proof is the credential for
 /// (e2e-encryption.md "The Station", "Build change (Atem)"). The rules of
-/// the proof are the same either way.
+/// the proof are the same either way. Since the owner's decision of
+/// 2026-12-20 such a host is paired as the link rules read it and connects
+/// only through the relay (`App::set_local_route_proof`), so the local link
+/// no longer carries the proof.
 pub fn local_route_proof_for(
     features: crate::runtime::test_hooks::HostFeatures,
     list_pinned: bool,
@@ -135,9 +138,13 @@ pub struct App {
     /// (§R9.7b; the delegated host-work design I.5.8, "Which host is
     /// calling"). Off, a local link ignores it, as before. Read when a
     /// connect starts; the broker sets it again at every pass, as a list is
-    /// pinned or unpinned (`HostBridge::tick`), and a local link that was
-    /// connected without it while custody now wants it is reconnected once
-    /// ([`App::route_reconnect_due`]).
+    /// pinned or unpinned (`HostBridge::tick`, `App::set_local_route_proof`).
+    /// On, the host is paired as the link rules read it, and connects only
+    /// through the relay (the owner's decision of 2026-12-20: Astation
+    /// dropped its local Station proxy): the connect loop skips the local
+    /// step and a local link up then is dropped as relay only drops one
+    /// (`app/relay_only.rs`), so the local route proof itself waits for its
+    /// follow-up.
     pub local_route_proof: bool,
     /// The host became able to answer the relay's challenge (a device list
     /// pinned, a held one reconciled) while its relay link may have answered
@@ -564,7 +571,13 @@ impl App {
                     return;
                 }
             };
-            let local_allowed = loaded.is_ok() && !direct_blocked && relay_only::local_allowed();
+            // A paired host connects only through the relay (the owner's
+            // decision of 2026-12-20: Astation dropped its local Station
+            // proxy): the local link is for pairing only.
+            let local_allowed = loaded.is_ok()
+                && !direct_blocked
+                && !local_route_proof
+                && relay_only::local_allowed();
             let record = match loaded {
                 Ok(record) => record,
                 Err(error) => {
@@ -1219,6 +1232,7 @@ mod tests {
     /// with a proof the shared verifier takes for them. With the hook off,
     /// as on main, the local link ignores it.
     #[test]
+    #[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
     fn the_runtimes_local_link_answers_the_stations_challenge_only_with_the_hook() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};

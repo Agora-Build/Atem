@@ -3596,6 +3596,74 @@ fn the_connect_loop_skips_local_while_relay_only() {
     }
 }
 
+/// The owner's decision of 2026-12-20 (Astation dropped its local Station
+/// proxy, #234 7879564098): a paired host (`local_route_proof`: a device
+/// list pinned, or the control feeds on) connects only through the relay,
+/// whatever the host policy says: the connect loop never tries the local
+/// `astation_ws`, even with a local Astation answering. A host that isn't
+/// paired so tries local first, as for its first pairing.
+#[test]
+fn a_paired_host_never_connects_locally() {
+    for paired_host in [true, false] {
+        local(async move {
+            let config = crate::config::AtemConfig::config_dir();
+            paired(&config);
+            let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            std::fs::write(
+                config.join("config.toml"),
+                format!(
+                    "astation_ws = \"ws://{}/ws\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n",
+                    local.local_addr().unwrap()
+                ),
+            )
+            .unwrap();
+            let mut app = App::new();
+            app.local_route_proof = paired_host;
+            app.spawn_astation_connect();
+            let tried = tokio::time::timeout(Duration::from_millis(500), local.accept())
+                .await
+                .is_ok();
+            assert_eq!(tried, !paired_host, "paired {paired_host}");
+        });
+    }
+}
+
+/// The same rule on a live link: a local link up when the host becomes
+/// paired (the verification of `atem pair` pinned its list) is dropped once
+/// no Astation operation runs on it, and the next connect goes through the
+/// relay; an unpaired host's local link stays.
+#[test]
+fn a_live_local_link_is_dropped_once_the_host_is_paired() {
+    local(async {
+        let profile = crate::config::AtemConfig::config_dir();
+        paired(&profile);
+        let (mut app, _peer) = linked_app(&profile, local_via()).await;
+        app.set_local_route_proof(false);
+        app.check_relay_only_drop();
+        assert!(app.astation_connected, "unpaired: kept");
+        app.set_local_route_proof(true);
+        app.check_relay_only_drop();
+        // Dropped once the result flush is due (no result to deliver).
+        let started = Instant::now();
+        while app.astation_connected {
+            assert!(started.elapsed() < WAIT, "never dropped");
+            app.check_relay_only_drop();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Astation allows only the relay; reconnecting through it")
+        );
+        // A relay link is never dropped for it.
+        let (mut app, _peer) = linked_app(&profile, relay()).await;
+        app.set_local_route_proof(true);
+        app.check_relay_only_drop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        app.check_relay_only_drop();
+        assert!(app.astation_connected, "a relay link stays");
+    });
+}
+
 /// An unreadable pairing record is not "no pairing": the connect loop
 /// tries neither the local `astation_ws` nor the relay (no Astation id),
 /// says why (to a waiting operation and in the status) and retries in 30 s;

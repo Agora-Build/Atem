@@ -5,8 +5,10 @@
 # run in parallel on Linux x86_64. Every test binary with debug-only `#[ignore]` tests (they
 # need the test hooks in src/runtime/test_hooks.rs and the r9 host clock, which release
 # builds leave out, so the Test workflow's release run ignores them) runs in a debug build,
-# each test named in the log, and the shard fails if any of them is still ignored. Find them
-# with
+# each test named in the log, and the shard fails if any of them is still ignored, except the
+# tests ignored as `local link follow-up:` (a paired host connects only through the relay
+# since the owner's decision of 2026-12-20; the local route proof's tests wait for its
+# follow-up). Find them with
 #   grep -rlzP 'cfg_attr\(\s*not\(debug_assertions\),\s*ignore' tests
 # The atem binary's debug-only unit tests run in shard 2 (UNITS_SHARD), each by its exact
 # name: the shard fails unless every one of them ran and passed.
@@ -20,8 +22,9 @@
 # take about 0): shard 1 runtime_fixtures 3.8, service_suspended 1.2, r9_push 0.9,
 # r9_multi_device 0.7, host_features 0.5, host_mail 0.3, native_mail 0.3, r9_services 0.2,
 # custody_unlock 0.1, r9_two_hosts 0.1; shard 2 control_feed 2.3, host_work 1.1, delegated
-# 0.8, custody 0.6, collab 0.5, r9_revoked 0.3, cred_read 0.3, host_senders 0.2, cred_agent
-# 0.1, and the debug-only unit tests' build and run 2.3. Put a new binary where it keeps
+# 0.8, custody 0.6, collab 0.5, r9_revoked 0.3, cred_read 0.3, host_senders 0.2, and the
+# debug-only unit tests' build and run 2.3 (cred_agent_binary has no debug-only test since
+# unlock custody's cutover: it runs in the release job). Put a new binary where it keeps
 # them even.
 #
 #   <shard>     1 or 2
@@ -126,7 +129,7 @@ fi
 
 log="debug-hook-tests-$shard.log"
 cargo test --no-fail-fast "${args[@]}" -- --format pretty 2>&1 | tee "$log"
-ignored=$(grep -E '^test .* \.\.\. ignored' "$log" || true)
+ignored=$(grep -E '^test .* \.\.\. ignored' "$log" | grep -vF 'ignored, local link follow-up:' || true)
 if [ -n "$ignored" ]; then
   printf '%s\n' "$ignored"
   echo "::error::tests were ignored in the debug build"

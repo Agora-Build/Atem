@@ -355,11 +355,22 @@ impl App {
     /// challenge Astation's proxy forwards. Only
     /// while the host can still answer one (else the event is dropped,
     /// logged). Once per event: any other local link, a link that already
-    /// proved, or no link at all (the next connect proves) ends it too.
+    /// proved, or no link at all (the next connect proves) ends it too, and
+    /// so does a local link relay only is about to drop (a paired host's
+    /// since the owner's decision of 2026-12-20: that drop reconnects
+    /// through the relay, where the new link proves at connect; the local
+    /// branch stays for the local route proof's follow-up).
     pub fn route_reconnect_due(&mut self, op_running: bool, admitting: bool) -> bool {
         let Some(since) = self.route_reconnect else {
             return false;
         };
+        // A paired host's local link is dropped by relay only (the owner's
+        // decision of 2026-12-20), which reconnects through the relay, where
+        // the new link proves its route at connect: no reconnect of its own.
+        if self.drop_waits() {
+            self.route_reconnect = None;
+            return false;
+        }
         if self.reconnect_waits(since, op_running, admitting) {
             return false;
         }
@@ -778,7 +789,11 @@ mod tests {
     /// is reconnected once, as a relay link that proved no route is, so the
     /// new link answers the Station's challenge (in every build since the
     /// cutover, the control feeds on or not). Never while the list isn't
-    /// pinned, nor for a local link that has its route.
+    /// pinned, nor for a local link that has its route. Since the owner's
+    /// decision of 2026-12-20 the broker sets `local_route_proof` through
+    /// `set_local_route_proof`, which has relay only drop the local link of
+    /// a paired host instead (this reconnect's local branch kept for the
+    /// local route proof's follow-up).
     #[test]
     fn a_custody_hosts_local_link_without_its_route_reconnects_once_a_list_is_pinned() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -863,6 +878,21 @@ mod tests {
         app.astation_client.local_route_for_test(handle, "room");
         assert!(app.route_reconnect_due(false, false));
         assert!(!app.astation_connected);
+        // Paired as the broker sets it (`set_local_route_proof`, the owner's
+        // decision of 2026-12-20): relay only drops the local link, and the
+        // route reconnect leaves it to that drop (the event consumed, the
+        // link kept until the drop's own check).
+        let mut app = linked(false, false);
+        app.set_local_route_proof(true);
+        assert!(!app.route_reconnect_due(false, false));
+        assert!(app.route_reconnect.is_none(), "consumed");
+        assert!(app.astation_connected, "the drop's, not the reconnect's");
+        app.check_relay_only_drop();
+        assert!(!app.astation_connected, "relay only dropped it");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(super::super::relay_only::RELAY_ONLY_RECONNECT)
+        );
     }
 
     /// §R9.7b review: an operation's relay link (no challenge state) counts

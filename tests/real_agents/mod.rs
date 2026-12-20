@@ -188,7 +188,7 @@ impl<'a> Rig<'a> {
             .env("HOME", &sb.home)
             .env("XDG_RUNTIME_DIR", &sb.run)
             .env("ASTATION_WS", &astation.url)
-            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+            .env("ASTATION_RELAY_URL", astation.relay_base())
             .envs(extra.iter().copied())
             .current_dir(&sb.home)
             .stdin(Stdio::null())

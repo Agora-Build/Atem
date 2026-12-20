@@ -1,8 +1,9 @@
 //! Unlock custody's plumbing in the real runtime (#234, the custody plan's
 //! row 7; in every build since the cutover, row 13) on a verified host
 //! with a pinned device list and no delegated opt-in
-//! (agent hosting off): the local link's proxied route proof through
-//! Astation's `:8080` (the fake Station requires it), the delegated clock,
+//! (agent hosting off): the relay link's route proof with Astation in the
+//! room (the fake Station requires it; a paired host connects only through
+//! the relay since the owner's decision of 2026-12-20), the delegated clock,
 //! the Station link's device-list fetch and custody puts without the control
 //! feeds, answered by the fake Station's custody slots (tests/support/
 //! station.rs, the shared core's reference store); the same on a routed
@@ -98,10 +99,10 @@ fn round_trip(rig: &Rig) {
     }
 }
 
-/// The custody plan's row 7, on Astation's local link with no delegated
-/// opt-in: the host answers the Station's challenge Astation's
-/// proxy forwards with a proxy-kind proof (a): the fake Station's verifier
-/// of that kind takes it. Its Station link runs for custody alone (c): at a
+/// The custody plan's row 7, on the relay link with Astation in the room
+/// and no delegated opt-in: the host answers the Station's challenge at
+/// connect with a relay proof (a): the fake Station's verifier of that kind
+/// takes it. Its Station link runs for custody alone (c): at a
 /// `heads` naming a newer list head it fetches the list, then the rotation
 /// driver's first copy goes as `custody_put` and the fake Station's slot
 /// answers `stored`. No `control_sync` or `control_ack` goes, for the feed
@@ -112,10 +113,10 @@ fn round_trip(rig: &Rig) {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn custody_runs_on_the_local_link_without_the_control_feeds() {
-    let mut rig = Rig::start(Setup::custody(Via::Local));
-    // (a) The proxied proof: verified by the Station, no announcement.
-    rig.prove_local(&[]);
+fn custody_runs_on_the_relay_link_without_the_control_feeds() {
+    let mut rig = Rig::start(Setup::custody(Via::Astation));
+    // (a) The relay proof: verified by the Station, no announcement.
+    rig.prove(&[]);
     let proofs = rig.station().proofs().to_vec();
     assert!(proofs.last().unwrap().verdict.is_ok(), "{proofs:?}");
     assert!(
@@ -188,11 +189,11 @@ fn custody_puts_go_on_a_routed_link() {
     ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn custody_puts_go_beside_delegated_work() {
-    let mut setup = Setup::custody(Via::Local);
+    let mut setup = Setup::custody(Via::Astation);
     setup.hook = Some("host.delegated");
     setup.hosting = true;
     let rig = Rig::start(setup);
-    rig.prove_local(&[HOST_NATIVE_MAIL]);
+    rig.prove(&[HOST_NATIVE_MAIL]);
     rig.heads();
     rig.serve_until("the put answered and the feed read", |rig| {
         let station = rig.dump()["station"].clone();
@@ -206,8 +207,9 @@ fn custody_puts_go_beside_delegated_work() {
     rig.until_complete(1);
 }
 
-/// What a host where custody doesn't run does on its local link: the
-/// Station's forwarded challenge ignored, a `heads` naming a newer list head
+/// What a host where custody doesn't run does on its local link (no list
+/// pinned: not paired as the link rules read it, so it still connects
+/// locally): the Station's forwarded challenge ignored, a `heads` naming a newer list head
 /// fetching nothing, no Station link, no store, no rotation in the agent.
 fn nothing_of_custody(rig: &mut Rig) {
     challenge_unanswered(rig);
@@ -233,7 +235,7 @@ fn nothing_of_custody(rig: &mut Rig) {
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn custody_needs_a_pinned_list() {
-    let mut setup = Setup::custody(Via::Local);
+    let mut setup = Setup::custody(Via::Astation);
     setup.pinned = false;
     let mut rig = Rig::start(setup);
     nothing_of_custody(&mut rig);
@@ -242,35 +244,42 @@ fn custody_needs_a_pinned_list() {
 /// The custody plan's row 7(a), "re-evaluated when a list is pinned": a
 /// local link that connected before its host pinned a list has no route,
 /// so it ignores the Station's challenge; once the list is pinned (as a
-/// verification does, mid-run) it reconnects once, and the new link
-/// proves its route through Astation's proxy, the Station link runs and
-/// the first rotation's copy is put and stored.
+/// verification does, mid-run) the host is paired, so the local link is
+/// dropped (the owner's decision of 2026-12-20: a paired host connects
+/// only through the relay) and the relay link proves its route at
+/// connect, the Station link runs and the first rotation's copy is put and
+/// stored.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_local_link_from_before_a_pin_reconnects_once_and_proves() {
-    let mut setup = Setup::custody(Via::Local);
+fn a_local_link_from_before_a_pin_gives_way_to_the_relay_which_proves() {
+    let mut setup = Setup::custody(Via::Astation);
     setup.pinned = false;
     let mut rig = Rig::start(setup);
     challenge_unanswered(&rig);
     let before = rig.link;
+    // The relay link's proof at connect is judged as a relay proof.
+    let atem_id = support::station::atem_id(&rig.sandbox.config());
+    rig.station().require_relay_proof(ASTATION, &atem_id);
     rig.pin();
     within("the list opened", || {
         rig.runtime_log().contains("device list: opened at seq")
     });
     rig.link = rig.next_link(before);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.prove(&[]);
     rig.heads();
     rig.until_complete(1);
     assert_eq!(rig.outcomes(), ["stored"]);
     assert_eq!(rig.station().sent_on(before), Vec::<String>::new());
     let log = rig.runtime_log();
-    assert_eq!(
-        log.matches("local link reconnecting to prove its route through Astation's proxy")
-            .count(),
-        1,
+    assert!(
+        !log.contains("local link reconnecting to prove its route"),
         "{log}"
+    );
+    assert!(
+        rig.astation.sender().ended(before),
+        "the local link dropped"
     );
 }

@@ -2465,8 +2465,12 @@ impl HostBridge {
         // control feeds alone): the next connect reads it, and a local
         // link a pin left without its route reconnects once
         // (`App::route_reconnect_due`).
-        app.local_route_proof =
-            crate::app::local_route_proof_for(self.features, self.custody_list());
+        // Paired (a list pinned, or the control feeds on): relay only, so a
+        // local link up now is dropped (the owner's decision of 2026-12-20).
+        app.set_local_route_proof(crate::app::local_route_proof_for(
+            self.features,
+            self.custody_list(),
+        ));
         // §11.4 "An identity change" (with the control feeds on, or unlock
         // custody's plumbing: the Station link is there only then): the
         // host's identity moved while its link

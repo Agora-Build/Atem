@@ -409,11 +409,13 @@ struct Rt {
     last_welcome: Option<Instant>,
 }
 
-/// The runtime.log line of the local link's reconnect to prove its route
-/// (unlock custody, every pinned host since its cutover: once a held list
-/// is reconciled or a list pinned, a local link that proved no route
-/// reconnects once; `App::route_reconnect_due`).
-const ROUTE_RECONNECT: &str = "local link reconnecting to prove its route through Astation's proxy";
+/// The runtime.log line of the link's reconnect to prove its route (once a
+/// held list is reconciled or a list pinned, a link that proved no route
+/// reconnects once; `App::route_reconnect_due`): the relay link's, since a
+/// paired host connects only through the relay (the owner's decision of
+/// 2026-12-20), or the local link's (unlock custody's proxied proof, kept
+/// for its follow-up).
+const ROUTE_RECONNECT: &str = "link reconnecting to prove its route";
 
 /// How long a connect after a reconciling `welcome` waits for the route
 /// reconnect's line: the reconnect waits for the welcome's flush and the
@@ -421,11 +423,11 @@ const ROUTE_RECONNECT: &str = "local link reconnecting to prove its route throug
 const RECONNECT_WAIT: Duration = Duration::from_secs(20);
 
 impl Rt {
-    /// Follows the runtime's reconnect of its local link to prove its route
-    /// (unlock custody, every pinned host since its cutover): a held list a
-    /// client reconciled has the link the harness speaks on dropped once,
-    /// after that client's `welcome` went out and its admission ended (no
-    /// challenge ever comes in this harness, so the route never proved);
+    /// Follows the runtime's reconnect of its link to prove its route: a
+    /// held list a client reconciled has the link the harness speaks on
+    /// dropped once, after that client's `welcome` went out and its
+    /// admission ended (no challenge ever comes in this harness, so the
+    /// route never proved);
     /// the next connect goes on the new link. Waits for the reconnect's own
     /// runtime.log line ([`ROUTE_RECONNECT`], written before the drop), up
     /// to [`RECONNECT_WAIT`], then for the new link. Earlier channels ended
@@ -493,7 +495,10 @@ impl Rt {
             let base = base.strip_suffix("/ws").unwrap_or(&base).to_owned();
             ("ws://127.0.0.1:1/ws".to_owned(), base)
         } else {
-            (self.astation.url.clone(), "http://127.0.0.1:1".to_owned())
+            // A paired host connects only through the relay (the owner's
+            // decision of 2026-12-20): the fake Astation is its relay too,
+            // and its local endpoint only pairs.
+            (self.astation.url.clone(), self.astation.relay_base())
         };
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command

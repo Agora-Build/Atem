@@ -2149,10 +2149,13 @@ async fn until_link_closed(peer: &mut Peer) {
 #[test]
 fn an_unchanged_re_authentication_keeps_the_links_channels() {
     local(async {
-        // Astation's local link, as the Mac's re-check comes on.
+        // The relay link (a paired host's only link since the owner's
+        // decision of 2026-12-20), as the Mac's re-check comes on.
         let mut rt = Runtime::start_pinned_tweaked(|app| {
             app.astation_client
-                .set_via_for_test(crate::websocket_client::LinkVia::Local)
+                .set_via_for_test(crate::websocket_client::LinkVia::Relay {
+                    label: "relay".into(),
+                })
         })
         .await;
         let mut client = rt.client().await;
@@ -2202,7 +2205,7 @@ fn an_unchanged_re_authentication_keeps_the_links_channels() {
         assert!(status.reauthenticating && !status.astation, "{status:?}");
         assert_eq!(
             status.transport,
-            Some(crate::runtime::protocol::Transport::Local),
+            Some(crate::runtime::protocol::Transport::Relay),
             "{status:?}"
         );
         assert!(!status.retrying, "{status:?}");
@@ -2386,6 +2389,7 @@ fn a_reload_in_the_window_keeps_the_link_and_its_channels() {
 /// link gone), the result reaches the Mac, and the link is dropped once
 /// its frame was written, never waiting for Astation's answer or its 15 s.
 #[test]
+#[ignore = "local link follow-up: a paired host connects only through the relay (owner decision 2026-12-20)"]
 fn a_relay_only_commit_in_the_window_closes_the_local_link_after_its_result() {
     local(async {
         let mut rt = Runtime::start_pinned_tweaked(|app| {

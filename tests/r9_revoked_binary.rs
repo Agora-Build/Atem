@@ -82,7 +82,7 @@ impl Rig {
             .env("HOME", &self.sandbox.home)
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
-            .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")
+            .env("ASTATION_RELAY_URL", self.astation.relay_base())
             .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)
             // On a loaded machine the one-init-a-second limit (the engine
             // tests check it) could answer `busy` before the refusal this
