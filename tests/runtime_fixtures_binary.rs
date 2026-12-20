@@ -488,6 +488,107 @@ struct Host<'a> {
     registry_seq: Option<u64>,
     registry_dropped: u64,
     registry_error: Option<String>,
+    /// The host's chat heartbeats, treated as never sent.
+    heartbeats: Heartbeats,
+}
+
+/// The host's chat heartbeat (`HostBridge::heartbeats`, on real time: the
+/// status again 15 s after the conversation opened or last had one,
+/// whatever else it got meanwhile), which the scenarios don't model and a
+/// long scenario on a loaded runner meets: a `status` equal to the
+/// conversation's status as last sent (its `opened`'s or its last
+/// `status`'s: state, `since` and detail; a real change always moves one
+/// of them) is treated as never sent. It is dropped, and the
+/// conversation's later sequences are lowered by the heartbeats dropped,
+/// so the fixtures' sequences hold; an `opened` starts its stream afresh.
+#[derive(Default)]
+struct Heartbeats {
+    status: HashMap<String, Value>,
+    dropped: HashMap<String, u64>,
+}
+
+impl Heartbeats {
+    /// True for a heartbeat (`value`, an agentChat message, dropped); any
+    /// other has its sequence lowered.
+    fn take(&mut self, value: &mut Value) -> bool {
+        let data = &mut value["data"];
+        let conversation = data["conversationId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let status = |d: &Value| json!([d["state"], d["since"], d.get("detail")]);
+        match data["op"].as_str() {
+            Some("opened") => {
+                self.status
+                    .insert(conversation.clone(), status(&data["status"]));
+                self.dropped.remove(&conversation);
+            }
+            Some("status") => {
+                let now = status(data);
+                if self.status.get(&conversation) == Some(&now) {
+                    *self.dropped.entry(conversation).or_default() += 1;
+                    return true;
+                }
+                self.status.insert(conversation.clone(), now);
+            }
+            _ => {}
+        }
+        if let (Some(seq), Some(dropped)) =
+            (data["sequence"].as_u64(), self.dropped.get(&conversation))
+        {
+            data["sequence"] = json!(seq.saturating_sub(*dropped));
+        }
+        false
+    }
+}
+
+/// The chat heartbeat as the runner reads it: a status repeated unchanged
+/// is dropped and the later sequences lowered; a changed one, or another
+/// conversation's, is kept; a new `opened` starts afresh.
+#[test]
+fn a_chat_heartbeat_is_treated_as_never_sent() {
+    let chat = |conv: &str, data: Value| {
+        let mut data = data;
+        data["conversationId"] = json!(conv);
+        json!({"type": "agentChat", "data": data})
+    };
+    let ready = json!({"state": "ready", "since": 5});
+    let mut h = Heartbeats::default();
+    let mut opened = chat(
+        "c1",
+        json!({"op": "opened", "sequence": 0, "status": ready}),
+    );
+    assert!(!h.take(&mut opened));
+    let mut beat = chat(
+        "c1",
+        json!({"op": "status", "sequence": 3, "state": "ready", "since": 5}),
+    );
+    assert!(h.take(&mut beat), "the opened status again");
+    let mut message = chat("c1", json!({"op": "message", "sequence": 4}));
+    assert!(!h.take(&mut message));
+    assert_eq!(message["data"]["sequence"], 3, "lowered");
+    let mut working = chat(
+        "c1",
+        json!({"op": "status", "sequence": 5, "state": "working", "since": 9}),
+    );
+    assert!(!h.take(&mut working), "a change");
+    assert_eq!(working["data"]["sequence"], 4);
+    let mut again = chat(
+        "c1",
+        json!({"op": "status", "sequence": 6, "state": "working", "since": 9}),
+    );
+    assert!(h.take(&mut again), "the last status again");
+    let mut other = chat("c2", json!({"op": "message", "sequence": 6}));
+    assert!(!h.take(&mut other));
+    assert_eq!(other["data"]["sequence"], 6, "another conversation's");
+    let mut reopened = chat(
+        "c1",
+        json!({"op": "opened", "sequence": 0, "status": ready}),
+    );
+    assert!(!h.take(&mut reopened));
+    let mut first = chat("c1", json!({"op": "history_end", "sequence": 1}));
+    assert!(!h.take(&mut first));
+    assert_eq!(first["data"]["sequence"], 1, "a new stream");
 }
 
 fn replace_strings(v: &mut Value, pairs: &[(String, String)], forward: bool) {
@@ -779,6 +880,7 @@ impl<'a> Host<'a> {
             registry_seq: None,
             registry_dropped: 0,
             registry_error: None,
+            heartbeats: Heartbeats::default(),
         };
         me.wait_sessions_ready()?;
         let attachment = me.client_setup["attachment_gen"]
@@ -981,6 +1083,9 @@ impl<'a> Host<'a> {
             _ => {}
         }
         if family == "terminal" && op == "frame" {
+            return;
+        }
+        if family == "agentChat" && self.heartbeats.take(&mut value) {
             return;
         }
         if family == "session"
@@ -1557,8 +1662,27 @@ impl<'a> Host<'a> {
     /// r8 `recover` (as the core runner does it): sends `request`, takes
     /// its pages following each `history_end`'s `next` until `end`, checks
     /// each page's sequences and bounds; the messages must be
-    /// `message_ids` exactly.
+    /// `message_ids` exactly. r8 §B: a page is built in one step, its
+    /// envelopes at consecutive sequences with no live event between them;
+    /// a live event before a page's first envelope (a status, a live
+    /// message) is legal. It is set aside and queued again once the pages
+    /// are read, for the scenario to expect (or `finish` to report).
     fn recover(&mut self, step: &Map<String, Value>) -> Result<(), String> {
+        let mut aside = Vec::new();
+        let result = self.recover_pages(step, &mut aside);
+        for msg in aside.into_iter().rev() {
+            self.queue.push_front(msg);
+        }
+        result
+    }
+
+    /// [`Host::recover`], the live events read before a page's first
+    /// envelope put in `aside`.
+    fn recover_pages(
+        &mut self,
+        step: &Map<String, Value>,
+        aside: &mut Vec<Value>,
+    ) -> Result<(), String> {
         let request = step["request"].clone();
         let data = request["data"].clone();
         let want = step["message_ids"].clone();
@@ -1586,8 +1710,14 @@ impl<'a> Host<'a> {
             let mut sequence: Option<u64> = None;
             let end = loop {
                 let msg = self.next_chat()?;
-                wire += serde_json::to_vec(&msg).map_or(0, |v| v.len()) as u64;
                 let d = &msg["data"];
+                let paged = matches!(d["op"].as_str(), Some("message") if d["history"] == true)
+                    || d["op"] == "history_end";
+                if sequence.is_none() && !paged {
+                    aside.push(msg);
+                    continue;
+                }
+                wire += serde_json::to_vec(&msg).map_or(0, |v| v.len()) as u64;
                 let seq = d["sequence"].as_u64().ok_or(format!("unsequenced {msg}"))?;
                 if sequence.is_some_and(|s| seq != s + 1) {
                     return Err(format!("sequence {seq} after {sequence:?}"));
