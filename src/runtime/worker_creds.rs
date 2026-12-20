@@ -52,9 +52,26 @@ pub const WANTED_GAP: Duration = Duration::from_secs(10);
 /// the cred agent itself.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(30);
 
-/// The boot-time counter in ns: it counts a suspend.
+/// The boot-time counter in ns: it counts a suspend. In tests, this
+/// thread's moves ([`advance_clock`]) added.
 fn now_ns() -> u64 {
-    super::host_clock::os::boot_ns()
+    let ns = super::host_clock::os::boot_ns();
+    #[cfg(test)]
+    let ns = ns + CLOCK_AHEAD_NS.with(std::cell::Cell::get);
+    ns
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how far [`now_ns`] runs ahead of the counter on this thread.
+    static CLOCK_AHEAD_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: moves this thread's [`now_ns`] on by `by`, so a window's edge is
+/// crossed exactly, never by a sleep a loaded machine overshoots.
+#[cfg(test)]
+pub(crate) fn advance_clock(by: Duration) {
+    CLOCK_AHEAD_NS.with(|ahead| ahead.set(ahead.get() + by.as_nanos() as u64));
 }
 
 /// The time since `at_ns` on [`now_ns`]'s counter.
