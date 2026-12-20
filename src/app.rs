@@ -160,8 +160,6 @@ pub struct App {
     /// its route with the new `host_channel_key` at the new head (§R9.7b);
     /// at most `op_route::VERIFY_HOLD`.
     pub verify_hold: Option<op_route::VerifyHold>,
-    /// Astation instance ID when currently connected (from CredentialSync or auth flow).
-    pub connected_astation_id: Option<String>,
     pub force_terminal_redraw: bool,
     pub show_certificates: bool,
     pub cached_projects: Vec<BffProject>,
@@ -242,7 +240,6 @@ impl App {
             route_reconnect: None,
             identity_reconnect: None,
             verify_hold: None,
-            connected_astation_id: None,
             force_terminal_redraw: false,
             show_certificates: false,
             cached_projects: Vec::new(),
@@ -328,10 +325,9 @@ impl App {
                 self.mode = AppMode::TokenGeneration; // Reusing this mode for project listing
                 self.output_text = "\u{1f4cb} Fetching Agora Projects...\n\n".to_string();
 
-                // Fetch projects via SSO token (paired Astation takes priority when connected)
-                let connected_aid = self.connected_astation_id.clone();
+                // Fetch projects with the user's own login (`atem login`).
                 let fetch_result = async {
-                    let token = crate::sso_auth::valid_token(connected_aid.as_deref(), self.config.effective_sso_url()).await
+                    let token = crate::sso_auth::valid_token(self.config.effective_sso_url()).await
                         .map_err(|e| anyhow::anyhow!("{}", e))?;
                     crate::agora_api::fetch_projects(&token, self.config.effective_bff_url()).await
                 }.await;
@@ -818,7 +814,7 @@ impl App {
         }
         // §R9.7b: a link routed for r9 only serves channel envelopes (above)
         // and push relay messages; nothing of Astation's (operations,
-        // credentials, encryption, mark tasks, r8 session messages).
+        // encryption, mark tasks, r8 session messages).
         if self.astation_routed && !self.astation_connected {
             match message {
                 AstationMessage::Relay(text, stamp) => self.relay_message(text, stamp),
@@ -940,66 +936,9 @@ impl App {
                     Some(detail.as_str()),
                 );
             }
-            AstationMessage::CredentialSync {
-                access_token,
-                refresh_token,
-                expires_at,
-                login_id,
-                astation_id,
-                save_credentials,
-            } => {
-                // Only for the pairing this connection authenticated under:
-                // never re-creates a pairing removed (or replaced) meanwhile.
-                // In the link's own profile (never another one).
-                let saved = self.astation_client.profile().and_then(|src| {
-                    let login = crate::records::Login::shared_by_astation(
-                        login_id.clone(),
-                        crate::records::Tokens {
-                            access_token,
-                            refresh_token,
-                            expires_at,
-                        },
-                    );
-                    self.astation_client.apply_bound(&astation_id, || {
-                        crate::records::PairingRecord::receive_login(
-                            &src.paths.pairing,
-                            &astation_id,
-                            login,
-                            Some(save_credentials),
-                        )
-                    })
-                });
-                if let Err(e) = saved {
-                    self.status_message = Some(format!("Paired credentials not saved: {e:#}"));
-                } else {
-                    self.connected_astation_id = Some(astation_id.clone());
-                    let preview = login_id.as_deref().unwrap_or("—");
-                    self.status_message = Some(format!(
-                        "\u{1f517} Paired SSO credentials received ({})",
-                        preview
-                    ));
-                }
-            }
             _ => {
                 // Unknown/unhandled message type — ignore silently
             }
-        }
-    }
-
-    /// Called when the Astation WebSocket connection drops: the pairing
-    /// records when, so its shared login's grace period starts
-    /// (`PairingRecord::usable_shared`).
-    pub fn on_astation_disconnect(&mut self) {
-        // The link's own profile (never another one).
-        // Only under the pairing this link authenticated with.
-        if let Some(aid) = self.connected_astation_id.take()
-            && let Ok(profile) = self.astation_client.profile()
-        {
-            let _ = self.astation_client.apply_bound(&aid, || {
-                crate::records::PairingRecord::update_locked(&profile.paths.pairing, &aid, |record| {
-                    record.disconnected_at = Some(crate::credentials::now_secs());
-                })
-            });
         }
     }
 
@@ -1038,7 +977,6 @@ impl App {
                 && self.astation_client.peer_close_code() == Some(REPROOF_CLOSE);
             let socket = self.astation_client.socket_id();
             self.astation_connected = false;
-            self.on_astation_disconnect();
             self.astation_client = crate::websocket_client::AstationClient::new();
             self.rebuild_menu();
             // A short-lived link backs off instead of flickering repeatedly;

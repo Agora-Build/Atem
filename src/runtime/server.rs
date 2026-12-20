@@ -218,9 +218,8 @@ struct OwnerDonePublished {
     snapshot: anyhow::Result<atem_client::session::host_work::ContextSnapshot>,
 }
 
-/// A running operation waits for the link: (encryption, credentials, reply).
+/// A running operation waits for the link: (encryption, reply).
 type OpWaiting = (
-    bool,
     bool,
     tokio::sync::oneshot::Sender<Result<crate::websocket_client::AstationClient, String>>,
 );
@@ -2001,12 +2000,8 @@ impl Server {
 
     fn op_call(&mut self, call: OpCall) {
         match call {
-            OpCall::Link {
-                encryption,
-                credentials,
-                reply,
-            } => {
-                self.op_waiting = Some((encryption, credentials, reply));
+            OpCall::Link { encryption, reply } => {
+                self.op_waiting = Some((encryption, reply));
                 // A routed link (§R9.7b) retries nothing: its last advice,
                 // if Astation refused it, answers the operation.
                 if !self.app.astation_connected
@@ -2033,7 +2028,7 @@ impl Server {
                 // runs between, so a paired host's relay-only drop (which
                 // the next pass schedules) waits for the operation
                 // (`App::op_on_link`) instead of taking the link from it.
-                if let Err(Some(_)) = reply.send(self.app.open_op_route(true, false)) {
+                if let Err(Some(_)) = reply.send(self.app.open_op_route(true)) {
                     self.app.close_op_route();
                 }
             }
@@ -2092,7 +2087,7 @@ impl Server {
             } else {
                 self.app.astation_connect_error.take()
             }
-            && let Some((_, _, reply)) = self.op_waiting.take()
+            && let Some((_, reply)) = self.op_waiting.take()
         {
             let _ = reply.send(Err(advice));
             return;
@@ -2101,8 +2096,8 @@ impl Server {
         // for the next (relay) link.
         if self.app.astation_connected
             && !self.app.relay_only_drop_pending()
-            && let Some((encryption, credentials, reply)) = self.op_waiting.take()
-            && let Some(view) = self.app.open_op_route(encryption, credentials)
+            && let Some((encryption, reply)) = self.op_waiting.take()
+            && let Some(view) = self.app.open_op_route(encryption)
             && reply.send(Ok(view)).is_err()
         {
             self.app.close_op_route();

@@ -88,30 +88,9 @@ pub(crate) fn draw_ui(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// The main menu's credential line for a paired device, with its
-/// verification (`TrustStore::verification_status`) when known.
-pub(crate) fn paired_status_line(
-    login_id: &str,
-    status: Option<crate::memory::trust::VerificationStatus>,
-) -> String {
-    use crate::memory::trust::VerificationStatus;
-    let suffix = match status {
-        Some(VerificationStatus::Verified) => " \u{b7} verified",
-        Some(VerificationStatus::NotVerified) => {
-            " \u{b7} not verified \u{2014} run `atem pair verify`"
-        }
-        Some(VerificationStatus::Revoked) => {
-            " \u{b7} revoked \u{2014} run `atem unpair`, then `atem pair`"
-        }
-        None => "",
-    };
-    format!("\u{1f517} Paired (SSO: {login_id}){suffix}")
-}
-
 pub(crate) fn draw_main_menu(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
-    // Build credential status line
+    // Build credential status line: the user's own login only.
     let paths = crate::paths::ProfilePaths::default_paths();
-    let pairing = crate::records::PairingRecord::load(&paths.pairing).ok().flatten();
     let (cred_line, cred_style) = if let Ok(Some(login)) = crate::records::Login::load(&paths.login)
     {
         let id = login.subject.as_deref().unwrap_or("-");
@@ -119,24 +98,9 @@ pub(crate) fn draw_main_menu(frame: &mut Frame, area: ratatui::layout::Rect, app
             format!("\u{1f511} Logged in (SSO: {})", id),
             Style::default().fg(Color::Green),
         )
-    } else if let Some(record) = pairing.as_ref().filter(|record| record.shared.is_some()) {
-        let id = record
-            .shared
-            .as_ref()
-            .and_then(|login| login.subject.as_deref())
-            .unwrap_or("-");
-        // Read each draw; a missing or unreadable trust file just leaves
-        // the suffix out.
-        let status = crate::memory::trust::TrustStore::load_from(&paths.cred.trust)
-            .ok()
-            .map(|trust| trust.verification_status(&record.astation_id));
-        (
-            paired_status_line(id, status),
-            Style::default().fg(Color::Cyan),
-        )
     } else {
         (
-            "\u{26a0}\u{fe0f}  Not logged in — run `atem login` or `atem pair`".to_string(),
+            "\u{26a0}\u{fe0f}  Not logged in — run `atem login`".to_string(),
             Style::default().fg(Color::Yellow),
         )
     };
@@ -441,9 +405,7 @@ pub(crate) fn style_from_cell(cell: &VtCell) -> Style {
 }
 
 #[cfg(test)]
-mod paired_status_tests {
-    use super::paired_status_line;
-    use crate::memory::trust::VerificationStatus;
+mod tests {
     use crate::tui::frontend::View;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -642,22 +604,5 @@ mod paired_status_tests {
             outer.screen().hide_cursor(),
             view.parser.screen().hide_cursor()
         );
-    }
-
-    #[test]
-    fn the_paired_line_shows_the_verification() {
-        assert_eq!(
-            paired_status_line("me", Some(VerificationStatus::Verified)),
-            "\u{1f517} Paired (SSO: me) \u{b7} verified"
-        );
-        assert_eq!(
-            paired_status_line("me", Some(VerificationStatus::NotVerified)),
-            "\u{1f517} Paired (SSO: me) \u{b7} not verified \u{2014} run `atem pair verify`"
-        );
-        assert_eq!(
-            paired_status_line("me", Some(VerificationStatus::Revoked)),
-            "\u{1f517} Paired (SSO: me) \u{b7} revoked \u{2014} run `atem unpair`, then `atem pair`"
-        );
-        assert_eq!(paired_status_line("me", None), "\u{1f517} Paired (SSO: me)");
     }
 }

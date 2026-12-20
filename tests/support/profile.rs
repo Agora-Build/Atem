@@ -48,9 +48,6 @@ pub fn write_pairing(config: &Path, astation_id: &str, trust_gen: u64) {
             hostname: "h".into(),
             last_activity: now,
         }),
-        shared: None,
-        save_credentials: false,
-        disconnected_at: None,
     };
     let plain = serde_json::to_vec(&record).unwrap();
     let sealed = machine_key::encrypt(machine_key::PAIRING, &plain).unwrap();

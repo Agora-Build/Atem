@@ -1,10 +1,10 @@
-//! Logins: the user's own (`login.enc`, `atem login`) and the one Astation
-//! shares with a pairing (inside `pairing/pairing.enc`), both a `Login`.
+//! The user's own login (`login.enc`, `atem login`), a `Login`: the only
+//! login the Agora tools use (Astation no longer shares one: `credentialSync`
+//! retired, owner decision 2026-12-12, #234 item 3).
 //!
 //! Identity and Agora connection are kept apart. A login is issued by an
-//! identity provider (`issuer`: the host of the SSO URL `atem login` used,
-//! or `AGORA_SSO_ISSUER` for the login Astation shares) for a `subject` (the
-//! login id). Agora API calls (project list, the BFF) need Agora tokens: a
+//! identity provider (`issuer`: the host of the SSO URL `atem login` used)
+//! for a `subject` (the login id). Agora API calls (project list, the BFF) need Agora tokens: a
 //! login of another issuer would carry them as `connections.agora`; the
 //! identity tokens of Agora SSO (`AGORA_SSO_ISSUER`, or the host of the
 //! configured `sso_url`) are the Agora tokens. Callers get them only through
@@ -27,7 +27,7 @@ pub const NO_AGORA_CONNECTION: &str =
     "This login has no Agora connection. Run `atem login` (Agora Console).";
 
 /// What `atem` says without any login.
-pub const NOT_LOGGED_IN: &str = "Not logged in. Run 'atem login' or 'atem pair'.";
+pub const NOT_LOGGED_IN: &str = "Not logged in. Run 'atem login'.";
 
 /// The issuer of logins from `sso_url`: its host.
 pub fn issuer_of(sso_url: &str) -> String {
@@ -38,8 +38,7 @@ pub fn issuer_of(sso_url: &str) -> String {
         .to_string()
 }
 
-/// The issuer of Agora SSO logins (the default `sso_url`'s host), and of the
-/// login Astation shares (`credentialSync` carries Agora tokens).
+/// The issuer of Agora SSO logins (the default `sso_url`'s host).
 pub const AGORA_SSO_ISSUER: &str = "sso2.agora.io";
 
 /// Whether `issuer` is Agora SSO, whose identity tokens are Agora API tokens:
@@ -53,16 +52,6 @@ impl Login {
     pub fn from_sso(sso_url: &str, subject: Option<String>, tokens: Tokens) -> Self {
         Self {
             issuer: issuer_of(sso_url),
-            subject,
-            tokens,
-            connections: Connections::default(),
-        }
-    }
-
-    /// The login Astation shares (`credentialSync`): Agora tokens.
-    pub fn shared_by_astation(subject: Option<String>, tokens: Tokens) -> Self {
-        Self {
-            issuer: AGORA_SSO_ISSUER.into(),
             subject,
             tokens,
             connections: Connections::default(),
@@ -167,10 +156,10 @@ mod tests {
         assert_eq!(login.issuer, "sso2.agora.io");
         assert_eq!(login.agora_tokens(SSO).unwrap().access_token, "id");
         assert!(login.agora_tokens_are_identity(SSO));
-        // Astation's shared login is Agora SSO's whatever sso_url says.
-        let shared = Login::shared_by_astation(None, tokens("shared"));
-        assert_eq!(shared.issuer, AGORA_SSO_ISSUER);
-        assert!(shared.agora_tokens("https://sso.staging.example").is_ok());
+        // An Agora SSO login whatever sso_url says.
+        let agora = Login::from_sso(SSO, None, tokens("agora"));
+        assert_eq!(agora.issuer, AGORA_SSO_ISSUER);
+        assert!(agora.agora_tokens("https://sso.staging.example").is_ok());
     }
 
     #[test]

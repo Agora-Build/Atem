@@ -438,20 +438,6 @@ pub enum AstationMessage {
         data: Option<serde_json::Value>,
     },
 
-    /// Astation → Atem: SSO tokens to use for BFF calls + paired session
-    /// resolution. Repurposed in 2026-05; previously carried customer_id/
-    /// customer_secret. Identical payload to the now-removed SsoTokenSync.
-    #[serde(rename = "credentialSync")]
-    CredentialSync {
-        access_token: String,
-        refresh_token: String,
-        expires_at: u64,
-        #[serde(default)]
-        login_id: Option<String>,
-        astation_id: String,
-        save_credentials: bool,
-    },
-
     /// The token-free pairing bootstrap v1 (Astation's
     /// `designs/protocol/pairing-and-service-authorization.md`): Atem sends
     /// `hello{id}` on its pairing connection (the same `id` for every
@@ -1003,11 +989,6 @@ impl AstationClient {
         }
     }
 
-    /// This client's profile (`with_profile`, else this user's).
-    pub(crate) fn profile(&self) -> Result<crate::profile::Sources> {
-        self.profile_sources()
-    }
-
     /// Pairing lines go to `notice` instead of stdout.
     pub(crate) fn with_pairing_notice(
         mut self,
@@ -1125,7 +1106,7 @@ impl AstationClient {
     }
 
     /// Runs `apply` only while this connection is bound to `astation_id`'s
-    /// current pairing (credentials Astation sends, for example).
+    /// current pairing (the Station route Astation selects, for example).
     pub(crate) fn apply_bound<T>(&self, astation_id: &str, apply: impl FnOnce() -> Result<T>) -> Result<T> {
         let capture = self
             .capture
@@ -5890,26 +5871,6 @@ mod tests {
     }
 
     #[test]
-    fn credential_sync_roundtrip() {
-        let msg = AstationMessage::CredentialSync {
-            access_token: "AT".to_string(),
-            refresh_token: "RT".to_string(),
-            expires_at: 1_700_000_000,
-            login_id: Some("u@a.io".to_string()),
-            astation_id: "ast-1".to_string(),
-            save_credentials: true,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains(r#""type":"credentialSync""#));
-        assert!(json.contains(r#""access_token":"AT""#));
-        assert!(json.contains(r#""refresh_token":"RT""#));
-        assert!(json.contains(r#""expires_at":1700000000"#));
-        assert!(json.contains(r#""login_id":"u@a.io""#));
-        assert!(json.contains(r#""astation_id":"ast-1""#));
-        assert!(json.contains(r#""save_credentials":true"#));
-    }
-
-    #[test]
     fn agent_chat_round_trips_through_astation_message() {
         let json = r#"{"type":"agentChat","data":{"v":1,"op":"open","conversationId":"c1","agentId":"claude","before":"m9"}}"#;
         let msg: AstationMessage = serde_json::from_str(json).unwrap();
@@ -5925,40 +5886,18 @@ mod tests {
         assert_eq!(back, serde_json::from_str::<serde_json::Value>(json).unwrap());
     }
 
+    /// `credentialSync` is retired (owner decision 2026-12-12, #234 item
+    /// 3): an unknown message, dropped by the generic decoder, with no
+    /// special answer (never a removed op).
     #[test]
-    fn credential_sync_deserialize_from_json() {
-        let json = r#"{"type":"credentialSync","data":{
+    fn credential_sync_is_an_unknown_message() {
+        let wire = r#"{"type":"credentialSync","data":{
             "access_token":"AT","refresh_token":"RT","expires_at":1700000000,
-            "login_id":"u","astation_id":"ast-1","save_credentials":false
+            "login_id":"u","astation_id":"ast-1","save_credentials":true
         }}"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        match msg {
-            AstationMessage::CredentialSync {
-                access_token, refresh_token, expires_at, login_id,
-                astation_id, save_credentials,
-            } => {
-                assert_eq!(access_token, "AT");
-                assert_eq!(refresh_token, "RT");
-                assert_eq!(expires_at, 1_700_000_000);
-                assert_eq!(login_id.as_deref(), Some("u"));
-                assert_eq!(astation_id, "ast-1");
-                assert!(!save_credentials);
-            }
-            _ => panic!("expected CredentialSync"),
-        }
-    }
-
-    #[test]
-    fn credential_sync_without_login_id() {
-        let json = r#"{"type":"credentialSync","data":{
-            "access_token":"AT","refresh_token":"RT","expires_at":1,
-            "astation_id":"ast-1","save_credentials":true
-        }}"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        match msg {
-            AstationMessage::CredentialSync { login_id, .. } => assert!(login_id.is_none()),
-            _ => panic!("expected CredentialSync"),
-        }
+        assert!(serde_json::from_str::<AstationMessage>(wire).is_err());
+        assert_eq!(removed_op_detail(wire), None);
+        assert!(!is_relay_message_with(wire, true, true));
     }
 
     #[test]
