@@ -1386,10 +1386,10 @@ impl HostBridge {
         if m.held().is_some() {
             return RouteState::Off("device list held");
         }
-        // Paired during the account's recovery (#234 item 2), a reading of
-        // an open committed head as "removed" is: its own `add_host` is held
-        // behind it, not in its committed list yet (or never applies), so
-        // no proof until it is.
+        // Paired during the account's recovery (#234 item 2), like
+        // "removed" a reading of an open committed head: its own `add_host`
+        // is held behind the recovery, not in its committed list yet (or
+        // never applies), so no proof until it is.
         if let Some(wait) = m.recovery_wait(&host_now()) {
             return RouteState::Off(wait.route());
         }

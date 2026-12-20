@@ -893,7 +893,8 @@ fn a_held_list_ending_anywhere_else_is_refused() {
 /// (damaged), never a host that serves.
 #[test]
 fn a_changed_or_unreadable_held_tail_fails_the_open() {
-    let edits: [(&str, fn(&mut Value)); 4] = [
+    type Edit = (&'static str, fn(&mut Value));
+    let edits: [Edit; 4] = [
         ("a held entry's signature changed", |state| {
             let sig = state["held"]["entries"][0]["sig"]
                 .as_str()

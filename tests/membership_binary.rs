@@ -808,7 +808,8 @@ fn a_host_paired_during_a_recovery_waits_its_own_24_h_across_a_restart() {
     assert_eq!(record(&b)["state"], "active");
     assert_eq!(record(&b)["reason"], "wait_ended");
     assert!(b.state().get("held").is_none(), "nothing held any more");
-    assert_eq!(b.applied_seq(), 10);
+    // `membership_applied` follows the list's write (after its fences).
+    b.until("the applied head", || b.applied_seq() == 10);
     b.until("atem status: pinned", || {
         b.status_line("Device list")
             .is_some_and(|l| l.starts_with("pinned at seq 10"))
