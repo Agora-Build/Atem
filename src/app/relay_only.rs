@@ -11,8 +11,10 @@
 //! control feeds on) is relay only too, whatever the policy says (the
 //! owner's decision of 2026-12-20: Astation dropped its local Station proxy,
 //! #234 7879564098): the connect loop skips the local link, and a local
-//! link that is up or comes up is dropped the same way. The local link is
-//! for pairing only (`atem pair` with no pairing record).
+//! link that is up or comes up is dropped the same way, once no Astation
+//! operation runs on it. The local link is for pairing only (`atem pair`
+//! with no pairing record), whose link is its operation's from the install
+//! (`OpCall::Install`), so no pass drops it in between.
 use super::App;
 use crate::websocket_client::{DeliveryReceipt, LinkVia};
 use std::time::{Duration, Instant};

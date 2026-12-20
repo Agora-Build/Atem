@@ -509,6 +509,26 @@ impl Verifier {
         }
     }
 
+    /// Astation's `keyGrant` of `K` (`certificate_with`'s kid under
+    /// `encryption_on`) to the device key `reveal` carried.
+    fn key_grant(&self, reveal: &Value, key: [u8; 32]) -> AstationMessage {
+        let device_pub: [u8; 32] = STANDARD
+            .decode(reveal["data"]["device_pub"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        AstationMessage::KeyGrant {
+            grant: Some(crate::memory::grant::seal_k_grant(
+                &self.fake,
+                &self.account,
+                &self.device_id,
+                device_pub,
+                "0a1b2c3d",
+                key,
+            )),
+        }
+    }
+
     /// Astation's checks of the reveal's `host_enc_key` (host-work-v1
     /// §11.5): its public half and `enc_sig`.
     fn revealed_key(&self, reveal: &Value) -> ([u8; 32], [u8; 64]) {
@@ -1945,10 +1965,160 @@ fn first_pairing(leftover: Option<&str>) {
             "the pairing saved the granted session"
         );
         assert!(verified_as(&rt.keys(), "acct-new"));
-        // The pairing pinned a device list: custody runs (every build since
-        // the cutover), so the local link, which proved no route, reconnects
-        // once to prove it through Astation's proxy.
-        assert!(peer.drain(WAIT).await, "the local link reconnects");
+        // The pairing pinned a device list: the host is paired now, so the
+        // local link is dropped once the operation ended (relay only, the
+        // owner's decision of 2026-12-20).
+        assert!(peer.drain(WAIT).await, "the local link is dropped");
+        rt.shutdown().await;
+    });
+}
+
+/// How long `atem pair` waits between installing its link and the
+/// ceremony in the tests that widen that window: several broker passes.
+const INSTALL_SETTLE: Duration = Duration::from_millis(400);
+
+/// A profile with no pairing whose local Astation is the fake `Peer` (the
+/// relay unreachable); its key paths.
+async fn unpaired_local_profile() -> (Rc<tempfile::TempDir>, Peer, CredPaths) {
+    let dir = Rc::new(short_dir());
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let (url, peer) = Peer::listen().await;
+    std::fs::write(
+        profile.join("config.toml"),
+        format!(
+            "astation_ws = \"{url}\"\nastation_relay_url = \"http://127.0.0.1:1\"\natem_id = \"{ATEM_ID}\"\n"
+        ),
+    )
+    .unwrap();
+    let keys = CredPaths::in_dir(&profile);
+    (dir, peer, keys)
+}
+
+/// `atem pair` on a host whose control feeds are on (opted in to delegated
+/// work, or controls only): the host counts as paired from the start
+/// (`app::paired_host_for`), so a broker pass drops a local link no
+/// operation runs on. The pairing's link is the operation's from its
+/// install (`OpCall::Install` hands it the link in the same step), so
+/// passes between the install and the ceremony (widened here) keep it, and
+/// the ceremony ends; the link is dropped only once the operation ended.
+/// Before, a pass between the install and the operation's `Link` dropped
+/// it and the verification never began (#292's CI failure).
+#[test]
+fn a_first_pairing_keeps_its_local_link_with_the_control_feeds_on() {
+    local(async {
+        let (dir, mut peer, keys) = unpaired_local_profile().await;
+        let rt = Runtime::start_full(
+            dir,
+            None,
+            Arc::new(test_agent(&keys)),
+            |app| app.host_features.controls = true,
+            |env| env.with_install_settle(INSTALL_SETTLE),
+        )
+        .await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        grant_a_local_pairing(&mut peer, &mut op).await;
+        let verifier = Verifier::keys(&mut peer, "acct-new").await;
+        let generation = trust_gen(&rt.profile);
+        let certificate = verifier.certificate(&mut peer, generation).await;
+        let (question, _, _) = op.ask().await;
+        op.answer(question, AnswerValue::Yes).await;
+        op.printed("Waiting for your Mac").await;
+        peer.send(&certificate);
+        op.done().await.unwrap();
+        assert_eq!(op.custody_gen, Some(generation), "{:?}", op.printed);
+        assert!(verified_as(&rt.keys(), "acct-new"));
+        // Relay only from here on.
+        assert!(peer.drain(WAIT).await, "the local link is dropped");
+        rt.shutdown().await;
+    });
+}
+
+/// `K` after a pairing: a certificate whose signed state needs `K` with no
+/// grant beside it, so `atem pair` asks for it (`keyRequest`). The host is
+/// paired from the pin on, so its local link is dropped once the operation
+/// ended; the operation waits for the grant on its link (as `atem cred
+/// unlock` does), so a grant Astation sends a moment later is installed
+/// before the link goes. Before, the operation ended at the request and
+/// the grant was lost with the link, nothing asking for `K` again on it.
+#[test]
+fn a_pairing_installs_the_key_astation_grants_after_its_request() {
+    local(async {
+        let (dir, mut peer, keys) = unpaired_local_profile().await;
+        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        let rt = Runtime::start(dir, None, agent.clone()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        grant_a_local_pairing(&mut peer, &mut op).await;
+        let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
+        verifier.encryption_on = true;
+        let generation = trust_gen(&rt.profile);
+        let reveal = peer.next("verifyReveal").await;
+        let certificate = verifier.certificate_with(&reveal, generation);
+        let (question, _, _) = op.ask().await;
+        op.answer(question, AnswerValue::Yes).await;
+        op.printed("Waiting for your Mac").await;
+        peer.send(&certificate);
+        let request = peer.next("keyRequest").await;
+        assert_eq!(request["data"]["public_key"], reveal["data"]["device_pub"]);
+        // Astation answers a moment later (Touch ID needs none: the
+        // device's key is pinned).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let grant = verifier.key_grant(&reveal, [9u8; 32]);
+        // The link may be gone already (the failure this guards against).
+        let _ = peer.to_atem.send(serde_json::to_string(&grant).unwrap());
+        op.done().await.unwrap();
+        // Installed (by the operation, or by the link's handler had the
+        // link stayed): never lost with the link.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while agent.held_kid(ASTATION).unwrap().is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            agent.held_kid(ASTATION).unwrap().as_deref(),
+            Some("0a1b2c3d"),
+            "{:?}",
+            op.printed
+        );
+        rt.shutdown().await;
+    });
+}
+
+/// The pairing's `keyRequest` unanswered: the operation waits its bounded
+/// time, then ends verified with a warning saying `K` is asked for again.
+#[test]
+fn a_pairing_whose_key_request_goes_unanswered_warns() {
+    local(async {
+        let (dir, mut peer, keys) = unpaired_local_profile().await;
+        let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        let rt = Runtime::start_full(
+            dir,
+            None,
+            agent.clone(),
+            |_| {},
+            |env| env.with_key_grant_wait(Duration::from_millis(300)),
+        )
+        .await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        grant_a_local_pairing(&mut peer, &mut op).await;
+        let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
+        verifier.encryption_on = true;
+        let generation = trust_gen(&rt.profile);
+        let certificate = verifier.certificate(&mut peer, generation).await;
+        let (question, _, _) = op.ask().await;
+        op.answer(question, AnswerValue::Yes).await;
+        op.printed("Waiting for your Mac").await;
+        peer.send(&certificate);
+        peer.next("keyRequest").await;
+        op.done().await.unwrap();
+        assert!(
+            op.printed
+                .iter()
+                .any(|l| l == crate::pair_verify::KEY_NOT_GRANTED),
+            "{:?}",
+            op.printed
+        );
+        assert!(verified_as(&rt.keys(), "acct-new"));
+        assert_eq!(agent.held_kid(ASTATION).unwrap(), None);
         rt.shutdown().await;
     });
 }
@@ -1979,7 +2149,16 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
         .unwrap();
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         assert!(!agent.status().unwrap().unlocked, "the old keys, locked");
-        let rt = Runtime::start_full(dir, None, agent.clone(), |_| {}, |env| env).await;
+        // A broker pass between the install and the ceremony (#292's CI
+        // failure on a slow runner): the stale list makes the host paired.
+        let rt = Runtime::start_full(
+            dir,
+            None,
+            agent.clone(),
+            |_| {},
+            |env| env.with_install_settle(INSTALL_SETTLE),
+        )
+        .await;
         let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
@@ -2225,6 +2404,11 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
         );
         op.answer(question, AnswerValue::Yes).await;
         peer.send(&certificate);
+        // `K` asked for again, with the new device key; the operation
+        // installs the grant.
+        let request = peer.next("keyRequest").await;
+        assert_eq!(request["data"]["public_key"], reveal["data"]["device_pub"]);
+        peer.send(&verifier.key_grant(&reveal, [9u8; 32]));
         op.done().await.unwrap();
         assert_eq!(op.custody_gen, Some(generation));
         assert!(
@@ -2234,13 +2418,14 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
             "{:?}",
             op.printed
         );
-        // `K` asked for again, with the new device key.
-        let request = peer.next("keyRequest").await;
-        assert_eq!(request["data"]["public_key"], reveal["data"]["device_pub"]);
         assert!(
             op.printed
                 .iter()
                 .any(|l| l == "Encryption key requested from Astation")
+        );
+        assert_eq!(
+            agent.held_kid(ASTATION).unwrap().as_deref(),
+            Some("0a1b2c3d")
         );
         // The old files retired at the pin, the old plain keys deleted; the
         // agent holds the new keys.

@@ -592,6 +592,33 @@ pub(crate) async fn request_key_after_verification(
     }
 }
 
+/// How long `atem pair` and `atem pair verify` wait for the `keyGrant`
+/// their `keyRequest` asked for (as `atem cred unlock` does).
+pub(crate) const KEY_GRANT_WAIT: Duration = Duration::from_secs(15);
+
+/// The warning when Astation didn't answer `keyRequest` in time.
+pub(crate) const KEY_NOT_GRANTED: &str = "⚠️  Astation didn't send the encryption key yet; it's asked for again on a later connection (or run `atem cred unlock`).";
+
+/// After `keyRequest`: waits up to `wait` for Astation's `keyGrant`, held
+/// for `apply_held_encryption` with whatever else comes meanwhile (the
+/// verification applies them against the pins it set); whether it came
+/// before the wait ended or the link went.
+pub(crate) async fn await_key_grant(client: &mut AstationClient, wait: Duration) -> bool {
+    let grant = async {
+        loop {
+            match client.recv_message_async().await {
+                Some(message @ AstationMessage::KeyGrant { .. }) => {
+                    client.hold_encryption(message);
+                    return true;
+                }
+                Some(message) => client.hold_encryption(message),
+                None => return false,
+            }
+        }
+    };
+    tokio::time::timeout(wait, grant).await.unwrap_or(false)
+}
+
 /// What `atem pair` and `atem pair verify` end with when the verification
 /// failed. True for both: `atem pair` saved the pairing before it verified,
 /// and `atem pair verify` only runs on a pairing that exists. The reason is

@@ -194,15 +194,14 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     app.host_features = features;
     app.host_mode = Some(mode);
     // With the control feeds on (opted in; or not, with something kept
-    // from an earlier opt-in or a store that can't be read), or for unlock
-    // custody on a host with a pinned list (#234), its local
-    // link answers the Station's challenge that Astation's proxy forwards
-    // (design I.5.8). The broker sets it again at every pass, from the
-    // list as it opened (`HostBridge::custody_list`): only this first
-    // connect reads the pin file alone, and a list that then doesn't open
-    // (or an unpairing's leftover) answers no proof anyway (its route
-    // state is off). Set, the host is paired and connects only through the
-    // relay (the owner's decision of 2026-12-20), this first connect too.
+    // from an earlier opt-in or a store that can't be read), or with a
+    // pinned list (unlock custody, #234), the host is paired and connects
+    // only through the relay (the owner's decision of 2026-12-20), this
+    // first connect too; a local link is for `atem pair` alone, which
+    // holds it as its operation's from the install. The broker sets it
+    // again at every pass, from the list as it opened
+    // (`HostBridge::custody_list`): only this first connect reads the pin
+    // file alone.
     let pinned = profile
         .as_ref()
         .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());

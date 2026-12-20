@@ -237,8 +237,7 @@ mod tests {
     /// (`None` once Atem closed the socket).
     struct Peer {
         send: mpsc::UnboundedSender<AstationMessage>,
-        /// Text sent as it is (the Station's messages Astation's proxy
-        /// forwards).
+        /// Text sent as it is (the Station's messages).
         raw: mpsc::UnboundedSender<String>,
         recv: mpsc::UnboundedReceiver<Option<AstationMessage>>,
         /// The temp profile stands in for the user's (src/test_profile.rs).
