@@ -698,14 +698,13 @@ impl App {
                     self.astation_connect_error = None;
                     self.pairing_unreadable = None;
                     // Astation authenticated a relay link: a suspension is
-                    // lifted; a local link keeps a relay's record and
-                    // takes what its own connect read (III.5).
-                    match self.astation_client.via() {
-                        Some(crate::websocket_client::LinkVia::Local) => {
-                            let read = self.astation_client.take_connect_suspension();
-                            self.local_link_suspension(read);
-                        }
-                        _ => self.suspension_lifted(),
+                    // lifted; a local link (no Station on it) keeps a
+                    // relay's record (III.5).
+                    if !matches!(
+                        self.astation_client.via(),
+                        Some(crate::websocket_client::LinkVia::Local)
+                    ) {
+                        self.suspension_lifted();
                     }
                     self.pairing_code = code;
                     self.rebuild_menu();

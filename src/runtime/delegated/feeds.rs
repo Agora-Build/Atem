@@ -772,13 +772,6 @@ impl FeedStore {
         }
     }
 
-    /// A local link's suspension ended (III.5, [`AckBook::on_resumed`]).
-    pub fn acks_resumed(&mut self) {
-        if let Some(book) = self.mem.acks.as_mut() {
-            book.on_resumed();
-        }
-    }
-
     /// The acknowledgments' state, for the state dump (debug builds).
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn acks_dump(&self) -> Option<Value> {

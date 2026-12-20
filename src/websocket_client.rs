@@ -716,8 +716,9 @@ pub struct AstationClient {
     /// A Station's `service_suspended` (its proof's refusal, or the open
     /// link's notice) read while the connect path authenticated the link
     /// (the delegated host-work design III.5): its text. A relay link's
-    /// connect then fails ([`ServiceSuspendedError`]); a local link keeps
-    /// it for the App (`take_connect_suspension`).
+    /// connect then fails ([`ServiceSuspendedError`]). A local link
+    /// (Astation's `:8080`, which no longer proxies the Station) never
+    /// reads it.
     connect_suspension: Option<String>,
     /// The names the runtime announces (`HostFeatures::announced`, as its
     /// start decided them: `host.senders` with the `[host_senders]` opt-in
@@ -933,14 +934,6 @@ impl AstationClient {
         if let Some(flag) = &self.route_retired {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-    }
-
-    /// A `service_suspended` read while the connect path authenticated a
-    /// link that connected anyway (Astation's local link, which the
-    /// Station's suspension never closes; the delegated host-work design
-    /// III.5), for the App to record; taken once.
-    pub(crate) fn take_connect_suspension(&mut self) -> Option<String> {
-        self.connect_suspension.take()
     }
 
     /// The relay link's route, in its reader, answers nothing more on this
@@ -2415,11 +2408,12 @@ impl AstationClient {
                 }
             }
             // The delegated host-work design III.5: the Station's notice
-            // while Astation authenticates the link is the connect's, and
-            // ends a relay link's wait (Astation's local link stays).
+            // while Astation authenticates a relay link is the connect's,
+            // and ends its wait. A local link carries none (Astation no
+            // longer proxies the Station): ignored there.
             if let AstationMessage::ServiceSuspended(text) = &msg {
-                self.connect_suspension = Some(text.clone());
                 if self.route_wait.is_some() {
+                    self.connect_suspension = Some(text.clone());
                     return Ok(None);
                 }
                 continue;

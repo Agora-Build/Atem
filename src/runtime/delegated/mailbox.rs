@@ -2,7 +2,7 @@
 //! calls"; the delegated host-work design II.4.2, II.4.3, II.5), behind
 //! `host.senders` (the `[host_senders]` opt-in, or the debug-only hook; with
 //! `host.delegated`): the host's own mailbox on its Station, read over the
-//! host's Station link (relay, local `:8080` or routed: [`super::station`]),
+//! host's Station link (relay or routed: [`super::station`]),
 //! as the feed's sync reads the control feed ([`super::sync`]). Pure: the
 //! store's committed cursor is handed in ([`MailboxClient::observe`]) and
 //! its writes are the bridge's (`mail_pass.rs`, [`super::mailbox_store`]).
@@ -201,9 +201,6 @@ pub struct Outgoing {
 enum Resync {
     Refused,
     Fault(&'static str),
-    /// The Station suspended this host's service on Astation's local link
-    /// (the delegated host-work design III.5): as a refusal.
-    Suspended,
 }
 
 /// The live `mailbox_sync`, and what it was captured with.
@@ -272,15 +269,6 @@ pub struct MailboxClient {
     /// relay or routed one (III.5): as `moved`, nothing more on it.
     suspended: bool,
     suspensions: u64,
-    /// `dones_refused` is a local link's suspension's, which ends with its
-    /// resynchronization (review M2); a refusal's holds for the link
-    /// generation.
-    dones_held_by_suspension: bool,
-    /// A suspension on Astation's local link is in effect on this link
-    /// generation: its end is owed whatever refusal or fault comes
-    /// meanwhile (review N1), at the first page asked after the latest of
-    /// them that commits.
-    suspension_hold: bool,
     /// The host's monotonic clock at the last tick (ms).
     now: u64,
     announced: Option<MailboxHead>,
@@ -536,8 +524,6 @@ impl MailboxClient {
         self.dones_refused = false;
         self.retired_refused = false;
         self.refusals_echoed = false;
-        self.dones_held_by_suspension = false;
-        self.suspension_hold = false;
         if now.map(|(_, socket)| socket) != self.socket {
             self.moved = false;
             self.suspended = false;
@@ -555,33 +541,19 @@ impl MailboxClient {
         self.moved = true;
     }
 
-    /// The Station suspended this host's service on the link (the
-    /// delegated host-work design III.5): every live sync and done is
-    /// retired (the owed dones go again on the next link). `socket_ends`
-    /// (a relay or routed link): nothing more is synced or marked done on
-    /// that socket, as after an identity change. Else (Astation's local
-    /// link) as a refusal of both calls: no sync before a `heads` past the
-    /// backoff, and no done until the page asked after it reads (the
-    /// Station serving the link again).
-    pub fn on_suspended(&mut self, socket_ends: bool) {
+    /// The Station suspended this host's service on the link, a relay or
+    /// routed one (the delegated host-work design III.5): every live sync
+    /// and done is retired (the owed dones go again on the next link), and
+    /// nothing more is synced or marked done on that socket, as after an
+    /// identity change.
+    pub fn on_suspended(&mut self) {
         if self.link_gen.is_none() {
             return;
         }
         self.suspensions += 1;
         self.retire_all();
-        if socket_ends {
-            self.announced = None;
-            self.suspended = true;
-        } else {
-            self.resync = Some(Resync::Suspended);
-            self.refused_at = Some(self.now);
-            self.epoch += 1;
-            self.suspension_hold = true;
-            if !self.dones_refused {
-                self.dones_refused = true;
-                self.dones_held_by_suspension = true;
-            }
-        }
+        self.announced = None;
+        self.suspended = true;
     }
 
     /// The pass's monotonic time: a live call unanswered for 35 s is
@@ -607,7 +579,7 @@ impl MailboxClient {
         for id in late {
             self.retire_done(&id);
         }
-        if !matches!(self.resync, Some(Resync::Refused | Resync::Suspended)) {
+        if !matches!(self.resync, Some(Resync::Refused)) {
             self.ask(true);
         }
     }
@@ -744,13 +716,6 @@ impl MailboxClient {
         self.pages += 1;
         let page = applying.page;
         if applying.epoch == self.epoch {
-            // A local link's suspension ends with its resynchronization,
-            // whatever refusals or faults came meanwhile (review N1): the
-            // dones it held go (review M2).
-            if std::mem::take(&mut self.suspension_hold) && self.dones_held_by_suspension {
-                self.dones_refused = false;
-                self.dones_held_by_suspension = false;
-            }
             self.resync = None;
         }
         if page.through > page.after {
@@ -853,12 +818,6 @@ impl MailboxClient {
         };
         self.alert(Alert::DoneRefused, text.into());
         self.dones_refused = true;
-        // One while a suspension is in effect is the suspension's (the
-        // suspended Station refuses the link's calls): its hold stays the
-        // suspension's, ending with it (review N1).
-        if !self.suspension_hold {
-            self.dones_held_by_suspension = false;
-        }
         for id in self.live_done_ids() {
             self.retire_done(&id);
         }
@@ -1045,9 +1004,6 @@ impl MailboxClient {
             }
             Some(Resync::Fault(code)) => {
                 return Some(format!("Station sent a mailbox page it shouldn't ({code})"));
-            }
-            Some(Resync::Suspended) => {
-                return Some("the Station suspended this host's service; retrying".into());
             }
             None => {}
         }

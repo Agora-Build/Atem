@@ -82,10 +82,12 @@ fn base_env(pairs: &[(&str, &str)]) -> LaunchEnv {
     LaunchEnv(out)
 }
 
-/// The fakes' status checks: a loaded runner may start a Python fake
-/// slowly (the Intel macOS runner read `not_checked` within
-/// [`STATUS_TIMEOUT`] while the fake answered right when asked again), and
-/// these tests are about the answers; the hang test keeps the timeout.
+/// The fakes' status checks: these tests are about the answers; the hang
+/// test keeps the timeout. (The Intel macOS runner's `not_checked` after
+/// the whole timeout, first [`STATUS_TIMEOUT`], then this, while the fake
+/// answered right when asked again, wasn't a slow start: the check waited
+/// for its pipes' end, which a child another test spawned held open,
+/// `a_status_check_never_waits_for_a_pipe_held_outside_its_group`.)
 const PATIENT: Duration = Duration::from_secs(90);
 
 /// [`oauth_check`] with [`PATIENT`], and how long it took.
@@ -931,6 +933,50 @@ fn a_status_check_that_hangs_is_not_checked() {
         gone
     });
     assert!(gone, "the status check's child {pid} outlived it");
+}
+
+/// The CI flake behind `the_fake_clis_answer_the_status_check` (Intel
+/// macOS, `not_checked` after the whole timeout): a process outside the
+/// status command's group that holds its output pipes open (there, a child
+/// another test's thread spawned while the pipes were being made, which
+/// inherited them before close-on-exec was set; here, a child of the
+/// command that left its group) is never waited for: once the command
+/// exited and nothing of its group is left, its answer is read from what
+/// the pipes hold, at once.
+#[test]
+fn a_status_check_never_waits_for_a_pipe_held_outside_its_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    // `setsid` with no utility of its own on macOS: Python's.
+    let holder = "import os, time; os.setsid(); time.sleep(30)";
+    let bin = script(
+        dir.path(),
+        "claude",
+        &format!(
+            "python3 -c '{holder}' &\necho $! > {:?}\nprintf '%s' '{SIGNED_IN}'",
+            pid_file.to_str().unwrap()
+        ),
+    );
+    let started = Instant::now();
+    let check = status(
+        Provider::Claude,
+        &bin,
+        &base_env(&[]),
+        dir.path(),
+        Duration::from_secs(20),
+    );
+    let took = started.elapsed();
+    let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Still holding the pipes: no end ever came.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert_eq!(check, Check::SignedIn, "after {took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(alive, "the holder outlived the check, as a stranger does");
 }
 
 #[test]

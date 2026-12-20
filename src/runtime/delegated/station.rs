@@ -12,9 +12,11 @@
 //! `control_ack`, no mailbox call (those keep their own gates), and a feed
 //! message it never asked for is ignored ([`Station::set_feeds`]).
 //!
-//! The link is whichever the host has: the relay (Astation authenticating
-//! it), Astation's local `:8080` (which proxies the calls to the Station),
-//! or a routed relay link with no Astation (§R9.7b). Its Station is the
+//! The link is the host's relay link: Astation authenticating it, or
+//! routed with no Astation (§R9.7b). A local link (Astation's `:8080`,
+//! for pairing only since the owner's decision of 2026-12-20) carries no
+//! Station link: Astation no longer proxies the Station's calls. Its
+//! Station is the
 //! selected Station ([`StationLink::origin`]). A new link generation starts
 //! afresh: the fetch in flight doesn't carry over, a refusal's backoff
 //! ends, and the live `control_sync` is retired by its id (a page that
@@ -53,11 +55,8 @@
 //! anything read on it reopen a gate, until a link on a new socket. Station
 //! messages read in the same pass before the notice are dropped with it
 //! (fail closed: the cursor didn't move, so their records are read again
-//! after the restore). On Astation's local link (which stays): as a
-//! refusal of every call kind, its 30-second backoff included, its
-//! acknowledgment and done holds ending once the Station serves the link
-//! again. Never a trust or state change (no cursor, mark, fence or
-//! identity moves). **Atem's proposal (#120 7207832274), agreed with
+//! after the restore). Never a trust or state change (no cursor, mark,
+//! fence or identity moves). **Atem's proposal (#120 7207832274), agreed with
 //! Astation (#120 7212501350 and 7213560895).**
 use super::fetch::{DeviceListFetch, FetchApply};
 use super::mailbox::MailboxClient;
@@ -80,13 +79,11 @@ use serde_json::{Value, json};
 /// A refusal's runtime.log line at most this often per kind (Decision 20).
 const REFUSAL_LOG_EVERY_MS: u64 = 60 * 60 * 1000;
 
-/// How the host's link reaches its Station.
+/// How the host's relay link reaches its Station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
     /// The relay, Astation authenticating the link.
     Relay,
-    /// Astation's local link (`:8080`), which proxies the calls.
-    Local,
     /// A relay link routed on the host's route proof, no Astation (§R9.7b).
     Routed,
 }
@@ -95,7 +92,6 @@ impl LinkKind {
     pub fn as_str(self) -> &'static str {
         match self {
             LinkKind::Relay => "relay",
-            LinkKind::Local => "local",
             LinkKind::Routed => "routed",
         }
     }
@@ -113,9 +109,8 @@ pub struct StationLink {
     pub socket: u64,
     pub kind: LinkKind,
     /// The selected Station's origin (`station_route::destination`,
-    /// normalized by `normalize_relay`), whatever the link: Astation's
-    /// `:8080` proxies to it. `None` when the selection can't be read: no
-    /// feed is this host's own Station's then (fail closed).
+    /// normalized by `normalize_relay`). `None` when the selection can't be
+    /// read: no feed is this host's own Station's then (fail closed).
     pub origin: Option<String>,
 }
 
@@ -228,8 +223,7 @@ pub enum NativeKnown {
 /// (§11.4): nothing read on that socket counts until a new one.
 pub const NATIVE_MOVED: &str = "this host's identity changed";
 /// [`NativeKnown::Unknown`]: the Station suspended this host's service
-/// (III.5): a relay or routed socket's until a new socket, Astation's local
-/// link's until its feed is read again.
+/// on the link's socket (III.5): until a new socket.
 pub const NATIVE_SUSPENDED: &str = "the Station suspended this host's service";
 /// [`NativeKnown::Unknown`]: no Station link while the channel layer is up
 /// (Astation authenticating the link again over its open socket, its
@@ -756,9 +750,8 @@ impl Station {
     }
 
     /// A Station's message on the link (`bytes` as received), with the
-    /// route counts on its socket when the link's reader (or, for
-    /// Astation's local link, the App) read it (`stamp`; none: not known,
-    /// read as now): a `heads` tells of the native mailbox by them
+    /// route counts on its socket when the link's reader read it (`stamp`;
+    /// none: not known, read as now): a `heads` tells of the native mailbox by them
     /// (designs/offline-tasks.md §3.7); `applied`: the device list's head
     /// (`None`: no list, nothing to fetch), and its deferral (`deferred`,
     /// the deferred entry's `seq`).
@@ -1018,27 +1011,21 @@ impl Station {
     }
 
     /// The Station suspended this host's service on the link (III.5; the
-    /// module docs): a relay or routed link's socket ends its association,
-    /// Astation's local link takes it as a refusal of every call kind.
-    /// Whether there was a link to apply it to.
+    /// module docs): the link's socket ends its association. Whether there
+    /// was a link to apply it to.
     pub fn on_suspended(&mut self, text: &str) -> bool {
         let Some(link) = self.link.clone() else {
             return false;
         };
         self.suspensions += 1;
-        let socket_ends = link.kind != LinkKind::Local;
-        self.feed.on_suspended(text, socket_ends);
-        self.mailbox.on_suspended(socket_ends);
-        self.native.on_suspended(socket_ends);
-        self.puts.on_suspended(socket_ends);
-        self.custody.on_suspended(socket_ends);
-        if socket_ends {
-            // The fetch in flight is carried nowhere; its pacing kept.
-            self.fetch = self.fetch.next_generation();
-            self.suspended = Some(link.socket);
-        } else {
-            self.fetch.on_refused();
-        }
+        self.feed.on_suspended(text);
+        self.mailbox.on_suspended();
+        self.native.on_suspended();
+        self.puts.on_suspended();
+        self.custody.on_suspended();
+        // The fetch in flight is carried nowhere; its pacing kept.
+        self.fetch = self.fetch.next_generation();
+        self.suspended = Some(link.socket);
         true
     }
 
@@ -1227,35 +1214,6 @@ mod tests {
             Some(MembershipFetch { after: 3 })
         );
         assert_eq!(s.dump()["suspensions"], 1);
-    }
-
-    /// III.5 on Astation's local link (which stays): as a refusal of every
-    /// call kind; the fetch in flight retired, none asked before the
-    /// backoff ends, then fetched again on the same link.
-    #[test]
-    fn a_suspension_on_the_local_link_is_a_refusal() {
-        let mut s = Station::new();
-        s.sync_link(
-            Some(1),
-            1,
-            || LinkKind::Local,
-            || Some("https://s.test".into()),
-        );
-        s.tick(1_000, Some(head(3)), None);
-        assert_eq!(
-            fetched(s.receive(&heads(5), Some(head(3)), None)),
-            Some(MembershipFetch { after: 3 })
-        );
-        assert!(s.on_suspended(TEXT));
-        assert_eq!(s.dump()["fetch"]["in_flight"], Value::Null);
-        assert!(!s.feed.socket_ended());
-        s.tick(2_000, Some(head(3)), None);
-        assert_eq!(fetched(s.receive(&heads(5), Some(head(3)), None)), None);
-        s.tick(1_000 + 31_000, Some(head(3)), None);
-        assert_eq!(
-            fetched(s.receive(&heads(5), Some(head(3)), None)),
-            Some(MembershipFetch { after: 3 })
-        );
     }
 
     /// The host identity in trust generation `host_trust_gen`.
@@ -1831,40 +1789,6 @@ mod tests {
         s.receive(&heads(5), None, None);
         s.receive(&heads(5), None, None);
         assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
-        // F3: a suspension on the local link, read by the App after an
-        // announcement the bridge's last copy didn't have yet (both in one
-        // App read): the live contact, its retirement after that
-        // announcement, keeps it retired, whatever the stale copy said.
-        let mut s = Station::with_features(false, true);
-        s.sync_link(
-            Some(1),
-            1,
-            || LinkKind::Local,
-            || Some("https://s.test".into()),
-        );
-        s.on_route(contact(1));
-        s.receive(&heads(5), None, None);
-        s.receive(&heads(5), None, None);
-        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
-        assert!(s.on_suspended(TEXT));
-        s.on_route(RouteContact {
-            retirements: 3,
-            ..contact(2)
-        });
-        // Its hold ends with the link generation (here); still retired.
-        s.sync_link(
-            Some(2),
-            1,
-            || LinkKind::Local,
-            || Some("https://s.test".into()),
-        );
-        s.receive(&heads(5), None, None);
-        s.receive(&heads(5), None, None);
-        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
-        s.on_route(contact(3));
-        s.receive(&heads(5), None, None);
-        s.receive(&heads(5), None, None);
-        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
     }
 
     /// The re-review's F4: a `heads` is judged by the route counts it was
@@ -2004,10 +1928,9 @@ mod tests {
     }
 
     /// The gate's ruling (row 5's re-review): an identity change on the
-    /// live link and a suspension (a relay socket's, or a local link's
-    /// until its feed is read again: here, until its generation ends) leave
-    /// the native mailbox not known, whatever was told before; a new socket
-    /// (or, on the local link, generation) reads it again.
+    /// live link and a suspension of a relay socket leave the native
+    /// mailbox not known, whatever was told before; a new socket reads it
+    /// again.
     #[test]
     fn an_identity_change_or_a_suspension_leaves_the_native_mailbox_unknown() {
         let mut s = Station::with_features(false, true);
@@ -2040,42 +1963,6 @@ mod tests {
             || Some("https://s.test".into()),
         );
         assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_HEADS));
-
-        let mut s = Station::with_features(false, true);
-        s.sync_link(
-            Some(1),
-            1,
-            || LinkKind::Local,
-            || Some("https://s.test".into()),
-        );
-        s.on_route(contact(1));
-        s.receive(&heads(5), None, None);
-        s.receive(&heads(5), None, None);
-        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
-        assert!(s.on_suspended(TEXT));
-        // The App counted the notice as a retirement in the route's cell
-        // (F3).
-        s.on_route(RouteContact {
-            retirements: 2,
-            ..contact(1)
-        });
-        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_SUSPENDED));
-        s.receive(&heads(5), None, None);
-        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_SUSPENDED));
-        s.sync_link(
-            Some(2),
-            1,
-            || LinkKind::Local,
-            || Some("https://s.test".into()),
-        );
-        s.receive(&heads(5), None, None);
-        // The suspension retired the announcement (R1): this host's next
-        // tells again.
-        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
-        s.on_route(contact(2));
-        s.receive(&heads(5), None, None);
-        s.receive(&heads(5), None, None);
-        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
     }
 
     /// host-work-v1 §11.5 rule 6: with `host.senders` on, `heads` is read

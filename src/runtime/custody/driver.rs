@@ -78,8 +78,8 @@
 //! custodian is excused: it no longer holds the completion back, though it
 //! is still put again while the rotation runs. The waits for a `heads` (a
 //! retired put's slot, a fresh fetch) rely on the Station repeating its
-//! `heads`: after the route proof and every 30 s, on the relay and through
-//! Astation's proxy (Astation's item 5, #234 7777373284).
+//! `heads`: after the route proof and every 30 s, on the relay (Astation's
+//! item 5, #234 7777373284).
 //!
 //! **Completion**: once every custodian at the committed head is done or
 //! excused (one done at least), `custody_complete`; a `follow_up` begins
@@ -134,19 +134,37 @@ pub struct ListFacts {
     pub head_seq: u64,
     /// This host's generation at the head (none: no `add_host` in effect).
     pub host_trust_gen: Option<u64>,
+    /// This host was removed from the list at its head
+    /// (`membership::host_removed_at`, the one predicate the route and
+    /// `atem status` read too).
+    pub host_removed: bool,
     /// The custodians at the head (`custody::custodians`).
     pub custodians: Vec<String>,
     /// Why no copy may be written now: frozen, held, faulted, or stopped at
-    /// a deferred entry (ruling O3).
+    /// a deferred entry ([`DEFERRED_STOP`]; ruling O3).
     pub unreconciled: Option<String>,
 }
+
+/// [`ListFacts::unreconciled`] for a list stopped at a deferred entry: no
+/// state of the list's own (its committed head is open).
+pub const DEFERRED_STOP: &str = "stopped at a deferred entry";
 
 impl ListFacts {
     /// This host isn't in the list at its head (a `remove_host` of it,
     /// `membership::host_removed_at`): custody stopped, no copy goes and no
     /// rotation begins; `atem status` says to pair again.
     pub fn removed(&self) -> bool {
-        self.host_trust_gen.is_none()
+        self.host_removed
+    }
+
+    /// Removed, as `atem status` says it: only of a list whose own state
+    /// (frozen, held, faulted) doesn't come first.
+    fn removed_shown(&self) -> bool {
+        self.host_removed
+            && self
+                .unreconciled
+                .as_deref()
+                .is_none_or(|why| why == DEFERRED_STOP)
     }
 
     /// No copy may be written on it now: not reconciled (ruling O3), or
@@ -1027,14 +1045,21 @@ impl Driver {
             if self.run.is_some() {
                 self.lose_run(out);
             }
-            self.say(
-                out,
-                "foreign",
+            // On a host its list removed no rotation begins, so none
+            // abandons it.
+            let removed = facts.list.as_ref().is_some_and(ListFacts::removed);
+            let line = if removed {
+                format!(
+                    "custody epoch {} of generation {} (the cred agent still holds it) is left as it is: this host was removed from the device list, so no rotation begins",
+                    record.epoch, record.host_trust_gen
+                )
+            } else {
                 format!(
                     "custody epoch {} of generation {} (the cred agent still holds it) isn't this host's committed generation's: the next rotation abandons it",
                     record.epoch, record.host_trust_gen
-                ),
-            );
+                )
+            };
+            self.say(out, "foreign", line);
             self.foreign = Some(Foreign {
                 host_trust_gen: record.host_trust_gen,
                 epoch: record.epoch,
@@ -1533,8 +1558,8 @@ impl Driver {
             return crate::memory::custody::BEFORE_CUSTODY_LINE.into();
         }
         // Removed from its own list: whatever it sealed last, custody
-        // stopped.
-        if facts.list.as_ref().is_some_and(ListFacts::removed) {
+        // stopped (the list's own state, said first, aside).
+        if facts.list.as_ref().is_some_and(ListFacts::removed_shown) {
             return crate::session_protocol::membership::HOST_REMOVED_CUSTODY.into();
         }
         let pending = |text: String| {

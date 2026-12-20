@@ -1,9 +1,9 @@
 //! The mailbox calls of host senders (host-work-v1 §11.5, "The mailbox
 //! calls"; delegated host-work design II.4.3) through the bindings: the
 //! strict readers of both directions, the one correlation decision and an
-//! object's identity in its mailbox, for Astation's `:8080` proxy (which
-//! forwards the original bytes and matches each answer to the call it
-//! forwarded) and for Station builders. A host makes these calls only with
+//! object's identity in its mailbox, for Station builders (Astation's
+//! `:8080` proxy, which used them to forward the calls, is gone since the
+//! owner's decision of 2026-12-20). A host makes these calls only with
 //! `host.senders` on (`[host_senders] enabled = true`, a release opt-in,
 //! default off; or a debug build's hook).
 //!
@@ -478,8 +478,7 @@ pub fn relay_mailbox_decode_to_host(message: String) -> Result<RelayMailboxToHos
 /// `mailbox_done_result` against a `mailbox_done` (`RequestId`, `MailboxId`,
 /// `Position`). An answer of another call's kind, and a refusal (which names
 /// a call kind, never a request), is `Invalid{wrong_message}`: it answers no
-/// call. The one matching decision the host and Astation's `:8080` proxy
-/// share.
+/// call. The one matching decision, here so every reader takes the same.
 ///
 /// It compares the two messages only. The caller compares the rest of what
 /// it captured with the call (the authenticated link generation, the

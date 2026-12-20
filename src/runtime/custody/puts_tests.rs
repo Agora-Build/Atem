@@ -255,28 +255,21 @@ fn an_unanswered_put_is_retired_after_35_s_and_goes_again_at_the_next_heads() {
     ));
 }
 
-/// The Station suspended this host's service (the delegated host-work
-/// design III.5): every live put retired; on a relay or routed link
-/// (`socket_ends`) nothing more is put on that socket, a new socket's
-/// `heads` first; on Astation's local link (which stays) the copies go
-/// again at the link's next `heads`.
+/// The Station suspended this host's service on a relay or routed link
+/// (the delegated host-work design III.5): every live put retired (its
+/// answer drained, its copy lapsed), and nothing more is put on that
+/// socket, a new socket's `heads` first.
 #[test]
 fn a_suspension_retires_every_put() {
     let log = log();
     let mut c = client();
     c.put(&copy(&log, MAC, 1)).unwrap();
     let put = c.outgoing().remove(0);
-    c.on_suspended(false);
+    c.on_suspended();
     assert_eq!(
         c.on_result(&answer(&put, Outcome::Stored)),
         Answered::Drained
     );
-    assert_eq!(c.take_lapsed(), [slot(MAC)]);
-    c.put(&copy(&log, MAC, 1)).unwrap();
-    assert!(c.outgoing().is_empty());
-    c.on_heads();
-    assert_eq!(c.outgoing().len(), 1, "the local link's next heads");
-    c.on_suspended(true);
     assert_eq!(c.take_lapsed(), [slot(MAC)]);
     c.on_heads();
     assert!(!c.ready(), "nothing more on that socket");

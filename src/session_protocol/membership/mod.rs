@@ -538,35 +538,49 @@ pub const HOST_REMOVED_AUTHORIZATION: &str =
 /// still be Astation's, never an r9 route.
 pub const HOST_REMOVED_RELAY: &str = "Astation only; no r9 route: removed from the device list";
 
+/// What it adds instead on a link the relay routed (no Astation) before the
+/// removal: the relay still holds it, but nothing is served on it.
+pub const HOST_REMOVED_ROUTED: &str = "nothing served: removed from the device list";
+
+/// A committed removal of this host from its device list
+/// ([`host_removed_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostRemoved {
+    /// The `seq` of the latest `remove_host` naming the host; none when no
+    /// entry does (never with a verified pin, whose list held its
+    /// `add_host`: then nothing is claimed of an entry).
+    pub seq: Option<u64>,
+}
+
 /// Whether this host, pinned as `host_id`, was removed from the committed
 /// list `m`: the list no longer holds it (`Membership::host` is `None`; a
-/// pinned list held its `add_host`). `Some(seq)` of the latest
-/// `remove_host` naming it (the head when none does), else `None`. The one
-/// predicate the device list's status, the route, custody and `atem
-/// status` read.
-pub fn host_removed_at(m: &Membership, host_id: &str) -> Option<u64> {
+/// pinned list held its `add_host`), with the `seq` of the latest
+/// `remove_host` naming it, if one does. The one predicate the device
+/// list's status, the route, custody and `atem status` read. It reads the
+/// committed head only: a reader says what the list's own state (frozen,
+/// held, faulted, a write to replay) says first, and "removed" only of an
+/// open list.
+pub fn host_removed_at(m: &Membership, host_id: &str) -> Option<HostRemoved> {
     if m.host(host_id).is_some() {
         return None;
     }
-    let head = m.head().seq;
-    Some(
-        (1..=head)
-            .rev()
-            .find(|seq| {
-                matches!(
-                    m.entry(*seq).map(|e| &e.action),
-                    Some(Action::RemoveHost { host_id: removed }) if removed == host_id
-                )
-            })
-            .unwrap_or(head),
-    )
+    let seq = (1..=m.head().seq).rev().find(|seq| {
+        matches!(
+            m.entry(*seq).map(|e| &e.action),
+            Some(Action::RemoveHost { host_id: removed }) if removed == host_id
+        )
+    });
+    Some(HostRemoved { seq })
 }
 
-/// The `Device list:` text of a removed host ([`host_removed_at`]).
-pub fn host_removed_text(seq: u64) -> String {
-    format!(
-        "{HOST_REMOVED} (remove_host at seq {seq}); remote access is off; re-pair: atem unpair, then atem pair"
-    )
+/// The `Device list:` text of a removed host ([`host_removed_at`]): the
+/// `remove_host` entry that removed it, when one names it.
+pub fn host_removed_text(removed: HostRemoved) -> String {
+    let entry = removed
+        .seq
+        .map(|seq| format!(" (remove_host at seq {seq})"))
+        .unwrap_or_default();
+    format!("{HOST_REMOVED}{entry}; remote access is off; re-pair: atem unpair, then atem pair")
 }
 
 /// The device list's use of its limits for `atem status` (D23): `N/1024
@@ -2777,9 +2791,6 @@ pub fn passive_status(
             pending,
         ));
     }
-    if let Some(seq) = host_removed_at(&m, &pin.host_id) {
-        return Some(("removed", host_removed_text(seq), capacity, pending));
-    }
     if store::present(&pairing.carriage) || store::present(&pairing.intent) {
         return Some((
             "replay",
@@ -2790,6 +2801,11 @@ pub fn passive_status(
             capacity,
             pending,
         ));
+    }
+    // The list's own state first (above): "removed" is a reading of an
+    // open committed head.
+    if let Some(removed) = host_removed_at(&m, &pin.host_id) {
+        return Some(("removed", host_removed_text(removed), capacity, pending));
     }
     Some((
         "open",

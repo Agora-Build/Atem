@@ -155,13 +155,22 @@ impl Rig {
         (sid, fake)
     }
 
-    /// The person at the terminal answered the agent's own dialog and says
-    /// so (prefix, then `a`): no tool result ends a wait by itself.
-    fn answered_here(&self, sid: &str) {
+    /// The person at the terminal answers the agent's own dialog for its
+    /// tool call `n` (`terminal-yes-<n>`: the tool runs) and says so
+    /// (prefix, then `a`): no tool result ends a wait by itself. The tool
+    /// that ran while the approval waits has the worker tell the attached
+    /// frontend how to say so (`ANSWER_HINT`), a notice that replaces the
+    /// frontend's own on its status row: the frontend attaches first and
+    /// the key goes once the hint is shown, so no hint lands after the
+    /// frontend's notice (the CI flake: "Marked …" replaced before the
+    /// screen was read).
+    fn answered_here(&self, sid: &str, fake: &Path, n: u32) {
         let mut frontend = self
             .sandbox
             .spawn(&["agent", "attach", sid], &self.sandbox.home, &[]);
         frontend.shows("?:help");
+        std::fs::write(fake.join(format!("terminal-yes-{n}")), "").unwrap();
+        frontend.shows("A tool ran while an approval waits");
         frontend.send(b"\x1da");
         frontend.shows("Marked the waiting approvals as answered here");
         frontend.detach();
@@ -436,8 +445,7 @@ fn an_approval_reaches_the_relay_sealed_for_the_phone_and_the_mac() {
     assert_eq!(mac_plain, phone_plain);
     assert!(hs[0].open(keys, &enc("dev-phone"), "dev-phone").is_err());
     // The answer closes it: a resolved hint follows (and no r8 push).
-    std::fs::write(fake.join("terminal-yes-1"), "").unwrap();
-    rig.answered_here(&sid);
+    rig.answered_here(&sid, &fake, 1);
     let resolved = expect_relay(&mut router, WAIT);
     let r = rig.hints(&resolved);
     assert!(matches!(
@@ -641,8 +649,7 @@ fn a_late_approval_within_15_s_of_expiry_is_suppressed() {
         "{}",
         rig.runtime_log()
     );
-    std::fs::write(fake.join("terminal-yes-1"), "").unwrap();
-    rig.answered_here(&sid);
+    rig.answered_here(&sid, &fake, 1);
     let resolved = expect_relay(&mut router, WAIT);
     assert!(matches!(
         rig.hints(&resolved)[0].state(),
@@ -724,8 +731,7 @@ fn a_device_removed_mid_approval_gets_no_more_hints() {
         "{}",
         rig.runtime_log()
     );
-    std::fs::write(fake.join("terminal-yes-1"), "").unwrap();
-    rig.answered_here(&sid);
+    rig.answered_here(&sid, &fake, 1);
     let resolved = expect_relay(&mut router, WAIT);
     assert!(matches!(
         rig.hints(&resolved)[0].state(),

@@ -494,8 +494,8 @@ pub fn relay_control_sync_result(
 /// `control_sync` text `call`, each read strictly by its own reader
 /// (`Invalid{code}` if either isn't one): `Answers` when both carry the
 /// same `request_id`, origin, feed (when the call named one) and `after`,
-/// else the first field that differs. The one matching decision the host
-/// and Astation's `:8080` proxy share.
+/// else the first field that differs. The one matching decision, here so
+/// every reader takes the same.
 ///
 /// It compares the two messages only. The caller compares the rest of
 /// what it captured with the call: the authenticated link generation (a

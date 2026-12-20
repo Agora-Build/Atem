@@ -5074,7 +5074,7 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
 fn a_host_its_list_removed_answers_no_host_challenge_and_says_so() {
     use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
     use crate::session_protocol::membership::{
-        HOST_REMOVED, HostPin, MembershipHost, host_removed_text, passive_status,
+        HOST_REMOVED, HostPin, HostRemoved, MembershipHost, host_removed_text, passive_status,
     };
     use crate::session_protocol::r9::route::{self, LinkRoute, RouteState};
     use atem_client::host_route::HostChallenge;
@@ -5112,7 +5112,9 @@ fn a_host_its_list_removed_answers_no_host_challenge_and_says_so() {
     );
     let status = bridge.device_list_status().expect("a pinned list");
     assert_eq!(status.state, "removed");
-    let expected = host_removed_text(removed_at);
+    let expected = host_removed_text(HostRemoved {
+        seq: Some(removed_at),
+    });
     assert_eq!(
         expected,
         format!(
@@ -5123,6 +5125,201 @@ fn a_host_its_list_removed_answers_no_host_challenge_and_says_so() {
     // The files, with no runtime: the same.
     let (state, passive, _, _) = passive_status(&pairing).expect("the files");
     assert_eq!((state, passive), ("removed", expected));
+}
+
+/// #292's review: a host the list removed while the runtime runs, its
+/// host channel key loaded (the list was open at the start): once the
+/// `remove_host` of it commits, the route is off and no challenge is
+/// answered, though the key is still loaded.
+#[test]
+fn a_host_removed_while_it_runs_signs_no_more_proofs() {
+    use crate::session_protocol::membership::r9log::{MAC, secret};
+    use crate::session_protocol::membership::{HOST_REMOVED, HostFences, HostPin, MembershipHost};
+    use crate::session_protocol::r9::route::{self, LinkRoute, RouteState};
+    use atem_client::host_route::HostChallenge;
+    use atem_client::membership::entry::Action;
+    const ROOM: &str = "astation-room";
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("journal");
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    let pairing = sources.paths.pairing.clone();
+    MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
+    let mut bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    assert!(bridge.host_key.is_some(), "the key loaded at the start");
+    let handle = route::new_handle();
+    route::set(&handle, bridge.route_state());
+    assert!(matches!(bridge.route_state(), RouteState::Ready { .. }));
+    let challenge = || HostChallenge::new(ROOM).to_json().to_string();
+    assert!(
+        LinkRoute::new(handle.clone(), ROOM, "atem-x")
+            .answer(&challenge())
+            .is_some(),
+        "answered before the removal"
+    );
+    // Astation's "Deny and revoke", carried live.
+    let removal = log.append(
+        MAC,
+        Action::RemoveHost {
+            host_id: DEVICE.into(),
+        },
+    );
+    let removal =
+        atem_client::canonical::StrictValue::parse(removal.to_string().as_bytes(), usize::MAX)
+            .unwrap();
+    let membership = bridge.membership.as_mut().unwrap();
+    let mut fences = HostFences::new(&mut bridge.host);
+    membership.apply_carriage(&[removal], &r9log::host_now(), &mut fences);
+    assert_eq!(bridge.membership.as_ref().unwrap().head(), log.log.head());
+    assert!(bridge.host_key.is_some(), "the key is still loaded");
+    assert!(
+        matches!(bridge.route_state(), RouteState::Off(why) if why == HOST_REMOVED),
+        "the route is off"
+    );
+    route::set(&handle, bridge.route_state());
+    assert_eq!(
+        LinkRoute::new(handle, ROOM, "atem-x").answer(&challenge()),
+        None,
+        "no proof after the removal"
+    );
+    assert_eq!(bridge.device_list_status().unwrap().state, "removed");
+}
+
+/// #292's review, the negative case: a `remove_host` of another host
+/// leaves this host's list open and its route serving, from the runtime
+/// and from the files, and custody's facts don't read it as this host's
+/// removal.
+#[test]
+fn removing_another_host_leaves_this_host_open() {
+    use crate::session_protocol::membership::r9log::{MAC, secret};
+    use crate::session_protocol::membership::{
+        HostPin, MembershipHost, host_removed_at, passive_status,
+    };
+    use crate::session_protocol::r9::route::RouteState;
+    use atem_client::membership::entry::Action;
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("journal");
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    log.add_host("device-2", 1, &secret("another host"));
+    log.append(
+        MAC,
+        Action::RemoveHost {
+            host_id: "device-2".into(),
+        },
+    );
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    let pairing = sources.paths.pairing.clone();
+    MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
+    let mut bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    assert!(matches!(bridge.route_state(), RouteState::Ready { .. }));
+    assert_eq!(bridge.device_list_status().unwrap().state, "open");
+    assert_eq!(passive_status(&pairing).unwrap().0, "open");
+    let m = bridge.membership.as_ref().unwrap();
+    assert_eq!(host_removed_at(m.membership(), DEVICE), None);
+    assert!(host_removed_at(m.membership(), "device-2").is_some());
+    let facts = bridge.custody_facts(0);
+    assert!(!facts.list.expect("a list").removed());
+}
+
+/// #292's review: the list's own state is said before "removed" (a
+/// reading of an open committed head), everywhere: a frozen or held list
+/// that also holds a `remove_host` of this host is frozen or held to the
+/// runtime's device list status, to the files' and to the route.
+#[test]
+fn a_frozen_or_held_list_is_said_before_a_removal() {
+    use crate::session_protocol::membership::r9log::{MAC, secret};
+    use crate::session_protocol::membership::{HostPin, MembershipHost, passive_status};
+    use crate::session_protocol::r9::route::RouteState;
+    use atem_client::membership::entry::Action;
+    for (state, route) in [
+        ("frozen", "device list frozen"),
+        ("held", "device list held"),
+    ] {
+        let dir = short_dir();
+        let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+        let journal = dir.path().join("journal");
+        let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+        log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+        log.append(
+            MAC,
+            Action::RemoveHost {
+                host_id: DEVICE.into(),
+            },
+        );
+        let pin = HostPin {
+            host_id: DEVICE.into(),
+            host_trust_gen: TRUST_GEN,
+        };
+        let pairing = sources.paths.pairing.clone();
+        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
+        match state {
+            // A freeze file that can't be read: frozen, fail closed.
+            "frozen" => crate::paths::write_test_file(&pairing.freeze, b"{damaged"),
+            _ => crate::paths::write_test_file(
+                &pairing.fault,
+                json!({"v": 1, "runtime_epoch": 1}).to_string(),
+            ),
+        }
+        let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+        assert!(
+            matches!(bridge.route_state(), RouteState::Off(why) if why == route),
+            "{state}: the route is off for the list's state"
+        );
+        let status = bridge.device_list_status().expect("a pinned list");
+        assert_eq!(status.state, state, "{}", status.text);
+        assert!(!status.text.contains("removed"), "{}", status.text);
+        let (passive, text, _, _) = passive_status(&pairing).expect("the files");
+        assert_eq!(passive, state, "{text}");
+        assert!(!text.contains("removed"), "{text}");
+    }
+    // The files with an unfinished write to replay: that first too.
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("journal");
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    log.append(
+        MAC,
+        Action::RemoveHost {
+            host_id: DEVICE.into(),
+        },
+    );
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    let pairing = sources.paths.pairing.clone();
+    MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
+    assert_eq!(passive_status(&pairing).unwrap().0, "removed");
+    crate::paths::write_test_file(&pairing.carriage, b"{}");
+    let (passive, text, _, _) = passive_status(&pairing).unwrap();
+    assert_eq!(passive, "replay", "{text}");
+}
+
+/// #292's review: a list that no longer holds this host though no entry
+/// names it (never with a verified pin) claims no `remove_host` entry.
+#[test]
+fn a_removal_no_entry_names_claims_no_entry() {
+    use crate::session_protocol::membership::r9log::secret;
+    use crate::session_protocol::membership::{HostRemoved, host_removed_at, host_removed_text};
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    let removed = host_removed_at(&log.log, "never-added").expect("not in the list");
+    assert_eq!(removed, HostRemoved { seq: None });
+    assert_eq!(
+        host_removed_text(removed),
+        "this host was removed from the device list; remote access is off; re-pair: atem unpair, then atem pair"
+    );
 }
 
 /// §R9.7b: a frozen device list answers no challenge.

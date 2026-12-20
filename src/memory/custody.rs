@@ -889,6 +889,11 @@ pub struct ListStatus {
     /// This host's generation at the head (none: not current there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_trust_gen: Option<u64>,
+    /// This host was removed from the list at its head
+    /// (`membership::host_removed_at`, the one predicate the runtime's
+    /// route, its custody and `atem status` read).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_removed: bool,
     pub custodians: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -2137,6 +2142,7 @@ fn list_status(paths: &CredPaths, device_id: Option<&str>) -> ListStatus {
         state: state.into(),
         head_seq: None,
         host_trust_gen: None,
+        host_removed: false,
         custodians: vec![],
         text: Some(text),
     };
@@ -2161,6 +2167,12 @@ fn list_status(paths: &CredPaths, device_id: Option<&str>) -> ListStatus {
                 state: state.into(),
                 head_seq: Some(read.list.head().seq),
                 host_trust_gen: read.list.host(device_id).map(|h| h.host_trust_gen),
+                // This device, as the ceremony that pinned the list verified
+                // it (the pin's host).
+                host_removed: crate::session_protocol::membership::host_removed_at(
+                    &read.list, device_id,
+                )
+                .is_some(),
                 custodians: custodians(&read.list)
                     .into_iter()
                     .map(|c| c.device_id)

@@ -123,17 +123,14 @@ impl PutClient {
         self.moved = true;
     }
 
-    /// The Station suspended this host's service on the link (the
-    /// delegated host-work design III.5): every live put retired (its row
-    /// goes again on a later link), none until a `heads` announces this
-    /// host's mailbox again; `socket_ends` (a relay or routed link):
-    /// nothing more put on that socket.
-    pub fn on_suspended(&mut self, socket_ends: bool) {
+    /// The Station suspended this host's service on the link, a relay or
+    /// routed one (the delegated host-work design III.5): every live put
+    /// retired (its row goes again on a later link), and nothing more put
+    /// on that socket.
+    pub fn on_suspended(&mut self) {
         self.retire_all();
         self.announced = false;
-        if socket_ends {
-            self.suspended = true;
-        }
+        self.suspended = true;
     }
 
     /// The pass's monotonic time: a put unanswered for 35 s is retired.

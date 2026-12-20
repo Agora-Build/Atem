@@ -1336,9 +1336,10 @@ impl HostBridge {
     }
 
     /// Whether the relay link answers a `host_challenge` now (§R9.7b): only
-    /// with a pinned device list that can serve (not held, frozen or
-    /// faulted; the journal not halted; the host channel key loaded) and
-    /// still holds this host (no `remove_host` of it), at its head. Push's suppression rules (§R9.9) with the same words.
+    /// with a pinned device list that can serve (not frozen, faulted or
+    /// held; the journal not halted; the host channel key loaded) and that
+    /// still holds this host (no `remove_host` of it), at its head. Push's
+    /// suppression rules (§R9.9) with the same words.
     pub(super) fn route_state(&self) -> RouteState {
         if self.host.journal_halted() {
             return RouteState::Off("journal halted");
@@ -1352,18 +1353,8 @@ impl HostBridge {
         if m.unpaired() {
             return RouteState::Off(r9host::push::NO_LIST);
         }
-        // Removed from its own list (a `remove_host` of it committed; its
-        // key no longer the list's after a restart): a proof would be
-        // refused (`unknown_host`), so none is signed and nothing
-        // reconnects for one.
-        if crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-            .is_some()
-        {
-            return RouteState::Off(crate::session_protocol::membership::HOST_REMOVED);
-        }
-        let Some(key) = &self.host_key else {
-            return RouteState::Off("no host channel key");
-        };
+        // The list's own state first: "removed" is a reading of an open
+        // committed head.
         if m.is_frozen() {
             return RouteState::Off("device list frozen");
         }
@@ -1373,6 +1364,18 @@ impl HostBridge {
         if m.held().is_some() {
             return RouteState::Off("device list held");
         }
+        // Removed from its own list (a `remove_host` of it committed; its
+        // key no longer the list's after a restart, so before the key's
+        // check): a proof would be refused (`unknown_host`), so none is
+        // signed and nothing reconnects for one.
+        if crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
+            .is_some()
+        {
+            return RouteState::Off(crate::session_protocol::membership::HOST_REMOVED);
+        }
+        let Some(key) = &self.host_key else {
+            return RouteState::Off("no host channel key");
+        };
         let log = m.membership();
         let head = m.head();
         let mut cached = self.route_chain.borrow_mut();
@@ -1675,7 +1678,18 @@ impl HostBridge {
             .service_suspension
             .as_ref()
             .map(|s| (s.origin.clone(), s.text.clone(), s.socket()));
-        let link_gen = self.r9_link;
+        // A local link (Astation's `:8080`, for pairing only) carries no
+        // Station link: Astation no longer proxies the Station's calls. Nor
+        // does any link while the host doesn't run under its list's pin yet
+        // (a pin read mid-write, taken at the next pass): the link's
+        // association is never taken under that passing identity, whose
+        // end would read as the host's identity changing on its link
+        // (§11.4) and reconnect it.
+        let local = matches!(
+            app.astation_client.via(),
+            Some(crate::websocket_client::LinkVia::Local)
+        );
+        let link_gen = self.r9_link.filter(|_| !local && self.runs_under_pin());
         // With `host.senders` (the hook's) its `heads` carry the host's
         // own mailbox head (host-work-v1 §11.5 rule 6), and with
         // `host.native_mail` its native mailbox head
@@ -1695,8 +1709,7 @@ impl HostBridge {
         // custody puts while custody runs (dropped when it stops).
         station.set_feeds(self.features.controls);
         station.set_custody(custody);
-        // The pass's clocks first: a new link generation begins now (a
-        // fresh local link's grace runs from it).
+        // The pass's clocks first: a new link generation begins now.
         station.on_clocks(clocks);
         station.sync_link(
             link_gen,
@@ -1942,9 +1955,11 @@ impl HostBridge {
                     .map(StationCall::CustodyPut),
             );
         }
+        // Only on the Station link (a relay link: a local one has none).
+        let linked = station.link().is_some();
         let mut custody_put = false;
         for call in calls {
-            let sent = self.r9_link.is_some()
+            let sent = linked
                 && call
                     .to_text()
                     .is_some_and(|text| cx.client.try_send_wire(text, false).is_ok());
@@ -1986,7 +2001,7 @@ impl HostBridge {
             let Some(text) = self.ack_text(&due) else {
                 continue;
             };
-            if self.r9_link.is_some() && cx.client.try_send_wire(text, false).is_ok() {
+            if linked && cx.client.try_send_wire(text, false).is_ok() {
                 acked.push(due);
             }
         }
@@ -2377,9 +2392,6 @@ impl HostBridge {
             }
             let station = self.r9.take_station_stamped();
             self.station_pass(station, &mut cx);
-            // III.5: a local link's suspension ended with its feed's
-            // resynchronization: the acknowledgments' hold ends with it.
-            self.station_resumed();
             self.lift_suspension(&mut app.service_suspension);
             for (link_gen, handle, why) in overflow {
                 if Some(link_gen) == self.channel_link {
@@ -2795,6 +2807,22 @@ impl HostBridge {
     /// no list to seal for).
     pub(super) fn custody_list(&self) -> bool {
         self.list_pinned() && self.membership.as_ref().is_some_and(|m| !m.unpaired())
+    }
+
+    /// Whether the session host runs under the opened list's pin: its
+    /// account, device and (at least) trust generation. A pin read while it
+    /// was still being written (its key first, the list last) can open the
+    /// list before the host took the pin's identity; the next pass's
+    /// reopen takes it (`reopen_list_if_changed`). True with no list.
+    fn runs_under_pin(&self) -> bool {
+        let Some(m) = self.membership.as_ref().filter(|m| !m.unpaired()) else {
+            return true;
+        };
+        let pin = m.pin_of();
+        let ctx = self.host.context();
+        ctx.account_id == m.membership().account_id()
+            && ctx.atem_device_id == pin.host_id
+            && ctx.host_trust_gen >= pin.host_trust_gen
     }
 
     /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
@@ -5505,7 +5533,8 @@ pub(crate) fn device_list_status_of(
     const REPAIR: &str = "re-pair this host from a device you trust: atem unpair, then atem pair";
     // Removed from its own list (a `remove_host` of it committed): said so
     // whatever followed from it (its key no longer the list's after a
-    // restart: the key's error).
+    // restart: the key's error), once the list's own state (frozen, paused,
+    // held) is said first.
     let removed = m.and_then(|m| {
         crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
     });
@@ -5558,10 +5587,10 @@ pub(crate) fn device_list_status_of(
             _ => "held (a device-list write fault was recorded); remote access waits until a managing device (Astation on your Mac or phone) connects to reconcile".to_string(),
         };
         ("held", text, Some("Remote held"))
-    } else if let Some(seq) = removed {
+    } else if let Some(removed) = removed {
         (
             "removed",
-            crate::session_protocol::membership::host_removed_text(seq),
+            crate::session_protocol::membership::host_removed_text(removed),
             Some("Remote removed"),
         )
     } else {
@@ -5623,16 +5652,13 @@ fn r9_channel_link(app: &App) -> Option<u64> {
     (app.r9_channels_up() && !app.station_direct_blocked()).then_some(app.r9_channel_gen)
 }
 
-/// How the App's link reaches the Station: routed on the host's route
-/// proof with no Astation (§R9.7b), else Astation's local link or the
-/// relay.
+/// How the App's relay link reaches the Station: routed on the host's
+/// route proof with no Astation (§R9.7b), else authenticated by Astation.
 fn station_link_kind(app: &App) -> LinkKind {
     if app.astation_routed && !app.astation_connected {
-        return LinkKind::Routed;
-    }
-    match app.astation_client.via() {
-        Some(crate::websocket_client::LinkVia::Local) => LinkKind::Local,
-        _ => LinkKind::Relay,
+        LinkKind::Routed
+    } else {
+        LinkKind::Relay
     }
 }
 

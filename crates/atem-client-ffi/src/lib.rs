@@ -36,9 +36,8 @@
 //!   restored Station retained, production exports for Station builders;
 //! - [`mailbox`]: host senders' mailbox calls (host-work-v1 §11.5): the
 //!   strict readers of a host's calls and of its Station's answers, their
-//!   correlation and an object's `object_hash`, for Astation's `:8080`
-//!   proxy and Station builders (a mailbox-aware `heads` is
-//!   [`station::relay_decode_to_host_with`]'s);
+//!   correlation and an object's `object_hash`, for Station builders (a
+//!   mailbox-aware `heads` is [`station::relay_decode_to_host_with`]'s);
 //! - `host_mail` (feature `host`; planned, host role only): envelopes and
 //!   results between hosts, sealed and judged by the receiver's checks;
 //! - [`native_mail`]: a phone's native mail (designs/offline-tasks.md

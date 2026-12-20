@@ -236,9 +236,8 @@ pub enum Closed {
     /// the new identity.
     IdentityMoved,
     /// The Station suspended this host's service (the delegated host-work
-    /// design III.5, `service_suspended`): on a relay or routed link
-    /// nothing more on its socket, until a new one; on Astation's local
-    /// link as a refusal, until a page asked after the backoff reads.
+    /// design III.5, `service_suspended`): nothing more on the link's
+    /// socket (a relay or routed one), until a new one.
     Suspended { origin: String, text: String },
 }
 
@@ -544,18 +543,9 @@ pub struct FeedSync {
     /// `moved`, nothing is asked or applied on it again, until a new
     /// socket.
     suspended: bool,
-    /// The text of the Station's last suspension on this link (its socket
-    /// while `suspended`; on Astation's local link while its refusal's
-    /// backoff and resynchronization last).
+    /// The text of the Station's suspension on the link's socket, while
+    /// `suspended`.
     suspension: Option<String>,
-    /// A suspension on Astation's local link is in effect on this link
-    /// generation: its end is owed, whatever refusal or fault comes
-    /// meanwhile (the suspended Station refuses the link's calls; review
-    /// N1), at the first page asked after the latest of them that reads.
-    suspension_hold: bool,
-    /// A local link's suspension ended with its resynchronization, not
-    /// taken yet ([`FeedSync::take_suspension_ended`]).
-    suspension_ended: bool,
     /// The live call (ruling C1b-a).
     in_flight: Option<Ask>,
     /// The ids of the calls retired, the latest [`RETIRED_KEPT`]: their
@@ -630,8 +620,6 @@ impl FeedSync {
             moved: false,
             suspended: false,
             suspension: None,
-            suspension_hold: false,
-            suspension_ended: false,
             in_flight: None,
             retired: std::collections::VecDeque::new(),
             unanswered: false,
@@ -712,14 +700,6 @@ impl FeedSync {
         self.resync = None;
         self.refused_at = None;
         self.unanswered = false;
-        // A suspended socket keeps its text; a local link's suspension
-        // ends with its generation (its holds were that connection's).
-        if !self.suspended {
-            self.suspension = None;
-            if std::mem::take(&mut self.suspension_hold) {
-                self.suspension_ended = true;
-            }
-        }
     }
 
     /// The live call, if any, retired by its id: a page that carries it is
@@ -779,17 +759,14 @@ impl FeedSync {
     }
 
     /// The Station suspended this host's service on the link (the delegated
-    /// host-work design III.5; its `service_suspended` notice, `text`).
-    /// `socket_ends` (a relay or routed link, which the Station closes
-    /// after it): the live call is retired, the generation's `heads` and
-    /// any backoff go, and nothing is asked or applied on that socket again
-    /// (its `heads` ask nothing, a late page is drained), until a link on a
-    /// new socket ([`Closed::Suspended`]). Else (Astation's local link,
-    /// which stays) as a refusal of the sync: the live call retired, the
-    /// gate closed until a page asked after the 30-second backoff reads.
-    /// Nothing durable moves either way: no cursor, no reset mark, no
-    /// trust.
-    pub fn on_suspended(&mut self, text: &str, socket_ends: bool) {
+    /// host-work design III.5; its `service_suspended` notice, `text`), a
+    /// relay or routed one, which the Station closes after it: the live
+    /// call is retired, the generation's `heads` and any backoff go, and
+    /// nothing is asked or applied on that socket again (its `heads` ask
+    /// nothing, a late page is drained), until a link on a new socket
+    /// ([`Closed::Suspended`]). Nothing durable moves: no cursor, no reset
+    /// mark, no trust.
+    pub fn on_suspended(&mut self, text: &str) {
         if self.link_gen.is_none() {
             return;
         }
@@ -799,21 +776,8 @@ impl FeedSync {
         self.retire_live();
         self.epoch += 1;
         self.suspension = Some(text.to_owned());
-        if socket_ends {
-            self.suspended = true;
-            self.fresh_generation();
-        } else {
-            self.resync = Some(Resync::Refused);
-            self.refused_at = Some(self.now);
-            self.suspension_hold = true;
-        }
-    }
-
-    /// Whether a local link's suspension ended since the last call (the
-    /// Station served its feed again: the resynchronization asked after the
-    /// backoff read), for the holds that end with it (review M2).
-    pub fn take_suspension_ended(&mut self) -> bool {
-        std::mem::take(&mut self.suspension_ended)
+        self.suspended = true;
+        self.fresh_generation();
     }
 
     /// Whether nothing more is asked or applied on the link's socket: its
@@ -826,19 +790,15 @@ impl FeedSync {
     /// Whether the Station's `heads` came on this link generation (on a
     /// socket whose association is the host's, not suspended): the
     /// Station associated the link, so it serves its calls. Until then a
-    /// Station that requires the host's route proof (through Astation's
-    /// `:8080`, until the proof verified) refuses them, and a refused ack
-    /// holds the connection's acks (§11.4).
+    /// refused ack holds the connection's acks (§11.4).
     pub fn heads_read(&self) -> bool {
         self.heads_at.is_some()
     }
 
     /// Whether the Station's suspension of this host's service holds on
-    /// the link (III.5): a relay or routed socket's until a new socket,
-    /// Astation's local link's until its feed is read again (or its
-    /// generation ends).
+    /// the link's socket (III.5): until a new socket.
     pub fn suspension_holds(&self) -> bool {
-        self.suspended || self.suspension_hold
+        self.suspended
     }
 
     /// The link's socket (its last one while the link is down), while its
@@ -1194,15 +1154,6 @@ impl FeedSync {
         // restart ends its resynchronization.
         if ask.epoch == self.epoch {
             self.resync = None;
-            // A local link's suspension ends with its resynchronization:
-            // the Station serves the link again (review N1: whatever
-            // refusals came meanwhile).
-            if !self.suspended {
-                self.suspension = None;
-                if std::mem::take(&mut self.suspension_hold) {
-                    self.suspension_ended = true;
-                }
-            }
         }
         let moved = self.synced != before;
         synced.next = if moved {
@@ -1238,13 +1189,6 @@ impl FeedSync {
         }
         self.refusals += 1;
         self.note_alert(REFUSED_STATUS.into());
-        // A refusal's own reason from now on, unless a local link's
-        // suspension is in effect: the suspended Station refuses the
-        // link's calls, and the suspension stays the reason and owes its
-        // end (review N1).
-        if !self.suspended && !self.suspension_hold {
-            self.suspension = None;
-        }
         self.resync = Some(Resync::Refused);
         self.refused_at = Some(self.now);
         self.epoch += 1;
@@ -1347,9 +1291,7 @@ impl FeedSync {
             return Some(suspended(text));
         }
         match self.resync {
-            Some(Resync::Refused) => {
-                return Some(self.suspension.as_ref().map_or(Closed::Refused, suspended));
-            }
+            Some(Resync::Refused) => return Some(Closed::Refused),
             Some(Resync::Fault(code)) => return Some(Closed::Fault(code)),
             _ => {}
         }
