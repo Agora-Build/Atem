@@ -1054,8 +1054,7 @@ impl HostBridge {
                 // read (ruling T35c).
                 r9.start_services_unchecked(features.controls);
                 if let Some(pairing) = &pairing {
-                    // §R9.8a: a pending policy write is rolled forward first.
-                    r9.set_policy_paths(pairing.clone(), dir.to_path_buf());
+                    r9.set_store_paths(pairing.clone(), dir.to_path_buf());
                 }
                 r9
             },
@@ -2507,17 +2506,7 @@ impl HostBridge {
             .is_some()
             .then(|| chat_dump(&cx));
         let client = cx.client;
-        // §R9.8a: a committed relay-only result's write is what a local
-        // link waits for before it closes.
-        let mut receipt = None;
-        self.r9.flush(&mut |text, wants| {
-            let (sent, delivered) = client.try_send_channel_with(text, wants);
-            if delivered.is_some() {
-                receipt = delivered;
-            }
-            sent
-        });
-        let policy_changes = self.r9.take_policy_changes();
+        self.r9.flush(&mut |text| client.try_send_channel(text));
         if self.r9_link.is_some() {
             self.r9
                 .flush_relay(&mut |text| client.try_send_wire(text, false).is_ok());
@@ -2528,13 +2517,23 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // Paired (a list pinned, or the control feeds on): relay only, so a
-        // local link up now is dropped (the owner's decision of 2026-12-20);
-        // the next connect reads it.
-        app.set_paired_host(crate::app::paired_host_for(
-            self.features,
-            self.custody_list(),
-        ));
+        // Paired (a list pinned, device-list files that don't open while a
+        // pairing record exists, or the control feeds on): relay only, so a
+        // local link up now is dropped (the owner's decision of
+        // 2026-12-20); the next connect reads it. With no profile, the
+        // default profile's files (`App::link_pairing`).
+        let device_list = match &self.pairing {
+            Some(pairing) => {
+                self.custody_list()
+                    || (self.membership_error.is_some()
+                        && membership::store::present(&pairing.record))
+            }
+            None => app
+                .link_pairing
+                .as_ref()
+                .is_some_and(crate::app::device_list_files_pair),
+        };
+        app.set_paired_host(crate::app::paired_host_for(self.features, device_list));
         // §11.4 "An identity change" (with the control feeds on, or unlock
         // custody's plumbing: the Station link is there only then): the
         // host's identity moved while its link
@@ -2564,12 +2563,6 @@ impl HostBridge {
             && app.identity_reconnect.is_none_or(|(_, s)| s != socket)
         {
             app.identity_reconnect = Some((std::time::Instant::now(), socket));
-        }
-        for relay_only in policy_changes {
-            app.host_policy_changed(relay_only);
-        }
-        if let Some(receipt) = receipt {
-            app.relay_only_receipt(receipt);
         }
         self.r9.set_refuse_opens(app.relay_only_drop_pending());
         #[cfg(debug_assertions)]
@@ -5739,9 +5732,7 @@ impl ProjectHasher for NoHasher {
 /// is authenticating an authenticated link again (a routed one keeps it).
 fn r9_app_link(app: &App) -> Option<u64> {
     // A routed link keeps its r9 carrier while Astation authenticates it.
-    (app.r9_link_up()
-        && !app.station_direct_blocked()
-        && (app.astation_reauth.is_none() || app.astation_routed))
+    (app.r9_link_up() && (app.astation_reauth.is_none() || app.astation_routed))
         .then_some(app.astation_link_gen)
 }
 
@@ -5752,7 +5743,7 @@ fn r9_app_link(app: &App) -> Option<u64> {
 /// (Atem's amendment of R9.7a item 6 at Astation's request, #120
 /// 7669966860).
 fn r9_channel_link(app: &App) -> Option<u64> {
-    (app.r9_channels_up() && !app.station_direct_blocked()).then_some(app.r9_channel_gen)
+    app.r9_channels_up().then_some(app.r9_channel_gen)
 }
 
 /// How the App's relay link reaches the Station: routed on the host's
@@ -5767,11 +5758,8 @@ fn station_link_kind(app: &App) -> LinkKind {
 
 /// The link the App holds now: its generation while authenticated.
 fn app_link(app: &App) -> Option<u64> {
-    (app.astation_connected
-        && !app.station_direct_blocked()
-        && app.astation_reauth.is_none()
-        && !app.astation_client.is_ws_closed())
-    .then_some(app.astation_link_gen)
+    (app.astation_connected && app.astation_reauth.is_none() && !app.astation_client.is_ws_closed())
+        .then_some(app.astation_link_gen)
 }
 
 /// The worker's answer to a host interrupt's write, for host-work (the

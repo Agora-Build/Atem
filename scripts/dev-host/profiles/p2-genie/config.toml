@@ -11,6 +11,6 @@ astation_relay_url = "https://station-dev.agora.build"
 # No local endpoint. config.toml has no key that skips the local step: each connect tries
 # astation_ws first. This points it at a loopback port nothing listens on, so the attempt is
 # refused at once and the link goes to the relay. Nothing on this host's :8080 is ever tried.
-# (The relay-only host policy, session-v1 R9.8a, skips the local step altogether; a native
-# member holding `manage` sets it over its r9 channel once the device list is pinned.)
+# (Once its device list is pinned the host is paired and skips the local step altogether:
+# a paired host is relay only, the owner's decision of 2026-12-20.)
 astation_ws = "ws://127.0.0.1:1/ws"

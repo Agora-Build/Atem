@@ -58,10 +58,8 @@ pub(super) struct Rig {
     pub projects: Option<crate::runtime::project_scope::ProjectScopes>,
     /// What Atem sent the relay (§R9.9), in order, not taken yet.
     pub relay: std::collections::VecDeque<Value>,
-    /// Frames the engine asked the link's write receipt for (§R9.8a).
-    pub receipts: usize,
-    /// A local link waits to close for relay only: as the runtime's pass,
-    /// the engine refuses new channels while it does (§R9.8a).
+    /// A local link waits to close (a paired host is relay only): as the
+    /// runtime's pass, the engine refuses new channels while it does.
     pub local_closing: bool,
     /// The relay takes nothing (its messages are lost).
     pub relay_down: bool,
@@ -253,7 +251,6 @@ impl Rig {
             projects: None,
             relay: Default::default(),
             relay_down: false,
-            receipts: 0,
             local_closing: false,
         }
     }
@@ -387,13 +384,10 @@ impl Rig {
             return;
         }
         let mut sent = Vec::new();
-        let mut receipts = 0;
-        self.engine.flush(&mut |text, receipt| {
-            receipts += usize::from(receipt);
+        self.engine.flush(&mut |text| {
             sent.push(text);
             true
         });
-        self.receipts += receipts;
         for text in sent {
             match envelope::parse(&text).expect("Atem sends valid envelopes") {
                 Event::Frame { channel, frame } => self.deliver_to_client(&channel, &frame),
@@ -958,6 +952,70 @@ fn welcome_features_unchanged() {
         vec![SID.to_string(), SID_B.to_string()]
     );
     assert_eq!(rig.list("ch-bot"), vec![SID.to_string()]);
+}
+
+/// The host policy (session-v1 §R9.8a) is removed: no welcome lists
+/// `host.policy`, and a native manager's `host_policy_get` or
+/// `host_policy_set` is an op this host doesn't know (`invalid_request`,
+/// as any unknown op), with no effect.
+#[test]
+fn the_removed_host_policy_ops_are_unknown() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect(
+        "ch-mac",
+        Identity::native(r9log::MAC, r9log::auth(r9log::MAC)),
+    );
+    let features = welcome(&mut rig, "ch-mac").features;
+    assert!(!features.iter().any(|f| f == "host.policy"), "{features:?}");
+    let get = json!({"type": "session", "data": {"v": 1, "op": "host_policy_get",
+        "id": "aaaaaaaa-0000-4000-8000-0000000000b1"}});
+    let set = json!({"type": "session", "data": {"v": 1, "op": "host_policy_set",
+        "id": "aaaaaaaa-0000-4000-8000-0000000000b2",
+        "request_id": "aaaaaaaa-0000-4000-8000-0000000000b3",
+        "relay_only": true, "expected_revision": 0}});
+    for request in [get, set] {
+        let mono = rig.now.host.mono_ms;
+        let frame = rig
+            .attached("ch-mac")
+            .seal_unchecked(&request, mono)
+            .unwrap();
+        rig.send_frame("ch-mac", &frame);
+        let codes: Vec<String> = rig
+            .events("ch-mac")
+            .into_iter()
+            .filter_map(|e| match e {
+                CEvent::Error(e) => Some(e.code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, ["invalid_request"], "{request}");
+    }
+    assert!(!rig.pairing.dir().join("host_policy.json").exists());
+}
+
+/// While the local link waits to close (a paired host is relay only), new
+/// channels are refused with `close{closed}`; once it no longer waits,
+/// they are admitted again.
+#[test]
+fn new_channels_are_refused_while_the_local_link_closes() {
+    let mac = || Identity::native(r9log::MAC, r9log::auth(r9log::MAC));
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.local_closing = true;
+    rig.advance(1000);
+    rig.connect("ch-new", mac());
+    assert!(
+        rig.closes
+            .iter()
+            .any(|(h, r)| h == "ch-new" && r.as_deref() == Some("closed")),
+        "{:?}",
+        rig.closes
+    );
+    rig.local_closing = false;
+    rig.advance(1000);
+    rig.connect("ch-new-2", mac());
+    rig.attached("ch-new-2");
 }
 
 /// Out of scope and nonexistent are both `unknown_session`; an op outside
@@ -2174,7 +2232,7 @@ fn a_backed_up_link_serves_the_channels_in_turn() {
     // them, not behind the busy one's twenty.
     let mut taken = Vec::new();
     let mut budget = 3;
-    rig.engine.flush(&mut |t, _| {
+    rig.engine.flush(&mut |t| {
         if budget == 0 {
             return false;
         }
@@ -2241,7 +2299,7 @@ fn backed_up_channels_share_the_link_equally() {
         let mut served: BTreeMap<String, usize> = BTreeMap::new();
         for _ in 0..(9 * channels / per_pass) {
             let mut budget = per_pass;
-            rig.engine.flush(&mut |t, _| {
+            rig.engine.flush(&mut |t| {
                 if budget == 0 {
                     return false;
                 }

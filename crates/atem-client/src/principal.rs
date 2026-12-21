@@ -126,11 +126,6 @@ pub enum Need {
     /// (§R9.6, services included; a browser never revokes: it holds a
     /// grant, it isn't a member).
     RevokeGrant,
-    /// `host_policy_set`/`host_policy_get` (R9.8a): a `native` member; the
-    /// host also checks `manage` at its current head when it handles the
-    /// request (roles change under a live channel, and `manage` is no
-    /// permission here).
-    HostPolicy,
     /// Read the host-sender setting as a native manager at the current head.
     HostSendersStatus,
     /// `control_records` (delegated host work, II.3.1): a `native` member;
@@ -143,16 +138,16 @@ pub enum Need {
     /// `host_enc_key_get` and `host_enc_key_new` (delegated host work,
     /// II.4.1, and the routine rotation agreed with Astation on 2026-11-23,
     /// feature `host.senders`): a `native` member; the host also checks
-    /// `manage` at its current head when it handles the request, as for the
-    /// host policy (the answer drafts a device-list entry only a manager
-    /// signs).
+    /// `manage` at its current head when it handles the request (roles
+    /// change under a live channel, and `manage` is no permission here; the
+    /// answer drafts a device-list entry only a manager signs).
     HostEncKey,
     /// `unlock_get` and `unlock_answer` (unlock custody's carrier,
     /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`): a
     /// `native` member; the host also checks that it is a custodian at its
     /// committed head when it handles the request
     /// ([`crate::session::unlock::may_unlock`]: in effect, holding `manage`,
-    /// with a P-256 `auth_key`), as for the host policy. A service or a
+    /// with a P-256 `auth_key`), as for `host_enc_key_get`. A service or a
     /// browser never is.
     Unlock,
 }
@@ -186,7 +181,6 @@ impl Need {
             }),
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
-            ("session", "host_policy_set" | "host_policy_get") => Need::HostPolicy,
             ("session", crate::session::host_senders_status::REQUEST) => Need::HostSendersStatus,
             ("session", "control_records") => Need::ControlRecords,
             ("session", "alert_list") => Need::Alerts,
@@ -816,11 +810,7 @@ impl Authority {
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
             (
                 _,
-                Need::HostPolicy
-                | Need::ControlRecords
-                | Need::HostEncKey
-                | Need::HostSendersStatus
-                | Need::Unlock,
+                Need::ControlRecords | Need::HostEncKey | Need::HostSendersStatus | Need::Unlock,
             ) => self.client_kind == ClientKind::Native,
             (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
             (None, Need::Seen) => control,

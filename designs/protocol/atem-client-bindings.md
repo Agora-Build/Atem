@@ -2,7 +2,7 @@
 
 Selected-Station addition (the binding helpers shipped in Atem v0.8.2; the
 native sender that calls them is Astation's):
-`stationRouteOffer(requestJson:relayUrl:relayOnly:sessionToken:)` uses the
+`stationRouteOffer(requestJson:relayUrl:sessionToken:)` uses the
 shared strict decoder, origin normalization and domain-separated HMAC for
 [Selected Station Handoff v1](station-route-v1.md). Native must validate and
 recheck the exact authenticated session, account, selected Station and
@@ -11,9 +11,7 @@ an authenticated `accepted` acknowledgment; native verifies it against its
 exact pending offer with
 `stationRouteVerifyAccepted(offerJson:acceptedJson:sessionToken:)` and
 rechecks the captured app context. The helpers perform no I/O and grant no
-R9 authority. Stage the selected endpoint and verify acceptance before
-committing R9 relay-only policy on a direct socket. Conformance uses
-`fixtures/station-route/v1.json`.
+R9 authority. Conformance uses `fixtures/station-route/v1.json`.
 
 Remote launch and messages use the existing production binding surface. Check
 the admitted welcome's features, then send session-family JSON through

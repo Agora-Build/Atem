@@ -99,7 +99,9 @@ are in git history.
   (Mac, iPhone, iPad, Android), scoped services (bots) and short browser
   grants; sealed push hints and `seen`; recovery with a 24 h wait. Added
   within r9: the host route proof (the relay holds a proved host's route
-  with no Mac online), "relay only" (feature `host.policy`) and, in v0.8.2,
+  with no Mac online), "relay only" (feature `host.policy`, since removed:
+  a paired host is relay only anyway, the owner's decision of 2026-12-20)
+  and, in v0.8.2,
   host work (features `host.launch`, `host.work`, `host.messages`,
   `host.attachments`). r8's
   operations run unchanged inside the channel. Atem and Astation passed joint
@@ -118,9 +120,11 @@ Rules:
   revision with `unsupported_version` and does nothing else. A client
   refuses a host whose `welcome` doesn't carry its revision.
 - An addition that changes nothing else is a feature, not a revision. The
-  host lists its features in `welcome.features` (r8's nine; r9 adds six). A
+  host lists its features in `welcome.features` (r8's nine; r9 adds five). A
   client uses only features the host offered, and a host offers one only
-  once its fixtures pass. `host.policy` was added to r9 this way.
+  once its fixtures pass. `host.policy` was added to r9 this way, and
+  removed the same way (no compatibility: a host stops listing it, and its
+  ops are unknown ops).
 - From r8 on, Astation signs off each revision and its fixtures before
   Atem implements it. A correction that changes no wire, fixture or
   behavior is noted in the contract's header, without a new revision.

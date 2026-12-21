@@ -723,7 +723,7 @@ mod op {
     fn rig() -> Rig {
         let mut rig = Rig::new();
         rig.engine
-            .set_policy_paths(rig.pairing.clone(), rig.journal.clone());
+            .set_store_paths(rig.pairing.clone(), rig.journal.clone());
         rig.engine.enable_host_work(true);
         rig.engine.set_delegated_features(true, false);
         rig.engine.set_senders_feature(true);
@@ -873,7 +873,7 @@ mod op {
         assert!(!rig.pairing.host_enc_generated.exists(), "nothing written");
     }
 
-    /// `manage` is checked when each request is handled (R9.8a): the phone
+    /// `manage` is checked when each request is handled: the phone
     /// made a manager gets the key; demoted, `forbidden` again.
     #[test]
     fn manage_is_checked_at_each_request() {
@@ -1163,7 +1163,7 @@ mod op {
     fn native_mail_alone_serves_the_key_to_a_manager() {
         let mut rig = Rig::new();
         rig.engine
-            .set_policy_paths(rig.pairing.clone(), rig.journal.clone());
+            .set_store_paths(rig.pairing.clone(), rig.journal.clone());
         rig.engine.enable_host_work(true);
         rig.engine.set_delegated_features(true, false);
         rig.engine.set_native_mail_feature(true);
@@ -1250,7 +1250,7 @@ mod op {
         ] {
             let mut rig = Rig::new();
             rig.engine
-                .set_policy_paths(rig.pairing.clone(), rig.journal.clone());
+                .set_store_paths(rig.pairing.clone(), rig.journal.clone());
             rig.engine.enable_host_work(hosting);
             rig.engine.set_delegated_features(delegated, false);
             rig.engine.set_senders_feature(senders);

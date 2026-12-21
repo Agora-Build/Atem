@@ -192,11 +192,7 @@ impl App {
         let upgraded = std::mem::take(&mut self.astation_routed);
         self.astation_connected = true;
         self.astation_connected_at = Some(Instant::now());
-        let previous = self.astation_link_gen;
         self.astation_link_gen += 1;
-        // A relay-only drop of this link (scheduled before or during the
-        // re-authentication) still applies to it.
-        self.carry_relay_only_drop(previous);
         if upgraded {
             self.astation_connect_error = None;
             eprintln!("atem runtime: r9: Astation authenticated the routed relay link");
@@ -204,7 +200,8 @@ impl App {
         }
         self.rebuild_menu();
         self.status_message = Some("Astation reconnected".to_string());
-        // A local link stays local only while the record allows it.
+        // A local link stays local only while the host isn't paired and its
+        // record reads.
         self.drop_local_link_if_relay_only();
     }
 }
@@ -472,20 +469,16 @@ mod tests {
         );
     }
 
-    /// A local link that re-authenticates while the host policy says relay
-    /// only is dropped and reconnects; one
-    /// that may stay local stays, also with a config.toml that doesn't parse
-    /// (never taken for a damaged record).
+    /// A local link that re-authenticates while the host is paired (relay
+    /// only, the owner's decision of 2026-12-20) is dropped and reconnects;
+    /// one that may stay local (no list pinned yet) stays.
     #[tokio::test]
-    async fn a_local_link_re_authenticated_under_relay_only_is_dropped() {
-        for relay_only in [true, false] {
+    async fn a_local_link_re_authenticated_while_paired_is_dropped() {
+        for paired in [true, false] {
             let (mut app, mut peer) = connected_app().await;
             app.astation_client
                 .set_via_for_test(crate::websocket_client::LinkVia::Local);
-            crate::session_protocol::r9::host_policy::write_for_test(
-                &crate::paths::ProfilePaths::in_dir(peer._state.path()).pairing,
-                relay_only,
-            );
+            app.paired_host = paired;
             peer.send
                 .send(auth_required(ASTATION, &"c".repeat(64)))
                 .unwrap();
@@ -493,7 +486,7 @@ mod tests {
             peer.send
                 .send(status("authenticated", &[("method", "session_proof")]))
                 .unwrap();
-            if relay_only {
+            if paired {
                 until_closed(&mut app, &mut peer).await;
                 assert!(!app.astation_connected);
                 assert!(app.relay_only_drop.is_none());

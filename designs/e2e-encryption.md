@@ -1351,7 +1351,8 @@ copy's head is older than that removal, until the host rotates.
     link's device-list part and the custody puts, the control feeds off
     included (host-work-v1 §11.4); superseded by relay only, below.
   - **Relay only (owner decision 2026-12-20).** Astation dropped its local
-    Station proxy (#234 7879564098), so a paired host (a pinned list, or
+    Station proxy (#234 7879564098), so a paired host (a pinned list,
+    device-list files that don't open while a pairing record exists, or
     the control feeds on: `app::paired_host_for`) connects only through
     the relay, and its custody puts go on its relay or routed link, whose
     route proof is their credential: the local link is for pairing

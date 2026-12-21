@@ -40,7 +40,6 @@ pub struct Request {
     pub id: String,
     pub context: Context,
     pub route_revision: u64,
-    pub policy_revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +47,6 @@ pub struct Request {
 pub struct Offer {
     pub request: Request,
     pub relay_url: String,
-    pub relay_only: bool,
     pub proof: String,
 }
 
@@ -57,7 +55,6 @@ pub struct Offer {
 pub struct Accepted {
     pub offer: Offer,
     pub route_revision: u64,
-    pub direct_blocked: bool,
     pub proof: String,
 }
 
@@ -107,7 +104,7 @@ impl Request {
             || c.genesis_hash
                 .as_ref()
                 .is_some_and(|s| crate::encoding::hex_decode_array::<32>(s).is_err())
-            || [c.host_trust_gen, self.route_revision, self.policy_revision]
+            || [c.host_trust_gen, self.route_revision]
                 .into_iter()
                 .any(|n| n > crate::canonical::MAX_SAFE_INTEGER)
         {
@@ -151,8 +148,7 @@ impl Offer {
         if normalize_relay(&self.relay_url)? != self.relay_url {
             return Err("relay origin is not normalized");
         }
-        let body = serde_json::json!({"request": self.request,
-            "relay_url": self.relay_url, "relay_only": self.relay_only});
+        let body = serde_json::json!({"request": self.request, "relay_url": self.relay_url});
         let canonical = jcs(&body).map_err(|_| "invalid routing body")?;
         Ok(enc(&[LABEL, canonical.as_bytes()]))
     }
@@ -162,7 +158,6 @@ impl Offer {
     pub fn sign(
         request: Request,
         relay_url: &str,
-        relay_only: bool,
         session_token: &[u8],
     ) -> Result<Self, &'static str> {
         if session_token.is_empty() || session_token.len() > 4096 {
@@ -171,7 +166,6 @@ impl Offer {
         let mut offer = Self {
             request,
             relay_url: normalize_relay(relay_url)?,
-            relay_only,
             proof: String::new(),
         };
         let mut mac = Hmac::<Sha256>::new_from_slice(session_token).map_err(|_| "invalid key")?;
@@ -199,18 +193,16 @@ impl Accepted {
         {
             return Err("invalid accepted revision");
         }
-        let body = serde_json::json!({"offer": self.offer,
-            "route_revision": self.route_revision, "direct_blocked": self.direct_blocked});
+        let body = serde_json::json!({"offer": self.offer, "route_revision": self.route_revision});
         let canonical = jcs(&body).map_err(|_| "invalid acceptance body")?;
         Ok(enc(&[ACCEPTED_LABEL, canonical.as_bytes()]))
     }
 
-    pub fn sign(offer: Offer, direct_blocked: bool, token: &[u8]) -> Result<Self, &'static str> {
+    pub fn sign(offer: Offer, token: &[u8]) -> Result<Self, &'static str> {
         offer.verify(token)?;
         let mut accepted = Self {
             route_revision: offer.request.route_revision + 1,
             offer,
-            direct_blocked,
             proof: String::new(),
         };
         let mut mac = Hmac::<Sha256>::new_from_slice(token).map_err(|_| "invalid key")?;

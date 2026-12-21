@@ -61,18 +61,32 @@ pub enum MenuAction {
 }
 
 /// Whether this runtime's host is paired as the link rules read it
-/// ([`App::paired_host`]): a host with a pinned device list
-/// (`list_pinned`; its route proof, custody's puts and its Station's calls
-/// go over the relay), or one that reads its Station's control feed
+/// ([`App::paired_host`]): a host with a device list (`device_list`: one
+/// pinned, whose route proof, custody's puts and Station calls go over the
+/// relay, or device-list files that exist but don't open while a pairing
+/// record exists, which fail closed: a host that was paired never takes the
+/// local link because its list can't be read; see
+/// [`device_list_files_pair`]), or one that reads its Station's control feed
 /// (`HostFeatures::controls`: opted in, or opted out with a control state
 /// kept). Such a host connects only through the relay (the owner's decision
 /// of 2026-12-20: Astation dropped its local Station proxy, #234
 /// 7879564098; `App::set_paired_host`).
 pub fn paired_host_for(
     features: crate::runtime::test_hooks::HostFeatures,
-    list_pinned: bool,
+    device_list: bool,
 ) -> bool {
-    features.controls || list_pinned
+    features.controls || device_list
+}
+
+/// Whether this profile's device-list files pair the host for the link
+/// rules before its list opens (the runtime's start), or where it can't
+/// open one (no profile: config.toml doesn't load): any device-list file
+/// while a pairing record exists. With no record they don't: the local link
+/// is for pairing (`atem pair`, whose ceremony replaces them, as a pin
+/// does), and nothing is paired to protect.
+pub fn device_list_files_pair(pairing: &crate::paths::PairingPaths) -> bool {
+    crate::session_protocol::membership::store::present(&pairing.record)
+        && crate::session_protocol::membership::has_device_list_files(pairing)
 }
 
 pub struct App {
@@ -127,14 +141,21 @@ pub struct App {
     /// `Host senders:` line keeps the start's reason).
     pub host_mode: Option<crate::runtime::host_work::HostMode>,
     /// Inside `atem runtime`, the host is paired as the link rules read it
-    /// (see [`paired_host_for`]: a device list pinned, or the control feeds
-    /// on): it connects only through the relay (the owner's decision of
-    /// 2026-12-20: Astation dropped its local Station proxy): the connect
-    /// loop skips the local step and a local link up then is dropped as
-    /// relay only drops one (`app/relay_only.rs`). Read when a connect
+    /// (see [`paired_host_for`]: a device list pinned, device-list files
+    /// that don't open while a pairing record exists, or the control feeds
+    /// on): it connects only through
+    /// the relay (the owner's decision of 2026-12-20: Astation dropped its
+    /// local Station proxy): the connect loop skips the local step and a
+    /// local link up then is dropped (`app/relay_only.rs`). Read when a connect
     /// starts; the broker sets it again at every pass, as a list is pinned
     /// or unpinned (`HostBridge::tick`, `App::set_paired_host`).
     pub paired_host: bool,
+    /// Inside `atem runtime` with no profile (config.toml doesn't load):
+    /// the default profile's pairing files
+    /// (`ProfilePaths::default_paths`), which the broker reads for
+    /// `paired_host` (`device_list_files_pair`), so a broken config.toml
+    /// never opens a paired host's local link.
+    pub link_pairing: Option<crate::paths::PairingPaths>,
     /// The host became able to answer the relay's challenge (a device list
     /// pinned, a held one reconciled) while its relay link may have answered
     /// none: the link reconnects once to prove its route (§R9.7b), when no
@@ -188,10 +209,13 @@ pub struct App {
     /// Why the last background connect failed, when the saved session was
     /// the problem (shown to a pairing or unlock waiting for the link).
     pub astation_connect_error: Option<String>,
-    /// The local link relay only drops once the Astation operation running
-    /// on it ends and the policy result was written (`app/relay_only.rs`).
-    pub relay_only_drop: Option<relay_only::RelayOnlyDrop>,
+    /// The local link a paired host drops (relay only) once the Astation
+    /// operation running on it ends: its link generation
+    /// (`app/relay_only.rs`).
+    pub relay_only_drop: Option<u64>,
     station_routing: station_route::Routing,
+    /// The runtime.log lines for stationRoute messages that don't read.
+    station_route_log: station_route::ParseLog,
     /// The unreadable pairing record error last logged by the connect loop
     /// (logged again only when it changes).
     pub pairing_unreadable: Option<String>,
@@ -237,6 +261,7 @@ impl App {
             host_features: Default::default(),
             host_mode: None,
             paired_host: false,
+            link_pairing: None,
             route_reconnect: None,
             identity_reconnect: None,
             verify_hold: None,
@@ -255,6 +280,7 @@ impl App {
             astation_connect_error: None,
             relay_only_drop: None,
             station_routing: station_route::Routing::default(),
+            station_route_log: station_route::ParseLog::default(),
             pairing_unreadable: None,
             service_suspension: None,
             suspension_drop: None,
@@ -521,7 +547,7 @@ impl App {
             // Connection priority:
             // 1. Local URL (from config or default ws://127.0.0.1:8080/ws)
             //    - Works for: same machine, LAN IP, VPN IP (Netbird, Tailscale, etc.)
-            //    - Skipped while the host policy says relay only (§R9.8a)
+            //    - Skipped by a paired host, which is relay only
             // 2. Relay (wss://station.agora.build) - remote connection
 
             let local_url = config.astation_ws();
@@ -542,12 +568,10 @@ impl App {
             // never gets a local link, and without its Astation id there is
             // no relay room either. Fail closed: no attempt, the error
             // (logged by `poll_astation_connect`), the 30 s retry. The
-            // record's place doesn't depend on config.toml. Local is also
-            // skipped while the host policy says relay only (or can't be
-            // read, or a write of it is uncertain).
+            // record's place doesn't depend on config.toml.
             let loaded = relay_only::stored_record();
             let destination = crate::station_route::destination(&src, &client.device_atem_id());
-            let (relay_url, direct_blocked) = match destination {
+            let relay_url = match destination {
                 Ok(destination) => destination,
                 Err(_) => {
                     let _ = tx.send(Err(anyhow::Error::new(crate::runtime::ops::SessionAdvice(
@@ -559,10 +583,7 @@ impl App {
             // A paired host connects only through the relay (the owner's
             // decision of 2026-12-20: Astation dropped its local Station
             // proxy): the local link is for pairing only.
-            let local_allowed = loaded.is_ok()
-                && !direct_blocked
-                && !paired_host
-                && relay_only::local_allowed();
+            let local_allowed = loaded.is_ok() && !paired_host;
             let record = match loaded {
                 Ok(record) => record,
                 Err(error) => {
@@ -709,7 +730,7 @@ impl App {
                     self.pairing_code = code;
                     self.rebuild_menu();
                     self.status_message = Some("Connected to Astation".to_string());
-                    // The record may have said relay only meanwhile.
+                    // The host may have become paired meanwhile.
                     self.drop_local_link_if_relay_only();
                 }
                 Ok(Err(error)) => {
@@ -928,7 +949,7 @@ impl App {
                 self.session_oversize(id, &family);
             }
             AstationMessage::RemovedOp { detail } => {
-                // r6 §0 and §R9.8a: refused, with no effect.
+                // r6 §0: refused, with no effect.
                 self.session_refusal(
                     None,
                     crate::session_protocol::wire::ErrorCode::UnsupportedVersion,

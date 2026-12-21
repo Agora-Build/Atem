@@ -2398,8 +2398,9 @@ fn r9_fixtures_run_against_the_real_runtime() {
     // `r9-vectors-native-envelope` (a native member's sealed object for a
     // host's native mailbox, designs/offline-tasks.md §1); 112 with
     // `r9-vectors-held-tail` (a pairing's list held behind a pending
-    // recovery, #234 item 2).
-    assert_eq!(files.len(), 112, "the r9 fixture files");
+    // recovery, #234 item 2); 104 without the eight `r9-host-policy-*`
+    // (the host policy, session-v1 §R9.8a, is removed).
+    assert_eq!(files.len(), 104, "the r9 fixture files");
     let only = std::env::var("ATEM_FIXTURE").ok();
     let mut not_expressible = Vec::new();
     let mut runnable = Vec::new();

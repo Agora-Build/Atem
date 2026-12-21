@@ -30,13 +30,19 @@ impl Drop for Runtime {
 }
 
 fn start(sandbox: &Sandbox, source: &FakeAstation, fallback: &FakeAstation) -> Runtime {
+    start_urls(sandbox, &source.url, &fallback.url)
+}
+
+/// [`start`] with the local Astation endpoint and the configured relay by
+/// URL (either may be one nothing answers).
+fn start_urls(sandbox: &Sandbox, local: &str, relay: &str) -> Runtime {
     let log = std::fs::File::create(sandbox.dir.path().join("runtime.log")).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_atem"))
         .arg("runtime")
         .env_clear()
         .envs(sandbox.env())
-        .env("ASTATION_WS", &source.url)
-        .env("ASTATION_RELAY_URL", &fallback.url)
+        .env("ASTATION_WS", local)
+        .env("ASTATION_RELAY_URL", relay)
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -88,7 +94,7 @@ fn request(router: &mut Router<'_>) -> Request {
     }
 }
 
-fn accepted(router: &mut Router<'_>, offer: &Offer, blocked: bool) {
+fn accepted(router: &mut Router<'_>, offer: &Offer) {
     let deadline = Instant::now() + WAIT;
     loop {
         assert!(
@@ -102,7 +108,6 @@ fn accepted(router: &mut Router<'_>, offer: &Offer, blocked: bool) {
                 accepted.verify(offer, b"token-1").unwrap(),
                 offer.request.route_revision + 1
             );
-            assert_eq!(accepted.direct_blocked, blocked);
             break;
         }
     }
@@ -248,7 +253,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     let input_before = std::fs::read(fake.join("input")).unwrap();
     assert!(String::from_utf8_lossy(&input_before).contains("one prompt across a Station switch"));
 
-    let forged = Offer::sign(route_request.clone(), &origin(&direct), true, b"forged").unwrap();
+    let forged = Offer::sign(route_request.clone(), &origin(&direct), b"forged").unwrap();
     router.send_raw(
         Message::Offer {
             v: 1,
@@ -260,14 +265,14 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert!(!sandbox.config().join("pairing/station_route.json").exists());
     // The selected endpoint: the relay link switches to it once the
     // acceptance was written.
-    let offer = Offer::sign(route_request, &origin(&selected), false, b"token-1").unwrap();
+    let offer = Offer::sign(route_request, &origin(&selected), b"token-1").unwrap();
     let stale_offer = Message::Offer {
         v: 1,
         offer: offer.clone(),
     }
     .to_json();
     router.send_raw(stale_offer.clone());
-    accepted(&mut router, &offer, false);
+    accepted(&mut router, &offer);
 
     let mut migrated = Router::new(&selected);
     let next_request = request(&mut migrated);
@@ -320,7 +325,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
 
     // A second selection replaces the first relay while the agent runs.
     let custom = FakeAstation::start();
-    let offer = Offer::sign(next_request, &origin(&custom), true, b"token-1").unwrap();
+    let offer = Offer::sign(next_request, &origin(&custom), b"token-1").unwrap();
     migrated.send_raw(
         Message::Offer {
             v: 1,
@@ -328,7 +333,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
         }
         .to_json(),
     );
-    accepted(&mut migrated, &offer, true);
+    accepted(&mut migrated, &offer);
     let mut migrated = Router::new(&custom);
     assert_eq!(request(&mut migrated).route_revision, 2);
     let mut attached = migrated.connect("custom", &log, HOST, &identity).unwrap();
@@ -344,21 +349,8 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert_eq!(receipts["receipts"][0]["state"], "completed");
     assert_eq!(std::fs::read(fake.join("input")).unwrap(), input_before);
 
-    // A manager's relay only on and off again never reopens the direct
-    // route for a paired host: its link stays the selected relay's.
-    for relay_only in [true, false] {
-        let (_, frame) = attached
-            .host_policy_set(relay_only, &uuid::Uuid::new_v4().to_string(), client_ms())
-            .unwrap();
-        migrated.frame("custom", &frame);
-        let deadline = Instant::now() + WAIT;
-        loop {
-            assert!(Instant::now() < deadline, "policy result was not delivered");
-            if migrated.events("custom", &mut attached).unwrap().iter().any(|e|
-                matches!(e, ClientEvent::HostPolicy { result, .. } if result.policy.relay_only == relay_only && result.outcome.confirms()))
-            { break; }
-        }
-    }
+    // A paired host never reopens the direct route: its link stays the
+    // selected relay's.
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
         direct.events.try_recv().is_err(),
@@ -371,6 +363,11 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
     assert_eq!(workers(&sandbox), before);
 }
 
+/// A host with no list pinned yet keeps its local link when Astation
+/// selects a Station (a local link reaches no Station); the selection is
+/// saved and acknowledged. Once the local Astation is gone, the relay is
+/// the selected one: an unavailable selected relay has no direct or
+/// default fallback.
 #[test]
 fn unavailable_selected_relay_has_no_direct_or_default_fallback() {
     let sandbox = Sandbox::new();
@@ -386,7 +383,7 @@ fn unavailable_selected_relay_has_no_direct_or_default_fallback() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let unavailable = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    let offer = Offer::sign(request, &unavailable, true, b"token-1").unwrap();
+    let offer = Offer::sign(request, &unavailable, b"token-1").unwrap();
     router.send_raw(
         Message::Offer {
             v: 1,
@@ -394,25 +391,101 @@ fn unavailable_selected_relay_has_no_direct_or_default_fallback() {
         }
         .to_json(),
     );
-    accepted(&mut router, &offer, true);
+    accepted(&mut router, &offer);
     within("selected endpoint saved", || {
         sandbox.config().join("pairing/station_route.json").exists()
     });
     std::thread::sleep(Duration::from_millis(1500));
     assert!(runtime.0.try_wait().unwrap().is_none());
-    assert!(
-        source
-            .events
-            .try_iter()
-            .all(|e| !matches!(e, Event::Authenticated(_))),
-        "direct stays blocked"
-    );
+    let links = source.sender();
+    let link = links.latest().expect("the local link");
+    assert!(!links.ended(link), "the local link stays");
+    drop(runtime);
+    let _ = std::fs::remove_file(sandbox.config().join("runtime.socket"));
+
+    // The local Astation gone: only the selected relay, never the
+    // configured one.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = format!("ws://{}/ws", gone.local_addr().unwrap());
+    drop(gone);
+    let mut runtime = start_urls(&sandbox, &local, &fallback.url);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(runtime.0.try_wait().unwrap().is_none());
     assert!(
         fallback.events.try_recv().is_err(),
         "no configured/default relay fallback"
     );
     let log = std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap();
     assert!(!log.contains("token-1"));
+}
+
+/// A selection an older build saved (`{offer, direct_blocked}`, the host
+/// policy's fields, removed) is dropped at the runtime's first connect,
+/// with one runtime.log line, and the host connects (here, locally, with
+/// no list pinned). A selection of this build's shape that doesn't read
+/// still fails closed: no connect at all.
+#[test]
+fn an_older_builds_selection_is_dropped_and_a_damaged_one_fails_closed() {
+    for older in [true, false] {
+        let sandbox = Sandbox::new();
+        support::profile::write_pairing(&sandbox.config(), ASTATION, 1);
+        let path = sandbox.config().join("pairing/station_route.json");
+        let offer = json!({
+            "request": {
+                "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                "context": {"astation_id": ASTATION, "atem_id": "atem-test",
+                    "binding_id": "binding-1", "host_trust_gen": 1,
+                    "session_id": "session-1", "host_device_id": null,
+                    "account_id": null, "genesis_hash": null},
+                "route_revision": 0,
+            },
+            "relay_url": "https://station-dev.agora.build",
+            "proof": "A".repeat(43),
+        });
+        let file = if older {
+            let mut offer = offer;
+            offer["request"]["policy_revision"] = json!(0);
+            offer["relay_only"] = json!(true);
+            json!({"offer": offer, "direct_blocked": true})
+        } else {
+            // This build's shape, damaged: its proof lost.
+            let mut offer = offer;
+            offer.as_object_mut().unwrap().remove("proof");
+            json!({"offer": offer})
+        };
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let (source, fallback) = (FakeAstation::start(), FakeAstation::start());
+        let mut runtime = start(&sandbox, &source, &fallback);
+        let connected = within_secs(if older { 30 } else { 3 }, || {
+            source
+                .events
+                .try_iter()
+                .any(|e| matches!(e, Event::Authenticated(_)))
+        });
+        assert_eq!(connected, older, "older {older}");
+        assert!(runtime.0.try_wait().unwrap().is_none());
+        assert_eq!(path.exists(), !older, "older {older}");
+        assert!(fallback.events.try_recv().is_err(), "older {older}");
+        let log = std::fs::read_to_string(sandbox.dir.path().join("runtime.log")).unwrap();
+        assert_eq!(
+            log.matches("the selected Station an older build saved")
+                .count(),
+            usize::from(older),
+            "{log}"
+        );
+    }
+}
+
+/// Whether `f` holds within `secs` (polled every 50 ms).
+fn within_secs(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 // ----------------------------------------------------- the fake Station

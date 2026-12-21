@@ -24,7 +24,7 @@ implemented)", and a design with nothing built says so in its status line.
 | [agent-chat-api.md](agent-chat-api.md) | Developer guide for chat clients |
 | [agent-hosting.md](agent-hosting.md) | Remote launch from `runtime.toml` profiles, messages, notices, directed work and Chisel/mark on the host; delegated senders' tasks and host senders, a release opt-in (`[host_senders] enabled = true`; delegated host work), and a dev host for their joint checks |
 | [agent-collaboration.md](agent-collaboration.md) | Stage 1: local selectors and tags, durable messages, verified context, correlated results and optional launch on message (released in v0.8.5) |
-| [astation-connection.md](astation-connection.md) | How Atem reaches Astation: local then relay, authentication, pairing, relay only, Stations |
+| [astation-connection.md](astation-connection.md) | How Atem reaches Astation: local then relay, authentication, pairing, relay only for a paired host, Stations |
 | [account-trust.md](account-trust.md) | Account trust for r9: the signed device list, recovery, the Recovery Kit |
 | [e2e-encryption.md](e2e-encryption.md) | End-to-end encryption of memory, skills and vault; credentials (the formats in the shared core; the host's read path built: the cred agent's credential ops, the floor, `atem cred get|list`, `resolve_anthropic`; the Station read API agreed with Astation and called over HTTP, served on station-dev; the `credentials` launch mode built; `atem cred add` planned) |
 | [atem-memory.md](atem-memory.md) | Atem Memory: facts and skills shared across agents and machines |

@@ -264,7 +264,7 @@ fn http_target(
     // The relay `atem_id` the selection was made for (none stored: no
     // selection can be this host's, so `astation_relay_url`).
     let atem_id = src.config.atem_id.clone().unwrap_or_default();
-    let (base, _) = crate::station_route::destination(src, &atem_id).map_err(|e| {
+    let base = crate::station_route::destination(src, &atem_id).map_err(|e| {
         Failure::station(StationError::new(format!(
             "the selected Station can't be read ({e:#})"
         )))

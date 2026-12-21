@@ -19,7 +19,7 @@ final class StationRouteTests: XCTestCase {
         let token = try XCTUnwrap(v["test_session_token"] as? String)
         let offer = try stationRouteOffer(
             requestJson: json(XCTUnwrap(v["request"])),
-            relayUrl: "https://STATION-DEV.agora.build:443/", relayOnly: true,
+            relayUrl: "https://STATION-DEV.agora.build:443/",
             sessionToken: token)
         let got = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(offer.utf8)) as? NSDictionary)
         XCTAssertEqual(got, try XCTUnwrap(v["offer"] as? NSDictionary))
@@ -35,7 +35,9 @@ final class StationRouteTests: XCTestCase {
         let accepted = try json(XCTUnwrap(v["accepted"]))
         XCTAssertThrowsError(try stationRouteVerifyAccepted(
             offerJson: offer, acceptedJson: accepted, sessionToken: "wrong-session"))
-        let altered = accepted.replacingOccurrences(of: "\"direct_blocked\":true", with: "\"direct_blocked\":false")
+        let body = try XCTUnwrap((v["accepted"] as? [String: Any])?["data"] as? [String: Any])
+        let proof = try XCTUnwrap((body["accepted"] as? [String: Any])?["proof"] as? String)
+        let altered = accepted.replacingOccurrences(of: proof, with: String(repeating: "A", count: 43))
         XCTAssertNotEqual(altered, accepted)
         XCTAssertThrowsError(try stationRouteVerifyAccepted(
             offerJson: offer, acceptedJson: altered, sessionToken: token))

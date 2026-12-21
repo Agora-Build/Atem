@@ -68,10 +68,6 @@ pub enum DlFile {
     HostEncKey,
     /// `host_enc_generated`: the ids of the host encryption keys made.
     HostEncGenerated,
-    /// `host_policy.json` (§R9.8a).
-    HostPolicy,
-    /// `host_policy.pending`: an uncertain policy write's bytes.
-    HostPolicyPending,
 }
 
 impl DlFile {
@@ -90,8 +86,6 @@ impl DlFile {
             DlFile::HostChannelKey => "host_channel_key",
             DlFile::HostEncKey => "host_enc_key",
             DlFile::HostEncGenerated => "host_enc_generated",
-            DlFile::HostPolicy => "host_policy.json",
-            DlFile::HostPolicyPending => "host_policy.pending",
         }
     }
 
@@ -104,8 +98,6 @@ impl DlFile {
             "freeze" => DlFile::Freeze,
             "fault" => DlFile::Fault,
             "applied" => DlFile::Applied,
-            "host_policy" => DlFile::HostPolicy,
-            "host_policy_pending" => DlFile::HostPolicyPending,
             _ => return None,
         })
     }
@@ -331,8 +323,6 @@ impl Store {
             DlFile::HostChannelKey => self.pairing.host_channel_key.clone(),
             DlFile::HostEncKey => self.pairing.host_enc_key.clone(),
             DlFile::HostEncGenerated => self.pairing.host_enc_generated.clone(),
-            DlFile::HostPolicy => self.pairing.host_policy.clone(),
-            DlFile::HostPolicyPending => self.pairing.host_policy_pending.clone(),
         }
     }
 
@@ -360,16 +350,10 @@ impl Store {
 
     /// Whether the step fails now (an injected fault, else the debug hook).
     fn fails(&mut self, file: DlFile, step: Step) -> bool {
-        let policy = matches!(file, DlFile::HostPolicy | DlFile::HostPolicyPending);
-        if self.injected.is_none() {
-            let marker = if policy {
-                crate::runtime::test_hooks::policy_fault()
-            } else {
-                crate::runtime::test_hooks::membership_fault()
-            };
-            if let Some(marker) = marker {
-                self.injected = Injected::parse(&marker);
-            }
+        if self.injected.is_none()
+            && let Some(marker) = crate::runtime::test_hooks::membership_fault()
+        {
+            self.injected = Injected::parse(&marker);
         }
         if self.injected == Some(Injected { file, step }) {
             self.injected = None;

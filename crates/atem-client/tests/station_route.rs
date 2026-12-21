@@ -17,7 +17,7 @@ fn station_route_independent_mac_vector_and_tampering() {
         panic!()
     };
     let token = v["test_session_token"].as_str().unwrap().as_bytes();
-    let offer = Offer::sign(request, "https://STATION-DEV.agora.build:443/", true, token).unwrap();
+    let offer = Offer::sign(request, "https://STATION-DEV.agora.build:443/", token).unwrap();
     assert_eq!(
         Message::Offer {
             v: 1,
@@ -32,7 +32,6 @@ fn station_route_independent_mac_vector_and_tampering() {
     assert!(offer.verify(b"other-session").is_err());
     for field in [
         "relay_url",
-        "relay_only",
         "id",
         "binding_id",
         "host_trust_gen",
@@ -42,15 +41,13 @@ fn station_route_independent_mac_vector_and_tampering() {
         "session_id",
         "genesis_hash",
         "route_revision",
-        "policy_revision",
     ] {
         let mut changed = v["offer"].clone();
         let o = &mut changed["data"]["offer"];
         match field {
             "relay_url" => o[field] = json!("https://attacker.example"),
-            "relay_only" => o[field] = json!(false),
             "id" => o["request"][field] = json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeef"),
-            "route_revision" | "policy_revision" => o["request"][field] = json!(99),
+            "route_revision" => o["request"][field] = json!(99),
             "host_trust_gen" => o["request"]["context"][field] = json!(99),
             "genesis_hash" => o["request"]["context"][field] = json!("34".repeat(32)),
             _ => o["request"]["context"][field] = json!("other"),
@@ -71,7 +68,7 @@ fn station_route_acceptance_authenticates_the_exact_persisted_offer() {
     else {
         panic!()
     };
-    let accepted = Accepted::sign(offer.clone(), true, token).unwrap();
+    let accepted = Accepted::sign(offer.clone(), token).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(
             &Message::Accepted {
@@ -88,11 +85,10 @@ fn station_route_acceptance_authenticates_the_exact_persisted_offer() {
     let mut other = offer.clone();
     other.request.id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeef".into();
     assert!(accepted.verify(&other, token).is_err());
-    for field in ["direct_blocked", "route_revision", "proof", "offer"] {
+    for field in ["route_revision", "proof", "offer"] {
         let mut changed = v["accepted"].clone();
         let a = &mut changed["data"]["accepted"];
         match field {
-            "direct_blocked" => a[field] = json!(false),
             "route_revision" => a[field] = json!(9),
             "proof" => a[field] = json!(atem_client::encoding::b64u(&[0; 32])),
             "offer" => a[field]["relay_url"] = json!("https://other.example"),
@@ -132,7 +128,7 @@ fn station_route_refuses_a_non_ascii_relay_id() {
             "{atem_id:?}"
         );
         assert!(
-            Offer::sign(bad, "https://station-dev.agora.build", true, b"test-only").is_err(),
+            Offer::sign(bad, "https://station-dev.agora.build", b"test-only").is_err(),
             "{atem_id:?}"
         );
     }
@@ -208,6 +204,42 @@ fn station_route_strict_shapes_and_origins() {
     let mut accepted = vector()["accepted"].clone();
     accepted["data"]["accepted"]["offer"]["proof"] = json!("invalid");
     assert!(Message::parse(accepted.to_string().as_bytes()).is_err());
+}
+
+/// The host policy's fields (session-v1 §R9.8a, removed) are gone from the
+/// wire: a request's `policy_revision`, an offer's `relay_only` and an
+/// acceptance's `direct_blocked` are unknown fields, refused like any
+/// other (no compatibility).
+#[test]
+fn station_route_refuses_the_removed_policy_fields() {
+    let v = vector();
+    type Mutation = fn(&mut Value);
+    let cases: [(&str, Mutation); 4] = [
+        ("request", |m| {
+            m["data"]["request"]["policy_revision"] = json!(0);
+        }),
+        ("offer", |m| {
+            m["data"]["offer"]["relay_only"] = json!(true);
+        }),
+        ("offer", |m| {
+            m["data"]["offer"]["request"]["policy_revision"] = json!(0);
+        }),
+        ("accepted", |m| {
+            m["data"]["accepted"]["direct_blocked"] = json!(true);
+        }),
+    ];
+    for (kind, mutate) in cases {
+        assert!(
+            Message::parse(v[kind].to_string().as_bytes()).is_ok(),
+            "{kind}"
+        );
+        let mut message = v[kind].clone();
+        mutate(&mut message);
+        assert!(
+            Message::parse(message.to_string().as_bytes()).is_err(),
+            "{message}"
+        );
+    }
 }
 
 #[test]

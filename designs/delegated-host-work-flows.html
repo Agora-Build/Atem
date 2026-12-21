@@ -938,7 +938,6 @@ flowchart TB
     Z2["<b>Route consent</b> · runtime.toml<br/>a route's principals, its revision<br/>member, service, browser, project, host, local"]
     Z3["<b>Project grants</b> · device list<br/>project_set: hosts and ops<br/>launch, message, notify, prompt<br/>host senders only, no expiry"]
     Z4["<b>Host-sender standing</b> · device list<br/>authorized or revoked, by host_id"]
-    Z5["<b>Host policy</b> · relay only<br/>set by a native with manage<br/>transport only, grants nothing"]
   end
   subgraph L3["3 · Is this command genuine and still allowed"]
     C1["<b>Channel principal</b><br/>key pinned in the device list"]
@@ -985,7 +984,7 @@ flowchart TB
   class A1,SA agora
   class IG integ
   class T1,T2,T3,T4 station
-  class A3,Z2,Z5,C1,C2,C3,C4,OWNR host
+  class A3,Z2,C1,C2,C3,C4,OWNR host
   style L1 fill:#a08c6a0a,stroke:#a08c6a55
   style L2 fill:#2e9e6e08,stroke:#2e9e6e55
   style L3 fill:#9a5fd00a,stroke:#9a5fd055
@@ -1033,9 +1032,6 @@ flowchart TB
               <tr><td>Control records</td><td>The Station with an integration's key; native managers</td><td>The control
                 feed; native channels (<code>control_records</code>)</td><td>Stops for covered services (hold,
                 release, revoke, interrupt) and native interrupts for host principals (04)</td><td><span class="chip built">Built</span> on hosts · the feed: <span class="chip astation">Astation's</span></td></tr>
-              <tr><td>Host policy</td><td>A native with <code>manage</code></td><td><code>pairing/host_policy.json</code>,
-                set inside a channel (<code>host_policy_set</code>)</td><td>Relay only: keeps the host off Astation's
-                local link. Transport, not work: it grants nothing</td><td><span class="chip built">Built</span></td></tr>
               <tr><td>The opt-in</td><td>The host's owner</td><td><code>runtime.toml</code>:
                 <code>[host_senders] enabled</code>, read at the start</td><td>Whether the host runs delegated work and
                 host senders at all (03)</td><td><span class="chip built">Built</span> v0.11.0</td></tr>

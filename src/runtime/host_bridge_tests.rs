@@ -447,11 +447,6 @@ impl Peer {
 fn inner(event: Event) -> Option<Value> {
     match event {
         Event::Session(msg) => Some(to_value(&Envelope::Session(msg))),
-        // §R9.8a: the client core takes `host_policy_result` itself.
-        Event::HostPolicy { result, .. } => Some(json!({
-            "type": "host_policy_result", "outcome": result.outcome.as_str(),
-            "relay_only": result.policy.relay_only, "request_id": result.request_id,
-        })),
         Event::Family(f) => Some(to_value(&Envelope::Family(f))),
         Event::Error(e) | Event::Fenced(e) => Some(e.to_json()),
         _ => None,
@@ -1643,6 +1638,55 @@ fn an_invalid_configured_display_name_is_ignored_and_logged_once() {
     let line = bridge.display_name_line(&host).expect("one line");
     assert!(line.starts_with("atem runtime: display_name in config.toml ignored (\"evil\\u{202e}gpj\": it has an invisible format character (U+202E)"), "{line}");
     assert_eq!(bridge.display_name_line(&host), None);
+}
+
+/// The link rules' paired host on the broker's pass (`app::paired_host_for`,
+/// the owner's decision of 2026-12-20): a device list that fails to open
+/// pairs the host while a pairing record exists (fail closed: no local
+/// link), and doesn't without one (the local link is for pairing, whose
+/// ceremony replaces the files). With no profile (config.toml doesn't
+/// load), the default profile's files decide the same way
+/// (`App::link_pairing`).
+#[test]
+fn a_device_list_that_fails_to_open_pairs_the_host_only_with_a_record() {
+    for record in [true, false] {
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let _scope = crate::test_profile::use_dir(&profile);
+        let pairing = crate::paths::ProfilePaths::in_dir(&profile).pairing;
+        if record {
+            crate::pairing::tests::write_bound(
+                &profile,
+                "astation-1",
+                1,
+                "binding-1",
+                ("session-1", "token-1"),
+            );
+        } else {
+            std::fs::create_dir_all(pairing.dir()).unwrap();
+        }
+        std::fs::write(&pairing.membership, b"not a device list").unwrap();
+        let sources = crate::profile::Sources::in_dir(&profile);
+        let mut bridge = super::HostBridge::open(
+            &dir.path().join("journal"),
+            Some(&sources),
+            Clock::default(),
+        )
+        .unwrap();
+        assert!(bridge.membership_error.is_some(), "the list doesn't open");
+        let mut app = App::new();
+        bridge.tick(&mut app, &mut std::collections::BTreeMap::new(), false);
+        assert_eq!(app.paired_host, record, "record {record}");
+        // No profile: the default profile's files, read at each pass.
+        let mut bridge =
+            super::HostBridge::open(&dir.path().join("journal-2"), None, Clock::default()).unwrap();
+        let mut app = App::new();
+        bridge.tick(&mut app, &mut std::collections::BTreeMap::new(), false);
+        assert!(!app.paired_host, "nothing to read: record {record}");
+        app.link_pairing = Some(pairing.clone());
+        bridge.tick(&mut app, &mut std::collections::BTreeMap::new(), false);
+        assert_eq!(app.paired_host, record, "no profile, record {record}");
+    }
 }
 
 /// r8 §H: an orderly stop writes the journal's clean close for its runtime

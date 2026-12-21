@@ -147,9 +147,6 @@ pub struct StatusReport {
 pub struct Pairing {
     pub astation_id: String,
     pub session_expired: bool,
-    /// The host policy keeps Atem off the local link (§R9.8a: relay only,
-    /// a write of it still uncertain, or a policy that can't be read).
-    pub relay_only: bool,
 }
 
 /// The pairing, if this profile has one (an unreadable record reads as
@@ -158,7 +155,6 @@ pub fn pairing(src: &Sources) -> Option<Pairing> {
     let record = PairingRecord::load(&src.paths.pairing).ok()??;
     Some(Pairing {
         session_expired: record.session_expired(),
-        relay_only: !crate::session_protocol::r9::host_policy::local_allowed(&src.paths.pairing),
         astation_id: record.astation_id,
     })
 }
@@ -342,15 +338,8 @@ fn pairing_lines(src: &Sources, pairing: Option<&Pairing>) -> (Line, Line) {
         Verification::Revoked { by } => format!("revoked by {by}"),
         Verification::Unknown(error) => format!("unknown ({error})"),
     };
-    let relay_only = if pairing.relay_only {
-        "; relay only (host policy)"
-    } else {
-        ""
-    };
     (
-        Line::new(format!(
-            "paired ({astation_id}{trust}{expired}){relay_only}"
-        )),
+        Line::new(format!("paired ({astation_id}{trust}{expired})")),
         Line::new(verification),
     )
 }
@@ -440,9 +429,6 @@ fn trust_note(src: &Sources, astation_id: &str) -> String {
     }
 }
 
-/// After the block while relay only is set and Astation isn't connected.
-pub const RELAY_ONLY_NOTE: &str = "A manager set relay only (or the host policy can't be read): Atem reaches Astation only through the relay. It clears when a manager turns it off, or with `atem unpair`.";
-
 /// The status from `src`, with `agent` the already running cred agent (if
 /// any: its custody status too) and no runtime running.
 #[cfg(test)]
@@ -495,7 +481,7 @@ fn gather_report(
     let (pairing_line, verification_line) = pairing_lines(src, paired.as_ref());
     let runtime_differs = matches!(runtime, Look::Running { welcome, .. }
         if welcome.build != crate::memory::cred_agent::build_id());
-    let (credentials, mut notes) = credentials_line(&src.paths.cred, agent, runtime_differs);
+    let (credentials, notes) = credentials_line(&src.paths.cred, agent, runtime_differs);
     let (authorization, relay, local_agents) = runtime_lines(runtime);
     let device_list = match runtime {
         Look::Running { .. } => device_list_line(runtime, local_datetime),
@@ -562,11 +548,6 @@ fn gather_report(
             ..
         } if status.host_key
     );
-    let connected =
-        matches!(runtime, Look::Running { status: Some(status), .. } if status.astation);
-    if paired.as_ref().is_some_and(|p| p.relay_only) && !connected {
-        notes.push(RELAY_ONLY_NOTE.into());
-    }
     StatusReport {
         host: Line::new(crate::identity::host_line(&src.config)),
         account: account_line(src, crate::credentials::now_secs()),
@@ -1558,32 +1539,6 @@ pub(crate) mod tests {
         assert_eq!(report.credentials.value, "not set up");
     }
 
-    #[test]
-    fn relay_only_set_by_a_manager_is_shown_on_the_pairing_line() {
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION);
-        let paths = crate::paths::ProfilePaths::in_dir(dir.path()).pairing;
-        crate::session_protocol::r9::host_policy::write_for_test(&paths, true);
-        let report = report(dir.path());
-        assert_eq!(
-            report.pairing.value,
-            "paired (astation-1, trust gen 1); relay only (host policy)"
-        );
-        // No runtime, so Astation isn't connected: the hint says why.
-        assert!(report.notes.iter().any(|note| note == RELAY_ONLY_NOTE));
-        // Connected (through the relay): no hint.
-        let src = Sources::in_dir(dir.path());
-        let online = gather_full(&src, None, &running(connected(Transport::Relay)));
-        assert!(!online.notes.iter().any(|note| note == RELAY_ONLY_NOTE));
-        let offline = gather_full(&src, None, &running(RuntimeStatus::default()));
-        assert!(offline.notes.iter().any(|note| note == RELAY_ONLY_NOTE));
-        // A manager turned it off: no hint.
-        crate::session_protocol::r9::host_policy::write_for_test(&paths, false);
-        let report = super::tests::report(dir.path());
-        assert!(!report.notes.iter().any(|note| note == RELAY_ONLY_NOTE));
-        assert_eq!(report.pairing.value, "paired (astation-1, trust gen 1)");
-    }
-
     /// The host clock's line, when the runtime reports one (it holds
     /// delegated deadlines back, host-work-v1 §11.6), after the others.
     #[test]
@@ -2097,7 +2052,6 @@ pub(crate) mod tests {
             Some(Pairing {
                 astation_id: "astation-0".into(),
                 session_expired: false,
-                relay_only: false,
             })
         );
         // Not a pairing: `atem pair` proceeds and replaces it.

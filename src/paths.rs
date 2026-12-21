@@ -83,12 +83,6 @@ pub struct PairingPaths {
     /// at the current trust generation, durable before a key is handed out
     /// (deleted with `host_enc_key`).
     pub host_enc_generated: PathBuf,
-    /// `host_policy.json`: the relay-only policy a manager set (§R9.8a;
-    /// deleted by `atem unpair` and at a new pin).
-    pub host_policy: PathBuf,
-    /// `host_policy.pending`: the policy a write left uncertain (its bytes,
-    /// rolled forward at start); no local link while it exists.
-    pub host_policy_pending: PathBuf,
     /// Authenticated selected-Station routing metadata (not credentials).
     pub station_route: PathBuf,
 }
@@ -109,8 +103,6 @@ impl PairingPaths {
             host_channel_key: dir.join("host_channel_key"),
             host_enc_key: dir.join("host_enc_key"),
             host_enc_generated: dir.join("host_enc_generated"),
-            host_policy: dir.join("host_policy.json"),
-            host_policy_pending: dir.join("host_policy.pending"),
             station_route: dir.join("station_route.json"),
         }
     }
