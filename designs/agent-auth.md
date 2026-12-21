@@ -54,11 +54,14 @@ So, in every mode:
   hosting:` line show it as any load error (use `model`/`models`,
   `env_file` or Claude Code's user settings instead);
 - a Claude Code launch whose arguments pass one anyway (the agent's
-  environment's `CLAUDE_CLI_ARGS`, a profile's or a local launch's) is
+  environment's `CLAUDE_CLI_ARGS`: a profile's environment, or a local
+  launch's) is
   refused before its spawn: a remote, delegated or on-message launch with
   `settings_args` (its report `refused` with the code, the launch `failed`
   with a detail), a local `atem agent launch claude --settings …` with a
-  message, no worker started.
+  message, no worker started. `atem runtime check` flags a Claude
+  profile's `CLAUDE_CLI_ARGS` (from `env_file` or its approved names)
+  passing one, as it flags a model flag there, with the launch's own text.
 
 `settings_key` stays for a key found in Claude Code's settings (§2).
 

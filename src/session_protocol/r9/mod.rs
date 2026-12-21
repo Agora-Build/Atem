@@ -813,6 +813,9 @@ impl Default for R9Host {
 impl R9Host {
     pub fn enable_host_work(&mut self, enabled: bool) {
         self.host_work_enabled = enabled;
+        if !self.task_hints_advertised() {
+            self.push.drop_pending_tasks();
+        }
     }
 
     /// While host work is off (hosting paused), whether `work_interrupt` of
@@ -855,6 +858,9 @@ impl R9Host {
     pub fn set_delegated_features(&mut self, delegated: bool, alerts: bool) {
         self.delegated = delegated;
         self.alerts = alerts && delegated;
+        if !self.task_hints_advertised() {
+            self.push.drop_pending_tasks();
+        }
     }
 
     /// The runtime's host-sender opt-in. It requires `delegated`
@@ -3326,6 +3332,7 @@ impl R9Host {
     /// while the welcome lists `host.task_hints`.
     fn sign_waiting_tasks<J: Journal>(&mut self, parts: &mut Parts<'_, J>) {
         if !self.task_hints_advertised() {
+            self.push.drop_pending_tasks();
             return;
         }
         while let Some(fact) = self.push.next_pending_task() {

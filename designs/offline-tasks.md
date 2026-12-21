@@ -935,8 +935,8 @@ sender), at admission and at each settling (`completed`, `failed`,
 collapse id is `hint_id`, so one task's notifications replace each other. A
 window of 900 s, resent until acknowledged, as an alert's. It covers every
 delegated native task, channel-sent too. It needs the relay's verifier and
-the clients' first, so it ships with its own feature, which Atem and
-Astation enable together. Agreed in principle with Astation, #120
+the clients' first, so it is listed as `host.task_hints`, in every build beside
+`host.delegated` with hosting on. Agreed in principle with Astation, #120
 7689760742 (item 11): it builds on Astation's outcome-hint ingress
 (Astation `remote_api/push_ingress/outcome_stages.rs`). **Built (§8 row
 9) and on in every build** (2026-12-21: listed wherever `host.delegated`
@@ -1278,8 +1278,8 @@ answer, #120 7699548079):
     `host_enc_key` signing alone. Production activation is the owner's
     call.
 11. Stage 2's `task_status` hint shape (§4.4): **agreed in principle**, on
-    Astation's outcome-hint ingress. Built (§8 row 9) behind the debug
-    hook; its readings, for Astation's agreement, are host-work-v1 §11.5,
+    Astation's outcome-hint ingress. Built (§8 row 9), listed in every
+    build beside `host.delegated`; its readings, for Astation's agreement, are host-work-v1 §11.5,
     "The task hint".
 
 **Astation's addition** (no Atem wire): the picked-up notice (§2.6).

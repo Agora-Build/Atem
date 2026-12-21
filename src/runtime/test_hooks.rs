@@ -142,8 +142,9 @@
 //!   `-host.native_mail` turns it off, for tests of the behaviour before
 //!   it, whichever opt-in turned `host.delegated` on (`host.native_mail`
 //!   itself may be named, saying the same again). `host.task_hints`
-//!   (designs/offline-tasks.md §4.4) is no hook name: it runs whenever
-//!   `host.delegated` does, in every build. `host.alerts`, `host.senders`
+//!   (designs/offline-tasks.md §4.4) is retired: it runs whenever
+//!   `host.delegated` does, in every build, and naming it is ignored
+//!   with a runtime.log line. `host.alerts`, `host.senders`
 //!   or either form of `host.native_mail` without `host.delegated` is
 //!   ignored, and an unknown name refuses the value,
 //!   both with a runtime.log line; a refused value turns nothing on.
@@ -279,6 +280,9 @@ pub struct HostFeatures {
 
 /// The debug hook's name that turns `host.native_mail` off
 /// ([`HostFeatures::parse`]).
+/// The hook name `host.task_hints` retired when task hints went to every build.
+const RETIRED_TASK_HINTS: &str = "host.task_hints";
+
 const NO_NATIVE_MAIL: &str = "-host.native_mail";
 
 impl HostFeatures {
@@ -290,11 +294,18 @@ impl HostFeatures {
     /// without `host.delegated` is ignored; an unknown name refuses the
     /// whole value (`host.unlock` among them: unlock custody runs in every
     /// build since the cutover, on a host with a pinned device list,
-    /// `HostBridge::custody_runs`; and `host.task_hints`, which runs
-    /// whenever `host.delegated` does).
+    /// `HostBridge::custody_runs`). The retired `host.task_hints`, which
+    /// runs whenever `host.delegated` does, is ignored.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(value: &str) -> Result<Self, String> {
         Self::read(value).map(|(features, _)| features)
+    }
+
+    /// Whether the retired name `host.task_hints` is in `value` (ignored by
+    /// [`HostFeatures::read`]; the runtime says so once in runtime.log).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    fn names_retired(value: &str) -> bool {
+        value.split(',').any(|n| n.trim() == RETIRED_TASK_HINTS)
     }
 
     /// [`HostFeatures::parse`], and the names that were named and ignored
@@ -315,6 +326,8 @@ impl HostFeatures {
                     n if n == SENDERS_FEATURE => senders = true,
                     n if n == NATIVE_MAIL_FEATURE => native_mail = true,
                     NO_NATIVE_MAIL => no_native_mail = true,
+                    // Retired: it runs whenever `host.delegated` does.
+                    RETIRED_TASK_HINTS => {}
                     n => return Err(format!("unknown feature {n:?}")),
                 }
             }
@@ -817,6 +830,11 @@ mod imp {
                 .and_then(super::HostFeatures::read);
             match read {
                 Ok((features, ignored)) => {
+                    if value.to_str().is_some_and(super::HostFeatures::names_retired) {
+                        eprintln!(
+                            "atem runtime: ATEM_TEST_HOST_FEATURES: host.task_hints is retired (it runs with host.delegated); ignored"
+                        );
+                    }
                     for name in ignored {
                         eprintln!(
                             "atem runtime: ATEM_TEST_HOST_FEATURES: {name} needs host.delegated; ignored"
@@ -1541,18 +1559,31 @@ mod tests {
     }
 
     /// `host.task_hints` (designs/offline-tasks.md §4.4) runs whenever
-    /// `host.delegated` does, in every build: it is no hook name, so naming
-    /// it refuses the value, as any unknown name does.
+    /// `host.delegated` does, in every build: the retired name is ignored,
+    /// the rest of the value (`host.delegated` among it) still takes effect.
     #[test]
-    fn host_task_hints_is_no_hook_name() {
-        for refused in [
-            "host.task_hints",
+    fn host_task_hints_is_a_retired_hook_name() {
+        assert_eq!(
+            HostFeatures::parse("host.task_hints"),
+            Ok(on(false, false, false))
+        );
+        for value in [
             "host.delegated,host.task_hints",
-            " host.task_hints , host.delegated,host.alerts ",
-            "host.delegated,-host.task_hints",
+            " host.task_hints , host.delegated",
         ] {
-            assert!(HostFeatures::parse(refused).is_err(), "{refused}");
+            assert_eq!(
+                HostFeatures::parse(value),
+                Ok(on(true, false, false)),
+                "{value}"
+            );
+            assert!(HostFeatures::names_retired(value));
         }
+        assert_eq!(
+            HostFeatures::parse(" host.task_hints , host.delegated,host.alerts "),
+            Ok(on(true, true, false))
+        );
+        assert!(!HostFeatures::names_retired("host.delegated"));
+        assert!(HostFeatures::parse("host.delegated,-host.task_hints").is_err());
         assert_eq!(
             HostFeatures::parse("host.delegated"),
             Ok(on(true, false, false))

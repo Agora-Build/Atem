@@ -1834,8 +1834,8 @@ three features, defined in `atem_client::session::host_work`
 (`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), two more
 listed beside `host.delegated` (`INTERRUPT_ROLLBACK_FEATURE`, and
 `NATIVE_MAIL_FEATURE` in the on mode, designs/offline-tasks.md §3.1), and
-one the debug hook alone turns on for now (`TASK_HINTS_FEATURE`,
-designs/offline-tasks.md §4.4):
+one listed in every build beside `host.delegated`, hosting on
+(`TASK_HINTS_FEATURE`, designs/offline-tasks.md §4.4):
 
 | Feature | Ops |
 |---|---|

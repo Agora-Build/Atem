@@ -4611,7 +4611,7 @@ for Astation's confirmation):
 - **Which launches.** Every launch of a profile listing `credentials`:
   `host_launch` (naming it or defaulting to it), a local route's or a host
   sender's launch on message, a delegated sender's launch. A Codex profile
-  listing it doesn't load, as doesn't a Claude profile whose `args` pass
+  listing it doesn't load, and neither does a Claude profile whose `args` pass
   `--settings`; a launch whose arguments pass one anyway
   (`CLAUDE_CLI_ARGS`) is refused `settings_args` before anything is read,
   in every mode (agent-auth.md §1). The
