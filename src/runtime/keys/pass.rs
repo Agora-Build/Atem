@@ -155,9 +155,9 @@ impl HostBridge {
         }
         if let Some(report) = &self.keys.report
             && self.keys_serving()
-            && let Some(kid) = self.keys.migration.due(report, host.wall_ms)
+            && let Some(due) = self.keys.migration.due(report, host.wall_ms)
         {
-            self.keys.migration.start(kid);
+            self.keys.migration.start(due, report);
         }
         // No agent running counts as locked (review 2 of PR B, M3): the
         // open episode ends, as custody reads an absent agent; any other

@@ -2978,7 +2978,8 @@ fn a_rotation_that_cut_the_first_migration_short_holds_the_legacy_rows_and_repor
         let report = device.agent.key_status().unwrap();
         assert_eq!(report.history, KeyHistory::Unknown);
         assert!(!report.plain_readable());
-        let Some(Migrated::Held(held)) = run_migrator(&profile, &device).await.unwrap() else {
+        let Some(Migrated::Held { held, .. }) = run_migrator(&profile, &device).await.unwrap()
+        else {
             panic!("the plain rows are held, with no report")
         };
         assert_eq!((held.memories, held.skills), (1, 2));
@@ -3139,7 +3140,8 @@ fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
                 relay.vault_entries.clone(),
             )
         };
-        let Some(Migrated::Held(held)) = run_migrator(&profile, &device).await.unwrap() else {
+        let Some(Migrated::Held { held, .. }) = run_migrator(&profile, &device).await.unwrap()
+        else {
             panic!("the legacy fact is held, with no report")
         };
         assert_eq!(held.memories, 1);
@@ -3155,7 +3157,7 @@ fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
         for _ in 0..2 {
             assert!(matches!(
                 run_migrator(&profile, &device).await.unwrap(),
-                Some(Migrated::Held(_))
+                Some(Migrated::Held { .. })
             ));
             assert_eq!(
                 snapshot(&relay.lock().unwrap()),
@@ -3163,6 +3165,59 @@ fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
                 "nothing posted, nothing rewritten"
             );
         }
+    });
+}
+
+/// Re-review 2 of PR B, I-1 (b): after a held pass the runtime asks only
+/// whether the relay moved past where the pass read (read only: nothing on
+/// the relay changes); a new row, a vault made or a summary rewritten is a
+/// move.
+#[test]
+fn the_relay_check_after_a_held_pass_reads_only_and_sees_a_move() {
+    local(async {
+        use crate::memory::crypto::EncryptionMode;
+        use crate::memory::migration::Migrated;
+        use crate::runtime::keys::Migrator;
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (mut device, relay) = migrating_device(&profile).await;
+        device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
+        let Some(Migrated::Held { head, .. }) = run_migrator(&profile, &device).await.unwrap()
+        else {
+            panic!("held")
+        };
+        let check = |head: crate::memory::crypto::RelayHead| {
+            let agent: Arc<dyn CredAgentApi> = device.agent.clone();
+            let migrator = crate::runtime::keys::RelayMigrator {
+                src: crate::profile::Sources::in_dir(&profile),
+                source: Arc::new(crate::runtime::custody::jobs::Given(agent, None)),
+            };
+            let carried = crate::test_profile::carry();
+            tokio::task::spawn_blocking(move || {
+                let _scope = carried.enter();
+                migrator.relay_moved(&head)
+            })
+        };
+        let before = relay.lock().unwrap().next_seq;
+        assert!(!check(head).await.unwrap().unwrap(), "nothing moved");
+        assert_eq!(relay.lock().unwrap().next_seq, before, "read only");
+        {
+            let mut relay = relay.lock().unwrap();
+            let seq = relay.next_seq;
+            relay.next_seq += 1;
+            let mut row = relay.memories[0].clone();
+            row.id = "mem-new".into();
+            row.seq = seq;
+            relay.memories.push(row);
+        }
+        assert!(check(head).await.unwrap().unwrap(), "a new row");
+        let Some(Migrated::Held { head, .. }) = run_migrator(&profile, &device).await.unwrap()
+        else {
+            panic!("held")
+        };
+        assert!(!check(head).await.unwrap().unwrap());
+        relay.lock().unwrap().vault_summary = "rewritten".into();
+        assert!(check(head).await.unwrap().unwrap(), "a summary rewritten");
     });
 }
 

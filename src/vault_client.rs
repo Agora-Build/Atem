@@ -354,12 +354,12 @@ impl VaultClient {
     }
 
     /// Every vault's sealed fields moved under the counting `enabling`
-    /// state's kid; how many fields it held (C1).
-    pub async fn migrate_encryption(&self) -> Result<usize> {
+    /// state's kid: what it held (C1) and the vault list's digest.
+    pub async fn migrate_encryption(&self) -> Result<VaultPass> {
         use crate::memory::crypto::EncryptionMode;
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
-            return Ok(0);
+            return Ok(VaultPass::default());
         }
 
         let list: Vec<VaultListItem> = self
@@ -367,6 +367,7 @@ impl VaultClient {
             .await?
             .json()
             .await?;
+        let list_digest = digest_of(&list);
         let mut snapshot = Vec::with_capacity(list.len());
         for item in list {
             let entries = self.history(&item.vault_id).await?;
@@ -446,9 +447,14 @@ impl VaultClient {
             ),
             body: Some(body),
         });
+        let done = VaultPass {
+            held_fields: held,
+            waiting,
+            list: list_digest,
+        };
         let mut snapshot = snapshot.into_iter();
         let Some(first) = snapshot.next() else {
-            return Ok(held);
+            return Ok(done);
         };
         let (mut vault_id, mut body) = prepare(first).await?;
         let mut prepared_ahead = false;
@@ -460,13 +466,52 @@ impl VaultClient {
             }
             let Some(next) = snapshot.next() else {
                 post(vault_id, body).await?;
-                return Ok(held);
+                return Ok(done);
             };
             let (posted, prepared) = tokio::join!(post(vault_id, body), prepare(next));
             posted?;
             (vault_id, body) = prepared?;
             prepared_ahead = true;
         }
+    }
+}
+
+/// What a vault migration did: the fields it held, the vaults left waiting
+/// whole for a plain summary, and the vault list's digest (`digest_of`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultPass {
+    pub held_fields: usize,
+    pub waiting: Vec<String>,
+    pub list: [u8; 32],
+}
+
+/// SHA-256 over the vault list, each vault's id and summary as
+/// length-prefixed fields in id order: what moves when a vault is made,
+/// removed or its summary rewritten (a read-only check after a held pass,
+/// re-review 2 of PR B, I-1 (b)).
+fn digest_of(list: &[VaultListItem]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut items: Vec<&VaultListItem> = list.iter().collect();
+    items.sort_by(|a, b| a.vault_id.cmp(&b.vault_id));
+    let mut hash = Sha256::new();
+    for item in items {
+        for field in [&item.vault_id, &item.summary] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+impl VaultClient {
+    /// The vault list's digest now (`digest_of`), read only.
+    pub(crate) async fn list_digest(&self) -> Result<[u8; 32]> {
+        let list: Vec<VaultListItem> = self
+            .send(list_vaults_request(&self.base, &self.client_id))
+            .await?
+            .json()
+            .await?;
+        Ok(digest_of(&list))
     }
 }
 

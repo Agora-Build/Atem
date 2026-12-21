@@ -855,8 +855,11 @@ impl KnowledgeClient {
     /// Snapshot every historical row before rewriting any of them. Rewrites
     /// allocate fresh sequence values, so interleaving pull and rewrite could
     /// otherwise keep rediscovering our own migration writes. What it held
-    /// (C1; `vault_fields` is the vault's to fill).
-    pub async fn migrate_encryption(&self) -> Result<crate::memory::crypto::HeldPlain, ApiError> {
+    /// (C1) and where it read the relay to (`vault_fields` and `vaults` are
+    /// the vault's to fill).
+    pub async fn migrate_encryption(
+        &self,
+    ) -> Result<(crate::memory::crypto::HeldPlain, crate::memory::crypto::RelayHead), ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
             return Ok(Default::default());
@@ -873,6 +876,7 @@ impl KnowledgeClient {
             if count < PULL_LIMIT as usize { break; }
         }
 
+        let memories_to = since;
         let mut skills = Vec::new();
         since = 0;
         loop {
@@ -883,6 +887,11 @@ impl KnowledgeClient {
             skills.extend(page);
             if count < PULL_LIMIT as usize { break; }
         }
+        let head = crate::memory::crypto::RelayHead {
+            memories: memories_to,
+            skills: since,
+            vaults: [0; 32],
+        };
         // C1: in a rotation, a plain row is held, never sealed (and left out
         // of the read-back), so a planted row can't be laundered under the
         // new kid; whether the pass still reports is
@@ -924,11 +933,21 @@ impl KnowledgeClient {
             rewritten_skills,
         )
         .await?;
-        Ok(crate::memory::crypto::HeldPlain {
-            memories: held_memories,
-            skills: held_skills,
-            vault_fields: 0,
-        })
+        Ok((
+            crate::memory::crypto::HeldPlain {
+                memories: held_memories,
+                skills: held_skills,
+                vault_fields: 0,
+            },
+            head,
+        ))
+    }
+
+    /// Whether the relay holds a memory row after `memories` or a skill
+    /// version after `skills` (their `seq`): one page of each, read only.
+    pub(crate) async fn newer_than(&self, memories: i64, skills: i64) -> Result<bool, ApiError> {
+        Ok(!self.fetch_memories(memories).await?.is_empty()
+            || !self.fetch_skills(skills).await?.is_empty())
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST, in order.

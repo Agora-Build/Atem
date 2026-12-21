@@ -1410,13 +1410,28 @@ impl HeldPlain {
     }
 }
 
-/// What a migration pass came to: what it held, and what the host knew of
-/// the account's keys before the current one at its end (a live read), by
-/// which `migration::migrate_and_report` decides whether it reports.
+/// Where a pass read the relay to: the newest `seq` of the memory rows and
+/// of the skill versions in its snapshot, and a digest of the vault list
+/// (each vault's id and summary). After a pass that held rows for the
+/// owner, a read-only check against it tells whether the relay moved
+/// (re-review 2 of PR B, I-1 (b)): the owner removing or approving the
+/// rows moves it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelayHead {
+    pub memories: i64,
+    pub skills: i64,
+    pub vaults: [u8; 32],
+}
+
+/// What a migration pass came to: what it held, what the host knew of the
+/// account's keys before the current one at its end (a live read), by which
+/// `migration::migrate_and_report` decides whether it reports, and where it
+/// read the relay to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationPass {
     pub held: HeldPlain,
     pub history: KeyHistory,
+    pub head: RelayHead,
 }
 
 /// A migration under an unreadable floor (re-review of PR B, I-1 (b)):
@@ -1460,6 +1475,40 @@ pub async fn migrate_account_in(
     if encryption.history == KeyHistory::Unread {
         bail!(FLOOR_UNREAD);
     }
+    let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
+    let (mut held, mut head) = knowledge
+        .migrate_encryption()
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+    let vaults = vault.migrate_encryption().await?;
+    held.vault_fields = vaults.held_fields;
+    head.vaults = vaults.list;
+    knowledge
+        .verify_encryption_migration()
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+    vault.verify_encryption_migration().await?;
+    let after = live_context(astation_id, src, &agent).await?;
+    if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
+        bail!(KEY_CHANGED);
+    }
+    if after.history == KeyHistory::Unread {
+        bail!(FLOOR_UNREAD);
+    }
+    Ok(Some(MigrationPass {
+        held,
+        history: after.history,
+        head,
+    }))
+}
+
+/// The paired relay's memory and vault clients for `astation_id`'s
+/// account, through `agent`.
+fn relay_clients(
+    astation_id: &str,
+    src: &crate::profile::Sources,
+    agent: &Arc<dyn CredAgentApi>,
+) -> Result<(crate::memory::api::KnowledgeClient, crate::vault_client::VaultClient)> {
     let paired = crate::auth::pairing_session_in(src)
         .map_err(|_| anyhow!(crate::auth::pairing_gate_message("Encryption migration")))?;
     if paired.astation_id != astation_id {
@@ -1485,24 +1534,27 @@ pub async fn migrate_account_in(
         paired.astation_id,
     )
     .with_encryption(src.paths.cred.clone(), agent.clone());
-    let mut held = knowledge
-        .migrate_encryption()
+    Ok((knowledge, vault))
+}
+
+/// Whether `astation_id`'s relay moved past `since` (re-review 2 of PR B,
+/// I-1 (b)): a memory row or skill version after its newest `seq`, or
+/// another vault list. Read only: one page of each kind and the list.
+pub async fn relay_moved(
+    astation_id: &str,
+    src: &crate::profile::Sources,
+    agent: Arc<dyn CredAgentApi>,
+    since: &RelayHead,
+) -> Result<bool> {
+    let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
+    if knowledge
+        .newer_than(since.memories, since.skills)
         .await
-        .map_err(|error| anyhow!(error.to_string()))?;
-    held.vault_fields = vault.migrate_encryption().await?;
-    knowledge.verify_encryption_migration().await.map_err(|error| anyhow!(error.to_string()))?;
-    vault.verify_encryption_migration().await?;
-    let after = live_context(astation_id, src, &agent).await?;
-    if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
-        bail!(KEY_CHANGED);
+        .map_err(|error| anyhow!(error.to_string()))?
+    {
+        return Ok(true);
     }
-    if after.history == KeyHistory::Unread {
-        bail!(FLOOR_UNREAD);
-    }
-    Ok(Some(MigrationPass {
-        held,
-        history: after.history,
-    }))
+    Ok(vault.list_digest().await? != since.vaults)
 }
 
 

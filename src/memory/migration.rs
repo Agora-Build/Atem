@@ -11,7 +11,7 @@ use atem_client::account_key::MigrationReport;
 use std::sync::Arc;
 
 use crate::memory::cred_agent::{CredAgentApi, KeyHistory};
-use crate::memory::crypto::{EncryptionMode, HeldPlain};
+use crate::memory::crypto::{EncryptionMode, HeldPlain, RelayHead};
 
 /// A successful rewrite is insufficient: check every protected field on the read-back pass.
 pub fn verify_field(value: &str, prefix: &str, mode: EncryptionMode, kid: &str) -> Result<()> {
@@ -49,8 +49,9 @@ pub enum Migrated {
     /// they may be honest legacy rows a rotation cut off from the account's
     /// first migration, so no report is kept (nothing asks `on`, nothing
     /// strands them); they wait, never sealed or applied, for the owner's
-    /// decision in Astation (#130's quarantine).
-    Held(HeldPlain),
+    /// decision in Astation (#130's quarantine). `head` is where the pass
+    /// read the relay to, for the read-only checks that follow.
+    Held { held: HeldPlain, head: RelayHead },
 }
 
 /// Plain rows held under the account's first key: what counts changed
@@ -105,7 +106,12 @@ pub async fn migrate_and_report(
         match pass.history {
             // The relay's: held, and the rotation goes on.
             KeyHistory::Encrypted => {}
-            KeyHistory::Unknown => return Ok(Some(Migrated::Held(pass.held))),
+            KeyHistory::Unknown => {
+                return Ok(Some(Migrated::Held {
+                    held: pass.held,
+                    head: pass.head,
+                }));
+            }
             KeyHistory::FirstKey => bail!(HELD_UNDER_FIRST_KEY),
             KeyHistory::Unread => bail!(crate::memory::crypto::FLOOR_UNREAD),
         }
@@ -114,6 +120,19 @@ pub async fn migrate_and_report(
         .await
         .map_err(|error| anyhow!("the migration report wasn't kept: {error:#}"))?;
     Ok(Some(Migrated::Reported(report)))
+}
+
+/// Whether `astation_id`'s relay moved past `since`, where a held pass
+/// read it to (`crypto::relay_moved`): the read-only check the runtime makes
+/// instead of a full pass while nothing else changed (re-review 2 of PR B,
+/// I-1 (b)).
+pub async fn relay_moved(
+    astation_id: &str,
+    src: &crate::profile::Sources,
+    agent: Arc<dyn CredAgentApi>,
+    since: &RelayHead,
+) -> Result<bool> {
+    crate::memory::crypto::relay_moved(astation_id, src, agent, since).await
 }
 
 #[cfg(test)]

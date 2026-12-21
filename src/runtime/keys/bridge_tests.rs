@@ -97,6 +97,10 @@ impl crate::runtime::keys::Migrator for Reporting {
             .map(|report| Some(crate::memory::migration::Migrated::Reported(report)))
             .map_err(|e| format!("{e:#}"))
     }
+
+    fn relay_moved(&self, _since: &crate::memory::crypto::RelayHead) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 #[test]

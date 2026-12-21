@@ -3443,7 +3443,13 @@ Also Atem's, from building the host's side (PR B):
   failed, why, and the way out: a manager signs `on` without this host's
   report, or the host is paired again); a pass under a kid that moved
   reports nothing; a pass that held plain rows with no evidence keeps no
-  report and is checked again every 10 minutes ([R-18]); a pass leaves a
+  report ([R-18]), and then no full pass runs on the timer: every 10
+  minutes a read-only check whether the relay moved past where the pass
+  read (a page of memory rows and of skill versions after its newest
+  `seq`, and the vault list's ids and summaries), and a pass at once when
+  it moved or what counts changed (the committed head, the listed or
+  retired kids, the counting state, the keys held, the lock, the history);
+  a pass leaves a
   row, skill version or vault field already under the counting kid as it
   is (no rewrite, which would give it a fresh `seq` every host pulls
   again; the read-back still opens and checks it), so a pass tried again
