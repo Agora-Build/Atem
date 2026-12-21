@@ -687,7 +687,7 @@ fn real_agent_process(home: &Path, run: &Path, log: &Path) -> super::tests::Reap
 #[test]
 fn the_real_agent_seals_opens_and_hashes_over_frames() {
     use crate::memory::device_keys::DeviceKeys;
-    use crate::memory::fake_astation::{ACCOUNT, DEVICE_ID, pin, set_state};
+    use crate::memory::fake_astation::{pin, set_state};
     use crate::memory::statements::FakeAstation;
     let dir = short_dir();
     let (home, run) = (dir.path().join("h"), dir.path().join("r"));
@@ -701,21 +701,21 @@ fn the_real_agent_seals_opens_and_hashes_over_frames() {
     keys.save_to(&paths.device_keys).unwrap();
     let astation = FakeAstation::new();
     pin(&paths, &astation, &keys, false);
+    crate::memory::fake_astation::custodian_list(&paths, &astation);
     set_state(&paths, &astation, EncryptionMode::On, Some(KID), 2);
     let _agent = real_agent_process(&home, &run, &dir.path().join("agent.log"));
     let lines = CredAgentClient::for_paths(&paths, Some(run.clone().into_os_string()), None);
     assert!(eventually(|| lines
         .status()
         .is_ok_and(|status| status.unlocked)));
-    let grant = crate::memory::grant::seal_k_grant(
+    let grant = crate::memory::fake_astation::signed_grant(
+        &paths,
         &astation,
-        ACCOUNT,
-        DEVICE_ID,
         keys.device_pub(),
         KID,
         [7; 32],
     );
-    lines.install_grant(ASTATION_ID, &grant).unwrap();
+    lines.key_put(None, &[grant]).unwrap();
     let build = lines.status().unwrap().build;
     let framed =
         CredAgentClient::for_paths(&paths, Some(run.into_os_string()), None).checking_build(&build);

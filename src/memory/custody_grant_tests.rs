@@ -87,31 +87,10 @@ fn locked_host() -> Host {
 /// that holds its keys (`persist`: `.prev` under `via_prev`, else the
 /// current file), which must be where it expects (row 10's review I1).
 fn install_k(host: &Host) {
-    use crate::memory::crypto::EncryptionMode;
-    use crate::memory::fake_astation::ASTATION_ID;
-    let state = crate::memory::statements::AccountState {
-        account: ACCOUNT.into(),
-        sign_gen: 1,
-        mode: EncryptionMode::On,
-        kid: Some("0123abcd".into()),
-        epoch: 2,
-    };
-    let signed = host.astation.sign(&state.encode());
-    crate::memory::trust::TrustStore::update(&host.cred.trust, |trust| {
-        trust.accept_account_state(ASTATION_ID, &signed)?;
-        Ok(())
-    })
-    .unwrap();
-    let grant = crate::memory::grant::seal_k_grant(
-        &host.astation,
-        ACCOUNT,
-        &host.host_id,
-        host.keys.device_pub(),
-        "0123abcd",
-        [42; 32],
-    );
     host.agent
-        .install_grant(ASTATION_ID, &grant)
+        .lock()
+        .unwrap()
+        .install_key_for_test(ACCOUNT, "0123abcd", [42; 32])
         .unwrap_or_else(|e| panic!("K doesn't install: {e:#}"));
 }
 
@@ -858,11 +837,7 @@ fn the_retry_that_makes_prev_current_keeps_k_installable() {
         .unwrap()
         .unwrap();
     let (_, accounts) = sealed.open_with_accounts(&OLD_KEY, unlock_auth).unwrap();
-    assert_eq!(
-        accounts.current_kid(ACCOUNT),
-        Some("0123abcd"),
-        "K sealed in"
-    );
+    assert_eq!(accounts.kids(ACCOUNT), ["0123abcd"], "K sealed in");
 }
 
 /// Review M1 (probes P1, P1b): a `.next` that doesn't read is passed over

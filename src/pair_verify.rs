@@ -984,33 +984,6 @@ mod tests {
         assert!(server.await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn the_key_request_is_delivered_after_a_verification() {
-        let (url, server) = astation(Vec::new()).await;
-        let client = connected(&url).await;
-        assert_eq!(
-            request_key_after_verification(&client, "cHVi".into()).await,
-            None
-        );
-        drop(client);
-        let frames = server.await.unwrap();
-        assert_eq!(types(&frames), ["keyRequest"]);
-        assert_eq!(frames[0]["data"]["public_key"], "cHVi");
-    }
-
-    #[tokio::test]
-    async fn a_failed_key_request_is_a_warning_not_a_failure() {
-        let client = AstationClient::new();
-        let warning = request_key_after_verification(&client, "cHVi".into())
-            .await
-            .expect("a warning");
-        assert!(
-            warning.contains("Couldn't request the encryption key"),
-            "{warning}"
-        );
-        assert!(warning.contains("atem cred unlock"), "{warning}");
-    }
-
     /// `atem pair` (the pairing was just saved) and `atem pair verify` (it
     /// already existed) both end here: one warning line with the reason, then
     /// an error that says the pairing stands and the device isn't verified.
@@ -1086,7 +1059,7 @@ mod tests {
             let before = crate::status::tests::snapshot(dir.path());
             let reply = DeviceVerifiedReply {
                 device_verified: wire(),
-                account_state: wire(),
+                account_state: None,
                 grants: Vec::new(),
                 membership: None,
             };

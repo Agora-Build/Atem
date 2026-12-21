@@ -14,6 +14,7 @@ fn report(state: Option<KeyMode>, held: bool, migration: bool) -> KeyReport {
             },
             current_kid: Some(KID.into()),
             listed: vec![KID.into()],
+            retired: Vec::new(),
             state,
             locked: false,
             held: if held { vec![KID.into()] } else { vec![] },

@@ -114,9 +114,8 @@ impl AstationLink for CustodianLink {
             run();
         }
         // Unrelated traffic arrives before every answer, as on the socket.
-        self.inbox.push_back(AstationMessage::EncryptionMode {
-            account_state: None,
-        });
+        self.inbox
+            .push_back(AstationMessage::CredentialProjectListRequest);
         let answer = |custodian: &FakeCustodian| custodian.answer(&request).message();
         match self.script.pop_front().unwrap_or(Script::Answer) {
             Script::Answer => self.inbox.push_back(answer(&self.custodian)),
@@ -153,13 +152,6 @@ impl AstationLink for CustodianLink {
         }
     }
 
-    async fn apply_encryption(&mut self, _: &AstationMessage) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    fn print(&mut self, _: PrintLevel, text: &str) {
-        self.printed.push(text.into());
-    }
 }
 
 /// A verified host (`fake_astation`'s device) whose committed list makes

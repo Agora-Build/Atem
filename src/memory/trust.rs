@@ -405,7 +405,6 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::crypto::EncryptionMode;
 
     /// A field this build doesn't know survives its rewrite of
     /// cred/state.json (a later build's ticket or list), at the top
@@ -550,16 +549,6 @@ mod tests {
         }
     }
 
-    fn state(mode: EncryptionMode, epoch: u64) -> AccountState {
-        AccountState {
-            account: "acct".into(),
-            sign_gen: 1,
-            mode,
-            kid: Some("0123abcd".into()),
-            epoch,
-        }
-    }
-
     fn two_verified() -> TrustStore {
         let fake = FakeAstation::new();
         let (mut store, keys) = pending(&fake);
@@ -606,10 +595,7 @@ mod tests {
             .confirm(ASTATION, &fake.sign(&certificate(&keys, 5).encode()))
             .unwrap();
         let trust = store.verified(ASTATION).unwrap();
-        assert_eq!(
-            (trust.data_account.as_str(), trust.epoch_floor),
-            ("acct", 5)
-        );
+        assert_eq!((trust.data_account.as_str(), trust.sign_gen), ("acct", 1));
     }
 
     #[test]
@@ -632,97 +618,6 @@ mod tests {
                 .is_err()
         );
         assert!(store.verified(ASTATION).is_none());
-    }
-
-    #[test]
-    fn account_state_needs_verification_floor_and_order() {
-        let fake = FakeAstation::new();
-        let (mut store, keys) = pending(&fake);
-        assert!(
-            store
-                .accept_account_state(ASTATION, &fake.sign(&state(EncryptionMode::On, 6).encode()))
-                .is_err()
-        );
-        store
-            .confirm(ASTATION, &fake.sign(&certificate(&keys, 5).encode()))
-            .unwrap();
-
-        assert!(
-            store
-                .accept_account_state(ASTATION, &fake.sign(&state(EncryptionMode::On, 4).encode()))
-                .is_err()
-        );
-        let on = fake.sign(&state(EncryptionMode::On, 6).encode());
-        assert_eq!(
-            store
-                .accept_account_state(ASTATION, &on)
-                .unwrap()
-                .unwrap()
-                .mode,
-            EncryptionMode::On
-        );
-        assert!(store.accept_account_state(ASTATION, &on).unwrap().is_none());
-        assert!(
-            store
-                .accept_account_state(
-                    ASTATION,
-                    &fake.sign(&state(EncryptionMode::Off, 6).encode())
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .accept_account_state(
-                    ASTATION,
-                    &fake.sign(&state(EncryptionMode::Off, 5).encode())
-                )
-                .is_err()
-        );
-
-        let mut wrong_account = state(EncryptionMode::Off, 7);
-        wrong_account.account = "other".into();
-        assert!(
-            store
-                .accept_account_state(ASTATION, &fake.sign(&wrong_account.encode()))
-                .is_err()
-        );
-        let mut wrong_gen = state(EncryptionMode::Off, 7);
-        wrong_gen.sign_gen = 2;
-        assert!(
-            store
-                .accept_account_state(ASTATION, &fake.sign(&wrong_gen.encode()))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn re_signed_same_state_at_same_epoch_is_a_repeat() {
-        let fake = FakeAstation::new();
-        let (mut store, keys) = pending(&fake);
-        store
-            .confirm(ASTATION, &fake.sign(&certificate(&keys, 5).encode()))
-            .unwrap();
-        let statement = state(EncryptionMode::On, 6).encode();
-        let first = fake.sign(&statement);
-        let second = fake.sign_randomized(&statement);
-        assert_eq!(first.statement, second.statement);
-        assert_ne!(first.signature, second.signature);
-        assert!(
-            store
-                .accept_account_state(ASTATION, &first)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .accept_account_state(ASTATION, &second)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            store.verified(ASTATION).unwrap().account_state.as_ref(),
-            Some(&first)
-        );
     }
 
     #[test]
@@ -764,43 +659,27 @@ mod tests {
         store.confirm(ASTATION, &fake.sign(&certificate(keys, epoch).encode()))
     }
 
+    /// K rotation v2: a re-verification takes the new certificate whatever
+    /// its epoch (read and ignored: no epoch floor), with its safety code.
     #[test]
-    fn re_verification_never_lowers_the_floor_or_drops_the_state() {
+    fn a_re_verification_takes_the_new_certificate_whatever_its_epoch() {
         let fake = FakeAstation::new();
         let (mut store, keys) = pending(&fake);
         store
-            .confirm(ASTATION, &fake.sign(&certificate(&keys, 1).encode()))
+            .confirm(ASTATION, &fake.sign(&certificate(&keys, 10).encode()))
             .unwrap();
-        let on = fake.sign(&state(EncryptionMode::On, 2).encode());
-        store.accept_account_state(ASTATION, &on).unwrap().unwrap();
-
-        // A certificate older than the applied state is refused outright.
-        assert!(reverify(&mut store, &fake, &keys, 1).is_err());
-        store.remove_pending(ASTATION);
+        reverify(&mut store, &fake, &keys, 1).unwrap();
         let trust = store.verified(ASTATION).unwrap();
-        assert_eq!((trust.epoch_floor, trust.account_epoch), (1, 2));
-
-        reverify(&mut store, &fake, &keys, 10).unwrap();
-        let trust = store.verified(ASTATION).unwrap();
-        assert_eq!(trust.epoch_floor, 10);
-        assert_eq!(trust.account_state.as_ref(), Some(&on));
-        assert_eq!(trust.account_epoch, 2);
         assert_eq!(trust.safety_code, "DDDD-EEEE-FFFF");
-
-        // A legitimate re-verification with an older certificate epoch.
-        reverify(&mut store, &fake, &keys, 5).unwrap();
-        let trust = store.verified(ASTATION).unwrap();
-        assert_eq!(trust.epoch_floor, 10, "the floor never goes down");
-        assert_eq!(trust.account_state.as_ref(), Some(&on));
-        assert_eq!(trust.account_epoch, 2);
-        assert!(
-            store
-                .accept_account_state(
-                    ASTATION,
-                    &fake.sign(&state(EncryptionMode::Off, 9).encode())
-                )
-                .is_err()
-        );
+        // A stored entry of a build before K rotation v2 reads (its state
+        // and epochs are ignored).
+        let mut value = serde_json::to_value(&store).unwrap();
+        value["astations"][ASTATION]["epoch_floor"] = serde_json::json!(10);
+        value["astations"][ASTATION]["account_epoch"] = serde_json::json!(2);
+        value["astations"][ASTATION]["account_state"] =
+            serde_json::json!({"statement": "AA==", "signature": "AA=="});
+        let read: TrustStore = serde_json::from_value(value).unwrap();
+        assert_eq!(read.verified(ASTATION).unwrap().safety_code, "DDDD-EEEE-FFFF");
     }
 
     /// A fresh storage kid is never the current one nor one to avoid.

@@ -18,10 +18,9 @@ use crate::memory::cred_agent::{CredAgentApi, Reply, Request, build_unlock_reque
 use crate::memory::crypto::{CRYPT_OP_MAX_BYTES, EncryptionContext, EncryptionMode};
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
 use crate::memory::fake_astation::{
-    ACCOUNT, ASTATION_ID, DEVICE_ID, UnlockedDevice, pin, set_state,
+    ACCOUNT, ASTATION_ID, UnlockedDevice, custodian_list, pin, set_state, signed_grant,
 };
 use crate::memory::fake_station_skills;
-use crate::memory::grant::seal_k_grant;
 use crate::memory::model::{Memory, Scope, Skill, content_hash, skill_hash};
 use crate::memory::statements::FakeAstation;
 use crate::memory::store::{PendingOp, SearchQuery, Store};
@@ -355,6 +354,7 @@ impl RealAgent {
         keys.save_to(&paths.device_keys).unwrap();
         let astation = FakeAstation::new();
         pin(&paths, &astation, &keys, false);
+        custodian_list(&paths, &astation);
         set_state(&paths, &astation, mode, Some(KID), 2);
         let start = Instant::now();
         let child = spawn_agent(&home, &run, &dir.path().join("agent.log"), memlock);
@@ -372,8 +372,8 @@ impl RealAgent {
             std::thread::sleep(Duration::from_millis(1));
         };
         let started = start.elapsed();
-        let grant = seal_k_grant(&astation, ACCOUNT, DEVICE_ID, keys.device_pub(), KID, KEY);
-        client.install_grant(ASTATION_ID, &grant).unwrap();
+        let grant = signed_grant(&paths, &astation, keys.device_pub(), KID, KEY);
+        client.key_put(None, &[grant]).unwrap();
         Self {
             child,
             _dir: dir,
@@ -867,7 +867,7 @@ impl Profiles {
     fn new(target: EncryptionMode) -> Self {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut off = UnlockedDevice::new(a.path());
-        off.state(EncryptionMode::Off, None);
+        off.plain();
         let mut on = UnlockedDevice::new(b.path());
         on.set_key(target, KID, KEY);
         let real = RealAgent::start(target, None);
@@ -987,7 +987,7 @@ fn perf_1a_field_ops_inside_the_agent() {
                     let ops = build();
                     let t = Instant::now();
                     std::hint::black_box(
-                        keys.crypt(ACCOUNT, EncryptionMode::On, Some(KID), ops)
+                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
                             .unwrap(),
                     );
                     t.elapsed()
@@ -995,7 +995,7 @@ fn perf_1a_field_ops_inside_the_agent() {
                 .collect(),
         ) / n as u32;
         let sealed: Vec<String> = keys
-            .crypt(ACCOUNT, EncryptionMode::On, Some(KID), build())
+            .crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), build())
             .unwrap()
             .into_iter()
             .map(|out| out.into_text().unwrap())
@@ -1009,7 +1009,7 @@ fn perf_1a_field_ops_inside_the_agent() {
                         .collect();
                     let t = Instant::now();
                     std::hint::black_box(
-                        keys.crypt(ACCOUNT, EncryptionMode::On, Some(KID), ops)
+                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
                             .unwrap(),
                     );
                     t.elapsed()
@@ -1022,7 +1022,7 @@ fn perf_1a_field_ops_inside_the_agent() {
                     let ops: Vec<CryptOp> = (0..n).map(|_| CryptOp::keyed_hash(&plain)).collect();
                     let t = Instant::now();
                     std::hint::black_box(
-                        keys.crypt(ACCOUNT, EncryptionMode::On, Some(KID), ops)
+                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
                             .unwrap(),
                     );
                     t.elapsed()
@@ -1247,14 +1247,30 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
                 .unwrap(),
         );
     });
-    let mode = bench(300, || {
-        std::hint::black_box(
-            crate::memory::verification::account_mode(&device.paths.trust, ASTATION_ID).unwrap(),
-        );
+    // K rotation v2: what counts, as every context asks it (the agent's
+    // cached list and book), in process and over the socket; and the same
+    // with nothing cached (the trust file read and the committed list's
+    // chain verified at every request, as the first request after a commit
+    // does).
+    let key_status = bench(300, || {
+        std::hint::black_box(device.agent.key_status().unwrap());
     });
-    let held = bench(300, || {
-        std::hint::black_box(device.agent.held_kid(ASTATION_ID).unwrap());
+    let key_status_socket = bench(300, || {
+        std::hint::black_box(client.key_status().unwrap());
     });
+    device
+        .agent
+        .lock()
+        .unwrap()
+        .set_racy_window(Duration::from_secs(1 << 40));
+    let key_status_cold = bench(100, || {
+        std::hint::black_box(device.agent.key_status().unwrap());
+    });
+    device
+        .agent
+        .lock()
+        .unwrap()
+        .set_racy_window(Duration::ZERO);
     let tiny = bench(300, || {
         std::hint::black_box(
             device
@@ -1270,20 +1286,24 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         us(status_same)
     );
     println!(
-        "- In-process Crypt with one 1-byte keyed_hash (agent's fixed per-request work: prune check, 2× cred/state.json read+parse): {:.1} µs",
+        "- In-process Crypt with one 1-byte keyed_hash (agent's fixed per-request work: the cached trust, list and book, what counts): {:.1} µs",
         us(tiny)
     );
     println!(
-        "- In-process HeldKid (prune check + 1 state.json read): {:.1} µs",
-        us(held)
+        "- In-process KeyStatus (the cached list and book): {:.1} µs; over the socket (same client): {:.1} µs",
+        us(key_status),
+        us(key_status_socket)
     );
     println!(
-        "- EncryptionContext::for_astation_with (2× state.json read+parse): {:.1} µs",
+        "- In-process KeyStatus with nothing cached (cred/state.json read, the committed list's chain of {} entries verified): {:.1} µs",
+        crate::session_protocol::membership::committed_head(&crate::memory::custody::pairing_of(&device.paths))
+            .map(|(list, _)| list.head().seq)
+            .unwrap_or(0),
+        us(key_status_cold)
+    );
+    println!(
+        "- EncryptionContext::for_astation_with (1× state.json read+parse, one KeyStatus): {:.1} µs",
         us(context)
-    );
-    println!(
-        "- verification::account_mode (the planned injection gate's check): {:.1} µs",
-        us(mode)
     );
     println!(
         "- cred/state.json size: {} bytes",
@@ -1814,11 +1834,8 @@ async fn migrate_run(
 #[ignore]
 async fn perf_4_migration() {
     let relay = Relay::start();
-    // Baseline: the same rewrite and read-back passes without crypto
-    // (`disabling` over plain-text rows makes no agent call).
-    let base_dir = tempfile::tempdir().unwrap();
-    let mut baseline = UnlockedDevice::new(base_dir.path());
-    baseline.set_key(EncryptionMode::Disabling, KID, KEY);
+    // K rotation v2: no `disabling` state, so no plain-text baseline runs
+    // a migration; each row is compared with the in-process agent's.
     let on_dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(on_dir.path());
     device.set_key(EncryptionMode::Enabling, KID, KEY);
@@ -1827,7 +1844,7 @@ async fn perf_4_migration() {
         "\n## 4. Migration off → on (enabling): rewrite every row, then the read-back pass; median of 3"
     );
     println!(
-        "| facts | skills (10×4 KiB files) | vault entries (1 KiB) | mode | memory+skills rewrite ms | vault rewrite ms | read-back ms | total ms | added vs no-crypto ms | records/s | agent calls | Crypt reqs (rewrite / vault / read-back) | HTTP reqs |"
+        "| facts | skills (10×4 KiB files) | vault entries (1 KiB) | mode | memory+skills rewrite ms | vault rewrite ms | read-back ms | total ms | added vs in-process ms | records/s | agent calls | Crypt reqs (rewrite / vault / read-back) | HTTP reqs |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for (n, skills, entries) in [
@@ -1838,11 +1855,6 @@ async fn perf_4_migration() {
     ] {
         let mut base_total = 0.0;
         let modes: Vec<(&str, CredPaths, Arc<dyn CredAgentApi>)> = vec![
-            (
-                "no crypto (disabling over plain rows)",
-                baseline.paths.clone(),
-                baseline.agent.clone() as Arc<dyn CredAgentApi>,
-            ),
             (
                 "in-process agent",
                 device.paths.clone(),
@@ -1895,7 +1907,7 @@ async fn perf_4_migration() {
         "\n### 4''. Migration against a relay that answers each request after 20 ms, median of 3"
     );
     println!(
-        "| facts | skills | vault entries | mode | total ms | added vs no-crypto ms | added % | Crypt reqs (rewrite / vault / read-back) | HTTP reqs |"
+        "| facts | skills | vault entries | mode | total ms | added vs in-process ms | added % | Crypt reqs (rewrite / vault / read-back) | HTTP reqs |"
     );
     println!("|---|---|---|---|---|---|---|---|---|");
     relay.set_latency(Duration::from_millis(20));
@@ -1903,9 +1915,9 @@ async fn perf_4_migration() {
         let mut base_total = 0.0;
         let modes: Vec<(&str, CredPaths, Arc<dyn CredAgentApi>)> = vec![
             (
-                "no crypto (disabling over plain rows)",
-                baseline.paths.clone(),
-                baseline.agent.clone() as Arc<dyn CredAgentApi>,
+                "in-process agent",
+                device.paths.clone(),
+                device.agent.clone() as Arc<dyn CredAgentApi>,
             ),
             (
                 "socket, production (one client per process)",
@@ -2596,7 +2608,7 @@ async fn perf_7_skill_file_wire() {
     let relay = Relay::start();
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut off = UnlockedDevice::new(a.path());
-    off.state(EncryptionMode::Off, None);
+    off.plain();
     let mut on = UnlockedDevice::new(b.path());
     on.set_key(EncryptionMode::On, KID, KEY);
     settle();
@@ -2793,10 +2805,7 @@ fn perf_1d_large_field_breakdown() {
         let bytes = line.as_bytes().to_vec();
         let text_line = line.trim_end().to_string();
         let results = keys
-            .crypt(
-                ACCOUNT,
-                EncryptionMode::On,
-                Some(KID),
+            .crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID),
                 vec![CryptOp::seal("v-1", "content", &plain)],
             )
             .unwrap();
@@ -2849,7 +2858,7 @@ fn perf_1d_large_field_breakdown() {
                     reps,
                     || vec![CryptOp::seal("v-1", "content", &plain)],
                     |ops| {
-                        keys.crypt(ACCOUNT, EncryptionMode::On, Some(KID), ops)
+                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
                             .unwrap()
                     },
                 ),
@@ -2944,7 +2953,7 @@ async fn perf_y_relay_latency_by_body_size() {
     let relay = Relay::start();
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
-    device.state(EncryptionMode::Off, None);
+    device.plain();
     let knowledge = relay.knowledge(&device.paths, device.agent.clone() as Arc<dyn CredAgentApi>);
     for ops_n in [1usize, 5, 10, 20, 30, 40, 50] {
         let ops: Vec<PendingOp> = (0..ops_n)

@@ -243,7 +243,7 @@ fn a_granted_k_is_kept_sealed_and_never_handed_out() {
 #[test]
 fn every_outcome_through_the_agent() {
     let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
+    let device = UnlockedDevice::new(dir.path());
     let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
     // A state of the current kid: applied, then a repeat duplicate; `on`
     // over `enabling`; `enabling` again a duplicate.
@@ -334,7 +334,7 @@ fn every_outcome_through_the_agent() {
 #[test]
 fn a_grant_put_while_locked_installs_at_the_unlock() {
     let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
+    let device = UnlockedDevice::new(dir.path());
     device.agent.lock_keys().unwrap();
     let state = signed_state(&device.paths, &device.server.astation, KeyMode::On, A);
     assert_eq!(put_state(&device, &state), APPLIED);
@@ -478,7 +478,7 @@ fn a_failed_seal_write_installs_nothing() {
 #[test]
 fn a_crash_between_the_install_and_the_book_leaves_k_held() {
     let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
+    let device = UnlockedDevice::new(dir.path());
     let state = signed_state(&device.paths, &device.server.astation, KeyMode::On, A);
     let grant = device.grant(A, [7; 32]);
     {

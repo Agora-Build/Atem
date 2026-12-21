@@ -986,33 +986,48 @@ impl CredAgent {
             let mut accounts = unlocked.accounts.clone();
             let secret = Zeroizing::new(unlocked.keys.device_secret_bytes());
             let mut changed = false;
+            let mut settled = Vec::new();
             for checked in rejudged.grants_to_open {
-                match checked.open_with_secret(&secret) {
-                    Ok(key) => match accounts.install(&account, checked.kid(), key) {
-                        Installed::New => {
-                            changed = true;
-                            eprintln!(
-                                "cred agent: installed the key {} a pending grant brought (seq {seq})",
+                let outcome = match checked.open_with_secret(&secret) {
+                    Ok(key) => {
+                        let installed =
+                            accounts.install(&account, checked.kid(), Zeroizing::new(*key.bytes()));
+                        match installed {
+                            Installed::New => {
+                                changed = true;
+                                eprintln!(
+                                    "cred agent: installed the key {} a pending grant brought (seq {seq})",
+                                    checked.kid()
+                                );
+                            }
+                            Installed::Same => {}
+                            Installed::Conflict => eprintln!(
+                                "cred agent: a pending grant for {} names another key than the one held: refused (key_conflict)",
                                 checked.kid()
-                            );
+                            ),
                         }
-                        Installed::Same => {}
-                        Installed::Conflict => eprintln!(
-                            "cred agent: a pending grant for {} names another key than the one held: refused (key_conflict)",
+                        Outcome::of_installed(installed)
+                    }
+                    Err(refusal) => {
+                        eprintln!(
+                            "cred agent: a pending grant for {} was refused at seq {seq}: {refusal}",
                             checked.kid()
-                        ),
-                    },
-                    Err(refusal) => eprintln!(
-                        "cred agent: a pending grant for {} was refused at seq {seq}: {refusal}",
-                        checked.kid()
-                    ),
-                }
+                        );
+                        Outcome::Refused(refusal)
+                    }
+                };
+                settled.push((checked.wire(), outcome));
             }
             let listed = list.k_backup().map(|_| listed_kids(list));
             changed |= accounts.reconcile(&account, listed);
             if changed {
+                // K is durable before its grant leaves the book (a failure
+                // here keeps it pending: nothing is lost).
                 self.persist(&accounts)?;
                 self.unlocked.as_mut().expect("unlocked above").accounts = accounts;
+            }
+            for (wire, outcome) in &settled {
+                book.settle_grant(wire, outcome);
             }
         }
         if book.to_json() != before {
@@ -1038,7 +1053,8 @@ impl CredAgent {
             .as_ref()
             .map(|unlocked| unlocked.accounts.held(now.list().account_id()))
             .unwrap_or_default();
-        now.book.status(now.list(), &held, self.unlocked.is_none())
+        now.book
+            .status(now.list(), &held, self.unlocked.is_none(), wall_ms())
     }
 
     fn report_of(&self, now: &KeyNow) -> KeyReport {
@@ -1074,6 +1090,7 @@ impl CredAgent {
         });
         let mut accounts = self.unlocked.as_ref().map(|u| u.accounts.clone());
         let mut installed = false;
+        let mut opened = Vec::new();
         let mut results = Vec::with_capacity(grants.len());
         for value in grants {
             let wire = match KGrantWire::from_json(&value) {
@@ -1088,11 +1105,12 @@ impl CredAgent {
                 GrantStep::Open(checked) => {
                     let unlocked = self.unlocked.as_ref().expect("judged unlocked");
                     let secret = Zeroizing::new(unlocked.keys.device_secret_bytes());
-                    match checked.open_with_secret(&secret) {
+                    let outcome = match checked.open_with_secret(&secret) {
                         Err(refusal) => Outcome::Refused(refusal),
                         Ok(key) => {
                             let held = accounts.as_mut().expect("unlocked");
-                            let done = held.install(&account, checked.kid(), key);
+                            let done =
+                                held.install(&account, checked.kid(), Zeroizing::new(*key.bytes()));
                             match done {
                                 Installed::New => installed = true,
                                 Installed::Conflict => eprintln!(
@@ -1103,7 +1121,10 @@ impl CredAgent {
                             }
                             Outcome::of_installed(done)
                         }
-                    }
+                    };
+                    // Settled once the install is durable (below).
+                    opened.push((wire.clone(), outcome.clone()));
+                    outcome
                 }
             };
             results.push(outcome);
@@ -1119,6 +1140,9 @@ impl CredAgent {
             // K is durable in the sealed file before anything says so.
             self.persist(&accounts)?;
             self.unlocked.as_mut().expect("unlocked").accounts = accounts;
+        }
+        for (wire, outcome) in &opened {
+            book.settle_grant(wire, outcome);
         }
         if book.to_json() != before {
             self.save_book(&book)?;
@@ -1736,6 +1760,21 @@ impl CredAgent {
         self.custody_unlock.clear();
         self.custody_unlock
             .insert_for_test(e_secret, nonce, storage_kid, account, device_id);
+    }
+
+    /// Installs `key` under `kid` for `account` and writes the sealed file
+    /// (`persist`), with no grant (custody tests: where `K` is sealed).
+    pub(crate) fn install_key_for_test(
+        &mut self,
+        account: &str,
+        kid: &str,
+        key: [u8; 32],
+    ) -> Result<()> {
+        let mut accounts = self.unlocked()?.accounts.clone();
+        accounts.install(account, kid, Zeroizing::new(key));
+        self.persist(&accounts)?;
+        self.unlocked.as_mut().expect("unlocked").accounts = accounts;
+        Ok(())
     }
 
     /// How many custody unlock requests hold an `E` (custody tests).

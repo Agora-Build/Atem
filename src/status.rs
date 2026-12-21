@@ -1236,9 +1236,6 @@ pub(crate) mod tests {
             unlock_auth_pub: "u".into(),
             safety_code: code.into(),
             transcript: String::new(),
-            epoch_floor: 0,
-            account_state: None,
-            account_epoch: 0,
         }
     }
 
@@ -1351,6 +1348,7 @@ pub(crate) mod tests {
             workspaces: None,
             host_key: None,
             custody: None,
+            memory_key: None,
             hosting: None,
             notes: Vec::new(),
         };
@@ -1509,6 +1507,7 @@ pub(crate) mod tests {
             workspaces: None,
             host_key: None,
             custody: None,
+            memory_key: None,
             hosting: None,
             notes: Vec::new(),
         };

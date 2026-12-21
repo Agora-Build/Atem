@@ -1252,34 +1252,13 @@ fn a_custodian_the_station_refuses_is_excused_only_when_named() {
 /// carries it.
 #[test]
 fn a_key_installed_during_a_rotation_reaches_next() {
-    use crate::memory::crypto::EncryptionMode;
     let host = Host::new("host-a", 7);
     let copies = host.agent.custody_begin(T, Reason::Unlock).unwrap();
-    let state = crate::memory::statements::AccountState {
-        account: ACCOUNT.into(),
-        sign_gen: 1,
-        mode: EncryptionMode::On,
-        kid: Some("0123abcd".into()),
-        epoch: 2,
-    };
-    let signed = host.astation.sign(&state.encode());
-    crate::memory::trust::TrustStore::update(&host.cred.trust, |trust| {
-        trust.accept_account_state(ASTATION_ID, &signed)?;
-        Ok(())
-    })
-    .unwrap();
-    let grant = crate::memory::grant::seal_k_grant(
-        &host.astation,
-        ACCOUNT,
-        "host-a",
-        host.keys.device_pub(),
-        "0123abcd",
-        [42; 32],
-    );
-    assert_eq!(
-        host.agent.install_grant(ASTATION_ID, &grant).unwrap(),
-        "0123abcd"
-    );
+    host.agent
+        .lock()
+        .unwrap()
+        .install_key_for_test(ACCOUNT, "0123abcd", [42; 32])
+        .unwrap();
     let key = host.key_of(&copies, 7);
     let unlock_auth = UnlockAuthKey::load_from(&host.cred.unlock_auth_key)
         .unwrap()
@@ -1289,7 +1268,7 @@ fn a_key_installed_during_a_rotation_reaches_next() {
         .unwrap()
         .open_with_accounts(&key, unlock_auth)
         .unwrap();
-    assert_eq!(accounts.current_kid(ACCOUNT), Some("0123abcd"));
+    assert_eq!(accounts.kids(ACCOUNT), ["0123abcd"]);
 }
 
 // -------------------------------------------------------- across a crash

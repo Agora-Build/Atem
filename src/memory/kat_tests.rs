@@ -2,20 +2,23 @@
 //! The same inputs and outputs are listed in designs/e2e-encryption.md
 //! "Test vectors". Inputs are constants; outputs were computed once and
 //! hard-coded, so any change to an encoding, label or hash breaks this test.
+//! K rotation v2's account state and grants (`atem-account-state-v2`,
+//! `atem-grant-v2`) replace v1's `atem-account-state-v1` and
+//! `atem-grant-v1`, whose vectors are retired: their known answers are
+//! `designs/protocol/fixtures/keys/keys-v1.json`, run by the shared core's
+//! tests (`crates/atem-client/tests/account_key.rs`) and the independent
+//! checker.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use p256::ecdsa::SigningKey;
 
-use crate::memory::crypto::EncryptionMode;
 use crate::memory::device_keys::DeviceKeys;
 use crate::memory::encoding::enc;
 use crate::memory::grant::hpke_open;
-use crate::memory::grant::{GrantWire, open_grant};
 use crate::memory::statements::{
-    AccountState, DeviceVerified, GrantStatement, SignedWire, UnlockRequest, sealed_hash,
-    unlock_info, unlock_request_hash, verify_device,
+    DeviceVerified, SignedWire, UnlockRequest, sealed_hash, unlock_info, unlock_request_hash,
+    verify_device,
 };
 use crate::memory::storage_key::device_keys_aad;
-use crate::memory::trust::{AstationTrust, TrustStore};
 use crate::memory::verification::{
     AstationKeys, Reveal, commitment_for, safety_code, transcript_for,
 };
@@ -72,16 +75,6 @@ fn astation() -> AstationKeys {
     }
 }
 
-fn account_state() -> AccountState {
-    AccountState {
-        account: ACCOUNT.into(),
-        sign_gen: 1,
-        mode: EncryptionMode::On,
-        kid: Some(KID.into()),
-        epoch: 2,
-    }
-}
-
 fn device_verified() -> DeviceVerified {
     let reveal = reveal();
     DeviceVerified {
@@ -97,19 +90,6 @@ fn device_verified() -> DeviceVerified {
             &astation().nonce_s,
         ),
         epoch: 1,
-    }
-}
-
-fn grant_statement(sealed: [u8; 32]) -> GrantStatement {
-    GrantStatement {
-        account: ACCOUNT.into(),
-        sign_gen: 1,
-        kind: "K".into(),
-        device_id: DEVICE_ID.into(),
-        device_pub: reveal().device_pub,
-        kid: KID.into(),
-        scope_hmac: String::new(),
-        sealed_hash: sealed,
     }
 }
 
@@ -134,17 +114,8 @@ const ENC_SAMPLE: &str = "000000046174656d00000000000000020102";
 const COMMITMENT: &str = "44c67e878ff3ab25acc7f0b84ad08b3e0ca107aba9fe3ce98d351c48f31661c4";
 const SAFETY_CODE: &str = "UVCK-F5EV-JFQ7";
 const TRANSCRIPT: &str = "8e38877976a0c0ca63cfbb24ffa209178b2eb2f290de41544279d38305fe8007";
-const ACCOUNT_STATE: &str = "000000156174656d2d6163636f756e742d73746174652d763100000006616363742d31000000080000000000000001000000026f6e000000083031323361626364000000080000000000000002";
 const DEVICE_VERIFIED: &str = "000000176174656d2d6465766963652d76657269666965642d763100000006616363742d31000000080000000000000001000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000020a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f00000002017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce000000208e38877976a0c0ca63cfbb24ffa209178b2eb2f290de41544279d38305fe8007000000080000000000000001";
 const DEVICE_VERIFIED_SIGNATURE: &str = "d6cc6dec219c3365efa911d66e3ce76dcc716e6f505559e326902864b521e20b33ef21d4b1bedd5ebd014fe8c4a079b500e5d444be043890cdb5c024c49b5ab9";
-const GRANT_INFO: &str = "000000126174656d2d6772616e742d696e666f2d763100000006616363742d31000000014b000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008303132336162636400000000";
-const ENCAPPED_KEY: &str = "b5aad53eeb4319e1d910ec0440f849d19e0a3aa9fe3bcb91342bd80e48835755";
-const CIPHERTEXT: &str = "c3f37d28128d3516989f0a41d3c087f40ef8b17cbaa114ab928e4f5ae764136eba6d809254b08bd347694a94c6510500";
-const SEALED_HASH: &str = "5373b5bb2fa7696625db127b4a17bcd30e87ce858fee861f85ddcf7c41dcfc7c";
-const GRANT_STATEMENT: &str = "0000000d6174656d2d6772616e742d763100000006616363742d31000000080000000000000001000000014b000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008303132336162636400000000000000205373b5bb2fa7696625db127b4a17bcd30e87ce858fee861f85ddcf7c41dcfc7c";
-const GRANT_SIGNATURE: &str = "01848754ec7cdc93c706a49cd176b683575115a9f838c3f23a092710703b90ae02f746331708f148a01b2e774472bf48851f8ad1f5ee33e430cd5925e48fc0e6";
-/// The granted `K`.
-const K: [u8; 32] = [0x99; 32];
 
 #[test]
 fn fixed_inputs_give_the_listed_public_keys() {
@@ -187,15 +158,7 @@ fn encoding_and_ceremony_vectors() {
 
 #[test]
 fn statement_vectors() {
-    assert_eq!(hex(&account_state().encode()), ACCOUNT_STATE);
     assert_eq!(hex(&device_verified().encode()), DEVICE_VERIFIED);
-    assert_eq!(hex(&grant_statement([0; 32]).info()), GRANT_INFO);
-    assert_eq!(
-        hex(&sealed_hash(&unhex(ENCAPPED_KEY), &unhex(CIPHERTEXT))),
-        SEALED_HASH
-    );
-    let sealed: [u8; 32] = unhex(SEALED_HASH).try_into().unwrap();
-    assert_eq!(hex(&grant_statement(sealed).encode()), GRANT_STATEMENT);
     // RFC 6979 signatures are deterministic; Astation's CryptoKit ones are
     // not, so Swift checks that atem's vectors verify rather than match.
     assert_eq!(
@@ -204,70 +167,6 @@ fn statement_vectors() {
             .unwrap()),
         DEVICE_VERIFIED_SIGNATURE
     );
-    assert_eq!(
-        hex(&STANDARD
-            .decode(sign(&unhex(GRANT_STATEMENT)).signature)
-            .unwrap()),
-        GRANT_SIGNATURE
-    );
-}
-
-#[test]
-fn seeded_seal_reproduces_the_fixed_grant() {
-    use hpke::{
-        Deserializable, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
-        kem::X25519HkdfSha256,
-    };
-    use rand::SeedableRng;
-    let recipient =
-        <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&unhex(DEVICE_PUB)).unwrap();
-    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
-    let (encapped, ciphertext) =
-        hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
-            &OpModeS::Base,
-            &recipient,
-            &unhex(GRANT_INFO),
-            &K,
-            b"",
-            &mut rng,
-        )
-        .unwrap();
-    assert_eq!(hex(&encapped.to_bytes()), ENCAPPED_KEY);
-    assert_eq!(hex(&ciphertext), CIPHERTEXT);
-}
-
-/// The pins atem holds after verifying with the fixed Astation.
-fn verified_trust() -> AstationTrust {
-    let mut trust = TrustStore::default();
-    trust.set_pending(
-        "astation-1",
-        DEVICE_ID,
-        &device_keys(),
-        &astation(),
-        SAFETY_CODE,
-        &unhex(TRANSCRIPT).try_into().unwrap(),
-    );
-    let certificate = SignedWire {
-        statement: STANDARD.encode(unhex(DEVICE_VERIFIED)),
-        signature: STANDARD.encode(unhex(DEVICE_VERIFIED_SIGNATURE)),
-    };
-    trust.confirm("astation-1", &certificate).unwrap();
-    trust.verified("astation-1").unwrap().clone()
-}
-
-#[test]
-fn atem_opens_the_fixed_grant() {
-    let keys = device_keys();
-    let grant = GrantWire {
-        signed: SignedWire {
-            statement: STANDARD.encode(unhex(GRANT_STATEMENT)),
-            signature: STANDARD.encode(unhex(GRANT_SIGNATURE)),
-        },
-        encapped_key: STANDARD.encode(unhex(ENCAPPED_KEY)),
-        ciphertext: STANDARD.encode(unhex(CIPHERTEXT)),
-    };
-    let opened = open_grant(&verified_trust(), &keys, &grant).unwrap();
-    assert_eq!((opened.kid.as_str(), *opened.key), (KID, K));
 }
 
 // Build step 2a. Extra inputs: X25519 secret `E` = 32 × aa, unlock nonce =

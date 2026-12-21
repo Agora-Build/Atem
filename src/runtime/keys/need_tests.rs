@@ -15,6 +15,7 @@ fn status(kid: Option<&str>, need: Option<KeyNeed>) -> KeyStatus {
         },
         current_kid: kid.map(str::to_owned),
         listed: kid.map(|k| vec![k.to_owned()]).unwrap_or_default(),
+        retired: Vec::new(),
         state: (need != Some(KeyNeed::State) && kid.is_some()).then_some(KeyMode::Enabling),
         locked: false,
         held: kid

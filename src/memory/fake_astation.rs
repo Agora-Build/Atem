@@ -509,8 +509,18 @@ pub(crate) fn state_by(
     mode: atem_client::account_key::KeyMode,
     kid: &str,
 ) -> serde_json::Value {
+    state_as(fake, ACCOUNT, mode, kid)
+}
+
+/// [`state_by`] for `account`.
+pub(crate) fn state_as(
+    fake: &FakeAstation,
+    account: &str,
+    mode: atem_client::account_key::KeyMode,
+    kid: &str,
+) -> serde_json::Value {
     let state = atem_client::account_key::AccountStateV2 {
-        account: ACCOUNT.into(),
+        account: account.into(),
         signer: CUSTODIAN.into(),
         mode,
         kid: kid.into(),
@@ -527,8 +537,20 @@ pub(crate) fn grant_by(
     kid: &str,
     key: [u8; 32],
 ) -> serde_json::Value {
+    grant_as(fake, ACCOUNT, DEVICE_ID, device_pub, kid, key)
+}
+
+/// [`grant_by`] for `account`'s host `device_id`.
+pub(crate) fn grant_as(
+    fake: &FakeAstation,
+    account: &str,
+    device_id: &str,
+    device_pub: [u8; 32],
+    kid: &str,
+    key: [u8; 32],
+) -> serde_json::Value {
     use atem_client::account_key::{KGrantV2, KGrantWire, k_grant_info};
-    let info = k_grant_info(ACCOUNT, DEVICE_ID, &device_pub, kid);
+    let info = k_grant_info(account, device_id, &device_pub, kid);
     let (encapped_key, ciphertext) = hpke_seal(&device_pub, &info, &key).unwrap();
     let sealed = KGrantWire {
         statement: Vec::new(),
@@ -537,9 +559,9 @@ pub(crate) fn grant_by(
         ciphertext: ciphertext.clone(),
     };
     let grant = KGrantV2 {
-        account: ACCOUNT.into(),
+        account: account.into(),
         signer: CUSTODIAN.into(),
-        device_id: DEVICE_ID.into(),
+        device_id: device_id.into(),
         device_pub,
         kid: kid.into(),
         sealed_hash: sealed.sealed_hash(),
@@ -713,6 +735,17 @@ impl UnlockedDevice {
         );
     }
 
+    /// The baseline profile of a comparison: no Astation verifies it any
+    /// more, so its contexts are `off` and sync in plain text with no agent
+    /// call (K rotation v2 signs no `off` state).
+    pub(crate) fn plain(&mut self) {
+        TrustStore::update(&self.paths.trust, |trust| {
+            trust.forget_retired_keys();
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// The account keys in the current sealed file, opened directly.
     pub(crate) fn sealed_accounts(&self) -> AccountKeys {
         sealed_account_keys(&self.server, &self.paths, &self.paths.device_keys_sealed)
@@ -759,7 +792,8 @@ mod tests {
         assert_eq!(
             *checked
                 .open_with_secret(&keys.device_secret_bytes())
-                .unwrap(),
+                .unwrap()
+                .bytes(),
             [42; 32]
         );
         signed_state(&paths, &server.astation, KeyMode::On, "89abcdef");

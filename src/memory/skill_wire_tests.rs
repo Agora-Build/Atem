@@ -88,8 +88,7 @@ fn open(key: &[u8], kid: &str, record: &str, field: &str, envelope: &str) -> Vec
     let mut out = keys
         .crypt(
             "synthetic-account",
-            EncryptionMode::On,
-            Some(kid),
+            &crate::memory::account_keys::on_status(kid),
             vec![CryptOp::open(record, field, envelope)],
         )
         .unwrap();

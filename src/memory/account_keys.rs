@@ -35,6 +35,11 @@ pub const MISSING_KEY: &str = "this host lacks the account's current key; a mana
 pub const NO_KEY_YET: &str =
     "the account has no key yet (no K backup in the device list); a manager creates it";
 
+/// The current kid is one an applied `on` retired (never sealed or opened
+/// again): sealed writes queue until a manager rotates to a new key.
+pub const KEY_RETIRED: &str =
+    "the account's current key was retired; sealed writes wait for a manager's new key";
+
 /// The current key is held but no manager's signed state for it counts yet
 /// (`enabling` or `on`): sealed writes queue.
 pub const WAITING_FOR_STATE: &str =
@@ -170,6 +175,9 @@ impl AccountKeys {
             .current_kid
             .as_deref()
             .ok_or_else(|| anyhow!(NO_KEY_YET))?;
+        if status.retired.iter().any(|kid| kid == current) {
+            bail!(KEY_RETIRED);
+        }
         if !status.held.iter().any(|kid| kid == current) {
             bail!(MISSING_KEY);
         }
@@ -298,6 +306,27 @@ pub struct RingWire {
 }
 
 pub type AccountKeysWire = BTreeMap<String, RingWire>;
+
+/// What counts for a test whose only kid `kid` is current, its `K` held and
+/// its state `on` (a sealed field's round trip).
+#[cfg(test)]
+pub(crate) fn on_status(kid: &str) -> KeyStatus {
+    KeyStatus {
+        head: atem_client::membership::Head {
+            seq: 2,
+            hash: atem_client::encoding::Hash32([2; 32]),
+        },
+        current_kid: Some(kid.into()),
+        listed: vec![kid.into()],
+        retired: Vec::new(),
+        state: Some(atem_client::account_key::KeyMode::On),
+        locked: false,
+        held: vec![kid.into()],
+        lacking: None,
+        need: None,
+        pending: 0,
+    }
+}
 
 fn key_from_wire(kid: String, key: &str) -> Result<AccountKey> {
     if !valid_kid(&kid) {
@@ -651,6 +680,7 @@ mod tests {
             lacking: current_kid.clone().filter(|kid| !held.contains(kid)),
             current_kid,
             listed,
+            retired: Vec::new(),
             state,
             locked: false,
             held,

@@ -294,31 +294,14 @@ mod tests {
         let fields = dec(&verified.encode()).unwrap();
         assert_eq!(fields.len(), 9);
         assert_eq!(fields[7], vec![4; 32]);
-        assert!(AccountState::parse(&fields).is_err());
         assert_eq!(DeviceVerified::parse(&fields).unwrap(), verified);
         assert!(DeviceVerified::parse(&fields[..8]).is_err());
     }
 
     #[test]
-    fn grant_statement_round_trips_and_info_excludes_the_hash() {
-        let grant = GrantStatement {
-            account: "acct".into(),
-            sign_gen: 1,
-            kind: "K".into(),
-            device_id: "dev".into(),
-            device_pub: [4; 32],
-            kid: "0123abcd".into(),
-            scope_hmac: String::new(),
-            sealed_hash: sealed_hash(b"enc", b"ct"),
-        };
-        assert_eq!(
-            GrantStatement::parse(&dec(&grant.encode()).unwrap()).unwrap(),
-            grant
-        );
-        let mut other = grant.clone();
-        other.sealed_hash = [0; 32];
-        assert_eq!(grant.info(), other.info());
+    fn the_sealed_hash_binds_both_parts() {
         assert_ne!(sealed_hash(b"enc", b"ct"), sealed_hash(b"en", b"cct"));
+        assert_eq!(sealed_hash(b"enc", b"ct"), sealed_hash(b"enc", b"ct"));
     }
 
     #[test]

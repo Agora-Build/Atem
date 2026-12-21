@@ -3057,8 +3057,8 @@ mod tests {
     fn replies_decode_through_their_kind() {
         let line = |reply: &str| format!(r#"{{"v":{PROTOCOL_VERSION},"ok":true,"reply":{reply}}}"#);
         assert!(matches!(
-            decode_response(&line(r#"{"kind":"grant_installed","kid":"ab12cd34"}"#)).unwrap(),
-            Reply::GrantInstalled { kid } if kid == "ab12cd34"
+            decode_response(&line(r#"{"kind":"key_status","status":{},"device_id":"dev","device_pub":"AA=="}"#)).unwrap(),
+            Reply::KeyStatus(report) if report.device_id == "dev"
         ));
         assert!(matches!(
             decode_response(&line(
@@ -3099,17 +3099,11 @@ mod tests {
 
     /// Requests that carry secrets, grants (with and without trust) and an unlock answer.
     fn rich_requests() -> Vec<Request> {
-        use crate::memory::grant::GrantWire;
         use crate::memory::statements::SignedWire;
         use crate::memory::storage_key::UnlockGrantWire;
         let signed = || SignedWire {
             statement: "AA==".into(),
             signature: "AA==".into(),
-        };
-        let grant = || GrantWire {
-            signed: signed(),
-            encapped_key: "AA==".into(),
-            ciphertext: "AA==".into(),
         };
         vec![
             Request::LoadUnlocked {

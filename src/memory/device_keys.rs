@@ -395,7 +395,7 @@ mod tests {
         let (back, held) =
             DeviceKeys::from_sealed_plaintext_with(&plain, keys.unlock_auth_key()).unwrap();
         assert_eq!(back.device_pub(), keys.device_pub());
-        assert_eq!(held.current_kid("acct"), Some("0123abcd"));
+        assert_eq!(held.kids("acct"), ["0123abcd"]);
         // No account keys: exactly the bytes of step 2a (version 1).
         let none = keys.sealed_plaintext_with(&AccountKeys::default()).unwrap();
         assert_eq!(*none, *keys.sealed_plaintext().unwrap());

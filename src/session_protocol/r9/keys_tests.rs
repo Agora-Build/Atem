@@ -260,10 +260,12 @@ fn an_episode_hints_each_custodian_once() {
     );
     assert!(rig.relay_out().is_empty());
     rig.advance(10_000);
-    assert_eq!(hints(&rig, &rig.relay_out()[0]).len(), 2);
+    let out = rig.relay_out();
+    assert_eq!(hints(&rig, &out[0]).len(), 2);
     rig.relay_in(&cpush::push_ack(&[hs[0].identity()]));
     rig.advance(10_000);
-    let left: Vec<String> = hints(&rig, &rig.relay_out()[0])
+    let out = rig.relay_out();
+    let left: Vec<String> = hints(&rig, &out[0])
         .iter()
         .map(recipient)
         .collect();
@@ -330,7 +332,8 @@ fn a_promoted_custodian_is_hinted_and_a_demoted_one_refused() {
     let hs = hints(&rig, &out[0]);
     assert_eq!(hs.iter().map(recipient).collect::<Vec<_>>(), ["dev-phone"]);
     rig.advance(10_000);
-    let again: Vec<String> = hints(&rig, &rig.relay_out()[0])
+    let out = rig.relay_out();
+    let again: Vec<String> = hints(&rig, &out[0])
         .iter()
         .map(recipient)
         .collect();

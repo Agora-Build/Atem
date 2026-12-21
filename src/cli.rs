@@ -2472,9 +2472,6 @@ mod tests {
             unlock_auth_pub: "u".into(),
             safety_code: "MN3H-A74N-FJE4".into(),
             transcript: String::new(),
-            epoch_floor: 0,
-            account_state: None,
-            account_epoch: 0,
         };
         let mut store = serde_json::json!({
             "version": 1,

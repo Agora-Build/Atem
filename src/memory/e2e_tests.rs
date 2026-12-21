@@ -419,11 +419,13 @@ async fn a_context_vault_client_reads_only_with_encryption_on() {
     assert!(format!("{error:#}").contains("plain-text vault entry"), "{error:#}");
 }
 
+/// K rotation v2: a migration cut short (knowledge rewritten, the vault's
+/// history not) runs again under the same counting `enabling` state; once
+/// read back, the agent's report is kept (the same proof asked twice) and
+/// served for the managers, and `on` answers it.
 #[tokio::test]
-async fn repeated_signed_pending_states_resume_interrupted_migrations_with_a_loaded_key() {
-    use crate::memory::cred_agent::CredAgentApi;
-    use crate::memory::trust::TrustStore;
-    use crate::memory::verification::{Applied, apply_account_state};
+async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
+    use atem_client::account_key::KeyNeed;
 
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
@@ -431,48 +433,34 @@ async fn repeated_signed_pending_states_resume_interrupted_migrations_with_a_loa
     let state = Arc::new(Mutex::new(RelayState::seeded()));
     let base = stub_relay(state.clone()).await;
 
-    for (mode, target) in [(EncryptionMode::Enabling, "on"), (EncryptionMode::Disabling, "off")] {
-        if mode == EncryptionMode::Disabling {
-            device.state(mode, Some(OLD_KID));
-        }
-        let (knowledge, vault) = clients(&base, &device);
-        knowledge.migrate_encryption().await.unwrap();
-        assert!(vault.verify_encryption_migration().await.is_err());
-        // The command exits after rewriting knowledge, before rewriting vault history.
-        drop((knowledge, vault));
+    let (knowledge, vault) = clients(&base, &device);
+    knowledge.migrate_encryption().await.unwrap();
+    assert!(vault.verify_encryption_migration().await.is_err());
+    // The command exits after rewriting knowledge, before rewriting vault history.
+    drop((knowledge, vault));
+    assert_eq!(
+        device.agent.key_status().unwrap().status.need,
+        None,
+        "no report yet"
+    );
 
-        let trust = TrustStore::load_from(&device.paths.trust).unwrap();
-        let entry = trust.verified(ASTATION).unwrap();
-        let pending = entry.account_state.clone().unwrap();
-        let epoch = entry.account_epoch;
-        assert!(device.agent.held_kid(ASTATION).unwrap().is_some());
-        let Applied::MigrationPending(retry) = apply_account_state(&device.paths, ASTATION, Some(&pending)).unwrap() else {
-            panic!("a repeated signed pending state must trigger another migration pass");
-        };
-        assert_eq!(retry.mode, mode);
-        assert_eq!(retry.epoch, epoch);
-        assert!(apply_account_state(&device.paths, ASTATION, None).is_ok_and(|applied| matches!(applied, Applied::Ignored(_))));
-        let mut tampered = pending.clone();
-        tampered.signature = "AA==".into();
-        assert!(apply_account_state(&device.paths, ASTATION, Some(&tampered)).is_err());
+    let (knowledge, vault) = clients(&base, &device);
+    knowledge.migrate_encryption().await.unwrap();
+    vault.migrate_encryption().await.unwrap();
+    knowledge.verify_encryption_migration().await.unwrap();
+    vault.verify_encryption_migration().await.unwrap();
+    let first = device.agent.migration_report(OLD_KID).unwrap();
+    let again = device.agent.migration_report(OLD_KID).unwrap();
+    assert_eq!(first, again);
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.migration, Some(first));
+    assert_eq!(report.status.need, Some(KeyNeed::On));
 
-        let (knowledge, vault) = clients(&base, &device);
-        knowledge.migrate_encryption().await.unwrap();
-        vault.migrate_encryption().await.unwrap();
-        knowledge.verify_encryption_migration().await.unwrap();
-        vault.verify_encryption_migration().await.unwrap();
-        let first = device.agent.migration_completion(ASTATION, epoch, target, OLD_KID).unwrap();
-        let duplicate = device.agent.migration_completion(ASTATION, epoch, target, OLD_KID).unwrap();
-        assert_eq!(first.statement, duplicate.statement);
-        assert_eq!(first.signature, duplicate.signature);
-        assert_eq!(TrustStore::load_from(&device.paths.trust).unwrap().verified(ASTATION).unwrap().account_epoch, epoch);
-    }
-
-    device.state(EncryptionMode::Off, None);
-    let trust = TrustStore::load_from(&device.paths.trust).unwrap();
-    let final_state = trust.verified(ASTATION).unwrap().account_state.as_ref().unwrap();
-    assert!(matches!(apply_account_state(&device.paths, ASTATION, Some(final_state)).unwrap(), Applied::Unchanged));
-    assert!(device.agent.migration_completion(ASTATION, 2, "on", OLD_KID).is_err());
+    device.state(EncryptionMode::On, Some(OLD_KID));
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.migration, None, "on answered it");
+    assert_eq!(report.status.need, None);
+    assert!(device.agent.migration_report(OLD_KID).is_err());
 }
 
 #[tokio::test]
