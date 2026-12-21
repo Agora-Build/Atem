@@ -1043,7 +1043,7 @@ fn aa_a_codex_credentials_launch_resolves_its_openai_key() {
         let creds = Arc::new(AaCreds {
             answer: std::sync::Mutex::new(Ok(WireCredential {
                 kind: CredentialKind::OpenaiApiKey,
-                upstream: "https://api.openai.com".into(),
+                upstream: "https://api.openai.com/v1".into(),
                 value: "sk-openai-dummy-aa-0001".to_string().into(),
             })),
             asked: Default::default(),

@@ -335,7 +335,7 @@ fn the_vectors_resolve_anthropic_cases() {
 
 /// The vectors' 17 `resolve_openai` cases (Codex's `credentials` launch):
 /// the scope, `OPENAI_API_KEY` sent as a bearer token and the upstream
-/// (the scope's `OPENAI_BASE_URL`, else `https://api.openai.com`), or the
+/// (the scope's `OPENAI_BASE_URL`, else `https://api.openai.com/v1`), or the
 /// refusal's code, detail and scope; an Anthropic key counts for nothing.
 /// The preview agrees as `resolve_anthropic`'s does, fetching no value;
 /// a refresh with the rows kept gives the same.

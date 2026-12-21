@@ -387,7 +387,8 @@ fn codex_args_that_route_past_the_proxy_are_refused() {
         (&["-m", "o3", "app-server"], "the subcommand `app-server`"),
         (&["resume", "--last"], "the subcommand `resume`"),
         (&["e"], "the subcommand `e`"),
-        (&["--", "review"], "the subcommand `review`"),
+        (&["--", "review"], "`--`"),
+        (&["--search", "--", "Fix it"], "`--`"),
     ] {
         assert_eq!(
             codex_args_refused(&args(list)).as_deref(),
@@ -481,9 +482,10 @@ fn a_codex_credentials_launch_drops_keys_and_endpoints() {
 
 /// Codex's admin configuration (`/etc/codex/requirements.toml`,
 /// `managed_config.toml`) outranks `-c`: one forcing a model provider or a
-/// base URL refuses a Codex `credentials` launch `settings_key`; one that
-/// doesn't, or a file that isn't TOML, a missing one and Claude Code's JSON
-/// settings don't. Claude Code's check reads only its `.json` files.
+/// base URL refuses a Codex `credentials` launch `settings_key`, and so
+/// does one that is there but can't be judged (not TOML); one that forces
+/// neither, a missing one and Claude Code's JSON settings don't. Claude
+/// Code's check reads only its `.json` files.
 #[test]
 fn codex_s_admin_configuration_forcing_a_provider_refuses_credentials() {
     let dir = tempfile::tempdir().unwrap();
@@ -515,7 +517,8 @@ fn codex_s_admin_configuration_forcing_a_provider_refuses_credentials() {
         ),
         (&requirements, "[features]\nweb_search = true", false),
         (&managed_config, "approval_policy = \"never\"", false),
-        (&requirements, "not = toml = at all", false),
+        // Present but not judged: counts as forcing (Codex may read it).
+        (&requirements, "not = toml = at all", true),
     ] {
         let _ = std::fs::remove_file(&requirements);
         let _ = std::fs::remove_file(&managed_config);
@@ -1932,4 +1935,84 @@ fn runtime_check_flags_settings_in_cli_args() {
     assert!(!error.contains("/secret"), "{error}");
     assert!(check("claude", "CLAUDE_CLI_ARGS", "--verbose").is_none());
     assert!(check("codex", "CODEX_CLI_ARGS", "--settings x").is_none());
+}
+
+/// Codex loads `$CODEX_HOME/.env` (else `$HOME/.codex/.env`) over its
+/// environment, every name but the `CODEX_` ones: one naming a proxy
+/// variable (`NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, any case,
+/// `export` or not) would replace Atem's `NO_PROXY` or send the session
+/// token through a proxy, and refuses a Codex `credentials` launch
+/// `settings_key`; other names (its token is `CODEX_`-prefixed, so the
+/// file can't set it), comments and a missing file don't; one that can't
+/// be read (a directory) does.
+#[test]
+fn codex_s_env_file_naming_a_proxy_refuses_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let launch = |codex_home: Option<&Path>| {
+        let mut pairs = vec![("HOME", dir.path().to_str().unwrap())];
+        if let Some(h) = codex_home {
+            pairs.push(("CODEX_HOME", h.to_str().unwrap()));
+        }
+        env(&pairs)
+    };
+    assert!(!codex_env_file_routes(&launch(Some(&home))), "no file");
+    for (text, routes) in [
+        ("NO_PROXY=corp.example\n", true),
+        ("no_proxy=corp.example\n", true),
+        ("export HTTPS_PROXY=http://proxy:3128\n", true),
+        ("# a comment\n  http_proxy = http://proxy:3128\n", true),
+        ("ALL_PROXY=socks5://proxy\n", true),
+        (
+            "OPENAI_API_KEY=sk-user\nCODEX_ATEM_PROXY_TOKEN=other\n",
+            false,
+        ),
+        ("# NO_PROXY=corp.example\n\nRUST_LOG=info\n", false),
+    ] {
+        std::fs::write(home.join(".env"), text).unwrap();
+        assert_eq!(
+            codex_env_file_routes(&launch(Some(&home))),
+            routes,
+            "{text}"
+        );
+    }
+    // Without `CODEX_HOME`: `$HOME/.codex/.env`.
+    std::fs::remove_file(home.join(".env")).unwrap();
+    assert!(!codex_env_file_routes(&launch(None)));
+    std::fs::create_dir_all(dir.path().join(".codex")).unwrap();
+    std::fs::write(dir.path().join(".codex/.env"), "NO_PROXY=x\n").unwrap();
+    assert!(codex_env_file_routes(&launch(None)));
+    // There but unreadable as a file: counts as naming one.
+    std::fs::create_dir_all(home.join(".env")).unwrap();
+    assert!(codex_env_file_routes(&launch(Some(&home))));
+    // A Codex `credentials` launch there: `settings_key`.
+    std::fs::remove_dir(home.join(".env")).unwrap();
+    std::fs::write(home.join(".env"), "HTTPS_PROXY=http://proxy:3128\n").unwrap();
+    let file = dir.path().join("cx.env");
+    private(&file, &format!("CODEX_HOME={}\n", home.display()));
+    let p = profile(
+        "codex",
+        &format!(
+            "auth = [\"credentials\"]\nenv_names = [\"CODEX_HOME\"]\nenv_file = {:?}",
+            file.to_str().unwrap()
+        ),
+    );
+    let mode = p.launch_env_with(AuthMode::Credentials, |_| None).unwrap();
+    let place = CheckPlace {
+        workspace: dir.path(),
+        repo_config_loads: true,
+        private: dir.path(),
+        managed: &[],
+    };
+    let timeout = Duration::from_secs(1);
+    assert_eq!(
+        decide(Provider::Codex, &mode, place, false, timeout),
+        Decision::Refuse(Refusal::SettingsKey)
+    );
+    std::fs::write(home.join(".env"), "RUST_LOG=info\n").unwrap();
+    assert_eq!(
+        decide(Provider::Codex, &mode, place, false, timeout),
+        Decision::Spawn(AuthCheck::Key)
+    );
 }

@@ -6659,7 +6659,7 @@ fn codex_request(base_url: &str, token: &str) -> (u16, String) {
 /// account's OpenAI key before its spawn and starts `key`; the fake Codex's
 /// arguments end with `--no-daemon` and a model provider of Atem's own
 /// whose `base_url` is its key proxy's `/v1` and whose `env_key` is
-/// `ATEM_CODEX_PROXY_TOKEN`; its environment holds that token and no key
+/// `CODEX_ATEM_PROXY_TOKEN`; its environment holds that token and no key
 /// (the host's own `OPENAI_API_KEY` and `CODEX_API_KEY` gone, the
 /// account's never there); a request with another token is the proxy's
 /// 401, nothing forwarded. In debug builds (the upstream hook) a request as
@@ -6681,13 +6681,10 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
         )
     });
     let debug = cfg!(debug_assertions);
-    let mut cred = credentials_rig_as(
-        true,
-        false,
-        debug.then_some(upstream.base.as_str()),
-        &[],
-        None,
-    );
+    // OpenAI's base URL has its `/v1`, as OpenAI's SDKs take it: the
+    // proxy's `/v1/responses` goes to `<base>/responses`.
+    let base_v1 = format!("{}/v1", upstream.base);
+    let mut cred = credentials_rig_as(true, false, debug.then_some(base_v1.as_str()), &[], None);
     let mut r = Router::new(&cred.rig.astation);
     let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
     let home = cred.rig.sandbox.home.clone();
@@ -6725,7 +6722,7 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
     for gone in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
         assert!(exported(&env, gone).is_none(), "{gone}");
     }
-    let token = exported(&env, "ATEM_CODEX_PROXY_TOKEN").unwrap();
+    let token = exported(&env, "CODEX_ATEM_PROXY_TOKEN").unwrap();
     assert_eq!(token.len(), 64);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(
@@ -6762,7 +6759,7 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
     );
     for setting in [
         format!("model_providers.{id}.name=\"Atem key proxy\""),
-        format!("model_providers.{id}.env_key=\"ATEM_CODEX_PROXY_TOKEN\""),
+        format!("model_providers.{id}.env_key=\"CODEX_ATEM_PROXY_TOKEN\""),
         format!("model_providers.{id}.wire_api=\"responses\""),
         format!("model_providers.{id}.requires_openai_auth=false"),
         format!("model_providers.{id}.supports_websockets=false"),
@@ -6878,6 +6875,249 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
         );
     }
     assert_eq!(upstream.asked().len(), forwarded, "forwarded while locked");
+    drop(dev);
+}
+
+/// The REAL Codex CLI in the `credentials` mode (designs/agent-auth.md §2;
+/// the review of #307, I-2), with no API call: the account's key is a
+/// dummy, the debug build's upstream hook (`ATEM_TEST_CRED_UPSTREAM`) sends
+/// the proxy's requests to a fake upstream on 127.0.0.1 (with its dummy,
+/// `atem-test-<SHA-256>`), and Codex's ChatGPT-backend traffic goes to a
+/// closed loopback port (`chatgpt_base_url`), its update check and
+/// analytics off. Two launches, each with a temp `CODEX_HOME` and its
+/// workspace trusted, and one prompt in the profile's `args` (Codex
+/// submits it at start): one `CODEX_HOME` holds a ChatGPT-shaped stored
+/// login (`auth.json`, dummy tokens), the other none. For each: the turn
+/// reaches the fake upstream as `POST /v1/responses` with the dummy as a
+/// bearer token and nothing else, so Codex took Atem's provider, never its
+/// stored login, and asked no login of its own; Codex's environment and
+/// every file under its `CODEX_HOME` hold neither the key nor the dummy.
+/// The stored `auth.json` is byte for byte what it was, its mode too (no
+/// logout). Never run by a plain `cargo test`; run it with:
+///
+/// ```sh
+/// ATEM_REAL_AGENTS=1 cargo test --test host_work_binary codex_credentials_with_the_real_codex -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "the real Codex CLI (no API call: a fake upstream); ATEM_REAL_AGENTS=1"]
+fn codex_credentials_with_the_real_codex() {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+    use support::cred_station::fake_http::{Answer, FakeHttp};
+    if std::env::var("ATEM_REAL_AGENTS").as_deref() != Ok("1") {
+        eprintln!("skipped: set ATEM_REAL_AGENTS=1 (the real Codex CLI, a fake upstream)");
+        return;
+    }
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a debug build (its upstream hook, ATEM_TEST_CRED_UPSTREAM)");
+        return;
+    }
+    let found = |name: &str| {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|p| p.is_file())
+        })
+    };
+    let codex = found("codex").expect("codex is not on PATH");
+    // Codex's own directory (a standalone binary), and node's for an npm
+    // install.
+    let mut path = vec![codex.parent().unwrap().display().to_string()];
+    path.extend(found("node").map(|n| n.parent().unwrap().display().to_string()));
+    path.push("/usr/bin:/bin".into());
+    let path = path.join(":");
+
+    // A minimal Responses stream: one message, then the response done.
+    const STREAM: &str = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_atem_1\"}}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",",
+        "\"role\":\"assistant\",\"id\":\"msg_atem_1\",\"content\":[{\"type\":\"output_text\",",
+        "\"text\":\"ok\"}]}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_atem_1\",",
+        "\"usage\":{\"input_tokens\":1,\"input_tokens_details\":null,\"output_tokens\":1,",
+        "\"output_tokens_details\":null,\"total_tokens\":2}}}\n\n",
+    );
+    let upstream = FakeHttp::start(|asked| {
+        Some(if asked.path == "/v1/responses" {
+            Answer::new(200, STREAM).header("Content-Type", "text/event-stream")
+        } else {
+            Answer::json(
+                404,
+                r#"{"error":{"message":"not here","type":"not_found","code":null}}"#,
+            )
+        })
+    });
+    let base_v1 = format!("{}/v1", upstream.base);
+    let mut cred = credentials_rig_as(true, false, Some(&base_v1), &[], None);
+    let dir = cred.rig.sandbox.dir.path().to_path_buf();
+    let home = cred.rig.sandbox.home.clone();
+
+    // Two Codex homes: one with a stored ChatGPT-shaped login, one empty.
+    let jwt = |claims: Value| {
+        let b64 =
+            |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+        format!(
+            "{}.{}.c2ln",
+            b64(&json!({"alg":"none","typ":"JWT"})),
+            b64(&claims)
+        )
+    };
+    let auth_json = json!({
+        "OPENAI_API_KEY": null,
+        "tokens": {
+            "id_token": jwt(json!({"email":"atem-test@example.com","exp":4102444800u64,
+                "https://api.openai.com/auth":{"chatgpt_plan_type":"plus",
+                    "chatgpt_account_id":"acct-atem-test"}})),
+            "access_token": jwt(json!({"exp":4102444800u64})),
+            "refresh_token": "rt-atem-test-dummy",
+            "account_id": "acct-atem-test"
+        },
+        "last_refresh": "2099-01-01T00:00:00Z"
+    })
+    .to_string();
+    let homes = [
+        ("login", dir.join("codex-home-login"), true),
+        ("empty", dir.join("codex-home-empty"), false),
+    ];
+    let mut profiles = String::new();
+    for (name, codex_home, login) in &homes {
+        std::fs::create_dir_all(codex_home).unwrap();
+        let mut trusted = toml::Table::new();
+        trusted.insert("trust_level".into(), "trusted".into());
+        let mut projects = toml::Table::new();
+        projects.insert(home.display().to_string(), trusted.into());
+        let mut analytics = toml::Table::new();
+        analytics.insert("enabled".into(), false.into());
+        let mut config = toml::Table::new();
+        config.insert("check_for_update_on_startup".into(), false.into());
+        config.insert(
+            "chatgpt_base_url".into(),
+            "http://127.0.0.1:9/backend-api/".into(),
+        );
+        config.insert("analytics".into(), analytics.into());
+        config.insert("projects".into(), projects.into());
+        std::fs::write(
+            codex_home.join("config.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        if *login {
+            private(&codex_home.join("auth.json"), &auth_json);
+        }
+        let env_file = dir.join(format!("real-{name}.json"));
+        private(
+            &env_file,
+            &json!({"CODEX_CLI_BIN": codex, "CODEX_HOME": codex_home, "PATH": path}).to_string(),
+        );
+        profiles.push_str(&format!(
+            r#"
+[[profiles]]
+id = "{name}"
+revision = 1
+label = "Real {name}"
+provider = "codex"
+principals = ["member:{MAC}"]
+args = ["Reply with the single word OK."]
+env_names = ["CODEX_CLI_BIN", "CODEX_HOME", "PATH"]
+env_file = {env_file:?}
+auth = ["credentials"]
+"#,
+            env_file = env_file.to_str().unwrap()
+        ));
+    }
+    let auth_path = homes[0].1.join("auth.json");
+    let auth_before = std::fs::read(&auth_path).unwrap();
+    let mode_before = std::fs::metadata(&auth_path).unwrap().permissions().mode();
+    private(
+        &cred.rig.sandbox.config().join("runtime.toml"),
+        &format!(
+            "version = 2\nenabled = true\n{workspaces}\n{profiles}",
+            workspaces = support::workspaces_toml(&home)
+        ),
+    );
+    cred.rig.restart();
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let dummy = test_dummy(CODEX_CRED_KEY);
+    for (name, codex_home, _) in &homes {
+        let before = upstream.asked().len();
+        let rid = launch_profile(&mut dev, &mut r, &home, name);
+        let sid = dev.launched(&mut r, &rid)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            launch_report(&mut dev, &mut r, &rid)["result"]["report"]["auth"],
+            json!({"mode":"credentials","check":"key"}),
+            "{name}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while !upstream.asked()[before..]
+            .iter()
+            .any(|a| a.path == "/v1/responses")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: no turn reached the upstream; it saw {:?}; worker log (redacted):\n{}",
+                upstream.asked()[before..]
+                    .iter()
+                    .map(|a| format!("{} {}", a.method, a.path))
+                    .collect::<Vec<_>>(),
+                worker_log(&cred.rig, &sid)
+                    .replace(CODEX_CRED_KEY, "<key>")
+                    .replace(&dummy, "<dummy>")
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for asked in &upstream.asked()[before..] {
+            assert_eq!(
+                (asked.method.as_str(), asked.path.as_str()),
+                ("POST", "/v1/responses"),
+                "{name}: only the model's turns"
+            );
+            assert_eq!(
+                asked.header("authorization"),
+                Some(format!("Bearer {dummy}").as_str()),
+                "{name}: the dummy for the account's key, never a stored login"
+            );
+            assert_eq!(asked.header("chatgpt-account-id"), None, "{name}");
+        }
+        // Codex never saw the key (nor its dummy): its environment, and
+        // every file it wrote.
+        let pid = worker_record(&cred.rig, &sid)["agent_pid"]
+            .as_u64()
+            .unwrap();
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let environ = String::from_utf8_lossy(&environ);
+        assert!(
+            !environ.contains(CODEX_CRED_KEY) && !environ.contains(&dummy),
+            "{name}: the key in Codex's environment"
+        );
+        assert!(environ.contains("CODEX_ATEM_PROXY_TOKEN="), "{name}");
+        for entry in walkdir(codex_home) {
+            if let Ok(bytes) = std::fs::read(&entry) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains(CODEX_CRED_KEY) && !text.contains(&dummy),
+                    "{name}: the key in {}",
+                    entry.display()
+                );
+            }
+        }
+    }
+    // The stored login, untouched: no logout, no rewrite.
+    assert_eq!(
+        std::fs::read(&auth_path).unwrap(),
+        auth_before,
+        "auth.json changed"
+    );
+    assert_eq!(
+        std::fs::metadata(&auth_path).unwrap().permissions().mode(),
+        mode_before
+    );
     drop(dev);
 }
 

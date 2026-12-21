@@ -1044,8 +1044,8 @@ fn the_base_url_and_key_rules_give_the_resolutions() {
 
 /// Codex's `credentials` launch (`resolve_openai`, the host's read path):
 /// the same rules on `OPENAI_API_KEY` and `OPENAI_BASE_URL`, one key kind
-/// sent as a bearer token, the upstream `https://api.openai.com` without a
-/// base URL.
+/// sent as a bearer token, the base URL `https://api.openai.com/v1` (with
+/// its `/v1`, as OpenAI's SDKs take it) without one.
 #[test]
 fn the_base_url_and_key_rules_give_the_openai_resolutions() {
     let v = vectors();
@@ -1072,7 +1072,7 @@ fn the_base_url_and_key_rules_give_the_openai_resolutions() {
                         assert!(base_url::base_url_ok(url), "{name}");
                         assert_eq!(*url, upstream);
                     }
-                    None => assert_eq!(upstream, base_url::DEFAULT_OPENAI_UPSTREAM),
+                    None => assert_eq!(upstream, base_url::DEFAULT_OPENAI_BASE_URL),
                 }
                 ok += 1;
             }

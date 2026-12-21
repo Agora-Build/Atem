@@ -58,7 +58,7 @@ fn the_credential_is_held_until_a_refresh_changes_it() {
     // Codex's OpenAI key goes as a bearer token too.
     let openai = CredSource::new(WireCredential {
         kind: CredentialKind::OpenaiApiKey,
-        upstream: "https://api.openai.com".into(),
+        upstream: "https://api.openai.com/v1".into(),
         value: KEY.to_string().into(),
     });
     assert!(matches!(
@@ -66,7 +66,10 @@ fn the_credential_is_held_until_a_refresh_changes_it() {
         KeyHeader::Bearer(_)
     ));
     assert_eq!(value_of(&openai).as_deref(), Some(KEY));
-    assert_eq!(openai.current().unwrap().base_url, "https://api.openai.com");
+    assert_eq!(
+        openai.current().unwrap().base_url,
+        "https://api.openai.com/v1"
+    );
 }
 
 /// Each provider takes only its own kind of credential: a key never
@@ -193,6 +196,40 @@ fn refreshes_are_asked_when_due_and_answered_by_seq() {
     assert_eq!(r.due(true), Due::Ask(2));
     assert_eq!(ANSWER_WAIT, Duration::from_secs(30));
     assert_eq!(REFRESH_EVERY, Duration::from_secs(60));
+}
+
+/// A refreshed credential of another provider's kind (an Anthropic key for
+/// a Codex agent, as an older broker adopting the worker could send) is
+/// never held: the credential held goes at once (`cred_unavailable`); one
+/// of the provider's own kind is held as any refresh's.
+#[test]
+fn a_refreshed_credential_of_another_provider_is_dropped() {
+    use crate::session::Provider;
+    let openai = |value: &str| WireCredential {
+        kind: CredentialKind::OpenaiApiKey,
+        upstream: "https://api.openai.com/v1".into(),
+        value: value.to_string().into(),
+    };
+    let source = CredSource::new(openai(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT))
+        .for_provider(Provider::Codex);
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(!r.credential(1, openai(NEWER)));
+    assert_eq!(value_of(&source).as_deref(), Some(NEWER));
+    assert_eq!(r.due(true), Due::Ask(2));
+    assert!(
+        r.credential(2, credential(KEY)),
+        "an Anthropic key for Codex"
+    );
+    assert!(!source.holds());
+    assert_eq!(source.current().err(), Some(ProxyRefusal::Unavailable));
+    // Claude Code's refreshes take only Anthropic's kinds.
+    let source = CredSource::new(credential(KEY));
+    let mut r = Refreshes::new(source.clone(), times(Duration::ZERO, ANSWER_WAIT))
+        .for_provider(Provider::Claude);
+    assert_eq!(r.due(true), Due::Ask(1));
+    assert!(r.credential(1, openai(NEWER)));
+    assert!(!source.holds());
 }
 
 /// `cred_unavailable` marked `drop` (the session may no longer hold a key)
@@ -389,13 +426,13 @@ fn codex_gets_the_token_and_no_key_or_endpoint() {
         ("CODEX_AUTHAPI_BASE_URL", "https://auth"),
         ("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://r"),
         ("CODEX_AGENT_IDENTITY_TOKEN", "t"),
-        ("ATEM_CODEX_PROXY_TOKEN", "an-earlier-token"),
+        ("CODEX_ATEM_PROXY_TOKEN", "an-earlier-token"),
         ("HTTPS_PROXY", "http://corp:3128"),
     ]
     .into_iter()
     .map(|(k, v)| (k.into(), v.into()))
     .collect();
-    let env = codex_env(vars, ("ATEM_CODEX_PROXY_TOKEN", "token".into()));
+    let env = codex_env(vars, ("CODEX_ATEM_PROXY_TOKEN", "token".into()));
     let get = |name: &str| -> Vec<String> {
         env.iter()
             .filter(|(k, _)| k == name)
@@ -419,7 +456,7 @@ fn codex_gets_the_token_and_no_key_or_endpoint() {
     ] {
         assert!(get(gone).is_empty(), "{gone}");
     }
-    assert_eq!(get("ATEM_CODEX_PROXY_TOKEN"), ["token"]);
+    assert_eq!(get("CODEX_ATEM_PROXY_TOKEN"), ["token"]);
     assert_eq!(get("CODEX_HOME"), ["/home/u/.codex"]);
     assert_eq!(get("CODEX_CLI_ARGS"), ["--search"]);
     assert_eq!(get("HTTPS_PROXY"), ["http://corp:3128"]);
@@ -500,7 +537,7 @@ async fn the_proxy_answers_a_dropped_credential_with_its_code() {
 async fn codex_s_proxy_answers_a_dropped_credential_in_openai_s_shape() {
     let openai = WireCredential {
         kind: CredentialKind::OpenaiApiKey,
-        upstream: "https://api.openai.com".into(),
+        upstream: "https://api.openai.com/v1".into(),
         value: "sk-openai-dummy-worker-0001".to_string().into(),
     };
     let source = CredSource::new(openai.clone());

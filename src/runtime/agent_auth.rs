@@ -424,7 +424,7 @@ pub const CODEX_ARGS_WHY: &str = "Atem points Codex at its key proxy with a mode
 
 /// The `detail` of a remote launch refused `codex_args` before its spawn
 /// (`host_launch_query`; its report names the code).
-pub const CODEX_ARGS_DETAIL: &str = "the agent's arguments (`CODEX_CLI_ARGS` or the profile's) pass `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`, `--remote`, `--remote-auth-token-env`, `--enable`, `--disable` or a subcommand: Atem points Codex at its key proxy with a model provider of its own";
+pub const CODEX_ARGS_DETAIL: &str = "the agent's arguments (`CODEX_CLI_ARGS` or the profile's) pass `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`, `--remote`, `--remote-auth-token-env`, `--enable`, `--disable`, `--` or a subcommand (a prompt of one lowercase word reads as one): Atem points Codex at its key proxy with a model provider of its own";
 
 /// Codex's options that take a value in the next argument (Codex 0.173's
 /// `--help`), so a scan for a subcommand never reads a value as one.
@@ -452,7 +452,9 @@ const CODEX_VALUE_FLAGS: &[&str] = &[
 ];
 
 /// The first of `args` (Codex's, in order) a `credentials` launch refuses,
-/// as words for a message: `-c`/`--config` (`-cK=V`, `--config=K=V`),
+/// as words for a message: `--` (Atem's own arguments go last, and after it
+/// Codex would read them as its prompt), `-c`/`--config` (`-cK=V`,
+/// `--config=K=V`),
 /// `-p`/`--profile` (`-pNAME`, `--profile=NAME`), `--oss`,
 /// `--local-provider`, `--remote`, `--remote-auth-token-env`, `--enable`
 /// and `--disable` (each also with `=…`), or a subcommand: the first
@@ -473,6 +475,11 @@ pub fn codex_args_refused(args: &[String]) -> Option<String> {
         "--disable",
     ];
     for arg in args {
+        // Atem's own arguments go last: after a `--` Codex would read them
+        // as its prompt.
+        if arg == "--" {
+            return Some("`--`".into());
+        }
         if let Some(flag) = LONG
             .iter()
             .find(|f| arg == **f || arg.strip_prefix(**f).is_some_and(|r| r.starts_with('=')))
@@ -484,13 +491,8 @@ pub fn codex_args_refused(args: &[String]) -> Option<String> {
         }
     }
     let mut words = args.iter();
-    let mut options = true;
     while let Some(arg) = words.next() {
-        if options && arg == "--" {
-            options = false;
-            continue;
-        }
-        if options && arg.starts_with('-') && arg.len() > 1 {
+        if arg.starts_with('-') && arg.len() > 1 {
             if CODEX_VALUE_FLAGS.contains(&arg.as_str()) {
                 words.next();
             }
@@ -521,9 +523,14 @@ pub const CODEX_ADMIN_CONFIG: &[&str] = &[
 /// managed settings with a key are): a key, at any depth, naming a model
 /// provider (`model_provider`, `model_providers`, any key holding
 /// `model_provider`) or ending in `base_url` (`openai_base_url`,
-/// `chatgpt_base_url`, a provider's `base_url`). A missing, unreadable,
-/// not regular, over-1 MiB or non-TOML file is skipped, as Claude Code's
-/// settings check skips one.
+/// `chatgpt_base_url`, a provider's `base_url`). Conservative: only
+/// `model_provider` could replace Atem's provider of a random id, but any
+/// of them refuses. A missing file is passed over; one that is there and
+/// can't be judged (not a regular file, over 1 MiB, unreadable, not UTF-8
+/// or not TOML) counts as forcing, since Codex may read what Atem can't.
+/// Not read: macOS's managed preferences (MDM, `com.openai.codex`) and a
+/// ChatGPT business login's cloud requirements (residuals, agent-auth.md
+/// §2).
 pub fn codex_admin_forces_route(managed: &[PathBuf]) -> bool {
     fn forces(value: &toml::Value) -> bool {
         match value {
@@ -537,10 +544,55 @@ pub fn codex_admin_forces_route(managed: &[PathBuf]) -> bool {
     managed
         .iter()
         .filter(|path| path.extension().is_some_and(|e| e == "toml"))
-        .filter_map(|path| read_bounded(path, SETTINGS_CAP))
-        .filter_map(|bytes| String::from_utf8(bytes).ok())
-        .filter_map(|text| toml::from_str::<toml::Table>(&text).ok())
-        .any(|table| forces(&toml::Value::Table(table)))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .any(|path| {
+            read_bounded(path, SETTINGS_CAP)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+                .is_none_or(|table| forces(&toml::Value::Table(table)))
+        })
+}
+
+/// The proxy variables Codex's `.env` could set over Atem's: a value there
+/// sends the session token through an HTTP proxy, or takes the loopback out
+/// of `NO_PROXY`.
+const PROXY_NAMES: &[&str] = &["NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+
+/// Whether Codex's own `.env` (`$CODEX_HOME/.env`, else `$HOME/.codex/.env`
+/// of the agent's environment `env`), which Codex loads over its
+/// environment before it starts (every name but those starting `CODEX_`),
+/// names a proxy variable ([`PROXY_NAMES`], any case): it would replace the
+/// `NO_PROXY` Atem gives Codex, or add a proxy the session token goes
+/// through. A Codex `credentials` launch is refused `settings_key` then. A
+/// missing file is passed over; one that is there and can't be read (not
+/// a regular file, over 1 MiB, unreadable) counts as naming one. Names are
+/// read as dotenv's (`[export ]NAME=…`, comments and blank lines skipped);
+/// no value is kept.
+pub fn codex_env_file_routes(env: &LaunchEnv) -> bool {
+    let home = match var(env, "CODEX_HOME") {
+        Some(home) => Some(PathBuf::from(home)),
+        None => var(env, "HOME").map(|home| Path::new(home).join(".codex")),
+    };
+    #[cfg(not(test))]
+    let home = home.or_else(|| dirs::home_dir().map(|home| home.join(".codex")));
+    let Some(file) = home.map(|home| home.join(".env")) else {
+        return false;
+    };
+    if std::fs::symlink_metadata(&file).is_err() {
+        return false;
+    }
+    let Some(bytes) = read_bounded(&file, SETTINGS_CAP) else {
+        return true;
+    };
+    String::from_utf8_lossy(&bytes).lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        line.split_once('=').is_some_and(|(name, _)| {
+            PROXY_NAMES
+                .iter()
+                .any(|proxy| name.trim().eq_ignore_ascii_case(proxy))
+        })
+    })
 }
 
 /// The arguments the agent is spawned with before the model's, as the
@@ -910,7 +962,9 @@ pub fn decide(
                     place.repo_config_loads,
                     place.managed,
                 ),
-                Provider::Codex => codex_admin_forces_route(place.managed),
+                Provider::Codex => {
+                    codex_admin_forces_route(place.managed) || codex_env_file_routes(&env.env)
+                }
             };
             if past_the_proxy {
                 Decision::Refuse(Refusal::SettingsKey)

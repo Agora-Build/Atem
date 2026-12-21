@@ -1446,7 +1446,7 @@ async fn assert_openai_error(resp: reqwest::Response, status: u16, code: &str) {
 }
 
 /// Codex's base URL and token: `http://127.0.0.1:<port>/v1` (Codex posts
-/// to `/responses` under it) and the token in `ATEM_CODEX_PROXY_TOKEN`;
+/// to `/responses` under it) and the token in `CODEX_ATEM_PROXY_TOKEN`;
 /// OpenAI's paths by default.
 #[tokio::test]
 async fn codex_gets_the_proxy_as_its_provider() {
@@ -1460,7 +1460,7 @@ async fn codex_gets_the_proxy_as_its_provider() {
     let (name, token) = codex_env(&proxy);
     assert_eq!(
         (name, token.as_str()),
-        ("ATEM_CODEX_PROXY_TOKEN", proxy.token())
+        ("CODEX_ATEM_PROXY_TOKEN", proxy.token())
     );
     assert_eq!(
         ProxyLimits::for_api(Api::OpenAi).allowed_paths,
@@ -1470,8 +1470,10 @@ async fn codex_gets_the_proxy_as_its_provider() {
 }
 
 /// The real OpenAI key goes upstream as `Authorization: Bearer`, in place
-/// of the session token (never an `x-api-key`), to the key's upstream with
-/// its own path prefix; the SSE stream flows event by event.
+/// of the session token (never an `x-api-key`), to the key's base URL,
+/// which holds its `/v1` as OpenAI's SDKs take it (here a gateway's
+/// `…/openai/v1`): the agent's `/v1/responses` goes to `<base>/responses`;
+/// the SSE stream flows event by event.
 #[tokio::test]
 async fn codex_s_responses_go_with_the_real_key_and_stream() {
     let (release, released) = oneshot::channel::<()>();
@@ -1500,7 +1502,7 @@ async fn codex_s_responses_go_with_the_real_key_and_stream() {
         }
     })
     .await;
-    let keys = FakeKeys::new(format!("{}/openai", up.base()), openai_key());
+    let keys = FakeKeys::new(format!("{}/openai/v1", up.base()), openai_key());
     let proxy = proxy_for(&keys, openai_limits()).await;
     let mut resp = responses(&proxy, "/v1/responses", proxy.token()).await;
     assert_eq!(resp.status(), 200);
@@ -1639,4 +1641,40 @@ async fn codex_s_upstream_401_invalidates_its_key() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["code"], "invalid_api_key");
     assert_eq!(keys.invalidated(), 1);
+}
+
+/// Where a request goes after the key's base URL: Anthropic's whole path
+/// (its base URL has no `/v1`), OpenAI's without its leading `/v1` (its
+/// base URL has it, as OpenAI's SDKs take it), the query kept; a path
+/// that doesn't start with `/v1/` stays as it is.
+#[test]
+fn openai_s_v1_goes_once() {
+    assert_eq!(
+        upstream_target(Api::Anthropic, "/v1/messages?beta=true"),
+        "/v1/messages?beta=true"
+    );
+    assert_eq!(upstream_target(Api::OpenAi, "/v1/responses"), "/responses");
+    assert_eq!(
+        upstream_target(Api::OpenAi, "/v1/memories/trace_summarize?x=1"),
+        "/memories/trace_summarize?x=1"
+    );
+    assert_eq!(
+        upstream_target(Api::OpenAi, "/v1x/responses"),
+        "/v1x/responses"
+    );
+    assert_eq!(upstream_target(Api::OpenAi, "/other"), "/other");
+    let url = upstream_url(
+        "https://api.openai.com/v1",
+        upstream_target(Api::OpenAi, "/v1/responses"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(url.as_str(), "https://api.openai.com/v1/responses");
+    let url = upstream_url(
+        "https://openrouter.ai/api/v1",
+        upstream_target(Api::OpenAi, "/v1/responses"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(url.as_str(), "https://openrouter.ai/api/v1/responses");
 }

@@ -3568,6 +3568,27 @@ fun main(args: Array<String>) {
             }
         }
         eq(checked, 29)
+        // Codex's (resolve_openai): OPENAI_API_KEY and OPENAI_BASE_URL under
+        // the same rules, the default base URL with its /v1.
+        checked = 0
+        for (c in cred["resolve_openai"].arr()) {
+            val e = c["expect"]
+            val scope = e.obj()["scope"] as String? ?: continue
+            val entries = c["scopes"][scope]["entries"].obj()
+            fun get(n: String) = entries.entries.firstOrNull { it.key.equals(n, ignoreCase = true) }?.value as String?
+            val key = get("OPENAI_API_KEY")
+            when (e.obj()["detail"]) {
+                "base_url_invalid" -> { eq(credBaseUrlValid(get("OPENAI_BASE_URL")!!), false, c["case"].s()); checked++ }
+                "key_invalid" -> { eq(credKeyValid(key!!), false, c["case"].s()); checked++ }
+                null -> if (e.obj().containsKey("upstream")) {
+                    eq(credKeyValid(key!!), true, c["case"].s())
+                    eq(get("OPENAI_BASE_URL")?.let { credBaseUrlValid(it) } ?: (e["upstream"] == credDefaultOpenaiBaseUrl()), true, c["case"].s())
+                    checked++
+                }
+            }
+        }
+        eq(checked, 11)
+        eq(credDefaultOpenaiBaseUrl(), "https://api.openai.com/v1")
     }
     check("credentials: a manager's request and synchronous signer (a fresh confirmation)") {
         val log = credLog()

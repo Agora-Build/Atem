@@ -893,7 +893,8 @@ def resolve_anthropic(case):
 
 
 OPENAI_KEY, OPENAI_URL = "openai_api_key", "openai_base_url"
-DEFAULT_OPENAI_UPSTREAM = "https://api.openai.com"
+# OpenAI's base URL means what OpenAI's SDKs mean: `/v1` included.
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 def resolve_openai(case):
@@ -924,7 +925,7 @@ def resolve_openai(case):
             "scope": name,
             "key": OPENAI_KEY.upper(),
             "header": "authorization: Bearer",
-            "upstream": names.get(OPENAI_URL, DEFAULT_OPENAI_UPSTREAM),
+            "upstream": names.get(OPENAI_URL, DEFAULT_OPENAI_BASE_URL),
         }
     return {"refused": "no_key", "detail": "none"}
 
@@ -1659,7 +1660,7 @@ def build_resolve_cases():
 
 OKEY_P = {"OPENAI_API_KEY": "sk-openai-test-dialf"}
 OKEY_G = {"OPENAI_API_KEY": "sk-openai-test-global"}
-OURL = "https://gateway.example.com/openai"
+OURL = "https://gateway.example.com/openai/v1"
 
 
 def build_openai_cases():

@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 
 use atem_client::credentials::base_url::{
-    DEFAULT_OPENAI_UPSTREAM, DEFAULT_UPSTREAM, base_url_ok, key_ok,
+    DEFAULT_OPENAI_BASE_URL, DEFAULT_UPSTREAM, base_url_ok, key_ok,
 };
 use atem_client::credentials::read::{
     ManifestPin, PinnedManifest, ReadGrants, Signed, VerifiedDirectory, check_directory,
@@ -261,7 +261,7 @@ impl KeyFamily {
     pub fn default_upstream(self) -> &'static str {
         match self {
             KeyFamily::Anthropic => DEFAULT_UPSTREAM,
-            KeyFamily::OpenAi => DEFAULT_OPENAI_UPSTREAM,
+            KeyFamily::OpenAi => DEFAULT_OPENAI_BASE_URL,
         }
     }
 
@@ -280,7 +280,8 @@ pub struct Resolved {
     pub credential: Zeroizing<String>,
     /// That scope's base URL (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`), else
     /// the family's default (`https://api.anthropic.com`,
-    /// `https://api.openai.com`).
+    /// `https://api.openai.com/v1`: OpenAI's base URL has its `/v1`, as its
+    /// SDKs take it).
     pub upstream: String,
 }
 

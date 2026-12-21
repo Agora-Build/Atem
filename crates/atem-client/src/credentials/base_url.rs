@@ -32,17 +32,22 @@
 //! - A single-label name, `localhost` included, is a DNS name: what guards
 //!   the credential is TLS to that name, as for any other.
 //! - Without it the upstream is [`DEFAULT_UPSTREAM`] (Anthropic's), or
-//!   [`DEFAULT_OPENAI_UPSTREAM`] (OpenAI's); the proxy follows no
-//!   redirects. A base URL is the prefix the agent's own path (`/v1/…`) is
-//!   appended to, for either provider: so `https://api.openai.com`, never
-//!   `…/v1`.
+//!   [`DEFAULT_OPENAI_BASE_URL`] (OpenAI's); the proxy follows no
+//!   redirects.
+//! - A base URL means what its provider's own SDK means.
+//!   `ANTHROPIC_BASE_URL` has no `/v1` (`https://api.anthropic.com`): the
+//!   agent's `/v1/messages` is appended to it whole. `OPENAI_BASE_URL` has
+//!   it, the value as OpenAI's SDKs take it (`https://api.openai.com/v1`,
+//!   `https://openrouter.ai/api/v1`): the key proxy maps the agent's
+//!   `/v1/<path>` to `<base>/<path>`.
 
 /// The upstream when the scope holds no `ANTHROPIC_BASE_URL`.
 pub const DEFAULT_UPSTREAM: &str = "https://api.anthropic.com";
 
-/// The upstream when the scope of an OpenAI key holds no
-/// `OPENAI_BASE_URL` (Codex's `credentials` launch).
-pub const DEFAULT_OPENAI_UPSTREAM: &str = "https://api.openai.com";
+/// The base URL when the scope of an OpenAI key holds no
+/// `OPENAI_BASE_URL` (Codex's `credentials` launch): OpenAI's SDKs' own
+/// default, `/v1` included.
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// A key's largest size in bytes.
 pub const MAX_KEY_BYTES: usize = 4096;

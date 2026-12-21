@@ -3062,6 +3062,30 @@ check("credentials: the base-URL and key rules", () => {
     }
   }
   eq(checked, 29);
+  // Codex's (resolve_openai): OPENAI_API_KEY and OPENAI_BASE_URL under the
+  // same rules, the default base URL with its /v1.
+  checked = 0;
+  for (const c of cred.resolve_openai) {
+    const e = c.expect;
+    if (!e.scope) continue;
+    const entries = c.scopes[e.scope].entries;
+    const get = (n) => Object.entries(entries).find(([k]) => k.toLowerCase() === n.toLowerCase())?.[1];
+    const key = get("OPENAI_API_KEY");
+    if (e.detail === "base_url_invalid") {
+      eq(m.credBaseUrlValid(get("OPENAI_BASE_URL")), false, c.case);
+      checked++;
+    } else if (e.detail === "key_invalid") {
+      eq(m.credKeyValid(key), false, c.case);
+      checked++;
+    } else if (e.upstream !== undefined) {
+      eq(m.credKeyValid(key), true, c.case);
+      const url = get("OPENAI_BASE_URL");
+      eq(url === undefined ? e.upstream === m.credDefaultOpenaiBaseUrl() : m.credBaseUrlValid(url), true, c.case);
+      checked++;
+    }
+  }
+  eq(checked, 11);
+  eq(m.credDefaultOpenaiBaseUrl(), "https://api.openai.com/v1");
 });
 check("credentials: a manager's request and signer (a fresh confirmation)", () => {
   const log = credLog();

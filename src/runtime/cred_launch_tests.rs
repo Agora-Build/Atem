@@ -235,7 +235,8 @@ impl Rig {
         let guard: crate::runtime::adopt::SpawnGuard = Arc::new(|| true);
         let first = match provider {
             Provider::Claude => credential(KEY, &upstream.base),
-            Provider::Codex => openai(KEY, &upstream.base),
+            // OpenAI's base URL has its `/v1`, as OpenAI's SDKs take it.
+            Provider::Codex => openai(KEY, &format!("{}/v1", upstream.base)),
         };
         let (handle, created) = launcher
             .spawn_guarded(request.clone(), env, Some(first), guard, None)
@@ -365,7 +366,7 @@ impl Rig {
     /// Claude Code's to its `ANTHROPIC_BASE_URL`, its
     /// `ANTHROPIC_AUTH_TOKEN` as a bearer token; Codex's to its model
     /// provider's `base_url` (from its arguments), `/responses`, its
-    /// `ATEM_CODEX_PROXY_TOKEN` as a bearer token. Its status and body
+    /// `CODEX_ATEM_PROXY_TOKEN` as a bearer token. Its status and body
     /// (status 0 and the error when no answer came).
     async fn request(&mut self, resolver: Option<&Resolver>) -> (u16, String) {
         let n = self.next;
@@ -381,7 +382,7 @@ impl Rig {
             ),
             Provider::Codex => (
                 format!("{}/responses", self.codex_base_url()),
-                var(&env, "ATEM_CODEX_PROXY_TOKEN").expect("the agent's token"),
+                var(&env, "CODEX_ATEM_PROXY_TOKEN").expect("the agent's token"),
             ),
         };
         let sent = self
@@ -580,7 +581,7 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
 
 /// Codex in the `credentials` mode: its arguments end with `--no-daemon`
 /// and a model provider of Atem's own (`atem_<random>`) whose `base_url`
-/// is the proxy's `/v1` and whose `env_key` is `ATEM_CODEX_PROXY_TOKEN`,
+/// is the proxy's `/v1` and whose `env_key` is `CODEX_ATEM_PROXY_TOKEN`,
 /// last; its environment holds that token and no key (`OPENAI_API_KEY`,
 /// `CODEX_API_KEY` gone; never `forced_login_method`); a request as its
 /// provider sends one reaches the upstream at `/v1/responses` with the real
@@ -597,7 +598,7 @@ async fn codex_reaches_the_upstream_only_through_its_proxy() {
         !env.contains("sk-host-own-never-used"),
         "the host's own key"
     );
-    let token = var(&env, "ATEM_CODEX_PROXY_TOKEN").unwrap();
+    let token = var(&env, "CODEX_ATEM_PROXY_TOKEN").unwrap();
     assert_eq!(token.len(), 64);
     for gone in ["OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_BASE_URL"] {
         assert!(var(&env, gone).is_none(), "{gone}");
@@ -626,7 +627,7 @@ async fn codex_reaches_the_upstream_only_through_its_proxy() {
     );
     for setting in [
         format!("model_providers.{id}.name=\"Atem key proxy\""),
-        format!("model_providers.{id}.env_key=\"ATEM_CODEX_PROXY_TOKEN\""),
+        format!("model_providers.{id}.env_key=\"CODEX_ATEM_PROXY_TOKEN\""),
         format!("model_providers.{id}.wire_api=\"responses\""),
         format!("model_providers.{id}.requires_openai_auth=false"),
         format!("model_providers.{id}.supports_websockets=false"),
@@ -646,7 +647,7 @@ async fn codex_reaches_the_upstream_only_through_its_proxy() {
     assert_eq!(seen[0].api_key, None);
 
     // An upstream 401: a refresh for Codex's key, the launch's project.
-    let resolver = scripted(Ok(openai(NEWER, &upstream.base)));
+    let resolver = scripted(Ok(openai(NEWER, &format!("{}/v1", upstream.base))));
     let as_resolver: Resolver = resolver.clone();
     upstream.status.store(401, Ordering::SeqCst);
     assert_eq!(rig.request(Some(&as_resolver)).await.0, 401);

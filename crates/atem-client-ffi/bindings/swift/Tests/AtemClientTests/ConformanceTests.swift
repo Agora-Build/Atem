@@ -4227,6 +4227,36 @@ final class ConformanceTests: XCTestCase {
                 }
             }
             try eq(checked, 29)
+            // Codex's (resolve_openai): OPENAI_API_KEY and OPENAI_BASE_URL
+            // under the same rules, the default base URL with its /v1.
+            checked = 0
+            for c in a(cred["resolve_openai"]).map(o) {
+                let e = o(c["expect"])
+                guard let scope = e["scope"] as? String else { continue }
+                let entries = o(o(o(c["scopes"])[scope])["entries"])
+                func get(_ n: String) -> String? { entries.first { $0.key.lowercased() == n.lowercased() }.map { s($0.value) } }
+                let key = get("OPENAI_API_KEY")
+                switch e["detail"] as? String {
+                case "base_url_invalid"?:
+                    try eq(credBaseUrlValid(value: get("OPENAI_BASE_URL")!), false, s(c["case"]))
+                    checked += 1
+                case "key_invalid"?:
+                    try eq(credKeyValid(value: key!), false, s(c["case"]))
+                    checked += 1
+                case nil where e["upstream"] != nil:
+                    try eq(credKeyValid(value: key!), true, s(c["case"]))
+                    if let url = get("OPENAI_BASE_URL") {
+                        try eq(credBaseUrlValid(value: url), true, s(c["case"]))
+                    } else {
+                        try eq(s(e["upstream"]), credDefaultOpenaiBaseUrl(), s(c["case"]))
+                    }
+                    checked += 1
+                default:
+                    break
+                }
+            }
+            try eq(checked, 11)
+            try eq(credDefaultOpenaiBaseUrl(), "https://api.openai.com/v1")
         }
         check("credentials: a manager's request and synchronous signer (a fresh confirmation)") {
             #if canImport(CryptoKit)

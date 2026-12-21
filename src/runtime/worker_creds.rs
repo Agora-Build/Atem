@@ -404,6 +404,9 @@ pub struct Refreshes {
     /// A `cred_unavailable` answer came: the cred agent is asked next (a
     /// locked one may lie behind a Station or setup failure).
     probe_wanted: bool,
+    /// The agent's provider: a refreshed credential of another provider's
+    /// kind is dropped, never held ([`Refreshes::for_provider`]).
+    provider: Option<crate::session::Provider>,
 }
 
 impl Refreshes {
@@ -417,7 +420,17 @@ impl Refreshes {
             last_asked: now_ns(),
             probing: None,
             probe_wanted: false,
+            provider: None,
         }
+    }
+
+    /// Refreshes for an agent of `provider`: a refreshed credential has to
+    /// be of a kind it takes (`CredentialKind::for_provider`), as its first
+    /// one had to be (a broker of an older build adopting this worker could
+    /// send another).
+    pub fn for_provider(mut self, provider: crate::session::Provider) -> Self {
+        self.provider = Some(provider);
+        self
     }
 
     /// What to do now (`connected`: a broker can be asked): ask the broker
@@ -500,10 +513,23 @@ impl Refreshes {
         true
     }
 
-    pub fn credential(&mut self, seq: u64, credential: WireCredential) {
-        if self.answers(seq) {
-            self.source.resolved(credential);
+    /// `seq`'s credential: held from now, or, when it isn't of a kind the
+    /// agent's provider takes, the credential held dropped at once
+    /// (`cred_unavailable`, as an answer marked `drop`). Whether it was
+    /// dropped so.
+    pub fn credential(&mut self, seq: u64, credential: WireCredential) -> bool {
+        if !self.answers(seq) {
+            return false;
         }
+        if self
+            .provider
+            .is_some_and(|provider| !credential.kind.for_provider(provider))
+        {
+            self.source.drop_now(Refusal::CredUnavailable);
+            return true;
+        }
+        self.source.resolved(credential);
+        false
     }
 
     /// `seq`'s refusal (`drop`: at once, whatever the code); unasked (no

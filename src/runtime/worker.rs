@@ -981,7 +981,7 @@ async fn key_proxy_for(
                 Some(vars),
                 Some(WorkerCred {
                     _proxy: proxy,
-                    refreshes: Refreshes::new(source, times),
+                    refreshes: Refreshes::new(source, times).for_provider(provider),
                     probe: None,
                 }),
                 args,
@@ -1415,8 +1415,13 @@ impl Worker {
                 text: "the agent already started".into(),
             }),
             BrokerMsg::Credential { seq, credential } => {
-                if let Some(cred) = self.cred.as_mut() {
-                    cred.refreshes.credential(seq, credential);
+                if let Some(cred) = self.cred.as_mut()
+                    && cred.refreshes.credential(seq, credential)
+                {
+                    eprintln!(
+                        "atem worker: a refreshed credential isn't one {} takes: dropped (cred_unavailable)",
+                        self.spec.provider
+                    );
                 }
             }
             BrokerMsg::CredentialRefused { seq, refusal, drop } => {

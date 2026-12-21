@@ -38,6 +38,12 @@
 //! during the retries recovers. Codex retries a 5xx (`request_max_retries`)
 //! and surfaces a 401 or 403 as an error of the turn.
 //!
+//! Where a request goes: the key's base URL, then the agent's path and
+//! query, whole for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`), without
+//! the leading `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as OpenAI's SDKs
+//! take it: Codex's `/v1/responses` goes to `https://api.openai.com/v1` +
+//! `/responses`).
+//!
 //! Paths and methods ([`Api::default_paths`], [`methods_for`]): Anthropic's
 //! `/v1/messages` and `/v1/messages/count_tokens` take POST only,
 //! `/v1/models` and `/v1/models/*` GET only; OpenAI's (Codex) are
@@ -147,9 +153,12 @@ pub const DEFAULT_PATHS: [&str; 4] = [
 pub const OPENAI_PATHS: [&str; 2] = ["/v1/responses", "/v1/memories/trace_summarize"];
 
 /// Codex's custom provider's `env_key`: the variable holding the session
-/// token (never Codex's own key names, so nothing of the user's login
-/// mixes in).
-pub const CODEX_TOKEN_ENV: &str = "ATEM_CODEX_PROXY_TOKEN";
+/// token. Never one of Codex's own key names, so nothing of the user's
+/// login mixes in; and `CODEX_`-prefixed, because Codex loads
+/// `$CODEX_HOME/.env` over its environment before it starts, setting every
+/// name in it but those starting `CODEX_` (`arg0`'s `load_dotenv`,
+/// `ILLEGAL_ENV_VAR_PREFIX`, Codex 0.173), so that file can't replace it.
+pub const CODEX_TOKEN_ENV: &str = "CODEX_ATEM_PROXY_TOKEN";
 
 /// Whose API the proxy speaks: its agent's provider's. It decides the
 /// paths and methods forwarded, the error shape of the proxy's own answers
@@ -271,7 +280,8 @@ pub fn agent_env(p: &KeyProxy) -> [(&'static str, String); 2] {
 }
 
 /// Codex's custom provider's `base_url`: Codex appends `/responses`, so its
-/// requests come to `/v1/responses`.
+/// requests come to `/v1/responses` (OpenAI's own local paths), which go to
+/// the key's base URL + `/responses`.
 pub fn codex_base_url(p: &KeyProxy) -> String {
     format!("http://127.0.0.1:{}/v1", p.port())
 }
@@ -525,6 +535,7 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
         }
     };
     let target = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let target = upstream_target(api, target);
     let Some(url) = upstream_url(&key.base_url, target, http_loopback(limits)) else {
         return no_key(api, "base_url_invalid", "the key's base URL is not allowed");
     };
@@ -620,6 +631,20 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     *out.headers_mut() = forwardable(resp.headers());
     *out.body_mut() = Body::wrap_stream(streamed(resp, limits.idle_timeout));
     out
+}
+
+/// The agent's path and query as they go after the key's base URL: whole
+/// for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`), without its leading
+/// `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as OpenAI's SDKs take it:
+/// `/v1/responses` goes to `<base>/responses`).
+fn upstream_target(api: Api, target: &str) -> &str {
+    match api {
+        Api::Anthropic => target,
+        Api::OpenAi => target
+            .strip_prefix("/v1")
+            .filter(|rest| rest.starts_with('/'))
+            .unwrap_or(target),
+    }
 }
 
 /// The methods a path takes (see the module doc): Anthropic's models

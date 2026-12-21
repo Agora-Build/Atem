@@ -158,7 +158,7 @@ mod tests {
             &["-m".into(), "gpt-5".into()],
             "atem_0123456789abcdef",
             "http://127.0.0.1:4242/v1",
-            "ATEM_CODEX_PROXY_TOKEN",
+            "CODEX_ATEM_PROXY_TOKEN",
         );
         assert_eq!(
             args,
@@ -171,7 +171,7 @@ mod tests {
                 "-c",
                 r#"model_providers.atem_0123456789abcdef.base_url="http://127.0.0.1:4242/v1""#,
                 "-c",
-                r#"model_providers.atem_0123456789abcdef.env_key="ATEM_CODEX_PROXY_TOKEN""#,
+                r#"model_providers.atem_0123456789abcdef.env_key="CODEX_ATEM_PROXY_TOKEN""#,
                 "-c",
                 r#"model_providers.atem_0123456789abcdef.wire_api="responses""#,
                 "-c",

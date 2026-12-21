@@ -891,8 +891,9 @@ fn the_launch_modes_rules() {
             }
             None if e.get("upstream").is_some() => {
                 assert!(cred_key_valid(get("OPENAI_API_KEY").unwrap()));
-                if let Some(url) = get("OPENAI_BASE_URL") {
-                    assert!(cred_base_url_valid(url));
+                match get("OPENAI_BASE_URL") {
+                    Some(url) => assert!(cred_base_url_valid(url)),
+                    None => assert_eq!(s(&e["upstream"]), cred_default_openai_base_url()),
                 }
                 ok += 1;
             }
@@ -900,6 +901,7 @@ fn the_launch_modes_rules() {
         }
     }
     assert_eq!((ok, bad), (6, 5));
+    assert_eq!(cred_default_openai_base_url(), "https://api.openai.com/v1");
 }
 
 #[test]

@@ -244,7 +244,8 @@ impl CredentialKind {
 pub struct WireCredential {
     pub kind: CredentialKind,
     /// Its scope's base URL (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`), else
-    /// `https://api.anthropic.com` or `https://api.openai.com`.
+    /// `https://api.anthropic.com` or `https://api.openai.com/v1` (OpenAI's
+    /// with its `/v1`, as OpenAI's SDKs take it).
     pub upstream: String,
     pub value: zeroize::Zeroizing<String>,
 }
