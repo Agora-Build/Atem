@@ -1010,7 +1010,11 @@ fn perf_1a_field_ops_inside_the_agent() {
                 .collect(),
         ) / n as u32;
         let sealed: Vec<String> = keys
-            .crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), build())
+            .crypt(
+                ACCOUNT,
+                &crate::memory::account_keys::on_status(KID),
+                build(),
+            )
             .unwrap()
             .into_iter()
             .map(|out| out.into_text().unwrap())
@@ -1263,10 +1267,12 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         );
     });
     // K rotation v2: what counts, as every context asks it (the agent's
-    // cached list and book), in process and over the socket; and the same
-    // with nothing cached (the trust file read and the committed list's
-    // chain verified at every request, as the first request after a commit
-    // does).
+    // cached list and book), in process and over the socket; the same
+    // within the racy window (the files just changed, as in a commit's
+    // first seconds: cred/state.json read and parsed, the list's files read
+    // and hashed, the verified list kept); and with nothing cached (the
+    // committed list's chain verified too, as the first request after a
+    // commit does).
     let key_status = bench(300, || {
         std::hint::black_box(device.agent.key_status().unwrap());
     });
@@ -1278,14 +1284,14 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         .lock()
         .unwrap()
         .set_racy_window(Duration::from_secs(1 << 40));
-    let key_status_cold = bench(100, || {
+    let key_status_racy = bench(100, || {
         std::hint::black_box(device.agent.key_status().unwrap());
     });
-    device
-        .agent
-        .lock()
-        .unwrap()
-        .set_racy_window(Duration::ZERO);
+    let key_status_cold = bench(100, || {
+        device.agent.lock().unwrap().drop_file_caches();
+        std::hint::black_box(device.agent.key_status().unwrap());
+    });
+    device.agent.lock().unwrap().set_racy_window(Duration::ZERO);
     // The planned injection gate's check (`counting_mode`): no agent, no
     // cache, the committed list verified at each call.
     let gate = bench(100, || {
@@ -1318,10 +1324,16 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         us(key_status_socket)
     );
     println!(
+        "- In-process KeyStatus within the racy window (cred/state.json read and parsed, the list's files read and hashed, the verified list kept): {:.1} µs",
+        us(key_status_racy)
+    );
+    println!(
         "- In-process KeyStatus with nothing cached (cred/state.json read, the committed list's chain of {} entries verified): {:.1} µs",
-        crate::session_protocol::membership::committed_head(&crate::memory::custody::pairing_of(&device.paths))
-            .map(|(list, _)| list.head().seq)
-            .unwrap_or(0),
+        crate::session_protocol::membership::committed_head(&crate::memory::custody::pairing_of(
+            &device.paths
+        ))
+        .map(|(list, _)| list.head().seq)
+        .unwrap_or(0),
         us(key_status_cold)
     );
     println!(
@@ -2854,7 +2866,9 @@ fn perf_1d_large_field_breakdown() {
         let bytes = line.as_bytes().to_vec();
         let text_line = line.trim_end().to_string();
         let results = keys
-            .crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID),
+            .crypt(
+                ACCOUNT,
+                &crate::memory::account_keys::on_status(KID),
                 vec![CryptOp::seal("v-1", "content", &plain)],
             )
             .unwrap();

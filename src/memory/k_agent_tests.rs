@@ -1027,7 +1027,8 @@ fn an_unchanged_state_file_and_list_are_read_once() {
         assert_eq!(device.agent.key_status().unwrap().status.held, [A]);
     }
     assert_eq!(trust_loads(&device) - trust, 1);
-    assert_eq!(list_loads(&device) - list, 1);
+    // At most once: a list read before (the same bytes) is kept.
+    assert!(list_loads(&device) - list <= 1);
 }
 
 /// A commit rewrites membership.json: the next request reads the moved
@@ -1044,6 +1045,31 @@ fn a_stale_list_cache_never_serves_a_moved_head() {
     let moved = device.agent.key_status().unwrap().status;
     assert_eq!(moved.head.seq, head.seq + 1);
     assert_eq!(moved.listed, [A, B]);
+    assert_eq!(list_loads(&device), loads + 1);
+}
+
+/// Within the racy window (a commit's first seconds) the list's files are
+/// told apart by their bytes: unchanged, the verified list is kept; a
+/// commit's moved head is read and verified again.
+#[test]
+fn the_list_is_verified_once_within_the_racy_window_until_its_bytes_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::On, A, [1; 32]);
+    racy_window(&device, std::time::Duration::from_secs(1 << 40));
+    let head = device.agent.key_status().unwrap().status.head;
+    let loads = list_loads(&device);
+    for _ in 0..10 {
+        try_seal(&device).unwrap();
+        assert_eq!(device.agent.key_status().unwrap().status.head, head);
+    }
+    assert_eq!(list_loads(&device), loads, "the same bytes: verified once");
+    make_listed(&device.paths, &device.server.astation, B);
+    let moved = device.agent.key_status().unwrap().status;
+    assert_eq!(moved.head.seq, head.seq + 1);
+    assert_eq!(moved.listed, [A, B]);
+    assert_eq!(list_loads(&device), loads + 1);
+    device.agent.key_status().unwrap();
     assert_eq!(list_loads(&device), loads + 1);
 }
 

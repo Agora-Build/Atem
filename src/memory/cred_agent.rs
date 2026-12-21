@@ -631,15 +631,45 @@ struct TrustCache {
 /// is none (no list pinned, a damaged one).
 type ListView = std::result::Result<Membership, String>;
 
-/// A `ListView` and the versions of the files it was read from.
+/// A `ListView`, the versions of the files it was read from (`None`: one
+/// of them had changed within the racy window), and their contents' digest
+/// (`files_digest`), which keeps the verified view across the racy window
+/// while the bytes are the same.
 struct ListCache {
-    key: Vec<FileVersion>,
+    key: Option<Vec<FileVersion>>,
+    digest: [u8; 32],
     view: std::sync::Arc<ListView>,
 }
 
+/// SHA-256 over `paths`' contents in order, each as its kind (absent, a
+/// symlink, a file) and its length-prefixed bytes; `None` when one can't
+/// be read. What tells the committed list's files apart while their
+/// versions can't (`RACY_WINDOW`): a commit rewrites membership.json with a
+/// new head, so its bytes change.
+fn files_digest(paths: &[std::path::PathBuf]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for path in paths {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+            Err(_) => return None,
+            Ok(meta) if meta.file_type().is_symlink() => hash.update([1]),
+            Ok(_) => {
+                let bytes = std::fs::read(path).ok()?;
+                hash.update([2]);
+                hash.update((bytes.len() as u64).to_be_bytes());
+                hash.update(&bytes);
+            }
+        }
+    }
+    Some(hash.finalize().into())
+}
+
 /// cred/retired_kids.json read (`memory::retired_kids`), or why it doesn't.
-type FloorView =
-    std::result::Result<crate::memory::retired_kids::Retired, crate::memory::retired_kids::FloorError>;
+type FloorView = std::result::Result<
+    crate::memory::retired_kids::Retired,
+    crate::memory::retired_kids::FloorError,
+>;
 
 /// A `FloorView` and the file version it was read from.
 struct FloorCache {
@@ -693,7 +723,10 @@ fn first_key(now: &KeyNow, status: &KeyStatus) -> bool {
         return false;
     }
     match now.floor.as_ref() {
-        Ok(floor) if floor.get(list.account_id()).is_none_or(|kids| kids.is_empty()) => {}
+        Ok(floor)
+            if floor
+                .get(list.account_id())
+                .is_none_or(|kids| kids.is_empty()) => {}
         _ => return false,
     }
     (1..=list.head().seq).all(|seq| {
@@ -913,23 +946,35 @@ impl CredAgent {
     /// The committed device list (`membership::committed_head`), from the
     /// cache while its files (membership.json, the freeze marker, the fault
     /// record and its mirror) are the versions it was read from and had
-    /// settled then (`RACY_WINDOW`): a commit rewrites membership.json, so a
-    /// moved head is never served from the cache.
+    /// settled then (`RACY_WINDOW`), or, while they haven't settled (a
+    /// commit's first seconds), while their bytes are the ones it was read
+    /// from (`files_digest`, taken before and after the read; a read the
+    /// files changed under keeps nothing): a commit rewrites membership.json,
+    /// so a moved head is never served from the cache, and the requests
+    /// right after it don't each verify the list again.
     fn list_view(&mut self) -> std::sync::Arc<ListView> {
         let pairing = crate::memory::custody::pairing_of(&self.paths);
         let window = self.racy_window();
-        let key: Option<Vec<FileVersion>> = [
+        let paths = [
             pairing.membership.clone(),
             pairing.freeze.clone(),
             pairing.fault.clone(),
             crate::session_protocol::membership::journal_of(&pairing).join("membership_fault"),
-        ]
-        .iter()
-        .map(|path| FileVersion::of(path, window))
-        .collect();
+        ];
+        let key: Option<Vec<FileVersion>> = paths
+            .iter()
+            .map(|path| FileVersion::of(path, window))
+            .collect();
         if let (Some(key), Some(cache)) = (&key, &self.list_cache)
-            && cache.key == *key
+            && cache.key.as_ref() == Some(key)
         {
+            return cache.view.clone();
+        }
+        let before = files_digest(&paths);
+        if let (Some(digest), Some(cache)) = (&before, &mut self.list_cache)
+            && cache.digest == *digest
+        {
+            cache.key = key;
             return cache.view.clone();
         }
         self.list_cache = None;
@@ -942,13 +987,25 @@ impl CredAgent {
                 .map(|(list, _)| list)
                 .map_err(|refused| refused.text),
         );
-        if let Some(key) = key {
+        if let Some(digest) = before
+            && files_digest(&paths) == Some(digest)
+        {
             self.list_cache = Some(ListCache {
                 key,
+                digest,
                 view: view.clone(),
             });
         }
         view
+    }
+
+    /// Forgets the cached files (as a lock does), so the next request reads
+    /// and verifies them again: `perf_1c`'s cold `KeyStatus`.
+    #[cfg(test)]
+    pub(crate) fn drop_file_caches(&mut self) {
+        self.trust_cache = None;
+        self.list_cache = None;
+        self.floor_cache = None;
     }
 
     /// cred/retired_kids.json (`memory::retired_kids::load`), from the
