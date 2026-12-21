@@ -3318,7 +3318,11 @@ promoted while a need is open gets its own hint at the next pass.
   `sign_gen` and `epoch` are read and ignored (no epoch floor any more),
   and the host also requires `sign_pub` to be a custodian's `auth_key` at
   the pinned head (it is, Astation 7891927757 item 2), tying the
-  certificate to the list.
+  certificate to the list. For a list held behind a pending recovery it is
+  judged at the recovery in effect (the preview the pin keeps), for
+  Astation's confirmation. Defence in depth: the pairing's own check
+  already requires this host's `add_host` signed by that key with `manage`,
+  so a list that passes it can't fail this one today.
 - `keyRequest` after a verification goes: a host without `K` hints.
 - **[R-17]** An item the host refuses is a warning of the verification,
   never its failure (a pairing during the account's recovery may carry

@@ -1172,11 +1172,11 @@ async fn cred_unlock<U: OpUi>(
     let src = env.sources()?;
     // A host paired before custody is told to pair again here, first
     // (`unlock_home`).
-    let home = {
+    {
         let src = src.clone();
-        blocking(move || crate::memory::unlock::unlock_home(&src)).await?
-    };
-    cred_unlock_custody(ui, calls, env, &src, &home).await
+        blocking(move || crate::memory::unlock::unlock_home(&src)).await?;
+    }
+    cred_unlock_custody(ui, calls, env, &src).await
 }
 
 /// `atem cred unlock` (unlock custody, plan rows 10, 11 and 13;
@@ -1196,10 +1196,8 @@ async fn cred_unlock_custody<U: OpUi>(
     calls: &mpsc::UnboundedSender<OpCall>,
     env: &OpEnv,
     src: &Sources,
-    home: &str,
 ) -> Result<()> {
     use crate::memory::custody_unlock::{LinkPath, LinkSlot, custodians_of, unlock};
-    let _ = home;
     let paths = &src.paths.cred;
     let agent = env.agent()?;
     let status = {

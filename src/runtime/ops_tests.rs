@@ -2982,6 +2982,48 @@ fn an_incoming_credential_sync_has_no_effect() {
     });
 }
 
+/// K rotation v2 retired the link's key messages (review 2 of PR B, M6):
+/// an older Astation's `encryptionMode`, `keyGrant`, `keyRequest` and
+/// `encryptionMigrationComplete`, each sent twice, are dropped by the
+/// link's reader, unanswered and with no effect: nothing in the profile
+/// changes, the link stays, and only the mark task after them is answered.
+#[test]
+fn the_links_retired_key_messages_are_dropped_unanswered() {
+    local(async {
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        paired(&profile);
+        let (mut app, mut peer) = linked_app(&profile, relay()).await;
+        let before = crate::status::tests::snapshot(&profile);
+        for _ in 0..2 {
+            peer.send_json(json!({"type": "encryptionMode", "data": {"account_state": {"statement": "AA==", "signature": "AA=="}}}));
+            peer.send_json(json!({"type": "keyGrant", "data": {"grant": null}}));
+            peer.send_json(json!({"type": "keyRequest", "data": {"public_key": "AA=="}}));
+            peer.send_json(json!({"type": "encryptionMigrationComplete", "data": {"mode": "on", "kid": "0123abcd"}}));
+        }
+        peer.send_json(json!({"type": "markTaskAssignment", "data": {"taskId": "t-1"}}));
+        tokio::time::timeout(WAIT, async {
+            while !peer.seen.iter().any(|m| m["type"] == "markTaskResult") {
+                app.process_astation_messages().await;
+                peer.drain(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the mark task was answered");
+        assert!(app.astation_connected, "the link stays");
+        assert_eq!(app.status_message, None);
+        assert_eq!(crate::status::tests::snapshot(&profile), before);
+        assert!(!peer.drain(Duration::from_millis(200)).await);
+        let answers: Vec<_> = peer
+            .seen
+            .iter()
+            .filter(|m| m["type"] != "stationRoute")
+            .collect();
+        assert_eq!(answers.len(), 1, "{:?}", peer.seen);
+        assert_eq!(answers[0]["type"], "markTaskResult");
+    });
+}
+
 /// An App on a link to the fake Astation for the bound profile at `profile`,
 /// reached `via`.
 async fn linked_app(profile: &Path, via: crate::websocket_client::LinkVia) -> (App, Peer) {
