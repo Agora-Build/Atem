@@ -104,6 +104,10 @@ fn k_backup(list: &Membership, blob_version: u64, kids: &[&str]) -> Action {
     })
 }
 
+/// One step of the chain: its signer and the action, drafted on the list
+/// before it.
+type Step<'a> = Box<dyn Fn(&Membership) -> Action + 'a>;
+
 /// The chain's lists, by head: `lists[n]` is the list at seq `n` (`lists[0]`
 /// unused), each verified on the judge's clock.
 pub struct KeysChain {
@@ -130,7 +134,7 @@ impl KeysChain {
         .unwrap()
         .membership;
         let mut lists = vec![list.clone(); 7];
-        let steps: Vec<(&str, Box<dyn Fn(&Membership) -> Action>)> = vec![
+        let steps: Vec<(&str, Step)> = vec![
             (
                 "dev-mac",
                 Box::new(|_| Action::Add {

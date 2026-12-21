@@ -180,7 +180,7 @@ impl PendingItem {
 /// or its outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrantStep {
-    Open(CheckedKGrant),
+    Open(Box<CheckedKGrant>),
     Done(Outcome),
 }
 
@@ -533,7 +533,7 @@ impl KeyBook {
         match check_k_grant(list, host, wire) {
             Err(refusal) => GrantStep::Done(Outcome::of_refusal(refusal)),
             Ok(_) if locked => GrantStep::Done(Outcome::Pending(KeyCode::Locked)),
-            Ok(checked) => GrantStep::Open(checked),
+            Ok(checked) => GrantStep::Open(Box::new(checked)),
         }
     }
 
@@ -601,7 +601,7 @@ impl KeyBook {
                     Err(refusal) => out.states.push((id, Outcome::Refused(refusal))),
                 },
                 PendingKind::Grant(wire) => match self.judge_grant(list, host, wire, locked) {
-                    GrantStep::Open(checked) => out.grants_to_open.push(checked),
+                    GrantStep::Open(checked) => out.grants_to_open.push(*checked),
                     GrantStep::Done(Outcome::Pending(code)) => {
                         self.pending.push_back(PendingItem { code, ..item })
                     }

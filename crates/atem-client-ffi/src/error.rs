@@ -129,6 +129,16 @@ pub enum AtemError {
         detail: String,
         denied: Option<crate::custody::UnlockDenied>,
     },
+    /// K rotation v2 refused (`atem_client::account_key`; e2e-encryption.md
+    /// "K rotation v2 (#234)"): `code` the host's judgement's, in its order
+    /// (`malformed`, `signer_unknown`, `signer_not_p256`,
+    /// `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`,
+    /// `not_current_kid`, `locked`, `open_failed`, `key_conflict`), which a
+    /// manager's builder refuses with too, and its signer's
+    /// `signing_failed` (the provider declined or failed); `detail` the
+    /// reason. A new variant: an app that switches over `AtemError`
+    /// exhaustively needs a source change.
+    Keys { code: String, detail: String },
 }
 
 impl AtemError {
@@ -145,7 +155,8 @@ impl AtemError {
             | AtemError::Stored { code, .. }
             | AtemError::Report { code, .. }
             | AtemError::Credential { code, .. }
-            | AtemError::Custody { code, .. } => code.clone(),
+            | AtemError::Custody { code, .. }
+            | AtemError::Keys { code, .. } => code.clone(),
             AtemError::BadWelcome { .. } => "bad_welcome".into(),
             AtemError::Request { .. } => "request".into(),
             AtemError::State { .. } => "state".into(),
@@ -198,7 +209,8 @@ impl std::fmt::Display for AtemError {
             | AtemError::Stored { code, detail }
             | AtemError::Report { code, detail }
             | AtemError::Credential { code, detail }
-            | AtemError::Custody { code, detail, .. } => write!(f, "{code}: {detail}"),
+            | AtemError::Custody { code, detail, .. }
+            | AtemError::Keys { code, detail } => write!(f, "{code}: {detail}"),
             AtemError::Membership { detail, index, .. } => match index {
                 Some(i) => write!(f, "membership_invalid at {i}: {detail}"),
                 None => write!(f, "membership_invalid: {detail}"),

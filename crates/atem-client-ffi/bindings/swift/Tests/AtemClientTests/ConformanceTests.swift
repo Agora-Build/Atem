@@ -5,8 +5,9 @@
 // (fixtures/host-work/requests-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json) and the unlock custody vectors
-// (fixtures/custody/custody-v1.json) run through the Swift binding, the
+// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/custody/custody-v1.json) and the K rotation v2 vectors
+// (fixtures/keys/keys-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
@@ -222,6 +223,7 @@ func codeOf(_ e: AtemError) -> (String, String?) {
     case let .Report(code, detail): return (code, detail)
     case let .Credential(code, detail): return (code, detail)
     case let .Custody(code, detail, _): return (code, detail)
+    case let .Keys(code, detail): return (code, detail)
     case let .State(detail): return ("state", detail)
     }
 }
@@ -4736,10 +4738,209 @@ final class ConformanceTests: XCTestCase {
             try eq(unlockAllowed(features: []), false)
         }
 
+
+        // K rotation v2 (#234) over designs/protocol/fixtures/keys/keys-v1.json
+        // and r9-vectors-push-hint's key part: the same checks as Kotlin and
+        // JS (the software store signs with RFC 6979, so its signatures are
+        // the vectors').
+        let kv = try load("keys/keys-v1")
+        let kvInputs = o(kv["inputs"])
+        let kvChain = a(kv["chain"]).map { js(o($0)["entry"]!) }
+        var kvLogs: [Int: MembershipLog] = [:]
+        for h in 6...kvChain.count {
+            kvLogs[h] = try MembershipLog.verify(accountId: s(kvInputs["account_id"]), genesisHash: s(kvInputs["genesis_hash"]),
+                entries: Array(kvChain[0..<h]), now: HostClock(wallMs: u(kvInputs["judge_now"]), monoMs: 1000, bootId: "boot-1"))
+        }
+        let kvStore = SoftwareKeyStore()
+        for (name, k) in o(kvInputs["keys"]) {
+            let k = o(k)
+            if (k["auth_alg"] as? String) == "p256" { try kvStore.insertP256(keyId: name, secret: unhex(s(k["auth_secret"]))) }
+        }
+        let kvProvider = kvStore.provider()
+        func kvRecord(_ name: String) -> [String: Any] {
+            (a(kv["statements"]) + a(kv["grants"])).map(o).first { s($0["name"]) == name }!
+        }
+        let kvHost = KeyHost(deviceId: s(o(kvInputs["host"])["device_id"]), devicePub: unhex(s(o(kvInputs["host"])["device_pub"])))
+        func kvK(_ kid: String) -> Data { unhex(s(o(o(kvInputs["k"])[kid])["secret"])) }
+        func kvParsed(_ text: String) throws -> Any { try JSONSerialization.jsonObject(with: utf8(text), options: [.fragmentsAllowed]) }
+        let kid1 = "b982533d"
+        let kid2 = "7a3c9e10"
+        let keyOps = o(kv["key_ops"])
+        check("keys: the order at each head") {
+            for h in a(kv["heads"]).map(o) {
+                let seq = Int(u(h["seq"]))
+                try eq(keyCurrentKid(log: kvLogs[seq]!), h["current_kid"] as? String, "head \(seq)")
+                try eq(keyListedKids(log: kvLogs[seq]!), a(h["listed"]).map(s), "head \(seq)")
+            }
+        }
+        check("keys: a manager's states are the vectors (purpose KeyState, a fresh confirmation)") {
+            let cases: [(String, Int, String, KeyModeKind, String)] = [
+                ("S1", 8, "dev-mac", .enabling, kid1), ("S2", 8, "dev-mac", .on, kid1), ("S4", 11, "dev-mac", .enabling, kid2),
+                ("S5", 11, "dev-mac", .on, kid2), ("S6", 11, "dev-laptop", .enabling, kid2),
+            ]
+            for (name, head, signer, mode, kid) in cases {
+                let request = try keyStateRequest(log: kvLogs[head]!, signer: signer, mode: mode, kid: kid)
+                let sr = request.signingRequest(keyId: signer)
+                try eq(sr.purpose, .keyState, name)
+                try eq(sr.freshConfirmation, true, name)
+                try eq(sr.label, "atem-account-state-v2")
+                try eq(hex(sr.input), hex(request.statementBytes()))
+                guard case let .state(state) = try signKeyStatement(provider: kvProvider, keyId: signer, request: request) else {
+                    throw Failure(description: "\(name): a state")
+                }
+                let r = kvRecord(name)
+                try eq(hex(state.statement), s(r["statement_hex"]), name)
+                try eq(hex(state.signature), s(r["signature_hex"]), name)
+                try eq(canon(try kvParsed(keyStateToJson(state: state))), canon(r["wire"]!), name)
+                try eq(try keyStateParse(statement: state.statement).signer, signer)
+            }
+        }
+        check("keys: a manager's grants (purpose KeyGrant, routine) open to K; with the vectors' ephemeral, the vectors' bytes") {
+            let request = try keyGrantRequest(log: kvLogs[11]!, signer: "dev-mac", host: kvHost, kid: kid2, key: kvK(kid2))
+            let sr = request.signingRequest(keyId: "dev-mac")
+            try eq(sr.purpose, .keyGrant)
+            try eq(sr.freshConfirmation, false)
+            guard case let .grant(grant) = try signKeyStatement(provider: kvProvider, keyId: "dev-mac", request: request) else {
+                throw Failure(description: "a grant")
+            }
+            let fields = try keyGrantParse(statement: grant.statement)
+            try eq(fields.deviceId, "host-a")
+            try eq(fields.kid, kid2)
+            try eq(try keyGrantFromJson(json: keyGrantToJson(grant: grant)).statement, grant.statement)
+            let cases: [(String, Int, String, String)] = [("G1", 8, "dev-mac", kid1), ("G2", 11, "dev-mac", kid2), ("G3", 11, "dev-laptop", kid2)]
+            for (name, head, signer, kid) in cases {
+                let r = kvRecord(name)
+                let again = try keyGrantRequestWithIkm(log: kvLogs[head]!, signer: signer, host: kvHost, kid: kid, key: kvK(kid), ikmE: unhex(s(r["ikmE_hex"])))
+                guard case let .grant(g) = try signKeyStatement(provider: kvProvider, keyId: signer, request: again) else {
+                    throw Failure(description: "\(name): a grant")
+                }
+                try eq(canon(try kvParsed(keyGrantToJson(grant: g))), canon(r["wire"]!), name)
+                try eq(hex(try keyGrantInfo(account: "acct-test-1", deviceId: "host-a", devicePub: kvHost.devicePub, kid: kid)), s(r["info_hex"]), name)
+            }
+        }
+        check("keys: the builders refuse before signing as a host would") {
+            let at11 = kvLogs[11]!
+            try throwsCode("not_current_kid") { _ = try keyStateRequest(log: at11, signer: "dev-mac", mode: .on, kid: kid1) }
+            try throwsCode("kid_not_listed") { _ = try keyStateRequest(log: at11, signer: "dev-mac", mode: .on, kid: "00000000") }
+            try throwsCode("signer_not_manager") { _ = try keyStateRequest(log: at11, signer: "dev-phone", mode: .on, kid: kid2) }
+            try throwsCode("signer_not_p256") { _ = try keyStateRequest(log: at11, signer: "dev-desk", mode: .on, kid: kid2) }
+            try throwsCode("signer_unknown") { _ = try keyStateRequest(log: at11, signer: "dev-nobody", mode: .on, kid: kid2) }
+            try throwsCode("mismatch") {
+                _ = try keyGrantRequest(log: at11, signer: "dev-mac", host: KeyHost(deviceId: "host-b", devicePub: kvHost.devicePub), kid: kid2, key: kvK(kid2))
+            }
+        }
+        check("keys: every state judged at every head") {
+            var judged = 0
+            for j in a(kv["judgements"]).map(o) {
+                guard s(j["kind"]) == "state", let head = j["head"] as? NSNumber, !(j["head"] is String) else { continue }
+                let r = kvRecord(s(j["item"]))
+                var got: String? = nil
+                do {
+                    _ = try keyCheckState(log: kvLogs[head.intValue]!, statement: unhex(s(r["statement_hex"])), signature: unhex(s(r["signature_hex"])))
+                } catch let e as AtemError {
+                    got = codeOf(e).0
+                }
+                try eq(got, j["code"] as? String, "\(s(j["item"])) at \(head)")
+                judged += 1
+            }
+            try eq(judged > 100, true)
+        }
+        check("keys: the host.keys messages read or refused") {
+            for c in a(keyOps["key_info"]).map(o) {
+                var ok = true
+                do { _ = try keyInfoRead(messageJson: s(c["text"])) } catch { ok = false }
+                try eq(ok, c["valid"] as! Bool, "key_info \(s(c["name"]))")
+            }
+            for c in a(keyOps["key_put_result"]).map(o) {
+                var ok = true
+                do { _ = try keyPutResultRead(messageJson: s(c["text"])) } catch { ok = false }
+                try eq(ok, c["valid"] as! Bool, "key_put_result \(s(c["name"]))")
+            }
+            let id = "aaaaaaaa-0000-4000-8000-0000000000f1"
+            try eq(canon(try kvParsed(keyGetMessage(id: id))), canon(try kvParsed(s(o(a(keyOps["key_get"])[0])["text"]))))
+            let r4 = kvRecord("S4")
+            let state = KeySignedState(statement: unhex(s(r4["statement_hex"])), signature: unhex(s(r4["signature_hex"])))
+            let g2 = try keyGrantFromJson(json: js(kvRecord("G2")["wire"]!))
+            let g1 = try keyGrantFromJson(json: js(kvRecord("G1")["wire"]!))
+            let both = a(keyOps["key_put"]).map(o).first { s($0["name"]) == "state_and_grants" }!
+            try eq(canon(try kvParsed(keyPutMessage(id: id, state: state, grants: [g2, g1]))), canon(try kvParsed(s(both["text"]))))
+            try throwsCode("malformed") { _ = try keyPutMessage(id: id, state: nil, grants: []) }
+            try eq(keysAllowed(features: ["host.keys"]), true)
+            try eq(keysAllowed(features: ["host.unlock"]), false)
+            let onCase = a(keyOps["key_info"]).map(o).first { s($0["name"]) == "on_needed" }!
+            let on = try keyInfoRead(messageJson: s(onCase["text"]))
+            try eq(on.need, .on)
+            try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", report: on.migration!), true)
+            try eq(try keyVerifyMigrationReport(key: kvK(kid1), account: "acct-test-1", deviceId: "host-a", report: on.migration!), false)
+            try eq(keyInfoHost(info: on).deviceId, "host-a")
+        }
+        check("keys: the migration reports") {
+            let reports = a(o(kv["migration_reports"])["reports"]).map(o)
+            for r in reports {
+                let made = try keyMigrationReport(key: kvK(s(r["kid"])), account: s(r["account"]), deviceId: s(r["device_id"]), kid: s(r["kid"]), stateHash: s(r["state_hash"]))
+                try eq(made.keyProof, s(r["key_proof"]), s(r["name"]))
+            }
+            for c in a(o(kv["migration_reports"])["checks"]).map(o) {
+                let r = reports.first { s($0["name"]) == s(c["report"]) }!
+                let report = KeyMigrationReport(kid: s(r["kid"]), stateHash: s(r["state_hash"]), keyProof: s(r["key_proof"]))
+                try eq(try keyVerifyMigrationReport(key: kvK(s(c["k_kid"])), account: s(c["account"]), deviceId: s(c["device_id"]), report: report), c["verified"] as! Bool)
+            }
+        }
+        check("key_needed hints: verify, open, acks, refusals and the other kinds") {
+            let hints = a(push["key_needed"]).map(o)
+            let details = a(push["key_needed_details"]).map(o)
+            let nowK = u(push["verifier_now"])
+            let secrets = o(push["recipient_secrets"])
+            let store = SoftwareKeyStore()
+            for device in ["dev-mac", "dev-phone"] { try store.insertX25519(keyId: "\(device)/enc", secret: unhex(s(secrets[device]))) }
+            let provider = store.provider()
+            for (i, h) in hints.enumerated() {
+                let hint = try verifyKeyHint(hintJson: js(h), log: logL(), nowMs: nowK, verifier: .client)
+                _ = try verifyKeyHint(hintJson: js(h), log: logL(), nowMs: nowK, verifier: .relay)
+                try hint.checkSealed()
+                try eq(canon(try kvParsed(hint.ackJson())), canon(a(push["key_needed_acks"])[i]))
+                if case let .open(deviceId, _, _) = hint.state() {
+                    let plain = try hint.open(provider: provider, encKeyId: "\(deviceId)/enc", deviceId: deviceId)
+                    let need: String
+                    switch plain.need {
+                    case .grant: need = "grant"
+                    case .state: need = "state"
+                    case .on: need = "on"
+                    }
+                    try eq("{\"kid\":\"\(plain.kid)\",\"need\":\"\(need)\"}", s(details[i]["plain_jcs"]))
+                    let other = deviceId == "dev-mac" ? "dev-phone" : "dev-mac"
+                    try throwsCode("malformed") { _ = try hint.open(provider: provider, encKeyId: "\(other)/enc", deviceId: other) }
+                }
+                try throwsCode("malformed") { _ = try verifyPushHint(hintJson: js(h), log: logL(), nowMs: nowK, verifier: .client) }
+                try throwsCode("malformed") { _ = try verifyUnlockHint(hintJson: js(h), log: logL(), nowMs: nowK, verifier: .client) }
+            }
+            for c in a(push["key_needed_invalid"]).map(o) {
+                for field in ["client", "relay"] {
+                    let v: PushVerifier = field == "client" ? .client : .relay
+                    let at = u(c["now"])
+                    let book = PushHintBook()
+                    for i in a(c["book"]) { _ = try book.offerKey(hint: verifyKeyHint(hintJson: js(hints[Int(u(i))]), log: logL(), nowMs: at, verifier: v)) }
+                    var got = "accepted"
+                    do {
+                        _ = try book.offerKey(hint: verifyKeyHint(hintJson: js(c["hint"]!), log: logL(), nowMs: at, verifier: v))
+                    } catch let e as AtemError {
+                        got = codeOf(e).0
+                    }
+                    try eq(got, s(c[field]), "\(s(c["name"])) (\(field))")
+                }
+            }
+            let book = PushHintBook()
+            let open = try verifyKeyHint(hintJson: js(hints[0]), log: logL(), nowMs: nowK, verifier: .client)
+            try eq(try book.offerKey(hint: open), .accepted)
+            try eq(try book.offerKey(hint: verifyKeyHint(hintJson: js(hints[3]), log: logL(), nowMs: nowK, verifier: .client)), .accepted)
+            try eq(try book.isKeyResolved(need: open.need()), true)
+            try eq(try book.offerKey(hint: verifyKeyHint(hintJson: js(hints[1]), log: logL(), nowMs: nowK, verifier: .client)), .ignoredAfterResolved)
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 198)
+        XCTAssertEqual(passed, 206)
     }
 }
 

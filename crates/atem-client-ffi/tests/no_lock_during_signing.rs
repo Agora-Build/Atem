@@ -878,3 +878,128 @@ fn send_unlock_ops_through_the_binding() {
     assert_eq!(refused.code(), "malformed");
     assert_eq!(refused.to_string(), "malformed: not the hinted request");
 }
+
+/// `ClientConnection::send_key_get` and `send_key_put` (K rotation v2,
+/// `host.keys`) through the binding, over the test host's stand-in
+/// carrier at log L (no `k_backup` yet: no key): refused without the
+/// feature, nothing sealed; the host's `key_info` read with `key_info_read`
+/// (no current kid); a state put and judged pending (`kid_not_listed`, no
+/// `k_backup` lists it), read with `key_put_result_read`; a put the host's
+/// reader would refuse refused before sealing; a `key_info` naming another
+/// device refused by `on_frame` (`malformed`).
+#[test]
+fn send_key_ops_through_the_binding() {
+    use atem_client::session::keys::KEYS_FEATURE;
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::account_key::{
+        KeyItemOutcome, KeySignedState, key_info_read, key_put_result_read,
+    };
+    use atem_client_ffi::types::ClientEvent;
+    use support::host::StandInKeys;
+    use support::keys::host_device_secret;
+    let attach = |listed: bool, rewrite: Option<fn(&mut atem_client::session::keys::KeyInfo)>| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| w.features.push(KEYS_FEATURE.into()));
+            core.keys_listed = true;
+            core.key_agent = Some(StandInKeys::new(ACCOUNT, host_device_secret()));
+            core.key_info_override = rewrite;
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    // A state by dev-mac (a custodian at log L) for a kid nothing lists.
+    let keys: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/keys/keys-v1.json"
+    ))
+    .unwrap();
+    let s4 = keys["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "S4")
+        .unwrap();
+    let hex = |v: &serde_json::Value| -> Vec<u8> {
+        let t = v.as_str().unwrap();
+        (0..t.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let state = KeySignedState {
+        statement: hex(&s4["statement_hex"]),
+        signature: hex(&s4["signature_hex"]),
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+
+    let (_, _, conn) = attach(false, None);
+    assert_eq!(
+        request_refused(conn.send_key_get(1_000).unwrap_err()),
+        "host feature not available"
+    );
+    assert_eq!(
+        request_refused(
+            conn.send_key_put(Some(state.clone()), vec![], 1_000)
+                .unwrap_err()
+        ),
+        "host feature not available"
+    );
+
+    let (mut core, mut host, conn) = attach(true, None);
+    let mut exchange = |frame: Vec<u8>| {
+        let reply = host.on_frame(&mut core, &frame).frames.remove(0);
+        conn.on_frame(reply, 1_000)
+    };
+    let family = |events: Vec<ClientEvent>, want: &str| {
+        let [ClientEvent::Family { family, op, json }] = events.as_slice() else {
+            panic!("one family event: {events:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        json.clone()
+    };
+    let out = conn.send_key_get(1_000).unwrap();
+    let info = key_info_read(family(exchange(out.frame).unwrap(), "key_info")).unwrap();
+    assert_eq!(info.re, out.id);
+    assert_eq!(info.device_id, "host-a");
+    assert_eq!(info.current_kid, None, "no k_backup at log L: no key yet");
+    assert_eq!(info.need, None);
+    let out = conn
+        .send_key_put(Some(state.clone()), vec![], 1_000)
+        .unwrap();
+    let result =
+        key_put_result_read(family(exchange(out.frame).unwrap(), "key_put_result")).unwrap();
+    assert_eq!(result.re, out.id);
+    let item = result.state.unwrap();
+    assert_eq!(
+        (item.outcome, item.code.as_deref()),
+        (KeyItemOutcome::Pending, Some("kid_not_listed"))
+    );
+    assert_eq!(
+        conn.send_key_put(None, vec![], 1_000).unwrap_err().code(),
+        "request"
+    );
+    assert!(!conn.is_closed());
+
+    // A key_info of another device: never handed to the app.
+    let (mut core, mut host, conn) = attach(true, Some(|i| i.device_id = "host-b".into()));
+    let out = conn.send_key_get(1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.code(), "malformed");
+    assert_eq!(
+        refused.to_string(),
+        "malformed: a key_info of another device"
+    );
+}

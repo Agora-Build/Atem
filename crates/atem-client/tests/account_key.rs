@@ -859,7 +859,8 @@ fn the_book_reads_back_and_refuses_damage() {
     assert_eq!(v["pending"][1]["kind"], "grant");
     assert_eq!(v["pending"][1]["code"], "locked");
     assert_eq!(KeyBook::from_json(&v), Some(book.clone()));
-    let edits: Vec<Box<dyn Fn(&mut serde_json::Value)>> = vec![
+    type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+    let edits: Vec<Edit> = vec![
         Box::new(|v| v["v"] = serde_json::json!(2)),
         Box::new(|v| v["account"] = serde_json::json!("")),
         Box::new(|v| v["extra"] = serde_json::json!(1)),

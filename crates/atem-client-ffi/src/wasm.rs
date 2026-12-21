@@ -50,6 +50,7 @@ fn js_error(e: AtemError) -> JsValue {
         AtemError::Report { .. } => "report",
         AtemError::Credential { .. } => "credential",
         AtemError::Custody { .. } => "custody",
+        AtemError::Keys { .. } => "keys",
     };
     set("kind", kind.into());
     set("code", e.code().into());
@@ -91,6 +92,7 @@ fn js_error(e: AtemError) -> JsValue {
         | AtemError::Stored { detail, .. }
         | AtemError::Report { detail, .. }
         | AtemError::Credential { detail, .. }
+        | AtemError::Keys { detail, .. }
         | AtemError::State { detail } => set("detail", detail.as_str().into()),
     }
     error.into()
@@ -3558,6 +3560,27 @@ impl PushHintBook {
     pub fn offer_unlock(&self, hint: &UnlockHint) -> JsResult<JsValue> {
         ok(self.0.offer_unlock(hint.0.clone()))
     }
+    /// Offers a verified `key_needed` hint (`verifyKeyHint`).
+    #[wasm_bindgen(js_name = offerKey)]
+    pub fn offer_key(&self, hint: &KeyHint) -> JsResult<JsValue> {
+        ok(self.0.offer_key(hint.0.clone()))
+    }
+    /// Whether the book holds the resolved hint of `need` (`{accountId,
+    /// genesisHash, hostId, hostTrustGen, needId}`).
+    #[wasm_bindgen(js_name = isKeyResolved)]
+    pub fn is_key_resolved(&self, need: JsValue) -> JsResult<bool> {
+        err(self.0.is_key_resolved(io_js(
+            need,
+            &[
+                "accountId",
+                "genesisHash",
+                "hostId",
+                "hostTrustGen",
+                "needId",
+            ],
+            "need",
+        )?))
+    }
     /// Whether the book holds the resolved hint of `unlock` (`{accountId,
     /// genesisHash, hostId, hostTrustGen, unlockId}`).
     #[wasm_bindgen(js_name = isUnlockResolved)]
@@ -3968,6 +3991,21 @@ impl ClientConnection {
         ok(self
             .0
             .send_unlock_answer(unlock_id, answer_body(body)?, ms(now_ms)?))
+    }
+    /// `key_get` (K rotation v2): `{id, frame}`; only to a host listing
+    /// `host.keys`.
+    #[wasm_bindgen(js_name = sendKeyGet)]
+    pub fn send_key_get(&self, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_key_get(ms(now_ms)?))
+    }
+    /// `key_put` with `state` (`{statement, signature}` or `undefined`) and
+    /// `grants` (`[{statement, signature, encappedKey, ciphertext}]`): `{id,
+    /// frame}`; only to a host listing `host.keys`.
+    #[wasm_bindgen(js_name = sendKeyPut)]
+    pub fn send_key_put(&self, state: JsValue, grants: JsValue, now_ms: f64) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_key_put(key_state_opt(state)?, key_grants(grants)?, ms(now_ms)?))
     }
 }
 
@@ -5433,4 +5471,331 @@ pub fn relay_custody_put_result_answers(put: String, result: String) -> JsResult
     err(crate::station::relay_custody_put_result_answers(
         put, result,
     ))
+}
+
+// ------------------------------------------------------ K rotation v2
+
+fn key_mode(name: &str) -> JsResult<crate::account_key::KeyModeKind> {
+    use crate::account_key::KeyModeKind;
+    match name {
+        "enabling" => Ok(KeyModeKind::Enabling),
+        "on" => Ok(KeyModeKind::On),
+        _ => Err(bad("mode is enabling or on")),
+    }
+}
+
+fn key_host(v: JsValue) -> JsResult<crate::account_key::KeyHost> {
+    io_js(v, &["deviceId", "devicePub"], "host")
+}
+
+fn key_state(v: JsValue) -> JsResult<crate::account_key::KeySignedState> {
+    io_js(v, &["statement", "signature"], "state")
+}
+
+fn key_state_opt(v: JsValue) -> JsResult<Option<crate::account_key::KeySignedState>> {
+    if v.is_undefined() || v.is_null() {
+        Ok(None)
+    } else {
+        key_state(v).map(Some)
+    }
+}
+
+fn key_grant(v: JsValue) -> JsResult<crate::account_key::KeyGrantWire> {
+    io_js(
+        v,
+        &["statement", "signature", "encappedKey", "ciphertext"],
+        "grant",
+    )
+}
+
+fn key_grants(v: JsValue) -> JsResult<Vec<crate::account_key::KeyGrantWire>> {
+    if !js_sys::Array::is_array(&v) {
+        return Err(bad("grants is an array"));
+    }
+    js_sys::Array::from(&v).iter().map(key_grant).collect()
+}
+
+/// The current kid at the log's head (`kids[0]` of the newest `k_backup`),
+/// or `undefined`: no key yet.
+#[wasm_bindgen(js_name = keyCurrentKid)]
+pub fn key_current_kid(log: &MembershipLog) -> Option<String> {
+    crate::account_key::key_current_kid(log.0.clone())
+}
+
+/// Every kid the newest `k_backup` lists, current first.
+#[wasm_bindgen(js_name = keyListedKids)]
+pub fn key_listed_kids(log: &MembershipLog) -> Vec<String> {
+    crate::account_key::key_listed_kids(log.0.clone())
+}
+
+/// A state or grant waiting for its signature
+/// (`account_key::KeyStatementRequest`).
+#[wasm_bindgen]
+pub struct KeyStatementRequest(Arc<crate::account_key::KeyStatementRequest>);
+
+/// A state of `kid` (`mode` `enabling` or `on`) by `signer`.
+#[wasm_bindgen(js_name = keyStateRequest)]
+pub fn key_state_request(
+    log: &MembershipLog,
+    signer: String,
+    mode: &str,
+    kid: String,
+) -> JsResult<KeyStatementRequest> {
+    Ok(KeyStatementRequest(err(
+        crate::account_key::key_state_request(log.0.clone(), signer, key_mode(mode)?, kid),
+    )?))
+}
+
+/// A grant of `kid`'s `K` (`key`, 32 bytes) to `host` (`{deviceId,
+/// devicePub}`) by `signer`, sealed with a fresh ephemeral.
+#[wasm_bindgen(js_name = keyGrantRequest)]
+pub fn key_grant_request(
+    log: &MembershipLog,
+    signer: String,
+    host: JsValue,
+    kid: String,
+    key: Vec<u8>,
+) -> JsResult<KeyStatementRequest> {
+    Ok(KeyStatementRequest(err(
+        crate::account_key::key_grant_request(log.0.clone(), signer, key_host(host)?, kid, key),
+    )?))
+}
+
+/// `keyGrantRequest` with the HPKE ephemeral `DeriveKeyPair(ikmE)` (the
+/// vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = keyGrantRequestWithIkm)]
+pub fn key_grant_request_with_ikm(
+    log: &MembershipLog,
+    signer: String,
+    host: JsValue,
+    kid: String,
+    key: Vec<u8>,
+    ikm_e: Vec<u8>,
+) -> JsResult<KeyStatementRequest> {
+    Ok(KeyStatementRequest(err(
+        crate::account_key::key_grant_request_with_ikm(
+            log.0.clone(),
+            signer,
+            key_host(host)?,
+            kid,
+            key,
+            ikm_e,
+        ),
+    )?))
+}
+
+#[wasm_bindgen]
+impl KeyStatementRequest {
+    /// `{type: "state", fields}` or `{type: "grant", fields}`.
+    pub fn statement(&self) -> JsResult<JsValue> {
+        to_js(&self.0.statement())
+    }
+    #[wasm_bindgen(js_name = statementBytes)]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        self.0.statement_bytes()
+    }
+    pub fn signer(&self) -> String {
+        self.0.signer()
+    }
+    /// Purpose `key_state` (a fresh confirmation) or `key_grant` (routine).
+    #[wasm_bindgen(js_name = signingRequest)]
+    pub fn signing_request(&self, key_id: String) -> JsResult<JsValue> {
+        to_js(&self.0.signing_request(key_id))
+    }
+    /// `{type: "state", state}` or `{type: "grant", grant}`.
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<JsValue> {
+        ok(self.0.finish(signature))
+    }
+}
+
+/// A key statement signed at once with a key of a software store (tests and
+/// tools: a manager's key is never a software key).
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signKeyStatement)]
+pub fn sign_key_statement(
+    store: &SoftwareKeyStore,
+    key_id: String,
+    request: &KeyStatementRequest,
+) -> JsResult<JsValue> {
+    ok(crate::account_key::sign_key_statement_with(
+        &*store.0, &key_id, &request.0,
+    ))
+}
+
+#[wasm_bindgen(js_name = keyStateParse)]
+pub fn key_state_parse(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::account_key::key_state_parse(statement))
+}
+
+#[wasm_bindgen(js_name = keyGrantParse)]
+pub fn key_grant_parse(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::account_key::key_grant_parse(statement))
+}
+
+/// A state judged against the log (the host's steps 1 to 5).
+#[wasm_bindgen(js_name = keyCheckState)]
+pub fn key_check_state(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok(crate::account_key::key_check_state(
+        log.0.clone(),
+        statement,
+        signature,
+    ))
+}
+
+#[wasm_bindgen(js_name = keyGrantInfo)]
+pub fn key_grant_info(
+    account: String,
+    device_id: String,
+    device_pub: Vec<u8>,
+    kid: String,
+) -> JsResult<Vec<u8>> {
+    err(crate::account_key::key_grant_info(
+        account, device_id, device_pub, kid,
+    ))
+}
+
+#[wasm_bindgen(js_name = keyStateToJson)]
+pub fn key_state_to_json(state: JsValue) -> JsResult<String> {
+    err(crate::account_key::key_state_to_json(key_state(state)?))
+}
+
+#[wasm_bindgen(js_name = keyGrantToJson)]
+pub fn key_grant_to_json(grant: JsValue) -> JsResult<String> {
+    err(crate::account_key::key_grant_to_json(key_grant(grant)?))
+}
+
+#[wasm_bindgen(js_name = keyGrantFromJson)]
+pub fn key_grant_from_json(json: String) -> JsResult<JsValue> {
+    ok(crate::account_key::key_grant_from_json(json))
+}
+
+/// A custodian's check of a host's migration report (`{kid, stateHash,
+/// keyProof}`) with the kid's `K`.
+#[wasm_bindgen(js_name = keyVerifyMigrationReport)]
+pub fn key_verify_migration_report(
+    key: Vec<u8>,
+    account: String,
+    device_id: String,
+    report: JsValue,
+) -> JsResult<bool> {
+    err(crate::account_key::key_verify_migration_report(
+        key,
+        account,
+        device_id,
+        io_js(report, &["kid", "stateHash", "keyProof"], "report")?,
+    ))
+}
+
+#[wasm_bindgen(js_name = keyMigrationReport)]
+pub fn key_migration_report(
+    key: Vec<u8>,
+    account: String,
+    device_id: String,
+    kid: String,
+    state_hash: String,
+) -> JsResult<JsValue> {
+    ok(crate::account_key::key_migration_report(
+        key, account, device_id, kid, state_hash,
+    ))
+}
+
+#[wasm_bindgen(js_name = keysAllowed)]
+pub fn keys_allowed(features: Vec<String>) -> bool {
+    crate::account_key::keys_allowed(features)
+}
+
+#[wasm_bindgen(js_name = keyGetMessage)]
+pub fn key_get_message(id: String) -> JsResult<String> {
+    err(crate::account_key::key_get_message(id))
+}
+
+#[wasm_bindgen(js_name = keyPutMessage)]
+pub fn key_put_message(id: String, state: JsValue, grants: JsValue) -> JsResult<String> {
+    err(crate::account_key::key_put_message(
+        id,
+        key_state_opt(state)?,
+        key_grants(grants)?,
+    ))
+}
+
+#[wasm_bindgen(js_name = keyInfoRead)]
+pub fn key_info_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::account_key::key_info_read(message_json))
+}
+
+#[wasm_bindgen(js_name = keyPutResultRead)]
+pub fn key_put_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::account_key::key_put_result_read(message_json))
+}
+
+/// A verified `key_needed` hint.
+#[wasm_bindgen]
+pub struct KeyHint(Arc<crate::push::KeyHint>);
+
+/// A `key_needed` hint's verification (`verify_key_hint`).
+#[wasm_bindgen(js_name = verifyKeyHint)]
+pub fn verify_key_hint(
+    hint_json: String,
+    log: &MembershipLog,
+    now_ms: f64,
+    verifier: &str,
+) -> JsResult<KeyHint> {
+    let verifier = match verifier {
+        "client" => PushVerifier::Client,
+        "relay" => PushVerifier::Relay,
+        _ => return Err(bad("verifier is client or relay")),
+    };
+    Ok(KeyHint(err(crate::push::verify_key_hint(
+        hint_json,
+        log.0.clone(),
+        ms(now_ms)?,
+        verifier,
+    ))?))
+}
+
+#[wasm_bindgen]
+impl KeyHint {
+    pub fn need(&self) -> JsResult<JsValue> {
+        to_js(&self.0.need())
+    }
+    /// `{type: "open", deviceId, encKid, sealedHash}` or `{type:
+    /// "resolved", reason, resolvedAt}`.
+    pub fn state(&self) -> JsResult<JsValue> {
+        to_js(&self.0.state())
+    }
+    #[wasm_bindgen(js_name = createdAt)]
+    pub fn created_at(&self) -> f64 {
+        self.0.created_at() as f64
+    }
+    #[wasm_bindgen(js_name = expiresAt)]
+    pub fn expires_at(&self) -> f64 {
+        self.0.expires_at() as f64
+    }
+    #[wasm_bindgen(js_name = ackJson)]
+    pub fn ack_json(&self) -> String {
+        self.0.ack_json()
+    }
+    pub fn json(&self) -> String {
+        self.0.json()
+    }
+    #[wasm_bindgen(js_name = checkSealed)]
+    pub fn check_sealed(&self) -> JsResult<()> {
+        err(self.0.check_sealed())
+    }
+    /// `{kid, need}`, opened with an X25519 key of a software store (tests
+    /// and tools).
+    #[cfg(feature = "software-keys")]
+    pub fn open(
+        &self,
+        store: &SoftwareKeyStore,
+        enc_key_id: String,
+        device_id: String,
+    ) -> JsResult<JsValue> {
+        ok(self.0.open_with(&*store.0, &enc_key_id, &device_id))
+    }
 }

@@ -5,8 +5,9 @@
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json) and the unlock custody vectors
-// (fixtures/custody/custody-v1.json) run through the Kotlin binding
+// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/custody/custody-v1.json) and the K rotation v2 vectors
+// (fixtures/keys/keys-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
@@ -47,6 +48,7 @@ fun AtemException.codeOf(): String = when (this) {
     is AtemException.Report -> code
     is AtemException.Credential -> code
     is AtemException.Custody -> code
+    is AtemException.Keys -> code
     is AtemException.BadWelcome -> "bad_welcome"
     is AtemException.Request -> "request"
     is AtemException.State -> "state"
@@ -64,6 +66,7 @@ fun AtemException.detailOf(): String? = when (this) {
     is AtemException.Report -> detail
     is AtemException.Credential -> detail
     is AtemException.Custody -> detail
+    is AtemException.Keys -> detail
     is AtemException.BadWelcome -> check
     is AtemException.Request -> detail
     is AtemException.State -> detail
@@ -4030,6 +4033,193 @@ fun main(args: Array<String>) {
         }
         eq(unlockAllowed(listOf("host.unlock")), true)
         eq(unlockAllowed(listOf()), false)
+    }
+
+
+    // K rotation v2 (#234) over designs/protocol/fixtures/keys/keys-v1.json
+    // and r9-vectors-push-hint's key part: the order at each head, a
+    // manager's states and grants (purposes KeyState, a fresh confirmation,
+    // and KeyGrant, routine) byte for byte, the builders' refusals, every
+    // state judged at every head, the host.keys messages, the migration
+    // reports and the key_needed hints.
+    val kv = Json.parse(File(File(dir, "keys"), "keys-v1.json").readText())
+    val kvChain = kv["chain"].arr().map { Json.write(it["entry"]) }
+    val kvLogs = (6..kvChain.size).associateWith {
+        MembershipLog.verify(kv["inputs"]["account_id"].s(), kv["inputs"]["genesis_hash"].s(),
+            kvChain.subList(0, it), HostClock(kv["inputs"]["judge_now"].l().toULong(), 1000uL, "boot-1"))
+    }
+    val kvJdk = JdkKeys()
+    for ((name, k) in kv["inputs"]["keys"].obj()) {
+        if (k["auth_alg"] == "p256") kvJdk.addP256(name, unhex(k["auth_secret"].s()), unhex(k["auth_pub"].s()))
+    }
+    fun kvRecord(name: String) = (kv["statements"].arr() + kv["grants"].arr()).first { it["name"] == name }
+    val kvHost = KeyHost(kv["inputs"]["host"]["device_id"].s(), unhex(kv["inputs"]["host"]["device_pub"].s()))
+    fun kvK(kid: String) = unhex(kv["inputs"]["k"][kid]["secret"].s())
+    val kid1 = "b982533d"
+    val kid2 = "7a3c9e10"
+    check("keys: the order at each head") {
+        for (h in kv["heads"].arr()) {
+            val seq = h["seq"].l().toInt()
+            eq(keyCurrentKid(kvLogs.getValue(seq)), h["current_kid"], "head $seq")
+            eq(keyListedKids(kvLogs.getValue(seq)), h["listed"], "head $seq")
+        }
+    }
+    check("keys: a manager's states are the vectors (purpose KeyState, a fresh confirmation)") {
+        for (c in listOf(
+            listOf("S1", 8, "dev-mac", KeyModeKind.ENABLING, kid1),
+            listOf("S2", 8, "dev-mac", KeyModeKind.ON, kid1),
+            listOf("S4", 11, "dev-mac", KeyModeKind.ENABLING, kid2),
+            listOf("S5", 11, "dev-mac", KeyModeKind.ON, kid2),
+            listOf("S6", 11, "dev-laptop", KeyModeKind.ENABLING, kid2),
+        )) {
+            val (name, head, signer) = Triple(c[0] as String, c[1] as Int, c[2] as String)
+            val request = keyStateRequest(kvLogs.getValue(head), signer, c[3] as KeyModeKind, c[4] as String)
+            val sr = request.signingRequest(signer)
+            eq(sr.purpose, SigningPurpose.KEY_STATE, name)
+            eq(sr.freshConfirmation, true, name)
+            eq(sr.label, "atem-account-state-v2")
+            eq(hex(sr.input), hex(request.statementBytes()))
+            eq(sr.bodyJson, null)
+            // The JDK's signature (a random nonce) is one a host takes.
+            val signed = request.finish(kvJdk.sign(sr)) as KeySigned.State
+            eq(keyCheckState(kvLogs.getValue(head), signed.state.statement, signed.state.signature).signer, signer)
+            // The vector's own signature (RFC 6979) finishes to the vector.
+            val r = kvRecord(name)
+            val vector = request.finish(unhex(r["signature_hex"].s())) as KeySigned.State
+            eq(hex(vector.state.statement), r["statement_hex"], name)
+            eq(hex(vector.state.signature), r["signature_hex"], name)
+            eq(Json.parse(keyStateToJson(vector.state)), r["wire"], name)
+            eq(keyStateParse(vector.state.statement).signer, signer)
+        }
+    }
+    check("keys: a manager's grants (purpose KeyGrant, routine) open to K; with the vectors' ephemeral, the vectors' bytes") {
+        val at11 = kvLogs.getValue(11)
+        val request = keyGrantRequest(at11, "dev-mac", kvHost, kid2, kvK(kid2))
+        val sr = request.signingRequest("dev-mac")
+        eq(sr.purpose, SigningPurpose.KEY_GRANT)
+        eq(sr.freshConfirmation, false)
+        val grant = (request.finish(kvJdk.sign(sr)) as KeySigned.Grant).grant
+        val fields = keyGrantParse(grant.statement)
+        eq(fields.deviceId, "host-a")
+        eq(fields.kid, kid2)
+        eq(keyGrantFromJson(keyGrantToJson(grant)).statement.toList(), grant.statement.toList())
+        for (c in listOf(listOf("G1", 8, "dev-mac", kid1), listOf("G2", 11, "dev-mac", kid2), listOf("G3", 11, "dev-laptop", kid2))) {
+            val r = kvRecord(c[0] as String)
+            val again = keyGrantRequestWithIkm(kvLogs.getValue(c[1] as Int), c[2] as String, kvHost, c[3] as String,
+                kvK(c[3] as String), unhex(r["ikmE_hex"].s()))
+            val g = (again.finish(unhex(r["signature_hex"].s())) as KeySigned.Grant).grant
+            eq(Json.parse(keyGrantToJson(g)), r["wire"], c[0] as String)
+            eq(hex(keyGrantInfo("acct-test-1", "host-a", kvHost.devicePub, c[3] as String)), r["info_hex"], c[0] as String)
+        }
+    }
+    check("keys: the builders refuse before signing as a host would") {
+        val at11 = kvLogs.getValue(11)
+        throwsCode("not_current_kid") { keyStateRequest(at11, "dev-mac", KeyModeKind.ON, kid1) }
+        throwsCode("kid_not_listed") { keyStateRequest(at11, "dev-mac", KeyModeKind.ON, "00000000") }
+        throwsCode("signer_not_manager") { keyStateRequest(at11, "dev-phone", KeyModeKind.ON, kid2) }
+        throwsCode("signer_not_p256") { keyStateRequest(at11, "dev-desk", KeyModeKind.ON, kid2) }
+        throwsCode("signer_unknown") { keyStateRequest(at11, "dev-nobody", KeyModeKind.ON, kid2) }
+        throwsCode("mismatch") { keyGrantRequest(at11, "dev-mac", KeyHost("host-b", kvHost.devicePub), kid2, kvK(kid2)) }
+    }
+    check("keys: every state judged at every head") {
+        var judged = 0
+        for (j in kv["judgements"].arr()) {
+            if (j["kind"] != "state" || j["head"] !is Long) continue
+            val r = kvRecord(j["item"].s())
+            val log = kvLogs.getValue(j["head"].l().toInt())
+            val got = try {
+                keyCheckState(log, unhex(r["statement_hex"].s()), unhex(r["signature_hex"].s()))
+                null
+            } catch (e: AtemException.Keys) {
+                e.code
+            }
+            eq(got, j["code"], "${j["item"]} at ${j["head"]}")
+            judged++
+        }
+        eq(judged > 100, true)
+    }
+    check("keys: the host.keys messages read or refused") {
+        for (c in kv["key_ops"]["key_info"].arr()) {
+            val ok = try { keyInfoRead(c["text"].s()); true } catch (e: AtemException.Keys) { false }
+            eq(ok, c["valid"], "key_info ${c["name"]}")
+        }
+        for (c in kv["key_ops"]["key_put_result"].arr()) {
+            val ok = try { keyPutResultRead(c["text"].s()); true } catch (e: AtemException.Keys) { false }
+            eq(ok, c["valid"], "key_put_result ${c["name"]}")
+        }
+        val id = "aaaaaaaa-0000-4000-8000-0000000000f1"
+        eq(Json.parse(keyGetMessage(id)), Json.parse(kv["key_ops"]["key_get"].arr()[0]["text"].s()))
+        val r4 = kvRecord("S4")
+        val state = KeySignedState(unhex(r4["statement_hex"].s()), unhex(r4["signature_hex"].s()))
+        val g2 = keyGrantFromJson(Json.write(kvRecord("G2")["wire"]))
+        val g1 = keyGrantFromJson(Json.write(kvRecord("G1")["wire"]))
+        eq(Json.parse(keyPutMessage(id, state, listOf(g2, g1))),
+            Json.parse(kv["key_ops"]["key_put"].arr().first { it["name"] == "state_and_grants" }["text"].s()))
+        throwsCode("malformed") { keyPutMessage(id, null, listOf()) }
+        eq(keysAllowed(listOf("host.keys")), true)
+        eq(keysAllowed(listOf("host.unlock")), false)
+        val on = keyInfoRead(kv["key_ops"]["key_info"].arr().first { it["name"] == "on_needed" }["text"].s())
+        eq(on.need, KeyNeedKind.ON)
+        eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", on.migration!!), true)
+        eq(keyVerifyMigrationReport(kvK(kid1), "acct-test-1", "host-a", on.migration!!), false)
+        eq(keyInfoHost(on).deviceId, "host-a")
+    }
+    check("keys: the migration reports") {
+        for (r in kv["migration_reports"]["reports"].arr()) {
+            val made = keyMigrationReport(kvK(r["kid"].s()), r["account"].s(), r["device_id"].s(), r["kid"].s(), r["state_hash"].s())
+            eq(made.keyProof, r["key_proof"], r["name"].s())
+        }
+        for (c in kv["migration_reports"]["checks"].arr()) {
+            val r = kv["migration_reports"]["reports"].arr().first { it["name"] == c["report"] }
+            eq(keyVerifyMigrationReport(kvK(c["k_kid"].s()), c["account"].s(), c["device_id"].s(),
+                KeyMigrationReport(r["kid"].s(), r["state_hash"].s(), r["key_proof"].s())), c["verified"])
+        }
+    }
+    check("key_needed hints: verify, open, acks, refusals and the other kinds") {
+        val hints = push["key_needed"].arr()
+        val details = push["key_needed_details"].arr()
+        val nowK = push["verifier_now"].l().toULong()
+        val keyKeys = JdkKeys()
+        for (device in listOf("dev-mac", "dev-phone")) {
+            keyKeys.addX25519("$device/enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+        }
+        for ((i, h) in hints.withIndex()) {
+            val hint = verifyKeyHint(Json.write(h), logL(), nowK, PushVerifier.CLIENT)
+            verifyKeyHint(Json.write(h), logL(), nowK, PushVerifier.RELAY)
+            hint.checkSealed()
+            eq(Json.parse(hint.ackJson()), push["key_needed_acks"][i])
+            val state = hint.state()
+            if (state is KeyHintStateInfo.Open) {
+                val plain = hint.open(keyKeys, "${state.deviceId}/enc", state.deviceId)
+                val need = when (plain.need) { KeyNeedKind.GRANT -> "grant"; KeyNeedKind.STATE -> "state"; KeyNeedKind.ON -> "on" }
+                eq("{\"kid\":\"${plain.kid}\",\"need\":\"$need\"}", details[i]["plain_jcs"])
+                val other = if (state.deviceId == "dev-mac") "dev-phone" else "dev-mac"
+                throwsCode("malformed") { hint.open(keyKeys, "$other/enc", other) }
+            }
+            throwsCode("malformed") { verifyPushHint(Json.write(h), logL(), nowK, PushVerifier.CLIENT) }
+            throwsCode("malformed") { verifyUnlockHint(Json.write(h), logL(), nowK, PushVerifier.CLIENT) }
+        }
+        for (c in push["key_needed_invalid"].arr()) {
+            for (field in listOf("client", "relay")) {
+                val v = if (field == "client") PushVerifier.CLIENT else PushVerifier.RELAY
+                val at = c["now"].l().toULong()
+                val book = PushHintBook()
+                for (i in c["book"].arr()) book.offerKey(verifyKeyHint(Json.write(hints[(i as Long).toInt()]), logL(), at, v))
+                val got = try {
+                    book.offerKey(verifyKeyHint(Json.write(c["hint"]), logL(), at, v))
+                    "accepted"
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
+                eq(got, c[field], "${c["name"]} ($field)")
+            }
+        }
+        val book = PushHintBook()
+        val open = verifyKeyHint(Json.write(hints[0]), logL(), nowK, PushVerifier.CLIENT)
+        eq(book.offerKey(open), HintOffer.ACCEPTED)
+        eq(book.offerKey(verifyKeyHint(Json.write(hints[3]), logL(), nowK, PushVerifier.CLIENT)), HintOffer.ACCEPTED)
+        eq(book.isKeyResolved(open.need()), true)
+        eq(book.offerKey(verifyKeyHint(Json.write(hints[1]), logL(), nowK, PushVerifier.CLIENT)), HintOffer.IGNORED_AFTER_RESOLVED)
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

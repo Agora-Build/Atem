@@ -24,6 +24,14 @@
 //! `ClientConnection::send_unlock_get`; `PushHintBook::offer_unlock` keeps
 //! it (a resolved hint dominates its unlock's opens); its `ack_json` goes
 //! through the same `push_ack_message` and `parse_push_ack`.
+//!
+//! The fifth kind, `key_needed` (K rotation v2, e2e-encryption.md "K
+//! rotation v2 (#234)": a host lacks its current key, a counting state, or
+//! `on` after its migration), has its own verifier and object too,
+//! `verify_key_hint` and `KeyHint`: an open's `open` gives the kid and the
+//! need (`KeyPlainInfo`); answer with `ClientConnection::send_key_get`, then
+//! `send_key_put`. `PushHintBook::offer_key` keeps it (a resolved hint
+//! dominates its need's opens).
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -31,9 +39,9 @@ use atem_client::principal::{BrowserGrant, Op};
 use atem_client::provider::{KeyId, KeyProvider};
 use atem_client::push::{
     self, Accepted, AlertHint, AlertKey, ApprovalKey, DeviceClass, Hint, HintBook, HintState,
-    Identity, RecipientInfo, Seen, Stage, TASK_KIND, TaskHint, TaskHintKey,
-    UnlockHint as CoreUnlockHint, UnlockHintState, UnlockKey, UnlockReason as CoreUnlockReason,
-    Verifier,
+    Identity, KeyHint as CoreKeyHint, KeyHintState, KeyNeedKey, KeyReason as CoreKeyReason,
+    RecipientInfo, Seen, Stage, TASK_KIND, TaskHint, TaskHintKey, UnlockHint as CoreUnlockHint,
+    UnlockHintState, UnlockKey, UnlockReason as CoreUnlockReason, Verifier,
 };
 
 use crate::custody::{UnlockPlain, plain_info};
@@ -405,6 +413,20 @@ impl PushHintBook {
         Ok(self.lock().is_unlock_resolved(&unlock.to_key()?))
     }
 
+    /// Offers a verified `key_needed` hint: a resolved hint dominates its
+    /// need's opens whatever order they arrive in (`IgnoredAfterResolved`);
+    /// the same identity with other bytes is refused `duplicate` (the first
+    /// stays); a new open must carry its sealed part and a resolved none
+    /// (`bad_sealed`).
+    pub fn offer_key(&self, hint: Arc<KeyHint>) -> Result<HintOffer> {
+        Ok(offer_of(self.lock().offer_key(hint.hint.clone())?))
+    }
+
+    /// Whether the book holds the resolved hint of `need`: close its prompt.
+    pub fn is_key_resolved(&self, need: KeyNeedRef) -> Result<bool> {
+        Ok(self.lock().is_key_resolved(&need.to_key()?))
+    }
+
     /// Forgets hints whose `expires_at + 300 s` passed.
     pub fn prune(&self, now_ms: u64) {
         self.lock().prune(now_ms)
@@ -761,6 +783,333 @@ pub fn sign_unlock_resolved_hint(
         reason,
         resolved_at,
     )
+}
+
+// ------------------------------------------------ the key_needed hint
+
+io_record! {
+    /// The need a `key_needed` hint is about: one episode of a host's need,
+    /// its `need_id` (a lowercase UUID v4 the host draws per 15-minute
+    /// episode) within its account, genesis and trust generation.
+    pub struct KeyNeedRef {
+        pub account_id: String,
+        pub genesis_hash: String,
+        pub host_id: String,
+        pub host_trust_gen: u64,
+        pub need_id: String,
+    }
+}
+
+io_unit_enum! {
+    /// Why a need ended: a resolved hint's `reason`.
+    pub enum KeyReason {
+        /// What it asked for arrived (the key, a state, `on`).
+        Applied,
+        /// The kid or the need changed, the host was removed, its list froze.
+        Ended,
+    }
+}
+
+data_enum! {
+    /// A `key_needed` hint's own part: an open's custodian and seal, or a
+    /// resolved hint's reason and time (it closes every custodian's prompt).
+    pub enum KeyHintStateInfo {
+        Open { device_id: String, enc_kid: String, sealed_hash: String },
+        Resolved { reason: KeyReason, resolved_at: u64 },
+    }
+}
+
+io_record! {
+    /// What an open `key_needed` hint seals: the current kid and what the
+    /// host needs for it. Then ask `key_get` over the host's channel.
+    pub struct KeyPlainInfo {
+        pub kid: String,
+        pub need: crate::account_key::KeyNeedKind,
+    }
+}
+
+impl From<&KeyNeedKey> for KeyNeedRef {
+    fn from(k: &KeyNeedKey) -> Self {
+        KeyNeedRef {
+            account_id: k.account_id.clone(),
+            genesis_hash: k.genesis_hash.clone(),
+            host_id: k.host_id.clone(),
+            host_trust_gen: k.host_trust_gen,
+            need_id: k.need_id.clone(),
+        }
+    }
+}
+
+impl KeyNeedRef {
+    pub(crate) fn to_key(&self) -> Result<KeyNeedKey> {
+        Ok(KeyNeedKey {
+            account_id: self.account_id.clone(),
+            genesis_hash: hash_of(&self.genesis_hash)?.to_hex(),
+            host_id: self.host_id.clone(),
+            host_trust_gen: self.host_trust_gen,
+            need_id: self.need_id.clone(),
+        })
+    }
+}
+
+fn key_reason_info(r: CoreKeyReason) -> KeyReason {
+    match r {
+        CoreKeyReason::Applied => KeyReason::Applied,
+        CoreKeyReason::Ended => KeyReason::Ended,
+    }
+}
+
+#[cfg(all(feature = "host", feature = "uniffi"))]
+fn key_reason_of(r: KeyReason) -> CoreKeyReason {
+    match r {
+        KeyReason::Applied => CoreKeyReason::Applied,
+        KeyReason::Ended => CoreKeyReason::Ended,
+    }
+}
+
+/// A verified `key_needed` hint (only `verify_key_hint` makes one).
+#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
+pub struct KeyHint {
+    hint: CoreKeyHint,
+}
+
+impl KeyHint {
+    pub(crate) fn open_with(
+        &self,
+        provider: &dyn KeyProvider,
+        enc_key_id: &str,
+        device_id: &str,
+    ) -> Result<KeyPlainInfo> {
+        let plain = self
+            .hint
+            .open(provider, &KeyId::new(enc_key_id), device_id)?;
+        Ok(KeyPlainInfo {
+            kid: plain.kid,
+            need: crate::account_key::need_info(plain.need),
+        })
+    }
+}
+
+/// §R9.9's verification of a `key_needed` hint with the verifier's log and
+/// wall clock, in an open approval hint's order: exact fields (an unknown
+/// field, another `kind` or `state`, another kind's ids, a `reason` no need
+/// ends with, a `need_id` that isn't a lowercase UUID v4: `malformed`), the
+/// host's newest key, binding, the window (`expires_at` after `created_at`
+/// by at most 15 minutes: `invalid_times`), skew (the verifier's rule; the
+/// relay's only for an open), staleness (`expires_at + 300 s`).
+/// `Push{code}` otherwise. Every other kind is `malformed` here, and this
+/// kind for theirs.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn verify_key_hint(
+    hint_json: String,
+    log: Arc<MembershipLog>,
+    now_ms: u64,
+    verifier: PushVerifier,
+) -> Result<Arc<KeyHint>> {
+    let object = signed(&hint_json)?;
+    let verifier = match verifier {
+        PushVerifier::Client => Verifier::Client,
+        PushVerifier::Relay => Verifier::Relay,
+    };
+    let hint = CoreKeyHint::verify(&object, &log.lock(), now_ms, verifier)?;
+    Ok(Arc::new(KeyHint { hint }))
+}
+
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+impl KeyHint {
+    /// The need's episode it is about.
+    pub fn need(&self) -> KeyNeedRef {
+        self.hint.key().into()
+    }
+
+    pub fn state(&self) -> KeyHintStateInfo {
+        match self.hint.state() {
+            KeyHintState::Open {
+                device_id,
+                enc_kid,
+                sealed_hash,
+            } => KeyHintStateInfo::Open {
+                device_id: device_id.clone(),
+                enc_kid: enc_kid.clone(),
+                sealed_hash: sealed_hash.to_hex(),
+            },
+            KeyHintState::Resolved {
+                reason,
+                resolved_at,
+            } => KeyHintStateInfo::Resolved {
+                reason: key_reason_info(*reason),
+                resolved_at: *resolved_at,
+            },
+        }
+    }
+
+    pub fn created_at(&self) -> u64 {
+        self.hint.created_at()
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        self.hint.expires_at()
+    }
+
+    /// The hint's `push_ack` entry (canonical JSON; `device_id` on an open
+    /// only).
+    pub fn ack_json(&self) -> String {
+        ack_json(&self.hint.identity())
+    }
+
+    /// The hint in canonical JSON.
+    pub fn json(&self) -> String {
+        object_json(self.hint.object())
+    }
+
+    /// The sealed part is the one `sealed_hash` names (none on a resolved).
+    pub fn check_sealed(&self) -> Result<()> {
+        Ok(self.hint.check_sealed()?)
+    }
+}
+
+#[cfg(feature = "uniffi")]
+#[uniffi::export]
+impl KeyHint {
+    /// The custodian opens an open hint with this device's `enc_key`
+    /// (`enc_key_id` in the provider) as `device_id`: the kid and what the
+    /// host needs. Refused before anything is opened for another device or
+    /// key, or a resolved hint (`Invalid{malformed}`).
+    pub fn open(
+        &self,
+        provider: Arc<dyn crate::provider::AppKeyProvider>,
+        enc_key_id: String,
+        device_id: String,
+    ) -> Result<KeyPlainInfo> {
+        self.open_with(
+            &crate::provider::Platform(provider),
+            &enc_key_id,
+            &device_id,
+        )
+    }
+}
+
+#[cfg(all(feature = "host", feature = "uniffi"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_key_hint_with(
+    provider: &dyn KeyProvider,
+    host_key_id: &str,
+    need: &KeyNeedRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKeyData,
+    plain: &KeyPlainInfo,
+    ikm_e: Option<Vec<u8>>,
+) -> Result<String> {
+    let key = need.to_key()?;
+    let host = KeyId::new(host_key_id);
+    let enc_key = enc_key.to_key()?;
+    let plain = push::KeyPlain {
+        kid: plain.kid.clone(),
+        need: crate::account_key::need_of(plain.need),
+    };
+    let object = match ikm_e {
+        None => push::key_hint(
+            provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain,
+        )?,
+        #[cfg(feature = "test-vectors")]
+        Some(ikm) => {
+            let ikm: [u8; 32] = ikm
+                .as_slice()
+                .try_into()
+                .map_err(|_| AtemError::malformed("ikm_e is 32 bytes"))?;
+            push::key_hint_with_ikm(
+                provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain, &ikm,
+            )?
+        }
+        #[cfg(not(feature = "test-vectors"))]
+        Some(_) => return Err(AtemError::malformed("ikm_e is for the vectors only")),
+    };
+    Ok(object_json(&object))
+}
+
+/// Host role (feature `host`, never in an app build): one open
+/// `key_needed` hint for the custodian `device_id`, the kid and the need
+/// sealed to its `enc_key`, signed with `host_channel_key`.
+#[cfg(all(feature = "uniffi", feature = "host"))]
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_key_hint(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    need: KeyNeedRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_key: PublicKeyData,
+    plain: KeyPlainInfo,
+) -> Result<String> {
+    sign_key_hint_with(
+        &crate::provider::Platform(provider),
+        &host_key_id,
+        &need,
+        created_at,
+        expires_at,
+        &device_id,
+        &enc_key,
+        &plain,
+        None,
+    )
+}
+
+/// `sign_key_hint` with the HPKE ephemeral `DeriveKeyPair(ikm_e)`: the
+/// known-answer vectors only (features `host` and `test-vectors`).
+#[cfg(all(feature = "uniffi", feature = "host", feature = "test-vectors"))]
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_key_hint_with_ikm(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    need: KeyNeedRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_key: PublicKeyData,
+    plain: KeyPlainInfo,
+    ikm_e: Vec<u8>,
+) -> Result<String> {
+    sign_key_hint_with(
+        &crate::provider::Platform(provider),
+        &host_key_id,
+        &need,
+        created_at,
+        expires_at,
+        &device_id,
+        &enc_key,
+        &plain,
+        Some(ikm_e),
+    )
+}
+
+/// Host role (feature `host`, never in an app build): a need's resolved
+/// hint (its episode's window, why it ended and when).
+#[cfg(all(feature = "uniffi", feature = "host"))]
+#[uniffi::export]
+pub fn sign_key_resolved_hint(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    need: KeyNeedRef,
+    created_at: u64,
+    expires_at: u64,
+    reason: KeyReason,
+    resolved_at: u64,
+) -> Result<String> {
+    let object = push::key_resolved_hint(
+        &crate::provider::Platform(provider),
+        &KeyId::new(&host_key_id),
+        &need.to_key()?,
+        created_at,
+        expires_at,
+        key_reason_of(reason),
+        resolved_at,
+    )?;
+    Ok(object_json(&object))
 }
 
 /// The stages for one recipient and when each is due (signed `created_at`

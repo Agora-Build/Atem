@@ -860,7 +860,7 @@ fn the_sealed_plaintext_is_exactly_kid_and_need() {
         ("key order", format!(r#"{{"need":"state","kid":"{KID2}"}}"#)),
         (
             "an upper-case kid",
-            format!(r#"{{"kid":"7A3C9E10","need":"state"}}"#),
+            r#"{"kid":"7A3C9E10","need":"state"}"#.to_owned(),
         ),
         (
             "an unknown need",
