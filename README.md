@@ -159,7 +159,7 @@ your custodians. This needs Astation builds with unlock custody on your Mac
 and phones.
 
 `atem cred projects` sends this repo's Git remote, and the project names atem
-remembers, to Astation's credential picker, encrypted to your Mac. An
+remembers, to Astation's credential picker, encrypted to the paired Astation. An
 unlocked atem also sends it on its own whenever it connects to Astation (the
 TUI, `atem pair`, and right after `atem cred unlock`), so you need
 `atem cred projects` only to send it right away from another repo.

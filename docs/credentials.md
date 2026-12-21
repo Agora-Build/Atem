@@ -30,14 +30,15 @@ running after the CLI has been updated; see the upgrade steps below.
 
 ## Pair from another machine
 
-1. Run a current, provisioned Astation build on your Mac. Sign in and check
-   that its account/relay connection is available. For a remote machine use
-   the identity relay; a configured direct LAN endpoint is also supported.
+1. Run a current, provisioned Astation build on your Mac, iPhone or Android
+   phone. Sign in and check that its account/relay connection is available.
+   For a remote machine use the identity relay; a configured direct LAN
+   endpoint is also supported.
 2. On the Atem machine, run `atem pair`.
 3. Approve pairing in Astation. Compare the complete safety code on both
-   machines. Type `y` in Atem if it matches; on the Mac click **Codes Match**,
-   then use Touch ID in the same window. Either side can finish first. Keep
-   the pairing command open until it reports device verification.
+   devices. Type `y` in Atem if it matches, and approve on your Astation
+   device (the manager approving the pairing). Either side can finish first.
+   Keep the pairing command open until it reports device verification.
 4. If Astation asks you to save a recovery kit, save the complete kit and
    confirm. The pairing draws fresh device keys, then waits up to a minute
    for the runtime's first custody rotation, which seals this device's
@@ -194,8 +195,8 @@ refuses is exit 1 with its words: `403 forbidden (this session names no host
 yet)` until Astation binds the pairing's session to this host (when a
 manager's app next connects), a rate limit (`429`), or `503` (a read again
 clears it). **Not implemented:**
-`atem cred add` and the `credentials` launch mode. Use Astation's editor on the
-Mac to add, update, copy or delete values with Touch ID. Memory and skills must
+`atem cred add` and the `credentials` launch mode. Use Astation's editor to
+add, update, copy or delete values, approving on your Astation device. Memory and skills must
 contain credential names only; the shared-notes vault is separate from this
 credential store.
 

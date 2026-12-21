@@ -208,6 +208,19 @@ mod tests {
         assert!(near(poll(&mut app, refused("unknown_host")), 30));
     }
 
+    /// A link an operation installs (a first pairing's) resets the pace,
+    /// as the connect loop's own links do.
+    #[test]
+    fn an_installed_link_resets_the_pace() {
+        let _profile = crate::test_profile::temp();
+        let mut app = App::new();
+        poll(&mut app, refused("unknown_host"));
+        poll(&mut app, refused("unknown_host"));
+        app.install_astation_link(crate::websocket_client::AstationClient::new());
+        assert!(!app.connect_retry.unknown_host());
+        assert_eq!(app.connect_retry.failed(Failure::UnknownHost), RETRY);
+    }
+
     /// The connect loop after an HTTP 503 at the upgrade: 1–2 s once, then
     /// 30 s.
     #[test]

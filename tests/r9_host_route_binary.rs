@@ -64,6 +64,9 @@ const HOST: &str = "host-route";
 const AUTH_DEADLINE: Duration = Duration::from_secs(10);
 /// The runtime's retry after a failed connect.
 const RETRY: Duration = Duration::from_secs(30);
+/// What `atem status`'s Relay line adds while the relay refuses this host's
+/// route `unknown_host`.
+const SAYS: &str = "the Station says this host isn't on the device list, perhaps removed; re-pair: atem unpair, then atem pair";
 
 struct Rig {
     sandbox: Sandbox,
@@ -834,7 +837,6 @@ fn a_refused_route_is_closed_and_retried() {
 /// the retries slow, 30 s, then 60 s.
 #[test]
 fn a_relay_that_doesnt_know_the_host_is_shown_and_retried_slower() {
-    const SAYS: &str = "the Station says this host isn't on the device list (removed?); re-pair: atem unpair, then atem pair";
     let rig = Rig::start(false, |_, _| Reply::Refused("unknown_host"));
     rig.proof(1, Duration::from_secs(20));
     rig.closed(1, Duration::from_secs(5));
@@ -855,6 +857,36 @@ fn a_relay_that_doesnt_know_the_host_is_shown_and_retried_slower() {
         "{log}"
     );
     assert!(rig.status().contains(SAYS));
+}
+
+/// A refusal read while Astation authenticates the link (its
+/// `auth_required` first, Atem waiting for its reply, the relay closing
+/// after the refusal): the connect fails with the relay's refusal, not as
+/// a session problem, so `unknown_host` is shown and paces the retry;
+/// another code is the usual 30 s and says nothing.
+#[test]
+fn a_refusal_while_astation_authenticates_is_the_relays() {
+    let rig = Rig::start(false, |_, _| Reply::AstationFirstRefused("unknown_host"));
+    rig.proof(1, Duration::from_secs(20));
+    rig.closed(1, Duration::from_secs(5));
+    within("the status to say so", || rig.status().contains(SAYS));
+    let log = rig.runtime_log();
+    assert!(
+        log.contains(&format!("relay: {SAYS}; next try in 30 s")),
+        "{log}"
+    );
+    let other = Rig::start(false, |_, _| Reply::AstationFirstRefused("bad_signature"));
+    other.proof(1, Duration::from_secs(20));
+    other.closed(1, Duration::from_secs(5));
+    within("the connect to fail", || {
+        other.status().contains("not connected (retrying)")
+    });
+    assert!(!other.status().contains(SAYS));
+    assert!(
+        !other.runtime_log().contains("next try in"),
+        "{}",
+        other.runtime_log()
+    );
 }
 
 /// Astation's note (#120 7908054663 item 3): a connect the relay answers

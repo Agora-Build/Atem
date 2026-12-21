@@ -1019,9 +1019,10 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         );
     // The relay keeps refusing this host's route `unknown_host`: the
     // Station's list doesn't hold it, though this host's own list hasn't
-    // caught up (Astation's note, #120 7908054663 item 2).
-    let unknown = status
-        .unknown_host
+    // caught up (Astation's note, #120 7908054663 item 2). Said only while
+    // the host's own list says nothing of it: a removal it knows is shown
+    // alone.
+    let unknown = (status.unknown_host && removed.is_none())
         .then_some(crate::session_protocol::membership::HOST_UNKNOWN_TO_STATION);
     let note = |parts: &[Option<&str>]| {
         let parts: Vec<&str> = parts.iter().flatten().copied().collect();
@@ -2880,8 +2881,20 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert_eq!(
-            lines(&running(refused))[1],
-            "not connected (the Station says this host isn't on the device list (removed?); re-pair: atem unpair, then atem pair; retrying)"
+            lines(&running(refused.clone()))[1],
+            "not connected (the Station says this host isn't on the device list, perhaps removed; re-pair: atem unpair, then atem pair; retrying)"
+        );
+        // The host's own list knows it was removed: that alone.
+        let removed = RuntimeStatus {
+            device_list: Some(crate::runtime::protocol::DeviceListStatus {
+                state: "removed".into(),
+                ..Default::default()
+            }),
+            ..refused
+        };
+        assert_eq!(
+            lines(&running(removed))[1],
+            "not connected (Astation only; no r9 route: removed from the device list; retrying)"
         );
     }
 

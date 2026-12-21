@@ -2790,17 +2790,17 @@ impl AstationClient {
         // its text (even if Astation accepted the link meanwhile: the
         // Station closes it).
         // Else the relay refused the route while Astation authenticated the
-        // link, and the connect failed: with the refusal, unless the saved
-        // session was the problem (its advice is the user's next step).
+        // link, and the connect failed: with the refusal. The relay closes
+        // the socket after it, so Astation's reply never came, and what the
+        // authentication then says (no session, falling through to pairing)
+        // isn't the cause.
         let refusal = self.connect_refusal.take();
         let result = match (self.connect_suspension.take(), refusal, result) {
             (Some(text), _, _) => Err(anyhow::Error::new(ServiceSuspendedError {
                 text,
                 origin: atem_client::station_route::normalize_relay(relay_url).ok(),
             })),
-            (None, Some(code), Err(error)) if error.downcast_ref::<SessionError>().is_none() => {
-                Err(anyhow::Error::new(RouteRefusedError { code }))
-            }
+            (None, Some(code), Err(_)) => Err(anyhow::Error::new(RouteRefusedError { code })),
             (None, _, result) => result,
         };
         if result.is_err() {

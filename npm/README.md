@@ -80,9 +80,11 @@ atem cred lock                          # Wipe unlocked keys and stop the cred a
 atem cred projects                      # Send known Git projects to Astation's credential picker (keys must be unlocked)
 ```
 
-This device's keys are sealed on disk under a storage key that only the paired
-Mac (the home Astation) holds. `atem cred unlock` asks the Mac for it (Touch
-ID) and starts a background `atem cred-agent` that holds the keys in memory;
+This device's keys are sealed on disk under a storage key held by its
+custodians: every current manager of the account's device list with a
+P-256 key (the Mac, iPhone and Android apps alike). `atem cred unlock` asks
+every custodian at once (approve on any one of them) and starts a
+background `atem cred-agent` that holds the keys in memory;
 on a device no Astation verified it stops with `This device isn't verified.
 Run atem pair verify first.` and never starts pairing or verification.
 `atem cred lock` wipes them and stops the agent. After upgrading atem, run
@@ -90,7 +92,7 @@ Run atem pair verify first.` and never starts pairing or verification.
 first updates Atem's runtime, which starts the agent, to the new build).
 
 `atem cred projects` sends this repo's Git remote, and the project names atem
-remembers, to Astation's credential picker, encrypted to your Mac. An
+remembers, to Astation's credential picker, encrypted to the paired Astation. An
 unlocked atem also sends it on its own whenever it connects to Astation (the
 TUI, `atem pair`, and right after `atem cred unlock`), so you need
 `atem cred projects` only to send it right away from another repo.
