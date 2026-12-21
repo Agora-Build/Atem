@@ -5,9 +5,13 @@
 //! `keys/keys-v1.json`.
 mod support;
 
+use std::collections::BTreeSet;
+
 use atem_client::account_key::{
-    AccountStateV2, HostKeyIdentity, KGrantV2, KGrantWire, KeyCode, KeyMode, SignedStatement,
-    check_k_grant, check_state, current_kid, k_grant_info, listed_kids, signer_key,
+    AccountStateV2, GrantStep, HostKeyIdentity, Installed, KGrantV2, KGrantWire, KeyBook, KeyCode,
+    KeyMode, KeyNeed, KeyRefusal, KeyStatus, MAX_PENDING, Outcome, PENDING_TTL_MS, Rejudged,
+    SignedStatement, check_k_grant, check_state, current_kid, k_grant_info, listed_kids,
+    signer_key,
 };
 use atem_client::encoding::Hash32;
 use atem_client::hpke;
@@ -517,4 +521,359 @@ fn the_device_key_opens_a_grant() {
     );
     // Its wire comes back exactly (the book keeps it while locked).
     assert_eq!(checked.wire(), wire);
+}
+
+// ------------------------------------------------------------ the book
+
+fn held(kids: &[&str]) -> BTreeSet<String> {
+    kids.iter().map(|k| (*k).to_owned()).collect()
+}
+
+const NOW: u64 = JUDGE_NOW;
+
+/// No `k_backup`: no key yet. Nothing counts, nothing is sealed, nothing is
+/// asked.
+#[test]
+fn no_k_backup_is_no_key_yet() {
+    let chain = KeysChain::build();
+    let book = KeyBook::new(ACCOUNT);
+    let status = book.status(chain.at(7), &held(&[KID1]), false);
+    assert_eq!(status.current_kid, None);
+    assert!(status.listed.is_empty());
+    assert_eq!(status.state, None);
+    assert_eq!(status.need, None);
+    assert_eq!(status.lacking, None);
+    assert!(status.held.is_empty(), "a key no k_backup lists isn't held");
+    assert!(!status.may_seal());
+    assert!(!status.may_open(KID1));
+    assert_eq!(status.head, chain.at(7).head());
+}
+
+/// `on` supersedes `enabling` for one kid; a state already applied (or a
+/// weaker one) is `duplicate`, whoever signed it.
+#[test]
+fn on_supersedes_enabling() {
+    let chain = KeysChain::build();
+    let list = chain.at(8);
+    let mut book = KeyBook::new(ACCOUNT);
+    let enabling = state(&chain, "dev-mac", KeyMode::Enabling, KID1);
+    let on = state(&chain, "dev-mac", KeyMode::On, KID1);
+    assert_eq!(book.offer_state(list, &enabling, NOW), Outcome::Applied);
+    assert_eq!(book.offer_state(list, &enabling, NOW), Outcome::Duplicate);
+    assert_eq!(
+        book.status(list, &held(&[KID1]), false).state,
+        Some(KeyMode::Enabling)
+    );
+    assert_eq!(book.offer_state(list, &on, NOW), Outcome::Applied);
+    assert_eq!(
+        book.status(list, &held(&[KID1]), false).state,
+        Some(KeyMode::On)
+    );
+    // Another custodian's enabling and on: duplicates.
+    let phone = state(&chain, "dev-phone", KeyMode::Enabling, KID1);
+    assert_eq!(book.offer_state(list, &phone, NOW), Outcome::Duplicate);
+    let phone_on = state(&chain, "dev-phone", KeyMode::On, KID1);
+    assert_eq!(book.offer_state(list, &phone_on, NOW), Outcome::Duplicate);
+    assert_eq!(book.applied().len(), 2);
+    // A refusal keeps nothing.
+    let desk = state(&chain, "dev-desk", KeyMode::On, KID1);
+    assert_eq!(
+        book.offer_state(list, &desk, NOW).code(),
+        Some(KeyCode::SignerNotP256)
+    );
+    assert_eq!(book.pending().count(), 0);
+}
+
+/// What was applied stays applied: a state keeps counting after its signer
+/// is removed; a new `k_backup` stops the old kid's state counting.
+#[test]
+fn an_applied_state_outlives_its_signer_not_its_kid() {
+    let chain = KeysChain::build();
+    let host = host();
+    let mut book = KeyBook::new(ACCOUNT);
+    let laptop = state(&chain, "dev-laptop", KeyMode::Enabling, KID2);
+    assert_eq!(
+        book.offer_state(chain.at(11), &laptop, NOW),
+        Outcome::Applied
+    );
+    let r = book.list_moved(chain.at(12), &host, false, NOW);
+    assert_eq!(r, Rejudged::default());
+    let status = book.status(chain.at(12), &held(&[KID2, KID1]), false);
+    assert_eq!(
+        status.state,
+        Some(KeyMode::Enabling),
+        "dev-laptop removed at 12"
+    );
+    // A new k_backup: KID1's `on` stops counting at 11.
+    let mut book = KeyBook::new(ACCOUNT);
+    let on1 = state(&chain, "dev-mac", KeyMode::On, KID1);
+    assert_eq!(book.offer_state(chain.at(8), &on1, NOW), Outcome::Applied);
+    assert_eq!(
+        book.status(chain.at(10), &held(&[KID1]), false).state,
+        Some(KeyMode::On)
+    );
+    book.list_moved(chain.at(11), &host, false, NOW);
+    let status = book.status(chain.at(11), &held(&[KID1]), false);
+    assert_eq!(status.current_kid.as_deref(), Some(KID2));
+    assert_eq!(status.state, None);
+    assert_eq!(status.lacking.as_deref(), Some(KID2));
+    assert_eq!(status.need, Some(KeyNeed::Grant));
+    assert_eq!(status.held, [KID1], "KID1 still listed, so still held");
+    assert_eq!(book.applied().len(), 1, "KID1 is still listed: kept");
+}
+
+/// Pending items are judged again when the list moves: an absent signer
+/// added, then a kid committed.
+#[test]
+fn pending_items_are_judged_again_at_a_later_head() {
+    let chain = KeysChain::build();
+    let host = host();
+    let mut book = KeyBook::new(ACCOUNT);
+    let laptop = state(&chain, "dev-laptop", KeyMode::Enabling, KID2);
+    let id = laptop.statement_hash();
+    assert_eq!(
+        book.offer_state(chain.at(9), &laptop, NOW),
+        Outcome::Pending(KeyCode::SignerUnknown)
+    );
+    // Offered again: still one copy.
+    assert_eq!(
+        book.offer_state(chain.at(9), &laptop, NOW + 1),
+        Outcome::Pending(KeyCode::SignerUnknown)
+    );
+    assert_eq!(book.pending().count(), 1);
+    let r = book.list_moved(chain.at(10), &host, false, NOW + 2);
+    assert!(r.states.is_empty(), "still pending");
+    let kept: Vec<_> = book.pending().collect();
+    assert_eq!(
+        kept[0].code,
+        KeyCode::KidNotListed,
+        "the signer is known now"
+    );
+    assert_eq!(kept[0].kept_at, NOW, "its first time kept");
+    assert_eq!(kept[0].id(), id);
+    let r = book.list_moved(chain.at(11), &host, false, NOW + 3);
+    assert_eq!(r.states, [(id, Outcome::Applied)]);
+    assert_eq!(book.pending().count(), 0);
+    assert_eq!(
+        book.status(chain.at(11), &held(&[KID2]), false).state,
+        Some(KeyMode::Enabling)
+    );
+    // Judged again and refused: a pending state whose kid is no longer
+    // current by then.
+    let mut book = KeyBook::new(ACCOUNT);
+    let late = state(&chain, "dev-laptop", KeyMode::On, KID1);
+    assert_eq!(
+        book.offer_state(chain.at(9), &late, NOW),
+        Outcome::Pending(KeyCode::SignerUnknown)
+    );
+    let r = book.list_moved(chain.at(11), &host, false, NOW);
+    assert_eq!(r.states.len(), 1);
+    assert_eq!(r.states[0].1.code(), Some(KeyCode::NotCurrentKid));
+    assert_eq!(book.pending().count(), 0);
+    // A grant for a kid not committed yet, opened once it is.
+    let mut book = KeyBook::new(ACCOUNT);
+    let g = grant(&chain, "dev-mac", KID2);
+    assert_eq!(
+        book.offer_grant(chain.at(10), &host, &g, false, NOW),
+        GrantStep::Done(Outcome::Pending(KeyCode::KidNotListed))
+    );
+    let r = book.list_moved(chain.at(11), &host, false, NOW);
+    assert_eq!(r.grants_to_open.len(), 1);
+    assert_eq!(r.grants_to_open[0].kid(), KID2);
+    assert_eq!(book.pending().count(), 0);
+}
+
+/// A grant offered while the cred agent is locked is kept pending
+/// (`locked`) and handed back to open at the unlock.
+#[test]
+fn locked_grants_are_opened_at_the_unlock() {
+    let chain = KeysChain::build();
+    let host = host();
+    let list = chain.at(11);
+    let mut book = KeyBook::new(ACCOUNT);
+    let g = grant(&chain, "dev-mac", KID2);
+    assert_eq!(
+        book.offer_grant(list, &host, &g, true, NOW),
+        GrantStep::Done(Outcome::Pending(KeyCode::Locked))
+    );
+    // Still locked when the list moves: still pending.
+    let r = book.list_moved(list, &host, true, NOW);
+    assert!(r.grants_to_open.is_empty());
+    assert_eq!(book.pending().count(), 1);
+    // The unlock.
+    let r = book.list_moved(list, &host, false, NOW);
+    assert_eq!(r.grants_to_open.len(), 1);
+    assert_eq!(r.grants_to_open[0].wire(), g);
+    assert_eq!(
+        *r.grants_to_open[0]
+            .open_with_secret(&host_device_secret())
+            .unwrap(),
+        k_of(KID2)
+    );
+    assert_eq!(book.pending().count(), 0);
+    // A grant that doesn't verify isn't kept, locked or not.
+    let mut bad = g.clone();
+    bad.signature = vec![1; 64];
+    assert_eq!(
+        book.offer_grant(list, &host, &bad, true, NOW),
+        GrantStep::Done(Outcome::Refused(KeyRefusal::new(
+            KeyCode::BadSignature,
+            "the signature doesn't verify with the signer's auth_key (64 bytes, low S)"
+        )))
+    );
+    assert_eq!(book.pending().count(), 0);
+    // Step 8: what the install did.
+    assert_eq!(Outcome::of_installed(Installed::New), Outcome::Applied);
+    assert_eq!(Outcome::of_installed(Installed::Same), Outcome::Duplicate);
+    assert_eq!(
+        Outcome::of_installed(Installed::Conflict).code(),
+        Some(KeyCode::KeyConflict)
+    );
+}
+
+/// At most 8 pending items: a ninth drops the oldest. Each is kept 24 h.
+#[test]
+fn pending_items_are_bounded_in_number_and_time() {
+    let chain = KeysChain::build();
+    let host = host();
+    let list = chain.at(11);
+    let mut book = KeyBook::new(ACCOUNT);
+    let items: Vec<SignedStatement> = (0..9)
+        .map(|i| state(&chain, "dev-mac", KeyMode::Enabling, &format!("0000000{i}")))
+        .collect();
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(
+            book.offer_state(list, item, NOW + i as u64),
+            Outcome::Pending(KeyCode::KidNotListed)
+        );
+    }
+    assert_eq!(book.pending().count(), MAX_PENDING);
+    assert_eq!(book.take_dropped(), [items[0].statement_hash()]);
+    assert_eq!(book.take_dropped(), Vec::<Hash32>::new());
+    assert_eq!(
+        book.pending().next().unwrap().id(),
+        items[1].statement_hash()
+    );
+    // items[1] was kept at NOW + 1: it goes 24 h later, the others after.
+    let r = book.list_moved(list, &host, false, NOW + 1 + PENDING_TTL_MS);
+    assert_eq!(r.dropped, [items[1].statement_hash()]);
+    assert_eq!(book.pending().count(), 7);
+    let r = book.list_moved(list, &host, false, NOW + 9 + PENDING_TTL_MS);
+    assert_eq!(r.dropped.len(), 7);
+    assert_eq!(book.pending().count(), 0);
+}
+
+/// What the host may seal and open (Atem's reading R-9), and what it needs
+/// (R-13).
+#[test]
+fn what_the_host_may_seal_and_open() {
+    let chain = KeysChain::build();
+    let list = chain.at(11);
+    let mut book = KeyBook::new(ACCOUNT);
+    let status = book.status(list, &held(&[]), false);
+    assert_eq!(status.need, Some(KeyNeed::Grant));
+    assert_eq!(status.lacking.as_deref(), Some(KID2));
+    assert!(!status.may_seal());
+    let status = book.status(list, &held(&[KID2, KID1]), false);
+    assert_eq!(status.need, Some(KeyNeed::State), "K held, no state counts");
+    assert_eq!(status.held, [KID2, KID1]);
+    assert!(!status.may_seal(), "no state counts");
+    assert!(status.may_open(KID2));
+    assert!(status.may_open(KID1));
+    assert!(!status.may_open("00000000"));
+    book.offer_state(
+        list,
+        &state(&chain, "dev-mac", KeyMode::Enabling, KID2),
+        NOW,
+    );
+    let status = book.status(list, &held(&[KID2, KID1]), false);
+    assert_eq!(status.need, None);
+    assert!(status.may_seal());
+    assert!(status.may_open(KID1), "an older kid opens until on");
+    book.offer_state(list, &state(&chain, "dev-mac", KeyMode::On, KID2), NOW);
+    let status = book.status(list, &held(&[KID2, KID1]), false);
+    assert!(status.may_seal());
+    assert!(status.may_open(KID2));
+    assert!(!status.may_open(KID1), "after on, an older kid is refused");
+    // Locked: nothing held, nothing lacking, nothing asked.
+    let status = book.status(list, &held(&[KID2, KID1]), true);
+    assert!(status.locked);
+    assert!(status.held.is_empty());
+    assert_eq!(status.lacking, None);
+    assert_eq!(status.need, None);
+    assert!(!status.may_seal());
+    assert!(!status.may_open(KID2));
+    // A frozen list: nothing asked.
+    let frozen = chain.frozen_at(11);
+    assert_eq!(book.status(&frozen, &held(&[]), false).need, None);
+    assert_eq!(
+        book.status(&frozen, &held(&[]), false).lacking.as_deref(),
+        Some(KID2)
+    );
+    // The status reads back.
+    let status = book.status(list, &held(&[KID1]), false);
+    assert_eq!(
+        KeyStatus::from_json(&status.to_json()),
+        Some(status.clone())
+    );
+    let mut v = status.to_json();
+    v["need"] = serde_json::json!("off");
+    assert_eq!(KeyStatus::from_json(&v), None);
+    // Another account's list: no state counts.
+    assert_eq!(KeyBook::new("acct-other").counting_state(list), None);
+}
+
+/// The book reads back exactly; a damaged one is refused whole.
+#[test]
+fn the_book_reads_back_and_refuses_damage() {
+    let chain = KeysChain::build();
+    let host = host();
+    let mut book = KeyBook::new(ACCOUNT);
+    book.offer_state(
+        chain.at(8),
+        &state(&chain, "dev-mac", KeyMode::Enabling, KID1),
+        NOW,
+    );
+    book.offer_state(
+        chain.at(8),
+        &state(&chain, "dev-mac", KeyMode::On, KID1),
+        NOW,
+    );
+    book.offer_state(
+        chain.at(9),
+        &state(&chain, "dev-laptop", KeyMode::Enabling, KID2),
+        NOW,
+    );
+    book.offer_grant(
+        chain.at(11),
+        &host,
+        &grant(&chain, "dev-mac", KID2),
+        true,
+        NOW + 5,
+    );
+    let v = book.to_json();
+    assert_eq!(v["v"], 1);
+    assert_eq!(v["pending"][0]["kind"], "state");
+    assert_eq!(v["pending"][1]["kind"], "grant");
+    assert_eq!(v["pending"][1]["code"], "locked");
+    assert_eq!(KeyBook::from_json(&v), Some(book.clone()));
+    let edits: Vec<Box<dyn Fn(&mut serde_json::Value)>> = vec![
+        Box::new(|v| v["v"] = serde_json::json!(2)),
+        Box::new(|v| v["account"] = serde_json::json!("")),
+        Box::new(|v| v["extra"] = serde_json::json!(1)),
+        Box::new(|v| v["pending"][0]["code"] = serde_json::json!("bad_signature")),
+        Box::new(|v| v["pending"][0]["kind"] = serde_json::json!("grant")),
+        Box::new(|v| v["pending"][0]["kept_at"] = serde_json::json!(-1)),
+        Box::new(|v| {
+            let first = v["applied"][0].clone();
+            v["applied"].as_array_mut().unwrap().push(first);
+        }),
+        Box::new(|v| v["applied"][0]["statement"] = serde_json::json!("AAAA")),
+        Box::new(|v| v["account"] = serde_json::json!("acct-other")),
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut damaged = v.clone();
+        edit(&mut damaged);
+        assert_eq!(KeyBook::from_json(&damaged), None, "edit {i}");
+    }
 }

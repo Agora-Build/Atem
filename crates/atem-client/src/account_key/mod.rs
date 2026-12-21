@@ -26,9 +26,14 @@
 //! Every refusal is a [`KeyRefusal`]: its [`KeyCode`] and the reason in
 //! words. A code is either kept **pending** (the host's list may be behind,
 //! or its cred agent is locked: [`KeyCode::is_pending`]) or **refused**.
+pub mod book;
 pub mod statements;
 pub mod verify;
 
+pub use book::{
+    AppliedState, GrantStep, Installed, KeyBook, KeyNeed, KeyStatus, MAX_PENDING, Outcome,
+    PENDING_TTL_MS, PendingItem, PendingKind, Rejudged,
+};
 pub use statements::{
     AccountStateV2, KGrantV2, KGrantWire, KeyMode, MAX_STATEMENT_BYTES, SignedStatement,
     k_grant_info, state_hash,
