@@ -271,7 +271,7 @@ impl Migration {
             if wait.moved || wait.inputs != PassInputs::of(report) {
                 return Some(Due::Pass(kid));
             }
-            return (!since(wait.checked_at)).then(|| Due::Check(kid, wait.head));
+            return (!since(wait.checked_at)).then_some(Due::Check(kid, wait.head));
         }
         if self
             .idle

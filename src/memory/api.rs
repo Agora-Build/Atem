@@ -856,7 +856,9 @@ impl KnowledgeClient {
     /// allocate fresh sequence values, so interleaving pull and rewrite could
     /// otherwise keep rediscovering our own migration writes. What it held
     /// (C1) and where it read the relay to (`vault_fields` and `vaults` are
-    /// the vault's to fill).
+    /// the vault's to fill). Tests' form; a pass judges on one reading
+    /// (`migrate_encryption_as`).
+    #[cfg(test)]
     pub async fn migrate_encryption(
         &self,
     ) -> Result<(crate::memory::crypto::HeldPlain, crate::memory::crypto::RelayHead), ApiError> {

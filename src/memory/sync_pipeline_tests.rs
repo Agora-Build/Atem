@@ -3630,9 +3630,11 @@ async fn a_push_after_a_delete_builds_on_the_tombstone() {
     assert_eq!(versions(&relay, "deploy"), vec![1, 2, 3, 4, 5]);
 }
 
-/// A migration (and its read-back) that meets a skill row which doesn't
-/// open names it and the way to remove it; once that version is purged, it
-/// finishes. Its completion rules are unchanged.
+/// A migration's read-back that meets a skill row which doesn't open names
+/// it and the way to remove it; once that version is purged, it finishes.
+/// Its completion rules are unchanged. Both rows are under the counting kid
+/// already, so the rewrite leaves them as they are (re-review 2 of PR B,
+/// I-1 (a)): the read-back is what opens them.
 #[tokio::test]
 async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -3656,8 +3658,10 @@ async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
     let (base, _log) = stub_relay(keeping_relay(relay.clone())).await;
     let client = client_with(&base, &device, device.agent.clone());
     let want = "skill bad v2 (global) can't be opened on this device (encrypted field authentication failed), so this can't finish. Remove that version with `atem skill purge bad --version 2`, then try again.";
-    let error = client.migrate_encryption().await.unwrap_err().to_string();
-    assert!(error.contains(want), "{error}");
+    client
+        .migrate_encryption()
+        .await
+        .expect("nothing to rewrite: both are under the kid");
     let error = client
         .verify_encryption_migration()
         .await

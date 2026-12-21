@@ -1259,10 +1259,11 @@ async fn a_store_that_reads_another_history_than_the_pass_fails_it() {
         error.contains(crate::memory::crypto::HISTORY_CHANGED),
         "{error}"
     );
-    let relay = state.lock().unwrap();
-    assert_eq!(relay.next_seq, before, "nothing rewritten");
-    assert_eq!(relay.vault_summary, "production access");
-    drop(relay);
+    {
+        let relay = state.lock().unwrap();
+        assert_eq!(relay.next_seq, before, "nothing rewritten");
+        assert_eq!(relay.vault_summary, "production access");
+    }
     // The same reading: the pass goes on (it holds the plain rows).
     let (held, _) = knowledge
         .migrate_encryption_as(Some(KeyHistory::Unknown))
