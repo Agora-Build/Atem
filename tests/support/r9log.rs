@@ -128,6 +128,46 @@ impl TestLog {
         }
     }
 
+    /// The committed list `list` again as a [`TestLog`] whose Mac (its
+    /// genesis manager) has the P-256 `mac_secret` (Astation's ceremony
+    /// identity): the account's managers write on from the head a host
+    /// pinned (a `k_backup`, K rotation v2). Only the Mac's keys and the
+    /// recovery key are in [`TestLog::keys`].
+    pub fn resume(list: &Membership, mac_secret: &[u8; 32]) -> TestLog {
+        let mut keys = SoftwareKeys::new();
+        keys.insert_p256(auth(MAC), mac_secret).unwrap();
+        enc_key(&mut keys, MAC);
+        let entries = (1..=list.head().seq)
+            .map(|seq| list.entry(seq).expect("a committed entry").clone())
+            .collect();
+        TestLog {
+            keys,
+            account: list.account_id().to_owned(),
+            entries,
+            log: list.clone(),
+            now: host_now(),
+        }
+    }
+
+    /// A `k_backup` by the Mac naming `kids` (the current kid first) under
+    /// the genesis recovery key, its `blob_version` one above the newest's
+    /// (K rotation v2: `kids[0]` of the newest `k_backup` is the account's
+    /// current key).
+    pub fn k_backup(&mut self, kids: &[&str]) -> Value {
+        use atem_client::membership::entry::KBackupRecord;
+        use sha2::Digest;
+        let blob_version = self.log.k_backup().map_or(1, |k| k.blob_version + 1);
+        let record = KBackupRecord {
+            blob_version,
+            kids: kids.iter().map(|k| k.to_string()).collect(),
+            recovery_key: PublicKey::new(Alg::Ed25519, &ed_pub(&secret("recovery"))).unwrap(),
+            backup_hash: Hash32(
+                sha2::Sha256::digest(format!("backup {blob_version} {kids:?}")).into(),
+            ),
+        };
+        self.append(MAC, Action::KBackup(record))
+    }
+
     pub fn genesis_hash(&self) -> Hash32 {
         self.log.genesis_hash()
     }
