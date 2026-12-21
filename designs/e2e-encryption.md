@@ -535,7 +535,10 @@ waits (at most 8, 24 h): the next unlock or committed head judges it again.
 account, only ever grown (under `state.lock`, written before the book, so
 a book restored from an older copy, lost or replaced never un-retires one;
 one whose content doesn't read is rebuilt failing closed: every listed kid
-but the current one retired, for good, so during a migration this host can
+but the current one retired, for good, and marked `rebuilt` (no `on`
+retired them, so they are no evidence the account was encrypted before,
+[R-18]; an applied `on` that retires one clears its mark), so during a
+migration this host can
 no longer read rows under the older kid (another host migrates them, or
 this one is paired again: `atem unpair` resets the floor with the book);
 one that can't be read, an I/O error, fails what would write it (a put,

@@ -1,7 +1,11 @@
 //! The account keys an applied `on` retired, kept outside the key book (K
 //! rotation v2, #234; PR A's re-review A-M1): `cred/retired_kids.json`,
-//! `{"version": 1, "accounts": {"<account>": ["<kid>", …]}}`, each account's
-//! kids sorted, each once, at most [`MAX_KEPT`].
+//! `{"version": 1, "accounts": {"<account>": ["<kid>", …]}, "rebuilt":
+//! {"<account>": ["<kid>", …]}}`, each account's kids sorted, each once, at
+//! most [`MAX_KEPT`]; `rebuilt` (absent when empty) the kids a rebuild after
+//! damage put there, a subset of the account's, which no `on` retired: they
+//! fail closed like the others but are no evidence the account was ever
+//! encrypted (re-review 2 of PR B, M-1), until an applied `on` retires them.
 //!
 //! The key book in `cred/state.json` records the kids an `on` retired, and
 //! the shared core never opens them again; but the book alone would be the
@@ -46,10 +50,38 @@ pub const MAX_KEPT: usize = 256;
 /// Each account's retired kids, as the file keeps them.
 pub type Retired = BTreeMap<String, BTreeSet<String>>;
 
+/// The floor as read: each account's retired kids, and those of them a
+/// rebuild after damage put there (no `on` retired them).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Floor {
+    pub kids: Retired,
+    pub rebuilt: Retired,
+}
+
+impl Floor {
+    /// `account`'s retired kids.
+    pub fn get(&self, account: &str) -> Option<&BTreeSet<String>> {
+        self.kids.get(account)
+    }
+
+    /// Whether an applied `on` retired a kid of `account` here: a kid the
+    /// floor keeps that no rebuild put there (evidence the account was
+    /// encrypted before, re-review 2 of PR B, M-1).
+    pub fn retired_by_on(&self, account: &str) -> bool {
+        let rebuilt = self.rebuilt.get(account);
+        self.get(account).is_some_and(|kids| {
+            kids.iter()
+                .any(|kid| rebuilt.is_none_or(|r| !r.contains(kid)))
+        })
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RetiredFile {
     version: u8,
     accounts: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rebuilt: BTreeMap<String, Vec<String>>,
 }
 
 /// Why the file couldn't be taken.
@@ -66,11 +98,11 @@ pub enum FloorError {
 /// The file at `path` (empty when there is none), or why it couldn't be
 /// read, or why its content doesn't read: another version, a kid that isn't
 /// 8 lowercase hex, a kid list not sorted or not each once, more than
-/// [`MAX_KEPT`] kids of an account.
-pub fn load(path: &std::path::Path) -> std::result::Result<Retired, FloorError> {
+/// [`MAX_KEPT`] kids of an account, a rebuilt kid the account doesn't keep.
+pub fn load(path: &std::path::Path) -> std::result::Result<Floor, FloorError> {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Retired::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Floor::default()),
         Err(error) => {
             return Err(FloorError::Unread(format!(
                 "{} can't be read: {error}",
@@ -85,28 +117,48 @@ pub fn load(path: &std::path::Path) -> std::result::Result<Retired, FloorError> 
     if file.version != 1 {
         return Err(unreadable(&format!("version {}", file.version)));
     }
-    let mut retired = Retired::new();
-    for (account, kids) in file.accounts {
-        if kids.len() > MAX_KEPT
-            || kids
-                .iter()
-                .any(|kid| !atem_client::credentials::statements::kid_ok(kid))
-            || kids.windows(2).any(|w| w[0] >= w[1])
+    let read = |accounts: BTreeMap<String, Vec<String>>| {
+        let mut retired = Retired::new();
+        for (account, kids) in accounts {
+            if kids.len() > MAX_KEPT
+                || kids
+                    .iter()
+                    .any(|kid| !atem_client::credentials::statements::kid_ok(kid))
+                || kids.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err(unreadable(&format!(
+                    "{account}'s kids aren't 8 lowercase hex, sorted, each once, at most {MAX_KEPT}"
+                )));
+            }
+            retired.insert(account, kids.into_iter().collect());
+        }
+        Ok(retired)
+    };
+    let floor = Floor {
+        kids: read(file.accounts)?,
+        rebuilt: read(file.rebuilt)?,
+    };
+    for (account, rebuilt) in &floor.rebuilt {
+        if floor
+            .get(account)
+            .is_none_or(|kids| !rebuilt.is_subset(kids))
         {
             return Err(unreadable(&format!(
-                "{account}'s kids aren't 8 lowercase hex, sorted, each once, at most {MAX_KEPT}"
+                "{account}'s rebuilt kids aren't among its retired ones"
             )));
         }
-        retired.insert(account, kids.into_iter().collect());
     }
-    Ok(retired)
+    Ok(floor)
 }
 
-/// Adds `kids` to `account`'s retired kids, under `state.lock`, unless the
-/// file has them all: written atomically before this returns. A file that
+/// Adds `kids` (an applied `on`'s: the book's) to `account`'s retired kids,
+/// no longer counting any of them as rebuilt, under `state.lock`, unless
+/// the file has them all already that way: written atomically before this
+/// returns. A file that
 /// can't be read fails it (nothing written: tried again); one whose content
 /// doesn't read is replaced by one naming `account`'s `fail_closed` kids
-/// (every listed kid but the current one) with `kids`, every other
+/// (every listed kid but the current one), marked rebuilt (re-review 2 of
+/// PR B, M-1: no `on` retired them), with `kids`, every other
 /// account's dropped (their keys are wiped anyway: the cred agent keeps
 /// only the device list's account). Over [`MAX_KEPT`], the kids not in
 /// `listed` go first. Never call the cred agent while this runs.
@@ -118,21 +170,29 @@ pub fn raise(
     fail_closed: &BTreeSet<String>,
 ) -> Result<()> {
     let _lock = TrustStore::lock(&paths.trust)?;
-    let (mut retired, rebuilt) = match load(&paths.retired_kids) {
-        Ok(retired) => (retired, false),
+    let (mut floor, rebuilt) = match load(&paths.retired_kids) {
+        Ok(floor) => (floor, false),
         Err(FloorError::Unread(why)) => bail!("{why}"),
         Err(FloorError::Damaged(why)) => {
             eprintln!(
-                "cred agent: {why}; rebuilt with every listed account key but the current one retired"
+                "cred agent: {why}; rebuilt with every listed account key but the current one retired (marked rebuilt: no evidence of an on)"
             );
+            let kept = Retired::from([(account.to_owned(), fail_closed.clone())]);
             (
-                Retired::from([(account.to_owned(), fail_closed.clone())]),
+                Floor {
+                    kids: kept.clone(),
+                    rebuilt: kept,
+                },
                 true,
             )
         }
     };
-    let kept = retired.entry(account.to_owned()).or_default();
-    if !rebuilt && kids.is_subset(kept) {
+    let marked = floor
+        .rebuilt
+        .get(account)
+        .is_some_and(|marked| !marked.is_disjoint(kids));
+    let kept = floor.kids.entry(account.to_owned()).or_default();
+    if !rebuilt && !marked && kids.is_subset(kept) {
         return Ok(());
     }
     kept.extend(kids.iter().cloned());
@@ -142,12 +202,21 @@ pub fn raise(
     if kept.len() > MAX_KEPT {
         bail!("more than {MAX_KEPT} listed kids retired");
     }
-    let file = RetiredFile {
-        version: 1,
-        accounts: retired
+    let kept = kept.clone();
+    if let Some(marked) = floor.rebuilt.get_mut(account) {
+        marked.retain(|kid| !kids.contains(kid) && kept.contains(kid));
+    }
+    floor.rebuilt.retain(|_, marked| !marked.is_empty());
+    let as_lists = |retired: Retired| {
+        retired
             .into_iter()
             .map(|(account, kids)| (account, kids.into_iter().collect()))
-            .collect(),
+            .collect()
+    };
+    let file = RetiredFile {
+        version: 1,
+        accounts: as_lists(floor.kids),
+        rebuilt: as_lists(floor.rebuilt),
     };
     crate::memory::crypto::write_private(
         &paths.retired_kids,
@@ -175,7 +244,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
         std::fs::create_dir_all(&paths.dir).unwrap();
-        assert_eq!(load(&paths.retired_kids).unwrap(), Retired::new());
+        assert_eq!(load(&paths.retired_kids).unwrap(), Floor::default());
         let all = listed(&["0123abcd", "89abcdef", "fedcba98"]);
         raise(&paths, "acct", &set(&["89abcdef"]), &all, &set(&[])).unwrap();
         raise(&paths, "other", &set(&["11111111"]), &all, &set(&[])).unwrap();
@@ -193,7 +262,7 @@ mod tests {
             "nothing new: not written"
         );
         raise(&paths, "acct", &set(&["fedcba98"]), &all, &set(&[])).unwrap();
-        let kept = load(&paths.retired_kids).unwrap();
+        let kept = load(&paths.retired_kids).unwrap().kids;
         assert_eq!(kept["acct"], set(&["89abcdef", "fedcba98"]));
         assert_eq!(kept["other"], set(&["11111111"]));
         // Damaged: refused, then rebuilt failing closed.
@@ -203,6 +272,7 @@ mod tests {
             br#"{"version":1,"accounts":{"acct":["b","a"]}}"#,
             br#"{"version":1,"accounts":{"acct":["a","a"]}}"#,
             br#"{"version":1,"accounts":{"acct":[""]}}"#,
+            br#"{"version":1,"accounts":{"acct":["89abcdef"]},"rebuilt":{"acct":["fedcba98"]}}"#,
         ] {
             std::fs::write(&paths.retired_kids, damage).unwrap();
             assert!(load(&paths.retired_kids).is_err(), "{damage:?}");
@@ -215,10 +285,24 @@ mod tests {
             &set(&["89abcdef", "fedcba98"]),
         )
         .unwrap();
+        let kept = Retired::from([("acct".into(), set(&["89abcdef", "fedcba98"]))]);
+        let floor = load(&paths.retired_kids).unwrap();
         assert_eq!(
-            load(&paths.retired_kids).unwrap(),
-            Retired::from([("acct".into(), set(&["89abcdef", "fedcba98"]))])
+            floor,
+            Floor {
+                kids: kept.clone(),
+                rebuilt: kept,
+            },
+            "rebuilt: marked so (re-review 2 of PR B, M-1)"
         );
+        assert!(!floor.retired_by_on("acct"));
+        // An applied `on` retiring one of them: no longer counted as
+        // rebuilt.
+        raise(&paths, "acct", &set(&["89abcdef"]), &all, &set(&[])).unwrap();
+        let floor = load(&paths.retired_kids).unwrap();
+        assert_eq!(floor.kids["acct"], set(&["89abcdef", "fedcba98"]));
+        assert_eq!(floor.rebuilt["acct"], set(&["fedcba98"]));
+        assert!(floor.retired_by_on("acct"));
         // One that can't be read (here a directory) fails the raise and is
         // left as it is: tried again, never rebuilt (review 1 of PR B, M1).
         std::fs::remove_file(&paths.retired_kids).unwrap();

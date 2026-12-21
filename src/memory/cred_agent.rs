@@ -721,7 +721,7 @@ fn files_digest(paths: &[std::path::PathBuf]) -> Option<[u8; 32]> {
 
 /// cred/retired_kids.json read (`memory::retired_kids`), or why it doesn't.
 type FloorView = std::result::Result<
-    crate::memory::retired_kids::Retired,
+    crate::memory::retired_kids::Floor,
     crate::memory::retired_kids::FloorError,
 >;
 
@@ -770,16 +770,18 @@ impl KeyNow {
 /// `k_backup` the committed list holds named it alone and no kid was ever
 /// retired (the book's, the floor's; a damaged floor, rebuilt failing
 /// closed, is never the first key's); else `Encrypted` on evidence (an `on`
-/// this host applied for another kid, a kid retired in its book or floor),
+/// this host applied for another kid, a kid an `on` retired in its book or
+/// floor; never one a rebuild after damage put there, re-review 2 of PR B,
+/// M-1),
 /// `Unknown` without.
 fn history(now: &KeyNow, status: &KeyStatus) -> KeyHistory {
     use crate::memory::retired_kids::FloorError;
     let list = now.list();
     let floor_kids = match now.floor.as_ref() {
         Err(FloorError::Unread(_)) => return KeyHistory::Unread,
-        Ok(floor) => floor
-            .get(list.account_id())
-            .is_some_and(|kids| !kids.is_empty()),
+        // A kid a rebuild after damage put there is no evidence (re-review
+        // 2 of PR B, M-1): only one an applied `on` retired.
+        Ok(floor) => floor.retired_by_on(list.account_id()),
         Err(FloorError::Damaged(_)) => false,
     };
     let Some(current) = status.current_kid.as_deref() else {
@@ -1116,11 +1118,17 @@ impl CredAgent {
         let account = list.account_id();
         let floor = self.floor_view();
         let behind = match floor.as_ref() {
+            // Behind: the book retired a kid the floor lacks, or one the
+            // floor counts as a rebuild's (an `on` retired it since).
             Ok(kept) => {
                 !book.retired().is_empty()
-                    && kept
+                    && (kept
                         .get(account)
                         .is_none_or(|kept| !book.retired().is_subset(kept))
+                        || kept
+                            .rebuilt
+                            .get(account)
+                            .is_some_and(|marked| !marked.is_disjoint(book.retired())))
             }
             // Not read (an I/O error): the request fails and is tried
             // again, nothing written or wiped (review 1 of PR B, M1);

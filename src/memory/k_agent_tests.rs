@@ -1212,3 +1212,37 @@ fn what_the_host_knows_of_the_keys_before_its_current_one() {
     std::fs::create_dir(&floor).unwrap();
     assert_eq!(history(&device), KeyHistory::Unread, "never evidence");
 }
+
+/// A floor damaged in its content is rebuilt failing closed (every listed
+/// kid but the current one retired), but what the rebuild put there is no
+/// evidence the account was encrypted (re-review 2 of PR B, M-1): under
+/// `[B, A]` with no `on`, `A` is retired and the history stays `Unknown`;
+/// an `on` this host applies is evidence again.
+#[test]
+fn a_rebuilt_floor_retires_but_is_no_evidence() {
+    use crate::memory::cred_agent::KeyHistory;
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
+    std::fs::write(&device.paths.retired_kids, b"{").unwrap();
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.status.retired, [A], "rebuilt failing closed");
+    assert_eq!(report.history, KeyHistory::Unknown, "no evidence");
+    let floor = crate::memory::retired_kids::load(&device.paths.retired_kids).unwrap();
+    assert_eq!(floor.rebuilt[ACCOUNT].iter().collect::<Vec<_>>(), [A]);
+    assert!(!floor.retired_by_on(ACCOUNT));
+    // An `on` for B (retiring A for good): evidence.
+    device.state(EncryptionMode::On, Some(B));
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(
+        report.status.state,
+        Some(atem_client::account_key::KeyMode::On)
+    );
+    let floor = crate::memory::retired_kids::load(&device.paths.retired_kids).unwrap();
+    assert!(
+        floor.retired_by_on(ACCOUNT),
+        "the on's retirement isn't a rebuild's"
+    );
+    assert!(floor.rebuilt.is_empty());
+}
