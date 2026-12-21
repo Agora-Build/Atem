@@ -4805,7 +4805,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(keyListedKids(log: kvLogs[seq]!), a(h["listed"]).map(s), "head \(seq)")
             }
         }
-        check("keys: a manager's states are the vectors (purpose KeyState, a fresh confirmation)") {
+        check("keys: a manager's states are the vectors (purpose KeyState, routine)") {
             let cases: [(String, Int, String, KeyModeKind, String)] = [
                 ("S1", 8, "dev-mac", .enabling, kid1), ("S2", 8, "dev-mac", .on, kid1), ("S4", 11, "dev-mac", .enabling, kid2),
                 ("S5", 11, "dev-mac", .on, kid2), ("S6", 11, "dev-laptop", .enabling, kid2),
@@ -4814,7 +4814,7 @@ final class ConformanceTests: XCTestCase {
                 let request = try keyStateRequest(log: kvLogs[head]!, signer: signer, mode: mode, kid: kid)
                 let sr = request.signingRequest(keyId: signer)
                 try eq(sr.purpose, .keyState, name)
-                try eq(sr.freshConfirmation, true, name)
+                try eq(sr.freshConfirmation, false, name)
                 try eq(sr.label, "atem-account-state-v2")
                 try eq(hex(sr.input), hex(request.statementBytes()))
                 guard case let .state(state) = try signKeyStatement(provider: kvProvider, keyId: signer, request: request) else {

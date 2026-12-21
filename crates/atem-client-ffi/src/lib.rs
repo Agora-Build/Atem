@@ -73,8 +73,8 @@
 //!   `unlock_requested` hint is [`push`]'s;
 //! - [`account_key`]: K rotation v2 (e2e-encryption.md "K rotation v2
 //!   (#234)"): the current kid at a log's head, a manager's state and grant
-//!   (`KeyStatementRequest`, purpose `KeyState`, a fresh confirmation, or
-//!   `KeyGrant`, routine; `K` never returned) and its synchronous signer, a
+//!   (`KeyStatementRequest`, purpose `KeyState` or `KeyGrant`, both
+//!   routine; `K` never returned) and its synchronous signer, a
 //!   state judged against the log, the migration report's check, and the
 //!   `host.keys` ops' messages (`ClientConnection::send_key_get` and
 //!   `send_key_put` send them); the `key_needed` hint is [`push`]'s;

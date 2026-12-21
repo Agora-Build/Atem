@@ -3524,7 +3524,7 @@ check("keys: the order at each head", () => {
     eq(m.keyListedKids(kvLogs[h.seq]), h.listed, `head ${h.seq}`);
   }
 });
-check("keys: a manager's states are the vectors (purpose KeyState, a fresh confirmation)", () => {
+check("keys: a manager's states are the vectors (purpose KeyState, routine)", () => {
   for (const [name, head, signer, mode, kid] of [
     ["S1", 8, "dev-mac", "enabling", KID1], ["S2", 8, "dev-mac", "on", KID1], ["S4", 11, "dev-mac", "enabling", KID2],
     ["S5", 11, "dev-mac", "on", KID2], ["S6", 11, "dev-laptop", "enabling", KID2],
@@ -3532,7 +3532,7 @@ check("keys: a manager's states are the vectors (purpose KeyState, a fresh confi
     const request = m.keyStateRequest(kvLogs[head], signer, mode, kid);
     const sr = request.signingRequest(signer);
     eq(sr.purpose, "key_state", name);
-    eq(sr.freshConfirmation, true, name);
+    eq(sr.freshConfirmation, false, name);
     eq(sr.label, "atem-account-state-v2");
     eq(hex(sr.input), hex(request.statementBytes()));
     const signed = m.signKeyStatement(kvStore, signer, request);

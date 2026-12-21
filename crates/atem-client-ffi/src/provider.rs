@@ -228,10 +228,9 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // provider refuses an `UnlockGrant` request without one.
         SignLabel::UnlockGrantV2 => (SigningPurpose::UnlockGrant, None),
         // K rotation v2 (e2e-encryption.md "K rotation v2 (#234)"): a
-        // manager's state of one kid asks a fresh confirmation; its grant of
-        // `K` to a host is routine (Atem's proposal, pending Astation's
-        // answer). Over fields, so no body (`KeyStatementRequest.statement()`
-        // shows them).
+        // manager's state of one kid and its grant of `K` to a host are both
+        // routine (owner decision 2026-12-20). Over fields, so no body
+        // (`KeyStatementRequest.statement()` shows them).
         SignLabel::AccountStateV2 => (SigningPurpose::KeyState, None),
         SignLabel::GrantV2 => (SigningPurpose::KeyGrant, None),
         // A host's unlock request, by its unlock-auth key: the host's own
@@ -848,9 +847,8 @@ mod tests {
     }
 
     /// K rotation v2's statements (e2e-encryption.md "K rotation v2
-    /// (#234)"), each over fields, so no body: a manager's state asks a
-    /// fresh confirmation, its grant to a host is routine (Atem's proposal,
-    /// pending Astation's answer).
+    /// (#234)"), each over fields, so no body: a manager's state and its
+    /// grant to a host are both routine (owner decision 2026-12-20).
     #[test]
     fn the_key_statements_name_their_purposes() {
         for (label, kind, purpose, fresh) in [
@@ -858,7 +856,7 @@ mod tests {
                 SignLabel::AccountStateV2,
                 SignLabelKind::AccountStateV2,
                 SigningPurpose::KeyState,
-                true,
+                false,
             ),
             (
                 SignLabel::GrantV2,

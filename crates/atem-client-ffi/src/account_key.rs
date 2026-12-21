@@ -9,8 +9,8 @@
 //!   kid) and `key_grant_request` (a listed kid's `K` sealed to a host's
 //!   device key, `K` never returned), each an immutable
 //!   `KeyStatementRequest`: `signing_request(key_id)` with purpose
-//!   `KeyState` (a fresh confirmation) or `KeyGrant` (routine, Atem's
-//!   proposal pending Astation's answer), then `finish(signature)`; or the
+//!   `KeyState` or `KeyGrant`, both routine (no confirmation: owner
+//!   decision 2026-12-20), then `finish(signature)`; or the
 //!   synchronous `sign_key_statement`. The builder refuses before any
 //!   signature what a host would refuse at the signer's head.
 //! - **Reading**: `key_state_parse`, `key_grant_parse`, `key_check_state`
@@ -421,8 +421,8 @@ impl KeyStatementRequest {
         self.request.signer().to_owned()
     }
 
-    /// What `key_id` signs: purpose `KeyState` (a fresh confirmation) or
-    /// `KeyGrant` (routine), the statement as `input`, no `body_json`.
+    /// What `key_id` signs: purpose `KeyState` or `KeyGrant`, both routine,
+    /// the statement as `input`, no `body_json`.
     pub fn signing_request(&self, key_id: String) -> SignRequest {
         crate::provider::sign_request(&KeyId::new(key_id), &self.request.signing_input())
     }

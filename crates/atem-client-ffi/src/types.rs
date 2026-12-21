@@ -181,18 +181,20 @@ unit_enum! {
         /// (#234)"): `enabling` starts the kid's migration on every host,
         /// `on` finishes it (a field under an older kid is refused from
         /// then). Signed over its fields by the manager's P-256 `auth_key`.
-        /// **A fresh confirmation every time**: show the kid and the mode
-        /// (`KeyStatementRequest.statement()`; the statement isn't JSON, so
+        /// **Routine** (owner decision 2026-12-20, #234): no confirmation,
+        /// as `KeyGrant`; the Mac signs it in the background, a phone while
+        /// Astation is in the foreground. The kid and the mode are
+        /// `KeyStatementRequest.statement()` (the statement isn't JSON, so
         /// `body_json` is absent).
         KeyState,
         /// A manager's grant of one account key `K` to one host
         /// (`atem-grant-v2`), sealed to the host's device key, answering
-        /// the host's `key_needed` hint over its channel. **Routine** (Atem's
-        /// proposal, pending Astation's answer, #234): it hands a key the
-        /// account already shares to a host the device list holds current,
-        /// so the Mac may sign it in the background; a phone signs it in
-        /// the foreground. Show the host and the kid
-        /// (`KeyStatementRequest.statement()`; no `body_json`).
+        /// the host's `key_needed` hint over its channel. **Routine** (owner
+        /// decision 2026-12-20, #234): it hands a key the account already
+        /// shares to a host the device list holds current, so the Mac signs
+        /// it in the background and a phone while Astation is in the
+        /// foreground. The host and the kid are
+        /// `KeyStatementRequest.statement()` (no `body_json`).
         KeyGrant,
     }
 }
@@ -201,8 +203,8 @@ impl SigningPurpose {
     /// Whether R9.6 rule 4 asks for a fresh confirmation (everything but the
     /// channel signature and a native's mail, rule 3's routine class, host
     /// signing, a service key's own control records, a verifier report,
-    /// which never prompts, and a manager's `K` grant to a host, routine
-    /// pending Astation's answer).
+    /// which never prompts, and a manager's `K` state and grant, routine:
+    /// owner decision 2026-12-20).
     pub fn needs_fresh_confirmation(self) -> bool {
         !matches!(
             self,
@@ -211,6 +213,7 @@ impl SigningPurpose {
                 | SigningPurpose::HostSigning
                 | SigningPurpose::ServiceControl
                 | SigningPurpose::VerifierReport
+                | SigningPurpose::KeyState
                 | SigningPurpose::KeyGrant
         )
     }

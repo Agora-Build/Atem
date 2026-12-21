@@ -569,8 +569,8 @@ fn a_credential_statement_holds_no_lock() {
 }
 
 /// A manager's K statements (`sign_key_statement`): a request holds no log;
-/// a state's fresh confirmation and a grant's routine signature run while
-/// another thread reads the same log.
+/// a state's and a grant's signatures (both routine) run while another
+/// thread reads the same log.
 #[test]
 fn a_key_statement_holds_no_lock() {
     use atem_client_ffi::account_key::{
@@ -636,10 +636,7 @@ fn a_key_statement_holds_no_lock() {
     };
     let prompts = provider.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2);
-    assert!(
-        prompts[0].fresh_confirmation,
-        "a state: a fresh confirmation"
-    );
+    assert!(!prompts[0].fresh_confirmation, "a state: routine");
     assert!(!prompts[1].fresh_confirmation, "a grant: routine");
 }
 

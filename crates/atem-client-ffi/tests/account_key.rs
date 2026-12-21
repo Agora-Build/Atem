@@ -209,7 +209,7 @@ const KID2: &str = "7a3c9e10";
 
 /// A manager's states, built and signed through the binding at the heads
 /// where it signs, are the vectors' byte for byte; its signing request
-/// asks a fresh confirmation (`KeyState`).
+/// is routine (`KeyState`, no confirmation: owner decision 2026-12-20).
 #[test]
 fn a_managers_states_are_the_vectors() {
     let f = keys_file();
@@ -231,7 +231,7 @@ fn a_managers_states_are_the_vectors() {
         );
         let sign = request.signing_request(format!("{signer}/auth"));
         assert_eq!(sign.purpose, SigningPurpose::KeyState);
-        assert!(sign.fresh_confirmation);
+        assert!(!sign.fresh_confirmation);
         assert_eq!(sign.label, "atem-account-state-v2");
         assert_eq!(sign.input, request.statement_bytes());
         assert_eq!(sign.body_json, None);

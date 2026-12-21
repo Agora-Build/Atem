@@ -4060,8 +4060,8 @@ fun main(args: Array<String>) {
 
     // K rotation v2 (#234) over designs/protocol/fixtures/keys/keys-v1.json
     // and r9-vectors-push-hint's key part: the order at each head, a
-    // manager's states and grants (purposes KeyState, a fresh confirmation,
-    // and KeyGrant, routine) byte for byte, the builders' refusals, every
+    // manager's states and grants (purposes KeyState and KeyGrant, both
+    // routine) byte for byte, the builders' refusals, every
     // state judged at every head, the host.keys messages, the migration
     // reports and the key_needed hints.
     val kv = Json.parse(File(File(dir, "keys"), "keys-v1.json").readText())
@@ -4086,7 +4086,7 @@ fun main(args: Array<String>) {
             eq(keyListedKids(kvLogs.getValue(seq)), h["listed"], "head $seq")
         }
     }
-    check("keys: a manager's states are the vectors (purpose KeyState, a fresh confirmation)") {
+    check("keys: a manager's states are the vectors (purpose KeyState, routine)") {
         for (c in listOf(
             listOf("S1", 8, "dev-mac", KeyModeKind.ENABLING, kid1),
             listOf("S2", 8, "dev-mac", KeyModeKind.ON, kid1),
@@ -4098,7 +4098,7 @@ fun main(args: Array<String>) {
             val request = keyStateRequest(kvLogs.getValue(head), signer, c[3] as KeyModeKind, c[4] as String)
             val sr = request.signingRequest(signer)
             eq(sr.purpose, SigningPurpose.KEY_STATE, name)
-            eq(sr.freshConfirmation, true, name)
+            eq(sr.freshConfirmation, false, name)
             eq(sr.label, "atem-account-state-v2")
             eq(hex(sr.input), hex(request.statementBytes()))
             eq(sr.bodyJson, null)
