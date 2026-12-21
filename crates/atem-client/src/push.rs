@@ -66,6 +66,22 @@
 //! `malformed`, and its verifier theirs; no host sends it while
 //! `host.task_hints` is unadvertised.
 //!
+//! A fifth kind, **`key_needed`** (e2e-encryption.md "K rotation v2
+//! (#234)", "The `key_needed` push hint"; feature `host.keys`), tells every
+//! custodian at the host's committed head that the host lacks its current
+//! key, a counting state, or `on` after its migration: an open hint per
+//! custodian ([`key_hints`], the kid and the need sealed to its `enc_key`,
+//! [`KeyPlain`]) and one resolved hint when the need ends
+//! ([`key_resolved_hint`]: `applied` or `ended`). Its identity is the
+//! need's episode, `need_id` ([`KeyNeedKey`], [`Identity::KeyOpen`],
+//! [`Identity::KeyResolved`]); [`HintBook`], [`Outbox`] and [`RelayLedger`]
+//! carry it as an unlock's, a resolved hint dominating its opens.
+//! [`HostKeyNeed`] is the host's record of one episode (15 minutes; a need
+//! that lasts starts the next as the window ends). The other verifiers
+//! refuse it `malformed`, and its verifier theirs. A custodian that opens
+//! one answers over the host's channel (`key_get`, `key_put`,
+//! [`crate::session::keys`]): there is no Station grant store.
+//!
 //! Identity of a hint or seen: `(account_id, genesis_hash, host_id,
 //! host_trust_gen, session_id, process_gen, approval_id)`, plus `state` and
 //! `recipient.device_id` for a hint and `device_id` for a seen; every match,
@@ -76,6 +92,7 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::SignedObject;
+use crate::account_key::KeyNeed;
 use crate::canonical::jcs;
 use crate::custody::custodians;
 use crate::custody::unlock::{Ended, UNLOCK_TTL_MS};
@@ -120,6 +137,9 @@ pub const ALERT_KIND: &str = "outcome_unknown";
 pub const UNLOCK_KIND: &str = "unlock_requested";
 /// The `kind` of the `task_status` hint (and of its ack entry).
 pub const TASK_KIND: &str = "task_status";
+/// The `kind` of the `key_needed` hint, open and resolved (and of their ack
+/// entries).
+pub const KEY_KIND: &str = "key_needed";
 /// A `task_status` hint's sealed `detail` is at most this long: an alert's
 /// reason's bound, so the hint stays a small push payload. The host cuts a
 /// longer detail back ([`task_hint_detail`]); `work_query` reads it whole.
@@ -394,6 +414,72 @@ impl TaskHintKey {
     }
 }
 
+/// The need a `key_needed` hint is about: one episode of a host's need, its
+/// `need_id` (a UUID v4 the host draws for each 15-minute episode) within
+/// the host's account, genesis and trust generation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyNeedKey {
+    pub account_id: String,
+    /// Lowercase hex (a public value: ordered for maps).
+    pub genesis_hash: String,
+    pub host_id: String,
+    pub host_trust_gen: u64,
+    /// The episode's UUID v4.
+    pub need_id: String,
+}
+
+impl KeyNeedKey {
+    /// The episode `need_id` of host `host_id` (at `host_trust_gen`) of the
+    /// account `log` names.
+    pub fn new(log: &Membership, host_id: &str, host_trust_gen: u64, need_id: &str) -> Self {
+        KeyNeedKey {
+            account_id: log.account_id().into(),
+            genesis_hash: log.genesis_hash().to_hex(),
+            host_id: host_id.into(),
+            host_trust_gen,
+            need_id: need_id.into(),
+        }
+    }
+
+    fn fields(&self, out: &mut Map<String, Value>) {
+        out.insert("account_id".into(), json!(self.account_id));
+        out.insert("genesis_hash".into(), json!(self.genesis_hash));
+        out.insert("host_id".into(), json!(self.host_id));
+        out.insert("host_trust_gen".into(), json!(self.host_trust_gen));
+        out.insert("need_id".into(), json!(self.need_id));
+    }
+
+    /// The five fields, read strictly: non-empty account and host, the
+    /// genesis as 64 lowercase hex, a generation from 1 to 2^53−1, a
+    /// lowercase UUID v4.
+    fn read(o: &Map<String, Value>) -> Result<KeyNeedKey> {
+        let s = |k: &'static str| -> Result<String> {
+            o.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(Error::Malformed(k))
+        };
+        Ok(KeyNeedKey {
+            account_id: s("account_id")?,
+            genesis_hash: Hash32::from_hex(&s("genesis_hash")?)?.to_hex(),
+            host_id: s("host_id")?,
+            host_trust_gen: o
+                .get("host_trust_gen")
+                .and_then(Value::as_u64)
+                .filter(|g| (1..=crate::canonical::MAX_SAFE_INTEGER).contains(g))
+                .ok_or(Error::Malformed("host_trust_gen"))?,
+            need_id: s("need_id").and_then(|id| {
+                if is_uuid_v4(&id) {
+                    Ok(id)
+                } else {
+                    Err(Error::Malformed("need_id"))
+                }
+            })?,
+        })
+    }
+}
+
 /// The full identity (`push_ack` entries name it).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Identity {
@@ -430,6 +516,15 @@ pub enum Identity {
         created_at: u64,
         device_id: String,
     },
+    /// A `key_needed` hint for one custodian.
+    KeyOpen {
+        key: KeyNeedKey,
+        device_id: String,
+    },
+    /// A need's resolved hint.
+    KeyResolved {
+        key: KeyNeedKey,
+    },
 }
 
 impl Identity {
@@ -443,7 +538,17 @@ impl Identity {
             Identity::Alert { .. }
             | Identity::UnlockOpen { .. }
             | Identity::UnlockResolved { .. }
-            | Identity::Task { .. } => None,
+            | Identity::Task { .. }
+            | Identity::KeyOpen { .. }
+            | Identity::KeyResolved { .. } => None,
+        }
+    }
+
+    /// The need a `key_needed` hint's identity is about.
+    pub fn key_need(&self) -> Option<&KeyNeedKey> {
+        match self {
+            Identity::KeyOpen { key, .. } | Identity::KeyResolved { key } => Some(key),
+            _ => None,
         }
     }
 
@@ -509,6 +614,17 @@ impl Identity {
                 o.insert("created_at".into(), json!(created_at));
                 o.insert("device_id".into(), json!(device_id));
             }
+            Identity::KeyOpen { key, device_id } => {
+                o.insert("kind".into(), json!(KEY_KIND));
+                key.fields(&mut o);
+                o.insert("state".into(), json!("open"));
+                o.insert("device_id".into(), json!(device_id));
+            }
+            Identity::KeyResolved { key } => {
+                o.insert("kind".into(), json!(KEY_KIND));
+                key.fields(&mut o);
+                o.insert("state".into(), json!("resolved"));
+            }
         }
         Value::Object(o)
     }
@@ -546,6 +662,27 @@ impl Identity {
                     8,
                 ),
                 Some("resolved") => (Identity::UnlockResolved { key }, 7),
+                _ => return Err(Error::Malformed("ack state")),
+            };
+            if o.len() != n {
+                return Err(Error::Malformed("unknown field in an ack"));
+            }
+            return Ok(identity);
+        }
+        // A key hint's ack (Atem's reading, for Astation's agreement, as an
+        // unlock's): `kind`, its five identity fields and `state`, and
+        // `device_id` on an open only.
+        if o.get("kind").and_then(Value::as_str) == Some(KEY_KIND) {
+            let key = KeyNeedKey::read(o)?;
+            let (identity, n) = match o.get("state").and_then(Value::as_str) {
+                Some("open") => (
+                    Identity::KeyOpen {
+                        key,
+                        device_id: device()?,
+                    },
+                    8,
+                ),
+                Some("resolved") => (Identity::KeyResolved { key }, 7),
                 _ => return Err(Error::Malformed("ack state")),
             };
             if o.len() != n {
@@ -2629,6 +2766,485 @@ impl TaskHint {
     }
 }
 
+// ---------------------------------------------- the key_needed hint
+
+/// The sealed plaintext of an open `key_needed` hint: `jcs({"kid", "need"})`
+/// (e2e-encryption.md "K rotation v2 (#234)", "The `key_needed` push hint"):
+/// the current kid and what the host needs for it ([`KeyNeed`]: `grant`, its
+/// `K` isn't held; `state`, no state counts; `on`, its migration report is
+/// ready). The custodian then asks `key_get` over the host's channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPlain {
+    pub kid: String,
+    pub need: KeyNeed,
+}
+
+impl KeyPlain {
+    fn bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if !crate::credentials::statements::kid_ok(&self.kid) {
+            return Err(Error::Malformed("kid"));
+        }
+        Ok(Zeroizing::new(
+            jcs(&json!({"kid": self.kid, "need": self.need.as_str()}))?.into_bytes(),
+        ))
+    }
+
+    /// Exactly the canonical `{"kid", "need"}` (anything else refused).
+    fn parse(plain: &[u8]) -> Result<KeyPlain> {
+        let value =
+            crate::canonical::parse_strict(plain, 4096, crate::canonical::Numbers::IntegersOnly)?;
+        let o = value.as_object().ok_or(Error::Malformed("plaintext"))?;
+        if o.len() != 2 {
+            return Err(Error::Malformed("plaintext fields"));
+        }
+        let parsed = KeyPlain {
+            kid: o
+                .get("kid")
+                .and_then(Value::as_str)
+                .ok_or(Error::Malformed("kid"))?
+                .to_owned(),
+            need: o
+                .get("need")
+                .and_then(Value::as_str)
+                .and_then(KeyNeed::of_str)
+                .ok_or(Error::Malformed("need"))?,
+        };
+        if *parsed.bytes()? != plain {
+            return Err(Error::Malformed("plaintext not canonical"));
+        }
+        Ok(parsed)
+    }
+}
+
+/// Why a need ended: the resolved hint's `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyReason {
+    /// What it asked for arrived (the key, a state, `on`).
+    Applied,
+    /// The kid or the need changed, the host was removed, the list froze.
+    Ended,
+}
+
+impl KeyReason {
+    pub const ALL: [KeyReason; 2] = [KeyReason::Applied, KeyReason::Ended];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            KeyReason::Applied => "applied",
+            KeyReason::Ended => "ended",
+        }
+    }
+
+    /// Exactly one of the two.
+    pub fn of_str(reason: &str) -> Option<KeyReason> {
+        KeyReason::ALL.into_iter().find(|r| r.as_str() == reason)
+    }
+}
+
+/// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
+/// u64(host_trust_gen), "key_needed", need_id, u64(created_at),
+/// u64(expires_at), device_id, enc_kid])`: the alert's and the unlock's
+/// layout (11 fields) with this kind and the `need_id`, so no kind's sealed
+/// part opens as another's.
+pub fn key_seal_info(
+    key: &KeyNeedKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_kid: &str,
+) -> Result<Vec<u8>> {
+    let genesis = Hash32::from_hex(&key.genesis_hash)?;
+    Ok(enc(&[
+        domain::PUSH_SEAL.as_bytes(),
+        key.account_id.as_bytes(),
+        genesis.as_bytes(),
+        key.host_id.as_bytes(),
+        &u64_field(key.host_trust_gen),
+        KEY_KIND.as_bytes(),
+        key.need_id.as_bytes(),
+        &u64_field(created_at),
+        &u64_field(expires_at),
+        device_id.as_bytes(),
+        enc_kid.as_bytes(),
+    ]))
+}
+
+/// What every key hint the host builds satisfies: a UUID v4 `need_id`, a
+/// window after `created_at` of at most 15 minutes, times within 2^53−1.
+fn key_check(key: &KeyNeedKey, created_at: u64, expires_at: u64) -> Result<()> {
+    if !is_uuid_v4(&key.need_id) {
+        return Err(Error::Malformed("need_id"));
+    }
+    if expires_at <= created_at
+        || expires_at - created_at > MAX_HINT_LIFETIME_MS
+        || expires_at > crate::canonical::MAX_SAFE_INTEGER
+    {
+        return Err(Error::Malformed("a key hint's window"));
+    }
+    Ok(())
+}
+
+fn key_head(key: &KeyNeedKey, state: &str, created_at: u64, expires_at: u64) -> Map<String, Value> {
+    let mut o = Map::new();
+    o.insert("type".into(), json!("atem-push-hint"));
+    o.insert("v".into(), json!(1));
+    o.insert("kind".into(), json!(KEY_KIND));
+    key.fields(&mut o);
+    o.insert("created_at".into(), json!(created_at));
+    o.insert("expires_at".into(), json!(expires_at));
+    o.insert("state".into(), json!(state));
+    o
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_key(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &KeyNeedKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    kid: &str,
+    sealed: Sealed,
+) -> Result<SignedObject> {
+    let mut o = key_head(key, "open", created_at, expires_at);
+    o.insert(
+        "recipient".into(),
+        json!({"device_id": device_id, "enc_kid": kid}),
+    );
+    o.insert("sealed_hash".into(), json!(sealed.hash().to_hex()));
+    Ok(
+        SignedObject::sign(provider, host_key, Value::Object(o))?.with_sealed(SealedPart {
+            enc: sealed.enc.to_vec(),
+            ct: sealed.ct,
+        }),
+    )
+}
+
+/// The host signs one open `key_needed` hint for the custodian
+/// `device_id`, the kid and the need sealed to its `enc_key` (with
+/// `host_channel_key` behind `provider`). `expires_at` is the need's
+/// episode's (`created_at` + 15 minutes for its first hints).
+#[allow(clippy::too_many_arguments)]
+pub fn key_hint(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &KeyNeedKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    plain: &KeyPlain,
+) -> Result<SignedObject> {
+    key_check(key, created_at, expires_at)?;
+    let kid = enc_kid(enc_key)?;
+    let info = key_seal_info(key, created_at, expires_at, device_id, &kid)?;
+    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
+    let sealed = hpke::seal(recipient, &info, b"", &plain.bytes()?)?;
+    sign_key(
+        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
+    )
+}
+
+/// `key_hint` with the HPKE ephemeral `DeriveKeyPair(ikm_e)` (known-answer
+/// vectors only).
+#[cfg(feature = "test-vectors")]
+#[allow(clippy::too_many_arguments)]
+pub fn key_hint_with_ikm(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &KeyNeedKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    plain: &KeyPlain,
+    ikm_e: &[u8; 32],
+) -> Result<SignedObject> {
+    key_check(key, created_at, expires_at)?;
+    let kid = enc_kid(enc_key)?;
+    let info = key_seal_info(key, created_at, expires_at, device_id, &kid)?;
+    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
+    let sealed = hpke::seal_with_ikm(recipient, &info, b"", &plain.bytes()?, ikm_e)?;
+    sign_key(
+        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
+    )
+}
+
+/// The open hints of one need's episode: one per custodian at `log`'s head
+/// ([`crate::custody::custodians()`]), by device id, each for exactly 15
+/// minutes from `created_at`. Call it once per episode (a second call signs
+/// each custodian's identity again with another ephemeral, which the relay
+/// and the clients refuse `duplicate`); a host uses
+/// [`HostKeyNeed::open_hints`].
+pub fn key_hints(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    log: &Membership,
+    key: &KeyNeedKey,
+    created_at: u64,
+    plain: &KeyPlain,
+) -> Result<Vec<SignedObject>> {
+    let expires_at = created_at.saturating_add(MAX_HINT_LIFETIME_MS);
+    custodians(log)
+        .iter()
+        .map(|c| {
+            key_hint(
+                provider,
+                host_key,
+                key,
+                created_at,
+                expires_at,
+                &c.device_id,
+                &c.enc_key,
+                plain,
+            )
+        })
+        .collect()
+}
+
+/// The host signs a need's resolved hint: its identity and window (the
+/// episode's first `created_at` and its `expires_at`), why it ended and
+/// when; no recipient and no sealed part. It closes every custodian's
+/// prompt.
+pub fn key_resolved_hint(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &KeyNeedKey,
+    created_at: u64,
+    expires_at: u64,
+    reason: KeyReason,
+    resolved_at: u64,
+) -> Result<SignedObject> {
+    key_check(key, created_at, expires_at)?;
+    if resolved_at > crate::canonical::MAX_SAFE_INTEGER {
+        return Err(Error::Malformed("resolved_at"));
+    }
+    let mut o = key_head(key, "resolved", created_at, expires_at);
+    o.insert("reason".into(), json!(reason.as_str()));
+    o.insert("resolved_at".into(), json!(resolved_at));
+    SignedObject::sign(provider, host_key, Value::Object(o))
+}
+
+/// A `key_needed` hint's own part: an open's custodian and seal, or a
+/// resolved's reason and time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyHintState {
+    Open {
+        device_id: String,
+        enc_kid: String,
+        sealed_hash: Hash32,
+    },
+    Resolved {
+        reason: KeyReason,
+        resolved_at: u64,
+    },
+}
+
+/// A verified `key_needed` hint. Its fields are private: only
+/// [`KeyHint::verify`] makes one, so a hint can only be opened (its
+/// decryption `info` built from its fields) after its signature verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyHint {
+    object: SignedObject,
+    key: KeyNeedKey,
+    created_at: u64,
+    expires_at: u64,
+    state: KeyHintState,
+}
+
+/// The fields every key hint has; an open adds `recipient` and
+/// `sealed_hash`, a resolved `reason` and `resolved_at`.
+const KEY_HINT_FIELDS: [&str; 11] = [
+    "type",
+    "v",
+    "kind",
+    "account_id",
+    "genesis_hash",
+    "host_id",
+    "host_trust_gen",
+    "need_id",
+    "created_at",
+    "expires_at",
+    "state",
+];
+
+impl KeyHint {
+    pub fn object(&self) -> &SignedObject {
+        &self.object
+    }
+    pub fn key(&self) -> &KeyNeedKey {
+        &self.key
+    }
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    pub fn state(&self) -> &KeyHintState {
+        &self.state
+    }
+
+    /// §R9.9's verification, in an open approval hint's order: exact fields
+    /// (an unknown field, another `kind` or `state`, another kind's ids, a
+    /// `reason` no need ends with, a `need_id` that isn't a lowercase UUID
+    /// v4: `malformed`), signature by the host's newest key, binding,
+    /// `expires_at > created_at` and ≤ 15 min (`invalid_times`), skew (the
+    /// verifier's rule; the relay's only for an open), staleness
+    /// (`expires_at + 300 s`). The sealed part is checked by
+    /// [`HintBook::offer_key`] after the duplicate check, and by
+    /// [`KeyHint::open`].
+    pub fn verify(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<KeyHint, Refusal> {
+        Self::verify_reporting(object, log, now_ms, verifier).map_err(|(r, _)| r)
+    }
+
+    /// [`KeyHint::verify`], also naming the hint's identity in a refusal
+    /// once its signature verified (binding, times, skew, staleness): the
+    /// relay acknowledges every hint it can identify.
+    pub fn verify_reporting(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<KeyHint, Reported> {
+        let unidentified = |r: Refusal| (r, None);
+        if object.body_type() != "atem-push-hint" {
+            return Err(unidentified(Refusal::Malformed("type")));
+        }
+        let o = object
+            .body()
+            .as_object()
+            .ok_or(unidentified(Refusal::Malformed("body")))?;
+        if o.get("kind").and_then(Value::as_str) != Some(KEY_KIND) {
+            return Err(unidentified(Refusal::Malformed("kind")));
+        }
+        let open = match o.get("state").and_then(Value::as_str) {
+            Some("open") => true,
+            Some("resolved") => false,
+            _ => return Err(unidentified(Refusal::Malformed("state"))),
+        };
+        let own: [&str; 2] = if open {
+            ["recipient", "sealed_hash"]
+        } else {
+            ["reason", "resolved_at"]
+        };
+        if o.len() != KEY_HINT_FIELDS.len() + own.len()
+            || !o
+                .keys()
+                .all(|k| KEY_HINT_FIELDS.contains(&k.as_str()) || own.contains(&k.as_str()))
+        {
+            return Err(unidentified(Refusal::Malformed("fields")));
+        }
+        let key = KeyNeedKey::read(o).map_err(|_| unidentified(Refusal::Malformed("identity")))?;
+        let created_at = u64_of(o, "created_at").map_err(unidentified)?;
+        let expires_at = u64_of(o, "expires_at").map_err(unidentified)?;
+        let state = if open {
+            let (device_id, enc_kid, sealed_hash) = open_recipient(o).map_err(unidentified)?;
+            KeyHintState::Open {
+                device_id,
+                enc_kid,
+                sealed_hash,
+            }
+        } else {
+            KeyHintState::Resolved {
+                reason: o
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .and_then(KeyReason::of_str)
+                    .ok_or(unidentified(Refusal::Malformed("reason")))?,
+                resolved_at: u64_of(o, "resolved_at").map_err(unidentified)?,
+            }
+        };
+        let identity = key_identity(&key, &state);
+        check_binding(
+            object,
+            (
+                &key.account_id,
+                &key.genesis_hash,
+                &key.host_id,
+                key.host_trust_gen,
+            ),
+            log,
+        )
+        .map_err(|(r, signed)| (r, signed.then(|| Box::new(identity.clone()))))?;
+        check_times(created_at, expires_at, now_ms, verifier, open)
+            .map_err(|r| (r, Some(Box::new(identity.clone()))))?;
+        Ok(KeyHint {
+            object: object.clone(),
+            key,
+            created_at,
+            expires_at,
+            state,
+        })
+    }
+
+    /// An open hint carries its sealed part, the one `sealed_hash` names; a
+    /// resolved hint carries none.
+    pub fn check_sealed(&self) -> std::result::Result<(), Refusal> {
+        match (&self.state, self.object.sealed()) {
+            (KeyHintState::Open { sealed_hash, .. }, Some(sealed))
+                if Hash32::of_enc(&[&sealed.enc, &sealed.ct]) == *sealed_hash =>
+            {
+                Ok(())
+            }
+            (KeyHintState::Resolved { .. }, None) => Ok(()),
+            _ => Err(Refusal::BadSealed),
+        }
+    }
+
+    pub fn identity(&self) -> Identity {
+        key_identity(&self.key, &self.state)
+    }
+
+    /// The custodian opens its sealed part with its `enc_key` behind
+    /// `provider` (`enc_key_id`), as `device_id`, and gets the kid and the
+    /// need. A hint for another device or another `enc_key` (its `enc_kid`),
+    /// or a resolved hint, is refused before opening.
+    pub fn open(
+        &self,
+        provider: &dyn KeyProvider,
+        enc_key_id: &KeyId,
+        device_id: &str,
+    ) -> Result<KeyPlain> {
+        let KeyHintState::Open {
+            device_id: recipient,
+            enc_kid: kid,
+            ..
+        } = &self.state
+        else {
+            return Err(Error::Malformed("a resolved hint has no sealed part"));
+        };
+        if recipient != device_id {
+            return Err(Error::Malformed("not this device's hint"));
+        }
+        let ours = enc_kid(&provider.public_key(enc_key_id)?)?;
+        if !crate::encoding::ct_eq(ours.as_bytes(), kid.as_bytes()) {
+            return Err(Error::Malformed("not this enc_key's hint"));
+        }
+        self.check_sealed().map_err(|_| Error::OpenFailed)?;
+        let sealed = self.object.sealed().ok_or(Error::OpenFailed)?;
+        let info = key_seal_info(&self.key, self.created_at, self.expires_at, device_id, kid)?;
+        let plain = provider.hpke_open(enc_key_id, &sealed.enc, &sealed.ct, &info, b"")?;
+        KeyPlain::parse(&plain)
+    }
+}
+
+fn key_identity(key: &KeyNeedKey, state: &KeyHintState) -> Identity {
+    match state {
+        KeyHintState::Open { device_id, .. } => Identity::KeyOpen {
+            key: key.clone(),
+            device_id: device_id.clone(),
+        },
+        KeyHintState::Resolved { .. } => Identity::KeyResolved { key: key.clone() },
+    }
+}
+
 // ------------------------------------------------------------- the book
 
 /// What happened to a hint offered to a [`HintBook`].
@@ -2658,6 +3274,9 @@ pub struct HintBook {
     /// accepted per task and device (a later hint dominates an earlier one).
     tasks: BTreeMap<Identity, TaskHint>,
     task_latest: BTreeMap<(TaskHintKey, String), u64>,
+    /// The accepted `key_needed` hints, open and resolved.
+    keys: BTreeMap<Identity, KeyHint>,
+    keys_resolved: BTreeSet<KeyNeedKey>,
 }
 
 impl HintBook {
@@ -2763,6 +3382,49 @@ impl HintBook {
             .collect()
     }
 
+    /// Offers a verified `key_needed` hint: a resolved hint dominates its
+    /// need's opens whatever order they arrive in; the same identity with
+    /// other bytes is [`Refusal::Duplicate`] (the first stays); a new one
+    /// must carry its sealed part if open, none if resolved
+    /// ([`KeyHint::check_sealed`]).
+    pub fn offer_key(&mut self, hint: KeyHint) -> std::result::Result<Accepted, Refusal> {
+        let identity = hint.identity();
+        if matches!(hint.state, KeyHintState::Open { .. }) && self.keys_resolved.contains(&hint.key)
+        {
+            return Ok(Accepted::IgnoredAfterResolved);
+        }
+        if let Some(stored) = self.keys.get(&identity) {
+            return if stored.object == hint.object {
+                Ok(Accepted::Idempotent)
+            } else {
+                Err(Refusal::Duplicate)
+            };
+        }
+        hint.check_sealed()?;
+        if matches!(hint.state, KeyHintState::Resolved { .. }) {
+            self.keys_resolved.insert(hint.key.clone());
+        }
+        self.keys.insert(identity, hint);
+        Ok(Accepted::Accepted)
+    }
+
+    /// The accepted `key_needed` hint with exactly these bytes, if any.
+    pub fn stored_key(&self, object: &SignedObject) -> Option<&KeyHint> {
+        self.keys.values().find(|h| h.object == *object)
+    }
+
+    pub fn is_key_resolved(&self, key: &KeyNeedKey) -> bool {
+        self.keys_resolved.contains(key)
+    }
+
+    /// The accepted open hints of a need.
+    pub fn key_opens(&self, key: &KeyNeedKey) -> Vec<&KeyHint> {
+        self.keys
+            .values()
+            .filter(|h| h.key == *key && matches!(h.state, KeyHintState::Open { .. }))
+            .collect()
+    }
+
     /// Offers a verified `task_status` hint: a later hint of the same task
     /// and device dominates an earlier one whatever order they arrive in
     /// (an earlier one after it: [`Accepted::IgnoredAfterResolved`],
@@ -2852,6 +3514,15 @@ impl HintBook {
             .collect();
         self.unlocks.retain(|_, h| live.contains(&h.key));
         self.unlocks_resolved.retain(|k| live.contains(k));
+        // A need goes with its last hint, as an unlock does.
+        let live: BTreeSet<KeyNeedKey> = self
+            .keys
+            .values()
+            .filter(|h| h.expires_at + CLIENT_SKEW_MS > now_ms)
+            .map(|h| h.key.clone())
+            .collect();
+        self.keys.retain(|_, h| live.contains(&h.key));
+        self.keys_resolved.retain(|k| live.contains(k));
         // A task's latest goes with its last hint (an earlier one is stale
         // by then too).
         self.tasks
@@ -3095,6 +3766,9 @@ pub struct RelayLedger {
     /// The `task_status` hints, by task and device (collapse id:
     /// `hint_id`).
     tasks: BTreeMap<(TaskHintKey, String), TaskRelayState>,
+    /// The `key_needed` hints' needs (collapse id: `need_id`), on an
+    /// unlock's schedule.
+    key_needs: BTreeMap<KeyNeedKey, UnlockRelayState>,
     /// Seens with no open yet, by identity, with their arrival order.
     pending: BTreeMap<Identity, (u64, Seen)>,
     applied_seens: BTreeSet<Identity>,
@@ -3129,6 +3803,15 @@ impl RelayLedger {
             };
             return (verdict, Some(stored.identity()));
         }
+        if let Some(stored) = self.book.stored_key(object) {
+            let verdict = match stored.state {
+                KeyHintState::Open { .. } if self.book.is_key_resolved(&stored.key) => {
+                    Verdict::IgnoredAfterResolved
+                }
+                _ => Verdict::Idempotent,
+            };
+            return (verdict, Some(stored.identity()));
+        }
         if let Some(stored) = self.book.stored_task(object) {
             let verdict = if self.book.is_task_superseded(stored) {
                 Verdict::IgnoredAfterResolved
@@ -3146,6 +3829,9 @@ impl RelayLedger {
         }
         if object.body().get("kind").and_then(Value::as_str) == Some(TASK_KIND) {
             return self.receive_task(object, log, now);
+        }
+        if object.body().get("kind").and_then(Value::as_str) == Some(KEY_KIND) {
+            return self.receive_key(object, log, now);
         }
         if object.body().get("kind").is_some() {
             return self.receive_alert(object, log, now);
@@ -3275,6 +3961,44 @@ impl RelayLedger {
                         .insert(device_id, (created_at, expires_at, now));
                 }
                 UnlockHintState::Resolved { .. } => unlock.resolved = true,
+            }
+        }
+        (verdict, Some(identity))
+    }
+
+    /// A `key_needed` hint arrives: verified as the relay does
+    /// ([`Verifier::Relay`]: the skew bound for an open), offered to the
+    /// book (a resolved dominating its opens, identical bytes idempotent,
+    /// other bytes under its identity refused, a missing or mismatched
+    /// sealed part refused) and scheduled for its custodian as an unlock's.
+    fn receive_key(
+        &mut self,
+        object: &SignedObject,
+        log: &Membership,
+        now: u64,
+    ) -> (Verdict, Option<Identity>) {
+        let hint = match KeyHint::verify_reporting(object, log, now, Verifier::Relay) {
+            Ok(h) => h,
+            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
+        };
+        let identity = hint.identity();
+        let key = hint.key.clone();
+        let (created_at, expires_at) = (hint.created_at, hint.expires_at);
+        let state = hint.state.clone();
+        let verdict = match self.book.offer_key(hint) {
+            Err(r) => return (Verdict::Refused(r), Some(identity)),
+            Ok(Accepted::Idempotent) => Verdict::Idempotent,
+            Ok(Accepted::IgnoredAfterResolved) => Verdict::IgnoredAfterResolved,
+            Ok(Accepted::Accepted) => Verdict::Accepted,
+        };
+        if verdict == Verdict::Accepted {
+            let need = self.key_needs.entry(key).or_default();
+            match state {
+                KeyHintState::Open { device_id, .. } => {
+                    need.recipients
+                        .insert(device_id, (created_at, expires_at, now));
+                }
+                KeyHintState::Resolved { .. } => need.resolved = true,
             }
         }
         (verdict, Some(identity))
@@ -3472,6 +4196,38 @@ impl RelayLedger {
                 }
             }
         }
+        for (key, u) in &mut self.key_needs {
+            if u.resolved {
+                if !u.replaced {
+                    u.replaced = true;
+                    for d in u.recipients.keys() {
+                        pushes.push(Push {
+                            device_id: d.clone(),
+                            kind: "replace",
+                            due_at: now,
+                            collapse_id: key.need_id.clone(),
+                        });
+                    }
+                }
+                continue;
+            }
+            for (d, (created_at, expires_at, accepted_at)) in &u.recipients {
+                for (stage, due) in stages(*created_at, device(d)) {
+                    if !stage.is_provider_push() || u.sent.contains(&(d.clone(), stage)) {
+                        continue;
+                    }
+                    if send_now(stage, due, now, *expires_at, false, false) {
+                        u.sent.insert((d.clone(), stage));
+                        pushes.push(Push {
+                            device_id: d.clone(),
+                            kind: stage.kind(),
+                            due_at: due.max(*accepted_at),
+                            collapse_id: key.need_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
         for ((key, d), t) in &mut self.tasks {
             for (stage, due) in stages(t.created_at, device(d)) {
                 if !stage.is_provider_push() || t.sent.contains(&stage) {
@@ -3521,6 +4277,25 @@ impl RelayLedger {
                         .min()
                 })
         });
+        let key_needs = self
+            .key_needs
+            .values()
+            .filter(|u| !u.resolved)
+            .flat_map(|u| {
+                u.recipients
+                    .iter()
+                    .filter_map(move |(d, (created_at, expires_at, _))| {
+                        stages(*created_at, device(d))
+                            .into_iter()
+                            .filter(|(s, due)| {
+                                s.is_provider_push()
+                                    && !u.sent.contains(&(d.clone(), *s))
+                                    && *due < guard(*expires_at)
+                            })
+                            .map(|(_, due)| due.max(now))
+                            .min()
+                    })
+            });
         let tasks = self.tasks.iter().filter_map(|((_, d), t)| {
             stages(t.created_at, device(d))
                 .into_iter()
@@ -3555,6 +4330,7 @@ impl RelayLedger {
             })
             .chain(alerts)
             .chain(unlocks)
+            .chain(key_needs)
             .chain(tasks)
             .min()
     }
@@ -3840,6 +4616,138 @@ pub fn close_unlocks(
     Ok(out)
 }
 
+/// One `key_needed` episode's push state on the host (e2e-encryption.md "K
+/// rotation v2 (#234)", "The `key_needed` push hint"): its identity and
+/// window (`created_at` + 15 minutes), the custodians it signed a hint for,
+/// and whether it was resolved. While a need lasts the host starts a new
+/// episode (a new `need_id`) as the previous window ends (Atem's reading
+/// R-14, the runtime's schedule); a window ending is not resolved, a need
+/// that ends is ([`HostKeyNeed::close`]).
+///
+/// - [`HostKeyNeed::open_hints`] signs one hint for each custodian at the
+///   head it is given that it hasn't hinted yet: all of them at the start;
+///   called again when the committed custodian set changes (a custodian
+///   promoted while the need is open gets its own hint), never twice to
+///   one. The first call's hints carry the episode's `created_at`; a later
+///   call's carry `now` and the episode's `expires_at`; nothing once it
+///   closed or its window passed.
+/// - [`HostKeyNeed::close`] signs its resolved hint once (with the first
+///   hints' window).
+///
+/// The sends and resends are [`Outbox::send_key_hints`]'s.
+#[derive(Debug, Clone)]
+pub struct HostKeyNeed {
+    pub key: KeyNeedKey,
+    pub created_at: u64,
+    pub expires_at: u64,
+    hinted: BTreeSet<String>,
+    opened: bool,
+    closed: bool,
+}
+
+impl HostKeyNeed {
+    /// The episode `key` started at `created_at`, open for 15 minutes.
+    /// `Err` for a `need_id` that isn't a UUID v4 or a time beyond 2^53−1.
+    pub fn new(key: KeyNeedKey, created_at: u64) -> Result<Self> {
+        let expires_at = created_at.saturating_add(MAX_HINT_LIFETIME_MS);
+        key_check(&key, created_at, expires_at)?;
+        Ok(HostKeyNeed {
+            key,
+            created_at,
+            expires_at,
+            hinted: BTreeSet::new(),
+            opened: false,
+            closed: false,
+        })
+    }
+
+    /// The open hints this call signs: one per custodian at `log`'s head not
+    /// hinted yet, by device id (see the type's doc for their times).
+    ///
+    /// The first call must come, and its hints go out, within 120 s of the
+    /// `created_at` given to [`HostKeyNeed::new`] ([`RELAY_SKEW_MS`]): the
+    /// relay refuses an open hint first seen further from its `created_at`,
+    /// so a host starts an episode only while its Station link carries relay
+    /// messages (a debug build asserts the call's time).
+    pub fn open_hints(
+        &mut self,
+        provider: &dyn KeyProvider,
+        host_key: &KeyId,
+        log: &Membership,
+        plain: &KeyPlain,
+        now: u64,
+    ) -> Result<Vec<SignedObject>> {
+        let created_at = if self.opened {
+            now.max(self.created_at)
+        } else {
+            debug_assert!(
+                now.abs_diff(self.created_at) <= RELAY_SKEW_MS,
+                "a need's first hints signed {} ms from its created_at",
+                now.abs_diff(self.created_at)
+            );
+            self.created_at
+        };
+        if self.closed || created_at >= self.expires_at {
+            return Ok(Vec::new());
+        }
+        let new: Vec<_> = custodians(log)
+            .into_iter()
+            .filter(|c| !self.hinted.contains(&c.device_id))
+            .collect();
+        let hints = new
+            .iter()
+            .map(|c| {
+                key_hint(
+                    provider,
+                    host_key,
+                    &self.key,
+                    created_at,
+                    self.expires_at,
+                    &c.device_id,
+                    &c.enc_key,
+                    plain,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.opened = true;
+        self.hinted.extend(new.into_iter().map(|c| c.device_id));
+        Ok(hints)
+    }
+
+    /// The resolved hint, the first time (`None` once it was closed).
+    pub fn close(
+        &mut self,
+        provider: &dyn KeyProvider,
+        host_key: &KeyId,
+        reason: KeyReason,
+        resolved_at: u64,
+    ) -> Result<Option<SignedObject>> {
+        if self.closed {
+            return Ok(None);
+        }
+        let object = key_resolved_hint(
+            provider,
+            host_key,
+            &self.key,
+            self.created_at,
+            self.expires_at,
+            reason,
+            resolved_at,
+        )?;
+        self.closed = true;
+        Ok(Some(object))
+    }
+
+    /// The custodians it signed a hint for, by device id.
+    pub fn hinted(&self) -> impl Iterator<Item = &String> {
+        self.hinted.iter()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Pending {
     object: SignedObject,
@@ -3944,6 +4852,26 @@ impl Outbox {
         push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
     }
 
+    /// Queues `key_needed` hints, open or resolved, resent like any hint
+    /// until their identity is acknowledged, their need's resolved hint is,
+    /// or `expires_at + 300 s` passes; returns the `push_hint` message to
+    /// send now.
+    pub fn send_key_hints(&mut self, hints: &[KeyHint], now: u64) -> Value {
+        for h in hints {
+            self.order += 1;
+            self.pending.insert(
+                h.identity(),
+                Pending {
+                    object: h.object.clone(),
+                    next_at: now + RESEND_MS,
+                    live_until: h.expires_at + CLIENT_SKEW_MS,
+                    order: self.order,
+                },
+            );
+        }
+        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
+    }
+
     /// Queues a seen; returns the `push_seen` message to send now.
     pub fn send_seen(&mut self, seen: &Seen, expires_at: u64, now: u64) -> Value {
         self.order += 1;
@@ -3970,6 +4898,9 @@ impl Outbox {
                 }
                 Identity::UnlockResolved { key } => {
                     self.pending.retain(|id, _| id.unlock_key() != Some(key));
+                }
+                Identity::KeyResolved { key } => {
+                    self.pending.retain(|id, _| id.key_need() != Some(key));
                 }
                 _ => {}
             }
