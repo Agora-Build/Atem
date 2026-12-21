@@ -13,10 +13,13 @@
 //!   grown: written (atomically, `write_private`) before a book whose
 //!   retired kids grew, raised again from the book whenever the book holds
 //!   a kid it lacks, and read with every book (what the host treats as
-//!   retired is the union). It survives `atem unpair` and every rotation:
-//!   nothing removes it, and no command lowers it. One that doesn't read
-//!   is rebuilt failing closed (every listed kid but the current one
-//!   retired), never taken for empty;
+//!   retired is the union). It survives every rotation and no command
+//!   lowers it; `atem unpair` removes it with the book (the next pairing
+//!   draws fresh device keys and starts both fresh). One whose content
+//!   doesn't read is rebuilt failing closed (every listed kid but the
+//!   current one retired), never taken for empty; one that can't be read
+//!   (an I/O error) fails the request, which is tried again, and nothing is
+//!   written or wiped meanwhile;
 //! - the cred agent wipes a retired kid's `K` from its sealed file as soon
 //!   as it holds it unlocked (rows under it were migrated before the `on`
 //!   that retired it), so the flag is never the only barrier.
@@ -46,16 +49,41 @@ struct RetiredFile {
     accounts: BTreeMap<String, Vec<String>>,
 }
 
-/// The file at `path` (empty when there is none), or why it doesn't read:
-/// another version, a kid list not sorted or not each once, an empty kid,
-/// more than [`MAX_KEPT`] kids of an account.
-pub fn load(path: &std::path::Path) -> std::result::Result<Retired, String> {
+/// Why the file couldn't be taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloorError {
+    /// It couldn't be read (an I/O error other than its absence): the
+    /// request fails and is tried again, nothing written or wiped (review
+    /// 1 of PR B, M1).
+    Unread(String),
+    /// Its content doesn't read: rebuilt failing closed ([`raise`]).
+    Damaged(String),
+}
+
+impl FloorError {
+    pub fn text(&self) -> &str {
+        match self {
+            FloorError::Unread(text) | FloorError::Damaged(text) => text,
+        }
+    }
+}
+
+/// The file at `path` (empty when there is none), or why it couldn't be
+/// read, or why its content doesn't read: another version, a kid that isn't
+/// 8 lowercase hex, a kid list not sorted or not each once, more than
+/// [`MAX_KEPT`] kids of an account.
+pub fn load(path: &std::path::Path) -> std::result::Result<Retired, FloorError> {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Retired::new()),
-        Err(error) => return Err(format!("{} can't be read: {error}", path.display())),
+        Err(error) => {
+            return Err(FloorError::Unread(format!(
+                "{} can't be read: {error}",
+                path.display()
+            )));
+        }
     };
-    let unreadable = |why: &str| format!("{} doesn't read: {why}", path.display());
+    let unreadable = |why: &str| FloorError::Damaged(format!("{} doesn't read: {why}", path.display()));
     let file: RetiredFile =
         serde_json::from_slice(&raw).map_err(|error| unreadable(&error.to_string()))?;
     if file.version != 1 {
@@ -64,11 +92,11 @@ pub fn load(path: &std::path::Path) -> std::result::Result<Retired, String> {
     let mut retired = Retired::new();
     for (account, kids) in file.accounts {
         if kids.len() > MAX_KEPT
-            || kids.iter().any(String::is_empty)
+            || kids.iter().any(|kid| !atem_client::credentials::statements::kid_ok(kid))
             || kids.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(unreadable(&format!(
-                "{account}'s kids aren't sorted, each once, at most {MAX_KEPT}"
+                "{account}'s kids aren't 8 lowercase hex, sorted, each once, at most {MAX_KEPT}"
             )));
         }
         retired.insert(account, kids.into_iter().collect());
@@ -78,6 +106,7 @@ pub fn load(path: &std::path::Path) -> std::result::Result<Retired, String> {
 
 /// Adds `kids` to `account`'s retired kids, under `state.lock`, unless the
 /// file has them all: written atomically before this returns. A file that
+/// can't be read fails it (nothing written: tried again); one whose content
 /// doesn't read is replaced by one naming `account`'s `fail_closed` kids
 /// (every listed kid but the current one) with `kids`, every other
 /// account's dropped (their keys are wiped anyway: the cred agent keeps
@@ -93,7 +122,8 @@ pub fn raise(
     let _lock = TrustStore::lock(&paths.trust)?;
     let (mut retired, rebuilt) = match load(&paths.retired_kids) {
         Ok(retired) => (retired, false),
-        Err(why) => {
+        Err(FloorError::Unread(why)) => bail!("{why}"),
+        Err(FloorError::Damaged(why)) => {
             eprintln!(
                 "cred agent: {why}; rebuilt with every listed account key but the current one retired"
             );
@@ -191,5 +221,13 @@ mod tests {
             load(&paths.retired_kids).unwrap(),
             Retired::from([("acct".into(), set(&["89abcdef", "fedcba98"]))])
         );
+        // One that can't be read (here a directory) fails the raise and is
+        // left as it is: tried again, never rebuilt (review 1 of PR B, M1).
+        std::fs::remove_file(&paths.retired_kids).unwrap();
+        std::fs::create_dir(&paths.retired_kids).unwrap();
+        assert!(matches!(load(&paths.retired_kids), Err(FloorError::Unread(_))));
+        assert!(raise(&paths, "acct", &set(&["89abcdef"]), &all, &set(&[])).is_err());
+        assert!(paths.retired_kids.is_dir());
+        std::fs::remove_dir(&paths.retired_kids).unwrap();
     }
 }

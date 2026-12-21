@@ -694,6 +694,25 @@ fn a_damaged_floor_is_rebuilt_failing_closed() {
     assert_eq!(device.agent.key_status().unwrap().status.retired, [A]);
 }
 
+/// A floor that can't be read (an I/O error, here a directory in its place)
+/// is never rebuilt and wipes nothing (review 1 of PR B, M1): the older kid
+/// is refused while it lasts, and opens again once it reads.
+#[test]
+fn an_unread_floor_fails_closed_without_rebuilding_or_wiping() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
+    let old = seal(&device, b"old");
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
+    std::fs::create_dir(&device.paths.retired_kids).unwrap();
+    assert!(open(&device, &old).is_err(), "refused while it doesn't read");
+    assert_eq!(device.agent.key_status().unwrap().status.retired, [A]);
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B, A], "nothing wiped");
+    assert!(device.paths.retired_kids.is_dir(), "never rebuilt");
+    std::fs::remove_dir(&device.paths.retired_kids).unwrap();
+    assert_eq!(open(&device, &old).unwrap(), b"old");
+}
+
 /// A damaged key book stops `K` (every key request and `Crypt`), nothing
 /// else: the device keys and the agent's other requests still work.
 #[test]

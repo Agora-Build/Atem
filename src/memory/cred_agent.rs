@@ -638,7 +638,8 @@ struct ListCache {
 }
 
 /// cred/retired_kids.json read (`memory::retired_kids`), or why it doesn't.
-type FloorView = std::result::Result<crate::memory::retired_kids::Retired, String>;
+type FloorView =
+    std::result::Result<crate::memory::retired_kids::Retired, crate::memory::retired_kids::FloorError>;
 
 /// A `FloorView` and the file version it was read from.
 struct FloorCache {
@@ -995,7 +996,11 @@ impl CredAgent {
                         .get(account)
                         .is_none_or(|kept| !book.retired().is_subset(kept))
             }
-            Err(_) => true,
+            // Not read (an I/O error): the request fails and is tried
+            // again, nothing written or wiped (review 1 of PR B, M1);
+            // `status_of` fails closed meanwhile.
+            Err(crate::memory::retired_kids::FloorError::Unread(why)) => bail!("{why}"),
+            Err(crate::memory::retired_kids::FloorError::Damaged(_)) => true,
         };
         if behind {
             let listed = listed_kids(list).to_vec();
