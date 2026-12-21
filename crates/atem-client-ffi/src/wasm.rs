@@ -3480,6 +3480,11 @@ impl PushHint {
     pub fn alert(&self) -> JsResult<JsValue> {
         ok(self.0.alert())
     }
+    /// The task a `task_status` hint is about (`{accountId, genesisHash,
+    /// hostId, hostTrustGen, hintId}`).
+    pub fn task(&self) -> JsResult<JsValue> {
+        ok(self.0.task())
+    }
     pub fn state(&self) -> JsResult<JsValue> {
         to_js(&self.0.state())
     }

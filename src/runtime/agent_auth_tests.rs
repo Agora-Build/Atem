@@ -1016,6 +1016,7 @@ fn a_status_check_that_hangs_is_not_checked() {
 /// the pipes hold, at once.
 #[test]
 fn a_status_check_never_waits_for_a_pipe_held_outside_its_group() {
+    crate::test_profile::python_ready();
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
     // `setsid` with no utility of its own on macOS: Python's.
@@ -1168,6 +1169,7 @@ fn oauth_check_runs_the_settings_check_first() {
 /// do, by `FAKE_AUTH_STATUS`.
 #[test]
 fn the_fake_clis_answer_the_status_check() {
+    crate::test_profile::python_ready();
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let (dir, home, workspace) = settings_home(None);
     let private = private_root(dir.path());
@@ -1418,6 +1420,7 @@ fn decide_checks_a_credentials_launchs_settings() {
 /// reports signed in. A wrong code doesn't sign in.
 #[test]
 fn the_fake_clis_sign_in() {
+    crate::test_profile::python_ready();
     use crate::runtime::sign_in::{SignIn, SignInConfig, SignInProvider, SignInState};
     use atem_client::session::agent_options::SignInKind;
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");

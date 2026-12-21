@@ -2633,6 +2633,82 @@ fun main(args: Array<String>) {
         eq(acks.map { Json.parse(it) }, push["outcome_unknown_acks"].arr())
         throwsCode("malformed") { verified(push["open"][0]).alert() }
     }
+    // The task_status hints (designs/offline-tasks.md §4.4).
+    check("task_status hints verify and open for their sender only") {
+        push["task_status"].arr().forEachIndexed { i, h ->
+            val d = push["task_status_details"][i]
+            val hint = verifyPushHint(Json.write(h), logL(), nowP, PushVerifier.CLIENT)
+            eq(hint.state(), HintStateInfo.TaskStatus(d["device_id"].s(), d["enc_kid"].s(), d["sealed_hash"].s()))
+            eq(hex(signedObjectInfo(Json.write(h)).signingInput), d["signing_input_hex"])
+            hint.checkSealed()
+            eq(hint.createdAt(), h["body"]["created_at"].l().toULong())
+            eq(hint.expiresAt(), h["body"]["expires_at"].l().toULong())
+            val b = h["body"]
+            eq(hint.task(), TaskHintRef(b["account_id"].s(), b["genesis_hash"].s(), b["host_id"].s(), b["host_trust_gen"].l().toULong(), b["hint_id"].s()))
+            throwsCode("malformed") { hint.approval() }
+            throwsCode("malformed") { hint.alert() }
+            eq(Json.parse(hint.ackJson()), push["task_status_acks"][i])
+            val device = d["device_id"].s()
+            val keysJdk = JdkKeys()
+            keysJdk.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+            val f = d["facts"]
+            eq(hint.open(keysJdk, "enc", device), HintContent.TaskStatus(f["task_id"].s(), f["state"].s(), f["detail"].s()))
+            val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
+            throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
+        }
+    }
+    check("task_status hints: refusals, a later hint dominating, refused facts and acks") {
+        val hints = push["task_status"].arr()
+        fun verdict(offer: HintOffer) = when (offer) {
+            HintOffer.ACCEPTED -> "accepted"
+            HintOffer.IDEMPOTENT -> "idempotent"
+            HintOffer.IGNORED_AFTER_RESOLVED -> "ignored_after_resolved"
+        }
+        for (c in push["task_status_invalid"].arr()) {
+            for (field in listOf("client", "relay")) {
+                val v = if (field == "client") PushVerifier.CLIENT else PushVerifier.RELAY
+                val at = c["now"].l().toULong()
+                val book = PushHintBook()
+                for (i in c["book"].arr()) book.offer(verifyPushHint(Json.write(hints[(i as Long).toInt()]), logL(), at, v))
+                val got = try {
+                    verdict(book.offer(verifyPushHint(Json.write(c["hint"]), logL(), at, v)))
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
+                eq(got, c[field], "${c["name"]} ($field)")
+            }
+        }
+        for (seq in push["task_status_sequences"].arr()) {
+            val book = PushHintBook()
+            val verdicts = seq["hints"].arr().map {
+                verdict(book.offer(verifyPushHint(Json.write(hints[(it as Long).toInt()]), logL(), nowP, PushVerifier.RELAY)))
+            }
+            eq(verdicts, seq["verdicts"], seq["name"].s())
+        }
+        // Well signed and well sealed, but sealed facts the sender refuses:
+        // verified and kept, refused at open.
+        for (c in push["task_status_invalid_facts"].arr()) {
+            for (verifier in listOf(PushVerifier.CLIENT, PushVerifier.RELAY)) {
+                verifyPushHint(Json.write(c["hint"]), logL(), nowP, verifier)
+            }
+            val hint = verifyPushHint(Json.write(c["hint"]), logL(), nowP, PushVerifier.CLIENT)
+            hint.checkSealed()
+            val device = c["device_id"].s()
+            val keysFor = JdkKeys()
+            keysFor.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+            throwsCode(c["code"].s()) { hint.open(keysFor, "enc", device) }
+        }
+        // The unlock verifier refuses a task hint; an approval hint names no task.
+        throwsCode("malformed") { verifyUnlockHint(Json.write(hints[0]), logL(), nowP, PushVerifier.CLIENT) }
+        throwsCode("malformed") { verifyPushHint(Json.write(push["open"][0]), logL(), nowP, PushVerifier.CLIENT).task() }
+        // The ack entries, and those of the kind that don't read.
+        val acks = hints.map { verifyPushHint(Json.write(it), logL(), nowP, PushVerifier.CLIENT).ackJson() }
+        eq(parsePushAck(pushAckMessage(acks)), acks)
+        eq(acks.map { Json.parse(it) }, push["task_status_acks"].arr())
+        for (c in push["task_status_invalid_acks"].arr()) {
+            throwsCode("malformed") { pushAckMessage(listOf(Json.write(c["ack"]))) }
+        }
+    }
     check("resolved and seen") {
         val r = verifyPushHint(Json.write(push["resolved"]), logL(), nowP, PushVerifier.CLIENT)
         eq(r.state(), HintStateInfo.Resolved("answered_remote", push["resolved"]["body"]["resolved_at"].l().toULong()))

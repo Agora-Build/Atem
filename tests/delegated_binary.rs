@@ -81,6 +81,8 @@ struct Rig {
     alerts: bool,
     /// With the hook, `host.senders` too.
     senders: bool,
+    /// With the hook, `host.task_hints` too (designs/offline-tasks.md §4.4).
+    task_hints: bool,
     /// With the hook, `host.native_mail` (which `host.delegated` brings,
     /// designs/offline-tasks.md §3.1); off: `-host.native_mail`, the
     /// behaviour before it.
@@ -151,6 +153,7 @@ impl Rig {
             hook: true,
             alerts: false,
             senders: false,
+            task_hints: false,
             native_mail: true,
             context: false,
         }
@@ -261,6 +264,9 @@ impl Rig {
             }
             if self.senders {
                 features.push_str(",host.senders");
+            }
+            if self.task_hints {
+                features.push_str(",host.task_hints");
             }
             if !self.native_mail {
                 features.push_str(",-host.native_mail");
@@ -3898,4 +3904,199 @@ fn host_senders_keep_one_pending_key_across_a_restart() {
         json!({"op": "host_enc_key_new", "request_id": uuid()}),
     );
     assert_eq!(refused["code"], "forbidden", "{refused}");
+}
+
+// ── The task hint (designs/offline-tasks.md §4.4, row 9) ──
+
+/// The next `push_hint` the host sends the relay within `wait` that carries
+/// `task_status` hints: their bytes as sent, each verified as a client does
+/// at the host's clock now.
+fn task_hints_within(
+    r: &mut Router,
+    rig: &Rig,
+    wait: Duration,
+) -> Option<Vec<(Value, atem_client::push::TaskHint)>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let v = r.other_within(left)?;
+        if v["type"] != "relay" || v["op"] != "push_hint" {
+            continue;
+        }
+        let hints: Vec<_> = v["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["body"]["kind"] == atem_client::push::TASK_KIND)
+            .map(|h| {
+                let object = atem_client::SignedObject::parse(h.to_string().as_bytes()).unwrap();
+                let now = rig
+                    .clock
+                    .as_ref()
+                    .map_or_else(|| r9log::host_now().wall_ms, HostClock::wall);
+                let hint = atem_client::push::TaskHint::verify(
+                    &object,
+                    &rig.log.log,
+                    now,
+                    atem_client::push::Verifier::Client,
+                )
+                .unwrap();
+                (h.clone(), hint)
+            })
+            .collect();
+        if !hints.is_empty() {
+            return Some(hints);
+        }
+    }
+}
+
+/// The task hint the host sends next (within [`WAIT`]): exactly one.
+fn next_task_hint(r: &mut Router, rig: &Rig) -> (Value, atem_client::push::TaskHint) {
+    let mut hints = task_hints_within(r, rig, WAIT).expect("a task_status hint");
+    assert_eq!(hints.len(), 1, "one hint");
+    hints.remove(0)
+}
+
+/// Task `tid`'s `hint_id`, as its row keeps it.
+fn hint_id_of(rig: &Rig, tid: &Value) -> Option<String> {
+    host_db(rig)
+        .query_row(
+            "SELECT hint_id FROM work WHERE id=?1",
+            [tid.as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// What the phone opens of `hint`: the task, its state and detail.
+fn opened(rig: &Rig, hint: &atem_client::push::TaskHint) -> atem_client::push::TaskPlain {
+    hint.open(&rig.log.keys, &r9log::enc(PHONE), PHONE)
+        .expect("the phone opens its hint")
+}
+
+/// Designs/offline-tasks.md §4.4 (row 9; `host.task_hints`, the debug hook
+/// only for now), in the real runtime: the welcome lists `host.task_hints`;
+/// the phone's task gets a `hint_id` (never its task id), and the phone,
+/// its sender, alone gets a sealed `task_status` hint at the admission (its
+/// state not settled) and one at the settling (`completed`, a later
+/// `created_at`, the same `hint_id`), nothing of the task in clear. Each is
+/// resent with the same bytes as the host clock passes 10 s, until the relay
+/// acknowledges it; then never again.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_HOST_CLOCK hooks"
+)]
+fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
+    use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
+    let mut rig = Rig::prepared(4 * HOUR, false);
+    rig.task_hints = true;
+    rig.with_station();
+    rig.with_clock();
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    rig.station_online(false);
+    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
+    let launch = svc.session(&mut r, &rig);
+    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
+    assert!(
+        phone
+            .a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == TASK_HINTS_FEATURE)
+    );
+    let t = task(IDS, &launch, "TASK_HINTED", HOUR);
+    assert_eq!(enqueue(&mut phone, &mut r, &t)["state"], "queued");
+    let hint_id = hint_id_of(&rig, &t["task_id"]).expect("its hint_id");
+    assert_ne!(hint_id.as_str(), t["task_id"].as_str().unwrap());
+    // The admission's hint.
+    let (bytes, admitted) = next_task_hint(&mut r, &rig);
+    assert!(!bytes.to_string().contains(t["task_id"].as_str().unwrap()));
+    assert_eq!(admitted.device_id(), PHONE);
+    assert_eq!(admitted.key().hint_id, hint_id);
+    let plain = opened(&rig, &admitted);
+    assert_eq!(plain.task_id, t["task_id"].as_str().unwrap());
+    assert!(!plain.state.terminal(), "{plain:?}");
+    assert!(admitted.open(&rig.log.keys, &r9log::enc(MAC), MAC).is_err());
+    // Not acknowledged: the same bytes again, 10 s on.
+    rig.clock().advance(10_000);
+    let again = within_bytes(&mut r, &rig, &bytes);
+    assert_eq!(again, bytes);
+    r.send_raw(atem_client::push::push_ack(&[admitted.identity()]).to_string());
+    std::thread::sleep(Duration::from_millis(500));
+    while r.other_within(Duration::from_millis(100)).is_some() {}
+    rig.clock().advance(20_000);
+    assert!(
+        task_hints_within(&mut r, &rig, Duration::from_secs(2)).is_none(),
+        "acknowledged: never again"
+    );
+    // Its turn ends: the settling's hint.
+    in_turn(&rig, &t["task_id"], "TASK_HINTED");
+    complete_turn(&rig, &t["task_id"]);
+    let (bytes, settled) = next_task_hint(&mut r, &rig);
+    assert_eq!(settled.device_id(), PHONE);
+    assert_eq!(settled.key(), admitted.key());
+    assert!(settled.created_at() > admitted.created_at());
+    let plain = opened(&rig, &settled);
+    assert_eq!(plain.state, WorkState::Completed);
+    assert_eq!(plain.detail, stored(&rig, &t["task_id"])["detail"]);
+    rig.clock().advance(10_000);
+    assert_eq!(within_bytes(&mut r, &rig, &bytes), bytes);
+    r.send_raw(atem_client::push::push_ack(&[settled.identity()]).to_string());
+    std::thread::sleep(Duration::from_millis(500));
+    while r.other_within(Duration::from_millis(100)).is_some() {}
+    rig.clock().advance(20_000);
+    assert!(task_hints_within(&mut r, &rig, Duration::from_secs(2)).is_none());
+}
+
+/// The resend of `bytes` (a task hint as sent), within [`WAIT`].
+fn within_bytes(r: &mut Router, rig: &Rig, bytes: &Value) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "never resent");
+        if let Some(hints) = task_hints_within(r, rig, left)
+            && let Some((h, _)) = hints.into_iter().find(|(h, _)| h == bytes)
+        {
+            return h;
+        }
+    }
+}
+
+/// `host.task_hints` off (the hook's `host.delegated` alone, as every
+/// release build runs): the welcome doesn't list it, and the phone's task is
+/// hinted neither at its admission nor at its settling.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
+)]
+fn no_task_hint_without_the_hook() {
+    use atem_client::session::host_work::TASK_HINTS_FEATURE;
+    let mut rig = Rig::prepared(4 * HOUR, false);
+    rig.with_station();
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    rig.station_online(false);
+    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
+    let launch = svc.session(&mut r, &rig);
+    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
+    assert!(
+        !phone
+            .a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == TASK_HINTS_FEATURE)
+    );
+    let t = task(IDS, &launch, "NOT_HINTED", HOUR);
+    assert_eq!(enqueue(&mut phone, &mut r, &t)["state"], "queued");
+    in_turn(&rig, &t["task_id"], "NOT_HINTED");
+    complete_turn(&rig, &t["task_id"]);
+    within("the task completed", || {
+        stored(&rig, &t["task_id"])["state"] == "completed"
+    });
+    assert!(task_hints_within(&mut r, &rig, Duration::from_secs(2)).is_none());
 }

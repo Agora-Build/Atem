@@ -1679,3 +1679,503 @@ fn an_ended_alerts_only_queued_resend_leaves_nothing_to_send() {
     assert!(texts.is_empty(), "{texts:?}");
     assert_eq!(push.status(wall).pending, 0);
 }
+
+// ── `task_status` hints (designs/offline-tasks.md §4.4; host.task_hints) ──
+
+use super::push::{MAX_TASKS, TASK_HINT_LIFETIME_MS, TaskStatusFact};
+use atem_client::KeyProvider as _;
+use atem_client::push::{TaskHint, TaskHintKey, TaskPlain};
+use atem_client::session::host_work::WorkState;
+
+/// The rig with `host.delegated` and `host.task_hints` on and hosting on
+/// (the welcome lists `host.task_hints`).
+fn task_rig() -> Rig {
+    let mut rig = Rig::new();
+    rig.engine.set_delegated_features(true, false);
+    rig.engine.set_task_hints_feature(true);
+    rig.engine.enable_host_work(true);
+    rig
+}
+
+const HINT_ID: &str = "0f1e2d3c-4b5a-4968-8778-a6b5c4d3e2f1";
+const TASK_ID: &str = "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a";
+
+fn task_fact(device: &str, state: WorkState, detail: &str) -> TaskStatusFact {
+    TaskStatusFact {
+        hint_id: HINT_ID.into(),
+        device_id: device.into(),
+        task_id: TASK_ID.into(),
+        state,
+        detail: detail.into(),
+    }
+}
+
+/// The record is committed: the bridge hands the fact to the engine.
+fn hint_task(rig: &mut Rig, fact: &TaskStatusFact) {
+    rig.with_parts(|e, p| e.task_status(fact, p));
+}
+
+/// The `task_status` hints of a `push_hint`, verified as a client does.
+fn task_hints(rig: &Rig, message: &Value) -> Vec<TaskHint> {
+    assert_eq!(message["op"], "push_hint", "{message}");
+    message["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            TaskHint::verify(
+                &object(h),
+                &rig.log.log,
+                rig.now.host.wall_ms,
+                Verifier::Client,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// Designs/offline-tasks.md §4.4: a native task's admission sends one hint,
+/// to its sender alone (never the Mac, which holds `control` too), named by
+/// its `hint_id`, the task, state and detail sealed to the sender (none of
+/// them in clear), its window 900 s; resent with the same bytes every 10 s
+/// until acknowledged; the same facts again sign nothing. Its settling sends
+/// a later hint, under the same `hint_id`, which replaces the admission's
+/// still unacknowledged (its resends end): the later one's `created_at` is
+/// after it, bumped when the clock reads the same.
+#[test]
+fn a_task_hint_goes_to_its_sender_alone_until_acknowledged() {
+    let mut rig = task_rig();
+    rig.link_up();
+    let admitted = task_fact("dev-phone", WorkState::Queued, "");
+    hint_task(&mut rig, &admitted);
+    let out = rig.relay_out();
+    assert_eq!(out.len(), 1, "{out:?}");
+    let text = out[0].to_string();
+    for clear in [TASK_ID, "queued"] {
+        assert!(!text.contains(clear), "{clear} in clear: {text}");
+    }
+    let hs = task_hints(&rig, &out[0]);
+    assert_eq!(hs.len(), 1);
+    let first = hs[0].clone();
+    assert_eq!(first.device_id(), "dev-phone");
+    assert_eq!(
+        first.key(),
+        &TaskHintKey::new(&rig.log.log, super::tests::HOST, 1, HINT_ID)
+    );
+    assert_eq!(first.created_at(), rig.now.host.wall_ms);
+    assert_eq!(
+        first.expires_at() - first.created_at(),
+        TASK_HINT_LIFETIME_MS
+    );
+    assert_eq!(
+        first
+            .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
+            .unwrap(),
+        TaskPlain {
+            task_id: TASK_ID.into(),
+            state: WorkState::Queued,
+            detail: String::new(),
+        }
+    );
+    assert!(first.open(&rig.log.keys, &enc(MAC), MAC).is_err());
+    // The same facts again: nothing new.
+    hint_task(&mut rig, &admitted);
+    assert!(rig.relay_out().is_empty());
+    rig.advance(9_000);
+    assert!(rig.relay_out().is_empty(), "not before 10 s");
+    rig.advance(1_000);
+    let resent = rig.relay_out();
+    assert_eq!(resent[0]["hints"], out[0]["hints"], "the same bytes");
+    // Its settling, at the same host clock reading: a later hint replaces
+    // the admission's.
+    let settled = task_fact(
+        "dev-phone",
+        WorkState::Completed,
+        "turn done; its final answer is the reply",
+    );
+    let wall = rig.now.host.wall_ms;
+    hint_task(&mut rig, &settled);
+    hint_task(&mut rig, &settled);
+    let out = rig.relay_out();
+    assert_eq!(out.len(), 1, "{out:?}");
+    let second = task_hints(&rig, &out[0]).remove(0);
+    assert_eq!(second.key(), first.key());
+    assert!(second.created_at() > first.created_at());
+    assert!(second.created_at() >= wall);
+    assert_eq!(
+        second
+            .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
+            .unwrap()
+            .state,
+        WorkState::Completed
+    );
+    rig.advance(10_000);
+    let resent = rig.relay_out();
+    assert_eq!(resent.len(), 1);
+    assert_eq!(resent[0]["hints"], out[0]["hints"], "the settling's only");
+    // Acknowledged: no resend; the task's hint is still tracked (its next
+    // one would come after it) until its window ends.
+    rig.relay_in(&ack(&[second.identity()]));
+    rig.advance(10_000);
+    assert!(rig.relay_out().is_empty());
+    assert!(rig.engine.push.tracks_task(HINT_ID));
+    rig.advance(TASK_HINT_LIFETIME_MS + 300_000);
+    assert!(!rig.engine.push.tracks_task(HINT_ID));
+}
+
+/// Signed and first sent only while the welcome lists `host.task_hints`
+/// (hosting on, the hook's features on), never while push is suppressed,
+/// and only to a sender that is a native member holding `control` at the
+/// head (not a service, not a device demoted or removed); a hint already
+/// made is resent whatever the welcome lists then.
+#[test]
+fn a_task_hint_needs_host_task_hints_and_a_recipient() {
+    use atem_client::session::host_work::TASK_HINTS_FEATURE;
+    let mut rig = Rig::with(|log| {
+        log.add_native("dev-viewer", &["view"]);
+    });
+    rig.engine.set_delegated_features(true, false);
+    rig.engine.enable_host_work(true);
+    rig.link_up();
+    assert!(
+        !rig.engine
+            .advertised_features()
+            .iter()
+            .any(|f| f == TASK_HINTS_FEATURE)
+    );
+    hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
+    assert!(rig.relay_out().is_empty(), "host.task_hints off");
+    rig.engine.set_task_hints_feature(true);
+    assert!(
+        rig.engine
+            .advertised_features()
+            .iter()
+            .any(|f| f == TASK_HINTS_FEATURE)
+    );
+    rig.engine.enable_host_work(false);
+    assert!(
+        !rig.engine
+            .advertised_features()
+            .iter()
+            .any(|f| f == TASK_HINTS_FEATURE)
+    );
+    hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
+    assert!(rig.relay_out().is_empty(), "hosting off");
+    rig.engine.enable_host_work(true);
+    for device in ["svc-bot", "dev-viewer", "dev-gone"] {
+        hint_task(&mut rig, &task_fact(device, WorkState::Queued, ""));
+        assert!(rig.relay_out().is_empty(), "{device}");
+    }
+    hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
+    let out = rig.relay_out();
+    assert_eq!(out.len(), 1);
+    // Made: resent once the welcome no longer lists it.
+    rig.engine.set_task_hints_feature(false);
+    rig.advance(10_000);
+    assert_eq!(rig.relay_out()[0]["hints"], out[0]["hints"]);
+    // Its sender demoted below `control`: never sent again.
+    rig.engine.set_task_hints_feature(true);
+    rig.connect(
+        "mac",
+        atem_client::connect::Identity::native(MAC, r9log::auth(MAC)),
+    );
+    let demotion = rig.log.set_native_roles("dev-phone", &["view"]);
+    carry(&mut rig, "mac", &demotion);
+    assert_eq!(rig.engine.push_status(rig.now.host.wall_ms).pending, 0);
+    rig.advance(10_000);
+    assert!(rig.relay_out().is_empty());
+}
+
+/// A detail longer than the hint's bound is cut back to a whole character
+/// within 256 bytes, a line break a space and its other control and format
+/// characters left out; the task's own detail stays whole (`work_query`).
+#[test]
+fn a_task_hint_cuts_a_long_detail() {
+    let mut rig = task_rig();
+    rig.link_up();
+    let detail = format!("two\nlines\u{200b}{}", "é".repeat(300));
+    hint_task(
+        &mut rig,
+        &task_fact("dev-phone", WorkState::Failed, &detail),
+    );
+    let out = rig.relay_out();
+    let opened = task_hints(&rig, &out[0])[0]
+        .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
+        .unwrap();
+    assert!(opened.detail.starts_with("two linesé"));
+    assert!(opened.detail.len() <= 256 && opened.detail.len() >= 255);
+}
+
+/// Bounded apart from the approvals and the alerts: at most `MAX_TASKS`
+/// tasks tracked; one whose hints are published is never forgotten for
+/// room (a newer task goes unhinted, counted), an unpublished one (the link
+/// was down) makes room for a newer; a tracked task's later hint always
+/// goes; a re-pin drops them all.
+#[test]
+fn task_hints_are_bounded_and_a_published_one_is_never_forgotten() {
+    let rig = task_rig();
+    let wall = rig.now.host.wall_ms;
+    let m = rig.m.as_ref().unwrap();
+    let signer = || Signer {
+        log: m.membership(),
+        key: &rig.key,
+    };
+    let enc_key = rig.log.keys.public_key(&enc("dev-phone")).unwrap();
+    let key = |n: usize| {
+        TaskHintKey::new(
+            m.membership(),
+            super::tests::HOST,
+            1,
+            &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
+        )
+    };
+    let plain = |state| TaskPlain {
+        task_id: TASK_ID.into(),
+        state,
+        detail: String::new(),
+    };
+    let mut push = HostPush::default();
+    push.link_up(None, wall);
+    for n in 0..MAX_TASKS + 3 {
+        push.task_status(
+            key(n),
+            "dev-phone",
+            &enc_key,
+            plain(WorkState::Queued),
+            Some(signer()),
+            wall,
+        );
+    }
+    assert_eq!(push.status(wall).pending, MAX_TASKS);
+    assert_eq!(push.unhinted_tasks(), 3);
+    assert!(!push.tracks_task(&key(MAX_TASKS).hint_id));
+    // A tracked task's settling goes.
+    push.task_status(
+        key(0),
+        "dev-phone",
+        &enc_key,
+        plain(WorkState::Completed),
+        Some(signer()),
+        wall,
+    );
+    assert_eq!(push.status(wall).pending, MAX_TASKS);
+    assert_eq!(push.unhinted_tasks(), 3);
+    push.reset();
+    assert_eq!(push.status(wall).pending, 0);
+    assert!(!push.tracks_task(&key(0).hint_id));
+    // Unpublished (the link down): the oldest makes room for a newer one.
+    let mut push = HostPush::default();
+    push.link_up(None, wall);
+    push.link_down();
+    for n in 0..MAX_TASKS + 1 {
+        push.task_status(
+            key(n),
+            "dev-phone",
+            &enc_key,
+            plain(WorkState::Queued),
+            Some(signer()),
+            wall,
+        );
+    }
+    assert!(!push.tracks_task(&key(0).hint_id), "the oldest unpublished");
+    assert!(push.tracks_task(&key(MAX_TASKS).hint_id));
+    assert_eq!(push.unhinted_tasks(), 0);
+    // Suppressed: nothing signed, everything dropped.
+    assert!(push.suppress(Some("journal halted")));
+    assert_eq!(push.status(wall).pending, 0);
+    push.task_status(
+        key(1),
+        "dev-phone",
+        &enc_key,
+        plain(WorkState::Queued),
+        Some(signer()),
+        wall,
+    );
+    assert!(!push.tracks_task(&key(1).hint_id));
+}
+
+/// The review's I1: a task whose earlier hint was published stays
+/// published when a later hint replaces it, whatever the link is then, so
+/// it is never forgotten for room: a full table makes room from the oldest
+/// task whose hints never went out, never from it.
+#[test]
+fn a_replaced_hint_keeps_its_task_published() {
+    let rig = task_rig();
+    let wall = rig.now.host.wall_ms;
+    let m = rig.m.as_ref().unwrap();
+    let signer = || Signer {
+        log: m.membership(),
+        key: &rig.key,
+    };
+    let enc_key = rig.log.keys.public_key(&enc("dev-phone")).unwrap();
+    let key = |n: usize| {
+        TaskHintKey::new(
+            m.membership(),
+            super::tests::HOST,
+            1,
+            &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
+        )
+    };
+    let plain = |state| TaskPlain {
+        task_id: TASK_ID.into(),
+        state,
+        detail: String::new(),
+    };
+    let mut push = HostPush::default();
+    push.link_up(None, wall);
+    push.task_status(
+        key(0),
+        "dev-phone",
+        &enc_key,
+        plain(WorkState::Queued),
+        Some(signer()),
+        wall,
+    );
+    push.link_down();
+    // Its settling replaces it with the link down: still published.
+    push.task_status(
+        key(0),
+        "dev-phone",
+        &enc_key,
+        plain(WorkState::Completed),
+        Some(signer()),
+        wall,
+    );
+    for n in 1..MAX_TASKS + 1 {
+        push.task_status(
+            key(n),
+            "dev-phone",
+            &enc_key,
+            plain(WorkState::Queued),
+            Some(signer()),
+            wall,
+        );
+    }
+    assert!(
+        push.tracks_task(&key(0).hint_id),
+        "never forgotten for room"
+    );
+    assert!(!push.tracks_task(&key(1).hint_id), "the oldest unpublished");
+    assert!(push.tracks_task(&key(MAX_TASKS).hint_id));
+    assert_eq!(push.unhinted_tasks(), 0);
+}
+
+/// The review's M1: a task whose hints are all acknowledged makes room for
+/// a new one (70 tasks, each acknowledged: every one hinted), and its last
+/// `created_at` stays as a floor, so a later hint of it still comes after
+/// it.
+#[test]
+fn an_acknowledged_task_makes_room_and_keeps_its_floor() {
+    let rig = task_rig();
+    let wall = rig.now.host.wall_ms;
+    let m = rig.m.as_ref().unwrap();
+    let signer = || Signer {
+        log: m.membership(),
+        key: &rig.key,
+    };
+    let enc_key = rig.log.keys.public_key(&enc("dev-phone")).unwrap();
+    let key = |n: usize| {
+        TaskHintKey::new(
+            m.membership(),
+            super::tests::HOST,
+            1,
+            &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
+        )
+    };
+    let plain = |state| TaskPlain {
+        task_id: TASK_ID.into(),
+        state,
+        detail: String::new(),
+    };
+    let mut push = HostPush::default();
+    push.link_up(None, wall);
+    for n in 0..70 {
+        push.task_status(
+            key(n),
+            "dev-phone",
+            &enc_key,
+            plain(WorkState::Queued),
+            Some(signer()),
+            wall,
+        );
+        let acked = Identity::Task {
+            key: key(n),
+            created_at: wall,
+            device_id: "dev-phone".into(),
+        };
+        assert_eq!(push.ack(&ack(&[acked])), 1, "task {n}");
+    }
+    assert_eq!(push.unhinted_tasks(), 0, "every one hinted");
+    assert!(push.tracks_task(&key(69).hint_id));
+    assert!(!push.tracks_task(&key(0).hint_id), "made room");
+    assert_eq!(push.status(wall).pending, 0);
+    push.flush(&mut |_| true);
+    // Task 0's settling, at the same clock reading: after its floor.
+    push.task_status(
+        key(0),
+        "dev-phone",
+        &enc_key,
+        plain(WorkState::Completed),
+        Some(signer()),
+        wall,
+    );
+    let mut sent = Vec::new();
+    push.flush(&mut |text| {
+        sent.push(serde_json::from_str::<Value>(&text).unwrap());
+        true
+    });
+    let created: Vec<u64> = sent
+        .iter()
+        .flat_map(|m| m["hints"].as_array().unwrap().clone())
+        .filter(|h| h["body"]["hint_id"] == key(0).hint_id.as_str())
+        .map(|h| h["body"]["created_at"].as_u64().unwrap())
+        .collect();
+    assert_eq!(created, [wall + 1]);
+    // Its window over, the floor goes with it.
+    push.tick(None, wall + 1 + TASK_HINT_LIFETIME_MS + 300_000);
+    assert!(!push.tracks_task(&key(0).hint_id));
+}
+
+/// The review's M7: with the link down, a task's fact is not signed; its
+/// latest fact waits and is signed when the link returns, its
+/// `created_at` then, so a link back after more than 120 s still gets a
+/// hint the relay takes (no `skew`).
+#[test]
+fn a_task_fact_while_the_link_is_down_is_signed_when_it_returns() {
+    use atem_client::push::{RelayLedger, Verdict as RelayVerdict};
+    let mut rig = task_rig();
+    rig.link_up();
+    rig.link_down();
+    let down_at = rig.now.host.wall_ms;
+    hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
+    hint_task(
+        &mut rig,
+        &task_fact("dev-phone", WorkState::Completed, "turn done"),
+    );
+    assert!(rig.relay_out().is_empty());
+    assert_eq!(rig.engine.push.pending_tasks(), 1, "its latest fact only");
+    assert!(!rig.engine.push.tracks_task(HINT_ID), "nothing signed");
+    rig.advance(130_000);
+    rig.link_up();
+    let out = rig.relay_out();
+    assert_eq!(out.len(), 1, "{out:?}");
+    let hs = task_hints(&rig, &out[0]);
+    assert_eq!(hs.len(), 1);
+    assert_eq!(hs[0].created_at(), rig.now.host.wall_ms);
+    assert!(hs[0].created_at() >= down_at + 130_000);
+    assert_eq!(
+        hs[0]
+            .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
+            .unwrap()
+            .state,
+        WorkState::Completed
+    );
+    let mut ledger = RelayLedger::new();
+    assert_eq!(
+        ledger
+            .receive_hint(hs[0].object(), &rig.log.log, rig.now.host.wall_ms)
+            .0,
+        RelayVerdict::Accepted
+    );
+    assert_eq!(rig.engine.push.pending_tasks(), 0);
+}

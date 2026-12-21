@@ -1081,23 +1081,44 @@ record! {
     }
 }
 
-data_enum! {
-    /// Where a hint stands: an approval's `open` or `resolved`, or an
-    /// `outcome_unknown` hint (delegated host work, I.4.6), which like an
-    /// open hint names its recipient and sealed part.
-    pub enum HintStateInfo {
-        Open { device_id: String, enc_kid: String, sealed_hash: String },
-        Resolved { reason: String, resolved_at: u64 },
-        OutcomeUnknown { device_id: String, enc_kid: String, sealed_hash: String },
+record! {
+    /// The task a `task_status` hint is about (designs/offline-tasks.md
+    /// §4.4): its `hint_id` (a UUID v4 the host drew at the task's
+    /// admission, never the task id, which only the sealed part names)
+    /// within the host's account, genesis and trust generation. A task's
+    /// hints share it: its notifications collapse on it.
+    pub struct TaskHintRef {
+        pub account_id: String,
+        pub genesis_hash: String,
+        pub host_id: String,
+        pub host_trust_gen: u64,
+        pub hint_id: String,
     }
 }
 
 data_enum! {
-    /// A hint's sealed content: an approval's redacted tool and summary, or
-    /// an `outcome_unknown` hint's task, session, sender and reason.
+    /// Where a hint stands: an approval's `open` or `resolved`, an
+    /// `outcome_unknown` hint (delegated host work, I.4.6), or a
+    /// `task_status` hint (designs/offline-tasks.md §4.4), each of the last
+    /// two naming, like an open hint, its recipient and sealed part.
+    pub enum HintStateInfo {
+        Open { device_id: String, enc_kid: String, sealed_hash: String },
+        Resolved { reason: String, resolved_at: u64 },
+        OutcomeUnknown { device_id: String, enc_kid: String, sealed_hash: String },
+        TaskStatus { device_id: String, enc_kid: String, sealed_hash: String },
+    }
+}
+
+data_enum! {
+    /// A hint's sealed content: an approval's redacted tool and summary, an
+    /// `outcome_unknown` hint's task, session, sender and reason, or a
+    /// `task_status` hint's task, its state (`queued` … `expired`, never
+    /// `outcome_unknown`) and its detail (at most 256 bytes, perhaps
+    /// empty).
     pub enum HintContent {
         Approval { tool: String, summary: String },
         OutcomeUnknown { task_id: String, session_id: String, sender: String, reason: String },
+        TaskStatus { task_id: String, state: String, detail: String },
     }
 }
 
@@ -1107,7 +1128,8 @@ unit_enum! {
         Accepted,
         /// The same bytes again.
         Idempotent,
-        /// An open for an approval already resolved.
+        /// An open for an approval (or an unlock) already resolved, or a
+        /// task's hint earlier than one of it already accepted.
         IgnoredAfterResolved,
     }
 }

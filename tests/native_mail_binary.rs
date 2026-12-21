@@ -898,6 +898,95 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
     assert_eq!(ends(&rig, tid), [Some("started".to_string())]);
 }
 
+/// The task hint (designs/offline-tasks.md §4.4, §8 row 9; the debug
+/// hook's `host.task_hints`): a task put through the native mailbox while
+/// the host runs gets its `hint_id` at admission, and the phone, its
+/// sender, alone gets a sealed `task_status` hint at its admission and one
+/// at its settling (`completed`), under the same `hint_id`, the second
+/// later; nothing of the task in clear.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
+    use atem_client::push::{TASK_KIND, TaskHint, Verifier};
+    use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
+    let rig = Rig::start(Some("host.delegated,host.task_hints"));
+    rig.online();
+    let mut r = rig.router();
+    let mut phone = rig.dev(&mut r, PHONE);
+    assert!(
+        phone
+            .a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == TASK_HINTS_FEATURE)
+    );
+    let launch = phone.session(&mut r, &rig);
+    phone.close(&mut r);
+    let t = task(IDS, &launch, "NATIVE_HINTED", HOUR);
+    let tid = &t["task_id"];
+    rig.put(&rig.task_object(PHONE, &t));
+    in_turn(&rig, tid, "NATIVE_HINTED");
+    answer_turn(&rig, tid, "NATIVE_HINT_ANSWER");
+    wait_stored(&rig, tid, "completed", TURN_DONE);
+    let hint_id: String = rig
+        .db()
+        .query_row(
+            "SELECT hint_id FROM work WHERE id=?1",
+            [tid.as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // The relay's messages on the link: every task hint, once each.
+    let mut hints: Vec<TaskHint> = Vec::new();
+    let deadline = Instant::now() + WAIT;
+    while !hints.iter().any(|h| {
+        h.open(&rig.log.keys, &support::r9log::enc(PHONE), PHONE)
+            .unwrap()
+            .state
+            == WorkState::Completed
+    }) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let message = r.other_within(left).expect("the settling's task hint");
+        if message["type"] != "relay" || message["op"] != "push_hint" {
+            continue;
+        }
+        assert!(!message.to_string().contains(tid.as_str().unwrap()));
+        for h in message["hints"].as_array().unwrap() {
+            if h["body"]["kind"] != TASK_KIND {
+                continue;
+            }
+            let object = SignedObject::parse(h.to_string().as_bytes()).unwrap();
+            let hint = TaskHint::verify(&object, &rig.log.log, rig.clock.wall(), Verifier::Client)
+                .unwrap();
+            if !hints.iter().any(|seen| seen.identity() == hint.identity()) {
+                hints.push(hint);
+            }
+        }
+    }
+    let opened: Vec<_> = hints
+        .iter()
+        .map(|h| {
+            h.open(&rig.log.keys, &support::r9log::enc(PHONE), PHONE)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(hints.len(), 2, "{opened:?}");
+    assert!(
+        hints
+            .iter()
+            .all(|h| h.device_id() == PHONE && h.key().hint_id == hint_id)
+    );
+    assert!(opened.iter().all(|p| p.task_id == tid.as_str().unwrap()));
+    assert!(!opened[0].state.terminal(), "{opened:?}");
+    assert_eq!(opened[1].state, WorkState::Completed);
+    assert_eq!(opened[1].detail, TURN_DONE);
+    assert!(hints[1].created_at() > hints[0].created_at());
+}
+
 // ── Stops (§3.5) ──
 
 /// §3.5, §3.7: the phone's `cancel` put behind its task while the host is

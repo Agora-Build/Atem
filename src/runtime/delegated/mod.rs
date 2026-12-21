@@ -67,6 +67,7 @@ pub mod send_plan;
 pub mod start;
 pub mod station;
 pub mod sync;
+pub mod task_hints;
 
 use crate::runtime::test_hooks::HostFeatures;
 use crate::session_protocol::r9::HostWorkError;
@@ -1007,6 +1008,7 @@ mod tests {
             alerts: true,
             senders: true,
             native_mail: true,
+            task_hints: true,
             controls: true,
         };
         for req in &ops() {
@@ -1080,6 +1082,7 @@ mod tests {
         r9.set_delegated_features(features.delegated, features.alerts);
         r9.set_senders_feature(features.senders);
         r9.set_native_mail_feature(features.native_mail);
+        r9.set_task_hints_feature(features.task_hints);
         let advertised = r9.advertised_features();
         assert!(
             advertised.iter().any(|f| f == hw::WORK_FEATURE),
@@ -1090,6 +1093,7 @@ mod tests {
             hw::ALERTS_FEATURE,
             hw::SENDERS_FEATURE,
             hw::NATIVE_MAIL_FEATURE,
+            hw::TASK_HINTS_FEATURE,
         ] {
             assert!(!advertised.iter().any(|f| f == feature), "{feature}");
         }

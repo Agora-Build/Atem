@@ -7,12 +7,15 @@
 //! (…, Relay)`, its book, and the schedule (`push_stages`, `push_send_now`,
 //! `push_next_due`), all from the signed `created_at`.
 //!
-//! One entry point for both kinds of hint: an approval's (`state()` `Open` or
-//! `Resolved`, `approval()`) and an `outcome_unknown` hint's (delegated host
-//! work, I.4.6: `state()` `OutcomeUnknown`, `alert()`), told apart by the
-//! body's `kind`; `open` returns each kind's own sealed content.
+//! One entry point for three kinds of hint: an approval's (`state()` `Open`
+//! or `Resolved`, `approval()`), an `outcome_unknown` hint's (delegated host
+//! work, I.4.6: `state()` `OutcomeUnknown`, `alert()`) and a `task_status`
+//! hint's (designs/offline-tasks.md §4.4: `state()` `TaskStatus`, `task()`,
+//! to the task's sender only), told apart by the body's `kind`; `open`
+//! returns each kind's own sealed content. A task's later hint dominates its
+//! earlier one in a `PushHintBook` (`IgnoredAfterResolved`).
 //!
-//! The third kind, `unlock_requested` (unlock custody, e2e-encryption.md
+//! The fourth kind, `unlock_requested` (unlock custody, e2e-encryption.md
 //! "Unlock custody (#234)": an unlock custodian is asked to answer one
 //! unlock request), has its own verifier and object, `verify_unlock_hint`
 //! and `UnlockHint` (`verify_push_hint` refuses it `malformed`, as the
@@ -28,8 +31,9 @@ use atem_client::principal::{BrowserGrant, Op};
 use atem_client::provider::{KeyId, KeyProvider};
 use atem_client::push::{
     self, Accepted, AlertHint, AlertKey, ApprovalKey, DeviceClass, Hint, HintBook, HintState,
-    Identity, RecipientInfo, Seen, Stage, UnlockHint as CoreUnlockHint, UnlockHintState, UnlockKey,
-    UnlockReason as CoreUnlockReason, Verifier,
+    Identity, RecipientInfo, Seen, Stage, TASK_KIND, TaskHint, TaskHintKey,
+    UnlockHint as CoreUnlockHint, UnlockHintState, UnlockKey, UnlockReason as CoreUnlockReason,
+    Verifier,
 };
 
 use crate::custody::{UnlockPlain, plain_info};
@@ -38,7 +42,7 @@ use crate::error::{AtemError, Result};
 use crate::log::{MembershipLog, object_json};
 use crate::types::{
     AlertRef, ApprovalRef, BrowserGrantInfo, DeviceKind, HintContent, HintOffer, HintStateInfo,
-    PublicKeyData, PushRecipient, PushStage, PushStageDue, PushVerifier, SeenInfo,
+    PublicKeyData, PushRecipient, PushStage, PushStageDue, PushVerifier, SeenInfo, TaskHintRef,
 };
 
 impl From<&AlertKey> for AlertRef {
@@ -49,6 +53,18 @@ impl From<&AlertKey> for AlertRef {
             host_id: k.host_id.clone(),
             host_trust_gen: k.host_trust_gen,
             alert_id: k.alert_id.clone(),
+        }
+    }
+}
+
+impl From<&TaskHintKey> for TaskHintRef {
+    fn from(k: &TaskHintKey) -> Self {
+        TaskHintRef {
+            account_id: k.account_id.clone(),
+            genesis_hash: k.genesis_hash.clone(),
+            host_id: k.host_id.clone(),
+            host_trust_gen: k.host_trust_gen,
+            hint_id: k.hint_id.clone(),
         }
     }
 }
@@ -114,8 +130,8 @@ fn ack_json(identity: &Identity) -> String {
     canonical_lossy(&identity.to_ack())
 }
 
-/// A verified push hint (only `verify_push_hint` makes one): an approval's
-/// or an `outcome_unknown` hint.
+/// A verified push hint (only `verify_push_hint` makes one): an approval's,
+/// an `outcome_unknown` or a `task_status` hint.
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct PushHint {
     hint: Verified,
@@ -124,6 +140,7 @@ pub struct PushHint {
 enum Verified {
     Approval(Hint),
     Alert(AlertHint),
+    Task(TaskHint),
 }
 
 impl PushHint {
@@ -151,6 +168,17 @@ impl PushHint {
                     reason: plain.reason,
                 }
             }
+            Verified::Task(hint) => {
+                let plain = hint.open(provider, &key, device_id)?;
+                HintContent::TaskStatus {
+                    task_id: plain.task_id,
+                    state: serde_json::to_value(plain.state)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    detail: plain.detail,
+                }
+            }
         })
     }
 }
@@ -171,11 +199,20 @@ pub fn verify_push_hint(
         PushVerifier::Client => Verifier::Client,
         PushVerifier::Relay => Verifier::Relay,
     };
-    // An `outcome_unknown` hint carries a `kind`, which no approval hint has.
-    let hint = if object.body().get("kind").is_some() {
-        Verified::Alert(AlertHint::verify(&object, &log.lock(), now_ms, verifier)?)
-    } else {
-        Verified::Approval(Hint::verify(&object, &log.lock(), now_ms, verifier)?)
+    // An `outcome_unknown` or `task_status` hint carries a `kind`, which no
+    // approval hint has (any other kind is the alert verifier's `malformed`).
+    let hint = match object
+        .body()
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(TASK_KIND) => {
+            Verified::Task(TaskHint::verify(&object, &log.lock(), now_ms, verifier)?)
+        }
+        _ if object.body().get("kind").is_some() => {
+            Verified::Alert(AlertHint::verify(&object, &log.lock(), now_ms, verifier)?)
+        }
+        _ => Verified::Approval(Hint::verify(&object, &log.lock(), now_ms, verifier)?),
     };
     Ok(Arc::new(PushHint { hint }))
 }
@@ -183,22 +220,34 @@ pub fn verify_push_hint(
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl PushHint {
     /// The approval an approval hint is about (an `outcome_unknown` hint is
-    /// about none: `alert()`).
+    /// about none: `alert()`; a `task_status` hint neither: `task()`).
     pub fn approval(&self) -> Result<ApprovalRef> {
         match &self.hint {
             Verified::Approval(hint) => Ok(hint.key().into()),
             Verified::Alert(_) => Err(AtemError::malformed(
                 "an outcome_unknown hint names no approval",
             )),
+            Verified::Task(_) => Err(AtemError::malformed("a task_status hint names no approval")),
         }
     }
 
     /// The alert an `outcome_unknown` hint is about (an approval hint is
-    /// about none: `approval()`).
+    /// about none: `approval()`; a `task_status` hint neither: `task()`).
     pub fn alert(&self) -> Result<AlertRef> {
         match &self.hint {
             Verified::Alert(hint) => Ok(hint.key().into()),
             Verified::Approval(_) => Err(AtemError::malformed("an approval hint names no alert")),
+            Verified::Task(_) => Err(AtemError::malformed("a task_status hint names no alert")),
+        }
+    }
+
+    /// The task a `task_status` hint is about, by its `hint_id` (the task's
+    /// own id is in the sealed part only: `open`). Another kind of hint
+    /// names none.
+    pub fn task(&self) -> Result<TaskHintRef> {
+        match &self.hint {
+            Verified::Task(hint) => Ok(hint.key().into()),
+            _ => Err(AtemError::malformed("only a task_status hint names a task")),
         }
     }
 
@@ -227,6 +276,11 @@ impl PushHint {
                 enc_kid: hint.enc_kid().to_owned(),
                 sealed_hash: hint.sealed_hash().to_hex(),
             },
+            Verified::Task(hint) => HintStateInfo::TaskStatus {
+                device_id: hint.device_id().to_owned(),
+                enc_kid: hint.enc_kid().to_owned(),
+                sealed_hash: hint.sealed_hash().to_hex(),
+            },
         }
     }
 
@@ -234,6 +288,7 @@ impl PushHint {
         match &self.hint {
             Verified::Approval(hint) => hint.created_at(),
             Verified::Alert(hint) => hint.created_at(),
+            Verified::Task(hint) => hint.created_at(),
         }
     }
 
@@ -241,6 +296,7 @@ impl PushHint {
         match &self.hint {
             Verified::Approval(hint) => hint.expires_at(),
             Verified::Alert(hint) => hint.expires_at(),
+            Verified::Task(hint) => hint.expires_at(),
         }
     }
 
@@ -249,6 +305,7 @@ impl PushHint {
         ack_json(&match &self.hint {
             Verified::Approval(hint) => hint.identity(),
             Verified::Alert(hint) => hint.identity(),
+            Verified::Task(hint) => hint.identity(),
         })
     }
 
@@ -257,6 +314,7 @@ impl PushHint {
         object_json(match &self.hint {
             Verified::Approval(hint) => hint.object(),
             Verified::Alert(hint) => hint.object(),
+            Verified::Task(hint) => hint.object(),
         })
     }
 
@@ -265,6 +323,7 @@ impl PushHint {
         match &self.hint {
             Verified::Approval(hint) => hint.check_sealed()?,
             Verified::Alert(hint) => hint.check_sealed()?,
+            Verified::Task(hint) => hint.check_sealed()?,
         }
         Ok(())
     }
@@ -275,8 +334,9 @@ impl PushHint {
 impl PushHint {
     /// Opens the sealed content with this device's `enc_key` (`enc_key_id`
     /// in the provider): an approval hint's tool and summary, an
-    /// `outcome_unknown` hint's task, session, sender and reason. Refused for
-    /// another device or another key before anything is opened.
+    /// `outcome_unknown` hint's task, session, sender and reason, a
+    /// `task_status` hint's task, state and detail. Refused for another
+    /// device or another key before anything is opened.
     pub fn open(
         &self,
         provider: Arc<dyn crate::provider::AppKeyProvider>,
@@ -314,11 +374,14 @@ impl PushHintBook {
 
     /// Offers a verified hint: the same identity with other bytes is
     /// refused `duplicate` (the first stays); a new open must carry its
-    /// sealed part (`bad_sealed`).
+    /// sealed part (`bad_sealed`); a task's hint earlier than one of it
+    /// already accepted (to this device) is `IgnoredAfterResolved`: the later
+    /// one dominates, whatever order they arrive in.
     pub fn offer(&self, hint: Arc<PushHint>) -> Result<HintOffer> {
         let offered = match &hint.hint {
             Verified::Approval(hint) => self.lock().offer(hint.clone())?,
             Verified::Alert(hint) => self.lock().offer_alert(hint.clone())?,
+            Verified::Task(hint) => self.lock().offer_task(hint.clone())?,
         };
         Ok(offer_of(offered))
     }

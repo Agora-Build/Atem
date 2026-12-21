@@ -1046,6 +1046,7 @@ impl HostBridge {
                 r9.set_delegated_features(features.delegated, features.alerts);
                 r9.set_senders_feature(features.senders);
                 r9.set_native_mail_feature(features.native_mail);
+                r9.set_task_hints_feature(features.task_hints);
                 r9.set_station_feature(features.controls);
                 // With the control feeds on (`host.delegated`, or an
                 // opted-out host that keeps a control state), no service
@@ -2483,8 +2484,11 @@ impl HostBridge {
             self.work_pass(&mut cx);
         }
         // §R9.9: the alerts committed by now get their `outcome_unknown`
-        // hints before this pass's relay flush (`host.alerts` only).
+        // hints before this pass's relay flush (`host.alerts` only), and the
+        // native tasks admitted or settled by now their `task_status` hints
+        // (`host.task_hints` only).
         self.alert_hint_pass();
+        self.task_hint_pass();
         // Unlock custody's carrier (#234): its hints, expiry and the
         // custodians' ops, before this pass's relay flush.
         self.unlock_pass();
