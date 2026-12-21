@@ -2398,6 +2398,9 @@ mod tests {
             ("agent_options_every_mode", true),
             ("agent_options_auth_empty", false),
             ("agent_options_with_credentials", true),
+            // A Codex profile approving `credentials` (its OpenAI key
+            // through the key proxy, a custom model provider).
+            ("agent_options_codex_credentials", true),
             ("agent_options_model_not_in_models", false),
             ("launch_report_none_not_checked", true),
             ("launch_report_refused_no_key", true),
@@ -2418,6 +2421,8 @@ mod tests {
             ("launch_report_credentials_refused_cred_no_grant", true),
             ("launch_report_credentials_refused_cred_integrity", true),
             ("launch_report_credentials_refused_cred_unavailable", true),
+            // Codex's arguments that would take it past the key proxy.
+            ("launch_report_credentials_refused_codex_args", true),
             ("launch_report_credentials_unlocking", false),
             ("launch_report_refusal_unknown", false),
             ("launch_report_signing_in_choose", true),

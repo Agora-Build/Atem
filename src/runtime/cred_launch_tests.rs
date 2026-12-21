@@ -84,21 +84,24 @@ impl Upstream {
 }
 
 /// The resolver the refreshes ask: each answer in turn (the last again),
-/// the projects it was asked for kept.
+/// the projects and providers it was asked for kept.
 struct Scripted {
     answers: Mutex<Vec<Result<WireCredential, CredRefused>>>,
     asked: Mutex<Vec<Option<String>>>,
+    providers: Mutex<Vec<Provider>>,
     calls: AtomicUsize,
 }
 
 impl CredResolver for Scripted {
     fn resolve(
         &self,
+        provider: Provider,
         project: Option<&str>,
         _: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.asked.lock().unwrap().push(project.map(str::to_owned));
+        self.providers.lock().unwrap().push(provider);
         let answers = self.answers.lock().unwrap();
         answers.first().cloned().expect("an answer")
     }
@@ -108,6 +111,7 @@ fn scripted(answer: Result<WireCredential, CredRefused>) -> Arc<Scripted> {
     Arc::new(Scripted {
         answers: Mutex::new(vec![answer]),
         asked: Mutex::default(),
+        providers: Mutex::default(),
         calls: AtomicUsize::new(0),
     })
 }
@@ -120,16 +124,29 @@ fn credential(value: &str, upstream: &str) -> WireCredential {
     }
 }
 
-/// The agent: records its pid and its environment (`export -p`, then a
-/// marker once it is whole), then waits for its end. Shell builtins only:
-/// it starts no other program.
+/// Codex's OpenAI key as the resolver gives it.
+fn openai(value: &str, upstream: &str) -> WireCredential {
+    WireCredential {
+        kind: CredentialKind::OpenaiApiKey,
+        upstream: upstream.into(),
+        value: value.to_string().into(),
+    }
+}
+
+/// The agent: records its pid, its arguments (one a line) and its
+/// environment (`export -p`, then a marker once both are whole), then
+/// waits for its end. Shell builtins only: it starts no other program.
 const AGENT: &str = r#"#!/bin/sh
 echo $$ > "$AGENT_DIR/pid"
+printf '%s\n' "$@" > "$AGENT_DIR/args.txt"
 export -p > "$AGENT_DIR/env.txt" && : > "$AGENT_DIR/env.done"
 while read -r line; do :; done
 "#;
 
 struct Rig {
+    /// Whose agent: Claude Code (`ANTHROPIC_*` to the proxy) or Codex (its
+    /// model provider's `base_url` and token).
+    provider: Provider,
     dir: tempfile::TempDir,
     agent_dir: PathBuf,
     sessions: BTreeMap<SessionId, BrokerSession>,
@@ -151,6 +168,16 @@ impl Rig {
     /// [`Rig::launch`] with `markers` in the launch environment (the
     /// in-process worker's cred agent file and refresh interval).
     async fn launch_with(upstream: &Upstream, markers: &[(&str, String)]) -> Self {
+        Self::launch_as(Provider::Claude, upstream, markers).await
+    }
+
+    /// [`Rig::launch_with`] for `provider`'s agent, its credential of that
+    /// provider's kind.
+    async fn launch_as(
+        provider: Provider,
+        upstream: &Upstream,
+        markers: &[(&str, String)],
+    ) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("atem-cl")
             .tempdir_in("/tmp")
@@ -172,7 +199,7 @@ impl Rig {
             models: Vec::new(),
             session_id: SessionId::new(),
             process_gen: uuid::Uuid::new_v4().to_string(),
-            provider: Provider::Claude,
+            provider,
             args: vec![],
             cwd: cwd.clone(),
             rows: 24,
@@ -187,30 +214,38 @@ impl Rig {
             cred_rows: Default::default(),
             profile_id: None,
         };
+        let bin = match provider {
+            Provider::Claude => "CLAUDE_CLI_BIN",
+            Provider::Codex => "CODEX_CLI_BIN",
+        };
         let env = LaunchEnv(vec![
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("HOME".into(), dir.path().display().to_string()),
-            ("CLAUDE_CLI_BIN".into(), agent.display().to_string()),
+            (bin.into(), agent.display().to_string()),
             ("AGENT_DIR".into(), agent_dir.display().to_string()),
             ("NO_PROXY".into(), "corp.example".into()),
+            // Codex's: none reaches the agent (the runtime removed them;
+            // the worker again).
+            ("OPENAI_API_KEY".into(), "sk-host-own-never-used".into()),
+            ("CODEX_API_KEY".into(), "sk-host-own-never-used".into()),
         ]);
         let mut env = env;
         env.0
             .extend(markers.iter().map(|(k, v)| (k.to_string(), v.clone())));
         let guard: crate::runtime::adopt::SpawnGuard = Arc::new(|| true);
+        let first = match provider {
+            Provider::Claude => credential(KEY, &upstream.base),
+            // OpenAI's base URL has its `/v1`, as OpenAI's SDKs take it.
+            Provider::Codex => openai(KEY, &format!("{}/v1", upstream.base)),
+        };
         let (handle, created) = launcher
-            .spawn_guarded(
-                request.clone(),
-                env,
-                Some(credential(KEY, &upstream.base)),
-                guard,
-                None,
-            )
+            .spawn_guarded(request.clone(), env, Some(first), guard, None)
             .await
             .unwrap();
         let session = BrokerSession::launched(handle, &request, created);
         let sid = request.session_id.clone();
         let mut rig = Rig {
+            provider,
             dir,
             agent_dir,
             sessions: BTreeMap::from([(sid.clone(), session)]),
@@ -328,18 +363,31 @@ impl Rig {
     }
 
     /// One request through the key proxy as the agent's client sends one:
-    /// to its `ANTHROPIC_BASE_URL`, its `ANTHROPIC_AUTH_TOKEN` as a bearer
-    /// token. Its status and body (status 0 and the error when no answer
-    /// came).
+    /// Claude Code's to its `ANTHROPIC_BASE_URL`, its
+    /// `ANTHROPIC_AUTH_TOKEN` as a bearer token; Codex's to its model
+    /// provider's `base_url` (from its arguments), `/responses`, its
+    /// `CODEX_ATEM_PROXY_TOKEN` as a bearer token. Its status and body
+    /// (status 0 and the error when no answer came).
     async fn request(&mut self, resolver: Option<&Resolver>) -> (u16, String) {
         let n = self.next;
         self.next += 1;
         let env = self.env_text();
-        let base = var(&env, "ANTHROPIC_BASE_URL").expect("the agent's base URL");
-        let token = var(&env, "ANTHROPIC_AUTH_TOKEN").expect("the agent's token");
+        let (url, token) = match self.provider {
+            Provider::Claude => (
+                format!(
+                    "{}/v1/messages",
+                    var(&env, "ANTHROPIC_BASE_URL").expect("the agent's base URL")
+                ),
+                var(&env, "ANTHROPIC_AUTH_TOKEN").expect("the agent's token"),
+            ),
+            Provider::Codex => (
+                format!("{}/responses", self.codex_base_url()),
+                var(&env, "CODEX_ATEM_PROXY_TOKEN").expect("the agent's token"),
+            ),
+        };
         let sent = self
             .client
-            .post(format!("{base}/v1/messages"))
+            .post(url)
             .bearer_auth(token)
             .header("content-type", "application/json")
             .body("{}")
@@ -365,6 +413,27 @@ impl Rig {
 
     fn env_text(&self) -> String {
         std::fs::read_to_string(self.agent_dir.join("env.txt")).unwrap()
+    }
+
+    /// The agent's arguments, one a line.
+    fn args(&self) -> Vec<String> {
+        std::fs::read_to_string(self.agent_dir.join("args.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Codex's model provider's `base_url`, as its last `-c` names it.
+    fn codex_base_url(&self) -> String {
+        let args = self.args();
+        let setting = args
+            .iter()
+            .rev()
+            .find(|a| a.starts_with("model_providers.") && a.contains(".base_url="))
+            .expect("Codex's provider base_url");
+        let (_, value) = setting.split_once(".base_url=").unwrap();
+        value.trim_matches('"').to_owned()
     }
 
     fn session(&mut self) -> &mut BrokerSession {
@@ -508,6 +577,173 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
         r.sessions[&r.sid].state != SessionState::Running
     })
     .await;
+}
+
+/// Codex in the `credentials` mode: its arguments end with `--no-daemon`
+/// and a model provider of Atem's own (`atem_<random>`) whose `base_url`
+/// is the proxy's `/v1` and whose `env_key` is `CODEX_ATEM_PROXY_TOKEN`,
+/// last; its environment holds that token and no key (`OPENAI_API_KEY`,
+/// `CODEX_API_KEY` gone; never `forced_login_method`); a request as its
+/// provider sends one reaches the upstream at `/v1/responses` with the real
+/// key as a bearer token, never the token; a refresh resolves Codex's key
+/// (the OpenAI one) for the launch's project; `atem cred lock` has the
+/// proxy refuse `cred_locked` in OpenAI's error shape, nothing upstream.
+#[tokio::test]
+async fn codex_reaches_the_upstream_only_through_its_proxy() {
+    let upstream = Upstream::start().await;
+    let mut rig = Rig::launch_as(Provider::Codex, &upstream, &[]).await;
+    let env = rig.env_text();
+    assert!(!env.contains(KEY), "the key in the agent's environment");
+    assert!(
+        !env.contains("sk-host-own-never-used"),
+        "the host's own key"
+    );
+    let token = var(&env, "CODEX_ATEM_PROXY_TOKEN").unwrap();
+    assert_eq!(token.len(), 64);
+    for gone in ["OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_BASE_URL"] {
+        assert!(var(&env, gone).is_none(), "{gone}");
+    }
+    assert_eq!(
+        var(&env, "NO_PROXY").as_deref(),
+        Some("corp.example,127.0.0.1,localhost")
+    );
+    let args = rig.args();
+    assert!(!args.iter().any(|a| a.contains(KEY) || a.contains(&token)));
+    assert!(!args.iter().any(|a| a.contains("forced_login_method")));
+    // `--no-daemon`, then the provider, `-c` pairs to the end.
+    let at = args.iter().position(|a| a == "--no-daemon").unwrap();
+    let tail: Vec<&str> = args[at + 1..].iter().map(String::as_str).collect();
+    assert_eq!(tail.len(), 14, "{args:?}");
+    assert!(tail.iter().step_by(2).all(|a| *a == "-c"), "{args:?}");
+    let id = tail[1]
+        .strip_prefix("model_provider=\"")
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap();
+    assert!(id.starts_with("atem_"), "{id}");
+    let base = rig.codex_base_url();
+    assert!(
+        base.starts_with("http://127.0.0.1:") && base.ends_with("/v1"),
+        "{base}"
+    );
+    for setting in [
+        format!("model_providers.{id}.name=\"Atem key proxy\""),
+        format!("model_providers.{id}.env_key=\"CODEX_ATEM_PROXY_TOKEN\""),
+        format!("model_providers.{id}.wire_api=\"responses\""),
+        format!("model_providers.{id}.requires_openai_auth=false"),
+        format!("model_providers.{id}.supports_websockets=false"),
+    ] {
+        assert!(tail.contains(&setting.as_str()), "{setting}: {args:?}");
+    }
+
+    let (status, body) = rig.request(None).await;
+    assert_eq!((status, body.as_str()), (200, r#"{"from":"upstream"}"#));
+    let seen = upstream.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/v1/responses");
+    assert_eq!(
+        seen[0].authorization.as_deref(),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(seen[0].api_key, None);
+
+    // An upstream 401: a refresh for Codex's key, the launch's project.
+    let resolver = scripted(Ok(openai(NEWER, &format!("{}/v1", upstream.base))));
+    let as_resolver: Resolver = resolver.clone();
+    upstream.status.store(401, Ordering::SeqCst);
+    assert_eq!(rig.request(Some(&as_resolver)).await.0, 401);
+    rig.until_with("the refresh the 401 asks for", Some(&as_resolver), |_| {
+        resolver.calls.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(resolver.providers.lock().unwrap()[0], Provider::Codex);
+    assert_eq!(
+        resolver.asked.lock().unwrap()[0].as_deref(),
+        Some("github.com/agora-build/dialf")
+    );
+    upstream.status.store(200, Ordering::SeqCst);
+    let mut newer = false;
+    for _ in 0..50 {
+        assert_eq!(rig.request(Some(&as_resolver)).await.0, 200);
+        if upstream.seen().last().unwrap().authorization.as_deref()
+            == Some(format!("Bearer {NEWER}").as_str())
+        {
+            newer = true;
+            break;
+        }
+    }
+    assert!(newer, "the refreshed key never went upstream");
+
+    // `atem cred lock`.
+    let before = upstream.seen().len();
+    assert_eq!(drop_all(&mut rig.sessions), 1);
+    for s in rig.sessions.values_mut() {
+        s.pump();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, body) = rig.request(None).await;
+    assert_eq!(status, 503, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["error"]["code"], "cred_locked", "{body}");
+    assert_eq!(upstream.seen().len(), before, "nothing went upstream");
+    rig.session().stop().unwrap();
+    rig.until("the agent's stop", |r| {
+        r.sessions[&r.sid].state != SessionState::Running
+    })
+    .await;
+}
+
+/// A worker refuses a credential of another provider's kind (an Anthropic
+/// key for Codex): no proxy, no agent.
+#[tokio::test]
+async fn a_credential_of_another_provider_starts_nothing() {
+    let dir = tempfile::Builder::new()
+        .prefix("atem-cl")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = dir.path().join("ws");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let launcher = Launcher::InProcess(InProcess {
+        state: dir.path().join("state"),
+        socket_dir: dir.path().join("sock"),
+        chat_root: dir.path().join("chat"),
+    });
+    let request = SpawnRequest {
+        model: None,
+        models: Vec::new(),
+        session_id: SessionId::new(),
+        process_gen: uuid::Uuid::new_v4().to_string(),
+        provider: Provider::Codex,
+        args: vec![],
+        cwd,
+        rows: 24,
+        cols: 80,
+        workspace: None,
+        no_repo_config: false,
+        credentials: true,
+        cred_rows: Default::default(),
+        profile_id: None,
+    };
+    let env = LaunchEnv(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("CODEX_CLI_BIN".into(), "/bin/true".into()),
+    ]);
+    let guard: crate::runtime::adopt::SpawnGuard = Arc::new(|| true);
+    let started = launcher
+        .spawn_guarded(
+            request,
+            env,
+            Some(credential(KEY, "https://api.anthropic.com")),
+            guard,
+            None,
+        )
+        .await;
+    let Err(error) = started else {
+        panic!("a Codex launch with an Anthropic key started");
+    };
+    assert!(
+        format!("{error:#}").contains("the credential isn't one codex takes"),
+        "{error:#}"
+    );
 }
 
 /// A refresh refused `cred_no_grant` drops the credential: the proxy

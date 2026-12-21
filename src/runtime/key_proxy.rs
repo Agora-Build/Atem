@@ -1,37 +1,55 @@
 //! A per-session key proxy on 127.0.0.1, for the `credentials` sign-in mode
 //! (designs/agent-auth.md §2; designs/e2e-encryption.md "The `credentials`
-//! launch mode", Atem #237). The agent gets `ANTHROPIC_BASE_URL` pointing
-//! here and a random session token as `ANTHROPIC_AUTH_TOKEN` ([`agent_env`]);
-//! the proxy checks the token, puts the real key from a [`KeySource`] in its
-//! place and forwards to the key's upstream, streaming both bodies. The key
-//! never enters the agent.
+//! launch mode", Atem #237). It speaks its agent's provider's API
+//! ([`Api`]): Claude Code gets `ANTHROPIC_BASE_URL` pointing here and a
+//! random session token as `ANTHROPIC_AUTH_TOKEN` ([`agent_env`]); Codex
+//! gets a custom model provider whose `base_url` is
+//! `http://127.0.0.1:<port>/v1` ([`codex_base_url`]) and whose `env_key`
+//! variable, [`CODEX_TOKEN_ENV`], holds the token. The proxy checks the
+//! token, puts the real key from a [`KeySource`] in its place and forwards
+//! to the key's upstream, streaming both bodies. The key never enters the
+//! agent.
 //!
-//! Answers the proxy gives itself, all `{"type":"error","error":{"type":…,
-//! "message":…}}`, the message naming #237's code where there is one. Every
-//! 401, 403, 404, 405 and 413 also carries `Connection: close`.
+//! Answers the proxy gives itself: Anthropic's error shape,
+//! `{"type":"error","error":{"type":…,"message":…}}`, or OpenAI's,
+//! `{"error":{"message":…,"type":…,"code":…}}` (its `code` #237's code, or
+//! the proxy's own word below), the message naming #237's code where there
+//! is one. Every 401, 403, 404, 405, 413 and 426 also carries `Connection:
+//! close`.
 //!
-//! | Cause | Status | `error.type` |
+//! | Cause | Status | `error.type` (OpenAI's `code`) |
 //! |---|---|---|
-//! | `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (or two `Host` headers) | 403 | `permission_error` |
-//! | missing or wrong session token | 401 | `authentication_error` |
-//! | path not in `allowed_paths` | 404 | `not_found_error` |
-//! | method not allowed for the path (`Allow` names it; nothing is forwarded) | 405 | `invalid_request_error` |
-//! | body over `max_body_bytes` | 413 | `request_too_large` |
+//! | `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (or two `Host` headers) | 403 | `permission_error` (`host_not_allowed`) |
+//! | missing or wrong session token | 401 | `authentication_error` (`invalid_session_token`) |
+//! | a WebSocket upgrade, OpenAI only (Codex falls back to HTTP at once) | 426 | `invalid_request_error` (`websocket_not_supported`) |
+//! | path not in `allowed_paths` | 404 | `not_found_error` (`not_found`) |
+//! | method not allowed for the path (`Allow` names it; nothing is forwarded) | 405 | `invalid_request_error` (`method_not_allowed`) |
+//! | body over `max_body_bytes` | 413 | `request_too_large` (`request_too_large`) |
 //! | [`ProxyRefusal::NoKey`] (`no_key`) | 401 | `authentication_error` |
 //! | [`ProxyRefusal::NoGrant`] (`cred_no_grant`), [`ProxyRefusal::Integrity`] (`cred_integrity`) | 403 | `permission_error` |
 //! | a key that isn't 1–4096 bytes of 0x21–0x7e (`no_key`, `key_invalid`), a base URL [`base_url_ok`] refuses (`no_key`, `base_url_invalid`) | 403 | `permission_error` |
 //! | [`ProxyRefusal::Locked`] (`cred_locked`), [`ProxyRefusal::Unavailable`] (`cred_unavailable`) | 503 | `api_error` |
-//! | upstream unreachable | 502 | `api_error` |
-//! | request body stalled for `idle_timeout` | 502 | `api_error` |
-//! | no upstream response head within `idle_timeout` of the request body's last progress, while the body isn't waiting on the agent | 504 | `api_error` |
+//! | upstream unreachable | 502 | `api_error` (`upstream_unreachable`) |
+//! | request body stalled for `idle_timeout` | 502 | `api_error` (`upstream_unreachable`) |
+//! | no upstream response head within `idle_timeout` of the request body's last progress, while the body isn't waiting on the agent | 504 | `api_error` (`upstream_timeout`) |
 //!
 //! Anthropic's SDKs don't retry a 401 or 403 and do retry a 503 with backoff,
 //! so a refusal that waiting can't fix ends the turn at once, while an unlock
-//! during the retries recovers.
+//! during the retries recovers. Codex retries a 5xx (`request_max_retries`)
+//! and surfaces a 401 or 403 as an error of the turn.
 //!
-//! Methods: `/v1/messages` and `/v1/messages/count_tokens` take POST only,
-//! `/v1/models` and `/v1/models/*` GET only; any other path an
-//! `allowed_paths` rule adds takes POST ([`methods_for`]).
+//! Where a request goes: the key's base URL, then the agent's path and
+//! query, whole for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`), without
+//! the leading `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as OpenAI's SDKs
+//! take it: Codex's `/v1/responses` goes to `https://api.openai.com/v1` +
+//! `/responses`).
+//!
+//! Paths and methods ([`Api::default_paths`], [`methods_for`]): Anthropic's
+//! `/v1/messages` and `/v1/messages/count_tokens` take POST only,
+//! `/v1/models` and `/v1/models/*` GET only; OpenAI's (Codex) are
+//! `/v1/responses` (every turn, SSE) and `/v1/memories/trace_summarize`
+//! (only with Codex's memories feature on), POST only; any other path an
+//! `allowed_paths` rule adds takes POST.
 //!
 //! Everything else, the upstream's own errors included, passes through as
 //! sent. Nothing here logs; keys and the token appear in no `Debug` output.
@@ -126,8 +144,57 @@ pub const DEFAULT_PATHS: [&str; 4] = [
     "/v1/models/*",
 ];
 
+/// The paths Codex calls on its model provider (research on Codex 0.173,
+/// `codex-rs`: `POST {base_url}/responses` for every turn, compaction,
+/// review and sub-agent; `POST {base_url}/memories/trace_summarize` only
+/// with the `memories` feature on). No `/models` (a provider with an
+/// `env_key` fetches no catalog) and no WebSocket (`supports_websockets =
+/// false`).
+pub const OPENAI_PATHS: [&str; 2] = ["/v1/responses", "/v1/memories/trace_summarize"];
+
+/// Codex's custom provider's `env_key`: the variable holding the session
+/// token. Never one of Codex's own key names, so nothing of the user's
+/// login mixes in; and `CODEX_`-prefixed, because Codex loads
+/// `$CODEX_HOME/.env` over its environment before it starts, setting every
+/// name in it but those starting `CODEX_` (`arg0`'s `load_dotenv`,
+/// `ILLEGAL_ENV_VAR_PREFIX`, Codex 0.173), so that file can't replace it.
+pub const CODEX_TOKEN_ENV: &str = "CODEX_ATEM_PROXY_TOKEN";
+
+/// Whose API the proxy speaks: its agent's provider's. It decides the
+/// paths and methods forwarded, the error shape of the proxy's own answers
+/// and the words naming the key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Api {
+    /// Claude Code: Anthropic's Messages API.
+    #[default]
+    Anthropic,
+    /// Codex: OpenAI's Responses API, through a custom model provider.
+    OpenAi,
+}
+
+impl Api {
+    /// The paths forwarded by default.
+    pub fn default_paths(self) -> Vec<String> {
+        let paths: &[&str] = match self {
+            Api::Anthropic => &DEFAULT_PATHS,
+            Api::OpenAi => &OPENAI_PATHS,
+        };
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// The provider's name in a refusal's words.
+    fn provider(self) -> &'static str {
+        match self {
+            Api::Anthropic => "Anthropic",
+            Api::OpenAi => "OpenAI",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProxyLimits {
+    /// Whose API: the default paths and the error shape.
+    pub api: Api,
     /// Largest request body in bytes; a larger one is 413.
     pub max_body_bytes: u64,
     /// Connections served at once; more wait in the listen backlog.
@@ -146,11 +213,19 @@ pub struct ProxyLimits {
 
 impl Default for ProxyLimits {
     fn default() -> Self {
+        Self::for_api(Api::Anthropic)
+    }
+}
+
+impl ProxyLimits {
+    /// The defaults for `api`: its paths ([`Api::default_paths`]).
+    pub fn for_api(api: Api) -> Self {
         ProxyLimits {
+            api,
             max_body_bytes: 32 << 20,
             max_connections: 64,
             idle_timeout: Duration::from_secs(600),
-            allowed_paths: DEFAULT_PATHS.iter().map(|p| p.to_string()).collect(),
+            allowed_paths: api.default_paths(),
             #[cfg(any(test, debug_assertions))]
             allow_http_loopback: false,
         }
@@ -192,7 +267,8 @@ impl KeyProxy {
     }
 }
 
-/// `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` for the agent.
+/// `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` for the agent (Claude
+/// Code).
 pub fn agent_env(p: &KeyProxy) -> [(&'static str, String); 2] {
     [
         (
@@ -201,6 +277,18 @@ pub fn agent_env(p: &KeyProxy) -> [(&'static str, String); 2] {
         ),
         ("ANTHROPIC_AUTH_TOKEN", p.token().to_owned()),
     ]
+}
+
+/// Codex's custom provider's `base_url`: Codex appends `/responses`, so its
+/// requests come to `/v1/responses` (OpenAI's own local paths), which go to
+/// the key's base URL + `/responses`.
+pub fn codex_base_url(p: &KeyProxy) -> String {
+    format!("http://127.0.0.1:{}/v1", p.port())
+}
+
+/// [`CODEX_TOKEN_ENV`] and the session token, for Codex's environment.
+pub fn codex_env(p: &KeyProxy) -> (&'static str, String) {
+    (CODEX_TOKEN_ENV, p.token().to_owned())
 }
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -378,36 +466,57 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
 }
 
 async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
+    let api = shared.limits.api;
     if !host_ok(req.headers(), shared.port) {
         return error(
+            api,
             StatusCode::FORBIDDEN,
             "permission_error",
+            "host_not_allowed",
             "Atem key proxy: Host header not allowed",
         );
     }
     if !token_ok(req.headers(), &shared.token) {
         return error(
+            api,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
+            "invalid_session_token",
             "Atem key proxy: invalid session token",
+        );
+    }
+    // Codex's Responses over a WebSocket: never proxied (its provider sets
+    // `supports_websockets = false`); a 426 has Codex fall back to HTTP at
+    // once.
+    if api == Api::OpenAi && websocket_upgrade(req.headers()) {
+        return error(
+            api,
+            StatusCode::UPGRADE_REQUIRED,
+            "invalid_request_error",
+            "websocket_not_supported",
+            "Atem key proxy: WebSockets are not supported; use HTTP",
         );
     }
     let uri = req.uri();
     let origin_form = uri.scheme().is_none() && uri.authority().is_none();
     if !origin_form || !shared.paths.iter().any(|r| r.allows(uri.path())) {
         return error(
+            api,
             StatusCode::NOT_FOUND,
             "not_found_error",
+            "not_found",
             "Atem key proxy: path not forwarded",
         );
     }
-    if !methods_for(uri.path()).contains(&req.method().as_str()) {
+    if !methods_for(api, uri.path()).contains(&req.method().as_str()) {
         let mut resp = error(
+            api,
             StatusCode::METHOD_NOT_ALLOWED,
             "invalid_request_error",
+            "method_not_allowed",
             "Atem key proxy: method not allowed for this path",
         );
-        let allow = methods_for(uri.path()).join(", ");
+        let allow = methods_for(api, uri.path()).join(", ");
         if let Ok(allow) = HeaderValue::from_str(&allow) {
             resp.headers_mut().insert(header::ALLOW, allow);
         }
@@ -415,27 +524,30 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     }
     let limits = &shared.limits;
     if declared_length(req.headers()).is_some_and(|n| n > limits.max_body_bytes) {
-        return too_large();
+        return too_large(api);
     }
     let key = match shared.src.current() {
         Ok(key) => key,
         Err(refusal) => {
             // Nothing pooled may outlive a key the source took back.
             let _ = shared.client_for(None);
-            return refused(refusal);
+            return refused(api, refusal);
         }
     };
     let target = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let target = upstream_target(api, target);
     let Some(url) = upstream_url(&key.base_url, target, http_loopback(limits)) else {
-        return no_key("base_url_invalid", "the key's base URL is not allowed");
+        return no_key(api, "base_url_invalid", "the key's base URL is not allowed");
     };
     let Some((name, value)) = key_header(&key.header) else {
-        return no_key("key_invalid", "the key is not usable as a header");
+        return no_key(api, "key_invalid", "the key is not usable as a header");
     };
     let Some(client) = shared.client_for(Some(&key)) else {
         return error(
+            api,
             StatusCode::BAD_GATEWAY,
             "api_error",
+            "upstream_unreachable",
             "Atem key proxy: the upstream client could not be built",
         );
     };
@@ -484,18 +596,22 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     };
     let resp = match sent {
         Ok(Ok(resp)) => resp,
-        Ok(Err(_)) if over.load(Ordering::SeqCst) => return too_large(),
+        Ok(Err(_)) if over.load(Ordering::SeqCst) => return too_large(api),
         Ok(Err(_)) => {
             return error(
+                api,
                 StatusCode::BAD_GATEWAY,
                 "api_error",
+                "upstream_unreachable",
                 "Atem key proxy: the upstream could not be reached",
             );
         }
         Err(()) => {
             return error(
+                api,
                 StatusCode::GATEWAY_TIMEOUT,
                 "api_error",
+                "upstream_timeout",
                 "Atem key proxy: the upstream did not answer in time",
             );
         }
@@ -517,13 +633,38 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     out
 }
 
-/// The methods a path takes (see the module doc).
-fn methods_for(path: &str) -> &'static [&'static str] {
-    if path == "/v1/models" || path.starts_with("/v1/models/") {
+/// The agent's path and query as they go after the key's base URL: whole
+/// for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`), without its leading
+/// `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as OpenAI's SDKs take it:
+/// `/v1/responses` goes to `<base>/responses`).
+fn upstream_target(api: Api, target: &str) -> &str {
+    match api {
+        Api::Anthropic => target,
+        Api::OpenAi => target
+            .strip_prefix("/v1")
+            .filter(|rest| rest.starts_with('/'))
+            .unwrap_or(target),
+    }
+}
+
+/// The methods a path takes (see the module doc): Anthropic's models
+/// paths GET, every other path POST.
+fn methods_for(api: Api, path: &str) -> &'static [&'static str] {
+    if api == Api::Anthropic && (path == "/v1/models" || path.starts_with("/v1/models/")) {
         &["GET"]
     } else {
         &["POST"]
     }
+}
+
+/// A request to upgrade the connection to a WebSocket.
+fn websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|p| p.trim().eq_ignore_ascii_case("websocket"))
 }
 
 fn host_ok(headers: &HeaderMap, port: u16) -> bool {
@@ -821,63 +962,85 @@ fn streamed(
     })
 }
 
-fn refused(refusal: ProxyRefusal) -> Response<Body> {
-    let (status, kind, message) = match refusal {
+fn refused(api: Api, refusal: ProxyRefusal) -> Response<Body> {
+    let provider = api.provider();
+    let (status, kind, code, message) = match refusal {
         ProxyRefusal::NoKey => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "no_key: No Anthropic key in this workspace's Atem Credentials (project or global)",
+            "no_key",
+            format!(
+                "no_key: No {provider} key in this workspace's Atem Credentials (project or global)"
+            ),
         ),
         ProxyRefusal::NoGrant => (
             StatusCode::FORBIDDEN,
             "permission_error",
-            "cred_no_grant: This host has no grant to read the Anthropic key in Atem Credentials",
+            "cred_no_grant",
+            format!(
+                "cred_no_grant: This host has no grant to read the {provider} key in Atem Credentials"
+            ),
         ),
         ProxyRefusal::Integrity => (
             StatusCode::FORBIDDEN,
             "permission_error",
-            "cred_integrity: Atem Credentials failed verification; the key was not used",
+            "cred_integrity",
+            "cred_integrity: Atem Credentials failed verification; the key was not used".into(),
         ),
         ProxyRefusal::Locked => (
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
-            "cred_locked: Atem's credential agent is locked; unlock it on the host",
+            "cred_locked",
+            "cred_locked: Atem's credential agent is locked; unlock it on the host".into(),
         ),
         ProxyRefusal::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
-            "cred_unavailable: Atem Credentials are unavailable right now",
+            "cred_unavailable",
+            "cred_unavailable: Atem Credentials are unavailable right now".into(),
         ),
     };
-    error(status, kind, message)
+    error(api, status, kind, code, &message)
 }
 
 /// A key whose form can't be used: #237's `no_key` with `detail`, never a
 /// request upstream.
-fn no_key(detail: &str, why: &str) -> Response<Body> {
+fn no_key(api: Api, detail: &str, why: &str) -> Response<Body> {
     error(
+        api,
         StatusCode::FORBIDDEN,
         "permission_error",
+        "no_key",
         &format!("no_key: {detail}: {why}"),
     )
 }
 
-fn too_large() -> Response<Body> {
+fn too_large(api: Api) -> Response<Body> {
     error(
+        api,
         StatusCode::PAYLOAD_TOO_LARGE,
+        "request_too_large",
         "request_too_large",
         "Atem key proxy: request body too large",
     )
 }
 
-fn error(status: StatusCode, kind: &str, message: &str) -> Response<Body> {
-    let body = serde_json::json!({
-        "type": "error",
-        "error": {"type": kind, "message": message},
-    });
+/// The proxy's own answer in `api`'s error shape: Anthropic's
+/// `{"type":"error","error":{"type","message"}}`, or OpenAI's
+/// `{"error":{"message","type","code"}}`.
+fn error(api: Api, status: StatusCode, kind: &str, code: &str, message: &str) -> Response<Body> {
+    let body = match api {
+        Api::Anthropic => serde_json::json!({
+            "type": "error",
+            "error": {"type": kind, "message": message},
+        }),
+        Api::OpenAi => serde_json::json!({
+            "error": {"message": message, "type": kind, "code": code},
+        }),
+    };
     let mut resp = Response::new(Body::from(body.to_string()));
     *resp.status_mut() = status;
-    if matches!(status.as_u16(), 401 | 403 | 404 | 405 | 413) {
+    if matches!(status.as_u16(), 401 | 403 | 404 | 405 | 413 | 426) {
         resp.headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }

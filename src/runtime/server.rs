@@ -2431,12 +2431,18 @@ impl Server {
                             refused,
                             ..
                         })) => {
-                            // A `credentials` refusal and `settings_args`
-                            // say why in the launch's `detail` too.
-                            let detail = refused.map(|r| r.detail()).or_else(|| {
-                                (refusal
-                                    == atem_client::session::agent_options::Refusal::SettingsArgs)
-                                    .then(|| super::agent_auth::SETTINGS_ARGS_DETAIL.to_string())
+                            // A `credentials` refusal, `settings_args` and
+                            // `codex_args` say why in the launch's `detail`
+                            // too.
+                            use atem_client::session::agent_options::Refusal;
+                            let detail = refused.map(|r| r.detail()).or_else(|| match refusal {
+                                Refusal::SettingsArgs => {
+                                    Some(super::agent_auth::SETTINGS_ARGS_DETAIL.to_string())
+                                }
+                                Refusal::CodexArgs => {
+                                    Some(super::agent_auth::CODEX_ARGS_DETAIL.to_string())
+                                }
+                                _ => None,
                             });
                             (
                                 request,

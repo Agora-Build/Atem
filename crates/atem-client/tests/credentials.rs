@@ -1042,6 +1042,55 @@ fn the_base_url_and_key_rules_give_the_resolutions() {
     assert_eq!((urls_ok, urls_bad, keys_bad), (4, 17, 3));
 }
 
+/// Codex's `credentials` launch (`resolve_openai`, the host's read path):
+/// the same rules on `OPENAI_API_KEY` and `OPENAI_BASE_URL`, one key kind
+/// sent as a bearer token, the base URL `https://api.openai.com/v1` (with
+/// its `/v1`, as OpenAI's SDKs take it) without one.
+#[test]
+fn the_base_url_and_key_rules_give_the_openai_resolutions() {
+    let v = vectors();
+    let cases = v["resolve_openai"].as_array().unwrap();
+    assert_eq!(cases.len(), 17);
+    let (mut ok, mut urls_bad, mut keys_bad) = (0, 0, 0);
+    for c in cases {
+        let name = s(&c["case"]);
+        let e = &c["expect"];
+        let Some(scope) = e.get("scope").map(s) else {
+            continue;
+        };
+        let values = scope_values(c, scope);
+        let key = values.get("openai_api_key");
+        let url = values.get("openai_base_url");
+        match e.get("detail").map(s) {
+            None if e.get("refused").is_none() => {
+                assert!(base_url::key_ok(key.unwrap()), "{name}");
+                assert_eq!(s(&e["key"]), "OPENAI_API_KEY", "{name}");
+                assert_eq!(s(&e["header"]), "authorization: Bearer", "{name}");
+                let upstream = s(&e["upstream"]);
+                match url {
+                    Some(url) => {
+                        assert!(base_url::base_url_ok(url), "{name}");
+                        assert_eq!(*url, upstream);
+                    }
+                    None => assert_eq!(upstream, base_url::DEFAULT_OPENAI_BASE_URL),
+                }
+                ok += 1;
+            }
+            Some("key_invalid") => {
+                assert!(!base_url::key_ok(key.unwrap()), "{name}");
+                keys_bad += 1;
+            }
+            Some("base_url_invalid") => {
+                assert!(base_url::key_ok(key.unwrap()), "{name}");
+                assert!(!base_url::base_url_ok(url.unwrap()), "{name}");
+                urls_bad += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((ok, urls_bad, keys_bad), (6, 3, 2));
+}
+
 /// What the vectors' reads leave to the shared core's reading: a manifest
 /// above the pin with no directory fetched again, a name the manifest
 /// doesn't list, a scope the directory doesn't hold, a display name sealed

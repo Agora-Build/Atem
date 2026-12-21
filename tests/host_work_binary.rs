@@ -6175,9 +6175,23 @@ fn credentials_rig_with(
     env: &[(&str, &str)],
     memlock: Option<u64>,
 ) -> CredRig {
+    credentials_rig_as(false, locked, upstream, env, memlock)
+}
+
+/// [`credentials_rig_with`] for Claude Code, or (`codex`) for Codex: the
+/// global scope then holds `CODEX_CRED_KEY` as `OPENAI_API_KEY`, and the
+/// profiles are Codex's, its CLI [`FAKE_CODEX`]: `keyed`, and `keyed-c`
+/// whose `CODEX_CLI_ARGS` pass `-c`.
+fn credentials_rig_as(
+    codex: bool,
+    locked: bool,
+    upstream: Option<&str>,
+    env: &[(&str, &str)],
+    memlock: Option<u64>,
+) -> CredRig {
     use base64::Engine;
     use support::cred_station::{scenario, start_agent, station_over_http, unlock_agent_as};
-    let mut rig = Rig::prepared("claude", |_| {});
+    let mut rig = Rig::prepared(if codex { "codex" } else { "claude" }, |_| {});
     let v = scenario::vectors();
     let device_pub = scenario::device().device_pub;
     // This device's verified key: the vectors' device key.
@@ -6197,7 +6211,11 @@ fn credentials_rig_with(
         },
     );
     let _ = &v;
-    let doc = scenario::global_doc(&account, &[("ANTHROPIC_API_KEY", CRED_KEY)]);
+    let doc = if codex {
+        scenario::global_doc(&account, &[("OPENAI_API_KEY", CODEX_CRED_KEY)])
+    } else {
+        scenario::global_doc(&account, &[("ANTHROPIC_API_KEY", CRED_KEY)])
+    };
     let station = station_over_http(doc);
     rig.astation.forward_api(&station.base);
     let agent = (!locked).then(|| {
@@ -6206,19 +6224,70 @@ fn credentials_rig_with(
         agent
     });
     let dir = rig.sandbox.dir.path().to_path_buf();
-    let bin =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals/fake-agent.py");
-    let env_file = dir.join("keyed.json");
-    private(
-        &env_file,
-        &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": rig.fake,
-                "ANTHROPIC_API_KEY": "sk-ant-host-own-key-never-used"})
-        .to_string(),
-    );
-    private(
-        &rig.sandbox.config().join("runtime.toml"),
-        &format!(
-            r#"
+    if codex {
+        let bin = dir.join("fake-codex");
+        std::fs::write(&bin, FAKE_CODEX).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env_file = dir.join("keyed.json");
+        private(
+            &env_file,
+            &json!({"CODEX_CLI_BIN": bin, "FAKE_DIR": rig.fake,
+                    "OPENAI_API_KEY": "sk-openai-host-own-key-never-used",
+                    "CODEX_API_KEY": "sk-openai-host-own-key-never-used"})
+            .to_string(),
+        );
+        let args_file = dir.join("keyed-c.json");
+        private(
+            &args_file,
+            &json!({"CODEX_CLI_BIN": bin, "FAKE_DIR": rig.fake,
+                    "CODEX_CLI_ARGS": "--search -c model_provider=corp"})
+            .to_string(),
+        );
+        private(
+            &rig.sandbox.config().join("runtime.toml"),
+            &format!(
+                r#"
+version = 2
+enabled = true
+{workspaces}
+[[profiles]]
+id = "keyed"
+revision = 1
+label = "Keyed"
+provider = "codex"
+principals = ["member:{MAC}"]
+env_names = ["CODEX_CLI_BIN", "FAKE_DIR", "OPENAI_API_KEY", "CODEX_API_KEY"]
+env_file = {env_file:?}
+auth = ["credentials"]
+[[profiles]]
+id = "keyed-c"
+revision = 1
+label = "Keyed -c"
+provider = "codex"
+principals = ["member:{MAC}"]
+env_names = ["CODEX_CLI_BIN", "FAKE_DIR", "CODEX_CLI_ARGS"]
+env_file = {args_file:?}
+auth = ["credentials"]
+"#,
+                workspaces = support::workspaces_toml(&rig.sandbox.home),
+                env_file = env_file.to_str().unwrap(),
+                args_file = args_file.to_str().unwrap()
+            ),
+        );
+    } else {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/approvals/fake-agent.py");
+        let env_file = dir.join("keyed.json");
+        private(
+            &env_file,
+            &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": rig.fake,
+                    "ANTHROPIC_API_KEY": "sk-ant-host-own-key-never-used"})
+            .to_string(),
+        );
+        private(
+            &rig.sandbox.config().join("runtime.toml"),
+            &format!(
+                r#"
 version = 2
 enabled = true
 {workspaces}
@@ -6232,10 +6301,11 @@ env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "ANTHROPIC_API_KEY"]
 env_file = {env_file:?}
 auth = ["credentials"]
 "#,
-            workspaces = support::workspaces_toml(&rig.sandbox.home),
-            env_file = env_file.to_str().unwrap()
-        ),
-    );
+                workspaces = support::workspaces_toml(&rig.sandbox.home),
+                env_file = env_file.to_str().unwrap()
+            ),
+        );
+    }
     if let Some(upstream) = upstream {
         rig.extra_env
             .push(("ATEM_TEST_CRED_UPSTREAM".into(), upstream.into()));
@@ -6254,9 +6324,15 @@ auth = ["credentials"]
 /// `dev`'s `credentials` launch of `keyed`: its request id, once its
 /// answer came (`starting`).
 fn launch_keyed(dev: &mut Dev, r: &mut Router, home: &Path) -> String {
+    launch_profile(dev, r, home, "keyed")
+}
+
+/// `dev`'s `credentials` launch of `profile`: its request id, once its
+/// answer came (`starting`).
+fn launch_profile(dev: &mut Dev, r: &mut Router, home: &Path, profile: &str) -> String {
     let rid = uuid();
     let request = json!({"op":"host_launch","host":host(),"request_id":rid,
-        "profile_id":"keyed","profile_revision":1,
+        "profile_id":profile,"profile_revision":1,
         "expires_at":r9log::host_now().wall_ms+15*60_000,
         "workspace":home_workspace(home),"auth":"credentials"});
     let answer = launch_answer(|| dev.request(r, request.clone()));
@@ -6520,6 +6596,285 @@ fn a_credentials_launch_runs_through_its_key_proxy() {
             Some(test_dummy(CRED_KEY).as_str())
         );
     }
+    drop(dev);
+}
+
+/// A dummy OpenAI key: the account's credential for Codex in these tests.
+const CODEX_CRED_KEY: &str = "sk-openai-dummy-binary-launch-0001";
+
+/// The fake Codex: records its arguments (one a line) and its environment
+/// (`export -p`, then a marker once both are whole), then waits for its
+/// end. Shell builtins only; the requests go from the test.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_DIR/codex-args.txt"
+export -p > "$FAKE_DIR/codex-env.txt" && : > "$FAKE_DIR/codex-env.done"
+while read -r line; do :; done
+"#;
+
+/// `name`'s value in an `export -p` (dash's `export NAME='value'`, bash's
+/// `declare -x NAME="value"`; the values here need no unescaping).
+fn exported(env: &str, name: &str) -> Option<String> {
+    env.lines().find_map(|line| {
+        let line = line
+            .strip_prefix("export ")
+            .or_else(|| line.strip_prefix("declare -x "))?;
+        let (n, value) = line.split_once('=')?;
+        (n == name).then(|| value.trim_matches(|c| c == '\'' || c == '"').to_string())
+    })
+}
+
+/// One request as Codex's provider sends one: `POST <base_url>/responses`
+/// with `token` as a bearer token, over a plain loopback connection; the
+/// status and the whole answer as read (head and body).
+fn codex_request(base_url: &str, token: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let rest = base_url.strip_prefix("http://").unwrap();
+    let (authority, prefix) = rest.split_once('/').unwrap();
+    let mut stream = std::net::TcpStream::connect(authority).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let body = r#"{"model":"gpt-5","input":[],"stream":true}"#;
+    write!(
+        stream,
+        "POST /{prefix}/responses HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n\
+         Accept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let status = answer
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|r| r.get(..3))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or_else(|| panic!("not an HTTP answer: {answer:?}"));
+    (status, answer)
+}
+
+/// Codex in the `credentials` mode end to end with the real runtime, read
+/// path and cred agent (designs/agent-auth.md §2): the launch resolves the
+/// account's OpenAI key before its spawn and starts `key`; the fake Codex's
+/// arguments end with `--no-daemon` and a model provider of Atem's own
+/// whose `base_url` is its key proxy's `/v1` and whose `env_key` is
+/// `CODEX_ATEM_PROXY_TOKEN`; its environment holds that token and no key
+/// (the host's own `OPENAI_API_KEY` and `CODEX_API_KEY` gone, the
+/// account's never there); a request with another token is the proxy's
+/// 401, nothing forwarded. In debug builds (the upstream hook) a request as
+/// Codex's provider sends one reaches a fake upstream at `/v1/responses`
+/// with the account's key as a bearer token, never the session token.
+/// `CODEX_CLI_ARGS` passing `-c` is refused `codex_args` before the spawn,
+/// nothing read, and so is (`settings_key`; debug builds, which read it
+/// under the test's directory) Codex's admin configuration forcing a model
+/// provider. `atem cred lock` has the runtime drop the key:
+/// the proxy answers 503 `cred_locked` in OpenAI's error shape, nothing
+/// forwarded.
+#[test]
+fn a_codex_credentials_launch_runs_through_its_key_proxy() {
+    use support::cred_station::fake_http::{Answer, FakeHttp};
+    let upstream = FakeHttp::start(|_| {
+        Some(
+            Answer::new(200, "event: response.completed\ndata: {}\n\n")
+                .header("Content-Type", "text/event-stream"),
+        )
+    });
+    let debug = cfg!(debug_assertions);
+    // OpenAI's base URL has its `/v1`, as OpenAI's SDKs take it: the
+    // proxy's `/v1/responses` goes to `<base>/responses`.
+    let base_v1 = format!("{}/v1", upstream.base);
+    let mut cred = credentials_rig_as(true, false, debug.then_some(base_v1.as_str()), &[], None);
+    let mut r = Router::new(&cred.rig.astation);
+    let mut dev = Dev::new(&mut r, &cred.rig.log, MAC, false);
+    let home = cred.rig.sandbox.home.clone();
+    let rid = launch_keyed(&mut dev, &mut r, &home);
+    let sid = dev.launched(&mut r, &rid)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        launch_report(&mut dev, &mut r, &rid)["result"]["report"],
+        json!({"request_id":rid,"auth":{"mode":"credentials","check":"key"}}),
+    );
+    let fetched = support::cred_station::lines(&cred.station.asked());
+    assert_eq!(fetched[0], "device", "{fetched:?}");
+    assert_eq!(
+        fetched.iter().filter(|f| f.starts_with("row ")).count(),
+        1,
+        "the key's row only: {fetched:?}"
+    );
+    let fake = cred.rig.fake.clone();
+    within("the fake Codex recorded itself", || {
+        fake.join("codex-env.done").exists()
+    });
+    let env = std::fs::read_to_string(fake.join("codex-env.txt")).unwrap();
+    let args: Vec<String> = std::fs::read_to_string(fake.join("codex-args.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !env.contains(CODEX_CRED_KEY),
+        "the account's key in the agent"
+    );
+    assert!(!env.contains("sk-openai-host-own-key-never-used"), "{env}");
+    for gone in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+        assert!(exported(&env, gone).is_none(), "{gone}");
+    }
+    let token = exported(&env, "CODEX_ATEM_PROXY_TOKEN").unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        exported(&env, "NO_PROXY")
+            .unwrap()
+            .split(',')
+            .any(|h| h == "127.0.0.1")
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains(CODEX_CRED_KEY) || a.contains(&token))
+    );
+    let at = args
+        .iter()
+        .position(|a| a == "--no-daemon")
+        .expect("--no-daemon");
+    assert_eq!(args.len(), at + 15, "the provider last: {args:?}");
+    let id = args[at + 2]
+        .strip_prefix("model_provider=\"")
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("{args:?}"))
+        .to_string();
+    assert!(id.starts_with("atem_"), "{id}");
+    let base = args
+        .iter()
+        .find_map(|a| a.strip_prefix(&format!("model_providers.{id}.base_url=")))
+        .unwrap()
+        .trim_matches('"')
+        .to_string();
+    assert!(
+        base.starts_with("http://127.0.0.1:") && base.ends_with("/v1"),
+        "{base}"
+    );
+    for setting in [
+        format!("model_providers.{id}.name=\"Atem key proxy\""),
+        format!("model_providers.{id}.env_key=\"CODEX_ATEM_PROXY_TOKEN\""),
+        format!("model_providers.{id}.wire_api=\"responses\""),
+        format!("model_providers.{id}.requires_openai_auth=false"),
+        format!("model_providers.{id}.supports_websockets=false"),
+    ] {
+        assert!(args.contains(&setting), "{setting}: {args:?}");
+    }
+    // Neither the token nor the key reached a file of the runtime's.
+    let log = runtime_log(&cred.rig);
+    assert!(!log.contains(CODEX_CRED_KEY) && !log.contains(&token));
+    for entry in walkdir(&cred.rig.sandbox.config().join("runtime")) {
+        if let Ok(bytes) = std::fs::read(&entry) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains(CODEX_CRED_KEY) && !text.contains(&token),
+                "{}",
+                entry.display()
+            );
+        }
+    }
+    let (code, answer) = codex_request(&base, "not-the-token");
+    assert_eq!(code, 401, "{answer}");
+    assert!(
+        answer.contains(r#""code":"invalid_session_token""#),
+        "{answer}"
+    );
+    assert!(upstream.asked().is_empty(), "nothing forwarded");
+    if debug {
+        let (code, answer) = codex_request(&base, &token);
+        assert_eq!(code, 200, "{answer}");
+        assert!(answer.contains("response.completed"), "{answer}");
+        let asked = upstream.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            (asked[0].method.as_str(), asked[0].path.as_str()),
+            ("POST", "/v1/responses")
+        );
+        // The debug hook's dummy for the resolved key, never the key or
+        // the token.
+        assert_eq!(
+            asked[0].header("authorization"),
+            Some(format!("Bearer {}", test_dummy(CODEX_CRED_KEY)).as_str())
+        );
+        assert_eq!(asked[0].header("x-api-key"), None);
+    }
+
+    // `-c` in `CODEX_CLI_ARGS`: refused `codex_args` before the spawn,
+    // nothing read of the Station.
+    let asked = cred.station.asked().len();
+    let refused = launch_profile(&mut dev, &mut r, &home, "keyed-c");
+    let report = report_until(&mut dev, &mut r, &refused, |v| {
+        v["auth"]["check"] != "pending"
+    });
+    assert_eq!(
+        report,
+        json!({"request_id":refused,"auth":{"mode":"credentials","check":"refused"},
+            "refusal":"codex_args"})
+    );
+    let launch = dev.request(
+        &mut r,
+        json!({"op":"host_launch_query","host":host(),"request_id":refused}),
+    )["result"]["launch"]
+        .clone();
+    assert_eq!(launch["state"], "failed", "{launch}");
+    assert!(
+        launch["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("`-c`/`--config`")),
+        "{launch}"
+    );
+    assert_eq!(cred.station.asked().len(), asked, "the Station was asked");
+
+    // Codex's admin configuration forcing a model provider (read under the
+    // test's directory, `ATEM_TEST_MANAGED_SETTINGS`, in debug builds;
+    // release builds read the host's own): `settings_key`, nothing read.
+    if debug {
+        let admin = cred.rig.managed().join("etc/codex/requirements.toml");
+        std::fs::create_dir_all(admin.parent().unwrap()).unwrap();
+        std::fs::write(&admin, "model_provider = \"corp\"\n").unwrap();
+        let forced = launch_keyed(&mut dev, &mut r, &home);
+        let report = report_until(&mut dev, &mut r, &forced, |v| {
+            v["auth"]["check"] != "pending"
+        });
+        assert_eq!(
+            report,
+            json!({"request_id":forced,"auth":{"mode":"credentials","check":"refused"},
+                "refusal":"settings_key"})
+        );
+        assert_eq!(cred.station.asked().len(), asked, "the Station was asked");
+        std::fs::remove_file(&admin).unwrap();
+    }
+
+    // `atem cred lock`: the keys wiped, the runtime told, the key dropped.
+    let locked = Command::new(support::atem_bin())
+        .args(["cred", "lock"])
+        .env_clear()
+        .envs(cred.rig.sandbox.env())
+        .output()
+        .unwrap();
+    assert!(locked.status.success(), "{locked:?}");
+    cred.agent = None;
+    within("the worker dropped the credential", || {
+        worker_log(&cred.rig, &sid)
+            .contains("the credential was dropped (cred_locked: the keys were locked)")
+    });
+    let forwarded = upstream.asked().len();
+    for _ in 0..2 {
+        let (code, answer) = codex_request(&base, &token);
+        assert_eq!(code, 503, "{answer}");
+        assert!(answer.contains(r#""code":"cred_locked""#), "{answer}");
+        assert!(
+            !answer.contains(r#""type":"error""#),
+            "OpenAI's shape: {answer}"
+        );
+    }
+    assert_eq!(upstream.asked().len(), forwarded, "forwarded while locked");
     drop(dev);
 }
 

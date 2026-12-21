@@ -1,8 +1,9 @@
 //! The `credentials` launch mode in the worker (designs/agent-auth.md §2;
 //! e2e-encryption.md "The `credentials` launch mode", "While the session
 //! runs"): the session's key proxy ([`super::key_proxy`]) and the
-//! [`KeySource`] it asks on every request, holding the account's Anthropic
-//! credential in this process's memory only.
+//! [`KeySource`] it asks on every request, holding the account's provider
+//! credential (Claude Code's Anthropic one, Codex's OpenAI key) in this
+//! process's memory only.
 //!
 //! The first credential comes in the broker's `start`; after that the
 //! worker asks the broker for it again (`credential_refresh`) about every
@@ -223,7 +224,7 @@ fn upstream_key(credential: WireCredential) -> UpstreamKey {
         base_url: upstream,
         header: match kind {
             CredentialKind::ApiKey => KeyHeader::XApiKey(value),
-            CredentialKind::AuthToken => KeyHeader::Bearer(value),
+            CredentialKind::AuthToken | CredentialKind::OpenaiApiKey => KeyHeader::Bearer(value),
         },
     }
 }
@@ -233,7 +234,7 @@ fn upstream_key(credential: WireCredential) -> UpstreamKey {
 fn same(key: &UpstreamKey, credential: &WireCredential) -> bool {
     let value = match (&key.header, credential.kind) {
         (KeyHeader::XApiKey(v), CredentialKind::ApiKey)
-        | (KeyHeader::Bearer(v), CredentialKind::AuthToken) => v,
+        | (KeyHeader::Bearer(v), CredentialKind::AuthToken | CredentialKind::OpenaiApiKey) => v,
         _ => return false,
     };
     key.base_url == credential.upstream
@@ -403,6 +404,9 @@ pub struct Refreshes {
     /// A `cred_unavailable` answer came: the cred agent is asked next (a
     /// locked one may lie behind a Station or setup failure).
     probe_wanted: bool,
+    /// The agent's provider: a refreshed credential of another provider's
+    /// kind is dropped, never held ([`Refreshes::for_provider`]).
+    provider: Option<crate::session::Provider>,
 }
 
 impl Refreshes {
@@ -416,7 +420,17 @@ impl Refreshes {
             last_asked: now_ns(),
             probing: None,
             probe_wanted: false,
+            provider: None,
         }
+    }
+
+    /// Refreshes for an agent of `provider`: a refreshed credential has to
+    /// be of a kind it takes (`CredentialKind::for_provider`), as its first
+    /// one had to be (a broker of an older build adopting this worker could
+    /// send another).
+    pub fn for_provider(mut self, provider: crate::session::Provider) -> Self {
+        self.provider = Some(provider);
+        self
     }
 
     /// What to do now (`connected`: a broker can be asked): ask the broker
@@ -499,10 +513,23 @@ impl Refreshes {
         true
     }
 
-    pub fn credential(&mut self, seq: u64, credential: WireCredential) {
-        if self.answers(seq) {
-            self.source.resolved(credential);
+    /// `seq`'s credential: held from now, or, when it isn't of a kind the
+    /// agent's provider takes, the credential held dropped at once
+    /// (`cred_unavailable`, as an answer marked `drop`). Whether it was
+    /// dropped so.
+    pub fn credential(&mut self, seq: u64, credential: WireCredential) -> bool {
+        if !self.answers(seq) {
+            return false;
         }
+        if self
+            .provider
+            .is_some_and(|provider| !credential.kind.for_provider(provider))
+        {
+            self.source.drop_now(Refusal::CredUnavailable);
+            return true;
+        }
+        self.source.resolved(credential);
+        false
     }
 
     /// `seq`'s refusal (`drop`: at once, whatever the code); unasked (no
@@ -533,22 +560,56 @@ impl Refreshes {
     }
 }
 
-/// The agent's environment for a `credentials` session: `vars` without
-/// Claude Code's provider key names (the runtime removed them already),
-/// with the proxy's base URL and session token, and `127.0.0.1` and
-/// `localhost` added to `NO_PROXY` and `no_proxy` (de-duplicated, never
-/// replacing what they hold), so no HTTP proxy of the host sits between the
-/// agent and its key proxy.
+/// The agent's environment for a `credentials` session of Claude Code:
+/// `vars` without Claude Code's provider key names (the runtime removed
+/// them already), with the proxy's base URL and session token, and
+/// `127.0.0.1` and `localhost` added to `NO_PROXY` and `no_proxy`
+/// (de-duplicated, never replacing what they hold), so no HTTP proxy of the
+/// host sits between the agent and its key proxy.
 pub fn agent_env(
-    mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     proxy: [(&'static str, String); 2],
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    proxied_env(
+        vars,
+        &|name| super::agent_auth::CLAUDE_KEY_NAMES.contains(&name),
+        &proxy,
+    )
+}
+
+/// Codex's environment for a `credentials` session: `vars` without what
+/// could carry a key, a login or another endpoint past the proxy
+/// ([`super::agent_auth::codex_credentials_strips`]: `OPENAI_*`,
+/// `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_OSS_*`,
+/// `CODEX_EXEC_SERVER_URL` and the rest; the runtime removed them
+/// already), any earlier [`super::key_proxy::CODEX_TOKEN_ENV`] replaced by
+/// the session token (its custom provider's `env_key`), and `127.0.0.1` and
+/// `localhost` added to `NO_PROXY` and `no_proxy` as for Claude Code. Never
+/// `CODEX_API_KEY` or `forced_login_method`: on a mismatch with the user's
+/// stored login Codex deletes it.
+pub fn codex_env(
+    vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    token: (&'static str, String),
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    proxied_env(
+        vars,
+        &|name| {
+            name == super::key_proxy::CODEX_TOKEN_ENV
+                || super::agent_auth::codex_credentials_strips(name)
+        },
+        &[token],
+    )
+}
+
+/// `vars` without the names `strip` says, `NO_PROXY` and `no_proxy`
+/// naming the loopback, and `proxy`'s entries added.
+fn proxied_env(
+    mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    strip: &dyn Fn(&str) -> bool,
+    proxy: &[(&'static str, String)],
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     use std::ffi::OsString;
-    vars.retain(|(name, _)| {
-        !super::agent_auth::CLAUDE_KEY_NAMES
-            .iter()
-            .any(|key| name == key)
-    });
+    vars.retain(|(name, _)| !name.to_str().is_some_and(strip));
     for name in ["NO_PROXY", "no_proxy"] {
         let existing = vars
             .iter()
@@ -576,12 +637,16 @@ pub fn agent_env(
     vars
 }
 
-/// The key proxy's limits for this worker: the defaults, and in debug
-/// builds an `http://` loopback upstream allowed when the first
-/// credential names one (only the debug hook `ATEM_TEST_CRED_UPSTREAM`
-/// gives one: a credential's own base URL is `https://` by #237's rule).
-pub fn proxy_limits(first: &WireCredential) -> super::key_proxy::ProxyLimits {
-    let limits = super::key_proxy::ProxyLimits::default();
+/// The key proxy's limits for this worker: the defaults for its agent's
+/// provider's API (`api`), and in debug builds an `http://` loopback
+/// upstream allowed when the first credential names one (only the debug
+/// hook `ATEM_TEST_CRED_UPSTREAM` gives one: a credential's own base URL is
+/// `https://` by #237's rule).
+pub fn proxy_limits(
+    api: super::key_proxy::Api,
+    first: &WireCredential,
+) -> super::key_proxy::ProxyLimits {
+    let limits = super::key_proxy::ProxyLimits::for_api(api);
     #[cfg(any(test, debug_assertions))]
     let limits = super::key_proxy::ProxyLimits {
         allow_http_loopback: first.upstream.starts_with("http://127.0.0.1:"),

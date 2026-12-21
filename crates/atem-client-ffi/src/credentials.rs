@@ -1038,6 +1038,16 @@ pub fn cred_default_upstream() -> String {
     base_url::DEFAULT_UPSTREAM.into()
 }
 
+/// The base URL when an OpenAI key's scope holds no `OPENAI_BASE_URL`
+/// (Codex's `credentials` launch): `https://api.openai.com/v1`, its `/v1`
+/// included, as OpenAI's SDKs take it (`OPENAI_BASE_URL` too: the
+/// `cred_base_url_valid` rules, a value such as
+/// `https://openrouter.ai/api/v1`).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn cred_default_openai_base_url() -> String {
+    base_url::DEFAULT_OPENAI_BASE_URL.into()
+}
+
 // --------------------------------------------------------------- signing
 
 /// Whether a manager may sign `counter` in a sequence whose highest

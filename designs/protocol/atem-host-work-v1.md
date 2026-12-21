@@ -264,7 +264,12 @@ existing result gains a field.
   `CLAUDE_CLI_ARGS`) is accepted, then refused before its spawn in every
   mode with its own code (Astation's ask, #120 7899896242): its report
   `refused` with `refusal: "settings_args"` (a key found in settings stays
-  `settings_key`), the launch `failed` with a detail.
+  `settings_key`), the launch `failed` with a detail. A `codex` profile may
+  list `credentials` (its OpenAI key through the key proxy, a custom model
+  provider: ../agent-auth.md §2); a Codex `credentials` launch whose
+  arguments would take Codex past the proxy (`-c`, `--profile`, `--oss`, a
+  subcommand, …, in `CODEX_CLI_ARGS`; a profile passing one doesn't load)
+  is refused the same way with `refusal: "codex_args"`.
 - `host_agent_options` answers `agent_options`: the profiles `host_profiles`
   lists, in its order, each once and at most 64. Each has exactly
   `profile_id`, `profile_revision`, `auth` (1–4 distinct modes, `["none"]`
@@ -273,7 +278,8 @@ existing result gains a field.
 - `host_launch_report` names a launch's `request_id` and answers
   `launch_report`: `request_id`, `auth` (`mode` and `check`), and optional
   `model`, `refusal` (exactly with `check: "refused"`: one of
-  ../agent-auth.md §3's codes, `settings_args` among them) and `sign_in`
+  ../agent-auth.md §3's codes, `settings_args` and `codex_args` among
+  them) and `sign_in`
   (exactly with `check: "signing_in"`). A report answers a request only for
   the same `request_id`. An unknown `request_id`, another principal's
   launch or a changed profile is `forbidden`, as for `host_launch_query`;

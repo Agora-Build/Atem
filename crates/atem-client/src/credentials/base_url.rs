@@ -3,10 +3,12 @@
 //! agreed with Astation, #236 7671136081; #236 review M11, re-review N-M5,
 //! key-proxy review #237). Astation calls these, with no parser of its own.
 //!
-//! - An Anthropic key (`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) is 1
-//!   to 4,096 bytes of visible ASCII (0x21–0x7e), so it can't break a
-//!   header ([`key_ok`]); otherwise `no_key`, `key_invalid`.
-//! - `ANTHROPIC_BASE_URL` is `https://`, a DNS name, an optional `:port`
+//! - An Anthropic key (`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`), and
+//!   Codex's OpenAI key (`OPENAI_API_KEY`), is 1 to 4,096 bytes of visible
+//!   ASCII (0x21–0x7e), so it can't break a header ([`key_ok`]); otherwise
+//!   `no_key`, `key_invalid`.
+//! - `ANTHROPIC_BASE_URL`, and `OPENAI_BASE_URL` beside an OpenAI key, is
+//!   `https://`, a DNS name, an optional `:port`
 //!   (1–65535, no leading zero) and an optional path, in visible ASCII
 //!   only, with no `?` or `#`, at most 2,048 bytes ([`base_url_ok`]);
 //!   otherwise `no_key`, `base_url_invalid`. So no user info, no `http:`
@@ -29,11 +31,23 @@
 //!   `xn--` label must be what UTS 46 `domain_to_ascii` takes.
 //! - A single-label name, `localhost` included, is a DNS name: what guards
 //!   the credential is TLS to that name, as for any other.
-//! - Without it the upstream is [`DEFAULT_UPSTREAM`]; the proxy follows no
+//! - Without it the upstream is [`DEFAULT_UPSTREAM`] (Anthropic's), or
+//!   [`DEFAULT_OPENAI_BASE_URL`] (OpenAI's); the proxy follows no
 //!   redirects.
+//! - A base URL means what its provider's own SDK means.
+//!   `ANTHROPIC_BASE_URL` has no `/v1` (`https://api.anthropic.com`): the
+//!   agent's `/v1/messages` is appended to it whole. `OPENAI_BASE_URL` has
+//!   it, the value as OpenAI's SDKs take it (`https://api.openai.com/v1`,
+//!   `https://openrouter.ai/api/v1`): the key proxy maps the agent's
+//!   `/v1/<path>` to `<base>/<path>`.
 
 /// The upstream when the scope holds no `ANTHROPIC_BASE_URL`.
 pub const DEFAULT_UPSTREAM: &str = "https://api.anthropic.com";
+
+/// The base URL when the scope of an OpenAI key holds no
+/// `OPENAI_BASE_URL` (Codex's `credentials` launch): OpenAI's SDKs' own
+/// default, `/v1` included.
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// A key's largest size in bytes.
 pub const MAX_KEY_BYTES: usize = 4096;

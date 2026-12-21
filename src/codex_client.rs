@@ -51,6 +51,63 @@ impl CodexClient {
     }
 }
 
+/// The display name of Atem's model provider: never "OpenAI", which Codex
+/// reads as its built-in provider's (remote compaction, image generation,
+/// standalone search).
+pub const PROXY_PROVIDER_NAME: &str = "Atem key proxy";
+
+/// A fresh id for Atem's model provider: `atem_` and 16 lowercase hex
+/// digits from the OS's random source (no dot: Codex splits `-c` keys on
+/// dots), new for every launch, so no configuration layer can name it.
+pub fn proxy_provider_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("atem_{hex}")
+}
+
+/// The arguments a `credentials` launch puts after every other one
+/// (designs/agent-auth.md §2; research on Codex 0.173): `--no-daemon`
+/// (unless `args` hold it already: Codex refuses a flag given twice), so
+/// the TUI never attaches to a shared background server with its own
+/// environment and configuration; then, last, a model provider of Atem's
+/// own (`id`, [`proxy_provider_id`]) chosen with `-c model_provider` and
+/// defined whole by `-c`: its `base_url` the key proxy's
+/// (`http://127.0.0.1:<port>/v1`, Codex posting to `/responses` under it),
+/// its token in `env_key`'s variable (sent as `Authorization: Bearer`,
+/// ahead of any stored login, and an error when missing: no fallback),
+/// `wire_api = "responses"`, `requires_openai_auth = false` (the stored
+/// login is never asked for the model's requests) and
+/// `supports_websockets = false` (HTTP streams only). Each value is a TOML
+/// string or boolean, as `-c` reads one. Never `forced_login_method` (on a
+/// mismatch Codex deletes the user's stored login).
+pub fn proxy_provider_args(
+    args: &[String],
+    id: &str,
+    base_url: &str,
+    env_key: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if !args.iter().any(|a| a == "--no-daemon") {
+        out.push("--no-daemon".to_string());
+    }
+    let key = |field: &str| format!("model_providers.{id}.{field}");
+    for setting in [
+        format!("model_provider=\"{id}\""),
+        format!("{}=\"{PROXY_PROVIDER_NAME}\"", key("name")),
+        format!("{}=\"{base_url}\"", key("base_url")),
+        format!("{}=\"{env_key}\"", key("env_key")),
+        format!("{}=\"responses\"", key("wire_api")),
+        format!("{}=false", key("requires_openai_auth")),
+        format!("{}=false", key("supports_websockets")),
+    ] {
+        out.push("-c".to_string());
+        out.push(setting);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +140,56 @@ mod tests {
         let client = CodexClient::from_env(&[]);
         assert_eq!(client.binary(), "codex");
         assert!(client.launch_args().is_empty());
+    }
+
+    /// Atem's provider, last, exactly as Codex's `-c` reads it: TOML
+    /// strings and booleans, the key path split on dots.
+    #[test]
+    fn a_credentials_launch_names_its_own_provider_last() {
+        let id = proxy_provider_id();
+        assert!(id.starts_with("atem_") && id.len() == 21, "{id}");
+        assert!(
+            id[5..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_ne!(id, proxy_provider_id(), "a fresh id per launch");
+        let args = proxy_provider_args(
+            &["-m".into(), "gpt-5".into()],
+            "atem_0123456789abcdef",
+            "http://127.0.0.1:4242/v1",
+            "CODEX_ATEM_PROXY_TOKEN",
+        );
+        assert_eq!(
+            args,
+            [
+                "--no-daemon",
+                "-c",
+                r#"model_provider="atem_0123456789abcdef""#,
+                "-c",
+                r#"model_providers.atem_0123456789abcdef.name="Atem key proxy""#,
+                "-c",
+                r#"model_providers.atem_0123456789abcdef.base_url="http://127.0.0.1:4242/v1""#,
+                "-c",
+                r#"model_providers.atem_0123456789abcdef.env_key="CODEX_ATEM_PROXY_TOKEN""#,
+                "-c",
+                r#"model_providers.atem_0123456789abcdef.wire_api="responses""#,
+                "-c",
+                "model_providers.atem_0123456789abcdef.requires_openai_auth=false",
+                "-c",
+                "model_providers.atem_0123456789abcdef.supports_websockets=false",
+            ]
+        );
+        // Each value as TOML reads it.
+        for pair in args.iter().skip(2).step_by(2) {
+            let (_, value) = pair.split_once('=').unwrap();
+            let parsed: toml::Table = toml::from_str(&format!("v = {value}")).unwrap();
+            assert!(parsed["v"].is_str() || parsed["v"].is_bool(), "{pair}");
+        }
+        // `--no-daemon` once: Codex refuses a flag given twice.
+        let again = proxy_provider_args(&["--no-daemon".into()], "atem_x", "b", "E");
+        assert!(!again.contains(&"--no-daemon".to_string()));
+        assert!(!args.iter().any(|a| a.contains("forced_login_method")));
     }
 
     #[test]

@@ -1390,6 +1390,12 @@ pub fn cred_default_upstream() -> String {
     crate::credentials::cred_default_upstream()
 }
 
+/// The base URL without `OPENAI_BASE_URL` (`/v1` included).
+#[wasm_bindgen(js_name = credDefaultOpenaiBaseUrl)]
+pub fn cred_default_openai_base_url() -> String {
+    crate::credentials::cred_default_openai_base_url()
+}
+
 /// Throws `code: "counter_refused"` unless a manager may sign `counter`
 /// (bigints) above the highest it can verify.
 #[wasm_bindgen(js_name = credCheckCounter)]

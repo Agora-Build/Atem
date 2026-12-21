@@ -3961,6 +3961,20 @@ pub fn validate(dir: &Path) -> Result<Config> {
             return Err(anyhow!(super::agent_auth::SETTINGS_ARGS_DETAIL))
                 .with_context(|| format!("checking profile `{}`", profile.id));
         }
+        // Likewise a Codex profile approving `credentials` whose
+        // `CODEX_CLI_ARGS` would take Codex past the key proxy: each such
+        // launch is refused `codex_args` (its own `args` passing one don't
+        // load). The launch's own text, never the value.
+        if profile.provider == "codex"
+            && profile.auth_modes().contains(&AuthMode::Credentials)
+            && super::agent_auth::codex_args_refused(
+                crate::codex_client::CodexClient::from_env(&env.to_os()).launch_args(),
+            )
+            .is_some()
+        {
+            return Err(anyhow!(super::agent_auth::CODEX_ARGS_DETAIL))
+                .with_context(|| format!("checking profile `{}`", profile.id));
+        }
     }
     Ok(config)
 }

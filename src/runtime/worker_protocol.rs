@@ -210,23 +210,42 @@ pub struct WorkerRecord {
 }
 
 /// How a `credentials` session's credential goes upstream
-/// (`creds::read::KeyKind`): an API key as `x-api-key`, an auth token as
-/// `Authorization: Bearer`.
+/// (`creds::read::KeyKind`): an Anthropic API key as `x-api-key`, an
+/// Anthropic auth token as `Authorization: Bearer`, Codex's OpenAI key as
+/// `Authorization: Bearer` to OpenAI's API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialKind {
     ApiKey,
     AuthToken,
+    OpenaiApiKey,
 }
 
-/// The account's Anthropic credential for a `credentials` session's key
-/// proxy (designs/agent-auth.md §2; e2e-encryption.md "The `credentials`
-/// launch mode"): only ever in memory and on the worker's socket (`start`,
+impl CredentialKind {
+    /// Whether a session of `provider` takes this kind: Claude Code an
+    /// Anthropic one, Codex an OpenAI key (the worker refuses any other:
+    /// a key never reaches another provider's API).
+    pub fn for_provider(self, provider: crate::session::Provider) -> bool {
+        match provider {
+            crate::session::Provider::Claude => {
+                matches!(self, CredentialKind::ApiKey | CredentialKind::AuthToken)
+            }
+            crate::session::Provider::Codex => self == CredentialKind::OpenaiApiKey,
+        }
+    }
+}
+
+/// The account's provider credential (Claude Code's Anthropic one, Codex's
+/// OpenAI key) for a `credentials` session's key proxy
+/// (designs/agent-auth.md §2; e2e-encryption.md "The `credentials` launch
+/// mode"): only ever in memory and on the worker's socket (`start`,
 /// `credential`), wiped when dropped, never in a `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireCredential {
     pub kind: CredentialKind,
-    /// Its scope's `ANTHROPIC_BASE_URL`, else `https://api.anthropic.com`.
+    /// Its scope's base URL (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`), else
+    /// `https://api.anthropic.com` or `https://api.openai.com/v1` (OpenAI's
+    /// with its `/v1`, as OpenAI's SDKs take it).
     pub upstream: String,
     pub value: zeroize::Zeroizing<String>,
 }

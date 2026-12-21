@@ -1402,3 +1402,279 @@ async fn a_stale_401_does_not_spend_the_gap() {
     assert_eq!(keys.invalidated(), 1);
     assert_eq!(keys.dropped.load(Ordering::SeqCst), 1);
 }
+
+// ── Codex's proxy (`Api::OpenAi`): OpenAI's Responses API ──
+
+const OPENAI_KEY: &str = "sk-openai-dummy-proxy-0001";
+
+fn openai_limits() -> ProxyLimits {
+    ProxyLimits {
+        allow_http_loopback: true,
+        ..ProxyLimits::for_api(Api::OpenAi)
+    }
+}
+
+fn openai_key() -> KeyHeader {
+    KeyHeader::Bearer(Zeroizing::new(OPENAI_KEY.to_owned()))
+}
+
+/// Codex's request as its custom provider sends it: `POST
+/// {base_url}/responses` with `Accept: text/event-stream` and the session
+/// token as a bearer token.
+async fn responses(proxy: &KeyProxy, target: &str, token: &str) -> reqwest::Response {
+    let send = client()
+        .post(url(proxy, target))
+        .bearer_auth(token)
+        .header("accept", "text/event-stream")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":[],"stream":true}"#)
+        .send();
+    timeout(WAIT, send)
+        .await
+        .expect("no response head in time")
+        .unwrap()
+}
+
+async fn assert_openai_error(resp: reqwest::Response, status: u16, code: &str) {
+    assert_eq!(resp.status().as_u16(), status);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body.get("type").is_none(), "{body}");
+    assert_eq!(body["error"]["code"], code, "{body}");
+    assert!(body["error"]["type"].is_string(), "{body}");
+    assert!(body["error"]["message"].is_string(), "{body}");
+}
+
+/// Codex's base URL and token: `http://127.0.0.1:<port>/v1` (Codex posts
+/// to `/responses` under it) and the token in `CODEX_ATEM_PROXY_TOKEN`;
+/// OpenAI's paths by default.
+#[tokio::test]
+async fn codex_gets_the_proxy_as_its_provider() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), openai_key());
+    let proxy = proxy_for(&keys, openai_limits()).await;
+    assert_eq!(
+        codex_base_url(&proxy),
+        format!("http://127.0.0.1:{}/v1", proxy.port())
+    );
+    let (name, token) = codex_env(&proxy);
+    assert_eq!(
+        (name, token.as_str()),
+        ("CODEX_ATEM_PROXY_TOKEN", proxy.token())
+    );
+    assert_eq!(
+        ProxyLimits::for_api(Api::OpenAi).allowed_paths,
+        ["/v1/responses", "/v1/memories/trace_summarize"]
+    );
+    assert_eq!(ProxyLimits::default().api, Api::Anthropic);
+}
+
+/// The real OpenAI key goes upstream as `Authorization: Bearer`, in place
+/// of the session token (never an `x-api-key`), to the key's base URL,
+/// which holds its `/v1` as OpenAI's SDKs take it (here a gateway's
+/// `…/openai/v1`): the agent's `/v1/responses` goes to `<base>/responses`;
+/// the SSE stream flows event by event.
+#[tokio::test]
+async fn codex_s_responses_go_with_the_real_key_and_stream() {
+    let (release, released) = oneshot::channel::<()>();
+    let released = Arc::new(Mutex::new(Some(released)));
+    let up = Upstream::start(move |_| {
+        let released = released.lock().unwrap().take();
+        async move {
+            let (mut tx, body) = Body::channel();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send_data(Bytes::from_static(b"event: response.created\ndata: {}\n\n"))
+                    .await;
+                if let Some(released) = released {
+                    let _ = released.await;
+                }
+                let _ = tx
+                    .send_data(Bytes::from_static(
+                        b"event: response.completed\ndata: {}\n\n",
+                    ))
+                    .await;
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(body)
+                .unwrap()
+        }
+    })
+    .await;
+    let keys = FakeKeys::new(format!("{}/openai/v1", up.base()), openai_key());
+    let proxy = proxy_for(&keys, openai_limits()).await;
+    let mut resp = responses(&proxy, "/v1/responses", proxy.token()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let first = timeout(WAIT, resp.chunk()).await.unwrap().unwrap().unwrap();
+    let first = String::from_utf8_lossy(&first).into_owned();
+    assert!(first.contains("response.created"), "{first}");
+    assert!(!first.contains("response.completed"));
+    release.send(()).unwrap();
+    let mut rest = Vec::new();
+    while let Some(chunk) = timeout(WAIT, resp.chunk()).await.unwrap().unwrap() {
+        rest.extend_from_slice(&chunk);
+    }
+    assert_eq!(rest, b"event: response.completed\ndata: {}\n\n");
+    let seen = up.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, Method::POST);
+    assert_eq!(seen[0].target, "/openai/v1/responses");
+    let h = &seen[0].headers;
+    assert_eq!(
+        h.get_all("authorization").iter().collect::<Vec<_>>(),
+        [format!("Bearer {OPENAI_KEY}").as_str()]
+    );
+    assert!(h.get("x-api-key").is_none());
+    assert_eq!(h["accept"], "text/event-stream");
+    // Codex's memories (only with its feature on): forwarded too.
+    let resp = responses(&proxy, "/v1/memories/trace_summarize", proxy.token()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(up.seen()[1].target, "/openai/v1/memories/trace_summarize");
+}
+
+/// What Codex's proxy refuses, in OpenAI's error shape, nothing forwarded:
+/// a wrong token (401), a WebSocket upgrade (426, so Codex falls back to
+/// HTTP at once; after the token check), any other path (404: Anthropic's
+/// too), another method (405, `Allow: POST`), a refused key (#237's code).
+#[tokio::test]
+async fn codex_s_proxy_refuses_in_openai_s_shape() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), openai_key());
+    let proxy = proxy_for(&keys, openai_limits()).await;
+    assert_openai_error(
+        responses(&proxy, "/v1/responses", "not-the-token").await,
+        401,
+        "invalid_session_token",
+    )
+    .await;
+    let upgrade = |token: String| {
+        client()
+            .get(url(&proxy, "/v1/responses"))
+            .bearer_auth(token)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("openai-beta", "responses_websockets=2026-02-06")
+            .send()
+    };
+    let resp = timeout(WAIT, upgrade(proxy.token().to_owned()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.headers()["connection"], "close");
+    assert_openai_error(resp, 426, "websocket_not_supported").await;
+    let resp = timeout(WAIT, upgrade("wrong".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), 401, "the token first");
+    for target in [
+        "/v1/messages",
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/responses/x",
+    ] {
+        assert_openai_error(
+            responses(&proxy, target, proxy.token()).await,
+            404,
+            "not_found",
+        )
+        .await;
+    }
+    let resp = client()
+        .get(url(&proxy, "/v1/responses"))
+        .bearer_auth(proxy.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["allow"], "POST");
+    assert_openai_error(resp, 405, "method_not_allowed").await;
+    assert!(up.seen().is_empty(), "nothing forwarded");
+    for (refusal, status, code) in [
+        (ProxyRefusal::NoKey, 401, "no_key"),
+        (ProxyRefusal::NoGrant, 403, "cred_no_grant"),
+        (ProxyRefusal::Integrity, 403, "cred_integrity"),
+        (ProxyRefusal::Locked, 503, "cred_locked"),
+        (ProxyRefusal::Unavailable, 503, "cred_unavailable"),
+    ] {
+        keys.set(Err(refusal));
+        let resp = responses(&proxy, "/v1/responses", proxy.token()).await;
+        assert_eq!(resp.status().as_u16(), status);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], code, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&format!("{code}:")), "{body}");
+        assert!(!message.contains("Anthropic"), "{body}");
+    }
+    assert!(up.seen().is_empty(), "nothing forwarded");
+    // Claude Code's proxy keeps Anthropic's shape and answers an upgrade
+    // as before (its paths and methods).
+    let anthropic = proxy_for(&FakeKeys::new(up.base(), api_key()), limits()).await;
+    let resp = client()
+        .get(url(&anthropic, "/v1/messages"))
+        .bearer_auth(anthropic.token())
+        .header("upgrade", "websocket")
+        .send()
+        .await
+        .unwrap();
+    assert_error(resp, 405, "invalid_request_error").await;
+}
+
+/// An upstream 401 for Codex's key spends the gap and has the source
+/// refresh it, as for Claude Code's, and passes through as sent.
+#[tokio::test]
+async fn codex_s_upstream_401_invalidates_its_key() {
+    let up = Upstream::start(|_| async {
+        Response::builder()
+            .status(401)
+            .body(Body::from(r#"{"error":{"message":"bad key","type":"invalid_request_error","code":"invalid_api_key"}}"#))
+            .unwrap()
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), openai_key());
+    let proxy = proxy_for(&keys, openai_limits()).await;
+    let resp = responses(&proxy, "/v1/responses", proxy.token()).await;
+    assert_eq!(resp.status(), 401);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "invalid_api_key");
+    assert_eq!(keys.invalidated(), 1);
+}
+
+/// Where a request goes after the key's base URL: Anthropic's whole path
+/// (its base URL has no `/v1`), OpenAI's without its leading `/v1` (its
+/// base URL has it, as OpenAI's SDKs take it), the query kept; a path
+/// that doesn't start with `/v1/` stays as it is.
+#[test]
+fn openai_s_v1_goes_once() {
+    assert_eq!(
+        upstream_target(Api::Anthropic, "/v1/messages?beta=true"),
+        "/v1/messages?beta=true"
+    );
+    assert_eq!(upstream_target(Api::OpenAi, "/v1/responses"), "/responses");
+    assert_eq!(
+        upstream_target(Api::OpenAi, "/v1/memories/trace_summarize?x=1"),
+        "/memories/trace_summarize?x=1"
+    );
+    assert_eq!(
+        upstream_target(Api::OpenAi, "/v1x/responses"),
+        "/v1x/responses"
+    );
+    assert_eq!(upstream_target(Api::OpenAi, "/other"), "/other");
+    let url = upstream_url(
+        "https://api.openai.com/v1",
+        upstream_target(Api::OpenAi, "/v1/responses"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(url.as_str(), "https://api.openai.com/v1/responses");
+    let url = upstream_url(
+        "https://openrouter.ai/api/v1",
+        upstream_target(Api::OpenAi, "/v1/responses"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(url.as_str(), "https://openrouter.ai/api/v1/responses");
+}

@@ -173,7 +173,10 @@ impl RemoteLaunch {
                 let mut rows = crate::creds::read::KeptRows::default();
                 let resolved =
                     crate::runtime::cred_launch::project_of(self.workspace.project.as_deref())
-                        .and_then(|project| self.creds.resolve(Some(project), &mut rows));
+                        .and_then(|project| {
+                            self.creds
+                                .resolve(request.provider, Some(project), &mut rows)
+                        });
                 match resolved {
                     Ok(credential) => {
                         request.cred_rows = rows;

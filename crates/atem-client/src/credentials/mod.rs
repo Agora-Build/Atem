@@ -28,9 +28,10 @@
 //! - [`read`]: the checks across statements of "Reading": the directory
 //!   against the floor, this read's grants at the kid the directory pins,
 //!   the manifest as exactly its pin, the row as exactly its manifest entry;
-//! - [`base_url`]: the `credentials` launch mode's rules for an Anthropic
-//!   key and `ANTHROPIC_BASE_URL` (an `https` DNS name, exactly WHATWG's
-//!   host classification on the last label);
+//! - [`base_url`]: the `credentials` launch mode's rules for a key
+//!   (Anthropic's, or Codex's OpenAI key) and its scope's base URL
+//!   (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`: an `https` DNS name, exactly
+//!   WHATWG's host classification on the last label);
 //! - [`sign`]: a manager's builder and signer of a statement (purpose
 //!   credentials, a fresh confirmation every time), and the counter rules a
 //!   writer keeps.

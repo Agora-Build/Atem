@@ -27,7 +27,9 @@
 //! fetched only for the name and scope the read returns.
 use std::collections::BTreeMap;
 
-use atem_client::credentials::base_url::{DEFAULT_UPSTREAM, base_url_ok, key_ok};
+use atem_client::credentials::base_url::{
+    DEFAULT_OPENAI_BASE_URL, DEFAULT_UPSTREAM, base_url_ok, key_ok,
+};
 use atem_client::credentials::read::{
     ManifestPin, PinnedManifest, ReadGrants, Signed, VerifiedDirectory, check_directory,
     check_manifest, check_row,
@@ -191,13 +193,15 @@ pub struct ListedScope {
 }
 
 /// Which credential the `credentials` launch mode's scope holds
-/// (`resolve_anthropic`).
+/// (`resolve_anthropic`, `resolve_openai`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
     /// `ANTHROPIC_API_KEY`, sent upstream as `x-api-key`.
     ApiKey,
     /// `ANTHROPIC_AUTH_TOKEN`, sent as `Authorization: Bearer <token>`.
     AuthToken,
+    /// `OPENAI_API_KEY` (Codex), sent as `Authorization: Bearer <key>`.
+    OpenAiApiKey,
 }
 
 impl KeyKind {
@@ -205,6 +209,7 @@ impl KeyKind {
         match self {
             KeyKind::ApiKey => API_KEY,
             KeyKind::AuthToken => AUTH_TOKEN,
+            KeyKind::OpenAiApiKey => OPENAI_API_KEY,
         }
     }
 
@@ -213,7 +218,7 @@ impl KeyKind {
     pub fn header(self) -> &'static str {
         match self {
             KeyKind::ApiKey => "x-api-key",
-            KeyKind::AuthToken => "authorization: Bearer",
+            KeyKind::AuthToken | KeyKind::OpenAiApiKey => "authorization: Bearer",
         }
     }
 }
@@ -221,13 +226,62 @@ impl KeyKind {
 pub const API_KEY: &str = "ANTHROPIC_API_KEY";
 pub const AUTH_TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
 pub const BASE_URL: &str = "ANTHROPIC_BASE_URL";
+pub const OPENAI_API_KEY: &str = "OPENAI_API_KEY";
+pub const OPENAI_BASE_URL: &str = "OPENAI_BASE_URL";
+
+/// Whose key a `credentials` launch resolves: Claude Code's Anthropic
+/// credential, or Codex's OpenAI key. The same rule for both ("The
+/// `credentials` launch mode", "The scope is one unit"): the first granted
+/// scope in the order that holds one of the family's keys or its base URL
+/// is where the key, its kind and the base URL all come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFamily {
+    Anthropic,
+    OpenAi,
+}
+
+impl KeyFamily {
+    /// The key kinds a scope may hold (two at once is `both_kinds`).
+    fn kinds(self) -> &'static [KeyKind] {
+        match self {
+            KeyFamily::Anthropic => &[KeyKind::ApiKey, KeyKind::AuthToken],
+            KeyFamily::OpenAi => &[KeyKind::OpenAiApiKey],
+        }
+    }
+
+    /// The scope's base URL's name.
+    pub fn base_url(self) -> &'static str {
+        match self {
+            KeyFamily::Anthropic => BASE_URL,
+            KeyFamily::OpenAi => OPENAI_BASE_URL,
+        }
+    }
+
+    /// The upstream when the scope holds no base URL.
+    pub fn default_upstream(self) -> &'static str {
+        match self {
+            KeyFamily::Anthropic => DEFAULT_UPSTREAM,
+            KeyFamily::OpenAi => DEFAULT_OPENAI_BASE_URL,
+        }
+    }
+
+    /// The names a resolution reads: the kinds' names, then the base URL.
+    fn names(self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self.kinds().iter().map(|k| k.name()).collect();
+        names.push(self.base_url());
+        names
+    }
+}
 
 /// The launch mode's credential, all from one scope.
 pub struct Resolved {
     pub scope: Scope,
     pub kind: KeyKind,
     pub credential: Zeroizing<String>,
-    /// `ANTHROPIC_BASE_URL` of that scope, else `https://api.anthropic.com`.
+    /// That scope's base URL (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`), else
+    /// the family's default (`https://api.anthropic.com`,
+    /// `https://api.openai.com/v1`: OpenAI's base URL has its `/v1`, as its
+    /// SDKs take it).
     pub upstream: String,
 }
 
@@ -952,8 +1006,26 @@ impl Reader<'_> {
     /// mode"): the scopes in `order`, stopping at the first that holds
     /// `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`;
     /// the credential, its kind and the base URL all from that one scope.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn resolve_anthropic(&self, order: &[Scope]) -> Result<Resolved, LaunchRefusal> {
-        match self.resolve(order, true, None)? {
+        self.resolve_key(KeyFamily::Anthropic, order)
+    }
+
+    /// Codex's `credentials` launch: [`Reader::resolve_anthropic`]'s rule
+    /// with `OPENAI_API_KEY` (one kind, sent as a bearer token) and
+    /// `OPENAI_BASE_URL`; an Anthropic key in a scope counts for nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn resolve_openai(&self, order: &[Scope]) -> Result<Resolved, LaunchRefusal> {
+        self.resolve_key(KeyFamily::OpenAi, order)
+    }
+
+    /// `family`'s resolution (`resolve_anthropic`, `resolve_openai`).
+    pub fn resolve_key(
+        &self,
+        family: KeyFamily,
+        order: &[Scope],
+    ) -> Result<Resolved, LaunchRefusal> {
+        match self.resolve(family, order, true, None)? {
             Resolution::Resolved(r) => Ok(r),
             Resolution::Previewed(_) => unreachable!("values were read"),
         }
@@ -962,8 +1034,18 @@ impl Reader<'_> {
     /// The launch sheet's preview of [`Reader::resolve_anthropic`]: the
     /// same walk on the directory, the grants and the manifests only (no
     /// value read, no fetch logged), so it can't check a value's form.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn preview_anthropic(&self, order: &[Scope]) -> Result<Previewed, LaunchRefusal> {
-        match self.resolve(order, false, None)? {
+        self.preview_key(KeyFamily::Anthropic, order)
+    }
+
+    /// `family`'s preview ([`Reader::preview_anthropic`]).
+    pub fn preview_key(
+        &self,
+        family: KeyFamily,
+        order: &[Scope],
+    ) -> Result<Previewed, LaunchRefusal> {
+        match self.resolve(family, order, false, None)? {
             Resolution::Previewed(p) => Ok(p),
             Resolution::Resolved(_) => unreachable!("no value was read"),
         }
@@ -976,12 +1058,23 @@ impl Reader<'_> {
     /// since `kept` kept it; otherwise the kept row is checked again (its
     /// signer at the committed head included) and opened again. `kept`
     /// then holds only this resolution's rows.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn refresh_anthropic(
         &self,
         order: &[Scope],
         kept: &mut KeptRows,
     ) -> Result<Resolved, LaunchRefusal> {
-        match self.resolve(order, true, Some(kept))? {
+        self.refresh_key(KeyFamily::Anthropic, order, kept)
+    }
+
+    /// `family`'s refresh ([`Reader::refresh_anthropic`]).
+    pub fn refresh_key(
+        &self,
+        family: KeyFamily,
+        order: &[Scope],
+        kept: &mut KeptRows,
+    ) -> Result<Resolved, LaunchRefusal> {
+        match self.resolve(family, order, true, Some(kept))? {
             Resolution::Resolved(r) => Ok(r),
             Resolution::Previewed(_) => unreachable!("values were read"),
         }
@@ -989,47 +1082,58 @@ impl Reader<'_> {
 
     fn resolve(
         &self,
+        family: KeyFamily,
         order: &[Scope],
         values: bool,
         mut kept: Option<&mut KeptRows>,
     ) -> Result<Resolution, LaunchRefusal> {
-        const NAMES: [&str; 3] = [API_KEY, AUTH_TOKEN, BASE_URL];
+        let names = family.names();
+        let kinds = family.kinds();
+        let base_url = family.base_url();
         // The walk's outcome is a decision (a resolution or one of its
         // refusals) or a failure; only failures go through `Stop`.
-        self.walk(order, &NAMES, |reader, mut walk| {
+        self.walk(order, &names, |reader, mut walk| {
             reader.prefetch(&mut walk)?;
-            for (scope, (scope_hmac, names)) in order.iter().zip(walk.hmacs) {
+            for (scope, (scope_hmac, hmacs)) in order.iter().zip(walk.hmacs) {
                 let at = |stop: Stop| stop.at(scope);
                 let Reached::Pinned(manifest, grant) =
                     reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
                 else {
                     continue;
                 };
-                let [api, token, url] = [0, 1, 2].map(|i| manifest.entry(&names[i]).is_some());
-                if !api && !token && !url {
+                let held: Vec<usize> = (0..kinds.len())
+                    .filter(|i| manifest.entry(&hmacs[*i]).is_some())
+                    .collect();
+                let url_hmac = &hmacs[kinds.len()];
+                let url = manifest.entry(url_hmac).is_some();
+                if held.is_empty() && !url {
                     continue;
                 }
                 let words = scope_words(scope);
-                let kind = match (api, token) {
-                    (true, true) => {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
-                            "both_kinds",
-                            format!("{words} holds both {API_KEY} and {AUTH_TOKEN}: keep one"),
-                        )));
-                    }
-                    (false, false) => {
+                let at_kind = match held.as_slice() {
+                    [one] => *one,
+                    [] => {
                         return Ok(Err(LaunchRefusal::no_key(
                             scope,
                             "base_url_only",
                             format!(
-                                "{words} holds {BASE_URL} and no key; its base URL never goes with another scope's key"
+                                "{words} holds {base_url} and no key; its base URL never goes with another scope's key"
                             ),
                         )));
                     }
-                    (true, false) => KeyKind::ApiKey,
-                    (false, true) => KeyKind::AuthToken,
+                    [a, b, ..] => {
+                        return Ok(Err(LaunchRefusal::no_key(
+                            scope,
+                            "both_kinds",
+                            format!(
+                                "{words} holds both {} and {}: keep one",
+                                kinds[*a].name(),
+                                kinds[*b].name()
+                            ),
+                        )));
+                    }
                 };
+                let kind = kinds[at_kind];
                 if !values {
                     return Ok(Ok(Resolution::Previewed(Previewed {
                         scope: scope.clone(),
@@ -1037,7 +1141,7 @@ impl Reader<'_> {
                         base_url: url,
                     })));
                 }
-                let key_hmac = &names[if kind == KeyKind::ApiKey { 0 } else { 1 }];
+                let key_hmac = &hmacs[at_kind];
                 let mut used = vec![(scope_hmac.0, key_hmac.0)];
                 let (_, credential) = reader
                     .value_kept(&manifest, &grant, key_hmac, kept.as_deref_mut())
@@ -1053,22 +1157,22 @@ impl Reader<'_> {
                     )));
                 }
                 let upstream = if url {
-                    used.push((scope_hmac.0, names[2].0));
+                    used.push((scope_hmac.0, url_hmac.0));
                     let (_, base) = reader
-                        .value_kept(&manifest, &grant, &names[2], kept.as_deref_mut())
+                        .value_kept(&manifest, &grant, url_hmac, kept.as_deref_mut())
                         .map_err(at)?;
                     if !base_url_ok(&base) {
                         return Ok(Err(LaunchRefusal::no_key(
                             scope,
                             "base_url_invalid",
                             format!(
-                                "{words}: {BASE_URL} isn't an https URL with a DNS name (no user info, query or fragment)"
+                                "{words}: {base_url} isn't an https URL with a DNS name (no user info, query or fragment)"
                             ),
                         )));
                     }
                     base.to_string()
                 } else {
-                    DEFAULT_UPSTREAM.to_string()
+                    family.default_upstream().to_string()
                 };
                 if let Some(kept) = kept.as_deref_mut() {
                     kept.retain(&used);
@@ -1080,11 +1184,16 @@ impl Reader<'_> {
                     upstream,
                 })));
             }
+            let listed = match names.as_slice() {
+                [only] => only.to_string(),
+                [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+                [] => String::new(),
+            };
             Ok(Err(LaunchRefusal {
                 code: "no_key",
                 detail: Some("none"),
                 scope: None,
-                text: format!("no scope holds {API_KEY}, {AUTH_TOKEN} or {BASE_URL}"),
+                text: format!("no scope holds {listed}"),
             }))
         })?
     }

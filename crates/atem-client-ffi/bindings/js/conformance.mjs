@@ -2702,14 +2702,15 @@ check("host work: routes results read as the core reads them (host_routes)", () 
 // launch every result of that kind names): it answers exactly when it is
 // valid. A launch's refusal is a string: settings_args (the agent's
 // arguments passing --settings, in every mode) apart from settings_key (a
-// key found in settings).
+// key found in settings), and codex_args (Codex's arguments that would take
+// a credentials launch past the key proxy).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
     ["workspaces", "workspace_list", 73],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
-    ["launch_report", "launch_report", 78],
+    ["launch_report", "launch_report", 79],
   ]) {
     const request = requests.cases.find((c) => c.name === name).message;
     eq(m.hostWorkRequestValid(str(request)), true, name);
@@ -3061,6 +3062,30 @@ check("credentials: the base-URL and key rules", () => {
     }
   }
   eq(checked, 29);
+  // Codex's (resolve_openai): OPENAI_API_KEY and OPENAI_BASE_URL under the
+  // same rules, the default base URL with its /v1.
+  checked = 0;
+  for (const c of cred.resolve_openai) {
+    const e = c.expect;
+    if (!e.scope) continue;
+    const entries = c.scopes[e.scope].entries;
+    const get = (n) => Object.entries(entries).find(([k]) => k.toLowerCase() === n.toLowerCase())?.[1];
+    const key = get("OPENAI_API_KEY");
+    if (e.detail === "base_url_invalid") {
+      eq(m.credBaseUrlValid(get("OPENAI_BASE_URL")), false, c.case);
+      checked++;
+    } else if (e.detail === "key_invalid") {
+      eq(m.credKeyValid(key), false, c.case);
+      checked++;
+    } else if (e.upstream !== undefined) {
+      eq(m.credKeyValid(key), true, c.case);
+      const url = get("OPENAI_BASE_URL");
+      eq(url === undefined ? e.upstream === m.credDefaultOpenaiBaseUrl() : m.credBaseUrlValid(url), true, c.case);
+      checked++;
+    }
+  }
+  eq(checked, 11);
+  eq(m.credDefaultOpenaiBaseUrl(), "https://api.openai.com/v1");
 });
 check("credentials: a manager's request and signer (a fresh confirmation)", () => {
   const log = credLog();

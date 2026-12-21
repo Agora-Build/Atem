@@ -1,7 +1,8 @@
 //! The `credentials` launch mode on the runtime's side
 //! (designs/agent-auth.md §2; e2e-encryption.md "The `credentials` launch
-//! mode"): the account's Anthropic credential a launch resolves before its
-//! spawn (`RemoteLaunch::prepare`, off the async threads), handed to its
+//! mode"): the account's provider credential a launch resolves before its
+//! spawn (`RemoteLaunch::prepare`, off the async threads; Claude Code's
+//! Anthropic credential, Codex's OpenAI key), handed to its
 //! worker in `start` and nowhere else; the refreshes the worker asks for
 //! (`credential_refresh`), resolved off the async threads with the rows
 //! kept since the last one ([`crate::creds::read::KeptRows`]) and answered
@@ -13,8 +14,8 @@
 //! logs it; a refusal's words name scopes and names, never a value.
 use super::broker::BrokerSession;
 use super::worker_protocol::{CredentialKind, WireCredential};
-use crate::creds::read::{KeptRows, KeyKind, LaunchRefusal};
-use crate::session::SessionId;
+use crate::creds::read::{KeptRows, KeyFamily, KeyKind, LaunchRefusal};
+use crate::session::{Provider, SessionId};
 use atem_client::session::agent_options::Refusal;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -78,15 +79,34 @@ impl From<LaunchRefusal> for CredRefused {
 /// Resolves a `credentials` session's credential (blocking: call it off the
 /// async threads).
 pub trait CredResolver: Send + Sync + 'static {
-    /// The credential for a launch, or a session, in `project` (its launch
-    /// project key; none when it couldn't be read: `cred_unavailable`,
-    /// never global alone in its place), reading again only the rows whose
-    /// manifest entry changed since `kept` kept them.
+    /// The credential for a launch, or a session, of `provider`'s agent
+    /// (Claude Code's Anthropic credential, Codex's OpenAI key) in
+    /// `project` (its launch project key; none when it couldn't be read:
+    /// `cred_unavailable`, never global alone in its place), reading again
+    /// only the rows whose manifest entry changed since `kept` kept them.
     fn resolve(
         &self,
+        provider: Provider,
         project: Option<&str>,
         kept: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused>;
+}
+
+/// Whose key a session of `provider` resolves.
+pub fn family_of(provider: Provider) -> KeyFamily {
+    match provider {
+        Provider::Claude => KeyFamily::Anthropic,
+        Provider::Codex => KeyFamily::OpenAi,
+    }
+}
+
+/// How a resolved key of `kind` travels to the worker.
+pub fn wire_kind(kind: KeyKind) -> CredentialKind {
+    match kind {
+        KeyKind::ApiKey => CredentialKind::ApiKey,
+        KeyKind::AuthToken => CredentialKind::AuthToken,
+        KeyKind::OpenAiApiKey => CredentialKind::OpenaiApiKey,
+    }
 }
 
 pub type Resolver = Arc<dyn CredResolver>;
@@ -104,7 +124,7 @@ pub fn project_of(project: Option<&str>) -> Result<&str, CredRefused> {
     })
 }
 
-/// The host's own resolver: `creds::cmd::refresh_anthropic_at` on this
+/// The host's own resolver: `creds::cmd::refresh_key_at` on this
 /// user's profile (the selected Station over HTTP, one `HttpStation` kept
 /// across refreshes; the running cred agent, never an unlock). Step 1 of
 /// "Reading" (a pairing, this device verified, the pinned device list
@@ -122,6 +142,7 @@ pub struct HostResolver {
 impl CredResolver for HostResolver {
     fn resolve(
         &self,
+        provider: Provider,
         project: Option<&str>,
         kept: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused> {
@@ -136,9 +157,10 @@ impl CredResolver for HostResolver {
             drop: true,
             ..CredRefused::from(crate::creds::read::LaunchRefusal::from(failure))
         })?;
-        let resolved = crate::creds::cmd::refresh_anthropic_at(
+        let resolved = crate::creds::cmd::refresh_key_at(
             &src,
             &local,
+            family_of(provider),
             Some(project),
             kept,
             &self.stations,
@@ -151,10 +173,7 @@ impl CredResolver for HostResolver {
             value = test_dummy(&value);
         }
         Ok(WireCredential {
-            kind: match resolved.kind {
-                KeyKind::ApiKey => CredentialKind::ApiKey,
-                KeyKind::AuthToken => CredentialKind::AuthToken,
-            },
+            kind: wire_kind(resolved.kind),
             upstream,
             value,
         })
@@ -190,7 +209,12 @@ pub struct Unresolved;
 
 #[cfg(test)]
 impl CredResolver for Unresolved {
-    fn resolve(&self, _: Option<&str>, _: &mut KeptRows) -> Result<WireCredential, CredRefused> {
+    fn resolve(
+        &self,
+        _: Provider,
+        _: Option<&str>,
+        _: &mut KeptRows,
+    ) -> Result<WireCredential, CredRefused> {
         Err(CredRefused::new(
             Refusal::CredUnavailable,
             "no resolver in this test",
@@ -198,11 +222,12 @@ impl CredResolver for Unresolved {
     }
 }
 
-/// A `credentials` session as the broker knows it: its launch project, the
-/// rows its credential was read from, the refreshes its worker asked for
-/// and not answered yet, and whether one is being resolved.
-#[derive(Default)]
+/// A `credentials` session as the broker knows it: its agent's provider
+/// (whose key it holds), its launch project, the rows its credential was
+/// read from, the refreshes its worker asked for and not answered yet, and
+/// whether one is being resolved.
 pub struct CredSession {
+    pub provider: Provider,
     pub project: Option<String>,
     /// The profile it was launched with: each refresh checks it still
     /// lists `credentials`.
@@ -213,18 +238,25 @@ pub struct CredSession {
 }
 
 impl CredSession {
-    pub fn new(project: Option<String>, profile: Option<String>) -> Self {
-        Self::with_rows(project, profile, KeptRows::default())
+    pub fn new(provider: Provider, project: Option<String>, profile: Option<String>) -> Self {
+        Self::with_rows(provider, project, profile, KeptRows::default())
     }
 
     /// A launch's session, its refreshes starting from the rows its first
     /// credential was read from.
-    pub fn with_rows(project: Option<String>, profile: Option<String>, rows: KeptRows) -> Self {
+    pub fn with_rows(
+        provider: Provider,
+        project: Option<String>,
+        profile: Option<String>,
+        rows: KeptRows,
+    ) -> Self {
         Self {
+            provider,
             project,
             profile,
             kept: Arc::new(Mutex::new(rows)),
-            ..Default::default()
+            asked: Vec::new(),
+            busy: Arc::default(),
         }
     }
 
@@ -279,8 +311,9 @@ pub fn refresh_pass(
             cred.busy.store(false, Ordering::SeqCst);
             continue;
         }
-        let (resolver, project, kept, busy) = (
+        let (resolver, provider, project, kept, busy) = (
             resolver.clone(),
+            cred.provider,
             cred.project.clone(),
             cred.kept.clone(),
             cred.busy.clone(),
@@ -288,7 +321,7 @@ pub fn refresh_pass(
         tokio::task::spawn_blocking(move || {
             let answer = {
                 let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-                resolver.resolve(project.as_deref(), &mut kept)
+                resolver.resolve(provider, project.as_deref(), &mut kept)
             };
             let message = match answer {
                 Ok(credential) => super::worker_protocol::BrokerMsg::Credential { seq, credential },

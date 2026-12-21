@@ -865,6 +865,43 @@ fn the_launch_modes_rules() {
         }
     }
     assert_eq!((ok, bad), (9, 20));
+    // Codex's (`resolve_openai`): the same rules on `OPENAI_API_KEY` and
+    // `OPENAI_BASE_URL`.
+    let (mut ok, mut bad) = (0, 0);
+    for c in v["resolve_openai"].as_array().unwrap() {
+        let e = &c["expect"];
+        let Some(scope) = e["scope"].as_str() else {
+            continue;
+        };
+        let entries = c["scopes"][scope]["entries"].as_object().unwrap();
+        let get = |n: &str| {
+            entries
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                .map(|(_, x)| s(x))
+        };
+        match e["detail"].as_str() {
+            Some("base_url_invalid") => {
+                assert!(!cred_base_url_valid(get("OPENAI_BASE_URL").unwrap()));
+                bad += 1;
+            }
+            Some("key_invalid") => {
+                assert!(!cred_key_valid(get("OPENAI_API_KEY").unwrap()));
+                bad += 1;
+            }
+            None if e.get("upstream").is_some() => {
+                assert!(cred_key_valid(get("OPENAI_API_KEY").unwrap()));
+                match get("OPENAI_BASE_URL") {
+                    Some(url) => assert!(cred_base_url_valid(url)),
+                    None => assert_eq!(s(&e["upstream"]), cred_default_openai_base_url()),
+                }
+                ok += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((ok, bad), (6, 5));
+    assert_eq!(cred_default_openai_base_url(), "https://api.openai.com/v1");
 }
 
 #[test]

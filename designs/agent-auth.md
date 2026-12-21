@@ -3,8 +3,10 @@
 **Status: being implemented** (owner decision, Astation #327, 2026-12-12).
 The runtime serves §1 to §5, apart from §4's sign-in of a session that turns
 out signed out and its restart with `--resume` (not implemented). The
-`credentials` mode is built (#236 item 5; its contract and Atem's readings:
-[e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode").
+`credentials` mode is built for Claude Code (#236 item 5) and for Codex
+(owner decision 2026-12-20, #236 7903606597; Atem's check report, #236
+7904065698); its contract and Atem's readings:
+[e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode".
 Extends [agent-hosting.md](agent-hosting.md) §2 and §5,
 [host-work v1](protocol/atem-host-work-v1.md) and
 [session v1](protocol/atem-session-v1.md).
@@ -20,13 +22,13 @@ per profile, a list a launch may pick from, and a switch after launch.
 | `env` | The profile's environment: `env_file`, then the runtime's own environment, as before this design |
 | `oauth` | The provider CLI's own browser sign-in on the host: for Claude a Claude subscription, an Anthropic Console account or SSO; for Codex a ChatGPT sign-in. If it is signed out, the sign-in link goes to Astation |
 | `none` | Atem doesn't handle sign-in. The agent runs Claude or Codex exactly as the host has it set up: an existing login, Bedrock, Vertex AI, Microsoft Foundry, or a key in the CLI's own settings. The person running the host takes care of it |
-| `credentials` | The account's Anthropic credential from Atem Credentials (the workspace's project scope, then global), through a per-session key proxy on the host: the agent never holds it. Claude Code only |
+| `credentials` | The account's provider key from Atem Credentials (the workspace's project scope, then global): Claude Code's Anthropic credential, Codex's OpenAI key (`OPENAI_API_KEY`). It goes through a per-session key proxy on the host: the agent never holds it |
 
 ## 1. Profile fields (`runtime.toml`)
 
 | Field | Rule |
 |---|---|
-| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. `credentials` only for a `claude` profile (a `codex` profile listing it doesn't load). Absent: the same as `["none"]`, which is the behavior from before this design |
+| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. A `codex` profile listing `credentials` whose `args` pass an argument that mode refuses (§2, `codex_args`) doesn't load, naming it. Absent: the same as `["none"]`, which is the behavior from before this design |
 | `model` | Optional model name, the default at launch. Must be in `models` when `models` is set |
 | `models` | Optional list of 1–32 distinct model names a launch may pick and a session may switch to. With `model` set and `models` absent, the list is `[model]` |
 
@@ -65,6 +67,19 @@ So, in every mode:
 
 `settings_key` stays for a key found in Claude Code's settings (§2).
 
+**Codex's arguments in the `credentials` mode** (§2). Atem points Codex at
+its key proxy with a model provider of its own, given last with `-c`, and
+`--no-daemon`. Arguments that could replace that provider, route around
+it or run Codex as anything but its interactive TUI are refused in that
+mode only (`-c` is how a user picks Codex's settings in the others): a
+`codex` profile listing `credentials` whose `args` pass one doesn't load,
+and a Codex `credentials` launch whose arguments pass one anyway (the
+agent's environment's `CODEX_CLI_ARGS`) is refused before its spawn with
+`codex_args` (its report `refused` with the code, the launch `failed` with
+a detail); `atem runtime check` flags such a profile's `CODEX_CLI_ARGS`
+with the launch's text, never the value, as it does Claude Code's
+`CLAUDE_CLI_ARGS` passing `--settings`.
+
 These fields are launch settings, under the profile `revision` rule of
 [agent-hosting.md](agent-hosting.md) §2 ("Reloads"): raise `revision` when
 you change them, so clients read the new options and launches named under the
@@ -94,9 +109,10 @@ Provider key names, removed or required below:
 **`env`.** The environment is built as before. For `claude`, the launch is
 refused (`no_key`) unless the agent's environment holds `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`; the check is `key`.
-`env` (and `credentials`) covers Anthropic keys for now. Claude Code's
-third-party platforms (Bedrock, Microsoft Foundry, Vertex AI) are not covered
-by `env` or `oauth`; a host set up for them uses `none`.
+`env` covers Anthropic keys for now (`credentials` Codex's OpenAI key
+too, below). Claude Code's third-party platforms (Bedrock, Microsoft
+Foundry, Vertex AI) are not covered by `env` or `oauth`; a host set up for
+them uses `none`.
 `codex` is not checked (`not_checked`): Codex reads keys through its own
 provider configuration.
 
@@ -177,6 +193,86 @@ cred lock` through a running runtime; without one, the worker finds the
 cred agent locked at its next refresh). The contract, its refreshes and Atem's readings are in
 [e2e-encryption.md](e2e-encryption.md) "The `credentials` launch mode".
 
+**`credentials` for Codex** (owner decision 2026-12-20, #236 7903606597)
+takes the account's OpenAI key, `OPENAI_API_KEY`, and its scope's
+`OPENAI_BASE_URL`, under the same rules and refusals. `OPENAI_BASE_URL` is
+the value as OpenAI's SDKs take it, its `/v1` included (such as
+`https://openrouter.ai/api/v1`); without one the base URL is
+`https://api.openai.com/v1` (`ANTHROPIC_BASE_URL` keeps Anthropic's
+convention, no `/v1`). Codex 0.173 reads no `OPENAI_BASE_URL` for its model calls,
+and its built-in `openai` provider uses its stored login, not
+`OPENAI_API_KEY`, so the key reaches Codex through a **custom model
+provider** (Atem's check report, #236 7904065698), never its built-in one:
+- Its arguments end with `--no-daemon` (unless they hold it already) and,
+  last, `-c model_provider="atem_<random>"` and that provider's
+  `name="Atem key proxy"`, `base_url="http://127.0.0.1:<port>/v1"`,
+  `env_key="CODEX_ATEM_PROXY_TOKEN"`, `wire_api="responses"`,
+  `requires_openai_auth=false` and `supports_websockets=false`: Codex sends
+  every turn as `POST <base_url>/responses` (SSE) with the variable's value
+  as `Authorization: Bearer`, ahead of any stored login and with no
+  fallback, never a WebSocket and no `/models`.
+- Its environment holds `CODEX_ATEM_PROXY_TOKEN` (the session token:
+  `CODEX_`-prefixed, because Codex loads `$CODEX_HOME/.env` over its
+  environment before it starts, every name but those starting `CODEX_`, so
+  that file can't replace it) and `127.0.0.1` in `NO_PROXY` and
+  `no_proxy`, and nothing that could carry a
+  key, a login or another endpoint: every `OPENAI_*`, `CODEX_API_KEY`,
+  `CODEX_ACCESS_TOKEN`, `CODEX_OSS_*`, `CODEX_EXEC_SERVER_URL`,
+  `CODEX_GUARDIAN_DECISIONS_API_KEY`, `CODEX_AUTHAPI_BASE_URL`,
+  `CODEX_REFRESH_TOKEN_URL_OVERRIDE`, `CODEX_REVOKE_TOKEN_URL_OVERRIDE` and
+  `CODEX_AGENT_IDENTITY_*` are removed. Atem never sets
+  `forced_login_method` or `CODEX_API_KEY`: on a mismatch with the user's
+  stored login Codex deletes it. The user's own `CODEX_HOME` is kept, so
+  Atem's hooks and rollout reading work; a login stored there (ChatGPT's
+  or an API key) isn't used for the model's requests, and isn't refused
+  (see the residuals below).
+- Refused before the spawn: arguments that would take Codex past the proxy
+  (`codex_args`, §1): `-c`/`--config`, `-p`/`--profile`, `--oss`,
+  `--local-provider`, `--remote`, `--remote-auth-token-env`, `--enable`,
+  `--disable`, each in any of its forms, `--` (Atem's own arguments go
+  last, and after it Codex would read them as its prompt), and a
+  subcommand other than the interactive TUI (a lowercase word where Codex
+  reads one: `exec`, `login`, `resume`, `fork`, … and any later one; a
+  prompt of one lowercase word reads as one too, failing closed). Refused
+  `settings_key`: Codex's admin configuration, which outranks `-c`
+  (`/etc/codex/requirements.toml`, `/etc/codex/managed_config.toml`; under
+  the test directory in a debug build, as Claude Code's managed settings),
+  forcing a model provider or a base URL (a key at any depth holding
+  `model_provider` or ending in `base_url`; conservative: only
+  `model_provider` could replace Atem's provider of a random id), or one
+  that is there and can't be judged (unreadable, over 1 MiB, not TOML);
+  and Codex's own `.env` (`$CODEX_HOME/.env`, else `$HOME/.codex/.env`)
+  naming `NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` (any case),
+  which would replace Atem's `NO_PROXY` or send the session token through
+  a proxy (one that can't be read counts too).
+- The proxy speaks OpenAI's API: it forwards `POST /v1/responses` and
+  `POST /v1/memories/trace_summarize` (only with Codex's `memories`
+  feature on, which the user's own `config.toml` can turn on; the same
+  upstream and key), the agent's `/v1/<path>` going to the base URL +
+  `/<path>` (`https://api.openai.com/v1/responses`), answers a WebSocket
+  upgrade 426 (Codex falls back to HTTP at once), and its own errors take
+  OpenAI's shape, `{"error":{"message","type","code"}}`.
+- Residuals (none exposes the account's key): Codex's admin configuration
+  through macOS's managed preferences (MDM, `com.openai.codex`) and a
+  ChatGPT business login's cloud requirements aren't read, and either can
+  force another `model_provider` above `-c` (Codex would then use the
+  admin's provider with the stored login: a fallback the proxy sees as no
+  requests); a login stored in `CODEX_HOME` (ChatGPT's or an API key) is
+  used, as without Atem, for Codex's side traffic (analytics to
+  `chatgpt_base_url`, ChatGPT-backend calls), never for the model's
+  requests; Codex's `respect_system_proxy` feature (macOS's system proxy)
+  can put a proxy between Codex and its key proxy, which then sees the
+  session token, never the key; OpenAI's own 401 body echoes a masked key
+  (its last four characters) through the proxy; FedRAMP keys
+  (`sk-proj-fedramp-`, `sk-svcacct-fedramp-`) aren't supported (Codex
+  derives their `X-OpenAI-Fedramp: true` header from its own key, here the
+  session token).
+
+The same refreshes, `atem cred lock`, `check: "key"` and refusals as for
+Claude Code apply. A real-Codex check of the custom provider (an ignored
+test, `tests/codex_credentials_real.rs`, against a fake upstream)
+runs with `ATEM_REAL_AGENTS=1`.
+
 **`none`** (also a profile without `auth`): the environment is built as
 before this design, with no removals and no checks. Whatever the host's CLI
 is set up with is what the agent uses.
@@ -220,7 +316,9 @@ profile doesn't approve (a profile without `auth` approves only `none`), or a
 model named for a profile without `models`, is `forbidden` (`auth mode is not approved by the profile`,
 `model is not approved by the profile`). A launch whose arguments pass
 `--settings` (§1) is accepted and refused before its spawn, its report
-`refused` `settings_args`. Both enter the request digest, so a
+`refused` `settings_args`; so is a Codex `credentials` launch whose
+arguments pass one of §2's refused ones, `codex_args`. Both enter the
+request digest, so a
 repeated `request_id` with other values is `request_id_reused`.
 
 ### `host_launch_report`
@@ -253,10 +351,14 @@ sign-in just failed), so a launch can be signed in from another device:
 - `model`: the model the launch used; omitted with none.
 - `refusal`: with `check: "refused"`, one of `no_key`, `settings_key` (a
   key, a key helper or, for `credentials`, a base URL found in a settings
-  file the check reads, or a key the host set up for the CLI),
+  file the check reads, or a key the host set up for the CLI; for Codex's
+  `credentials`, its admin configuration forcing a model provider or a
+  base URL),
   `settings_args` (Claude Code's arguments pass `--settings`: the
   environment's `CLAUDE_CLI_ARGS`, a profile's own not loading; any mode,
-  §1; the launch's `detail` says so),
+  §1; the launch's `detail` says so), `codex_args` (Codex's `credentials`
+  mode: its arguments would take it past the key proxy, §1, §2; the
+  launch's `detail` says so),
   `sign_in_failed`, `sign_in_expired`, `sign_in_link_rejected`,
   `sign_in_canceled`, and for `credentials` `cred_locked`, `cred_no_grant`,
   `cred_integrity`, `cred_unavailable` (e2e-encryption.md "The

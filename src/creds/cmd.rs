@@ -1,6 +1,8 @@
 //! `atem cred get` and `atem cred list` (e2e-encryption.md "Commands";
 //! tier 2), and the `credentials` launch mode's entry
-//! ([`resolve_anthropic`], [`preview_anthropic`]).
+//! ([`resolve_anthropic`], [`preview_anthropic`], and [`refresh_key_at`]
+//! for a launch and its session's refreshes, Claude Code's Anthropic
+//! credential or Codex's OpenAI key).
 //!
 //! Step 1 of "Reading" is local ([`local`]): a pairing, this device
 //! verified with the paired Astation (`cred/state.json`), and the pinned
@@ -28,7 +30,9 @@ use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::Exit;
-use super::read::{Failure, KeptRows, LaunchRefusal, Previewed, Reader, Resolved, scope_words};
+use super::read::{
+    Failure, KeptRows, KeyFamily, LaunchRefusal, Previewed, Reader, Resolved, scope_words,
+};
 use super::station::{CredStation, DeviceView, HttpStation, NameView, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::CRED_LOCKED;
@@ -588,7 +592,7 @@ fn launch_reader<T>(
 /// The `credentials` launch mode's credential for a launch in `project_key`
 /// ("The `credentials` launch mode"; `Reader::resolve_anthropic`), for the
 /// launch to call before its spawn (blocking; never asks for an unlock).
-/// The launch mode itself calls [`refresh_anthropic`], which keeps the rows
+/// The launch mode itself calls [`refresh_key_at`], which keeps the rows
 /// for its session's refreshes.
 #[allow(
     dead_code,
@@ -603,15 +607,18 @@ pub fn resolve_anthropic(
     })
 }
 
-/// The `credentials` launch mode's resolution with the rows `kept` kept
-/// (`Reader::refresh_anthropic`): the launch's first one (`kept` empty)
-/// and each refresh of its session (blocking; never asks for an unlock),
-/// step 1 (`local`) taken by the caller, the Station from `cache` (in
-/// debug builds `ATEM_TEST_CRED_STATION`'s stand-in instead, uncached).
+/// The `credentials` launch mode's resolution of `family`'s key with the
+/// rows `kept` kept (`Reader::refresh_key`: Claude Code's Anthropic
+/// credential, or Codex's OpenAI key): the launch's first one (`kept`
+/// empty) and each refresh of its session (blocking; never asks for an
+/// unlock), step 1 (`local`) taken by the caller, the Station from `cache`
+/// (in debug builds `ATEM_TEST_CRED_STATION`'s stand-in instead,
+/// uncached).
 #[cfg_attr(test, allow(dead_code))]
-pub fn refresh_anthropic_at(
+pub fn refresh_key_at(
     src: &crate::profile::Sources,
     local: &Local,
+    family: KeyFamily,
     project_key: Option<&str>,
     kept: &mut KeptRows,
     cache: &StationCache,
@@ -636,7 +643,7 @@ pub fn refresh_anthropic_at(
                 station,
                 agent: agent.as_ref(),
             }
-            .refresh_anthropic(&order, kept)
+            .refresh_key(family, &order, kept)
         };
     #[cfg(debug_assertions)]
     if crate::runtime::test_hooks::cred_station().is_some() {

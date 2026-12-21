@@ -1,10 +1,11 @@
 //! Test-only: the Station's answers for the vectors' read cases
 //! (`designs/protocol/fixtures/credentials/credentials-v1.json`: `reads`,
-//! `cred_get`, `resolve_anthropic`), as `station::FileStation` reads them,
-//! made with the shared core's builders and signer (nothing here encodes a
-//! statement or a seal itself). Signed by the vectors' `mgr-1` (the P-256
-//! manager of `credentials/device-list-v1.json`), sealed to the vectors'
-//! device `dev-1`.
+//! `cred_get`, `resolve_anthropic`, `resolve_openai`), as
+//! `station::FileStation` reads them, made with the shared core's builders
+//! and signer (nothing here encodes a statement or a seal itself). Signed
+//! by the vectors' `mgr-1` (the P-256 manager of
+//! `credentials/device-list-v1.json`), sealed to the vectors' device
+//! `dev-1`.
 //!
 //! Depends only on `atem_client`, `serde_json` and `base64`, so the binary
 //! tests include it as it is (`#[path]`, tests/support/cred_station.rs),
@@ -622,8 +623,8 @@ pub fn rotation_doc(account: &Account, granted: bool) -> Value {
     })
 }
 
-/// The Station's answers for one of the vectors' `cred_get` or
-/// `resolve_anthropic` cases.
+/// The Station's answers for one of the vectors' `cred_get`,
+/// `resolve_anthropic` or `resolve_openai` cases.
 pub fn case_doc(account: &Account, v: &Value, case: &Value) -> Value {
     let scopes = [
         scenario_scope(account, v, case, "project"),
