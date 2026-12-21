@@ -3360,8 +3360,11 @@ holds the rest, and waits its own 24 h from the pin (time it runs; it
 keeps its runtime up meanwhile); it admits no `hello` (`busy`, "this host
 waits for the account's recovery", after the `hello`'s carriage applied,
 with `P`'s `entry_hash` and `effective_at` as `recovery_pending` carries
-them: Atem's proposal, nothing an older reader refuses), answers no route
-challenge and begins no custody rotation. Then the held entries apply as
+them: Atem's proposal, nothing an older reader refuses; the shared core's
+connection reads such a `busy` as `NextStep::HostWaitsForRecovery`, the
+bindings' too, so an app shows when the host becomes usable: Astation's
+ask, #120 7899896242; vectors `r9-vectors-held-tail`'s `hello_refusals`),
+answers no route challenge and begins no custody rotation. Then the held entries apply as
 any carriage. The ceremony and `deviceVerified` are unchanged.
 
 **Atem's reading, for Astation's agreement:** on such a newly paired,

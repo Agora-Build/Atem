@@ -959,9 +959,229 @@
       "note": "recovery_veto of R7 by dev-mac on A11_approve: behind the held entries after an approval, the approval (first) wins; the veto is then a late decision with no effect"
     }
   ],
+  "hello_refusals": [
+    {
+      "case": "a host paired during the account's recovery waits for it: busy with the recovery's entry_hash and effective_at",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host waits for the account's recovery",
+          "effective_at": 1793350600000,
+          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "effective_at": 1793350600000,
+        "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+        "type": "host_waits_for_recovery"
+      }
+    },
+    {
+      "case": "the same with no detail: the fields decide",
+      "error": {
+        "data": {
+          "code": "busy",
+          "effective_at": 1793350600000,
+          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "effective_at": 1793350600000,
+        "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+        "type": "host_waits_for_recovery"
+      }
+    },
+    {
+      "case": "a plain busy: retry later",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "journal halted; restart Atem",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "type": "retry_later"
+      }
+    },
+    {
+      "case": "busy with an entry_hash alone: a plain busy",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host waits for the account's recovery",
+          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "type": "retry_later"
+      }
+    },
+    {
+      "case": "busy with an effective_at alone: a plain busy",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host waits for the account's recovery",
+          "effective_at": 1793350600000,
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "type": "retry_later"
+      }
+    },
+    {
+      "case": "this device the subject of the pending recovery: recovery_pending, its own wait",
+      "error": {
+        "data": {
+          "code": "recovery_pending",
+          "effective_at": 1793350600000,
+          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "effective_at": 1793350600000,
+        "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+        "type": "wait_for_recovery"
+      }
+    },
+    {
+      "case": "recovery_pending without its effective_at: stop",
+      "error": {
+        "data": {
+          "code": "recovery_pending",
+          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "type": "stop"
+      }
+    },
+    {
+      "case": "membership_invalid naming an earlier window: reconnect with it",
+      "error": {
+        "data": {
+          "code": "membership_invalid",
+          "detail": "gap",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "need_before": 3,
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "need_before": 3,
+        "type": "reconnect"
+      }
+    },
+    {
+      "case": "membership_incomplete: reconnect",
+      "error": {
+        "data": {
+          "code": "membership_incomplete",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "need_before": null,
+        "type": "reconnect"
+      }
+    },
+    {
+      "case": "unauthorized: stop",
+      "error": {
+        "data": {
+          "code": "unauthorized",
+          "detail": "removed",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "type": "stop"
+      }
+    },
+    {
+      "case": "busy with an entry_hash that isn't one: the record isn't read",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host waits for the account's recovery",
+          "effective_at": 1793350600000,
+          "entry_hash": "R7",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": null
+    },
+    {
+      "case": "busy with an effective_at that isn't an integer: the record isn't read",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host waits for the account's recovery",
+          "effective_at": "tomorrow",
+          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": null
+    }
+  ],
   "kind": "vectors",
   "name": "r9-vectors-held-tail",
-  "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire.",
+  "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire. hello_refusals: a host's refusal of a hello (its session error as sent) and the next step a client takes (connect::NextStep::for_refusal, the bindings' refused_next_step): a busy carrying both R7's entry_hash and effective_at is a host paired during the account's recovery waiting for it (host_waits_for_recovery, usable at effective_at on its clock or once a manager approves R7), a busy with either alone or neither retry_later, recovery_pending (this device R7's subject) wait_for_recovery or stop, membership_invalid with need_before and membership_incomplete reconnect, anything else stop; next null: a record the client doesn't read as a session error (malformed).",
   "refusals": [
     {
       "base": [

@@ -174,6 +174,31 @@ check("a recovery_add waits 24 h on the verifier's clock", () => {
   eq(pending[0].effectiveAt, NOW.wallMs + 86400000);
   eq(log.member("dev-newmac").status, "pending");
 });
+// A host's refusal of a hello and the next step (r9-vectors-held-tail's
+// hello_refusals; #234 item 2): a busy naming a recovery is a host paired
+// during the account's recovery and waiting for it, host_waits_for_recovery
+// with the recovery's entryHash and when it takes effect on the host's
+// clock (effectiveAt), apart from this device's own wait_for_recovery; a
+// record the connection wouldn't read throws malformed.
+const heldTail = load("r9-vectors-held-tail");
+check("hello refusals: the next step, a waiting host's recovery among them", () => {
+  const refusals = heldTail.hello_refusals;
+  eq(refusals.length, 12);
+  let waits = 0;
+  for (const c of refusals) {
+    if (c.next === null) {
+      throwsCode(() => m.refusedNextStep(str(c.error)), "malformed");
+      continue;
+    }
+    const want = { type: c.next.type };
+    if ("entry_hash" in c.next) want.entryHash = c.next.entry_hash;
+    if ("effective_at" in c.next) want.effectiveAt = c.next.effective_at;
+    if ("need_before" in c.next) want.needBefore = c.next.need_before;
+    if (want.type === "host_waits_for_recovery") waits++;
+    eq(m.refusedNextStep(str(c.error)), want, c.case);
+  }
+  eq(waits, 2);
+});
 check("the log's durable snapshot restores against the app's anchors", () => {
   const log = logL();
   log.extend([entry("R7")], NOW);

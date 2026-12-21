@@ -258,8 +258,10 @@ The Rust core's tests run all of them; the Swift, Kotlin and WASM
 conformance suites run the framing vectors through the exports of
 [Prompt framing](#prompt-framing-delegated-host-work-design-iii2) (VII.C test
 40), the control records', the push hints', the envelopes' and results' and
-the Station calls' vectors, the acknowledgment fixtures and the session
-descriptors (through `session_descriptor_read`), and
+the Station calls' vectors, the acknowledgment fixtures, the session
+descriptors (through `session_descriptor_read`) and the hello refusals'
+next steps (`r9-vectors-held-tail`'s `hello_refusals`, through
+`refused_next_step`), and
 `scripts/check-atem-client-packages.sh` runs the framing vectors through the
 packaged WASM build. They are fixture data, not a live integration test: the
 host renders every prompt (`session::framing`); a client never does.
@@ -502,7 +504,19 @@ Effects and timers:
 - **`AtemError::Refused{code, detail, error_json, next}`**: `Reconnect
   {need_before}` → a new `ClientConnection` with that `need_before`;
   `WaitForRecovery{entry_hash, effective_at}` → show it, retry after;
-  `RetryLater` (busy); `Stop` → show the error, don't loop.
+  `HostWaitsForRecovery{entry_hash, effective_at}` (JS `{type:
+  "host_waits_for_recovery", entryHash, effectiveAt}`; Astation's ask,
+  #120 7899896242) → the host was paired during the account's recovery and
+  waits for it (#234 item 2; session-v1 R9.5): its `busy` names the pending
+  recovery (`entry_hash`, lowercase hex, as `pending_recovery` lists it) and
+  when the host becomes usable (`effective_at`, ms on the host's clock, its
+  own 24 h; earlier once a manager approves the recovery): show it, retry
+  after it (or after an approval); a `busy` without both is `RetryLater`
+  (busy); `Stop` → show the error, don't loop. `refused_next_step(error_json)`
+  (WASM `refusedNextStep`) gives the same `NextStep` for an `error_json`
+  (`malformed` for one the connection wouldn't read); vectors
+  `r9-vectors-held-tail`'s `hello_refusals`, run by tests/hello_refusals.rs
+  and the conformance suites.
 - **`AtemError::BadWelcome{check}`**: the host contradicted what the
   client verified; the channel is dropped. Report, don't retry blindly.
 - **`WelcomeInfo`**: `authorization_ms_left` bounds the channel (the

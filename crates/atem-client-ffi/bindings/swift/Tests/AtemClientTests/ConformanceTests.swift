@@ -384,6 +384,45 @@ final class ConformanceTests: XCTestCase {
             try eq(pending[0].effectiveAt, now.wallMs + 86_400_000)
             try eq(log.member(deviceId: "dev-newmac")!.status, .pending)
         }
+        // A host's refusal of a hello and the next step
+        // (r9-vectors-held-tail's hello_refusals; #234 item 2): a busy
+        // naming a recovery is a host paired during the account's recovery
+        // and waiting for it, .hostWaitsForRecovery(entryHash, effectiveAt
+        // on the host's clock), apart from this device's own
+        // .waitForRecovery; a record the connection wouldn't read throws
+        // malformed.
+        check("hello refusals: the next step, a waiting host's recovery among them") {
+            let refusals = a(try load("r9-vectors-held-tail")["hello_refusals"]).map(o)
+            try eq(refusals.count, 12)
+            func named(_ n: NextStep) -> String {
+                switch n {
+                case let .hostWaitsForRecovery(entryHash, effectiveAt): return "host_waits_for_recovery \(entryHash) \(effectiveAt)"
+                case let .waitForRecovery(entryHash, effectiveAt): return "wait_for_recovery \(entryHash) \(effectiveAt)"
+                case let .reconnect(needBefore): return "reconnect \(needBefore.map { String($0) } ?? "null")"
+                case .retryLater: return "retry_later"
+                case .stop: return "stop"
+                }
+            }
+            var waits = 0
+            for c in refusals {
+                let error = js(o(c["error"]))
+                guard let next = c["next"] as? [String: Any] else {
+                    try throwsCode("malformed") { _ = try refusedNextStep(errorJson: error) }
+                    continue
+                }
+                var want = s(next["type"])
+                switch want {
+                case "host_waits_for_recovery", "wait_for_recovery":
+                    want += " \(s(next["entry_hash"])) \(u(next["effective_at"]))"
+                    if s(next["type"]) == "host_waits_for_recovery" { waits += 1 }
+                case "reconnect":
+                    want += " " + ((next["need_before"] as? NSNumber).map { String($0.uint64Value) } ?? "null")
+                default: break
+                }
+                try eq(named(try refusedNextStep(errorJson: error)), want, s(c["case"]))
+            }
+            try eq(waits, 2)
+        }
         check("the log's durable snapshot restores against the app's anchors") {
             let log = try logL()
             _ = try log.extend(entries: [entry("R7")], now: now)

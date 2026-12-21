@@ -36,7 +36,11 @@ pub enum AtemError {
     /// `signing_failed`, `unknown_host`, …). Close the transport.
     Channel { code: String, detail: String },
     /// The host refused the hello (its encrypted first record): the session
-    /// error's `code`/`detail`, its JSON, and what to do next.
+    /// error's `code`/`detail`, its JSON, and what to do next. A host paired
+    /// during the account's recovery refuses `busy` naming the recovery:
+    /// `next` is `NextStep::HostWaitsForRecovery{entry_hash, effective_at}`
+    /// (#234 item 2), when it becomes usable on its clock
+    /// (`refused_next_step` reads an `error_json` the same way).
     Refused {
         code: String,
         detail: Option<String>,

@@ -62,6 +62,13 @@ impl From<&CoreNextStep> for NextStep {
                 entry_hash: entry_hash.to_hex(),
                 effective_at: *effective_at,
             },
+            CoreNextStep::HostWaitsForRecovery {
+                entry_hash,
+                effective_at,
+            } => NextStep::HostWaitsForRecovery {
+                entry_hash: entry_hash.to_hex(),
+                effective_at: *effective_at,
+            },
             CoreNextStep::RetryLater => NextStep::RetryLater,
             CoreNextStep::Stop => NextStep::Stop,
         }
@@ -145,6 +152,25 @@ pub fn session_descriptor_read(descriptor_json: String) -> Option<SessionInfo> {
     wire::Descriptor::read(descriptor_json.as_bytes())
         .ok()
         .map(|d| session_info(&d))
+}
+
+/// What a client does after the host refused its hello with `error_json`
+/// (a session `error` message as received, `{"type":"session","data":{…}}`:
+/// the `error_json` of `AtemError::Refused`), the one rule the connection
+/// applies (`NextStep` there): a `busy` naming a recovery
+/// (`entry_hash`, `effective_at`) is `HostWaitsForRecovery`, the host
+/// paired during the account's recovery and waiting for it (#234 item 2).
+/// Refused `Invalid` `malformed` for anything the connection would not read
+/// as a session `error` (the first record would be `malformed` there).
+/// Vectors: `r9-vectors-held-tail`'s `hello_refusals`.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn refused_next_step(error_json: String) -> Result<NextStep> {
+    use atem_client::session::r9::Incoming;
+    match Incoming::parse(error_json.as_bytes()) {
+        Ok(Incoming::Error(error)) => Ok(NextStep::from(&CoreNextStep::for_refusal(&error))),
+        Ok(_) => Err(AtemError::malformed("not a session error")),
+        Err(what) => Err(AtemError::malformed(what)),
+    }
 }
 
 /// `StaleEpoch` → `stale_epoch` (the outcome names are the machines' own).
