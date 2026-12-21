@@ -5216,7 +5216,7 @@ refresh, lock and refusal rules:
   - FedRAMP keys (`sk-proj-fedramp-`, `sk-svcacct-fedramp-`) aren't
     supported: Codex derives their `X-OpenAI-Fedramp: true` header from its
     own key, here the session token.
-- **Checked with the real Codex**: `codex_credentials_with_the_real_codex`
+- **Checked with the real Codex**: `tests/codex_credentials_real.rs`
   (ignored; `ATEM_REAL_AGENTS=1`, a debug build) launches the real CLI in
   this mode against a fake upstream with a dummy key (no API call),
   checks one turn reaches it through the proxy with the dummy as a bearer

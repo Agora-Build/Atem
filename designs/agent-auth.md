@@ -270,7 +270,7 @@ provider** (Atem's check report, #236 7904065698), never its built-in one:
 
 The same refreshes, `atem cred lock`, `check: "key"` and refusals as for
 Claude Code apply. A real-Codex check of the custom provider (an ignored
-test, `codex_credentials_with_the_real_codex`, against a fake upstream)
+test, `tests/codex_credentials_real.rs`, against a fake upstream)
 runs with `ATEM_REAL_AGENTS=1`.
 
 **`none`** (also a profile without `auth`): the environment is built as
