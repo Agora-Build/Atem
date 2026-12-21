@@ -402,6 +402,16 @@ pub fn complete_verification(
     let retired_line = retirement_line(paths, &retired, &mut warnings);
     // The verification is saved: items the agent can't take now come again
     // from a manager (the host asks, `key_needed`), never a reason to fail.
+    // A key book that doesn't read is set aside now (review 1 of PR B, I2):
+    // re-pairing is its way out, and a fresh book is safe (the floor, the
+    // wipe, the fresh-book rule and R-19).
+    match set_aside_damaged_book(paths) {
+        Ok(Some(line)) => warnings.push(line),
+        Ok(None) => {}
+        Err(error) => warnings.push(format!(
+            "the damaged key book couldn't be set aside ({error:#}); K stays stopped until it is"
+        )),
+    }
     let (account_state, grants) = pairing_items(list, account_state, grants, &mut warnings);
     let key = if account_state.is_none() && grants.is_empty() {
         agent.key_status().map(|report| report.status)
@@ -444,6 +454,64 @@ pub fn complete_verification(
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
         retired: retired_line,
     })
+}
+
+/// Sets a key book that doesn't read aside (review 1 of PR B, I2): its value
+/// copied to `cred/keys.damaged-<ms>.json`, then dropped from
+/// `cred/state.json`, under its lock, so the agent starts a fresh book. The
+/// line to show when it did.
+pub(crate) fn set_aside_damaged_book(paths: &CredPaths) -> Result<Option<String>> {
+    let mut line = None;
+    TrustStore::update(&paths.trust, |store| {
+        let Some(book) = store.keys() else {
+            return Ok(());
+        };
+        if atem_client::account_key::KeyBook::from_json(book).is_some() {
+            return Ok(());
+        }
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let aside = paths.dir.join(format!("keys.damaged-{ms}.json"));
+        crate::memory::crypto::write_private(&aside, &serde_json::to_vec_pretty(book)?)?;
+        store.clear_keys();
+        eprintln!("atem: the damaged key book was set aside as {}", aside.display());
+        line = Some(format!(
+            "the account key book in cred/state.json didn't read; it was set aside as {} and a fresh one started",
+            aside.display()
+        ));
+        Ok(())
+    })?;
+    Ok(line)
+}
+
+/// `atem unpair`'s reset of the account keys' state (review 1 of PR B, I2):
+/// the key book and the retired kids kept outside it go, so the next
+/// pairing starts fresh. Safe: that pairing draws fresh device keys (the
+/// old `K` go with the old keys), a fresh book opens only the current kid
+/// until a manager's state counts over the channel (R-19), and an `on`
+/// retires again what it retires.
+/// Nothing is written when there is no book (cred/state.json kept byte for
+/// byte); a cred/state.json that doesn't read is left to the caller's other
+/// notices.
+pub(crate) fn reset_key_state(paths: &CredPaths) -> Result<()> {
+    let Ok(store) = TrustStore::load_from(&paths.trust) else {
+        return Ok(());
+    };
+    let _lock = TrustStore::lock(&paths.trust)?;
+    match std::fs::remove_file(&paths.retired_kids) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if store.keys().is_some() {
+        drop(_lock);
+        TrustStore::update(&paths.trust, |store| {
+            store.clear_keys();
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// The key items of a `deviceVerified`, as the cred agent may take them
@@ -1407,6 +1475,69 @@ mod ceremony_tests {
             .unwrap();
         let done = agent.key_put(Some(&signed), &[]).unwrap();
         assert_eq!(done.report.status.state, Some(atem_client::account_key::KeyMode::Enabling));
+    }
+
+    /// I2 (review 1 of PR B): a damaged key book stops `K` until the next
+    /// verification, which sets it aside and starts a fresh one: the host
+    /// seals again under the state and grant it carries, and the kids the
+    /// floor retired stay refused.
+    #[test]
+    fn a_reverification_sets_a_damaged_key_book_aside() {
+        use crate::memory::cred_agent::KEYS_UNREADABLE;
+        use crate::memory::fake_astation::make_current;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CredPaths::in_dir(dir.path());
+        let agent = test_agent(&paths);
+        let fake = FakeAstation::new();
+        let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
+        make_current(&paths, &fake, "0123abcd");
+        make_current(&paths, &fake, "89abcdef");
+        let on = state(&fake, EncryptionMode::On, Some("89abcdef"), 2);
+        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "89abcdef", [8; 32]);
+        complete_verification(
+            &paths,
+            &agent,
+            ASTATION_ID,
+            handshake.into_keys(),
+            &fake.sign(&certificate.encode()),
+            &on,
+            &[grant],
+        )
+        .unwrap();
+        assert_eq!(agent.key_status().unwrap().status.retired, ["0123abcd"]);
+        let mut store: Value = serde_json::from_slice(&std::fs::read(&paths.trust).unwrap()).unwrap();
+        store["keys"]["applied"] = serde_json::json!("damaged");
+        std::fs::write(&paths.trust, serde_json::to_vec(&store).unwrap()).unwrap();
+        let stopped = format!("{:#}", agent.key_status().unwrap_err());
+        assert!(stopped.contains("key book"), "{stopped}: {KEYS_UNREADABLE}");
+        let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 8, 3);
+        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "89abcdef", [8; 32]);
+        let outcome = complete_verification(
+            &paths,
+            &agent,
+            ASTATION_ID,
+            handshake.into_keys(),
+            &fake.sign(&certificate.encode()),
+            &on,
+            &[grant],
+        )
+        .unwrap();
+        assert!(outcome.warning.unwrap().contains("set aside as"));
+        let key = outcome.key.unwrap();
+        assert_eq!(key.state, Some(KeyMode::On));
+        assert_eq!(key.held, ["89abcdef"]);
+        assert_eq!(key.retired, ["0123abcd"], "the floor still retires it");
+        assert!(key.may_seal());
+        let aside: Vec<_> = std::fs::read_dir(&paths.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("keys.damaged-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        // `atem unpair`'s reset: no book, no floor.
+        reset_key_state(&paths).unwrap();
+        assert!(TrustStore::load_from(&paths.trust).unwrap().keys().is_none());
+        assert!(!paths.retired_kids.exists());
     }
 
     #[test]

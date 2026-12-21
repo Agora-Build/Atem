@@ -240,6 +240,13 @@ impl TrustStore {
         self.keys = Some(keys);
     }
 
+    /// Drops K rotation v2's key book (a damaged one set aside at a
+    /// verification, `atem unpair`'s reset): the next request starts a
+    /// fresh one.
+    pub fn clear_keys(&mut self) {
+        self.keys = None;
+    }
+
     /// No custody state (tests: a host paired before the cutover).
     #[cfg(test)]
     pub(crate) fn clear_custody_for_test(&mut self) {

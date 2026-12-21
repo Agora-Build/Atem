@@ -1429,6 +1429,13 @@ fn unpair_profile(
 ) -> Result<Vec<String>> {
     let (_, mut notices) = crate::pairing::unpair_with_notices(src)?;
     // Unpaired from here on: what happens to revoked keys is only reported.
+    // The account keys' book and retired kids go too: the next pairing
+    // starts them fresh (K rotation v2; review 1 of PR B, I2).
+    if src.paths.cred.trust.exists()
+        && let Err(error) = crate::memory::verification::reset_key_state(&src.paths.cred)
+    {
+        notices.push(format!("Couldn't reset the account key book: {error:#}"));
+    }
     match crate::memory::verification::set_aside_revoked_keys(&src.paths.cred, agent) {
         Ok(Some(notice)) => notices.push(notice),
         Ok(None) => {}

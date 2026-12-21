@@ -539,7 +539,12 @@ current one retired); the agent wipes a retired kid's `K` from the sealed
 file as soon as it holds it unlocked (rows under it were migrated before
 the `on`); and while no state counts (a book lost or fresh) only the
 current kid opens, until a manager's state counts again. A damaged book
-stops `K` only (`keys_unreadable`; re-pair). The bullets below that name
+stops `K` only (`keys_unreadable`) until the host is paired again: the
+next verification sets it aside as `cred/keys.damaged-<ms>.json` and starts
+a fresh one, and `atem unpair` resets the book and the floor (review 1 of
+PR B, I2; safe, since that pairing draws fresh device keys and a fresh book
+opens only the current kid until a manager's state counts over the
+channel, [R-19]). The bullets below that name
 the signed account state's mode and epoch, `effective_state`,
 `InstallGrant` or `keyRequest` are v1's.
 
