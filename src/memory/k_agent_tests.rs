@@ -1,17 +1,27 @@
-//! The cred agent holding `K` (build step 2b): installed from signed grants,
-//! kept sealed, used only through `Crypt`, retired by signed states.
+//! The cred agent holding `K` (K rotation v2, e2e-encryption.md "K rotation
+//! v2 (#234)"): a manager's v2 states and grants judged at the committed
+//! device list the agent reads itself, `K` kept sealed and used only through
+//! `Crypt` under what counts (`KeyStatus`), the key book in cred/state.json,
+//! the keys the newest `k_backup` retired dropped.
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-use crate::memory::account_keys::CryptOp;
-use crate::memory::cred_agent::{CredAgentApi, error_of, holds_k, test_agent};
+use atem_client::account_key::{
+    AccountStateV2, KGrantWire, KeyCode, KeyMode, KeyNeed, SignedStatement,
+};
+use atem_client::session::keys::ItemOutcome;
+
+use crate::memory::account_keys::{CryptOp, MISSING_KEY, NO_KEY_YET, WAITING_FOR_STATE};
+use crate::memory::cred_agent::{
+    CredAgentApi, KEYS_UNREADABLE, KeyPutDone, error_of, holds_k, test_agent,
+};
+use crate::memory::cred_keys::Coded;
 use crate::memory::crypto::{EncryptionMode, fail_writes_to};
 use crate::memory::fake_astation::{
-    ACCOUNT, ASTATION_ID, DEVICE_ID, UnlockedDevice, pin_as, sealed_device, set_state,
-    set_state_as, unlock_with,
+    ACCOUNT, ASTATION_ID, CUSTODIAN, DEVICE_ID, UnlockedDevice, commit_list, make_current,
+    make_listed, manager_log, sealed_device, signed_grant, signed_state, unlock_with,
 };
-use crate::memory::grant::seal_k_grant;
-use crate::memory::statements::FakeAstation;
 use crate::memory::trust::TrustStore;
+use crate::session_protocol::membership::r9log::auth;
 
 use crate::memory::project_names::ProjectNames;
 
@@ -22,28 +32,75 @@ const B: &str = "89abcdef";
 fn credential_projects_are_account_scoped_encrypted_and_require_current_unlocked_pins() {
     let dir = tempfile::tempdir().unwrap();
     let device = UnlockedDevice::new(dir.path());
-    crate::memory::project_names::remember(&device.paths.project_names, ACCOUNT,
-        [("hash-a".into(), "github.com/org/known".into())]).unwrap();
-    crate::memory::project_names::remember(&device.paths.project_names, "other-account",
-        [("hash-b".into(), "github.com/private/other".into())]).unwrap();
-    let report = device.agent.credential_projects(ASTATION_ID, Some("github.com/Org/Current".into())).unwrap();
+    crate::memory::project_names::remember(
+        &device.paths.project_names,
+        ACCOUNT,
+        [("hash-a".into(), "github.com/org/known".into())],
+    )
+    .unwrap();
+    crate::memory::project_names::remember(
+        &device.paths.project_names,
+        "other-account",
+        [("hash-b".into(), "github.com/private/other".into())],
+    )
+    .unwrap();
+    let report = device
+        .agent
+        .credential_projects(ASTATION_ID, Some("github.com/Org/Current".into()))
+        .unwrap();
     let statement = STANDARD.decode(&report.signed.statement).unwrap();
     let fields = crate::memory::encoding::dec(&statement).unwrap();
-    let info = crate::memory::encoding::enc(&[b"atem-credential-projects-info-v1", &fields[1], &fields[2], &fields[3], &fields[4]]);
-    let plain = crate::memory::grant::hpke_open(&device.server.astation.enc_secret_bytes(),
-        &STANDARD.decode(&report.encapped_key).unwrap(), &STANDARD.decode(&report.ciphertext).unwrap(), &info).unwrap();
-    assert_eq!(serde_json::from_slice::<Vec<String>>(&plain).unwrap(), ["github.com/org/current", "github.com/org/known"]);
+    let info = crate::memory::encoding::enc(&[
+        b"atem-credential-projects-info-v1",
+        &fields[1],
+        &fields[2],
+        &fields[3],
+        &fields[4],
+    ]);
+    let plain = crate::memory::grant::hpke_open(
+        &device.server.astation.enc_secret_bytes(),
+        &STANDARD.decode(&report.encapped_key).unwrap(),
+        &STANDARD.decode(&report.ciphertext).unwrap(),
+        &info,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&plain).unwrap(),
+        ["github.com/org/current", "github.com/org/known"]
+    );
     let labels = report.labels.unwrap();
-    let label_fields = crate::memory::encoding::dec(&STANDARD.decode(&labels.signed.statement).unwrap()).unwrap();
-    let label_info = crate::memory::encoding::enc(&[b"atem-credential-project-labels-info-v1", &label_fields[1], &label_fields[2], &label_fields[3], &label_fields[4]]);
-    let label_plain = crate::memory::grant::hpke_open(&device.server.astation.enc_secret_bytes(),
-        &STANDARD.decode(&labels.encapped_key).unwrap(), &STANDARD.decode(&labels.ciphertext).unwrap(), &label_info).unwrap();
-    let entries: Vec<crate::memory::credential_projects::ProjectLabel> = serde_json::from_slice(&label_plain).unwrap();
+    let label_fields =
+        crate::memory::encoding::dec(&STANDARD.decode(&labels.signed.statement).unwrap()).unwrap();
+    let label_info = crate::memory::encoding::enc(&[
+        b"atem-credential-project-labels-info-v1",
+        &label_fields[1],
+        &label_fields[2],
+        &label_fields[3],
+        &label_fields[4],
+    ]);
+    let label_plain = crate::memory::grant::hpke_open(
+        &device.server.astation.enc_secret_bytes(),
+        &STANDARD.decode(&labels.encapped_key).unwrap(),
+        &STANDARD.decode(&labels.ciphertext).unwrap(),
+        &label_info,
+    )
+    .unwrap();
+    let entries: Vec<crate::memory::credential_projects::ProjectLabel> =
+        serde_json::from_slice(&label_plain).unwrap();
     assert_eq!(entries[0].label, "github.com/Org/Current");
     assert_eq!(entries.len(), 2);
-    assert_eq!(ProjectNames::load_from(&device.paths.project_names).unwrap().project_labels(ACCOUNT),
-        ["github.com/Org/Current", "github.com/org/known"]);
-    assert!(device.agent.credential_projects("unverified", None).is_err());
+    assert_eq!(
+        ProjectNames::load_from(&device.paths.project_names)
+            .unwrap()
+            .project_labels(ACCOUNT),
+        ["github.com/Org/Current", "github.com/org/known"]
+    );
+    assert!(
+        device
+            .agent
+            .credential_projects("unverified", None)
+            .is_err()
+    );
     let mut trust = TrustStore::load_from(&device.paths.trust).unwrap();
     trust.record_revoked(ASTATION_ID, 1);
     trust.save_to(&device.paths.trust).unwrap();
@@ -81,27 +138,90 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// One item's outcome and code, as `key_put_result` carries it.
+type Judged = (ItemOutcome, Option<KeyCode>);
+
+fn judged(done: &KeyPutDone) -> (Option<Judged>, Vec<Judged>) {
+    (
+        done.state.as_ref().map(|r| (r.outcome, r.code)),
+        done.grants.iter().map(|r| (r.outcome, r.code)).collect(),
+    )
+}
+
+fn put_state(device: &UnlockedDevice, state: &SignedStatement) -> Judged {
+    judged(&device.agent.key_put(Some(state), &[]).unwrap())
+        .0
+        .unwrap()
+}
+
+fn put_grant(device: &UnlockedDevice, grant: &KGrantWire) -> Judged {
+    judged(
+        &device
+            .agent
+            .key_put(None, std::slice::from_ref(grant))
+            .unwrap(),
+    )
+    .1[0]
+}
+
+const APPLIED: Judged = (ItemOutcome::Applied, None);
+const DUPLICATE: Judged = (ItemOutcome::Duplicate, None);
+
+fn pending(code: KeyCode) -> Judged {
+    (ItemOutcome::Pending, Some(code))
+}
+
+fn refused(code: KeyCode) -> Judged {
+    (ItemOutcome::Refused, Some(code))
+}
+
+/// A state `signer` signs as written (no builder's checks): the Mac's key
+/// in the manager's list signs it, so a signer other than the Mac is a
+/// forgery the judgement tells by its step.
+fn forged_state(
+    device: &UnlockedDevice,
+    signer: &str,
+    mode: KeyMode,
+    kid: &str,
+) -> SignedStatement {
+    let log = manager_log(&device.paths, &device.server.astation);
+    let state = AccountStateV2 {
+        account: ACCOUNT.into(),
+        signer: signer.into(),
+        mode,
+        kid: kid.into(),
+    };
+    SignedStatement {
+        statement: state.encode(),
+        signature: atem_client::provider::sign(&log.keys, &auth(CUSTODIAN), &state.signing_input())
+            .unwrap(),
+    }
+}
+
 #[test]
 fn a_granted_k_is_kept_sealed_and_never_handed_out() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.state(EncryptionMode::On, Some(A));
-    // The reply names the kid only.
-    let kid: String = device
+    let done = device
         .agent
-        .install_grant(ASTATION_ID, &device.grant(A, [42; 32]))
+        .key_put(None, &[device.grant(A, [42; 32])])
         .unwrap();
-    assert_eq!(kid, A);
-    assert_eq!(
-        device.agent.held_kid(ASTATION_ID).unwrap().as_deref(),
-        Some(A)
-    );
+    // The reply carries outcomes and what counts, never K.
+    assert_eq!(judged(&done).1, [APPLIED]);
+    assert_eq!(done.report.status.held, [A]);
+    assert_eq!(done.report.status.need, None);
+    assert_eq!(done.report.device_id, DEVICE_ID);
+    assert_eq!(done.report.device_pub, device.keys.device_pub());
     let sealed = seal(&device, b"fact");
+    assert!(sealed.starts_with(&format!("e1.{A}.")), "{sealed}");
     assert_eq!(open(&device, &sealed).unwrap(), b"fact");
     // On disk K is only inside the sealed payload.
     let raw = String::from_utf8(std::fs::read(&device.paths.device_keys_sealed).unwrap()).unwrap();
     assert!(!raw.contains(&STANDARD.encode([42u8; 32])));
     assert!(!raw.contains(&hex(&[42u8; 32])));
+    let state = std::fs::read_to_string(&device.paths.trust).unwrap();
+    assert!(!state.contains(&STANDARD.encode([42u8; 32])));
     // Locked, K is gone from memory; the sealed file still carries it.
     device.agent.lock_keys().unwrap();
     assert!(
@@ -112,74 +232,225 @@ fn a_granted_k_is_kept_sealed_and_never_handed_out() {
         )
         .contains("atem cred unlock")
     );
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(A));
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [A]);
     // Unlocked again, it comes from the file.
     unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
     assert_eq!(open(&device, &sealed).unwrap(), b"fact");
 }
 
+/// Every outcome of the judgement, through the agent (e2e-encryption.md
+/// "The host's judgement of one item").
 #[test]
-fn a_grant_must_name_the_kid_of_the_latest_signed_state() {
+fn every_outcome_through_the_agent() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
-    let error = error_of(
-        device
-            .agent
-            .install_grant(ASTATION_ID, &device.grant(A, [1; 32])),
+    let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+    // A state of the current kid: applied, then a repeat duplicate; `on`
+    // over `enabling`; `enabling` again a duplicate.
+    let enabling = signed_state(&paths, &astation, KeyMode::Enabling, A);
+    assert_eq!(put_state(&device, &enabling), APPLIED);
+    assert_eq!(put_state(&device, &enabling), DUPLICATE);
+    let on = signed_state(&paths, &astation, KeyMode::On, A);
+    assert_eq!(put_state(&device, &on), APPLIED);
+    assert_eq!(put_state(&device, &enabling), DUPLICATE);
+    // A grant: applied, a repeat duplicate, other bytes under the kid a
+    // conflict (the key held stays).
+    assert_eq!(put_grant(&device, &device.grant(A, [1; 32])), APPLIED);
+    assert_eq!(put_grant(&device, &device.grant(A, [1; 32])), DUPLICATE);
+    assert_eq!(
+        put_grant(&device, &device.grant(A, [2; 32])),
+        refused(KeyCode::KeyConflict)
     );
-    assert!(error.contains("before the account mode"), "{error}");
-    device.state(EncryptionMode::On, Some(A));
-    let error = error_of(
-        device
-            .agent
-            .install_grant(ASTATION_ID, &device.grant(B, [2; 32])),
+    let sealed = seal(&device, b"fact");
+    assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+    // A signer the list doesn't name (yet): pending.
+    assert_eq!(
+        put_state(&device, &forged_state(&device, "dev-later", KeyMode::On, A)),
+        pending(KeyCode::SignerUnknown)
     );
-    assert!(error.contains("does not match"), "{error}");
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
-    assert!(device.sealed_accounts().is_empty());
+    // The host's own id is no manager: refused.
+    assert_eq!(
+        put_state(&device, &forged_state(&device, DEVICE_ID, KeyMode::On, A)),
+        refused(KeyCode::SignerNotManager)
+    );
+    // A forged signature.
+    let mut forged = on.clone();
+    forged.signature[5] ^= 1;
+    assert_eq!(put_state(&device, &forged), refused(KeyCode::BadSignature));
+    // A listed kid that isn't current: refused for good.
+    make_current(&paths, &astation, B);
+    assert_eq!(
+        put_state(&device, &forged_state(&device, CUSTODIAN, KeyMode::On, A)),
+        refused(KeyCode::NotCurrentKid)
+    );
+    // A kid the newest k_backup doesn't list: pending.
+    let c = "fedcba98";
+    let log = manager_log(&paths, &astation);
+    let state_c = AccountStateV2 {
+        account: ACCOUNT.into(),
+        signer: CUSTODIAN.into(),
+        mode: KeyMode::On,
+        kid: c.into(),
+    };
+    let unlisted = SignedStatement {
+        statement: state_c.encode(),
+        signature: atem_client::provider::sign(
+            &log.keys,
+            &auth(CUSTODIAN),
+            &state_c.signing_input(),
+        )
+        .unwrap(),
+    };
+    assert_eq!(
+        put_state(&device, &unlisted),
+        pending(KeyCode::KidNotListed)
+    );
+    // A grant for another host: a mismatch.
+    let other = crate::memory::device_keys::DeviceKeys::generate();
+    let grant = signed_grant(&paths, &astation, other.device_pub(), B, [3; 32]);
+    assert_eq!(put_grant(&device, &grant), refused(KeyCode::Mismatch));
+    // Malformed wires: refused, never an error of the whole put.
+    let done = device
+        .agent
+        .key_put_json(
+            Some(serde_json::json!({"statement": "x"})),
+            vec![serde_json::json!({"grant": 1})],
+        )
+        .unwrap();
+    assert_eq!(
+        judged(&done),
+        (
+            Some(refused(KeyCode::Malformed)),
+            vec![refused(KeyCode::Malformed)]
+        )
+    );
+    // Two items kept pending, counted in the status.
+    assert_eq!(done.report.status.pending, 2);
 }
 
+/// Atem's reading R-5: a grant put while the agent is locked waits
+/// (`locked`) and is judged again, opened and installed at the unlock; a
+/// state is applied while locked (it needs no key).
 #[test]
-fn a_grant_with_an_invalid_kid_is_refused() {
+fn a_grant_put_while_locked_installs_at_the_unlock() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
-    device.state(EncryptionMode::On, Some("NOT-A-KID"));
-    let error = error_of(
-        device
-            .agent
-            .install_grant(ASTATION_ID, &device.grant("NOT-A-KID", [1; 32])),
-    );
-    assert!(error.contains("key id"), "{error}");
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
+    device.agent.lock_keys().unwrap();
+    let state = signed_state(&device.paths, &device.server.astation, KeyMode::On, A);
+    assert_eq!(put_state(&device, &state), APPLIED);
+    let done = device
+        .agent
+        .key_put(None, &[device.grant(A, [42; 32])])
+        .unwrap();
+    assert_eq!(judged(&done).1, [pending(KeyCode::Locked)]);
+    let status = done.report.status;
+    assert!(status.locked && status.held.is_empty() && status.need.is_none());
+    assert_eq!(status.pending, 1);
+    unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.status.held, [A]);
+    assert_eq!(report.status.pending, 0);
+    assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [A]);
 }
 
+/// A pending item is judged again when the committed head moves (any
+/// request finds it moved): a grant and a state of a kid the newest
+/// `k_backup` didn't list yet apply once it does.
 #[test]
-fn crypt_needs_an_unlocked_agent_a_signed_state_and_k() {
+fn pending_items_apply_when_the_list_moves() {
     let dir = tempfile::tempdir().unwrap();
-    let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
+    let mut device = UnlockedDevice::new(dir.path());
+    let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+    // Signed against a manager's list ahead of the host's: the host's
+    // committed list doesn't list A yet.
+    let committed = manager_log(&paths, &astation);
+    let state = signed_state(&paths, &astation, KeyMode::On, A);
+    let grant = device.grant(A, [42; 32]);
+    let ahead = manager_log(&paths, &astation);
+    commit_list(&paths, &committed.log, DEVICE_ID);
+    let done = device
+        .agent
+        .key_put(Some(&state), std::slice::from_ref(&grant))
+        .unwrap();
+    assert_eq!(
+        judged(&done),
+        (
+            Some(pending(KeyCode::KidNotListed)),
+            vec![pending(KeyCode::KidNotListed)]
+        )
+    );
+    assert_eq!(done.report.status.current_kid, None, "no key yet");
+    assert_eq!(done.report.status.pending, 2);
+    assert!(
+        error_of(
+            device
+                .agent
+                .crypt(ASTATION_ID, vec![CryptOp::seal("m", "c", b"x")])
+        )
+        .contains(NO_KEY_YET)
+    );
+    // The host's list catches up: both apply at the next request.
+    commit_list(&paths, &ahead.log, DEVICE_ID);
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.status.current_kid.as_deref(), Some(A));
+    assert_eq!(report.status.held, [A]);
+    assert_eq!(report.status.state, Some(KeyMode::On));
+    assert_eq!(report.status.pending, 0);
+    assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
+    // A repeat now is a duplicate (the K went into the sealed file first).
+    assert_eq!(put_grant(&device, &grant), DUPLICATE);
+    let _ = &mut device;
+}
+
+/// Sealing queues until the account has a key, this host holds it, and a
+/// state counts; each gap has its refusal and its need.
+#[test]
+fn crypt_needs_an_unlocked_agent_a_current_key_and_a_counting_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
     let agent = test_agent(&paths);
     let hash = || vec![CryptOp::keyed_hash(b"x")];
     assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains("atem cred unlock"));
     unlock_with(&agent, &server, &paths).unwrap();
-    assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains("signed encryption state"));
-    set_state(&paths, &server.astation, EncryptionMode::On, Some(A), 2);
-    assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains("requires encryption"));
+    assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains(NO_KEY_YET));
+    assert_eq!(agent.key_status().unwrap().status.need, None, "no key yet");
+    make_current(&paths, &server.astation, A);
+    assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains(MISSING_KEY));
+    assert_eq!(
+        agent.key_status().unwrap().status.need,
+        Some(KeyNeed::Grant)
+    );
+    let grant = signed_grant(&paths, &server.astation, keys.device_pub(), A, [1; 32]);
+    agent.key_put(None, &[grant]).unwrap();
+    assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains(WAITING_FOR_STATE));
+    assert_eq!(
+        agent.key_status().unwrap().status.need,
+        Some(KeyNeed::State)
+    );
+    let state = signed_state(&paths, &server.astation, KeyMode::Enabling, A);
+    agent.key_put(Some(&state), &[]).unwrap();
+    assert!(agent.crypt(ASTATION_ID, hash()).is_ok());
     assert!(error_of(agent.crypt("astation-2", hash())).contains("isn't verified"));
 }
 
+/// The `K` is written to the sealed file before anything says it is held:
+/// a failed write installs nothing and fails the put (its state too), and
+/// the resend applies.
 #[test]
-fn a_failed_re_seal_installs_nothing() {
+fn a_failed_seal_write_installs_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    device.state(EncryptionMode::Enabling, Some(B));
+    let state = signed_state(&device.paths, &device.server.astation, KeyMode::Enabling, B);
+    let grant = device.grant(B, [2; 32]);
     let before = std::fs::read(&device.paths.device_keys_sealed).unwrap();
     {
         let _failing = fail_writes_to(&device.paths.device_keys_sealed);
         assert!(
             device
                 .agent
-                .install_grant(ASTATION_ID, &device.grant(B, [2; 32]))
+                .key_put(Some(&state), std::slice::from_ref(&grant))
                 .is_err()
         );
     }
@@ -187,46 +458,79 @@ fn a_failed_re_seal_installs_nothing() {
         std::fs::read(&device.paths.device_keys_sealed).unwrap(),
         before
     );
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.status.held, [A], "B isn't held");
     assert_eq!(
-        device.agent.held_kid(ASTATION_ID).unwrap().as_deref(),
-        Some(A)
+        report.status.state, None,
+        "the put's state wasn't kept either"
     );
-    // The grant comes again (keyRequest) and installs.
-    device
+    let done = device
         .agent
-        .install_grant(ASTATION_ID, &device.grant(B, [2; 32]))
+        .key_put(Some(&state), std::slice::from_ref(&grant))
         .unwrap();
-    assert_eq!(
-        device.agent.held_kid(ASTATION_ID).unwrap().as_deref(),
-        Some(B)
-    );
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(B));
+    assert_eq!(judged(&done), (Some(APPLIED), vec![APPLIED]));
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B, A]);
 }
 
+/// A crash between the install and the book's write: the `K` is in the
+/// sealed file first, so the grant sent again is a duplicate; the state not
+/// written applies then.
 #[test]
-fn a_failed_prune_write_does_not_fail_crypt_or_held_kid() {
+fn a_crash_between_the_install_and_the_book_leaves_k_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    let state = signed_state(&device.paths, &device.server.astation, KeyMode::On, A);
+    let grant = device.grant(A, [7; 32]);
+    {
+        let _failing = fail_writes_to(&device.paths.trust);
+        assert!(
+            device
+                .agent
+                .key_put(Some(&state), std::slice::from_ref(&grant))
+                .is_err()
+        );
+    }
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [A], "K came first");
+    relock(&device);
+    let done = device
+        .agent
+        .key_put(Some(&state), std::slice::from_ref(&grant))
+        .unwrap();
+    assert_eq!(judged(&done), (Some(APPLIED), vec![DUPLICATE]));
+    assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
+}
+
+/// The newest `k_backup` retires a kid it no longer lists: its key goes
+/// from memory and from the sealed file at the next request.
+#[test]
+fn an_older_kid_is_wiped_when_the_k_backup_drops_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    device.state(EncryptionMode::On, Some(B));
-    {
-        let _failing = fail_writes_to(&device.paths.device_keys_sealed);
-        assert_eq!(
-            device.agent.held_kid(ASTATION_ID).unwrap().as_deref(),
-            Some(B)
-        );
-        let sealed = seal(&device, b"fact");
-        assert_eq!(open(&device, &sealed).unwrap(), b"fact");
-    }
-    // The file still has A; the next call prunes it there too.
-    assert_eq!(device.sealed_accounts().previous_kids(ACCOUNT), [A]);
-    device.agent.held_kid(ASTATION_ID).unwrap();
-    assert!(device.sealed_accounts().previous_kids(ACCOUNT).is_empty());
+    let old = seal(&device, b"old");
+    device.set_key(EncryptionMode::On, B, [2; 32]);
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B, A]);
+    let mut log = manager_log(&device.paths, &device.server.astation);
+    log.k_backup(&[B]);
+    commit_list(&device.paths, &log.log, DEVICE_ID);
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.status.listed, [B]);
+    assert_eq!(report.status.held, [B]);
+    assert_eq!(
+        device.sealed_accounts().kids(ACCOUNT),
+        [B],
+        "A is gone from the file"
+    );
+    assert!(format!("{:#}", open(&device, &old).err().unwrap()).contains("unavailable key id"));
+    relock(&device);
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B]);
+    assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
 }
 
+/// Atem's reading R-9: a field under an older listed kid opens until the
+/// current kid's state is `on`, and never after.
 #[test]
-fn off_drops_k_and_on_drops_previous_keys() {
+fn opens_under_an_older_kid_are_refused_after_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
@@ -235,40 +539,42 @@ fn off_drops_k_and_on_drops_previous_keys() {
     assert_eq!(
         open(&device, &old).unwrap(),
         b"old",
-        "migration still reads A"
+        "the migration still reads A"
     );
-    assert_eq!(device.sealed_accounts().previous_kids(ACCOUNT), [A]);
+    assert!(seal(&device, b"new").starts_with(&format!("e1.{B}.")));
     device.state(EncryptionMode::On, Some(B));
     assert!(format!("{:#}", open(&device, &old).err().unwrap()).contains("unavailable key id"));
-    relock(&device);
-    let sealed = device.sealed_accounts();
-    assert_eq!(sealed.current_kid(ACCOUNT), Some(B));
-    assert!(
-        sealed.previous_kids(ACCOUNT).is_empty(),
-        "A is gone from the sealed file too"
-    );
-    assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
-    device.state(EncryptionMode::Off, None);
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
-    assert!(device.sealed_accounts().is_empty());
-    relock(&device);
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
 }
 
+/// A damaged key book stops `K` (every key request and `Crypt`), nothing
+/// else: the device keys and the agent's other requests still work.
 #[test]
-fn an_off_state_that_arrived_while_locked_is_applied_at_unlock() {
+fn a_damaged_key_book_stops_k_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, A, [1; 32]);
-    device.agent.lock_keys().unwrap();
-    device.state(EncryptionMode::Off, None);
-    unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
-    device.agent.lock_keys().unwrap();
-    // Re-sealed at that unlock: the file no longer carries K.
-    assert!(device.sealed_accounts().is_empty());
-    device.state(EncryptionMode::On, Some(A));
-    unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
+    let mut store: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&device.paths.trust).unwrap()).unwrap();
+    store["keys"]["applied"] = serde_json::json!("damaged");
+    std::fs::write(&device.paths.trust, serde_json::to_vec(&store).unwrap()).unwrap();
+    let code = |error: anyhow::Error| error.downcast_ref::<Coded>().map(|c| c.code.clone());
+    assert_eq!(
+        code(device.agent.key_status().unwrap_err()).as_deref(),
+        Some(KEYS_UNREADABLE)
+    );
+    assert!(
+        error_of(
+            device
+                .agent
+                .crypt(ASTATION_ID, vec![CryptOp::seal("m", "c", b"x")])
+        )
+        .contains("key book")
+    );
+    assert_eq!(
+        device.agent.public_keys().unwrap(),
+        (device.keys.device_pub(), device.keys.device_sign_pub())
+    );
+    assert!(device.agent.status().unwrap().unlocked);
 }
 
 #[test]
@@ -284,219 +590,39 @@ fn an_unlock_of_a_lone_previous_file_keeps_k() {
     .unwrap();
     unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
     assert!(!device.paths.device_keys_prev.exists(), "promoted");
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(A));
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [A]);
     assert!(holds_k(device.agent.as_ref(), ASTATION_ID));
 }
 
+/// A reconcile that can't write the sealed file is logged once while the
+/// same error repeats, never fails `Crypt`, and is tried again until it
+/// succeeds.
 #[test]
-fn a_grant_a_newer_signed_state_retired_at_once_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.state(EncryptionMode::On, Some(A));
-    // A second verified Astation names the same account: its newer signed
-    // state turned encryption off.
-    let other = FakeAstation::new();
-    pin_as(&device.paths, "astation-2", &other, &device.keys, false);
-    set_state_as(
-        &device.paths,
-        "astation-2",
-        &other,
-        EncryptionMode::Off,
-        None,
-        9,
-    );
-    let before = std::fs::read(&device.paths.device_keys_sealed).unwrap();
-    let error = error_of(
-        device
-            .agent
-            .install_grant(ASTATION_ID, &device.grant(A, [42; 32])),
-    );
-    // The grant is checked against the newest state (off, no kid), not the
-    // stale one of the Astation it came through.
-    assert!(error.contains("does not match"), "{error}");
-    assert!(!holds_k(device.agent.as_ref(), ASTATION_ID));
-    assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap(), None);
-    assert_eq!(
-        std::fs::read(&device.paths.device_keys_sealed).unwrap(),
-        before,
-        "nothing is sealed for a key that is dropped at once"
-    );
-}
-
-#[test]
-fn a_failed_prune_write_is_logged_once_until_it_succeeds() {
+fn a_failed_reconcile_is_logged_once_until_it_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    device.state(EncryptionMode::On, Some(B));
+    device.set_key(EncryptionMode::On, B, [2; 32]);
     let logged = |device: &UnlockedDevice| device.agent.lock().unwrap().prune_failures_logged;
+    let mut log = manager_log(&device.paths, &device.server.astation);
+    log.k_backup(&[B]);
+    commit_list(&device.paths, &log.log, DEVICE_ID);
     {
         let _failing = fail_writes_to(&device.paths.device_keys_sealed);
         for _ in 0..3 {
-            device.agent.held_kid(ASTATION_ID).unwrap();
-            seal(&device, b"fact");
+            let sealed = seal(&device, b"fact");
+            assert_eq!(open(&device, &sealed).unwrap(), b"fact");
         }
-        assert_eq!(logged(&device), 1, "logged when the keys first go unsaved");
-    }
-    device.agent.held_kid(ASTATION_ID).unwrap();
-    assert_eq!(logged(&device), 1);
-    assert!(device.sealed_accounts().previous_kids(ACCOUNT).is_empty());
-    // A later failure is a new one: logged again.
-    device.set_key(EncryptionMode::Enabling, A, [3; 32]);
-    device.state(EncryptionMode::Off, None);
-    {
-        let _failing = fail_writes_to(&device.paths.device_keys_sealed);
-        device.agent.held_kid(ASTATION_ID).unwrap();
-        device.agent.held_kid(ASTATION_ID).unwrap();
-    }
-    assert_eq!(logged(&device), 2);
-}
-
-#[test]
-fn key_needed_follows_the_newest_signed_state_of_the_account() {
-    use crate::memory::verification::key_needed;
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.state(EncryptionMode::On, Some(A));
-    let other = FakeAstation::new();
-    pin_as(&device.paths, "astation-2", &other, &device.keys, false);
-    // astation-1's state is stale: the newer one, from astation-2, is off.
-    set_state_as(
-        &device.paths,
-        "astation-2",
-        &other,
-        EncryptionMode::Off,
-        None,
-        9,
-    );
-    let agent = device.agent.as_ref();
-    assert!(!key_needed(&device.paths, agent, ASTATION_ID).unwrap());
-    assert!(!key_needed(&device.paths, agent, "astation-2").unwrap());
-    // The newer state moves to B: K for B is what both need.
-    set_state_as(
-        &device.paths,
-        "astation-2",
-        &other,
-        EncryptionMode::On,
-        Some(B),
-        10,
-    );
-    assert!(key_needed(&device.paths, agent, ASTATION_ID).unwrap());
-    let grant = seal_k_grant(
-        &other,
-        ACCOUNT,
-        DEVICE_ID,
-        device.keys.device_pub(),
-        B,
-        [7; 32],
-    );
-    agent.install_grant("astation-2", &grant).unwrap();
-    assert!(!key_needed(&device.paths, agent, ASTATION_ID).unwrap());
-    assert!(!key_needed(&device.paths, agent, "astation-2").unwrap());
-}
-
-#[test]
-fn equal_epochs_pick_the_smallest_astation_id() {
-    use crate::memory::verification::newest_states;
-    let dir = tempfile::tempdir().unwrap();
-    let device = UnlockedDevice::new(dir.path());
-    // Three verified Astations name one account at the same epoch, each
-    // with another kid: the smallest id wins, whatever the map's order.
-    for (id, kid) in [("astation-0", A), ("astation-2", B)] {
-        let other = FakeAstation::new();
-        pin_as(&device.paths, id, &other, &device.keys, false);
-        set_state_as(&device.paths, id, &other, EncryptionMode::On, Some(kid), 7);
-    }
-    set_state(
-        &device.paths,
-        &device.server.astation,
-        EncryptionMode::On,
-        Some("4567cdef"),
-        7,
-    );
-    for _ in 0..32 {
-        let trust = TrustStore::load_from(&device.paths.trust).unwrap();
-        let newest = newest_states(&trust).unwrap();
-        let state = newest[ACCOUNT].as_ref().unwrap();
-        assert_eq!(state.kid.as_deref(), Some(A));
-    }
-}
-
-#[test]
-fn a_prune_error_before_anything_changed_is_logged_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::On, A, [1; 32]);
-    let logged = |device: &UnlockedDevice| device.agent.lock().unwrap().prune_failures_logged;
-    let trust = std::fs::read(&device.paths.trust).unwrap();
-    std::fs::write(&device.paths.trust, b"not json").unwrap();
-    for _ in 0..3 {
-        assert!(device.agent.held_kid(ASTATION_ID).is_err());
+        assert_eq!(logged(&device), 1);
     }
     assert_eq!(
-        logged(&device),
-        1,
-        "an unreadable cred/state.json is logged once"
+        device.sealed_accounts().kids(ACCOUNT),
+        [B, A],
+        "not written yet"
     );
-    std::fs::write(&device.paths.trust, trust).unwrap();
-    assert_eq!(
-        device.agent.held_kid(ASTATION_ID).unwrap().as_deref(),
-        Some(A)
-    );
+    seal(&device, b"fact");
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B]);
     assert_eq!(logged(&device), 1);
-}
-
-#[test]
-fn every_caller_follows_the_newest_state_when_two_astations_name_one_account() {
-    use crate::memory::verification::account_mode;
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    // Both Astations say `on`, with different kids: astation-2's state is
-    // newer, so B is the account's key and A is stale.
-    device.state(EncryptionMode::On, Some(A));
-    let other = FakeAstation::new();
-    pin_as(&device.paths, "astation-2", &other, &device.keys, false);
-    set_state_as(
-        &device.paths,
-        "astation-2",
-        &other,
-        EncryptionMode::On,
-        Some(B),
-        9,
-    );
-    let agent = device.agent.as_ref();
-    let grant_b = seal_k_grant(
-        &other,
-        ACCOUNT,
-        DEVICE_ID,
-        device.keys.device_pub(),
-        B,
-        [7; 32],
-    );
-    agent.install_grant("astation-2", &grant_b).unwrap();
-    // The stale Astation's grant for A is refused: it would demote B.
-    let error = error_of(agent.install_grant(ASTATION_ID, &device.grant(A, [42; 32])));
-    assert!(error.contains("does not match"), "{error}");
-    assert_eq!(agent.held_kid(ASTATION_ID).unwrap().as_deref(), Some(B));
-    assert_eq!(device.sealed_accounts().current_kid(ACCOUNT), Some(B));
-    assert!(device.sealed_accounts().previous_kids(ACCOUNT).is_empty());
-    // Crypt through either Astation seals under the newest kid.
-    for astation_id in [ASTATION_ID, "astation-2"] {
-        let sealed = agent
-            .crypt(astation_id, vec![CryptOp::seal("mem", "content", b"fact")])
-            .unwrap()
-            .remove(0)
-            .into_text()
-            .unwrap();
-        assert!(sealed.starts_with(&format!("e1.{B}.")), "{sealed}");
-        let mode = account_mode(&device.paths.trust, astation_id).unwrap();
-        assert_eq!(
-            (mode.mode, mode.kid.as_deref(), mode.data_account.as_str()),
-            (EncryptionMode::On, Some(B), ACCOUNT),
-            "{astation_id}"
-        );
-    }
 }
 
 /// §R9.6 end to end on the real cred agent (review N5): an unlocked agent
@@ -618,7 +744,10 @@ fn project_scopes_learn_a_kid_installed_later_and_keep_matches_after_a_lock() {
         "C: pending, out of scope"
     );
     assert!(
-        scopes.failure_of(C).unwrap().contains(crate::memory::account_keys::NOT_RETAINED),
+        scopes
+            .failure_of(C)
+            .unwrap()
+            .contains(crate::memory::account_keys::NOT_RETAINED),
         "{:?}",
         scopes.failure_of(C)
     );
@@ -654,10 +783,10 @@ fn project_scopes_learn_a_kid_installed_later_and_keep_matches_after_a_lock() {
     }
 }
 
-// ───── the agent's cached cred/state.json (F3) ─────
+// ───── the agent's cached cred/state.json and committed list (F3) ─────
 
-/// The agent trusts a cached cred/state.json only once the file is
-/// `window` old (`CredAgent::trust_view`).
+/// The agent trusts a cached cred/state.json (and committed list) only once
+/// the file is `window` old (`CredAgent::trust_view`, `list_view`).
 fn racy_window(device: &UnlockedDevice, window: std::time::Duration) {
     device.agent.lock().unwrap().set_racy_window(window);
 }
@@ -666,19 +795,32 @@ fn trust_loads(device: &UnlockedDevice) -> usize {
     device.agent.lock().unwrap().trust_loads()
 }
 
-fn try_seal(device: &UnlockedDevice) -> anyhow::Result<()> {
-    device.agent.crypt(ASTATION_ID, vec![CryptOp::seal("mem", "content", b"fact")]).map(drop)
+fn list_loads(device: &UnlockedDevice) -> usize {
+    device.agent.lock().unwrap().list_loads()
 }
 
-/// cred/state.json as `set_state` would write it (made in a scratch copy),
-/// padded with trailing spaces to `size` bytes, which JSON allows.
-fn state_bytes(device: &UnlockedDevice, mode: EncryptionMode, kid: Option<&str>, epoch: u64, size: usize) -> Vec<u8> {
-    let scratch = tempfile::tempdir().unwrap();
-    let paths = crate::paths::CredPaths::in_dir(scratch.path());
-    crate::paths::create_private_dir(&paths.dir).unwrap();
-    std::fs::copy(&device.paths.trust, &paths.trust).unwrap();
-    set_state(&paths, &device.server.astation, mode, kid, epoch);
-    let mut bytes = std::fs::read(&paths.trust).unwrap();
+fn try_seal(device: &UnlockedDevice) -> anyhow::Result<()> {
+    device
+        .agent
+        .crypt(ASTATION_ID, vec![CryptOp::seal("mem", "content", b"fact")])
+        .map(drop)
+}
+
+/// cred/state.json with its key book's applied states taken out (no state
+/// counts), padded with trailing spaces to `size` bytes, which JSON allows.
+fn without_states(device: &UnlockedDevice, size: usize) -> Vec<u8> {
+    let mut store: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&device.paths.trust).unwrap()).unwrap();
+    store["keys"]["applied"] = serde_json::json!([]);
+    let mut bytes = serde_json::to_vec(&store).unwrap();
+    assert!(bytes.len() <= size, "{} bytes", bytes.len());
+    bytes.resize(size, b' ');
+    bytes
+}
+
+/// cred/state.json as it is, padded to `size` bytes.
+fn padded(device: &UnlockedDevice, size: usize) -> Vec<u8> {
+    let mut bytes = std::fs::read(&device.paths.trust).unwrap();
     assert!(bytes.len() <= size, "{} bytes", bytes.len());
     bytes.resize(size, b' ');
     bytes
@@ -692,17 +834,35 @@ fn rename_into_place(device: &UnlockedDevice, bytes: &[u8]) {
 }
 
 #[test]
-fn an_unchanged_state_file_is_read_once() {
+fn an_unchanged_state_file_and_list_are_read_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, A, [1; 32]);
     racy_window(&device, std::time::Duration::ZERO);
-    let before = trust_loads(&device);
+    let (trust, list) = (trust_loads(&device), list_loads(&device));
     for _ in 0..10 {
         try_seal(&device).unwrap();
-        assert_eq!(device.agent.held_kid(ASTATION_ID).unwrap().as_deref(), Some(A));
+        assert_eq!(device.agent.key_status().unwrap().status.held, [A]);
     }
-    assert_eq!(trust_loads(&device) - before, 1);
+    assert_eq!(trust_loads(&device) - trust, 1);
+    assert_eq!(list_loads(&device) - list, 1);
+}
+
+/// A commit rewrites membership.json: the next request reads the moved
+/// head, never the cached one.
+#[test]
+fn a_stale_list_cache_never_serves_a_moved_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::On, A, [1; 32]);
+    racy_window(&device, std::time::Duration::ZERO);
+    let head = device.agent.key_status().unwrap().status.head;
+    let loads = list_loads(&device);
+    make_listed(&device.paths, &device.server.astation, B);
+    let moved = device.agent.key_status().unwrap().status;
+    assert_eq!(moved.head.seq, head.seq + 1);
+    assert_eq!(moved.listed, [A, B]);
+    assert_eq!(list_loads(&device), loads + 1);
 }
 
 #[test]
@@ -710,19 +870,21 @@ fn a_same_size_state_file_renamed_into_place_is_read_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, A, [1; 32]);
-    let size = 8192;
-    rename_into_place(&device, &state_bytes(&device, EncryptionMode::On, Some(A), 10, size));
+    let size = 16384;
+    rename_into_place(&device, &padded(&device, size));
     // Only the file's identity decides here (no racy window), and the old
     // file is kept, so the new one can't reuse its inode number.
     racy_window(&device, std::time::Duration::ZERO);
     try_seal(&device).unwrap();
     let keep = dir.path().join("state.keep");
     std::fs::hard_link(&device.paths.trust, &keep).unwrap();
-    let off = state_bytes(&device, EncryptionMode::Off, None, 11, size);
-    rename_into_place(&device, &off);
-    assert_eq!(std::fs::metadata(&device.paths.trust).unwrap().len(), size as u64);
+    rename_into_place(&device, &without_states(&device, size));
+    assert_eq!(
+        std::fs::metadata(&device.paths.trust).unwrap().len(),
+        size as u64
+    );
     let error = error_of(try_seal(&device));
-    assert!(error.contains(crate::memory::account_keys::ENCRYPTION_OFF), "{error}");
+    assert!(error.contains(WAITING_FOR_STATE), "{error}");
 }
 
 #[test]
@@ -730,8 +892,8 @@ fn a_same_size_state_file_rewritten_in_place_with_its_old_time_is_read_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, A, [1; 32]);
-    let size = 8192;
-    rename_into_place(&device, &state_bytes(&device, EncryptionMode::On, Some(A), 10, size));
+    let size = 16384;
+    rename_into_place(&device, &padded(&device, size));
     racy_window(&device, std::time::Duration::from_millis(200));
     std::thread::sleep(std::time::Duration::from_millis(300));
     try_seal(&device).unwrap();
@@ -739,11 +901,19 @@ fn a_same_size_state_file_rewritten_in_place_with_its_old_time_is_read_again() {
     try_seal(&device).unwrap();
     assert_eq!(trust_loads(&device), loads, "cached");
     // The same file, the same size, its modification time put back.
-    let modified = std::fs::metadata(&device.paths.trust).unwrap().modified().unwrap();
-    std::fs::write(&device.paths.trust, state_bytes(&device, EncryptionMode::Off, None, 11, size)).unwrap();
-    std::fs::File::options().write(true).open(&device.paths.trust).unwrap().set_modified(modified).unwrap();
+    let modified = std::fs::metadata(&device.paths.trust)
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(&device.paths.trust, without_states(&device, size)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&device.paths.trust)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
     let error = error_of(try_seal(&device));
-    assert!(error.contains(crate::memory::account_keys::ENCRYPTION_OFF), "{error}");
+    assert!(error.contains(WAITING_FOR_STATE), "{error}");
     assert!(trust_loads(&device) > loads);
 }
 
@@ -767,7 +937,8 @@ fn a_state_file_that_cannot_be_looked_at_is_never_served_from_the_cache() {
     try_seal(&device).unwrap();
     {
         let _blocked = Blocked(device.paths.dir.clone());
-        std::fs::set_permissions(&device.paths.dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&device.paths.dir, std::fs::Permissions::from_mode(0o000))
+            .unwrap();
         let error = error_of(try_seal(&device));
         assert!(error.contains("ermission denied"), "{error}");
     }
@@ -787,19 +958,4 @@ fn a_lock_drops_the_cached_state() {
     assert!(device.agent.lock().unwrap().trust_cached());
     device.agent.lock_keys().unwrap();
     assert!(!device.agent.lock().unwrap().trust_cached());
-}
-
-#[test]
-fn an_unverified_astation_is_reported_before_a_stored_state_that_does_not_decode() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::On, A, [1; 32]);
-    let mut store: serde_json::Value = serde_json::from_slice(&std::fs::read(&device.paths.trust).unwrap()).unwrap();
-    store["astations"][ASTATION_ID]["account_state"]["statement"] = "not base64!".into();
-    std::fs::write(&device.paths.trust, serde_json::to_vec(&store).unwrap()).unwrap();
-    let error = error_of(device.agent.crypt("astation-unknown", vec![CryptOp::seal("mem", "content", b"x")]));
-    assert!(error.contains("isn't verified with Astation astation-unknown"), "{error}");
-    // The verified one still fails closed.
-    let error = error_of(try_seal(&device));
-    assert!(error.contains("not base64"), "{error}");
 }

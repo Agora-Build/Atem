@@ -10,24 +10,26 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, SignedModes};
-use crate::memory::cred_keys::{
-    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredNameRow, CredScope, Holder,
-    LIST_UNAVAILABLE,
+use atem_client::account_key::{
+    GrantStep, HostKeyIdentity, Installed, KGrantWire, KeyBook, KeyMode, KeyStatus,
+    MigrationReport, Outcome, SignedStatement, listed_kids,
 };
-use crate::memory::crypto::EncryptionMode;
+use atem_client::membership::{Head, Membership};
+use atem_client::session::keys::ItemResult;
+
+use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, MISSING_KEY};
+use crate::memory::cred_keys::{
+    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredNameRow, CredScope, Holder, LIST_UNAVAILABLE,
+};
 use crate::memory::custody;
 use crate::memory::custody_grant;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
-use crate::memory::grant::{GrantWire, open_grant as open_sealed_grant};
+use crate::memory::grant::GrantWire;
 use crate::memory::statements::{SignedWire, UnlockRequest};
 use crate::memory::storage_key::{
     SealedDeviceKeys, StorageKey, UnlockGrantWire, new_storage_key, new_storage_kid,
 };
 use crate::memory::trust::TrustStore;
-use crate::memory::verification::{
-    NewestStates, effective_state, effective_state_with, newest_states,
-};
 use crate::paths::CredPaths;
 
 /// Every request carries `"v": PROTOCOL_VERSION`; the agent answers any
@@ -130,28 +132,37 @@ pub enum Request {
         storage_kid: String,
         storage_key: Zeroizing<String>,
     },
-    /// Opens a `K` grant from a verified Astation and stores `K` in the
-    /// sealed file (it is never handed back). The grant must name the kid
-    /// of the account's newest signed state in cred/state.json (across
-    /// every verified Astation naming the account).
-    InstallGrant {
-        astation_id: String,
-        grant: GrantWire,
+    /// K rotation v2 (e2e-encryption.md "K rotation v2 (#234)"): a
+    /// manager's `atem-account-state-v2` and `atem-grant-v2`s (`key_put`'s
+    /// items, each as its wire JSON), judged at the committed device list
+    /// this agent reads itself, in that order (the state first, Atem's
+    /// reading R-11); a pending one kept in the key book (cred/state.json),
+    /// a granted `K` stored in the sealed file before the answer (it is never
+    /// handed back). Served while locked: grants then wait, `locked`.
+    KeyPut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<serde_json::Value>,
+        #[serde(default)]
+        grants: Vec<serde_json::Value>,
     },
-    /// Field operations with the account's `K` (account_keys.rs), in order.
+    /// What counts on this host at its committed head ([`KeyReport`]).
+    /// Served while locked.
+    KeyStatus,
+    /// [`Request::KeyStatus`] after judging the pending items again at the
+    /// committed head and dropping the keys the newest `k_backup` retired
+    /// (the runtime asks it when the head moved and after an unlock; any
+    /// request does it when it finds the head moved). Served while locked.
+    KeyReconcile,
+    /// Field operations with the account's `K` (account_keys.rs), in order,
+    /// under what counts at the committed head (`KeyStatus`).
     Crypt {
         astation_id: String,
         ops: Vec<CryptOp>,
     },
-    /// The current kid held for `astation_id`'s account, once the keys a
-    /// newer signed state retired are dropped.
-    HeldKid {
-        astation_id: String,
-    },
-    MigrationComplete {
-        astation_id: String,
-        state_epoch: u64,
-        mode: String,
+    /// This host's migration report under the counting `enabling` state of
+    /// `kid` (it replaces `atem-migration-complete-v1`): its proof of `K`,
+    /// kept in the key book and served in `key_info.migration`.
+    MigrationReport {
         kid: String,
     },
     /// Account Credentials (e2e-encryption.md "Reading" step 3; #236
@@ -279,17 +290,17 @@ pub enum Reply {
         device_pub: String,
         device_sign_pub: String,
     },
-    GrantInstalled {
-        kid: String,
-    },
+    /// `key_put`'s items' results (each an `ItemResult`'s JSON) and what
+    /// counts after them.
+    KeyPut(Box<KeyPutWire>),
+    /// `key_status` and `key_reconcile`.
+    KeyStatus(Box<KeyReportWire>),
     Crypted {
         results: Vec<CryptOut>,
     },
-    HeldKid {
-        kid: Option<String>,
-    },
-    MigrationComplete {
-        completion: SignedWire,
+    /// A `MigrationReport`'s JSON.
+    MigrationReport {
+        report: serde_json::Value,
     },
     CredHmacs {
         scopes: Vec<CredHmacs>,
@@ -340,6 +351,85 @@ pub struct AgentStatus {
     pub custody: bool,
 }
 
+/// What counts on this host (K rotation v2) on the agent's socket: its
+/// [`KeyStatus`] at the committed head, the migration report its key book
+/// serves (`key_info.migration`), and this host's identity a grant names
+/// (its `device_id`, its pinned `device_pub`, base64).
+#[derive(Serialize, Deserialize)]
+pub struct KeyReportWire {
+    pub status: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<serde_json::Value>,
+    pub device_id: String,
+    pub device_pub: String,
+}
+
+/// `key_put`'s answer on the agent's socket: each item's `ItemResult`, the
+/// grants in the request's order, and what counts after them.
+#[derive(Serialize, Deserialize)]
+pub struct KeyPutWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<serde_json::Value>,
+    pub grants: Vec<serde_json::Value>,
+    pub report: KeyReportWire,
+}
+
+/// What counts on this host (K rotation v2), as read from the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyReport {
+    pub status: KeyStatus,
+    /// The migration report the key book serves (only while it answers the
+    /// counting `enabling` state).
+    pub migration: Option<MigrationReport>,
+    /// This host's `atem_device_id` and pinned X25519 device key: what a
+    /// grant names.
+    pub device_id: String,
+    pub device_pub: [u8; 32],
+}
+
+impl KeyReport {
+    fn to_wire(&self) -> KeyReportWire {
+        KeyReportWire {
+            status: self.status.to_json(),
+            migration: self.migration.as_ref().map(MigrationReport::to_json),
+            device_id: self.device_id.clone(),
+            device_pub: STANDARD.encode(self.device_pub),
+        }
+    }
+
+    fn from_wire(wire: &KeyReportWire) -> Result<KeyReport> {
+        let unreadable = || anyhow!("the cred agent sent a key status that doesn't read");
+        Ok(KeyReport {
+            status: KeyStatus::from_json(&wire.status).ok_or_else(unreadable)?,
+            migration: wire
+                .migration
+                .as_ref()
+                .map(|m| MigrationReport::from_json(m).ok_or_else(unreadable))
+                .transpose()?,
+            device_id: wire.device_id.clone(),
+            device_pub: *decode32(&wire.device_pub, "device key")?,
+        })
+    }
+}
+
+/// What a `key_put` did: each item's result (the grants in the order put)
+/// and what counts after them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPutDone {
+    pub state: Option<ItemResult>,
+    pub grants: Vec<ItemResult>,
+    pub report: KeyReport,
+}
+
+/// The agent's refusal when its key book doesn't read (damaged): `K` stops,
+/// nothing else (`atem status` says so).
+pub const KEYS_UNREADABLE: &str = "keys_unreadable";
+
+/// The agent's refusal of a migration report for a kid whose `enabling`
+/// state doesn't count (another kid is current, `on` came, or none counts):
+/// the pass ran under a state that is gone, and reports nothing.
+pub const MIGRATION_STALE: &str = "migration_stale";
+
 struct Unlocked {
     keys: DeviceKeys,
     /// `K` and the keys it replaced, per account, as sealed in the file this
@@ -354,9 +444,6 @@ struct Unlocked {
     /// may hold keys it lacks, so no rotation until an unlock opens the
     /// current file.
     via_prev: bool,
-    /// `accounts` dropped retired keys the sealed file still carries (a
-    /// best-effort re-seal failed): the next call writes the file again.
-    unsaved: bool,
 }
 
 /// What the runtime needs to build and sign an unlock request
@@ -410,14 +497,27 @@ pub struct CredAgent {
     /// rotation can't outlive this process): the runtime's driver owes a
     /// rotation exactly while it is set (`custody_status.unlock_owed`).
     unlock_owed: bool,
-    /// The last prune failure, so it is logged once, not at every call.
+    /// The last failure to reconcile the account keys and the key book with
+    /// the committed list, so it is logged once, not at every call.
     last_prune_error: Option<String>,
-    /// How often a prune failure was logged.
+    /// How often a reconcile failure was logged.
     #[cfg(test)]
     pub(crate) prune_failures_logged: usize,
     /// cred/state.json as last read, kept while the file is unchanged
     /// (`trust_view`). Dropped with the keys.
     trust_cache: Option<TrustCache>,
+    /// The committed device list as last read (`list_view`), kept while its
+    /// files are unchanged (membership.json, the freeze marker, the fault
+    /// record and its mirror): `Membership::from_stored` verifies every
+    /// entry, so only the first request after a commit pays it.
+    list_cache: Option<ListCache>,
+    /// The committed head, and whether the agent was locked, at the key
+    /// book's last reconcile (`key_now`): a moved head or an unlock
+    /// reconciles again.
+    reconciled: Option<(Head, bool)>,
+    /// How often the committed list was read and verified.
+    #[cfg(test)]
+    list_loads: usize,
     /// `RACY_WINDOW`, settable in tests.
     #[cfg(test)]
     racy_window: std::time::Duration,
@@ -476,17 +576,31 @@ impl StateFileKey {
     }
 }
 
-/// cred/state.json parsed, with the newest signed state of every account it
-/// names (`newest_states`; its error, if a stored state doesn't decode).
-struct TrustView {
-    trust: TrustStore,
-    newest: std::result::Result<NewestStates, String>,
+/// A version of a file the agent reads: present (its `StateFileKey`) or
+/// absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileVersion {
+    Absent,
+    Present(StateFileKey),
 }
 
-impl TrustView {
-    fn newest(&self) -> Result<&NewestStates> {
-        self.newest.as_ref().map_err(|error| anyhow!("{error}"))
+impl FileVersion {
+    /// The version of `path` now; `None` (read it again, keep nothing) when
+    /// its metadata can't be read or it changed within `window` of now.
+    fn of(path: &std::path::Path, window: std::time::Duration) -> Option<Self> {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self::Absent),
+            Err(_) => None,
+            Ok(_) => StateFileKey::of(path, window).map(Self::Present),
+        }
     }
+}
+
+/// cred/state.json parsed, with K rotation v2's key book read from it
+/// (`None`: none stored yet; its error, if the stored one doesn't read).
+struct TrustView {
+    trust: TrustStore,
+    book: std::result::Result<Option<std::sync::Arc<KeyBook>>, String>,
 }
 
 /// A `TrustView` and the file version it was read from.
@@ -495,12 +609,76 @@ struct TrustCache {
     view: std::sync::Arc<TrustView>,
 }
 
-/// The latest signed mode and kid of every account, from `newest_states`.
-fn modes_of(newest: &NewestStates) -> SignedModes {
-    newest
-        .iter()
-        .map(|(account, state)| (account.clone(), state.as_ref().map(|state| (state.mode, state.kid.clone()))))
-        .collect()
+/// The committed device list at its last committed head whatever its state
+/// (`membership::committed_head`, as unlock custody reads it), or why there
+/// is none (no list pinned, a damaged one).
+type ListView = std::result::Result<Membership, String>;
+
+/// A `ListView` and the versions of the files it was read from.
+struct ListCache {
+    key: Vec<FileVersion>,
+    view: std::sync::Arc<ListView>,
+}
+
+/// What counts now (K rotation v2): cred/state.json, the committed list,
+/// this host's identity in it (what a grant must name), its key book.
+struct KeyNow {
+    trust: std::sync::Arc<TrustView>,
+    list: std::sync::Arc<ListView>,
+    host: HostKeyIdentity,
+    book: std::sync::Arc<KeyBook>,
+}
+
+impl KeyNow {
+    fn list(&self) -> &Membership {
+        self.list
+            .as_ref()
+            .as_ref()
+            .expect("key_now checked the list reads")
+    }
+}
+
+/// This host in the committed list's account: the verified entry of that
+/// account (the home's first), its `device_id` and pinned device key.
+fn host_identity(trust: &TrustStore, list: &Membership) -> Result<HostKeyIdentity> {
+    let mine =
+        |entry: &&crate::memory::trust::AstationTrust| entry.data_account == list.account_id();
+    let entry = trust
+        .home()
+        .and_then(|home| trust.verified(home))
+        .filter(mine)
+        .or_else(|| trust.verified_entries().find(mine))
+        .ok_or_else(|| {
+            custody_coded(
+                custody::NOT_VERIFIED,
+                format!(
+                    "this device isn't verified in the device list's account {}",
+                    list.account_id()
+                ),
+            )
+        })?;
+    Ok(HostKeyIdentity {
+        account_id: list.account_id().to_owned(),
+        device_id: entry.device_id.clone(),
+        device_pub: *decode32(&entry.device_pub, "pinned device key")?,
+    })
+}
+
+fn custody_coded(code: &str, text: String) -> anyhow::Error {
+    crate::memory::cred_keys::Coded::error(code, text)
+}
+
+/// The host's wall clock, ms (pending items' 24 h).
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A pending item's name in the agent's log: its statement hash's first 16
+/// hex.
+fn item_name(id: &atem_client::encoding::Hash32) -> String {
+    id.to_hex()[..16].to_string()
 }
 
 impl CredAgent {
@@ -536,6 +714,10 @@ impl CredAgent {
             #[cfg(test)]
             prune_failures_logged: 0,
             trust_cache: None,
+            list_cache: None,
+            reconciled: None,
+            #[cfg(test)]
+            list_loads: 0,
             #[cfg(test)]
             racy_window: RACY_WINDOW,
             #[cfg(test)]
@@ -556,14 +738,20 @@ impl CredAgent {
         match custody_grant::recover_swap(&agent.paths) {
             Ok(custody_grant::Recovered::Nothing) => {}
             Ok(custody_grant::Recovered::Finished) => {
-                eprintln!("cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: finished")
+                eprintln!(
+                    "cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: finished"
+                )
             }
             Ok(custody_grant::Recovered::Undone) => {
-                eprintln!("cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: undone")
+                eprintln!(
+                    "cred agent: an unlock's swap of device_keys.sealed and .prev was cut short: undone"
+                )
             }
             // Logged where it was set aside.
             Ok(custody_grant::Recovered::Kept(_)) => {}
-            Err(error) => eprintln!("cred agent: an unlock's swap couldn't be recovered: {error:#}"),
+            Err(error) => {
+                eprintln!("cred agent: an unlock's swap couldn't be recovered: {error:#}")
+            }
         }
         // A custody completion decided before a crash is finished first: its
         // plain file, if any, goes with it (custody.rs).
@@ -583,9 +771,6 @@ impl CredAgent {
         } else if let Err(error) = agent.migrate_plain_keys() {
             eprintln!("cred agent: {error:#}");
             agent.wipe();
-        }
-        if agent.unlocked.is_some() {
-            agent.prune_retired();
         }
         // Unlocked at its start (a plain file's keys): an unlock custody owes
         // a rotation for.
@@ -618,12 +803,12 @@ impl CredAgent {
         RACY_WINDOW
     }
 
-    /// cred/state.json parsed (with the newest signed states), from the cache
-    /// while the file is the version it was read from (`StateFileKey`) and
-    /// had settled then (`RACY_WINDOW`). A metadata error reads it again; a
-    /// read that fails leaves nothing cached. Read by `Crypt`, `HeldKid` and
-    /// the prune of retired keys; requests that install keys, sign over the
-    /// trust state or change it read the file themselves.
+    /// cred/state.json parsed (with its key book), from the cache while the
+    /// file is the version it was read from (`StateFileKey`) and had settled
+    /// then (`RACY_WINDOW`). A metadata error reads it again; a read that
+    /// fails leaves nothing cached. Read by the key requests and `Crypt`;
+    /// requests that sign over the trust state or change it read the file
+    /// themselves.
     fn trust_view(&mut self) -> Result<std::sync::Arc<TrustView>> {
         let key = StateFileKey::of(&self.paths.trust, self.racy_window());
         if let (Some(key), Some(cache)) = (&key, &self.trust_cache)
@@ -637,8 +822,15 @@ impl CredAgent {
             self.trust_loads += 1;
         }
         let trust = TrustStore::load_from(&self.paths.trust)?;
-        let newest = newest_states(&trust).map_err(|error| format!("{error:#}"));
-        let view = std::sync::Arc::new(TrustView { trust, newest });
+        let book = match trust.keys() {
+            None => Ok(None),
+            Some(value) => KeyBook::from_json(value)
+                .map(|book| Some(std::sync::Arc::new(book)))
+                .ok_or_else(|| {
+                    "the key book in cred/state.json doesn't read; K stops (re-pair this host: atem unpair, then atem pair)".to_string()
+                }),
+        };
+        let view = std::sync::Arc::new(TrustView { trust, book });
         if let Some(key) = key {
             self.trust_cache = Some(TrustCache {
                 key,
@@ -646,6 +838,342 @@ impl CredAgent {
             });
         }
         Ok(view)
+    }
+
+    /// The committed device list (`membership::committed_head`), from the
+    /// cache while its files (membership.json, the freeze marker, the fault
+    /// record and its mirror) are the versions it was read from and had
+    /// settled then (`RACY_WINDOW`): a commit rewrites membership.json, so a
+    /// moved head is never served from the cache.
+    fn list_view(&mut self) -> std::sync::Arc<ListView> {
+        let pairing = crate::memory::custody::pairing_of(&self.paths);
+        let window = self.racy_window();
+        let key: Option<Vec<FileVersion>> = [
+            pairing.membership.clone(),
+            pairing.freeze.clone(),
+            pairing.fault.clone(),
+            crate::session_protocol::membership::journal_of(&pairing).join("membership_fault"),
+        ]
+        .iter()
+        .map(|path| FileVersion::of(path, window))
+        .collect();
+        if let (Some(key), Some(cache)) = (&key, &self.list_cache)
+            && cache.key == *key
+        {
+            return cache.view.clone();
+        }
+        self.list_cache = None;
+        #[cfg(test)]
+        {
+            self.list_loads += 1;
+        }
+        let view = std::sync::Arc::new(
+            crate::session_protocol::membership::committed_head(&pairing)
+                .map(|(list, _)| list)
+                .map_err(|refused| refused.text),
+        );
+        if let Some(key) = key {
+            self.list_cache = Some(ListCache {
+                key,
+                view: view.clone(),
+            });
+        }
+        view
+    }
+
+    /// How often the committed list was read and verified so far.
+    #[cfg(test)]
+    pub(crate) fn list_loads(&self) -> usize {
+        self.list_loads
+    }
+
+    /// What counts now (K rotation v2): the committed list (none:
+    /// `list_unavailable`), this host's verified identity in its account
+    /// (`not_verified`), the key book (one that doesn't read:
+    /// `keys_unreadable`; another account's or none: an empty one). When the
+    /// committed head moved, or the agent was unlocked or locked, since the
+    /// last reconcile, the pending items are judged again and the keys the
+    /// newest `k_backup` retired dropped first (`reconcile_keys`; a failure
+    /// is logged once and tried again at the next request).
+    fn key_now(&mut self) -> Result<KeyNow> {
+        let trust = self.trust_view()?;
+        let list = self.list_view();
+        let committed = match list.as_ref() {
+            Ok(committed) => committed,
+            Err(text) => {
+                return Err(custody_coded(
+                    crate::memory::cred_keys::LIST_UNAVAILABLE,
+                    text.clone(),
+                ));
+            }
+        };
+        let host = host_identity(&trust.trust, committed)?;
+        let book = match &trust.book {
+            Err(text) => return Err(custody_coded(KEYS_UNREADABLE, text.clone())),
+            Ok(Some(book)) if book.account() == committed.account_id() => book.clone(),
+            Ok(_) => std::sync::Arc::new(KeyBook::new(committed.account_id())),
+        };
+        let at = (committed.head(), self.unlocked.is_none());
+        let mut now = KeyNow {
+            trust,
+            list,
+            host,
+            book,
+        };
+        if self.reconciled.as_ref() != Some(&at) {
+            match self.reconcile_keys(&now) {
+                Ok(book) => {
+                    now.book = std::sync::Arc::new(book);
+                    self.reconciled = Some(at);
+                    self.last_prune_error = None;
+                }
+                Err(error) => self.log_reconcile_error(&error),
+            }
+        }
+        Ok(now)
+    }
+
+    /// A reconcile failure, logged once while the same error repeats.
+    fn log_reconcile_error(&mut self, error: &anyhow::Error) {
+        let message = format!("{error:#}");
+        if self.last_prune_error.as_deref() != Some(message.as_str()) {
+            eprintln!(
+                "cred agent: couldn't reconcile the account keys with the device list: {message}"
+            );
+            #[cfg(test)]
+            {
+                self.prune_failures_logged += 1;
+            }
+        }
+        self.last_prune_error = Some(message);
+    }
+
+    /// The pending items judged again at the committed head (a grant now
+    /// opened and installed, while unlocked), the applied states and keys of
+    /// kids the newest `k_backup` no longer lists dropped, every other
+    /// account's keys dropped: the account keys written first (the sealed
+    /// file: a `K` is durable before its book forgets the grant), then the
+    /// book. Nothing is written when nothing changed; on a failure nothing
+    /// of the book is (its pending grants stay pending).
+    fn reconcile_keys(&mut self, now: &KeyNow) -> Result<KeyBook> {
+        let list = now.list();
+        let account = list.account_id().to_owned();
+        let locked = self.unlocked.is_none();
+        let mut book = (*now.book).clone();
+        let before = book.to_json();
+        let rejudged = book.list_moved(list, &now.host, locked, wall_ms());
+        let seq = list.head().seq;
+        for (id, outcome) in rejudged.states.iter().chain(&rejudged.grants) {
+            match outcome {
+                Outcome::Refused(refusal) => eprintln!(
+                    "cred agent: a pending key item {} was refused at seq {seq}: {refusal}",
+                    item_name(id)
+                ),
+                other => eprintln!(
+                    "cred agent: a pending key item {} was {} at seq {seq}",
+                    item_name(id),
+                    other.as_str()
+                ),
+            }
+        }
+        for id in &rejudged.dropped {
+            eprintln!(
+                "cred agent: a pending key item {} was dropped (a ninth pending item, or its 24 h ended)",
+                item_name(id)
+            );
+        }
+        if let Some(unlocked) = &self.unlocked {
+            let mut accounts = unlocked.accounts.clone();
+            let secret = Zeroizing::new(unlocked.keys.device_secret_bytes());
+            let mut changed = false;
+            for checked in rejudged.grants_to_open {
+                match checked.open_with_secret(&secret) {
+                    Ok(key) => match accounts.install(&account, checked.kid(), key) {
+                        Installed::New => {
+                            changed = true;
+                            eprintln!(
+                                "cred agent: installed the key {} a pending grant brought (seq {seq})",
+                                checked.kid()
+                            );
+                        }
+                        Installed::Same => {}
+                        Installed::Conflict => eprintln!(
+                            "cred agent: a pending grant for {} names another key than the one held: refused (key_conflict)",
+                            checked.kid()
+                        ),
+                    },
+                    Err(refusal) => eprintln!(
+                        "cred agent: a pending grant for {} was refused at seq {seq}: {refusal}",
+                        checked.kid()
+                    ),
+                }
+            }
+            let listed = list.k_backup().map(|_| listed_kids(list));
+            changed |= accounts.reconcile(&account, listed);
+            if changed {
+                self.persist(&accounts)?;
+                self.unlocked.as_mut().expect("unlocked above").accounts = accounts;
+            }
+        }
+        if book.to_json() != before {
+            self.save_book(&book)?;
+        }
+        Ok(book)
+    }
+
+    /// Writes the key book into cred/state.json (under its lock).
+    fn save_book(&mut self, book: &KeyBook) -> Result<()> {
+        TrustStore::update(&self.paths.trust, |trust| {
+            trust.set_keys(book.to_json());
+            Ok(())
+        })?;
+        self.trust_cache = None;
+        Ok(())
+    }
+
+    /// What counts at `now`, with the kids this agent holds.
+    fn status_of(&self, now: &KeyNow) -> KeyStatus {
+        let held = self
+            .unlocked
+            .as_ref()
+            .map(|unlocked| unlocked.accounts.held(now.list().account_id()))
+            .unwrap_or_default();
+        now.book.status(now.list(), &held, self.unlocked.is_none())
+    }
+
+    fn report_of(&self, now: &KeyNow) -> KeyReport {
+        KeyReport {
+            status: self.status_of(now),
+            migration: now.book.migration(now.list()).cloned(),
+            device_id: now.host.device_id.clone(),
+            device_pub: now.host.device_pub,
+        }
+    }
+
+    /// `KeyPut`: the state, then each grant, judged at the committed head
+    /// (`KeyBook::offer_state`, `offer_grant`); a grant that passes is
+    /// opened with the device key and installed (one kid never names two
+    /// keys: `key_conflict`). The account keys are written first, then the
+    /// book; a write that fails fails the whole put (nothing of it is kept,
+    /// and a resend is judged again).
+    fn key_put(
+        &mut self,
+        state: Option<serde_json::Value>,
+        grants: Vec<serde_json::Value>,
+    ) -> Result<Reply> {
+        let now = self.key_now()?;
+        let list = now.list();
+        let account = list.account_id().to_owned();
+        let locked = self.unlocked.is_none();
+        let wall = wall_ms();
+        let mut book = (*now.book).clone();
+        let before = book.to_json();
+        let state = state.map(|value| match SignedStatement::from_json(&value) {
+            Ok(signed) => book.offer_state(list, &signed, wall),
+            Err(refusal) => Outcome::Refused(refusal),
+        });
+        let mut accounts = self.unlocked.as_ref().map(|u| u.accounts.clone());
+        let mut installed = false;
+        let mut results = Vec::with_capacity(grants.len());
+        for value in grants {
+            let wire = match KGrantWire::from_json(&value) {
+                Ok(wire) => wire,
+                Err(refusal) => {
+                    results.push(Outcome::Refused(refusal));
+                    continue;
+                }
+            };
+            let outcome = match book.offer_grant(list, &now.host, &wire, locked, wall) {
+                GrantStep::Done(outcome) => outcome,
+                GrantStep::Open(checked) => {
+                    let unlocked = self.unlocked.as_ref().expect("judged unlocked");
+                    let secret = Zeroizing::new(unlocked.keys.device_secret_bytes());
+                    match checked.open_with_secret(&secret) {
+                        Err(refusal) => Outcome::Refused(refusal),
+                        Ok(key) => {
+                            let held = accounts.as_mut().expect("unlocked");
+                            let done = held.install(&account, checked.kid(), key);
+                            match done {
+                                Installed::New => installed = true,
+                                Installed::Conflict => eprintln!(
+                                    "cred agent: a grant for {} names another key than the one held: refused (key_conflict)",
+                                    checked.kid()
+                                ),
+                                Installed::Same => {}
+                            }
+                            Outcome::of_installed(done)
+                        }
+                    }
+                }
+            };
+            results.push(outcome);
+        }
+        for id in book.take_dropped() {
+            eprintln!(
+                "cred agent: a pending key item {} was dropped (a ninth pending item, or its 24 h ended)",
+                item_name(&id)
+            );
+        }
+        if installed {
+            let accounts = accounts.expect("installed while unlocked");
+            // K is durable in the sealed file before anything says so.
+            self.persist(&accounts)?;
+            self.unlocked.as_mut().expect("unlocked").accounts = accounts;
+        }
+        if book.to_json() != before {
+            self.save_book(&book)?;
+        }
+        let now = KeyNow {
+            book: std::sync::Arc::new(book),
+            ..now
+        };
+        Ok(Reply::KeyPut(Box::new(KeyPutWire {
+            state: state.map(|outcome| ItemResult::of(&outcome).to_json()),
+            grants: results
+                .iter()
+                .map(|outcome| ItemResult::of(outcome).to_json())
+                .collect(),
+            report: self.report_of(&now).to_wire(),
+        })))
+    }
+
+    /// `MigrationReport`: this host's report under the counting `enabling`
+    /// state of `kid` (its `K` held), kept in the key book (served in
+    /// `key_info.migration` until `on` answers it, or the state stops
+    /// counting).
+    fn migration_report(&mut self, kid: &str) -> Result<Reply> {
+        self.unlocked()?;
+        let now = self.key_now()?;
+        let list = now.list();
+        let counting = now
+            .book
+            .counting_state(list)
+            .filter(|counting| counting.state.mode == KeyMode::Enabling && counting.state.kid == kid)
+            .ok_or_else(|| {
+                custody_coded(
+                    MIGRATION_STALE,
+                    format!("no enabling state of {kid} counts at the committed head; the migration reports nothing"),
+                )
+            })?;
+        let key = self
+            .unlocked()?
+            .accounts
+            .key(list.account_id(), kid)
+            .ok_or_else(|| anyhow!(MISSING_KEY))?;
+        let report = atem_client::account_key::migration_report(
+            &key.key,
+            list.account_id(),
+            &now.host.device_id,
+            kid,
+            &counting.state_hash(),
+        );
+        let mut book = (*now.book).clone();
+        book.keep_migration(list, report.clone())
+            .map_err(|refusal| custody_coded(MIGRATION_STALE, refusal.reason))?;
+        self.save_book(&book)?;
+        Ok(Reply::MigrationReport {
+            report: report.to_json(),
+        })
     }
 
     /// A request, with unlock custody's `unlock_owed` kept around it: set
@@ -659,6 +1187,10 @@ impl CredAgent {
             self.unlock_owed = false;
         } else if was_locked {
             self.unlock_owed = true;
+            // Unlocked: the grants kept pending `locked` are judged again,
+            // and the keys the device list retired dropped, now (any later
+            // request would; best effort here).
+            let _ = self.key_now();
         }
         match &mut reply {
             Ok(Reply::CustodyCompleted(_)) if completion => self.unlock_owed = false,
@@ -671,24 +1203,43 @@ impl CredAgent {
     fn handle_request(&mut self, request: Request) -> Result<Reply> {
         match request {
             Request::Status => Ok(self.status()),
-            Request::CredentialProjects { astation_id, current_project } => {
+            Request::CredentialProjects {
+                astation_id,
+                current_project,
+            } => {
                 let _lock = TrustStore::lock(&self.paths.trust)?;
                 let trust = TrustStore::load_from(&self.paths.trust)?;
-                if trust.revoked().is_some() { bail!("device verification was revoked"); }
-                let entry = trust.verified(&astation_id).ok_or_else(|| anyhow!("Astation is not verified"))?;
+                if trust.revoked().is_some() {
+                    bail!("device verification was revoked");
+                }
+                let entry = trust
+                    .verified(&astation_id)
+                    .ok_or_else(|| anyhow!("Astation is not verified"))?;
                 let unlocked = self.unlocked()?;
-                if entry.device_id != unlocked.device_id || entry.sign_gen != 1
+                if entry.device_id != unlocked.device_id
+                    || entry.sign_gen != 1
                     || entry.device_pub != STANDARD.encode(unlocked.keys.device_pub())
-                    || entry.device_sign_pub != STANDARD.encode(unlocked.keys.device_sign_pub()) {
+                    || entry.device_sign_pub != STANDARD.encode(unlocked.keys.device_sign_pub())
+                {
                     bail!("project report identity changed");
                 }
                 if let Some(label) = current_project.as_deref() {
-                    super::project_names::remember_label(&self.paths.project_names, &entry.data_account, label)?;
+                    super::project_names::remember_label(
+                        &self.paths.project_names,
+                        &entry.data_account,
+                        label,
+                    )?;
                 }
-                let names = super::project_names::ProjectNames::load_from(&self.paths.project_names)?;
-                let report = super::credential_projects::seal_report(&unlocked.keys, &entry.data_account,
-                    &entry.device_id, &*decode32(&entry.astation_enc_pub, "Astation encryption key")?,
-                    names.project_labels(&entry.data_account), current_project.as_deref())?;
+                let names =
+                    super::project_names::ProjectNames::load_from(&self.paths.project_names)?;
+                let report = super::credential_projects::seal_report(
+                    &unlocked.keys,
+                    &entry.data_account,
+                    &entry.device_id,
+                    &*decode32(&entry.astation_enc_pub, "Astation encryption key")?,
+                    names.project_labels(&entry.data_account),
+                    current_project.as_deref(),
+                )?;
                 Ok(Reply::CredentialProjects { report })
             }
             Request::PublicKeys => {
@@ -713,13 +1264,25 @@ impl CredAgent {
                 storage_kid,
                 &storage_key,
             ),
-            Request::InstallGrant { astation_id, grant } => {
-                self.install_grant(&astation_id, &grant)
+            Request::KeyPut { state, grants } => self.key_put(state, grants),
+            Request::KeyStatus => {
+                let now = self.key_now()?;
+                Ok(Reply::KeyStatus(Box::new(self.report_of(&now).to_wire())))
+            }
+            Request::KeyReconcile => {
+                self.reconciled = None;
+                let now = self.key_now()?;
+                if self.reconciled.is_none() {
+                    // Logged by `key_now`; the caller learns it too.
+                    bail!(
+                        "the account keys couldn't be reconciled with the device list: {}",
+                        self.last_prune_error.clone().unwrap_or_default()
+                    );
+                }
+                Ok(Reply::KeyStatus(Box::new(self.report_of(&now).to_wire())))
             }
             Request::Crypt { astation_id, ops } => self.crypt(&astation_id, ops),
-            Request::HeldKid { astation_id } => self.held_kid(&astation_id),
-            Request::MigrationComplete { astation_id, state_epoch, mode, kid } =>
-                self.migration_complete(&astation_id, state_epoch, &mode, &kid),
+            Request::MigrationReport { kid } => self.migration_report(&kid),
             Request::CredHmacs {
                 grant,
                 scopes,
@@ -839,9 +1402,7 @@ impl CredAgent {
                     // "held outside the host"; no escrow field is written).
                     custodian_held: true,
                     via_prev: opened.unlocked.via_prev,
-                    unsaved: false,
                 });
-                self.prune_retired();
                 Ok(Reply::CustodyUnlocked(opened.unlocked))
             }
             Request::CustodyUnlockEnd { requests } => {
@@ -863,6 +1424,8 @@ impl CredAgent {
         self.custody = None;
         self.custody_unlock.clear();
         self.trust_cache = None;
+        self.list_cache = None;
+        self.reconciled = None;
         self.creds = CredKeyring::default();
     }
 
@@ -959,149 +1522,32 @@ impl CredAgent {
             storage_key,
             custodian_held: false,
             via_prev: false,
-            unsaved: false,
         });
         Ok(Reply::Done)
     }
 
-    fn install_grant(&mut self, astation_id: &str, grant: &GrantWire) -> Result<Reply> {
-        let unlocked = self.unlocked()?;
-        let trust = TrustStore::load_from(&self.paths.trust)?;
-        let entry = trust
-            .verified(astation_id)
-            .ok_or_else(|| anyhow!("this device isn't verified with Astation {astation_id}"))?;
-        let opened = open_sealed_grant(entry, &unlocked.keys, grant)?;
-        if !crate::memory::crypto::valid_kid(&opened.kid) {
-            bail!("encryption key id must be 8 lowercase hex characters");
-        }
-        // The newest signed state of the account (any verified Astation
-        // naming it), not just this Astation's: a stale one can't install
-        // an older key over the current one.
-        let newest = newest_states(&trust)?;
-        let state = effective_state_with(&trust, &newest, astation_id)
-            .and_then(|(_, state)| state)
-            .ok_or_else(|| anyhow!("received an encryption key before the account mode"))?;
-        if state.kid.as_deref() != Some(opened.kid.as_str()) {
-            bail!("encryption key grant does not match the announced account mode");
-        }
-        let kid = opened.kid.clone();
-        let mut accounts = unlocked.accounts.clone();
-        accounts.install(&entry.data_account, &kid, opened.key);
-        accounts.reconcile(&modes_of(&newest));
-        // Another verified Astation naming this account may have signed a
-        // newer state: a key it retires is never reported as installed.
-        if accounts.current_kid(&entry.data_account) != Some(kid.as_str()) {
-            bail!("a newer signed state retired this key");
-        }
-        // Saved before it is used: K is in memory only once it is on disk.
-        self.persist(&accounts)?;
-        let unlocked = self.unlocked.as_mut().expect("unlocked above");
-        unlocked.accounts = accounts;
-        unlocked.unsaved = false;
-        Ok(Reply::GrantInstalled { kid })
-    }
-
+    /// `Crypt`: field operations under what counts at the committed head
+    /// (`AccountKeys::crypt` with this agent's `KeyStatus`), for an Astation
+    /// this device is verified with in the device list's account.
     fn crypt(&mut self, astation_id: &str, ops: Vec<CryptOp>) -> Result<Reply> {
         self.unlocked()?;
-        self.prune_retired();
-        let view = self.trust_view()?;
-        // Unverified first, as before the cache: even when a stored state
-        // doesn't decode (which still fails a verified Astation's request).
-        if view.trust.verified(astation_id).is_none() {
-            bail!("this device isn't verified with Astation {astation_id}");
-        }
-        let (account, state) = effective_state_with(&view.trust, view.newest()?, astation_id)
+        let now = self.key_now()?;
+        let entry = now
+            .trust
+            .trust
+            .verified(astation_id)
             .ok_or_else(|| anyhow!("this device isn't verified with Astation {astation_id}"))?;
-        let state = state.ok_or_else(|| {
-            anyhow!("waiting for Astation's signed encryption state; reconnect to Astation")
-        })?;
-        let results =
-            self.unlocked()?
-                .accounts
-                .crypt(&account, state.mode, state.kid.as_deref(), ops)?;
+        if entry.data_account != now.list().account_id() {
+            bail!(
+                "this device's verification with Astation {astation_id} names another account than its device list"
+            );
+        }
+        let status = self.status_of(&now);
+        let results = self
+            .unlocked()?
+            .accounts
+            .crypt(now.list().account_id(), &status, ops)?;
         Ok(Reply::Crypted { results })
-    }
-
-    fn held_kid(&mut self, astation_id: &str) -> Result<Reply> {
-        self.unlocked()?;
-        self.prune_retired();
-        let view = self.trust_view()?;
-        let kid = view.trust.verified(astation_id).and_then(|entry| {
-            self.unlocked
-                .as_ref()?
-                .accounts
-                .current_kid(&entry.data_account)
-                .map(str::to_string)
-        });
-        Ok(Reply::HeldKid { kid })
-    }
-
-    fn migration_complete(&self, astation_id: &str, epoch: u64, target: &str, kid: &str) -> Result<Reply> {
-        let unlocked = self.unlocked()?;
-        let trust = TrustStore::load_from(&self.paths.trust)?;
-        let entry = trust.verified(astation_id).ok_or_else(|| anyhow!("device is unverified"))?;
-        let (account, state) = effective_state(&trust, astation_id)?.ok_or_else(|| anyhow!("device is unverified"))?;
-        let state = state.ok_or_else(|| anyhow!("the signed encryption state is missing"))?;
-        let pending = match target { "on" => EncryptionMode::Enabling, "off" => EncryptionMode::Disabling,
-            _ => bail!("invalid migration target") };
-        if state.mode != pending || state.epoch != epoch || state.kid.as_deref() != Some(kid)
-            || entry.device_id != unlocked.device_id
-            || entry.device_sign_pub != STANDARD.encode(unlocked.keys.device_sign_pub()) {
-            bail!("the approved migration or verified device changed; retry migration");
-        }
-        let mut statement = crate::memory::migration::proof_input(&account, state.sign_gen, &unlocked.device_id, target, kid, epoch);
-        let proof = unlocked.accounts.migration_proof(&account, kid, &statement)?;
-        statement.extend(crate::memory::encoding::enc(&[&proof]));
-        Ok(Reply::MigrationComplete { completion: unlocked.keys.sign_statement(&statement) })
-    }
-
-    /// The latest signed state of every account a verified Astation names
-    /// (the highest epoch when two name one account).
-    fn signed_modes(&mut self) -> Result<SignedModes> {
-        Ok(modes_of(self.trust_view()?.newest()?))
-    }
-
-    /// Drops the account keys the signed states retired (`off`, or previous
-    /// keys once `on` names the current kid). Best effort: they go from
-    /// memory at once (the signed state already forbids them), and a failed
-    /// re-seal is retried at the next call, never failing it. A failure is
-    /// logged once: not again at every retry of an unsaved re-seal, nor
-    /// while the same error repeats.
-    fn prune_retired(&mut self) {
-        let was_unsaved = self
-            .unlocked
-            .as_ref()
-            .is_some_and(|unlocked| unlocked.unsaved);
-        match self.try_prune() {
-            Ok(()) => self.last_prune_error = None,
-            Err(error) => {
-                let message = format!("{error:#}");
-                let retry = was_unsaved && self.last_prune_error.is_some();
-                if !retry && self.last_prune_error.as_deref() != Some(message.as_str()) {
-                    eprintln!("cred agent: could not prune the account keys: {message}");
-                    #[cfg(test)]
-                    {
-                        self.prune_failures_logged += 1;
-                    }
-                }
-                self.last_prune_error = Some(message);
-            }
-        }
-    }
-
-    fn try_prune(&mut self) -> Result<()> {
-        let modes = self.signed_modes()?;
-        let unlocked = self.unlocked.as_mut().ok_or_else(|| anyhow!(LOCKED))?;
-        if unlocked.accounts.reconcile(&modes) {
-            unlocked.unsaved = true;
-        }
-        if !unlocked.unsaved {
-            return Ok(());
-        }
-        let unlocked = self.unlocked()?;
-        self.persist(&unlocked.accounts)?;
-        self.unlocked.as_mut().expect("unlocked above").unsaved = false;
-        Ok(())
     }
 
     /// Writes the sealed file this agent holds the storage key for (and a
@@ -1248,7 +1694,6 @@ impl CredAgent {
             storage_key,
             custodian_held: false,
             via_prev: false,
-            unsaved: false,
         });
         Ok(())
     }
@@ -1304,17 +1749,88 @@ impl CredAgent {
 pub trait CredAgentApi: Send + Sync {
     fn call(&self, request: Request) -> Result<Reply>;
 
-    fn credential_projects(&self, astation_id: &str, current_project: Option<String>) -> Result<super::credential_projects::ProjectReportWire> {
-        match self.call(Request::CredentialProjects { astation_id: astation_id.into(), current_project })? {
+    fn credential_projects(
+        &self,
+        astation_id: &str,
+        current_project: Option<String>,
+    ) -> Result<super::credential_projects::ProjectReportWire> {
+        match self.call(Request::CredentialProjects {
+            astation_id: astation_id.into(),
+            current_project,
+        })? {
             Reply::CredentialProjects { report } => Ok(report),
             _ => unexpected(),
         }
     }
 
-    fn migration_completion(&self, astation_id: &str, state_epoch: u64, mode: &str, kid: &str) -> Result<SignedWire> {
-        match self.call(Request::MigrationComplete { astation_id: astation_id.into(), state_epoch,
-            mode: mode.into(), kid: kid.into() })? {
-            Reply::MigrationComplete { completion } => Ok(completion),
+    /// K rotation v2: a manager's state and grants (`key_put`'s items),
+    /// judged at the committed head; each item's result and what counts
+    /// after them.
+    fn key_put(
+        &self,
+        state: Option<&SignedStatement>,
+        grants: &[KGrantWire],
+    ) -> Result<KeyPutDone> {
+        self.key_put_json(
+            state.map(SignedStatement::to_json),
+            grants.iter().map(KGrantWire::to_json).collect(),
+        )
+    }
+
+    /// [`CredAgentApi::key_put`] of items as their wire JSON (`key_put`'s
+    /// on an r9 channel, unread: the agent reads them, a malformed one
+    /// `refused`).
+    fn key_put_json(
+        &self,
+        state: Option<serde_json::Value>,
+        grants: Vec<serde_json::Value>,
+    ) -> Result<KeyPutDone> {
+        let count = grants.len();
+        let asked_state = state.is_some();
+        match self.call(Request::KeyPut { state, grants })? {
+            Reply::KeyPut(put)
+                if put.grants.len() == count && put.state.is_some() == asked_state =>
+            {
+                let item = |v: &serde_json::Value| {
+                    ItemResult::from_json(v).map_err(|why| {
+                        anyhow!("the cred agent sent an item result that doesn't read ({why})")
+                    })
+                };
+                Ok(KeyPutDone {
+                    state: put.state.as_ref().map(item).transpose()?,
+                    grants: put.grants.iter().map(item).collect::<Result<_>>()?,
+                    report: KeyReport::from_wire(&put.report)?,
+                })
+            }
+            Reply::KeyPut(_) => bail!("the cred agent answered a different number of key items"),
+            _ => unexpected(),
+        }
+    }
+
+    /// K rotation v2: what counts on this host at its committed head.
+    fn key_status(&self) -> Result<KeyReport> {
+        match self.call(Request::KeyStatus)? {
+            Reply::KeyStatus(report) => KeyReport::from_wire(&report),
+            _ => unexpected(),
+        }
+    }
+
+    /// [`CredAgentApi::key_status`] after the pending items are judged
+    /// again and the retired keys dropped (the committed head moved, or an
+    /// unlock).
+    fn key_reconcile(&self) -> Result<KeyReport> {
+        match self.call(Request::KeyReconcile)? {
+            Reply::KeyStatus(report) => KeyReport::from_wire(&report),
+            _ => unexpected(),
+        }
+    }
+
+    /// K rotation v2: this host's migration report under the counting
+    /// `enabling` state of `kid`, kept in the key book.
+    fn migration_report(&self, kid: &str) -> Result<MigrationReport> {
+        match self.call(Request::MigrationReport { kid: kid.into() })? {
+            Reply::MigrationReport { report } => MigrationReport::from_json(&report)
+                .ok_or_else(|| anyhow!("the cred agent sent a migration report that doesn't read")),
             _ => unexpected(),
         }
     }
@@ -1425,17 +1941,6 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
-    /// Installs a granted `K` in the agent; returns its kid.
-    fn install_grant(&self, astation_id: &str, grant: &GrantWire) -> Result<String> {
-        match self.call(Request::InstallGrant {
-            astation_id: astation_id.into(),
-            grant: grant.clone(),
-        })? {
-            Reply::GrantInstalled { kid } => Ok(kid),
-            _ => unexpected(),
-        }
-    }
-
     /// Runs field operations with `astation_id`'s `K`, results in order.
     fn crypt(&self, astation_id: &str, ops: Vec<CryptOp>) -> Result<Vec<CryptOut>> {
         let count = ops.len();
@@ -1447,16 +1952,6 @@ pub trait CredAgentApi: Send + Sync {
             Reply::Crypted { .. } => {
                 bail!("the cred agent answered a different number of operations")
             }
-            _ => unexpected(),
-        }
-    }
-
-    /// The current kid held for `astation_id`'s account.
-    fn held_kid(&self, astation_id: &str) -> Result<Option<String>> {
-        match self.call(Request::HeldKid {
-            astation_id: astation_id.into(),
-        })? {
-            Reply::HeldKid { kid } => Ok(kid),
             _ => unexpected(),
         }
     }
@@ -1643,12 +2138,11 @@ fn decode_value(value_b64: &str) -> Result<Zeroizing<String>> {
     STANDARD
         .decode_vec(value_b64, &mut bytes)
         .map_err(|_| anyhow!("the cred agent sent a value that isn't base64"))?;
-    let text = String::from_utf8(std::mem::take(&mut *bytes))
-        .map_err(|e| {
-            // The buffer it gives back is wiped as it drops.
-            drop(Zeroizing::new(e.into_bytes()));
-            anyhow!("the cred agent sent a value that isn't UTF-8")
-        })?;
+    let text = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|e| {
+        // The buffer it gives back is wiped as it drops.
+        drop(Zeroizing::new(e.into_bytes()));
+        anyhow!("the cred agent sent a value that isn't UTF-8")
+    })?;
     Ok(Zeroizing::new(text))
 }
 
@@ -1774,7 +2268,9 @@ pub fn look_custody(paths: &CredPaths, timeout: std::time::Duration) -> Option<c
 pub fn running_agent() -> Option<Box<dyn CredAgentApi>> {
     #[cfg(test)]
     {
-        Some(Box::new(crate::test_profile::Injected(crate::test_profile::agent())))
+        Some(Box::new(crate::test_profile::Injected(
+            crate::test_profile::agent(),
+        )))
     }
     #[cfg(not(test))]
     {
@@ -1832,9 +2328,10 @@ pub(crate) fn test_agent(paths: &CredPaths) -> std::sync::Mutex<CredAgent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::fake_astation::{ACCOUNT, ASTATION_ID, DEVICE_ID, pin, sealed_device};
-    use crate::memory::grant::seal_k_grant;
+    use crate::memory::fake_astation::{ASTATION_ID, DEVICE_ID, pin, sealed_device, signed_grant};
     use crate::memory::statements::FakeAstation;
+    use atem_client::account_key::KeyCode;
+    use atem_client::session::keys::ItemOutcome;
     use std::sync::Mutex;
 
     fn agent(paths: &CredPaths) -> Mutex<CredAgent> {
@@ -1844,7 +2341,13 @@ mod tests {
     #[test]
     fn a_state_file_is_cached_only_once_both_its_times_have_settled() {
         use std::time::{Duration, UNIX_EPOCH};
-        let key = |mtime: i64, ctime: i64| StateFileKey { dev: 1, ino: 2, size: 3, mtime: (mtime, 500), ctime: (ctime, 500) };
+        let key = |mtime: i64, ctime: i64| StateFileKey {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime: (mtime, 500),
+            ctime: (ctime, 500),
+        };
         let now = UNIX_EPOCH + Duration::new(1_000, 500);
         let window = Duration::from_secs(3);
         assert!(key(997, 997).settled(now, window));
@@ -1855,16 +2358,35 @@ mod tests {
         assert!(!key(1_001, 990).settled(now, window));
         assert!(!key(990, 990).settled(UNIX_EPOCH - Duration::from_secs(1), window));
         // Nanoseconds count: 2.999999999 s is not 3 s.
-        let almost = StateFileKey { mtime: (997, 501), ctime: (990, 0), ..key(0, 0) };
+        let almost = StateFileKey {
+            mtime: (997, 501),
+            ctime: (990, 0),
+            ..key(0, 0)
+        };
         assert!(!almost.settled(now, window));
         // Every field tells two versions apart.
         let base = key(990, 990);
         for other in [
-            StateFileKey { dev: 9, ..base.clone() },
-            StateFileKey { ino: 9, ..base.clone() },
-            StateFileKey { size: 9, ..base.clone() },
-            StateFileKey { mtime: (990, 501), ..base.clone() },
-            StateFileKey { ctime: (990, 501), ..base.clone() },
+            StateFileKey {
+                dev: 9,
+                ..base.clone()
+            },
+            StateFileKey {
+                ino: 9,
+                ..base.clone()
+            },
+            StateFileKey {
+                size: 9,
+                ..base.clone()
+            },
+            StateFileKey {
+                mtime: (990, 501),
+                ..base.clone()
+            },
+            StateFileKey {
+                ctime: (990, 501),
+                ..base.clone()
+            },
         ] {
             assert_ne!(other, base);
         }
@@ -1906,15 +2428,18 @@ mod tests {
         assert!(!status.unlocked);
         assert_eq!(status.storage_kid.as_deref(), Some("0a1b2c3d"));
         assert!(error_of(agent.public_keys()).contains("locked"));
-        let grant = seal_k_grant(
+        // A grant waits for the unlock (K rotation v2, Atem's reading R-5).
+        let grant = signed_grant(
+            &paths,
             &server.astation,
-            ACCOUNT,
-            DEVICE_ID,
             keys.device_pub(),
             "0123abcd",
             [42; 32],
         );
-        assert!(error_of(agent.install_grant(ASTATION_ID, &grant)).contains("atem cred unlock"));
+        let done = agent.key_put(None, &[grant]).unwrap();
+        assert_eq!(done.grants[0].outcome, ItemOutcome::Pending);
+        assert_eq!(done.grants[0].code, Some(KeyCode::Locked));
+        assert!(done.report.status.locked);
     }
 
     #[test]
@@ -1943,22 +2468,20 @@ mod tests {
             Some("0123abcd"),
             2,
         );
-        let grant = seal_k_grant(
+        let grant = signed_grant(
+            &paths,
             &server.astation,
-            ACCOUNT,
-            DEVICE_ID,
             keys.device_pub(),
             "0123abcd",
             [42; 32],
         );
-        assert_eq!(
-            agent.install_grant(ASTATION_ID, &grant).unwrap(),
-            "0123abcd"
-        );
+        let done = agent.key_put(None, std::slice::from_ref(&grant)).unwrap();
+        assert_eq!(done.grants[0].outcome, ItemOutcome::Applied);
+        assert_eq!(done.report.status.held, ["0123abcd"]);
         assert!(holds_k(&agent, ASTATION_ID));
         agent.lock_keys().unwrap();
         assert!(!agent.status().unwrap().unlocked);
-        assert!(error_of(agent.install_grant(ASTATION_ID, &grant)).contains("locked"));
+        assert!(!holds_k(&agent, ASTATION_ID));
     }
 
     #[test]
@@ -2003,25 +2526,6 @@ mod tests {
         assert!(!agent.status().unwrap().custodian_held);
         agent.lock_keys().unwrap();
         assert!(!agent.status().unwrap().unlocked);
-    }
-
-    #[test]
-    fn a_grant_from_an_unverified_astation_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        agent
-            .load_unlocked(DEVICE_ID, &keys, "0a1b2c3d", &[9; 32])
-            .unwrap();
-        let grant = seal_k_grant(
-            &server.astation,
-            ACCOUNT,
-            DEVICE_ID,
-            keys.device_pub(),
-            "0123abcd",
-            [42; 32],
-        );
-        assert!(error_of(agent.install_grant("astation-2", &grant)).contains("isn't verified"));
     }
 
     #[test]

@@ -15,10 +15,10 @@ use crate::memory::account_keys::AccountKeys;
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, build_unlock_request, test_agent};
 use crate::memory::crypto::EncryptionMode;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
-use crate::memory::grant::{GrantWire, hpke_seal, seal_k_grant};
+use crate::memory::grant::hpke_seal;
 use crate::memory::statements::{
-    AccountState, DeviceVerified, FakeAstation, SignedWire, UnlockRequest, sealed_hash,
-    unlock_info, unlock_request_hash, verify_device,
+    DeviceVerified, FakeAstation, SignedWire, UnlockRequest, sealed_hash, unlock_info,
+    unlock_request_hash, verify_device,
 };
 use crate::memory::storage_key::{SealedDeviceKeys, UnlockGrantWire, new_storage_key};
 use crate::memory::trust::TrustStore;
@@ -518,39 +518,56 @@ pub(crate) fn unlock_with(
         .storage_kid)
 }
 
-/// Signs `mode`/`kid` at `epoch` as `astation` and accepts it into
-/// `paths.trust`, as `apply_account_state` does.
+/// The v2 key mode of a test's `mode` (K rotation v2 signs only `enabling`
+/// and `on`).
+pub(crate) fn key_mode(mode: EncryptionMode) -> atem_client::account_key::KeyMode {
+    use atem_client::account_key::KeyMode;
+    match mode {
+        EncryptionMode::Enabling => KeyMode::Enabling,
+        EncryptionMode::On => KeyMode::On,
+        other => panic!("K rotation v2 signs no {other:?} state"),
+    }
+}
+
+/// Makes `kid` the current kid (a `k_backup`) and applies `astation`'s
+/// (the custodian's) v2 state of it with `mode` to the host's key book in
+/// `paths.trust`, as the cred agent's `KeyPut` does (`KeyBook::offer_state`
+/// at the committed head). `_epoch` is v1's, kept so callers read as before.
 pub(crate) fn set_state(
     paths: &CredPaths,
     astation: &FakeAstation,
     mode: EncryptionMode,
     kid: Option<&str>,
-    epoch: u64,
+    _epoch: u64,
 ) {
-    set_state_as(paths, ASTATION_ID, astation, mode, kid, epoch);
+    let kid = kid.expect("a v2 state names its kid");
+    let signed = signed_state(paths, astation, key_mode(mode), kid);
+    apply_state(paths, &signed);
 }
 
-/// [`set_state`] for the Astation pinned as `astation_id`.
-pub(crate) fn set_state_as(
-    paths: &CredPaths,
-    astation_id: &str,
-    astation: &FakeAstation,
-    mode: EncryptionMode,
-    kid: Option<&str>,
-    epoch: u64,
-) {
-    let signed = astation.sign(
-        &AccountState {
-            account: ACCOUNT.into(),
-            sign_gen: 1,
-            mode,
-            kid: kid.map(str::to_string),
-            epoch,
-        }
-        .encode(),
-    );
+/// Applies `signed` to the host's key book in `paths.trust` at the committed
+/// head, as the cred agent's `KeyPut` does; it must apply (or repeat).
+pub(crate) fn apply_state(paths: &CredPaths, signed: &atem_client::account_key::SignedStatement) {
+    use atem_client::account_key::{KeyBook, Outcome};
+    let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
+    let (list, _) = crate::session_protocol::membership::committed_head(&pairing)
+        .unwrap_or_else(|refused| panic!("a committed list: {}", refused.text));
     TrustStore::update(&paths.trust, |trust| {
-        trust.accept_account_state(astation_id, &signed)?;
+        let mut book = trust
+            .keys()
+            .and_then(KeyBook::from_json)
+            .filter(|book| book.account() == list.account_id())
+            .unwrap_or_else(|| KeyBook::new(list.account_id()));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let outcome = book.offer_state(&list, signed, now);
+        assert!(
+            matches!(outcome, Outcome::Applied | Outcome::Duplicate),
+            "{outcome:?}"
+        );
+        trust.set_keys(book.to_json());
         Ok(())
     })
     .unwrap();
@@ -585,7 +602,6 @@ pub(crate) struct UnlockedDevice {
     pub server: FakeKeyServer,
     pub keys: DeviceKeys,
     pub agent: Arc<Mutex<CredAgent>>,
-    epoch: u64,
 }
 
 impl UnlockedDevice {
@@ -598,34 +614,52 @@ impl UnlockedDevice {
             server,
             keys,
             agent,
-            epoch: 1,
         }
     }
 
-    /// Signs and applies the next account state.
+    /// The custodian's v2 state of `kid` (made the current kid first) with
+    /// `mode`, put to the agent (`KeyPut`): applied, or a repeat.
     pub(crate) fn state(&mut self, mode: EncryptionMode, kid: Option<&str>) {
-        self.epoch += 1;
-        set_state(&self.paths, &self.server.astation, mode, kid, self.epoch);
+        let kid = kid.expect("a v2 state names its kid");
+        let signed = signed_state(&self.paths, &self.server.astation, key_mode(mode), kid);
+        let done = self.agent.key_put(Some(&signed), &[]).unwrap();
+        let outcome = done.state.expect("a state result").outcome;
+        assert!(
+            matches!(
+                outcome,
+                atem_client::session::keys::ItemOutcome::Applied
+                    | atem_client::session::keys::ItemOutcome::Duplicate
+            ),
+            "{outcome:?}"
+        );
     }
 
-    /// A signed `K` grant for this device.
-    pub(crate) fn grant(&self, kid: &str, key: [u8; 32]) -> GrantWire {
-        seal_k_grant(
+    /// The custodian's v2 grant of `key` under `kid` (listed first) to this
+    /// device.
+    pub(crate) fn grant(&self, kid: &str, key: [u8; 32]) -> atem_client::account_key::KGrantWire {
+        signed_grant(
+            &self.paths,
             &self.server.astation,
-            ACCOUNT,
-            DEVICE_ID,
             self.keys.device_pub(),
             kid,
             key,
         )
     }
 
-    /// A new state with `kid`, and its grant installed by the agent.
+    /// A state of `kid` with `mode`, and its grant put to the agent: `kid`
+    /// current, its `K` held.
     pub(crate) fn set_key(&mut self, mode: EncryptionMode, kid: &str, key: [u8; 32]) {
         self.state(mode, Some(kid));
-        self.agent
-            .install_grant(ASTATION_ID, &self.grant(kid, key))
-            .unwrap();
+        let done = self.agent.key_put(None, &[self.grant(kid, key)]).unwrap();
+        let outcome = done.grants[0].outcome;
+        assert!(
+            matches!(
+                outcome,
+                atem_client::session::keys::ItemOutcome::Applied
+                    | atem_client::session::keys::ItemOutcome::Duplicate
+            ),
+            "{outcome:?}"
+        );
     }
 
     /// The account keys in the current sealed file, opened directly.

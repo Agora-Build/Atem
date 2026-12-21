@@ -71,6 +71,13 @@ pub struct TrustStore {
     /// damaged object stops custody, not every other use of this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custody: Option<serde_json::Value>,
+    /// K rotation v2's key book (the cred agent's: the states it applied,
+    /// the items it keeps pending, its migration report; e2e-encryption.md
+    /// "K rotation v2 (#234)"). Kept as read here and parsed strictly by its
+    /// one reader (`atem_client::account_key::KeyBook::from_json`), so a
+    /// damaged book stops `K`, not every other use of this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<serde_json::Value>,
     /// Every top-level field this build doesn't know, kept as read and
     /// written back, so a later build's fields (a ticket, a list) survive a
     /// rewrite by this one. Builds released before it drop what they don't
@@ -228,6 +235,16 @@ impl TrustStore {
     /// Replaces unlock custody's state (custody.rs writes it).
     pub fn set_custody(&mut self, custody: serde_json::Value) {
         self.custody = Some(custody);
+    }
+
+    /// K rotation v2's key book as stored (cred_agent.rs reads it).
+    pub fn keys(&self) -> Option<&serde_json::Value> {
+        self.keys.as_ref()
+    }
+
+    /// Replaces K rotation v2's key book (cred_agent.rs writes it).
+    pub fn set_keys(&mut self, keys: serde_json::Value) {
+        self.keys = Some(keys);
     }
 
     /// No custody state (tests: a host paired before the cutover).
