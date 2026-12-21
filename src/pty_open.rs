@@ -558,20 +558,24 @@ mod tests {
         command.env_clear();
         command.env("PATH", "/usr/bin:/bin");
         command.env("ONLY", "this");
+        // Every line `echo`ed by the shell: what a command prints goes
+        // through `$(…)`, which takes its newline or none (uutils' `tty`,
+        // Ubuntu 26.04's, printed none until uutils 6515f1f).
         command.args([
             "-c",
             "[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader; \
              (: </dev/tty) 2>/dev/null && echo controlling; \
-             tty; pwd -P; echo \"only=$ONLY home=${HOME-unset} shell=${SHELL:+set}\"",
+             echo \"tty=$(tty)\"; echo \"pwd=$(pwd -P)\"; \
+             echo \"only=$ONLY home=${HOME-unset} shell=${SHELL:+set}\"",
         ]);
         let (out, status) = output_of(pair, command);
         assert!(status.success(), "{status} {out}");
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[..2], ["leader", "controlling"], "{out}");
-        assert_eq!(Path::new(lines[2]), tty, "{out}");
+        assert_eq!(lines[2], format!("tty={}", tty.display()), "{out}");
         assert_eq!(
-            Path::new(lines[3]),
-            dir.path().canonicalize().unwrap(),
+            lines[3],
+            format!("pwd={}", dir.path().canonicalize().unwrap().display()),
             "{out}"
         );
         assert_eq!(lines[4], "only=this home=unset shell=set", "{out}");
