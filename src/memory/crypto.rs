@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::memory::account_keys::{CryptOp, CryptOut};
 use atem_client::account_key::KeyMode;
-use crate::memory::cred_agent::CredAgentApi;
+use crate::memory::cred_agent::{CredAgentApi, KeyHistory};
 use crate::memory::model::{content_hash, is_unresolved_project, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
 use crate::memory::project_names::ProjectNames;
 use crate::paths::CredPaths;
@@ -483,6 +483,11 @@ pub struct EncryptionContext {
     /// C1). Under `on`, or any later `enabling` (a rotation), a plain row is
     /// refused and a migration never seals it.
     plain_readable: bool,
+    /// What the host knows of the account's keys before the current one
+    /// (`KeyHistory`): whether a migration that held plain rows may still
+    /// report (`Encrypted`), and whether one may run at all (not
+    /// `Unread`).
+    pub history: KeyHistory,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -637,11 +642,20 @@ impl EncryptionContext {
 
     /// [`EncryptionContext::for_astation_with`] asking the agent now (the
     /// live check before a POST of ops sealed ahead).
-    pub(crate) fn for_astation_live(astation_id: &str, paths: &CredPaths, agent: Arc<dyn CredAgentApi>) -> Result<Self> {
+    pub(crate) fn for_astation_live(
+        astation_id: &str,
+        paths: &CredPaths,
+        agent: Arc<dyn CredAgentApi>,
+    ) -> Result<Self> {
         Self::build(astation_id, paths, agent, true)
     }
 
-    fn build(astation_id: &str, paths: &CredPaths, agent: Arc<dyn CredAgentApi>, live: bool) -> Result<Self> {
+    fn build(
+        astation_id: &str,
+        paths: &CredPaths,
+        agent: Arc<dyn CredAgentApi>,
+        live: bool,
+    ) -> Result<Self> {
         let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
         let Some(entry) = trust.verified(astation_id) else {
             // Unverified: `off`, never the agent (its keys aren't this
@@ -656,10 +670,15 @@ impl EncryptionContext {
                 names_path: paths.project_names.clone(),
                 verified: false,
                 plain_readable: false,
+                history: KeyHistory::Unknown,
             });
         };
-        let report = if live { agent.key_status()? } else { memo::report(paths, agent.as_ref())? };
-        let plain_readable = report.plain_readable && report.status.state == Some(KeyMode::Enabling);
+        let report = if live {
+            agent.key_status()?
+        } else {
+            memo::report(paths, agent.as_ref())?
+        };
+        let (plain_readable, history) = (report.plain_readable(), report.history);
         let status = report.status;
         let (mode, kid) = match status.state {
             Some(KeyMode::On) => (EncryptionMode::On, status.current_kid.clone()),
@@ -676,6 +695,7 @@ impl EncryptionContext {
             names_path: paths.project_names.clone(),
             verified: true,
             plain_readable,
+            history,
         })
     }
 
@@ -698,12 +718,11 @@ impl EncryptionContext {
         self.should_encrypt() && !self.plain_readable && plain_skill(skill)
     }
 
-    /// [`EncryptionContext::holds_memory`] for a vault (its summary and
-    /// every entry version).
-    pub fn holds_vault(&self, summary: &str, contents: &[&str]) -> bool {
-        self.should_encrypt()
-            && !self.plain_readable
-            && std::iter::once(summary).chain(contents.iter().copied()).any(|value| plain_field(value, "e1."))
+    /// [`EncryptionContext::holds_memory`] for one vault field (its
+    /// summary, or one entry version's content): a rotation holds the
+    /// field, never the whole vault (re-review of PR B, M-3).
+    pub fn holds_vault_field(&self, value: &str) -> bool {
+        self.should_encrypt() && !self.plain_readable && plain_field(value, "e1.")
     }
 
     /// Runs `work` on a blocking thread when it may reach the cred agent
@@ -1344,25 +1363,72 @@ fn skill_record(skill: &Skill) -> String {
     format!("{}:{}:{}", skill.scope.as_str(), skill.name, skill.version)
 }
 
+/// What a migration pass held (C1): the rows, and the vault fields, the
+/// relay served in plain text while plain text isn't readable; never
+/// sealed, never applied to agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeldPlain {
+    pub memories: usize,
+    pub skills: usize,
+    pub vault_fields: usize,
+}
+
+impl HeldPlain {
+    pub fn total(&self) -> usize {
+        self.memories + self.skills + self.vault_fields
+    }
+}
+
+/// What a migration pass came to: what it held, and what the host knew of
+/// the account's keys before the current one at its end (a live read), by
+/// which `migration::migrate_and_report` decides whether it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationPass {
+    pub held: HeldPlain,
+    pub history: KeyHistory,
+}
+
+/// A migration under an unreadable floor (re-review of PR B, I-1 (b)):
+/// it is evidence of neither a rotation nor a first key, so the pass fails
+/// and is tried again.
+pub const FLOOR_UNREAD: &str = "cred/retired_kids.json can't be read, so this host can't tell a plain row the relay serves from a legacy one; the migration is tried again later";
+
+/// What counts now, read live (never the memo).
+async fn live_context(
+    astation_id: &str,
+    src: &crate::profile::Sources,
+    agent: &Arc<dyn CredAgentApi>,
+) -> Result<EncryptionContext> {
+    let (astation_id, cred, agent) = (
+        astation_id.to_string(),
+        src.paths.cred.clone(),
+        agent.clone(),
+    );
+    crate::memory::cred_agent::blocking(move || {
+        EncryptionContext::for_astation_live(&astation_id, &cred, agent)
+    })
+    .await
+}
+
 /// Migrates `astation_id`'s relay data (memory, skills, vault) under the
 /// counting `enabling` state (K rotation v2: every protected field moved
-/// under its kid, then read back) for the profile `src`, with `agent`; the
-/// target mode once read back, `None` when no `enabling` state counts. A
-/// kid that moves during the pass stops it (`KEY_CHANGED`). Callers run it
-/// through `migration::migrate_and_report`.
+/// under its kid, then read back) for the profile `src`, with `agent`:
+/// what the pass held once read back, `None` when no `enabling` state
+/// counts. A kid that moves during the pass stops it (`KEY_CHANGED`), and a
+/// floor that can't be read, at its start or its end, fails it
+/// (`FLOOR_UNREAD`). Callers run it through `migration::migrate_and_report`.
 pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<Option<&'static str>> {
-    let encryption = {
-        let (astation_id, cred, agent) = (astation_id.to_string(), src.paths.cred.clone(), agent.clone());
-        crate::memory::cred_agent::blocking(move || EncryptionContext::for_astation_live(&astation_id, &cred, agent)).await?
-    };
+) -> Result<Option<MigrationPass>> {
+    let encryption = live_context(astation_id, src, &agent).await?;
     if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
         return Ok(None);
     }
-    let target = "on";
+    if encryption.history == KeyHistory::Unread {
+        bail!(FLOOR_UNREAD);
+    }
     let paired = crate::auth::pairing_session_in(src)
         .map_err(|_| anyhow!(crate::auth::pairing_gate_message("Encryption migration")))?;
     if paired.astation_id != astation_id {
@@ -1387,13 +1453,25 @@ pub async fn migrate_account_in(
         paired.session_id,
         paired.astation_id,
     )
-    .with_encryption(src.paths.cred.clone(), agent);
-    knowledge.migrate_encryption().await
+    .with_encryption(src.paths.cred.clone(), agent.clone());
+    let mut held = knowledge
+        .migrate_encryption()
+        .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    vault.migrate_encryption().await?;
+    held.vault_fields = vault.migrate_encryption().await?;
     knowledge.verify_encryption_migration().await.map_err(|error| anyhow!(error.to_string()))?;
     vault.verify_encryption_migration().await?;
-    Ok(Some(target))
+    let after = live_context(astation_id, src, &agent).await?;
+    if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
+        bail!(KEY_CHANGED);
+    }
+    if after.history == KeyHistory::Unread {
+        bail!(FLOOR_UNREAD);
+    }
+    Ok(Some(MigrationPass {
+        held,
+        history: after.history,
+    }))
 }
 
 
@@ -1597,11 +1675,25 @@ mod tests {
         assert_eq!(unverified.wire_project("github.com/agora/atem").unwrap(), "github.com/agora/atem");
         assert!(!paths.project_names.exists());
         let device = UnlockedDevice::new(dir.path());
-        let keyless = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
-        assert_eq!((keyless.mode, keyless.kid.as_deref()), (EncryptionMode::On, None));
-        let error = format!("{:#}", keyless.encrypt_memories(vec![plain.clone()]).unwrap_err());
-        assert!(error.contains(crate::memory::account_keys::NO_KEY_YET), "{error}");
-        assert!(keyless.decrypt_memory(plain).is_err(), "plain text is refused");
+        let keyless =
+            EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert_eq!(
+            (keyless.mode, keyless.kid.as_deref()),
+            (EncryptionMode::On, None)
+        );
+        let error = format!(
+            "{:#}",
+            keyless.encrypt_memories(vec![plain.clone()]).unwrap_err()
+        );
+        assert!(
+            error.contains(crate::memory::account_keys::NO_KEY_YET),
+            "{error}"
+        );
+        assert!(
+            keyless.decrypt_memory(plain).is_err(),
+            "plain text is refused"
+        );
     }
 
     #[test]

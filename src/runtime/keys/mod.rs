@@ -20,10 +20,12 @@ pub mod need;
 
 use std::sync::{Arc, mpsc};
 
-use atem_client::account_key::{KeyMode, MigrationReport};
+use atem_client::account_key::KeyMode;
 use atem_client::membership::Head;
 
 use crate::memory::cred_agent::KeyReport;
+use crate::memory::crypto::HeldPlain;
+use crate::memory::migration::Migrated;
 use crate::runtime::custody::jobs::AgentSource;
 
 /// How often the runtime reads what counts with nothing changed (a moved
@@ -35,10 +37,11 @@ pub const REFRESH_MS: u64 = 15_000;
 pub const MIGRATION_RETRY_MS: u64 = 10 * 60_000;
 
 /// What runs this host's migration under the counting `enabling` state
-/// (blocking, on a thread of its own): the report kept, `None` when there
-/// was nothing to migrate, or why it failed.
+/// (blocking, on a thread of its own): the report kept or the plain rows
+/// held without one (`Migrated`), `None` when there was nothing to migrate,
+/// or why it failed.
 pub trait Migrator: Send + Sync {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String>;
+    fn migrate(&self) -> Result<Option<Migrated>, String>;
 }
 
 /// The runtime's migrator: the profile's relay data through the running
@@ -50,7 +53,7 @@ pub struct RelayMigrator {
 }
 
 impl Migrator for RelayMigrator {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+    fn migrate(&self) -> Result<Option<Migrated>, String> {
         let agent: Arc<dyn crate::memory::cred_agent::CredAgentApi> = self
             .source
             .agent()
@@ -76,13 +79,24 @@ impl Migrator for RelayMigrator {
 pub struct NoMigrator;
 
 impl Migrator for NoMigrator {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+    fn migrate(&self) -> Result<Option<Migrated>, String> {
         Ok(None)
     }
 }
 
 /// Where a running pass's answer comes.
-type PassAnswer = mpsc::Receiver<Result<Option<MigrationReport>, String>>;
+type PassAnswer = mpsc::Receiver<Result<Option<Migrated>, String>>;
+
+/// How the last pass that kept no report ended, while no later one kept a
+/// report (`atem status`, `key_info.held_plain`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PassEnd {
+    /// It failed (review 2 of PR B, I3): why.
+    Failed(String),
+    /// It held plain rows with no evidence the account was encrypted before
+    /// (re-review of PR B, I-1 (a)): the owner decides.
+    Held(HeldPlain),
+}
 
 /// The migration's state on the runtime.
 pub struct Migration {
@@ -92,10 +106,9 @@ pub struct Migration {
     /// The last pass that ended: its kid, when (host wall ms), whether it
     /// kept a report.
     last: Option<(String, u64, bool)>,
-    /// The last pass that failed, while no later one kept a report: its
-    /// kid, when (host wall ms) and why (review 2 of PR B, I3: `atem
-    /// status` says so).
-    failed: Option<(String, u64, String)>,
+    /// The last pass that failed or held plain rows, while no later one
+    /// kept a report: its kid, when (host wall ms) and how it ended.
+    ended: Option<(String, u64, PassEnd)>,
 }
 
 impl Migration {
@@ -104,7 +117,7 @@ impl Migration {
             migrator,
             running: None,
             last: None,
-            failed: None,
+            ended: None,
         }
     }
 
@@ -116,10 +129,27 @@ impl Migration {
 
     /// The last failure of a pass under `kid`: when (host wall ms) and why.
     pub fn failure(&self, kid: &str) -> Option<(u64, &str)> {
-        self.failed
-            .as_ref()
-            .filter(|(failed, _, _)| failed == kid)
-            .map(|(_, at, why)| (*at, why.as_str()))
+        match &self.ended {
+            Some((ended, at, PassEnd::Failed(why))) if ended == kid => Some((*at, why.as_str())),
+            _ => None,
+        }
+    }
+
+    /// What the last pass under `kid` held without a report: when (host
+    /// wall ms) and what.
+    pub fn held(&self, kid: &str) -> Option<(u64, HeldPlain)> {
+        match &self.ended {
+            Some((ended, at, PassEnd::Held(held))) if ended == kid => Some((*at, *held)),
+            _ => None,
+        }
+    }
+
+    /// Forgets the passes' outcomes (a new host identity): a pass running
+    /// goes on, its answer the new identity's to read (review of PR B,
+    /// N-2).
+    pub fn forget(&mut self) {
+        self.last = None;
+        self.ended = None;
     }
 
     /// Whether a pass runs now.
@@ -175,32 +205,37 @@ impl Migration {
         };
         let kid = kid.clone();
         self.running = None;
-        let failure = result.as_ref().err().cloned();
-        let kept = match result {
-            Ok(Some(report)) => {
+        let (kept, ended) = match result {
+            Ok(Some(Migrated::Reported(report))) => {
                 log(&format!(
                     "the migration under {} is read back; its report is kept for the managers",
                     report.kid
                 ));
-                true
+                (true, None)
+            }
+            Ok(Some(Migrated::Held(held))) => {
+                log(&format!(
+                    "the migration under {kid} held {} row(s) or field(s) the relay served in plain text, with no evidence the account was encrypted before: no report is kept; the owner decides in Astation; checked again in {} minutes",
+                    held.total(),
+                    MIGRATION_RETRY_MS / 60_000
+                ));
+                (false, Some(PassEnd::Held(held)))
             }
             Ok(None) => {
+                // Nothing to migrate: what ended before stays as it was.
                 log(&format!("no migration under {kid} was due"));
-                false
+                self.last = Some((kid, now, false));
+                return Some(false);
             }
             Err(why) => {
                 log(&format!(
                     "the migration pass under {kid} failed ({why}); tried again in {} minutes",
                     MIGRATION_RETRY_MS / 60_000
                 ));
-                false
+                (false, Some(PassEnd::Failed(why)))
             }
         };
-        self.failed = match failure {
-            Some(why) => Some((kid.clone(), now, why)),
-            None if kept => None,
-            None => self.failed.take(),
-        };
+        self.ended = ended.map(|end| (kid.clone(), now, end));
         self.last = Some((kid, now, kept));
         Some(kept)
     }
@@ -267,16 +302,36 @@ pub struct PassFailure<'a> {
     pub retry_in_ms: u64,
 }
 
+/// How the runtime's last migration pass under the current kid ended
+/// without a report, for `atem status`.
+pub enum PassNote<'a> {
+    Failed(PassFailure<'a>),
+    /// It held plain rows with no evidence the account was encrypted
+    /// before (re-review of PR B, I-1 (a)): how many, and when it checks
+    /// again (ms).
+    Held {
+        rows: usize,
+        retry_in_ms: u64,
+    },
+}
+
+/// The tail every line takes when no runtime says (`atem status` with none
+/// running): only the runtime migrates and asks the managers (re-review of
+/// PR B, M-2).
+pub const NO_RUNTIME: &str =
+    "the runtime migrates and asks the managers; start it with `atem runtime start`";
+
 /// `atem status`'s `Memory key:` value (K rotation v2): the account's
 /// current key on this host and what it waits for, from what the cred agent
 /// says counts (`status`), with the custodians the runtime asked for it in
-/// the open episode (`asked`; `None` when no runtime says: then nothing is
-/// asking, and the line says the runtime asks while it runs), the
-/// migration's last failure (`failure`), and the items kept pending.
+/// the open episode (`asked`; `None` when no runtime says: then nothing
+/// migrates or asks, and the line says so, [`NO_RUNTIME`]), how the
+/// migration's last pass ended without a report (`note`), and the items
+/// kept pending.
 pub fn status_line(
     status: &atem_client::account_key::KeyStatus,
     asked: Option<usize>,
-    failure: Option<PassFailure<'_>>,
+    note: Option<PassNote<'_>>,
 ) -> String {
     use atem_client::account_key::KeyNeed;
     let asking = |line: String| match asked {
@@ -308,13 +363,19 @@ pub fn status_line(
             Some(KeyNeed::On) => {
                 format!("{kid} (migrated; waiting for a manager's on)")
             }
-            None => match (status.state, failure) {
+            None => match (status.state, note) {
                 (Some(KeyMode::On), _) => format!("{kid} (on)"),
-                (Some(KeyMode::Enabling), Some(failure)) => format!(
+                (Some(KeyMode::Enabling), Some(PassNote::Failed(failure))) => format!(
                     "{kid} (migrating to it; the last pass failed {} min ago: {}; tried again in {} min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)",
                     failure.ago_ms / 60_000,
                     crate::memory::unlock::shown(failure.why),
                     failure.retry_in_ms.div_ceil(60_000)
+                ),
+                (Some(KeyMode::Enabling), Some(PassNote::Held { rows, retry_in_ms })) => format!(
+                    "{kid} (migrating to it; {rows} item{} the relay served in plain text {} held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine); checked again in {} min)",
+                    if rows == 1 { "" } else { "s" },
+                    if rows == 1 { "is" } else { "are" },
+                    retry_in_ms.div_ceil(60_000)
                 ),
                 (Some(KeyMode::Enabling), None) => format!("{kid} (migrating to it)"),
                 (None, _) => format!("{kid} (no state yet)"),

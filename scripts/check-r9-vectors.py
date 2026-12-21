@@ -3343,7 +3343,7 @@ def key_op_ok(op, text):
         return all(item(v) for v in items) and len(items) > 0
     if op == "key_info":
         d = _keys_data(text, "key_info", ["id", "re", "device_id", "device_pub", "head", "current_kid", "locked", "held",
-                                          "lacking", "state", "need", "pending", "migration"])
+                                          "lacking", "state", "need", "pending", "migration", "held_plain"])
         if d is None or not (_uuid4(d["id"]) and _uuid4(d["re"])):
             return False
         if not (isinstance(d["device_id"], str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", d["device_id"])):
@@ -3365,6 +3365,12 @@ def key_op_ok(op, text):
         if need not in (None, "grant", "state", "on"):
             return False
         if not (isinstance(d["pending"], int) and not isinstance(d["pending"], bool) and 0 <= d["pending"] <= 8):
+            return False
+        # R-20: held without a report, only under enabling with none.
+        hp = d["held_plain"]
+        if not (isinstance(hp, int) and not isinstance(hp, bool) and 0 <= hp <= 2 ** 53 - 1):
+            return False
+        if hp > 0 and (mig is not None or st is None or st["mode"] != "enabling"):
             return False
         if mig is not None and not (isinstance(mig, dict) and sorted(mig) == ["key_proof", "kid", "state_hash"] and _kid(mig["kid"])
                                     and isinstance(mig["state_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", mig["state_hash"])

@@ -8,7 +8,8 @@
 //!
 //! - `key_get` → `key_info` from the agent's `KeyStatus` (what counts at the
 //!   committed head, the migration report its book serves, the host's
-//!   device id and pinned device key);
+//!   device id and pinned device key) and the items the runtime's last
+//!   migration pass held without a report (`held_plain`, R-20);
 //! - `key_put` → `key_put_result`, each item as the agent judged it (no
 //!   memo, Atem's reading R-12: a resend is judged again);
 //! - a refresh (`KeyStatus`, or `KeyReconcile` when the committed head
@@ -81,6 +82,9 @@ pub struct Carrier {
     running_call: bool,
     /// Answers given at once (a call over the bound), for the next poll.
     ready: Vec<Done>,
+    /// The items the runtime's last migration pass held without a report,
+    /// and its kid (`key_info.held_plain`, R-20).
+    held_plain: Option<(String, u64)>,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
 }
@@ -94,9 +98,17 @@ impl Carrier {
             running: false,
             running_call: false,
             ready: Vec::new(),
+            held_plain: None,
             tx,
             rx,
         }
+    }
+
+    /// What the runtime's last migration pass under a kid held without a
+    /// report (`None`: nothing), which the next `key_info`s say while that
+    /// kid's `enabling` counts with no report.
+    pub fn set_held_plain(&mut self, held: Option<(String, u64)>) {
+        self.held_plain = held;
     }
 
     /// Another agent source (tests).
@@ -172,7 +184,11 @@ impl Carrier {
         };
         self.running = true;
         self.running_call = matches!(job, Job::Call(_));
-        let (source, tx) = (self.source.clone(), self.tx.clone());
+        let (source, tx, held) = (
+            self.source.clone(),
+            self.tx.clone(),
+            self.held_plain.clone(),
+        );
         #[cfg(test)]
         let carried = crate::test_profile::carry();
         std::thread::spawn(move || {
@@ -185,7 +201,7 @@ impl Carrier {
                 ))),
             };
             let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(source.as_ref(), &job)
+                run(source.as_ref(), &job, held.as_ref())
             })) {
                 Ok(done) => done,
                 Err(_) => failed(&job),
@@ -212,8 +228,24 @@ fn re_of(call: &KeysCall) -> &str {
     }
 }
 
-/// `job` against the agent `source` finds.
-fn run(source: &dyn AgentSource, job: &Job) -> Done {
+/// `key_info.held_plain` (R-20) for what counts in `report`: the runtime's
+/// held items while their kid's `enabling` counts with no report, else 0.
+fn held_plain(report: &KeyReport, held: Option<&(String, u64)>) -> u64 {
+    match held {
+        Some((kid, items))
+            if report.status.current_kid.as_ref() == Some(kid)
+                && report.status.state == Some(atem_client::account_key::KeyMode::Enabling)
+                && report.migration.is_none() =>
+        {
+            *items
+        }
+        _ => 0,
+    }
+}
+
+/// `job` against the agent `source` finds (`held`: the runtime's last
+/// migration pass's held items).
+fn run(source: &dyn AgentSource, job: &Job, held: Option<&(String, u64)>) -> Done {
     let Some(agent) = source.agent() else {
         return match job {
             Job::Call(call) => Done::Answered(busy(call), None),
@@ -238,6 +270,7 @@ fn run(source: &dyn AgentSource, job: &Job) -> Done {
                         &report.device_pub,
                         &report.status,
                         report.migration.as_ref(),
+                        held_plain(&report, held),
                     ) {
                         Ok(info) => Done::Answered(
                             Reply {

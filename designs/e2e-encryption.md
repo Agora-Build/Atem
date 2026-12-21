@@ -3226,15 +3226,33 @@ reading).
   agent is locked), never plain text, never under an older kid. A current
   kid that is a retired one (a manager listed it first again) never counts
   and asks nothing.
-- **Plain text from the relay** **[R-18]** (review 1 of PR B, C1): read
-  (and sealed by a migration) only under the `enabling` of the account's
-  first key: the newest `k_backup` lists one kid, every `k_backup` the
-  list holds named only it, and no kid was ever retired (the legacy rows
-  of an account that was off). In any later `enabling` (a rotation) a
-  plain row is the relay's: a pull refuses it, so it never reaches the
-  agents' files, and the migration holds it (never sealed, left out of the
-  read-back, one log line), so a planted row can neither be laundered
-  under the new kid nor stall the rotation.
+- **Plain text from the relay** **[R-18]** (review 1 of PR B, C1; its
+  re-review, I-1): read (and sealed by a migration) only under the
+  `enabling` of the account's first key: the newest `k_backup` lists one
+  kid, every `k_backup` the list holds named only it, and no kid was ever
+  retired (the legacy rows of an account that was off). In any later
+  `enabling` (a rotation) a pull refuses a plain row, so it never reaches
+  the agents' files, and the migration holds it: never sealed, left out
+  of the read-back, one log line. A vault is held field by field: its
+  plain entries are left out of the relay's rewrite and its sealed fields
+  move under the new kid, so none stays under a key `on` retires; a plain
+  summary, which the rewrite can't leave out, goes empty on evidence (below)
+  and otherwise keeps its vault waiting whole. Whether the pass still
+  reports depends on what the host knows (`KeyHistory`):
+  - **evidence** the account was encrypted before (this host applied an
+    `on` for another kid, or a kid is retired in its book or floor): the
+    plain rows are the relay's, so the pass reports, and planted text
+    can't stall the rotation;
+  - **no evidence**: they may be honest legacy rows a rotation cut off from
+    the account's first migration (a device removed while the first key
+    was migrating), so the pass keeps **no report** (no `need: on`;
+    nothing strands them), `atem status` says how many it held and why,
+    `key_info.held_plain` says so to the managers ([R-20]), the runtime
+    checks again every 10 minutes, and the owner decides in Astation
+    (#130's quarantine); a manager may still sign `on` without this host's
+    report;
+  - a **floor that can't be read** (an I/O error) is evidence of neither:
+    plain text isn't read, and the migration fails, to be tried again.
 - **Open** **[R-9]**: under a listed kid whose `K` is held and that isn't
   retired: the current kid, or another listed kid until the counting state
   is `on` (after `on`, a field under an older kid is refused: a removed
@@ -3261,13 +3279,16 @@ them, nobody on a frozen list. `key_get` answers `key_info`: what a grant
 must name (`device_id` and `device_pub`: the list carries no
 `device_pub`), and what counts on the host (its head, the current kid,
 whether the cred agent is locked, the kids held, the kid lacking, the
-counting state, the need, how many items are pending and the migration
-report). `key_put{state?, grants[0..8]}` answers `key_put_result`, one
-outcome per item, the state judged before the grants **[R-11]**. The wire,
-the order of refusals and the readers are session-v1 R9.16; **[R-10]**
-`key_info`'s fields beyond the agreed four, **[R-12]** no memo (a resend
-after a lost result is judged again and gets `duplicate` for what
-applied).
+counting state, the need, how many items are pending, the migration
+report, and `held_plain`: the items its last migration pass held without a
+report, [R-18]'s no-evidence case). `key_put{state?, grants[0..8]}` answers
+`key_put_result`, one outcome per item, the state judged before the grants
+**[R-11]**. The wire, the order of refusals and the readers are session-v1
+R9.16; **[R-10]** `key_info`'s fields beyond the agreed four, **[R-12]** no
+memo (a resend after a lost result is judged again and gets `duplicate`
+for what applied), **[R-20]** `held_plain` (re-review of PR B, I-1: so the
+managers see why no report comes; nonzero only under `enabling` with no
+report, 0 when the host holds plain rows on evidence and reports).
 
 ### The `key_needed` push hint
 
@@ -3418,7 +3439,8 @@ Also Atem's, from building the host's side (PR B):
   at a time, again 10 minutes after a failure (`atem status` says it
   failed, why, and the way out: a manager signs `on` without this host's
   report, or the host is paired again); a pass under a kid that moved
-  reports nothing;
+  reports nothing; a pass that held plain rows with no evidence keeps no
+  report and is checked again every 10 minutes ([R-18]);
 - an open key need (no current `K`, no state, `on` asked for, a migration
   not reported yet) holds the runtime's idle exit as unlock custody's
   rotation does (at most 30 minutes: hints go and managers reach the host
@@ -3431,8 +3453,10 @@ Also Atem's, from building the host's side (PR B):
 - `atem status`'s `Memory key:` line says what counts (`<kid> (on)`,
   `<kid> (migrating to it)`, `waiting for a manager (this host lacks key
   <kid>; N managers asked)`, `waiting for a manager's signed state (key
-  <kid>)`, `<kid> (migrated; waiting for a manager's on)`, `none yet`,
-  `unknown (the cred agent isn't running)`, `, N items pending`).
+  <kid>)`, `<kid> (migrated; waiting for a manager's on)`, `<kid>
+  (migrating to it; N items the relay served in plain text are held, …;
+  the owner decides in Astation …)`, `none yet`, `unknown (the cred agent
+  isn't running)`, `, N items pending`).
 
 Also Atem's, from building the shared core:
 - a manager's builder signs nothing on a frozen list (`signer_not_manager`)

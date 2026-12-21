@@ -21,11 +21,11 @@ const NEW_KID: &str = "89abcdef";
 
 #[derive(Clone)]
 pub(crate) struct RelayState {
-    memories: Vec<Memory>,
-    skills: Vec<Skill>,
-    vault_summary: String,
-    vault_entries: Vec<Value>,
-    next_seq: i64,
+    pub(crate) memories: Vec<Memory>,
+    pub(crate) skills: Vec<Skill>,
+    pub(crate) vault_summary: String,
+    pub(crate) vault_entries: Vec<Value>,
+    pub(crate) next_seq: i64,
 }
 
 impl RelayState {
@@ -81,7 +81,7 @@ impl RelayState {
     }
 }
 
-fn vault_entry(seq: u64, entry_no: u32, version: u32, content: &str) -> Value {
+pub(crate) fn vault_entry(seq: u64, entry_no: u32, version: u32, content: &str) -> Value {
     json!({
         "seq": seq,
         "entry_no": entry_no,

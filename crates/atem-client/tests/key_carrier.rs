@@ -216,7 +216,7 @@ fn status_at_11(chain: &KeysChain, kids: &[&str], counting: Option<KeyMode>) -> 
 fn key_info_is_read_exactly() {
     let chain = KeysChain::build();
     let status = status_at_11(&chain, &[KID1], None);
-    let info = KeyInfo::of_status(RE, HOST, &host_device_pub(), &status, None).unwrap();
+    let info = KeyInfo::of_status(RE, HOST, &host_device_pub(), &status, None, 0).unwrap();
     assert_eq!(info.re, RE);
     assert_eq!(info.current_kid.as_deref(), Some(KID2));
     assert_eq!(info.lacking.as_deref(), Some(KID2));
@@ -246,7 +246,8 @@ fn key_info_is_read_exactly() {
         need: Some(KeyNeed::On),
         ..enabling.clone()
     };
-    let info = KeyInfo::of_status(RE, HOST, &host_device_pub(), &with_on, Some(&report)).unwrap();
+    let info =
+        KeyInfo::of_status(RE, HOST, &host_device_pub(), &with_on, Some(&report), 0).unwrap();
     assert_eq!(
         info.state,
         Some(KeyStateInfo {
@@ -260,14 +261,14 @@ fn key_info_is_read_exactly() {
     assert_eq!(KeyInfo::from_data(&data), Ok(info.clone()));
     // No key yet.
     let none = KeyBook::new(ACCOUNT).status(chain.at(7), &held(&[]), false, JUDGE_NOW);
-    let info_none = KeyInfo::of_status(RE, HOST, &host_device_pub(), &none, None).unwrap();
+    let info_none = KeyInfo::of_status(RE, HOST, &host_device_pub(), &none, None, 0).unwrap();
     assert_eq!(
         KeyInfo::from_data(&info_none.to_json()["data"]),
         Ok(info_none)
     );
     // Locked.
     let locked = KeyBook::new(ACCOUNT).status(chain.at(11), &held(&[KID2]), true, JUDGE_NOW);
-    let info_locked = KeyInfo::of_status(RE, HOST, &host_device_pub(), &locked, None).unwrap();
+    let info_locked = KeyInfo::of_status(RE, HOST, &host_device_pub(), &locked, None, 0).unwrap();
     assert!(info_locked.locked);
     assert_eq!(
         KeyInfo::from_data(&info_locked.to_json()["data"]),
@@ -640,11 +641,11 @@ fn key_info_serves_the_books_migration_report() {
     let status = book.status(list, &held(&[KID2]), false, JUDGE_NOW);
     assert_eq!(status.need, Some(KeyNeed::On));
     let info =
-        KeyInfo::of_status(RE, HOST, &host_device_pub(), &status, book.migration(list)).unwrap();
+        KeyInfo::of_status(RE, HOST, &host_device_pub(), &status, book.migration(list), 0).unwrap();
     assert_eq!(info.migration, Some(report));
     assert_eq!(info.need, Some(KeyNeed::On));
     // Without its report, a status needing `on` makes no key_info.
-    assert!(KeyInfo::of_status(RE, HOST, &host_device_pub(), &status, None).is_err());
+    assert!(KeyInfo::of_status(RE, HOST, &host_device_pub(), &status, None, 0).is_err());
 }
 
 // =================================================== the key_needed hint

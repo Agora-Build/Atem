@@ -10,8 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use atem_client::account_key::MigrationReport;
 use std::sync::Arc;
 
-use crate::memory::cred_agent::CredAgentApi;
-use crate::memory::crypto::EncryptionMode;
+use crate::memory::cred_agent::{CredAgentApi, KeyHistory};
+use crate::memory::crypto::{EncryptionMode, HeldPlain};
 
 /// A successful rewrite is insufficient: check every protected field on the read-back pass.
 pub fn verify_field(value: &str, prefix: &str, mode: EncryptionMode, kid: &str) -> Result<()> {
@@ -39,6 +39,24 @@ pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> Arc<tokio::sync:
     locks.entry(cred.dir.clone()).or_default().clone()
 }
 
+/// What a migration pass came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Migrated {
+    /// Read back, and the agent's report kept for the managers.
+    Reported(MigrationReport),
+    /// It held rows the relay served in plain text, and this host has no
+    /// evidence the account was encrypted before (`KeyHistory::Unknown`):
+    /// they may be honest legacy rows a rotation cut off from the account's
+    /// first migration, so no report is kept (nothing asks `on`, nothing
+    /// strands them); they wait, never sealed or applied, for the owner's
+    /// decision in Astation (#130's quarantine).
+    Held(HeldPlain),
+}
+
+/// Plain rows held under the account's first key: what counts changed
+/// during the pass (a misread floor's, say); tried again.
+pub const HELD_UNDER_FIRST_KEY: &str = "the migration held plain rows under the account's first key (what counts changed during the pass); it is tried again";
+
 /// This host's migration under the counting `enabling` state of
 /// `astation_id`'s account (`crypto::migrate_account_in`: every row moved
 /// under its kid, then read back), one at a time per profile, then the
@@ -46,16 +64,23 @@ pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> Arc<tokio::sync:
 /// state counts (nothing to migrate). A pass under a kid that moved stops
 /// (`crypto::KEY_CHANGED`), and the agent refuses a report for a state that
 /// no longer counts (`cred_agent::MIGRATION_STALE`): either is an error.
+/// A pass that held plain rows reports only on evidence the account was
+/// encrypted before (re-review of PR B, I-1 (a)): then they are the
+/// relay's, and holding them must not stall the rotation; without it, it
+/// keeps no report ([`Migrated::Held`]).
 pub async fn migrate_and_report(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<Option<MigrationReport>> {
+) -> Result<Option<Migrated>> {
     let lock = migration_lock(&src.paths.cred);
     let _one = lock.lock_owned().await;
     let kid = {
-        let (astation_id, cred, agent) =
-            (astation_id.to_string(), src.paths.cred.clone(), agent.clone());
+        let (astation_id, cred, agent) = (
+            astation_id.to_string(),
+            src.paths.cred.clone(),
+            agent.clone(),
+        );
         crate::memory::cred_agent::blocking(move || {
             let context = crate::memory::crypto::EncryptionContext::for_astation_with(
                 &astation_id,
@@ -71,16 +96,24 @@ pub async fn migrate_and_report(
     let Some(kid) = kid else {
         return Ok(None);
     };
-    if crate::memory::crypto::migrate_account_in(astation_id, src, agent.clone())
-        .await?
-        .is_none()
-    {
+    let Some(pass) =
+        crate::memory::crypto::migrate_account_in(astation_id, src, agent.clone()).await?
+    else {
         return Ok(None);
+    };
+    if pass.held.total() > 0 {
+        match pass.history {
+            // The relay's: held, and the rotation goes on.
+            KeyHistory::Encrypted => {}
+            KeyHistory::Unknown => return Ok(Some(Migrated::Held(pass.held))),
+            KeyHistory::FirstKey => bail!(HELD_UNDER_FIRST_KEY),
+            KeyHistory::Unread => bail!(crate::memory::crypto::FLOOR_UNREAD),
+        }
     }
     let report = crate::memory::cred_agent::blocking(move || agent.migration_report(&kid))
         .await
         .map_err(|error| anyhow!("the migration report wasn't kept: {error:#}"))?;
-    Ok(Some(report))
+    Ok(Some(Migrated::Reported(report)))
 }
 
 #[cfg(test)]
@@ -94,7 +127,15 @@ mod tests {
         }
         assert!(verify_field("e1.0123abcd.ciphertext", "e1", EncryptionMode::Enabling, "0123abcd").is_ok());
         // Only a migration reads back (K rotation v2 has no `disabling`).
-        assert!(verify_field("e1.0123abcd.ciphertext", "e1", EncryptionMode::On, "0123abcd").is_err());
+        assert!(
+            verify_field(
+                "e1.0123abcd.ciphertext",
+                "e1",
+                EncryptionMode::On,
+                "0123abcd"
+            )
+            .is_err()
+        );
     }
 
     /// The agent keeps a report only for the counting `enabling` state with

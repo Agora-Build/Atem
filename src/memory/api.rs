@@ -854,11 +854,12 @@ impl KnowledgeClient {
 
     /// Snapshot every historical row before rewriting any of them. Rewrites
     /// allocate fresh sequence values, so interleaving pull and rewrite could
-    /// otherwise keep rediscovering our own migration writes.
-    pub async fn migrate_encryption(&self) -> Result<(), ApiError> {
+    /// otherwise keep rediscovering our own migration writes. What it held
+    /// (C1; `vault_fields` is the vault's to fill).
+    pub async fn migrate_encryption(&self) -> Result<crate::memory::crypto::HeldPlain, ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
-            return Ok(());
+            return Ok(Default::default());
         }
 
         let mut memories = Vec::new();
@@ -882,9 +883,10 @@ impl KnowledgeClient {
             skills.extend(page);
             if count < PULL_LIMIT as usize { break; }
         }
-        // C1: in a rotation, a plain row is the relay's: held, never sealed
-        // (and left out of the read-back), so a planted row can neither be
-        // laundered under the new kid nor stall the rotation.
+        // C1: in a rotation, a plain row is held, never sealed (and left out
+        // of the read-back), so a planted row can't be laundered under the
+        // new kid; whether the pass still reports is
+        // `migration::migrate_and_report`'s (re-review of PR B, I-1).
         let held_memories = memories
             .iter()
             .filter(|row| encryption.holds_memory(row))
@@ -895,7 +897,7 @@ impl KnowledgeClient {
             .count();
         if held_memories + held_skills > 0 {
             eprintln!(
-                "atem: the key rotation's migration held {held_memories} memory and {held_skills} skill rows the relay served in plain text (never sealed, never applied)"
+                "atem: the key rotation's migration held {held_memories} memory and {held_skills} skill rows the relay served in plain text (never sealed, never applied to agents)"
             );
             memories.retain(|row| !encryption.holds_memory(row));
             skills.retain(|row| !encryption.holds_skill(row));
@@ -911,7 +913,14 @@ impl KnowledgeClient {
                 let [paths, files] = if enabling { skill_seal_cost(row) } else { [none; 2] };
                 [skill_open_cost(row), paths, files]
             },
-            rewritten_skills).await
+            rewritten_skills,
+        )
+        .await?;
+        Ok(crate::memory::crypto::HeldPlain {
+            memories: held_memories,
+            skills: held_skills,
+            vault_fields: 0,
+        })
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST, in order.

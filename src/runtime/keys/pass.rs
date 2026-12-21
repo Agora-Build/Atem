@@ -24,32 +24,38 @@ impl HostBridge {
 
     /// `atem status`'s `Memory key:` line (K rotation v2): while a list is
     /// pinned, what the cred agent last said counts, with the custodians the
-    /// open episode asked and the migration's last failure; `unknown` and
-    /// why while the agent can't be read (review 2 of PR B, I2, I3).
+    /// open episode asked and how the migration's last pass ended without a
+    /// report (failed, or held plain rows); `unknown` and why while the
+    /// agent can't be read (review 2 of PR B, I2, I3).
     pub fn keys_status(&self) -> Option<String> {
+        use crate::runtime::keys::{MIGRATION_RETRY_MS, PassFailure, PassNote};
         if !self.custody_list() {
             return None;
         }
         let now = host_now().wall_ms;
+        let retry_in = |at: u64| at.saturating_add(MIGRATION_RETRY_MS).saturating_sub(now);
         Some(match (&self.keys.report, &self.keys.unreadable) {
             (_, Some(why)) => crate::runtime::keys::unread_line(why),
             (Some(report), None) => {
-                let failure = report.status.current_kid.as_deref().and_then(|kid| {
-                    self.keys.migration.failure(kid).map(|(at, why)| {
-                        crate::runtime::keys::PassFailure {
-                            ago_ms: now.saturating_sub(at),
-                            why,
-                            retry_in_ms: at
-                                .saturating_add(crate::runtime::keys::MIGRATION_RETRY_MS)
-                                .saturating_sub(now),
-                        }
-                    })
+                let migration = &self.keys.migration;
+                let note = report.status.current_kid.as_deref().and_then(|kid| {
+                    migration
+                        .failure(kid)
+                        .map(|(at, why)| {
+                            PassNote::Failed(PassFailure {
+                                ago_ms: now.saturating_sub(at),
+                                why,
+                                retry_in_ms: retry_in(at),
+                            })
+                        })
+                        .or_else(|| {
+                            migration.held(kid).map(|(at, held)| PassNote::Held {
+                                rows: held.total(),
+                                retry_in_ms: retry_in(at),
+                            })
+                        })
                 });
-                crate::runtime::keys::status_line(
-                    &report.status,
-                    Some(self.keys.asked.len()),
-                    failure,
-                )
+                crate::runtime::keys::status_line(&report.status, Some(self.keys.asked.len()), note)
             }
             (None, None) => crate::runtime::keys::STATUS_NOT_READ.to_string(),
         })
@@ -58,21 +64,28 @@ impl HostBridge {
     /// Whether an open key need would be cut short by the idle exit (review
     /// 2 of PR B, I4): the host lacks the current kid's `K` or a state, a
     /// manager's `on` is asked for, or a migration isn't reported yet (due,
-    /// running, or tried again after a failure). The
-    /// server holds the exit then, for a bounded time, as custody's.
+    /// running, or tried again after a failure). The server holds the exit
+    /// then, for a bounded time, as custody's. Never while the last pass
+    /// held plain rows for the owner's decision (nothing the runtime does
+    /// moves that).
     pub fn keys_holds_runtime(&self) -> bool {
         if !self.keys_serving() {
             return false;
         }
         self.keys.migration.is_running()
             || self.keys.report.as_ref().is_some_and(|report| {
+                let status = &report.status;
+                let for_owner = status
+                    .current_kid
+                    .as_deref()
+                    .is_some_and(|kid| self.keys.migration.held(kid).is_some());
                 // A migration not reported yet (due now, or again after a
                 // failure) holds it too.
-                !report.status.locked
-                    && (report.status.need.is_some()
-                        || (report.status.state
-                            == Some(atem_client::account_key::KeyMode::Enabling)
-                            && report.migration.is_none()))
+                !status.locked
+                    && (status.need.is_some()
+                        || (status.state == Some(atem_client::account_key::KeyMode::Enabling)
+                            && report.migration.is_none()
+                            && !for_owner))
             })
     }
 
@@ -127,8 +140,15 @@ impl HostBridge {
             return;
         }
         // A migration that ended: what counts is read again (its report
-        // makes the need `on`).
+        // makes the need `on`), and what it held without one goes into the
+        // next `key_info`s (R-20).
         if self.keys.migration.poll(host.wall_ms).is_some() {
+            let held = self.keys.report.as_ref().and_then(|report| {
+                let kid = report.status.current_kid.clone()?;
+                let (_, held) = self.keys.migration.held(&kid)?;
+                Some((kid, held.total() as u64))
+            });
+            self.keys.carrier.set_held_plain(held);
             self.keys.carrier.refresh(false);
         }
         if let Some(report) = &self.keys.report

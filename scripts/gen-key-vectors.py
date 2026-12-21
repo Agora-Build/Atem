@@ -1301,7 +1301,8 @@ def key_put_result_ok(text):
 
 
 KEY_INFO_FIELDS = ["id", "re", "device_id", "device_pub", "head", "current_kid", "locked", "held", "lacking",
-                   "state", "need", "pending", "migration"]
+                   "state", "need", "pending", "migration", "held_plain"]
+MAX_SAFE_INTEGER = 2 ** 53 - 1
 
 
 def key_info_ok(text):
@@ -1336,12 +1337,19 @@ def key_info_ok(text):
         raise ValueError("need")
     if type(d["pending"]) is not int or not 0 <= d["pending"] <= 8:
         raise ValueError("pending")
+    # R-20: the items the host's last pass held without a report; nonzero
+    # only under `enabling` with no report.
+    held_plain = d["held_plain"]
+    if type(held_plain) is not int or not 0 <= held_plain <= MAX_SAFE_INTEGER:
+        raise ValueError("held_plain")
     migration = d["migration"]
     if migration is not None:
         if (not isinstance(migration, dict) or set(migration) != {"kid", "state_hash", "key_proof"} or not kid_ok(migration["kid"])
                 or not re.fullmatch(r"[0-9a-f]{64}", str(migration["state_hash"]))
                 or not re.fullmatch(r"[0-9a-f]{64}", str(migration["key_proof"]))):
             raise ValueError("migration")
+    if held_plain > 0 and (migration is not None or state is None or state["mode"] != "enabling"):
+        raise ValueError("held_plain")
     if current is None:
         if held or lacking is not None or state is not None or need is not None or migration is not None:
             raise ValueError("no current kid")
@@ -1372,7 +1380,7 @@ def valid(reader, text):
         return False
 
 
-def key_info_message(re_, status, migration):
+def key_info_message(re_, status, migration, held_plain=0):
     st = status["status"]
     return session({
         "v": 1, "op": "key_info", "id": ID, "re": re_,
@@ -1387,6 +1395,7 @@ def key_info_message(re_, status, migration):
         "need": st["need"],
         "pending": st["pending"],
         "migration": migration,
+        "held_plain": held_plain,
     })
 
 
@@ -1730,7 +1739,12 @@ def build():
         {"op": "keep_migration", "head": 11, "report": "R1"},
     ], 11)
     _, locked = status_of([], 11, locked=True)
+    _, migrating = status_of([
+        {"op": "offer_grant", "head": 11, "item": "G2"},
+        {"op": "offer_state", "head": 11, "item": "S4"},
+    ], 11)
     assert on_needed["status"]["need"] == "on" and state_needed["status"]["need"] == "state"
+    assert migrating["status"]["state"] == "enabling" and migrating["status"]["need"] is None
     migration = {"kid": r1["kid"], "state_hash": r1["state_hash"], "key_proof": r1["key_proof"]}
     infos = [
         ("no_key_yet", key_info_message(RE, no_key, None)),
@@ -1738,6 +1752,7 @@ def build():
         ("state_needed", key_info_message(RE, state_needed, None)),
         ("on_needed", key_info_message(RE, on_needed, migration)),
         ("locked", key_info_message(RE, locked, None)),
+        ("plain_rows_held", key_info_message(RE, migrating, None, 3)),
     ]
     on_info = infos[3][1]
     lack_info = infos[1][1]
@@ -1798,7 +1813,16 @@ def build():
             ("pending_negative", edited(on_info, setter(d + ("pending",), -1))),
             ("pending_a_string", edited(on_info, setter(d + ("pending",), "1"))),
             ("pending_a_bool", edited(on_info, setter(d + ("pending",), True))),
-        ], [("pending_a_float", compact(on_info).replace('"pending":0', '"pending":0.5'))]),
+            ("no_held_plain", edited(on_info, drop("held_plain"))),
+            ("held_plain_beside_a_migration", edited(on_info, setter(d + ("held_plain",), 1))),
+            ("held_plain_without_a_state", edited(infos[2][1], setter(d + ("held_plain",), 1))),
+            ("held_plain_under_on", edited(edited(infos[5][1], setter(d + ("state", "mode"), "on")), setter(d + ("held_plain",), 2))),
+            ("held_plain_negative", edited(infos[5][1], setter(d + ("held_plain",), -1))),
+            ("held_plain_a_string", edited(infos[5][1], setter(d + ("held_plain",), "3"))),
+            ("held_plain_a_bool", edited(infos[5][1], setter(d + ("held_plain",), True))),
+            ("held_plain_past_2_53", edited(infos[5][1], setter(d + ("held_plain",), MAX_SAFE_INTEGER + 1))),
+        ], [("pending_a_float", compact(on_info).replace('"pending":0', '"pending":0.5')),
+            ("held_plain_a_float", compact(infos[5][1]).replace('"held_plain":3', '"held_plain":3.0'))]),
         "key_put": ops_cases("key_put", key_put_ok, [
             ("state_and_grants", put_both),
             ("grants_only", session({"v": 1, "op": "key_put", "id": ID, "grants": [g2w]})),

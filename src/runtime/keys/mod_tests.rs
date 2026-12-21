@@ -1,5 +1,5 @@
 use super::*;
-use atem_client::account_key::{KeyNeed, KeyStatus};
+use atem_client::account_key::{KeyNeed, KeyStatus, MigrationReport};
 use atem_client::encoding::Hash32;
 use std::sync::Mutex;
 
@@ -35,18 +35,18 @@ fn report(state: Option<KeyMode>, held: bool, migration: bool) -> KeyReport {
         }),
         device_id: "dev-1".into(),
         device_pub: [5; 32],
-        plain_readable: false,
+        history: crate::memory::cred_agent::KeyHistory::Encrypted,
     }
 }
 
 /// A migrator that answers what it is told, counting its passes.
 struct Scripted {
-    answer: Mutex<Result<Option<MigrationReport>, String>>,
+    answer: Mutex<Result<Option<Migrated>, String>>,
     runs: Mutex<usize>,
 }
 
 impl Migrator for Scripted {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+    fn migrate(&self) -> Result<Option<Migrated>, String> {
         *self.runs.lock().unwrap() += 1;
         self.answer.lock().unwrap().clone()
     }
@@ -105,14 +105,70 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
         migration.due(&ready, 10 + MIGRATION_RETRY_MS).as_deref(),
         Some(KID)
     );
-    *scripted.answer.lock().unwrap() = Ok(Some(MigrationReport {
+    *scripted.answer.lock().unwrap() = Ok(Some(Migrated::Reported(MigrationReport {
         kid: KID.into(),
         state_hash: Hash32([1; 32]),
         key_proof: [2; 32],
-    }));
+    })));
     migration.start(KID.into());
     assert!(wait(&mut migration, 20 + MIGRATION_RETRY_MS));
     assert_eq!(*scripted.runs.lock().unwrap(), 2);
+}
+
+/// A pass that held plain rows without a report (re-review of PR B, I-1
+/// (a)) keeps nothing, is no failure, says what it held for its kid, is
+/// checked again after [`MIGRATION_RETRY_MS`], and a later report ends it;
+/// a new identity forgets it (review of PR B, N-2).
+#[test]
+fn a_pass_that_held_plain_rows_keeps_no_report_and_says_so() {
+    let held = HeldPlain {
+        memories: 2,
+        skills: 1,
+        vault_fields: 3,
+    };
+    let scripted = Arc::new(Scripted {
+        answer: Mutex::new(Ok(Some(Migrated::Held(held)))),
+        runs: Mutex::new(0),
+    });
+    let mut migration = Migration::new(scripted.clone());
+    let ready = report(Some(KeyMode::Enabling), true, false);
+    migration.start(KID.into());
+    assert!(!wait(&mut migration, 50), "held: no report");
+    assert_eq!(migration.held(KID), Some((50, held)));
+    assert_eq!(migration.failure(KID), None, "no failure");
+    assert_eq!(migration.held("89abcdef"), None);
+    assert_eq!(migration.due(&ready, 50 + MIGRATION_RETRY_MS - 1), None);
+    assert_eq!(
+        migration.due(&ready, 50 + MIGRATION_RETRY_MS).as_deref(),
+        Some(KID)
+    );
+    assert_eq!(
+        status_line(
+            &ready.status,
+            Some(2),
+            Some(PassNote::Held {
+                rows: held.total(),
+                retry_in_ms: 4 * 60_000,
+            })
+        ),
+        format!(
+            "{KID} (migrating to it; 6 items the relay served in plain text are held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine); checked again in 4 min)"
+        )
+    );
+    *scripted.answer.lock().unwrap() = Ok(Some(Migrated::Reported(MigrationReport {
+        kid: KID.into(),
+        state_hash: Hash32([1; 32]),
+        key_proof: [2; 32],
+    })));
+    migration.start(KID.into());
+    assert!(wait(&mut migration, 60 + MIGRATION_RETRY_MS));
+    assert_eq!(migration.held(KID), None, "a report ends it");
+    *scripted.answer.lock().unwrap() = Ok(Some(Migrated::Held(held)));
+    migration.start(KID.into());
+    assert!(!wait(&mut migration, 70));
+    migration.forget();
+    assert_eq!(migration.held(KID), None);
+    assert_eq!(migration.due(&ready, 71).as_deref(), Some(KID), "forgotten");
 }
 
 /// `atem status`'s `Memory key:` value, each case from a fixed status.
@@ -195,11 +251,11 @@ fn each_memory_key_line() {
         status_line(
             &failing,
             Some(2),
-            Some(PassFailure {
+            Some(PassNote::Failed(PassFailure {
                 ago_ms: 3 * 60_000,
                 why: "the relay refused the session",
                 retry_in_ms: 7 * 60_000
-            })
+            }))
         ),
         format!(
             "{KID} (migrating to it; the last pass failed 3 min ago: the relay refused the session; tried again in 7 min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)"
@@ -231,11 +287,11 @@ fn a_failed_pass_is_kept_until_one_reports() {
         Some((20, "the relay refused the session"))
     );
     assert_eq!(migration.failure("89abcdef"), None);
-    *scripted.answer.lock().unwrap() = Ok(Some(MigrationReport {
+    *scripted.answer.lock().unwrap() = Ok(Some(Migrated::Reported(MigrationReport {
         kid: KID.into(),
         state_hash: Hash32([1; 32]),
         key_proof: [2; 32],
-    }));
+    })));
     migration.start(KID.into());
     assert!(wait(&mut migration, 40));
     assert_eq!(migration.failure(KID), None);

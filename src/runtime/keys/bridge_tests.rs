@@ -8,8 +8,7 @@
 // Included into the host-work bridge's local tests (`include!`).
 
 use atem_client::account_key::{
-    HostKeyIdentity, KeyMode, KeySigned, MigrationReport, key_grant_request, key_state_request,
-    sign_key_statement,
+    HostKeyIdentity, KeyMode, KeySigned, key_grant_request, key_state_request, sign_key_statement,
 };
 use std::sync::Mutex;
 
@@ -86,13 +85,13 @@ struct Reporting {
 }
 
 impl crate::runtime::keys::Migrator for Reporting {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+    fn migrate(&self) -> Result<Option<crate::memory::migration::Migrated>, String> {
         if *self.fail.lock().unwrap() {
             return Err("the relay refused the session".into());
         }
         self.agent
             .migration_report(KID)
-            .map(Some)
+            .map(|report| Some(crate::memory::migration::Migrated::Reported(report)))
             .map_err(|e| format!("{e:#}"))
     }
 }
