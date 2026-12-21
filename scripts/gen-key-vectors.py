@@ -1142,10 +1142,15 @@ class Book:
 
 MIGRATION_LABEL = "atem-migration-complete-v2"
 MIGRATION_PROOF = b"atem-migration-proof-v1"
+# The stores a report covers, as bits (memory 1, skills with their history 2,
+# vault with its history 4), and the rows it says are left: fixed.
+MIGRATION_STORES = 1 | 2 | 4
+MIGRATION_REMAINING = 0
 
 
 def proof_input(account, device_id, kid, state_hash):
-    return enc([MIGRATION_LABEL, account, device_id, kid, state_hash, (7).to_bytes(8, "big"), (0).to_bytes(8, "big")])
+    return enc([MIGRATION_LABEL, account, device_id, kid, state_hash,
+                MIGRATION_STORES.to_bytes(8, "big"), MIGRATION_REMAINING.to_bytes(8, "big")])
 
 
 def migration_proof(k, data):

@@ -7,11 +7,14 @@
 //! and signs `on` for the kid.
 //!
 //! ```text
-//! proof_input = enc("atem-migration-complete-v2", account, device_id, kid, state_hash, u64(7), u64(0))
+//! proof_input = enc("atem-migration-complete-v2", account, device_id, kid, state_hash,
+//!                   u64(MIGRATION_STORES), u64(MIGRATION_REMAINING))
 //! key_proof   = HMAC-SHA256(HKDF-SHA256(K_kid, salt = "", info = "atem-migration-proof-v1", 32), proof_input)
 //! ```
 //!
-//! `state_hash` is SHA-256 of the applied `enabling` statement's bytes. The
+//! `state_hash` is SHA-256 of the applied `enabling` statement's bytes;
+//! [`MIGRATION_STORES`] (7) names the stores migrated and
+//! [`MIGRATION_REMAINING`] (0) the rows left, both fixed in a report. The
 //! channel authenticates the host (its `host_channel_key`), so there is no
 //! device signature; the proof shows possession of `K`. The HKDF step is
 //! v1's (`AccountKeys::migration_proof`): only the input moved.
@@ -24,6 +27,26 @@ use zeroize::Zeroizing;
 use crate::credentials::statements::kid_ok;
 use crate::domain::{MIGRATION_COMPLETE_V2, MIGRATION_PROOF};
 use crate::encoding::{Hash32, ct_eq, enc, hex, hex_decode_array, u64_field};
+
+/// The stores a migration report covers, as bits: memory facts
+/// ([`STORE_MEMORY`]), skills with their history ([`STORE_SKILLS`]) and the
+/// vault with its history ([`STORE_VAULT`]), all three: 7. v1's
+/// `atem-migration-complete-v1` carried the same value as `stores`.
+pub const MIGRATION_STORES: u64 = STORE_MEMORY | STORE_SKILLS | STORE_VAULT;
+
+/// Memory facts, in [`MIGRATION_STORES`].
+pub const STORE_MEMORY: u64 = 1;
+
+/// Skill versions with their history, in [`MIGRATION_STORES`].
+pub const STORE_SKILLS: u64 = 2;
+
+/// Vault entries with their history, in [`MIGRATION_STORES`].
+pub const STORE_VAULT: u64 = 4;
+
+/// The rows a migration report says are left unmigrated: always none (a
+/// host reports only once its read-back found every protected field under
+/// the kid). v1's `remaining`.
+pub const MIGRATION_REMAINING: u64 = 0;
 
 /// A host's report that every protected field is under `kid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +80,7 @@ impl MigrationReport {
 }
 
 /// `enc(["atem-migration-complete-v2", account, device_id, kid,
-/// state_hash, u64(7), u64(0)])`.
+/// state_hash, u64(MIGRATION_STORES), u64(MIGRATION_REMAINING)])`.
 pub fn migration_proof_input(
     account: &str,
     device_id: &str,
@@ -70,8 +93,8 @@ pub fn migration_proof_input(
         device_id.as_bytes(),
         kid.as_bytes(),
         state_hash.as_bytes(),
-        &u64_field(7),
-        &u64_field(0),
+        &u64_field(MIGRATION_STORES),
+        &u64_field(MIGRATION_REMAINING),
     ])
 }
 

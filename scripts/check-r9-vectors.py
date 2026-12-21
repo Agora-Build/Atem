@@ -3521,9 +3521,14 @@ def check_key_ops(file, data, report, context):
     with report.case(file, "statements and grants: coverage") as case:
         case.check(signed >= 20, f"{signed} signatures checked")
         case.check(opened_count >= 8, f"{opened_count} seals opened")
+    # The migration proof's fixed fields: the stores it covers, as bits
+    # (memory 1, skills with their history 2, vault with its history 4), and
+    # the rows it says are left.
+    MIGRATION_STORES = 1 | 2 | 4
+    MIGRATION_REMAINING = 0
     for r in data["migration_reports"]["reports"]:
         with report.case(file, f"migration report {r['name']}") as case:
-            data_ = enc(["atem-migration-complete-v2", r["account"], r["device_id"], r["kid"], unhex(r["state_hash"]), u64(7), u64(0)])
+            data_ = enc(["atem-migration-complete-v2", r["account"], r["device_id"], r["kid"], unhex(r["state_hash"]), u64(MIGRATION_STORES), u64(MIGRATION_REMAINING)])
             case.equal(data_.hex(), r["proof_input_hex"], "proof_input")
             k = unhex(data["inputs"]["k"][r["kid"]]["secret"])
             derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"atem-migration-proof-v1").derive(k)
@@ -3535,7 +3540,7 @@ def check_key_ops(file, data, report, context):
             k = unhex(data["inputs"]["k"][c["k_kid"]]["secret"])
             derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"atem-migration-proof-v1").derive(k)
             proof = hmac.new(derived, enc(["atem-migration-complete-v2", c["account"], c["device_id"], c["kid"], unhex(c["state_hash"]),
-                                           u64(7), u64(0)]), hashlib.sha256).hexdigest()
+                                           u64(MIGRATION_STORES), u64(MIGRATION_REMAINING)]), hashlib.sha256).hexdigest()
             verified = r["kid"] == c["kid"] and r["state_hash"] == c["state_hash"] and hmac.compare_digest(proof, r["key_proof"])
             case.equal(verified, c["verified"], "the report answers the expected enabling and K proves it")
 
