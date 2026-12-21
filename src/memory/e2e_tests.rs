@@ -1196,3 +1196,31 @@ async fn a_pushed_memory_reads_back_by_its_seq() {
         assert_eq!(canonical.version, snapshot.version);
     }
 }
+
+/// The sync's starting latch (re-review of PR B, M-4): `for_sync` reads the
+/// state it starts under, so a sync that started encrypting accepts no
+/// plain text later, even before its first seal or open; another client
+/// isn't latched. (Its read was once a future never awaited, which only
+/// clippy caught.)
+#[tokio::test]
+async fn a_sync_that_starts_encrypting_never_takes_plain_text_after() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(directory.path());
+    device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
+    let state = Arc::new(Mutex::new(RelayState::seeded()));
+    let base = stub_relay(state).await;
+    let (knowledge, _) = clients(&base, &device);
+    let sync = knowledge.for_sync().await;
+    // This device's verification goes: its contexts are `off` now.
+    device.plain();
+    let error = sync.pull_memories(0).await.unwrap_err().to_string();
+    assert!(
+        error.contains(crate::memory::api::NO_PLAIN_AFTER_SEALED),
+        "{error}"
+    );
+    let rows = knowledge.pull_memories(0).await.unwrap();
+    assert_eq!(
+        rows[0].content, "relay starts as plaintext",
+        "not a sync's: off"
+    );
+}

@@ -3,8 +3,9 @@
 // cred agent (`Given`) and a migrator that reports through it. The glue the
 // units don't see: the status read and refreshed, a migration due → started
 // → failed (said) → kept (need `on`), `on` ending the need, the idle hold
-// following it, an absent agent read as such, a re-pin resetting what
-// counts (M1).
+// following it (never on an agent that can't be read: re-review M-1), an
+// absent agent read as such, a re-pin resetting what counts through the
+// path that restarts the channels (M1; re-review M-4).
 // Included into the host-work bridge's local tests (`include!`).
 
 use atem_client::account_key::{
@@ -41,23 +42,25 @@ fn keys_until(rig: &mut LocalRig, what: &str, mut done: impl FnMut(&mut LocalRig
     }
 }
 
-/// The list (the Mac's genesis, a `k_backup` naming KID, this host) pinned
-/// in the rig's bridge, and the Mac's test log.
+/// The list (the Mac's genesis, a `k_backup` naming KID, this host at
+/// `trust_gen`) pinned in the rig's bridge, which opens it (a list changed
+/// on disk ends every channel), and the Mac's test log.
 fn pin_key_log(
     rig: &mut LocalRig,
     root: &Path,
+    trust_gen: u64,
 ) -> crate::session_protocol::membership::r9log::TestLog {
     use crate::session_protocol::membership::r9log::{TestLog, secret};
     use crate::session_protocol::membership::{HostPin, MembershipHost};
     let mut log = TestLog::genesis("acct", &secret("keys astation"));
     log.k_backup(&[KID]);
-    log.add_host("host", 1, &secret("keys host"));
+    log.add_host("host", trust_gen, &secret("keys host"));
     let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
         .paths
         .pairing;
     let pin = HostPin {
         host_id: "host".into(),
-        host_trust_gen: 1,
+        host_trust_gen: trust_gen,
     };
     MembershipHost::pin(
         &pairing,
@@ -105,7 +108,7 @@ fn the_keys_pass_glue_in_the_bridge() {
     use crate::session_protocol::membership::r9log::{MAC, auth};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let log = pin_key_log(&mut rig, root);
+        let log = pin_key_log(&mut rig, root, 1);
         let cred = crate::paths::CredPaths::in_dir(&root.join("profile"));
         let keys = DeviceKeys::from_secrets([0x21; 32], [0x22; 32], [0x23; 32]);
         pin_device(
@@ -158,6 +161,22 @@ fn the_keys_pass_glue_in_the_bridge() {
             })
         });
         assert!(rig.bridge.keys_holds_runtime(), "a migration is still due");
+        // An agent that can't be read holds nothing (re-review of PR B,
+        // M-1): `Memory key:` says why instead.
+        let given = Arc::new(crate::runtime::custody::jobs::Given(agent.clone(), None));
+        rig.bridge
+            .keys
+            .carrier
+            .set_source(Arc::new(crate::runtime::custody::jobs::NoAgent));
+        keys_until(&mut rig, "no agent", |rig| {
+            rig.bridge.keys_status().as_deref() == Some(crate::runtime::keys::STATUS_NO_AGENT)
+        });
+        assert!(!rig.bridge.keys_holds_runtime());
+        rig.bridge.keys.carrier.set_source(given);
+        keys_until(&mut rig, "the agent again", |rig| {
+            rig.bridge.keys.unreadable.is_none()
+        });
+        assert!(rig.bridge.keys_holds_runtime());
         // The next pass keeps its report: the need is `on`.
         *migrator.fail.lock().unwrap() = false;
         rig.bridge.keys.migration = crate::runtime::keys::Migration::new(migrator.clone());
@@ -181,8 +200,9 @@ fn the_keys_pass_glue_in_the_bridge() {
         keys_until(&mut rig, "no agent", |rig| {
             rig.bridge.keys_status().as_deref() == Some(crate::runtime::keys::STATUS_NO_AGENT)
         });
-        // A new identity forgets what counts (review 2 of PR B, M1).
-        rig.bridge.keys.reset_identity();
+        // A new identity (a re-pin: the list changed on disk, so every
+        // channel ends) forgets what counts (review 2 of PR B, M1).
+        pin_key_log(&mut rig, root, 2);
         assert_eq!(
             rig.bridge.keys_status().as_deref(),
             Some(crate::runtime::keys::STATUS_NOT_READ)
