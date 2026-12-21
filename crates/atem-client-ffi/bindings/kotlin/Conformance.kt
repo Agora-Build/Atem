@@ -4092,7 +4092,7 @@ fun main(args: Array<String>) {
             eq(keyStateParse(vector.state.statement).signer, signer)
         }
     }
-    check("keys: a manager's grants (purpose KeyGrant, routine) open to K; with the vectors' ephemeral, the vectors' bytes") {
+    check("keys: a manager's grants (purpose KeyGrant, routine) name this host and kid; with the vectors' ephemeral, the vectors' bytes") {
         val at11 = kvLogs.getValue(11)
         val request = keyGrantRequest(at11, "dev-mac", kvHost, kid2, kvK(kid2))
         val sr = request.signingRequest("dev-mac")
@@ -4160,8 +4160,10 @@ fun main(args: Array<String>) {
         eq(keysAllowed(listOf("host.unlock")), false)
         val on = keyInfoRead(kv["key_ops"]["key_info"].arr().first { it["name"] == "on_needed" }["text"].s())
         eq(on.need, KeyNeedKind.ON)
-        eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", on.migration!!), true)
-        eq(keyVerifyMigrationReport(kvK(kid1), "acct-test-1", "host-a", on.migration!!), false)
+        val s4Hash = r4["state_hash"].s()
+        eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, s4Hash, on.migration!!), true)
+        eq(keyVerifyMigrationReport(kvK(kid1), "acct-test-1", "host-a", kid2, s4Hash, on.migration!!), false)
+        eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, kvRecord("S1")["state_hash"].s(), on.migration!!), false)
         eq(keyInfoHost(on).deviceId, "host-a")
     }
     check("keys: the migration reports") {
@@ -4171,7 +4173,7 @@ fun main(args: Array<String>) {
         }
         for (c in kv["migration_reports"]["checks"].arr()) {
             val r = kv["migration_reports"]["reports"].arr().first { it["name"] == c["report"] }
-            eq(keyVerifyMigrationReport(kvK(c["k_kid"].s()), c["account"].s(), c["device_id"].s(),
+            eq(keyVerifyMigrationReport(kvK(c["k_kid"].s()), c["account"].s(), c["device_id"].s(), c["kid"].s(), c["state_hash"].s(),
                 KeyMigrationReport(r["kid"].s(), r["state_hash"].s(), r["key_proof"].s())), c["verified"])
         }
     }

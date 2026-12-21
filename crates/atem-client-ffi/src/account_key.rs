@@ -527,28 +527,38 @@ pub fn key_grant_from_json(json: String) -> Result<KeyGrantWire> {
     Ok(grant_wire_info(&KGrantWire::from_json(&strict(&json)?)?))
 }
 
-/// A custodian's check of a host's migration report with the kid's `K`
-/// (constant time): the proof `K` gives for this account and host. Sign
-/// `on` only after it holds.
+/// A custodian's check of a host's migration report with `K` of `kid`
+/// (constant time): the report answers exactly the `enabling` the custodian
+/// expects (`kid`, and `state_hash`, 64 lowercase hex, the SHA-256 of that
+/// statement's bytes: from `key_info.state` and the statement it signed or
+/// read), and its proof is the one `K` gives for this account and host.
+/// Sign `on` only after it holds.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn key_verify_migration_report(
     key: Vec<u8>,
     account: String,
     device_id: String,
+    kid: String,
+    state_hash: String,
     report: KeyMigrationReport,
 ) -> Result<bool> {
     let key = Zeroizing::new(bytes32(&key, "a K")?);
+    let state_hash = Hash32::from_hex(&state_hash)
+        .map_err(|_| keys_malformed("state_hash is 64 lowercase hex"))?;
     Ok(core::verify_migration_report(
         &key,
         &account,
         &device_id,
+        &kid,
+        &state_hash,
         &report_of(&report)?,
     ))
 }
 
-/// Host role and vectors: the migration report for `kid` under the
-/// `enabling` statement hashing to `state_hash` (64 lowercase hex), with
-/// that kid's `K`.
+/// Host role and vectors (features `host`, `test-vectors`; never in an app
+/// package): the migration report for `kid` under the `enabling` statement
+/// hashing to `state_hash` (64 lowercase hex), with that kid's `K`.
+#[cfg(any(feature = "host", feature = "test-vectors"))]
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn key_migration_report(
     key: Vec<u8>,
@@ -670,8 +680,10 @@ pub fn key_put_message(
     Ok(text)
 }
 
+/// A session message's `data`: any reading failure, its strict JSON
+/// included, is `Keys{malformed}` (one error kind for the readers).
 fn session_data(message_json: &str) -> Result<serde_json::Value> {
-    let value = strict(message_json)?;
+    let value = strict(message_json).map_err(|_| keys_malformed("not strict JSON"))?;
     match value.as_object() {
         Some(o) if o.len() == 2 && value["type"] == "session" && value["data"].is_object() => {
             Ok(value["data"].clone())

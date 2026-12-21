@@ -4795,7 +4795,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(try keyStateParse(statement: state.statement).signer, signer)
             }
         }
-        check("keys: a manager's grants (purpose KeyGrant, routine) open to K; with the vectors' ephemeral, the vectors' bytes") {
+        check("keys: a manager's grants (purpose KeyGrant, routine) name this host and kid; with the vectors' ephemeral, the vectors' bytes") {
             let request = try keyGrantRequest(log: kvLogs[11]!, signer: "dev-mac", host: kvHost, kid: kid2, key: kvK(kid2))
             let sr = request.signingRequest(keyId: "dev-mac")
             try eq(sr.purpose, .keyGrant)
@@ -4870,8 +4870,10 @@ final class ConformanceTests: XCTestCase {
             let onCase = a(keyOps["key_info"]).map(o).first { s($0["name"]) == "on_needed" }!
             let on = try keyInfoRead(messageJson: s(onCase["text"]))
             try eq(on.need, .on)
-            try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", report: on.migration!), true)
-            try eq(try keyVerifyMigrationReport(key: kvK(kid1), account: "acct-test-1", deviceId: "host-a", report: on.migration!), false)
+            let s4Hash = s(r4["state_hash"])
+            try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: on.migration!), true)
+            try eq(try keyVerifyMigrationReport(key: kvK(kid1), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: on.migration!), false)
+            try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s(kvRecord("S1")["state_hash"]), report: on.migration!), false)
             try eq(keyInfoHost(info: on).deviceId, "host-a")
         }
         check("keys: the migration reports") {
@@ -4883,7 +4885,7 @@ final class ConformanceTests: XCTestCase {
             for c in a(o(kv["migration_reports"])["checks"]).map(o) {
                 let r = reports.first { s($0["name"]) == s(c["report"]) }!
                 let report = KeyMigrationReport(kid: s(r["kid"]), stateHash: s(r["state_hash"]), keyProof: s(r["key_proof"]))
-                try eq(try keyVerifyMigrationReport(key: kvK(s(c["k_kid"])), account: s(c["account"]), deviceId: s(c["device_id"]), report: report), c["verified"] as! Bool)
+                try eq(try keyVerifyMigrationReport(key: kvK(s(c["k_kid"])), account: s(c["account"]), deviceId: s(c["device_id"]), kid: s(c["kid"]), stateHash: s(c["state_hash"]), report: report), c["verified"] as! Bool)
             }
         }
         check("key_needed hints: verify, open, acks, refusals and the other kinds") {

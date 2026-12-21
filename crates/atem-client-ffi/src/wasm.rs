@@ -5675,22 +5675,29 @@ pub fn key_grant_from_json(json: String) -> JsResult<JsValue> {
 }
 
 /// A custodian's check of a host's migration report (`{kid, stateHash,
-/// keyProof}`) with the kid's `K`.
+/// keyProof}`) with `K` of `kid`, for the `enabling` hashing to
+/// `stateHash` it expects.
 #[wasm_bindgen(js_name = keyVerifyMigrationReport)]
 pub fn key_verify_migration_report(
     key: Vec<u8>,
     account: String,
     device_id: String,
+    kid: String,
+    state_hash: String,
     report: JsValue,
 ) -> JsResult<bool> {
     err(crate::account_key::key_verify_migration_report(
         key,
         account,
         device_id,
+        kid,
+        state_hash,
         io_js(report, &["kid", "stateHash", "keyProof"], "report")?,
     ))
 }
 
+/// Host role and vectors (features `host`, `test-vectors`).
+#[cfg(any(feature = "host", feature = "test-vectors"))]
 #[wasm_bindgen(js_name = keyMigrationReport)]
 pub fn key_migration_report(
     key: Vec<u8>,

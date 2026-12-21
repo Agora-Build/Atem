@@ -416,7 +416,7 @@ fn the_builders_refuse_as_a_host_would() {
 fn every_state_judged_at_every_head() {
     let f = keys_file();
     let mut logs = std::collections::BTreeMap::new();
-    for head in 7..=14 {
+    for head in 7..=f["chain"].as_array().unwrap().len() {
         logs.insert(head.to_string(), log_at(&f, head));
     }
     for head in f["heads"]
@@ -507,6 +507,10 @@ fn the_key_ops() {
             "key_info {}",
             case["name"]
         );
+        if let Err(e) = &read {
+            // Every refusal, strict JSON included, is Keys{malformed}.
+            assert_eq!(code(e.clone()), "malformed", "key_info {}", case["name"]);
+        }
         if let Ok(info) = read {
             assert_eq!(key_info_host(info.clone()).device_pub, host(&f).device_pub);
             assert_eq!(info.device_id, "host-a");
@@ -514,6 +518,14 @@ fn the_key_ops() {
     }
     for case in f["key_ops"]["key_put_result"].as_array().unwrap() {
         let read = key_put_result_read(s(&case["text"]));
+        if let Err(e) = &read {
+            assert_eq!(
+                code(e.clone()),
+                "malformed",
+                "key_put_result {}",
+                case["name"]
+            );
+        }
         assert_eq!(
             read.is_ok(),
             case["valid"].as_bool().unwrap(),
@@ -530,26 +542,49 @@ fn the_key_ops() {
     let info = key_info_read(s(&on["text"])).unwrap();
     assert_eq!(info.need, Some(KeyNeedKind::On));
     assert_eq!(info.state.unwrap().mode, KeyModeKind::Enabling);
-    // The report it carries checks with the kid's K.
+    // The report it carries checks with the kid's K, for the enabling the
+    // custodian expects (S4's).
     let report = info.migration.unwrap();
+    let s4 = f["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "S4")
+        .unwrap();
+    let check = |kid_k: &str, kid: &str, hash: String, report: KeyMigrationReport| {
+        key_verify_migration_report(
+            k(&f, kid_k),
+            "acct-test-1".into(),
+            "host-a".into(),
+            kid.into(),
+            hash,
+            report,
+        )
+        .unwrap()
+    };
+    assert!(check(KID2, KID2, s(&s4["state_hash"]), report.clone()));
+    assert!(!check(KID1, KID2, s(&s4["state_hash"]), report.clone()));
+    assert!(!check(KID2, KID2, "00".repeat(32), report.clone()));
+    assert!(!check(KID2, KID1, s(&s4["state_hash"]), report.clone()));
+    // A state hash that isn't 64 lowercase hex.
     assert!(
         key_verify_migration_report(
             k(&f, KID2),
             "acct-test-1".into(),
             "host-a".into(),
-            report.clone()
+            KID2.into(),
+            "zz".into(),
+            report
         )
-        .unwrap()
-    );
-    assert!(
-        !key_verify_migration_report(k(&f, KID1), "acct-test-1".into(), "host-a".into(), report)
-            .unwrap()
+        .is_err()
     );
 }
 
-/// The migration reports: made with each `K` and checked as the file says.
+/// The migration reports, made with each `K` (host role and vectors only:
+/// `key_migration_report` is never in an app package).
+#[cfg(any(feature = "host", feature = "test-vectors"))]
 #[test]
-fn the_migration_reports() {
+fn the_migration_reports_are_made() {
     let f = keys_file();
     for r in f["migration_reports"]["reports"].as_array().unwrap() {
         let made = key_migration_report(
@@ -562,6 +597,12 @@ fn the_migration_reports() {
         .unwrap();
         assert_eq!(made.key_proof, s(&r["key_proof"]));
     }
+}
+
+/// The migration reports checked as the file says.
+#[test]
+fn the_migration_reports_are_checked() {
+    let f = keys_file();
     for c in f["migration_reports"]["checks"].as_array().unwrap() {
         let r = f["migration_reports"]["reports"]
             .as_array()
@@ -579,6 +620,8 @@ fn the_migration_reports() {
                 k(&f, &s(&c["k_kid"])),
                 s(&c["account"]),
                 s(&c["device_id"]),
+                s(&c["kid"]),
+                s(&c["state_hash"]),
                 report
             )
             .unwrap(),

@@ -2,7 +2,9 @@
 //! whose `sign` waits (as an owner-auth prompt does) until another thread
 //! has read the same objects must complete. Covers the channel signature
 //! (`ClientConnection::on_accept`), a browser grant, an entry, a K-backup
-//! entry, a manager's credential statement and a phone's native mail. Before the fix, the grant and the handshake held the log's lock
+//! entry, a manager's credential statement, a manager's K statements
+//! (`sign_key_statement`), a custodian's open of a `key_needed` hint
+//! (`KeyHint.open`) and a phone's native mail. Before the fix, the grant and the handshake held the log's lock
 //! through the prompt and a UI thread reading the log blocked. The same
 //! native handshake also checks `WelcomeInfo.verifier` and
 //! `send_host_enc_key_new`.
@@ -59,6 +61,20 @@ struct Prompting {
 }
 
 impl Prompting {
+    /// Runs the probe on another thread and waits for it (5 s at most).
+    fn wait_for_probe(&self) -> Result<(), ProviderError> {
+        if let Some(probe) = self.probe.lock().unwrap().clone() {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                probe();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| failed("the other thread blocked on a binding lock"))?;
+        }
+        Ok(())
+    }
+
     fn new() -> Arc<Self> {
         Arc::new(Prompting {
             book: Book::load(),
@@ -89,15 +105,7 @@ impl AppKeyProvider for Prompting {
     }
 
     fn sign(&self, request: SignRequest) -> Result<Vec<u8>, ProviderError> {
-        if let Some(probe) = self.probe.lock().unwrap().clone() {
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                probe();
-                let _ = tx.send(());
-            });
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|_| failed("the other thread blocked on a binding lock"))?;
-        }
+        self.wait_for_probe()?;
         self.prompts.lock().unwrap().push(request.clone());
         let fields = atem_client::encoding::dec(&request.input).map_err(failed)?;
         let label = [
@@ -109,6 +117,8 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::StationBinding,
             atem_client::SignLabel::ScopeDirectory,
             atem_client::SignLabel::NativeEnvelope,
+            atem_client::SignLabel::AccountStateV2,
+            atem_client::SignLabel::GrantV2,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
@@ -126,15 +136,21 @@ impl AppKeyProvider for Prompting {
         Err(ProviderError::UnknownKey)
     }
 
+    /// The book's open, after the probe (a custodian's open of a hint).
     fn hpke_open(
         &self,
-        _: String,
-        _: Vec<u8>,
-        _: Vec<u8>,
-        _: Vec<u8>,
-        _: Vec<u8>,
+        key_id: String,
+        enc: Vec<u8>,
+        ct: Vec<u8>,
+        info: Vec<u8>,
+        aad: Vec<u8>,
     ) -> Result<Vec<u8>, ProviderError> {
-        Err(ProviderError::UnknownKey)
+        self.wait_for_probe()?;
+        self.book
+            .provider
+            .hpke_open(&KeyId::new(key_id), &enc, &ct, &info, &aad)
+            .map(|plain| plain.to_vec())
+            .map_err(|_| ProviderError::UnknownKey)
     }
 }
 
@@ -550,6 +566,116 @@ fn a_credential_statement_holds_no_lock() {
     let prompts = provider.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].fresh_confirmation);
+}
+
+/// A manager's K statements (`sign_key_statement`): a request holds no log;
+/// a state's fresh confirmation and a grant's routine signature run while
+/// another thread reads the same log.
+#[test]
+fn a_key_statement_holds_no_lock() {
+    use atem_client_ffi::account_key::{
+        KeyHost, KeyModeKind, KeySigned, key_check_state, key_current_kid, key_grant_request,
+        key_listed_kids, key_state_request, sign_key_statement,
+    };
+    let keys: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/keys/keys-v1.json"
+    ))
+    .unwrap();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+    let log = MembershipLog::verify(
+        text(&keys["inputs"]["account_id"]),
+        text(&keys["inputs"]["genesis_hash"]),
+        keys["chain"].as_array().unwrap()[..11]
+            .iter()
+            .map(|e| e["entry"].to_string())
+            .collect(),
+        HostClock {
+            wall_ms: keys["inputs"]["judge_now"].as_u64().unwrap(),
+            mono_ms: 1_000,
+            boot_id: "boot-1".into(),
+        },
+    )
+    .unwrap();
+    let kid2 = key_current_kid(log.clone()).unwrap();
+    let provider = Prompting::new();
+    let l = log.clone();
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = key_current_kid(l.clone());
+        let _ = key_listed_kids(l.clone());
+    }));
+    let request = key_state_request(
+        log.clone(),
+        "dev-mac".into(),
+        KeyModeKind::Enabling,
+        kid2.clone(),
+    )
+    .unwrap();
+    let KeySigned::State { state } =
+        sign_key_statement(provider.clone(), "dev-mac/auth".into(), request).unwrap()
+    else {
+        panic!("a state")
+    };
+    key_check_state(log.clone(), state.statement, state.signature).unwrap();
+    let unhex = |t: &str| {
+        (0..t.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+            .collect::<Vec<u8>>()
+    };
+    let host = KeyHost {
+        device_id: "host-a".into(),
+        device_pub: unhex(keys["inputs"]["host"]["device_pub"].as_str().unwrap()),
+    };
+    let k2 = unhex(keys["inputs"]["k"][&kid2]["secret"].as_str().unwrap());
+    let request = key_grant_request(log, "dev-mac".into(), host, kid2, k2).unwrap();
+    let KeySigned::Grant { .. } =
+        sign_key_statement(provider.clone(), "dev-mac/auth".into(), request).unwrap()
+    else {
+        panic!("a grant")
+    };
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[0].fresh_confirmation,
+        "a state: a fresh confirmation"
+    );
+    assert!(!prompts[1].fresh_confirmation, "a grant: routine");
+}
+
+/// A custodian's open of a `key_needed` hint (`KeyHint.open`): the hint
+/// holds no lock while the provider opens it; another thread reads the log
+/// and offers the same hint to a book meanwhile.
+#[test]
+fn a_key_hint_opens_with_no_lock() {
+    use atem_client_ffi::account_key::KeyNeedKind;
+    use atem_client_ffi::push::{PushHintBook, verify_key_hint};
+    use atem_client_ffi::types::PushVerifier;
+    let push: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/r9-vectors-push-hint.json"
+    ))
+    .unwrap();
+    let now = push["verifier_now"].as_u64().unwrap();
+    let log = log_l();
+    let hint = verify_key_hint(
+        push["key_needed"][0].to_string(),
+        log.clone(),
+        now,
+        PushVerifier::Client,
+    )
+    .unwrap();
+    let book = PushHintBook::new();
+    let provider = Prompting::new();
+    let (l, b, h) = (log.clone(), book.clone(), hint.clone());
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = b.offer_key(h.clone());
+    }));
+    let plain = hint
+        .open(provider.clone(), "dev-mac/enc".into(), "dev-mac".into())
+        .unwrap();
+    assert_eq!(plain.need, KeyNeedKind::Grant);
+    assert!(!book.is_key_resolved(hint.need()).unwrap());
 }
 
 #[test]

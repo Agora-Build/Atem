@@ -3519,7 +3519,7 @@ check("keys: a manager's states are the vectors (purpose KeyState, a fresh confi
     eq(m.keyStateParse(signed.state.statement).signer, signer);
   }
 });
-check("keys: a manager's grants (purpose KeyGrant, routine) open to K; with the vectors' ephemeral, the vectors' bytes", () => {
+check("keys: a manager's grants (purpose KeyGrant, routine) name this host and kid; with the vectors' ephemeral, the vectors' bytes", () => {
   const request = m.keyGrantRequest(kvLogs[11], "dev-mac", kvHost, KID2, kvK(KID2));
   const sr = request.signingRequest("dev-mac");
   eq(sr.purpose, "key_grant");
@@ -3586,8 +3586,9 @@ check("keys: the host.keys messages read or refused", () => {
   eq(m.keysAllowed(["host.unlock"]), false);
   const on = m.keyInfoRead(kv.key_ops.key_info.find((c) => c.name === "on_needed").text);
   eq(on.need, "on");
-  eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", on.migration), true);
-  eq(m.keyVerifyMigrationReport(kvK(KID1), "acct-test-1", "host-a", on.migration), false);
+  eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, on.migration), true);
+  eq(m.keyVerifyMigrationReport(kvK(KID1), "acct-test-1", "host-a", KID2, r4.state_hash, on.migration), false);
+  eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, kvRecord("S1").state_hash, on.migration), false);
 });
 check("keys: the migration reports", () => {
   for (const r of kv.migration_reports.reports) {
@@ -3595,7 +3596,7 @@ check("keys: the migration reports", () => {
   }
   for (const c of kv.migration_reports.checks) {
     const r = kv.migration_reports.reports.find((x) => x.name === c.report);
-    eq(m.keyVerifyMigrationReport(kvK(c.k_kid), c.account, c.device_id,
+    eq(m.keyVerifyMigrationReport(kvK(c.k_kid), c.account, c.device_id, c.kid, c.state_hash,
       { kid: r.kid, stateHash: r.state_hash, keyProof: r.key_proof }), c.verified);
   }
 });
