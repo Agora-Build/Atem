@@ -213,3 +213,114 @@ fn the_keys_pass_glue_in_the_bridge() {
         );
     });
 }
+
+/// A migrator whose every pass holds rows for the owner.
+struct Holding;
+
+impl crate::runtime::keys::Migrator for Holding {
+    fn migrate(&self) -> Result<Option<crate::memory::migration::Migrated>, String> {
+        Ok(Some(crate::memory::migration::Migrated::Held {
+            held: crate::memory::crypto::HeldPlain {
+                memories: 2,
+                vault_fields: 1,
+                vaults_waiting: 1,
+                waiting_sealed: 4,
+                ..Default::default()
+            },
+            head: Default::default(),
+        }))
+    }
+
+    fn relay_moved(&self, _since: &crate::memory::crypto::RelayHead) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+/// The held path through the bridge (re-review 2 of PR B, M-4): a pass
+/// that holds rows for the owner sets what the next `key_get` says
+/// (`held_plain`, `held_vaults`), `atem status`'s runtime line says it, and
+/// nothing holds the runtime meanwhile (nothing it does moves it).
+#[test]
+fn a_held_pass_reaches_key_info_and_the_status_and_holds_nothing() {
+    use crate::memory::cred_agent::CredAgentApi;
+    use crate::memory::device_keys::DeviceKeys;
+    use crate::memory::fake_astation::{ASTATION_ID, pin_device};
+    use crate::memory::statements::FakeAstation;
+    use crate::session_protocol::membership::r9log::{MAC, auth};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let log = pin_key_log(&mut rig, root, 1);
+        let cred = crate::paths::CredPaths::in_dir(&root.join("profile"));
+        let keys = DeviceKeys::from_secrets([0x31; 32], [0x32; 32], [0x33; 32]);
+        pin_device(
+            &cred,
+            ASTATION_ID,
+            &FakeAstation::new(),
+            &keys,
+            true,
+            "acct",
+            "host",
+        );
+        keys.save_to(&cred.device_keys).unwrap();
+        let agent: Arc<dyn CredAgentApi> = Arc::new(crate::memory::cred_agent::test_agent(&cred));
+        rig.bridge
+            .keys
+            .carrier
+            .set_source(Arc::new(crate::runtime::custody::jobs::Given(
+                agent.clone(),
+                None,
+            )));
+        rig.bridge.keys.migration.set_migrator(Arc::new(Holding));
+        let host = HostKeyIdentity {
+            account_id: "acct".into(),
+            device_id: "host".into(),
+            device_pub: keys.device_pub(),
+        };
+        let sign = |request| match sign_key_statement(&log.keys, &auth(MAC), &request).unwrap() {
+            KeySigned::State(state) => (Some(state), None),
+            KeySigned::Grant(grant) => (None, Some(grant)),
+        };
+        let (enabling, _) = sign(key_state_request(&log.log, MAC, KeyMode::Enabling, KID).unwrap());
+        let (_, grant) = sign(key_grant_request(&log.log, MAC, &host, KID, &[9; 32]).unwrap());
+        agent.key_put(enabling.as_ref(), &[grant.unwrap()]).unwrap();
+        keys_until(&mut rig, "the held pass", |rig| {
+            rig.bridge.keys_status().is_some_and(|l| {
+                l.contains("3 items the relay served in plain text are held")
+                    && l.contains("1 vault waits whole for a plain summary, so 4 sealed entries")
+            })
+        });
+        assert!(!rig.bridge.keys_holds_runtime(), "held for the owner");
+        // The next key_get says it.
+        rig.bridge
+            .keys
+            .carrier
+            .call(crate::session_protocol::r9::KeysCall {
+                attachment: "att-1".into(),
+                manager: "dev-mac".into(),
+                op: crate::session_protocol::r9::KeysOp::Get(atem_client::session::keys::KeyGet {
+                    id: "11111111-2222-4333-8444-555555555555".into(),
+                }),
+            });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let info = loop {
+            let answered = rig
+                .bridge
+                .keys
+                .carrier
+                .poll()
+                .into_iter()
+                .find_map(|done| match done {
+                    crate::runtime::keys::carrier::Done::Answered(reply, _) => Some(reply),
+                    _ => None,
+                });
+            if let Some(reply) = answered {
+                let message: serde_json::Value = serde_json::from_slice(&reply.bytes).unwrap();
+                break atem_client::session::keys::KeyInfo::from_data(&message["data"]).unwrap();
+            }
+            assert!(Instant::now() < deadline, "no key_info");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((info.held_plain, info.held_vaults), (3, 1));
+        assert_eq!(info.need, None, "nothing asks on");
+    });
+}

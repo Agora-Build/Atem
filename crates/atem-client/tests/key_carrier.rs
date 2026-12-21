@@ -1710,7 +1710,20 @@ fn the_vector_key_ops() {
                 info.to_json()["data"]["device_pub"],
                 again["data"]["device_pub"]
             );
-            assert_eq!(KeyInfo::from_data(&info.to_json()["data"]), Ok(*info));
+            assert_eq!(
+                KeyInfo::from_data(&info.to_json()["data"]),
+                Ok(*info.clone())
+            );
+            // The values themselves (re-review 2 of PR B, M-4): a reader
+            // that dropped them would pass the round trip above.
+            let data = &again["data"];
+            assert_eq!(info.held_plain, data["held_plain"].as_u64().unwrap());
+            assert_eq!(info.held_vaults, data["held_vaults"].as_u64().unwrap());
+            if case["name"] == "plain_rows_held" {
+                assert_eq!((info.held_plain, info.held_vaults), (3, 1));
+                assert_eq!(info.migration, None);
+                assert_eq!(info.need, None);
+            }
         }
         counted += 1;
     }
