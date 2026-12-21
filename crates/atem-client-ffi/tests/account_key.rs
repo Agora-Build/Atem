@@ -64,6 +64,16 @@ fn code(e: AtemError) -> String {
     }
 }
 
+/// A reader's refusal, by the bindings' one rule: `Invalid{not_strict_json}`
+/// for JSON that isn't strict, `Keys{malformed}` for a shape it refuses.
+fn assert_refusal(e: &AtemError, what: &str) {
+    match e {
+        AtemError::Keys { code, .. } => assert_eq!(code, "malformed", "{what}"),
+        AtemError::Invalid { code, .. } => assert_eq!(code, "not_strict_json", "{what}"),
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
 /// The keys chain at `seq`, as an app verifies it on the judge's clock.
 fn log_at(f: &Value, seq: usize) -> Arc<MembershipLog> {
     MembershipLog::verify(
@@ -508,8 +518,7 @@ fn the_key_ops() {
             case["name"]
         );
         if let Err(e) = &read {
-            // Every refusal, strict JSON included, is Keys{malformed}.
-            assert_eq!(code(e.clone()), "malformed", "key_info {}", case["name"]);
+            assert_refusal(e, &format!("key_info {}", case["name"]));
         }
         if let Ok(info) = read {
             assert_eq!(key_info_host(info.clone()).device_pub, host(&f).device_pub);
@@ -519,12 +528,7 @@ fn the_key_ops() {
     for case in f["key_ops"]["key_put_result"].as_array().unwrap() {
         let read = key_put_result_read(s(&case["text"]));
         if let Err(e) = &read {
-            assert_eq!(
-                code(e.clone()),
-                "malformed",
-                "key_put_result {}",
-                case["name"]
-            );
+            assert_refusal(e, &format!("key_put_result {}", case["name"]));
         }
         assert_eq!(
             read.is_ok(),

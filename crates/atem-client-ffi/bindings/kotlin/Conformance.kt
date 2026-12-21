@@ -4140,11 +4140,11 @@ fun main(args: Array<String>) {
     }
     check("keys: the host.keys messages read or refused") {
         for (c in kv["key_ops"]["key_info"].arr()) {
-            val ok = try { keyInfoRead(c["text"].s()); true } catch (e: AtemException.Keys) { false }
+            val ok = try { keyInfoRead(c["text"].s()); true } catch (e: AtemException.Keys) { false } catch (e: AtemException.Invalid) { false }
             eq(ok, c["valid"], "key_info ${c["name"]}")
         }
         for (c in kv["key_ops"]["key_put_result"].arr()) {
-            val ok = try { keyPutResultRead(c["text"].s()); true } catch (e: AtemException.Keys) { false }
+            val ok = try { keyPutResultRead(c["text"].s()); true } catch (e: AtemException.Keys) { false } catch (e: AtemException.Invalid) { false }
             eq(ok, c["valid"], "key_put_result ${c["name"]}")
         }
         val id = "aaaaaaaa-0000-4000-8000-0000000000f1"

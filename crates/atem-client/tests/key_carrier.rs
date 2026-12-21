@@ -1420,6 +1420,110 @@ fn the_key_relay_ledger() {
     assert_eq!(ledger.next_wake(next_at + WINDOW + 300_000, &device), None);
 }
 
+/// Two episodes of one host under its one collapse id: the first one's
+/// resolved hint and the next one's opens accepted before one `due()`, in
+/// either order, never let the resolved episode's `replace` overwrite the
+/// next episode's live notification; an older episode's open arriving
+/// after a newer one pushes nothing.
+#[test]
+fn a_resolved_episode_never_replaces_the_next_one() {
+    let chain = KeysChain::build();
+    let log = chain.at(11);
+    let device = |d: &str| RecipientInfo {
+        class: if d == "dev-mac" {
+            DeviceClass::Desktop
+        } else {
+            DeviceClass::Mobile
+        },
+        connected: false,
+        immediate_mobile: false,
+    };
+    let first = push::key_hints(
+        &chain.book.provider,
+        &host_key(),
+        log,
+        &need_key(log, NEED_ID),
+        NOW,
+        &key_plain(),
+    )
+    .unwrap();
+    let resolved = key_resolved(&chain, log, KeyReason::Applied);
+    let next_at = NOW + 30_000;
+    let next = push::key_hints(
+        &chain.book.provider,
+        &host_key(),
+        log,
+        &need_key(log, NEXT_ID),
+        next_at,
+        &KeyPlain {
+            kid: KID2.into(),
+            need: KeyNeed::State,
+        },
+    )
+    .unwrap();
+    let collapse = need_key(log, NEED_ID).collapse_id();
+    for resolved_first in [true, false] {
+        let mut ledger = RelayLedger::new();
+        for h in &first {
+            assert_eq!(
+                ledger.receive_hint(h, log, NOW + 1_000).0,
+                Verdict::Accepted
+            );
+        }
+        assert_eq!(
+            ledger.due(NOW + 1_000, &device).len(),
+            1,
+            "the first episode's desktop push"
+        );
+        let mut later: Vec<&SignedObject> = vec![&resolved];
+        later.extend(next.iter());
+        if !resolved_first {
+            later.rotate_left(1);
+        }
+        for h in later {
+            assert_eq!(
+                ledger.receive_hint(h, log, next_at + 1_000).0,
+                Verdict::Accepted
+            );
+        }
+        let pushes = ledger.due(next_at + 1_000, &device);
+        assert_eq!(
+            pushes
+                .iter()
+                .map(|p| (p.device_id.as_str(), p.kind, p.collapse_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("dev-mac", "desktop_os", collapse.as_str())],
+            "the next episode's push only, no replace after it (resolved first: {resolved_first})"
+        );
+        // The first episode sends nothing more; the next one goes on.
+        assert_eq!(
+            ledger.next_wake(next_at + 1_000, &device),
+            Some(next_at + 60_000)
+        );
+        let mobile = ledger.due(next_at + 60_000, &device);
+        assert_eq!(mobile.len(), 1);
+        assert_eq!(mobile[0].kind, "mobile");
+        assert_eq!(mobile[0].due_at, next_at + 60_000);
+    }
+    // An older episode's opens arriving after the newer one's: nothing.
+    let mut ledger = RelayLedger::new();
+    for h in &next {
+        ledger.receive_hint(h, log, next_at + 1_000);
+    }
+    assert_eq!(ledger.due(next_at + 1_000, &device).len(), 1);
+    for h in &first {
+        assert_eq!(
+            ledger.receive_hint(h, log, next_at + 2_000).0,
+            Verdict::Accepted
+        );
+    }
+    assert!(ledger.due(next_at + 2_000, &device).is_empty());
+    assert_eq!(
+        ledger.next_wake(next_at + 2_000, &device),
+        Some(next_at + 60_000)
+    );
+}
+
 /// The outbox: resent every 10 s and at each reconnect until acknowledged;
 /// an acknowledged resolved hint ends its need's opens.
 #[test]

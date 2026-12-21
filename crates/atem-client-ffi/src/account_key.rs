@@ -26,7 +26,8 @@
 //! (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`,
 //! `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`,
 //! `locked`, `open_failed`, `key_conflict`) or the signer's
-//! `signing_failed`.
+//! `signing_failed`; but a reader given JSON that isn't strict answers
+//! `Invalid{not_strict_json}`, as every other reader of the bindings does.
 use std::sync::Arc;
 
 use atem_client::account_key::{
@@ -521,7 +522,8 @@ pub fn key_grant_to_json(grant: KeyGrantWire) -> Result<String> {
     canonical(&grant_wire_of(&grant).to_json())
 }
 
-/// A grant's wire JSON read strictly (`Keys{malformed}` otherwise).
+/// A grant's wire JSON read strictly: `Invalid{not_strict_json}` for JSON
+/// that isn't strict, `Keys{malformed}` for a shape it refuses.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn key_grant_from_json(json: String) -> Result<KeyGrantWire> {
     Ok(grant_wire_info(&KGrantWire::from_json(&strict(&json)?)?))
@@ -680,10 +682,11 @@ pub fn key_put_message(
     Ok(text)
 }
 
-/// A session message's `data`: any reading failure, its strict JSON
-/// included, is `Keys{malformed}` (one error kind for the readers).
+/// A session message's `data`, as custody's readers take it: JSON that
+/// isn't strict is `Invalid{not_strict_json}` (the bindings' one rule for
+/// every reader), a shape the reader refuses `Keys{malformed}`.
 fn session_data(message_json: &str) -> Result<serde_json::Value> {
-    let value = strict(message_json).map_err(|_| keys_malformed("not strict JSON"))?;
+    let value = strict(message_json)?;
     match value.as_object() {
         Some(o) if o.len() == 2 && value["type"] == "session" && value["data"].is_object() => {
             Ok(value["data"].clone())
@@ -693,8 +696,9 @@ fn session_data(message_json: &str) -> Result<serde_json::Value> {
 }
 
 /// A `key_info` read strictly from the message a `ClientEvent::Family`
-/// carries (its fields consistent with each other). `Keys{malformed}`
-/// otherwise. The connection already refused one naming another device
+/// carries (its fields consistent with each other): `Invalid{not_strict_json}`
+/// for JSON that isn't strict, `Keys{malformed}` for a shape it refuses.
+/// The connection already refused one naming another device
 /// than the welcome's. Its refusals arrive as `ClientEvent::Error`:
 /// `forbidden` (not a custodian at the host's head), `invalid_request`,
 /// `unsupported_version` (no `host.keys`), `busy` (the cred agent
@@ -748,7 +752,8 @@ fn item_info(r: &ops::ItemResult) -> KeyItemResult {
     }
 }
 
-/// A `key_put_result` read strictly (`Keys{malformed}` otherwise).
+/// A `key_put_result` read strictly: `Invalid{not_strict_json}` for JSON
+/// that isn't strict, `Keys{malformed}` for a shape it refuses.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn key_put_result_read(message_json: String) -> Result<KeyPutResultInfo> {
     let data = session_data(&message_json)?;

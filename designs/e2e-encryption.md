@@ -3236,7 +3236,9 @@ promoted while a need is open gets its own hint at the next pass.
   episode (`KeyNeedKey::collapse_id`: `key-` and 32 hex digits of a hash
   of the host's identity, never the `need_id`; the kid is sealed, and a
   host has one need at a time), so an unanswered need's episodes replace
-  each other instead of stacking one every 15 minutes (Atem's reading).
+  each other instead of stacking one every 15 minutes, and a resolved
+  episode replaces only what it opened itself, never the next episode's
+  live notification (Atem's reading).
 
 ### `deviceVerified`
 

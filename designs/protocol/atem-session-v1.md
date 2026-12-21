@@ -5073,7 +5073,11 @@ with a `state`:
   (`KeyNeedKey::collapse_id`), which a relay derives from the body. The kid
   is sealed, and a host has one need at a time, so an unanswered need's
   back-to-back episodes replace each other's notification instead of
-  stacking one every 15 minutes. How a hint is presented is Astation's: it
+  stacking one every 15 minutes. So a resolved episode replaces only what
+  it opened itself: an episode older than its host's newest one that
+  opened (by `created_at`, then `need_id`) sends nothing more, its
+  `replace` included, whatever order the hints came in (`RelayLedger`), so
+  it never overwrites the next episode's live notification. How a hint is presented is Astation's: it
   is meant to be silent (Atem suggests a background answer on the Mac,
   phones answering when in the foreground; an open question on #234); the
   reference ledger's schedule (an unlock's: desktop at once, mobile at
@@ -6478,7 +6482,7 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
 ```json
 {"type":"session","data":{"v":1,"op":"key_put_result","id":"<uuid v4>","re":"<uuid v4>",
  "state":{"outcome":"applied"},
- "grants":[{"outcome":"pending","code":"kid_not_listed","detail":"7a3c9e10 isn't in the host's newest k_backup"}]}}
+ "grants":[{"outcome":"pending","code":"kid_not_listed","detail":"the kid isn't in the host's newest k_backup yet: kept, judged again as the list moves"}]}}
 ```
 
   One result per item, the grants in the request's order, `state` present
@@ -6512,9 +6516,9 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   state_hash, report)`).
 
 Vectors: `keys/keys-v1.json` (written by `scripts/gen-key-vectors.py`,
-Python `cryptography` only): a chain with two `k_backup`s, P-256 and
-Ed25519 managers, a removal, a demotion and a `recovery_add` pending then
-vetoed, and a frozen sibling; signed states and sealed grants (the
+Python `cryptography` only): a chain with three `k_backup`s, P-256 and
+Ed25519 managers, a removal, a demotion, a `recovery_add` pending then
+vetoed, a host added and removed, and a frozen sibling; signed states and sealed grants (the
 builders' RFC 6979 signatures and seals reproduced byte for byte); each
 item judged at every head and on the frozen list; books of offers, list
 moves, unlocks and statuses; `key_ops`: the four messages read and

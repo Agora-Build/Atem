@@ -3755,13 +3755,23 @@ struct UnlockRelayState {
     replaced: bool,
 }
 
-/// One `key_needed` episode's push state at the relay: an unlock's, and the
-/// latest `expires_at` of its hints (the episode is forgotten 300 s after
-/// it, when every hint of it is stale).
+/// One `key_needed` episode's push state at the relay: an unlock's, the
+/// earliest `created_at` of its hints (the episode's order among its host's)
+/// and the latest `expires_at` (the episode is forgotten 300 s after it,
+/// when every hint of it is stale).
 #[derive(Debug, Clone, Default)]
 struct KeyRelayState {
     need: UnlockRelayState,
+    created_at: Option<u64>,
     expires_at: u64,
+}
+
+impl KeyRelayState {
+    /// The episode's order among its host's: its `created_at`, then its
+    /// `need_id`.
+    fn order(&self, key: &KeyNeedKey) -> (u64, String) {
+        (self.created_at.unwrap_or(0), key.need_id.clone())
+    }
 }
 
 /// One task's push state for one device at the relay: its latest hint on the
@@ -4024,6 +4034,7 @@ impl RelayLedger {
         if verdict == Verdict::Accepted {
             let entry = self.key_needs.entry(key).or_default();
             entry.expires_at = entry.expires_at.max(expires_at);
+            entry.created_at = Some(entry.created_at.map_or(created_at, |c| c.min(created_at)));
             let need = &mut entry.need;
             match state {
                 KeyHintState::Open { device_id, .. } => {
@@ -4232,7 +4243,14 @@ impl RelayLedger {
                 }
             }
         }
+        let superseded = self.key_superseded();
         for (key, k) in &mut self.key_needs {
+            if superseded.contains(key) {
+                // Superseded: nothing more of it is sent.
+                k.need.resolved = true;
+                k.need.replaced = true;
+                continue;
+            }
             let u = &mut k.need;
             if u.resolved {
                 if !u.replaced {
@@ -4285,6 +4303,38 @@ impl RelayLedger {
     }
 
     /// The earliest time [`RelayLedger::due`] may return something.
+    /// The `key_needed` episodes superseded by a newer one of their host.
+    /// One collapse id per host across its episodes: an episode older than
+    /// the host's newest one that opened (by `created_at`, then `need_id`)
+    /// never pushes again, its `replace` included, since the newer
+    /// episode's push replaces its notification; so a resolved episode
+    /// replaces only what it opened itself, never the next episode's live
+    /// notification, whatever order they came in.
+    fn key_superseded(&self) -> BTreeSet<KeyNeedKey> {
+        let mut newest: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for (key, k) in &self.key_needs {
+            if k.need.recipients.is_empty() {
+                continue;
+            }
+            let order = k.order(key);
+            let slot = newest
+                .entry(key.collapse_id())
+                .or_insert_with(|| order.clone());
+            if order > *slot {
+                *slot = order;
+            }
+        }
+        self.key_needs
+            .iter()
+            .filter(|(key, k)| {
+                newest
+                    .get(&key.collapse_id())
+                    .is_some_and(|n| *n > k.order(key))
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     pub fn next_wake(&self, now: u64, device: &dyn Fn(&str) -> RecipientInfo) -> Option<u64> {
         let alerts = self.alerts.values().flat_map(|a| {
             a.recipients.keys().filter_map(move |d| {
@@ -4314,10 +4364,12 @@ impl RelayLedger {
                         .min()
                 })
         });
+        let superseded = self.key_superseded();
         let key_needs = self
             .key_needs
-            .values()
-            .map(|k| &k.need)
+            .iter()
+            .filter(|(key, _)| !superseded.contains(*key))
+            .map(|(_, k)| &k.need)
             .filter(|u| !u.resolved)
             .flat_map(|u| {
                 u.recipients
