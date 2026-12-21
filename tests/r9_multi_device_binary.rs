@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use support::astation::{
-    ASTATION, AuthReply, Ceremony, FakeAstation, authenticated, write_unverified_trust,
+    ASTATION, AuthReply, Ceremony, Event, FakeAstation, authenticated, write_unverified_trust,
     write_verified_pairing, write_verified_trust,
 };
 use support::r9::{Out, Router, client_ms, write_pin};
@@ -1294,14 +1294,20 @@ fn a_denied_or_foreign_re_check_ends_the_phones_channel_with_the_link() {
     }
 }
 
-/// A re-check under another host identity ends the phone's channel, the
-/// link kept. `atem pair verify` on the live link moves the pairing to the
-/// next host trust generation before its `verifyCommit` (`OpCall::Rebind`,
-/// the link adopting it); the safety code is refused, so no new list is
-/// pinned and the host goes on under trust generation 1, the phone's
-/// channel with it. Then the Mac's Astation re-checks the host: the link,
-/// authenticated again, names trust generation 2, so the phone's channel
-/// gets `close{closed}` on the same socket.
+/// A re-check under another host identity ends the phone's channel on the
+/// same socket, then the link reconnects once under the new identity.
+/// `atem pair verify` on the live link moves the pairing to the next host
+/// trust generation before its `verifyCommit` (`OpCall::Rebind`, the link
+/// adopting it); the safety code is refused, so no new list is pinned and
+/// the host goes on under trust generation 1, the phone's channel with it.
+/// Then the Mac's Astation re-checks the host: the link, authenticated
+/// again, names trust generation 2, so the phone's channel gets
+/// `close{closed}` on the same socket (session-v1 R9.7a item 6), with the
+/// link still up. Since unlock custody's cutover (the custody plan's row
+/// 13) every pinned host runs a Station link, so the socket, whose
+/// association is trust generation 1's, is then dropped and the link
+/// reconnects once (host-work-v1 §11.4 "An identity change", a trust
+/// generation alone included), on which the phone's old handle is unknown.
 #[test]
 fn a_re_check_under_another_trust_generation_ends_the_phones_channel() {
     let rig = Rig::new();
@@ -1344,9 +1350,44 @@ fn a_re_check_under_another_trust_generation_ends_the_phones_channel() {
             }
         }
     }
-    assert!(!rig.astation.sender().ended(link), "the link stays up");
-    within("the runtime to log why", || {
-        rig.runtime_log()
-            .contains("authenticated again under another host identity")
-    });
+    // Then the identity reconnect: that socket dropped, a new link
+    // authenticated (the fake's re-check acceptance of `link` came before
+    // the close, so the next authentication is a new connection's).
+    let ended = rig.astation.sender();
+    within("the link to close", || ended.ended(link));
+    let next = loop {
+        match rig.astation.events.recv_timeout(WAIT) {
+            Ok(Event::Authenticated(n)) if n > link => break n,
+            Ok(_) => {}
+            Err(_) => panic!("the runtime never reconnected\n{}", rig.runtime_log()),
+        }
+    };
+    drop(router);
+    let mut router = Router::on(&rig.astation, next);
+    let (_, stale) = p.a.list(client_ms()).unwrap();
+    router.frame("phone", &stale);
+    assert!(
+        matches!(router.next("phone"), Out::Close(Some(r)) if r == "unknown_channel"),
+        "the phone's handle isn't carried to the new link"
+    );
+    // In that order: the channels ended with the link up, then the link
+    // reconnected (once so far; control_feed_binary's
+    // `with_the_hook_off_a_reverify_reconnects_the_link_once` waits out a
+    // second).
+    let rt = rig.runtime_log();
+    let at = |line: &str| {
+        rt.find(line)
+            .unwrap_or_else(|| panic!("no {line:?} in the runtime log:\n{rt}"))
+    };
+    let moved =
+        at("the link was authenticated again under another host identity; its channels end");
+    let kept = at("every channel ended (1); the link stays up");
+    let reconnect = at("this host's identity changed on its Astation link; reconnecting");
+    assert!(moved < kept && kept < reconnect, "{rt}");
+    assert_eq!(
+        rt.matches("this host's identity changed on its Astation link; reconnecting")
+            .count(),
+        1,
+        "{rt}"
+    );
 }
