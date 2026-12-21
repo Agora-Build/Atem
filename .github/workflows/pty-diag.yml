@@ -31,6 +31,7 @@ jobs:
           sysctl hw.ncpu kern.tty.ptmx_max kern.osrelease || true
           cc -O2 -Wall -pthread -o "$RUNNER_TEMP/pty-race" scripts/pty-race.c
           start=$(date '+%Y-%m-%d %H:%M:%S')
+          "$RUNNER_TEMP/pty-race" churn 16 60
           "$RUNNER_TEMP/pty-race" 400 496
           log show --start "$start" --predicate 'eventMessage CONTAINS "ptmx_get_ioctl"' --style compact | tail -20 || true
 

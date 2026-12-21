@@ -18,6 +18,11 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
 
 static long long now_ns(void) {
     struct timespec ts;
@@ -110,7 +115,58 @@ static void *swapper(void *arg) {
     return NULL;
 }
 
+/* Churn: threads open full pairs (openpty(3)) and close them at random,
+ * unsynchronized, each holding up to 8. Counts failures by errno. */
+static atomic_long churn_opened;
+static long churn_fail[128];
+static int churn_seconds;
+
+static void *churner(void *arg) {
+    unsigned seed = 777u + (unsigned)(long)arg;
+    int m[8], sl[8], n = 0;
+    long long end = now_ns() + (long long)churn_seconds * 1000000000LL;
+    while (now_ns() < end) {
+        if (n > 0 && (n == 8 || rand_r(&seed) % 2)) {
+            int i = rand_r(&seed) % n;
+            close(sl[i]);
+            close(m[i]);
+            m[i] = m[n - 1];
+            sl[i] = sl[n - 1];
+            n--;
+        } else {
+            int master, slave;
+            if (openpty(&master, &slave, NULL, NULL, NULL) == 0) {
+                m[n] = master;
+                sl[n] = slave;
+                n++;
+                atomic_fetch_add(&churn_opened, 1);
+            } else {
+                int e = errno < 128 ? errno : 0;
+                __atomic_fetch_add(&churn_fail[e], 1, __ATOMIC_SEQ_CST);
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        close(sl[i]);
+        close(m[i]);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "churn") == 0) {
+        int threads = argc > 2 ? atoi(argv[2]) : 8;
+        churn_seconds = argc > 3 ? atoi(argv[3]) : 30;
+        pthread_t t[64];
+        for (int i = 0; i < threads && i < 64; i++) pthread_create(&t[i], NULL, churner, (void *)(long)i);
+        for (int i = 0; i < threads && i < 64; i++) pthread_join(t[i], NULL);
+        printf("[pty-race-c] churn: %d threads, %d s: %ld PTYs opened", threads, churn_seconds,
+               (long)atomic_load(&churn_opened));
+        for (int e = 0; e < 128; e++)
+            if (churn_fail[e]) printf(", %s: %ld", strerror(e), churn_fail[e]);
+        printf(" (machine PTYs now %d)\n", machine_ptys());
+        return 0;
+    }
     rounds = argc > 1 ? atoi(argv[1]) : 2000;
     int top = argc > 2 ? atoi(argv[2]) : 400;
     struct rlimit rl;
