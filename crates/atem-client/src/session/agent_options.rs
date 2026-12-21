@@ -151,7 +151,16 @@ pub enum AuthCheck {
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
     NoKey,
+    /// `oauth` or `credentials`: a key, a key helper or (`credentials`) a
+    /// base URL in a settings file the settings check reads, or (`oauth`)
+    /// a status check finding a key the host set up.
     SettingsKey,
+    /// Any mode, Claude Code: its arguments (the ones the agent's
+    /// environment puts first, `CLAUDE_CLI_ARGS`; a profile's own `args`
+    /// passing one don't load) pass it a settings file (`--settings`,
+    /// `--settings=…`), which would replace Atem's own (its chat and
+    /// approval hooks) or be ignored (designs/agent-auth.md §1).
+    SettingsArgs,
     SignInFailed,
     SignInExpired,
     SignInLinkRejected,
@@ -177,6 +186,7 @@ impl Refusal {
         match self {
             Refusal::NoKey => "no_key",
             Refusal::SettingsKey => "settings_key",
+            Refusal::SettingsArgs => "settings_args",
             Refusal::SignInFailed => "sign_in_failed",
             Refusal::SignInExpired => "sign_in_expired",
             Refusal::SignInLinkRejected => "sign_in_link_rejected",
@@ -189,9 +199,10 @@ impl Refusal {
     }
 
     /// Every refusal, in the order the contract lists them.
-    pub const ALL: [Refusal; 10] = [
+    pub const ALL: [Refusal; 11] = [
         Refusal::NoKey,
         Refusal::SettingsKey,
+        Refusal::SettingsArgs,
         Refusal::SignInFailed,
         Refusal::SignInExpired,
         Refusal::SignInLinkRejected,
@@ -536,6 +547,8 @@ mod tests {
             assert_eq!(Refusal::parse(refusal.as_str()), Some(refusal));
         }
         for (refusal, name) in [
+            (Refusal::SettingsKey, "settings_key"),
+            (Refusal::SettingsArgs, "settings_args"),
             (Refusal::CredLocked, "cred_locked"),
             (Refusal::CredNoGrant, "cred_no_grant"),
             (Refusal::CredIntegrity, "cred_integrity"),

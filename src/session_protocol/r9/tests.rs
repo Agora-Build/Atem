@@ -63,6 +63,9 @@ pub(super) struct Rig {
     pub local_closing: bool,
     /// The relay takes nothing (its messages are lost).
     pub relay_down: bool,
+    /// The next step each refused client's connection gives
+    /// (`ConnectError::Refused`).
+    pub next_steps: BTreeMap<String, atem_client::connect::NextStep>,
 }
 
 /// The hook's wait the rig's approvals get (Claude's, 600 s).
@@ -252,6 +255,7 @@ impl Rig {
             relay: Default::default(),
             relay_down: false,
             local_closing: false,
+            next_steps: BTreeMap::new(),
         }
     }
 
@@ -433,7 +437,8 @@ impl Rig {
                 } else {
                     match w.on_frame(frame, &self.log.log, mono) {
                         Ok(attached) => Client::Attached(Box::new(attached), Vec::new()),
-                        Err(atem_client::connect::ConnectError::Refused { error, .. }) => {
+                        Err(atem_client::connect::ConnectError::Refused { error, next }) => {
+                            self.next_steps.insert(handle.to_string(), next);
                             Client::Refused(error.code.clone(), error.detail.clone())
                         }
                         Err(e) => Client::Refused(format!("{e:?}"), None),

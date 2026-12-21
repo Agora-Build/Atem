@@ -90,9 +90,9 @@
 //! "no hint delivered").
 //!
 //! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
-//! §4.4, feature `host.task_hints`, behind the debug hook for now): for a
-//! delegated native task the runtime hands over once its record is
-//! committed, at its admission and at each settling
+//! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is, in
+//! every build): for a delegated native task the runtime hands over once
+//! its record is committed, at its admission and at each settling
 //! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
 //! task's sender device alone (while it is a native member holding
 //! `control` at the head), the task, its state and its detail sealed to its
@@ -111,13 +111,28 @@
 //! guard on Atem's side. Signed and first sent only while the welcome
 //! lists `host.task_hints` (`R9Host` checks it), resent whatever it lists
 //! then. Kept apart from the approvals, the alerts and the unlocks (by
-//! `hint_id`): at most [`MAX_TASKS`]; to make room the oldest task whose
-//! hints are all acknowledged is forgotten (its last `created_at` kept as
-//! a floor until its window passes), never one with a published hint still
-//! to finish (a new task finding none gets no hint, a counted runtime.log
-//! line; `work_query` still reads it); a task is forgotten `expires_at +
-//! 300 s` after its latest hint. The same suppression and message bounds; a
-//! broker restart ends them (a task's next hint is then signed afresh).
+//! `hint_id`). The bounds:
+//!
+//! - at most [`MAX_TASKS`] tasks tracked; to make room the oldest task
+//!   whose hints are all acknowledged is forgotten (its last `created_at`
+//!   kept as a floor until its window passes; at most [`MAX_TASK_FLOORS`]
+//!   floors, the one whose window ends first dropped), never one with a
+//!   published hint still to finish; a task is forgotten `expires_at + 300
+//!   s` after its latest hint;
+//! - a new task's fact finding no room waits, as one does while the link
+//!   is down ([`HostPush::defer_task`]): at most [`MAX_PENDING_TASKS`]
+//!   tasks' latest facts, in the order each task first waited, signed as
+//!   room frees (`R9Host` takes them with [`HostPush::next_pending_task`]
+//!   at the link's return and at each pass: a tracked task's at once, a new
+//!   task's in order while there is room); past that bound the oldest is
+//!   dropped (that task gets no hint for it, a counted runtime.log line;
+//!   `work_query` still reads it). Only a recipient's fact waits: one whose
+//!   device is no longer a native member holding `control` at the head is
+//!   dropped ([`HostPush::sync_recipients`], and `R9Host` before it
+//!   defers one).
+//!
+//! The same suppression and message bounds; a broker restart ends them (a
+//! task's next hint is then signed afresh).
 use super::HostKey;
 use atem_client::PublicKey;
 use atem_client::membership::Membership;
@@ -160,11 +175,12 @@ pub const MAX_TASKS: usize = 64;
 /// A task hint's window (`expires_at − created_at`): the longest a hint may
 /// have (designs/offline-tasks.md §4.4: "a window of 900 s").
 pub const TASK_HINT_LIFETIME_MS: u64 = push::MAX_HINT_LIFETIME_MS;
-/// Tasks' facts kept for the link's return at most (the oldest dropped,
-/// counted as unhinted).
+/// Tasks' facts waiting for the link's return or for room at most (the
+/// oldest dropped, counted as unhinted).
 pub const MAX_PENDING_TASKS: usize = 1024;
-/// `created_at` floors of tasks forgotten for room kept at most.
-const MAX_TASK_FLOORS: usize = 4096;
+/// `created_at` floors of tasks forgotten for room kept at most (the one
+/// whose window ends first dropped).
+pub const MAX_TASK_FLOORS: usize = 4096;
 
 /// What a `task_status` hint tells, as the runtime hands it over
 /// (designs/offline-tasks.md §4.4): a delegated native task's `hint_id`
@@ -303,10 +319,11 @@ pub struct HostPush {
     /// once their hints were all acknowledged, by `hint_id`, until that
     /// window passes: a later hint of the task still comes after it.
     task_floor: BTreeMap<String, (u64, u64)>,
-    /// The tasks' latest facts handed over while the link was down, signed
-    /// only at the link's return (`R9Host` re-reads each then): a hint
-    /// signed long before the link came back would be refused `skew` by the
-    /// relay.
+    /// The tasks' latest facts waiting: handed over while the link was
+    /// down, signed only at the link's return (`R9Host` re-reads each then:
+    /// a hint signed long before the link came back would be refused `skew`
+    /// by the relay), or a new task's finding no room, signed as room
+    /// frees. In the order each task first waited.
     task_pending: VecDeque<TaskStatusFact>,
 }
 
@@ -959,20 +976,39 @@ impl HostPush {
         self.queue(message);
         log(&format!("task hint {hint_id}: a sealed hint ({state})"));
         self.task_floor.remove(&hint_id);
+        // A fact of it still waiting is older than this one: done.
+        self.task_pending.retain(|f| f.hint_id != hint_id);
         self.tasks.insert(hint_id, tracked);
     }
 
-    /// Whether Atem's link is up (what is signed now can reach the relay).
-    pub fn link_is_up(&self) -> bool {
+    /// Whether a fact of the task `hint_id` can be signed now: the link is
+    /// up, and the task is tracked (its later hint replaces its earlier
+    /// one), or it is new, no other fact waits ahead of it, and there is
+    /// room ([`HostPush::task_room`]). Otherwise it waits
+    /// ([`HostPush::defer_task`]).
+    pub fn task_signable(&self, hint_id: &str) -> bool {
         self.link
+            && (self.tasks.contains_key(hint_id)
+                || (self.task_pending.is_empty() && self.task_room()))
     }
 
-    /// A task's fact handed over while the link is down: kept, its latest
+    /// Room for a new task's hints: fewer than [`MAX_TASKS`] tracked, or
+    /// one [`HostPush::make_task_room`] may forget.
+    fn task_room(&self) -> bool {
+        self.tasks.len() < MAX_TASKS
+            || self
+                .tasks
+                .values()
+                .any(|t| t.unacked.is_empty() || !t.published)
+    }
+
+    /// A task's fact that can't be signed now (the link is down, or a new
+    /// task finds no room, [`HostPush::task_signable`]): kept, its latest
     /// fact only (a newer one replaces it in its place), and signed at the
-    /// link's return ([`HostPush::take_pending_tasks`]), so its hint's
-    /// `created_at` is when it can go. Nothing is kept while push is
-    /// suppressed. At most [`MAX_PENDING_TASKS`] (the oldest dropped,
-    /// counted).
+    /// link's return or as room frees ([`HostPush::next_pending_task`]), so
+    /// its hint's `created_at` is when it can go. Nothing is kept while
+    /// push is suppressed. At most [`MAX_PENDING_TASKS`] (the oldest
+    /// dropped, counted).
     pub fn defer_task(&mut self, fact: TaskStatusFact) {
         if let Some(why) = self.suppressed {
             log(&format!("task hint {}: no hint ({why})", fact.hint_id));
@@ -998,10 +1034,30 @@ impl HostPush {
         }
     }
 
-    /// The tasks' facts kept while the link was down, oldest first, to be
-    /// signed now (the link is back).
-    pub fn take_pending_tasks(&mut self) -> Vec<TaskStatusFact> {
-        std::mem::take(&mut self.task_pending).into()
+    /// A waiting fact that can be signed now, taken out of the queue: with
+    /// the link up, a tracked task's first (it needs no room), else the
+    /// oldest waiting while there is room ([`HostPush::task_room`]); `None`
+    /// when none can. The caller signs each it takes (`R9Host`, which reads
+    /// the rules again, the recipient among them).
+    pub fn next_pending_task(&mut self) -> Option<TaskStatusFact> {
+        if !self.link || self.task_pending.is_empty() {
+            return None;
+        }
+        let tracked = self
+            .task_pending
+            .iter()
+            .position(|f| self.tasks.contains_key(&f.hint_id));
+        match tracked {
+            Some(at) => self.task_pending.remove(at),
+            None if self.task_room() => self.task_pending.pop_front(),
+            None => None,
+        }
+    }
+
+    /// Drops the task `hint_id`'s waiting fact (its sender is no recipient
+    /// any more: a newer fact of it found so).
+    pub fn drop_pending_task(&mut self, hint_id: &str) {
+        self.task_pending.retain(|f| f.hint_id != hint_id);
     }
 
     /// The relay's `push_ack` (any other relay message is ignored): each
@@ -1172,7 +1228,18 @@ impl HostPush {
             }
         }
         // A task's hints go to its sender while it is a recipient: one
-        // removed or demoted is never sent its hint again.
+        // removed or demoted is never sent its hint again, and its tasks'
+        // facts still waiting are dropped.
+        self.task_pending.retain(|f| {
+            let keep = current.contains(&f.device_id);
+            if !keep {
+                log(&format!(
+                    "task hint {}: {} is no longer a recipient; its waiting fact is dropped",
+                    f.hint_id, f.device_id
+                ));
+            }
+            keep
+        });
         for (id, t) in self.tasks.iter_mut() {
             let stale: Vec<Identity> = t
                 .unacked
@@ -1364,10 +1431,28 @@ impl HostPush {
         self.unhinted_tasks
     }
 
-    /// The facts waiting for the link (tests).
+    /// The facts waiting for the link or for room (tests).
     #[cfg(test)]
     pub fn pending_tasks(&self) -> usize {
         self.task_pending.len()
+    }
+
+    /// The task `hint_id`'s floor's `created_at`, while it is kept (tests).
+    #[cfg(test)]
+    pub fn task_floor(&self, hint_id: &str) -> Option<u64> {
+        self.task_floor.get(hint_id).map(|(at, _)| *at)
+    }
+
+    /// Floors kept (tests).
+    #[cfg(test)]
+    pub fn task_floors(&self) -> usize {
+        self.task_floor.len()
+    }
+
+    /// [`HostPush::keep_task_floor`] (tests).
+    #[cfg(test)]
+    pub fn keep_task_floor_for_test(&mut self, hint_id: &str, created_at: u64, expires_at: u64) {
+        self.keep_task_floor(hint_id.to_owned(), (created_at, expires_at));
     }
 
     // ── Internal ──
@@ -1483,16 +1568,7 @@ impl HostPush {
             let t = &self.tasks[&victim];
             let floor = (t.created_at, t.expires_at);
             self.forget_task(&victim);
-            self.task_floor.insert(victim, floor);
-            if self.task_floor.len() > MAX_TASK_FLOORS
-                && let Some(oldest) = self
-                    .task_floor
-                    .iter()
-                    .min_by_key(|(_, (_, expires_at))| *expires_at)
-                    .map(|(id, _)| id.clone())
-            {
-                self.task_floor.remove(&oldest);
-            }
+            self.keep_task_floor(victim, floor);
             return true;
         }
         let Some(victim) = pick(&|t: &TrackedTask| !t.published) else {
@@ -1503,6 +1579,23 @@ impl HostPush {
         ));
         self.forget_task(&victim);
         true
+    }
+
+    /// Keeps a task's last `(created_at, expires_at)` as its floor until
+    /// its window passes ([`HostPush::prune`]); past [`MAX_TASK_FLOORS`]
+    /// the floor whose window ends first is dropped (the one just kept
+    /// among them).
+    fn keep_task_floor(&mut self, hint_id: String, floor: (u64, u64)) {
+        self.task_floor.insert(hint_id, floor);
+        if self.task_floor.len() > MAX_TASK_FLOORS
+            && let Some(oldest) = self
+                .task_floor
+                .iter()
+                .min_by_key(|(_, (_, expires_at))| *expires_at)
+                .map(|(id, _)| id.clone())
+        {
+            self.task_floor.remove(&oldest);
+        }
     }
 
     /// Drops a task's hints and everything of them still waiting.

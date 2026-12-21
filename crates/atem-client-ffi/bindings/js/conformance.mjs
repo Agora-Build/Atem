@@ -174,6 +174,31 @@ check("a recovery_add waits 24 h on the verifier's clock", () => {
   eq(pending[0].effectiveAt, NOW.wallMs + 86400000);
   eq(log.member("dev-newmac").status, "pending");
 });
+// A host's refusal of a hello and the next step (r9-vectors-held-tail's
+// hello_refusals; #234 item 2): a busy naming a recovery is a host paired
+// during the account's recovery and waiting for it, host_waits_for_recovery
+// with the recovery's entryHash and when it takes effect on the host's
+// clock (effectiveAt), apart from this device's own wait_for_recovery; a
+// record the connection wouldn't read throws malformed.
+const heldTail = load("r9-vectors-held-tail");
+check("hello refusals: the next step, a waiting host's recovery among them", () => {
+  const refusals = heldTail.hello_refusals;
+  eq(refusals.length, 12);
+  let waits = 0;
+  for (const c of refusals) {
+    if (c.next === null) {
+      throwsCode(() => m.refusedNextStep(str(c.error)), "malformed");
+      continue;
+    }
+    const want = { type: c.next.type };
+    if ("entry_hash" in c.next) want.entryHash = c.next.entry_hash;
+    if ("effective_at" in c.next) want.effectiveAt = c.next.effective_at;
+    if ("need_before" in c.next) want.needBefore = c.next.need_before;
+    if (want.type === "host_waits_for_recovery") waits++;
+    eq(m.refusedNextStep(str(c.error)), want, c.case);
+  }
+  eq(waits, 2);
+});
 check("the log's durable snapshot restores against the app's anchors", () => {
   const log = logL();
   log.extend([entry("R7")], NOW);
@@ -2668,17 +2693,22 @@ check("host work: routes results read as the core reads them (host_routes)", () 
   eq(listed > 0, true, "a result listing the session");
 });
 
-// Every workspaces, browse and workspace_deleted result of the vectors
-// (results; host.workspaces) through hostWorkResultAnswers, as the answer to
-// its request (workspace_list, workspace_browse_subdirectory and
-// workspace_delete, whose id, host, directory and workspace every result of
-// that kind names): it answers exactly when it is valid.
+// Every workspaces, browse, workspace_deleted, launch and launch_report
+// result of the vectors (results; host.workspaces, host.agent_options)
+// through hostWorkResultAnswers, as the answer to its request
+// (workspace_list, workspace_browse_subdirectory, workspace_delete,
+// recover_launch and launch_report, whose id, host, directory, workspace and
+// launch every result of that kind names): it answers exactly when it is
+// valid. A launch's refusal is a string: settings_args (the agent's
+// arguments passing --settings, in every mode) apart from settings_key (a
+// key found in settings).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
     ["workspaces", "workspace_list", 73],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
+    ["launch_report", "launch_report", 78],
   ]) {
     const request = requests.cases.find((c) => c.name === name).message;
     eq(m.hostWorkRequestValid(str(request)), true, name);
@@ -2687,6 +2717,10 @@ check("host work: workspace results read as the core reads them (host.workspaces
     eq(results.some((c) => c.valid), true, `${kind}: a valid result`);
     for (const c of results) eq(m.hostWorkResultAnswers(str(request), str(c.result)), c.valid, c.name);
   }
+  const refused = requests.results
+    .filter((c) => c.valid && c.result.result.kind === "launch_report" && c.result.result.report.refusal === "settings_args")
+    .map((c) => [c.result.result.report.auth.mode, c.result.result.report.auth.check]);
+  eq(refused, [["oauth", "refused"], ["credentials", "refused"], ["none", "refused"], ["env", "refused"]], "settings_args");
 });
 
 // host_routes' workspace form (include_workspace: true; Astation's choice,

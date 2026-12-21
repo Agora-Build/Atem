@@ -12,9 +12,9 @@
 //!   §4.4): at each pass the delegated native tasks admitted or settled since
 //!   the last look (`delegated::task_hints`), as committed, go to the r9
 //!   side, which signs one hint to each task's sender device and resends it
-//!   until the relay acknowledges it. Only with `host.delegated` and
-//!   `host.task_hints` on (the debug hook only, for now); otherwise what was
-//!   owed is forgotten and nothing is sent.
+//!   until the relay acknowledges it. Only with `host.delegated` on (which
+//!   lists `host.task_hints`, in every build); otherwise what was owed is
+//!   forgotten and nothing is sent.
 use super::*;
 
 impl HostBridge {
@@ -58,7 +58,7 @@ impl HostBridge {
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        if !(self.features.delegated && self.features.task_hints) {
+        if !self.features.delegated {
             store.drop_task_hints();
             return;
         }

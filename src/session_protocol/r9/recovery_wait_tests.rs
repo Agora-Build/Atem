@@ -53,11 +53,21 @@ fn recovery(rig: &Rig) -> atem_client::encoding::Hash32 {
 
 /// A member's `hello` on a waiting host: its carriage applies (the host
 /// records the stop at its held `add_host`), then the `hello` is `busy`,
-/// "this host waits for the account's recovery". Nothing is admitted.
+/// "this host waits for the account's recovery". Nothing is admitted. The
+/// client's connection reads it as the host waiting for the recovery, its
+/// `entry_hash` and when it takes effect on the host's clock
+/// (`NextStep::HostWaitsForRecovery`).
 #[test]
 fn a_hello_on_a_waiting_host_is_busy_after_its_carriage_applied() {
     let mut rig = waiting();
-    assert!(matches!(wait_of(&rig), Some(RecoveryWait::Waiting { .. })));
+    let Some(RecoveryWait::Waiting {
+        entry_hash,
+        effective_at,
+    }) = wait_of(&rig)
+    else {
+        panic!("waiting");
+    };
+    assert_eq!(entry_hash, recovery(&rig));
     assert_eq!(rig.m.as_ref().unwrap().head().seq, 3);
     rig.link_up();
     rig.connect("ch-phone", phone());
@@ -65,6 +75,13 @@ fn a_hello_on_a_waiting_host_is_busy_after_its_carriage_applied() {
     assert_eq!(
         (code.as_str(), detail.as_deref()),
         ("busy", Some(DETAIL_RECOVERY_WAIT))
+    );
+    assert_eq!(
+        rig.next_steps["ch-phone"],
+        atem_client::connect::NextStep::HostWaitsForRecovery {
+            entry_hash,
+            effective_at,
+        }
     );
     // The carriage applied first: it stopped at the held add_host.
     assert_eq!(
@@ -164,10 +181,12 @@ fn a_veto_carried_in_a_hello_leaves_the_host_unusable() {
 
 /// The `busy` refusal of a waiting host carries the pending recovery and
 /// when the host is usable on its clock (`entry_hash`, `effective_at`: the
-/// fields `recovery_pending` carries); one that never becomes usable
-/// carries neither.
+/// fields `recovery_pending` carries), which a client's connection turns
+/// into its next step, `HostWaitsForRecovery` (the bindings' `NextStep`);
+/// one that never becomes usable carries neither: a plain `busy`.
 #[test]
 fn the_waiting_refusal_names_the_recovery_and_when() {
+    use atem_client::connect::NextStep;
     let hash = atem_client::encoding::Hash32([7; 32]);
     let e = super::recovery_wait_error(
         RecoveryWait::Waiting {
@@ -185,7 +204,15 @@ fn the_waiting_refusal_names_the_recovery_and_when() {
     let read = SessionError::from_data(&data["data"]).unwrap();
     assert_eq!(read.effective_at, Some(1_800_000_000_000));
     assert_eq!(read.entry_hash, Some(hash));
+    assert_eq!(
+        NextStep::for_refusal(&read),
+        NextStep::HostWaitsForRecovery {
+            entry_hash: hash,
+            effective_at: 1_800_000_000_000,
+        }
+    );
     let e = super::recovery_wait_error(RecoveryWait::Vetoed, None);
     assert_eq!(e.detail.as_deref(), Some(DETAIL_RECOVERY_UNUSABLE));
     assert_eq!((e.entry_hash, e.effective_at), (None, None));
+    assert_eq!(NextStep::for_refusal(&e), NextStep::RetryLater);
 }

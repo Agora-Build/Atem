@@ -81,8 +81,6 @@ struct Rig {
     alerts: bool,
     /// With the hook, `host.senders` too.
     senders: bool,
-    /// With the hook, `host.task_hints` too (designs/offline-tasks.md §4.4).
-    task_hints: bool,
     /// With the hook, `host.native_mail` (which `host.delegated` brings,
     /// designs/offline-tasks.md §3.1); off: `-host.native_mail`, the
     /// behaviour before it.
@@ -153,7 +151,6 @@ impl Rig {
             hook: true,
             alerts: false,
             senders: false,
-            task_hints: false,
             native_mail: true,
             context: false,
         }
@@ -264,9 +261,6 @@ impl Rig {
             }
             if self.senders {
                 features.push_str(",host.senders");
-            }
-            if self.task_hints {
-                features.push_str(",host.task_hints");
             }
             if !self.native_mail {
                 features.push_str(",-host.native_mail");
@@ -3974,8 +3968,9 @@ fn opened(rig: &Rig, hint: &atem_client::push::TaskHint) -> atem_client::push::T
         .expect("the phone opens its hint")
 }
 
-/// Designs/offline-tasks.md §4.4 (row 9; `host.task_hints`, the debug hook
-/// only for now), in the real runtime: the welcome lists `host.task_hints`;
+/// Designs/offline-tasks.md §4.4 (row 9; `host.task_hints`, with
+/// `host.delegated`), in the real runtime: the welcome lists
+/// `host.task_hints`;
 /// the phone's task gets a `hint_id` (never its task id), and the phone,
 /// its sender, alone gets a sealed `task_status` hint at the admission (its
 /// state not settled) and one at the settling (`completed`, a later
@@ -3990,7 +3985,6 @@ fn opened(rig: &Rig, hint: &atem_client::push::TaskHint) -> atem_client::push::T
 fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
     use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
     let mut rig = Rig::prepared(4 * HOUR, false);
-    rig.task_hints = true;
     rig.with_station();
     rig.with_clock();
     rig.start();
@@ -4065,17 +4059,23 @@ fn within_bytes(r: &mut Router, rig: &Rig, bytes: &Value) -> Value {
     }
 }
 
-/// `host.task_hints` off (the hook's `host.delegated` alone, as every
-/// release build runs): the welcome doesn't list it, and the phone's task is
-/// hinted neither at its admission nor at its settling.
+/// `host.task_hints` runs wherever `host.delegated` does, as a release
+/// build runs it: opted in with `[delegated] enabled = true` and the debug
+/// hook off, the welcome lists it and the phone's task is hinted to the
+/// phone at its admission and at its settling.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook (the fake Station's gate)"
 )]
-fn no_task_hint_without_the_hook() {
-    use atem_client::session::host_work::TASK_HINTS_FEATURE;
+fn the_delegated_opt_in_hints_a_natives_task_without_the_hook() {
+    use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
     let mut rig = Rig::prepared(4 * HOUR, false);
+    let toml = rig.sandbox.config().join("runtime.toml");
+    let mut config = std::fs::read_to_string(&toml).unwrap();
+    config.push_str("\n[delegated]\nenabled = true\n");
+    private(&toml, &config);
+    rig.hook = false;
     rig.with_station();
     rig.start();
     let mut r = Router::new(&rig.astation);
@@ -4084,19 +4084,29 @@ fn no_task_hint_without_the_hook() {
     let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     assert!(
-        !phone
+        phone
             .a
             .welcome()
             .features
             .iter()
             .any(|f| f == TASK_HINTS_FEATURE)
     );
-    let t = task(IDS, &launch, "NOT_HINTED", HOUR);
+    let t = task(IDS, &launch, "OPTED_IN_HINTED", HOUR);
     assert_eq!(enqueue(&mut phone, &mut r, &t)["state"], "queued");
-    in_turn(&rig, &t["task_id"], "NOT_HINTED");
+    let hint_id = hint_id_of(&rig, &t["task_id"]).expect("its hint_id");
+    let (_, admitted) = next_task_hint(&mut r, &rig);
+    assert_eq!(admitted.device_id(), PHONE);
+    assert_eq!(admitted.key().hint_id, hint_id);
+    assert!(!opened(&rig, &admitted).state.terminal());
+    r.send_raw(atem_client::push::push_ack(&[admitted.identity()]).to_string());
+    in_turn(&rig, &t["task_id"], "OPTED_IN_HINTED");
     complete_turn(&rig, &t["task_id"]);
-    within("the task completed", || {
-        stored(&rig, &t["task_id"])["state"] == "completed"
-    });
-    assert!(task_hints_within(&mut r, &rig, Duration::from_secs(2)).is_none());
+    let settled = loop {
+        let (_, hint) = next_task_hint(&mut r, &rig);
+        if hint.created_at() > admitted.created_at() {
+            break hint;
+        }
+    };
+    assert_eq!(settled.key(), admitted.key());
+    assert_eq!(opened(&rig, &settled).state, WorkState::Completed);
 }

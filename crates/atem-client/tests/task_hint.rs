@@ -285,6 +285,30 @@ fn the_sealed_plaintext() {
     let cut = push::task_hint_detail(&odd);
     assert_eq!(cut.len(), 255, "a whole character within the bound");
     assert_eq!(push::task_hint_detail(""), "");
+    // Every line break a space, VT, FF and NEL too (the review's N4), a run
+    // of them one; white space at either end left out, at the end after the
+    // cut too.
+    assert_eq!(push::task_hint_detail("a\u{b}b\u{c}c\u{85}d"), "a b c d");
+    assert_eq!(push::task_hint_detail("a\u{85}\u{b}\r\nb"), "a b");
+    assert_eq!(
+        push::task_hint_detail("\nfailed: no key\n"),
+        "failed: no key"
+    );
+    assert_eq!(
+        push::task_hint_detail("  \u{a0}\tspaced  \u{3000}"),
+        "spaced"
+    );
+    assert_eq!(push::task_hint_detail(" \n\u{b}\t\u{85} "), "");
+    assert_eq!(push::task_hint_detail("\u{200b}\u{7} x"), "x");
+    let at_a_space = format!("{} y", "x".repeat(255));
+    assert_eq!(push::task_hint_detail(&at_a_space), "x".repeat(255));
+    let at_a_break = format!("\n{}\nzz", "x".repeat(255));
+    assert_eq!(push::task_hint_detail(&at_a_break), "x".repeat(255));
+    for detail in ["\n\nx\n", "a\u{85}", "\u{c}b", "x  ", "\u{a0}"] {
+        let cut = push::task_hint_detail(detail);
+        assert_eq!(cut.trim(), cut, "{detail:?}");
+        assert!(!cut.chars().any(char::is_control), "{detail:?}");
+    }
     // A window the verifiers would refuse is never signed.
     let window = |created_at: u64, expires_at: u64| {
         push::task_hint(

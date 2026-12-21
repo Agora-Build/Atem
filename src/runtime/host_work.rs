@@ -3665,9 +3665,9 @@ pub enum HostMode {
     /// true` ([`Config::opted_in_by`]), or the debug hook's
     /// `host.delegated`, named by `by`): `host.delegated` in the welcome,
     /// new tasks of native members and covered services delegated, the
-    /// control feeds read and enforced, `host.native_mail` with it
-    /// (designs/offline-tasks.md §3.1); `host.senders` only with
-    /// `[host_senders]` (or the hook's).
+    /// control feeds read and enforced, `host.native_mail` and
+    /// `host.task_hints` with it (designs/offline-tasks.md §3.1, §4.4);
+    /// `host.senders` only with `[host_senders]` (or the hook's).
     On { by: &'static str },
     /// Not opted in (neither setting), with something kept from an
     /// earlier opt-in ([`Kept::any`]), or a store that can't be read at
@@ -3695,7 +3695,6 @@ impl HostMode {
             HostMode::On { .. } => HostFeatures {
                 delegated: true,
                 alerts: hook.alerts,
-                task_hints: hook.task_hints,
                 senders: host_senders || hook.senders,
                 native_mail: !hook.delegated || hook.native_mail,
                 controls: true,

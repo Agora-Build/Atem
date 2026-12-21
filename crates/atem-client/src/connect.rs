@@ -106,6 +106,16 @@ pub enum NextStep {
         entry_hash: crate::Hash32,
         effective_at: u64,
     },
+    /// `busy` naming a recovery: the host was paired during the account's
+    /// recovery and waits for it (#234 item 2; session-v1 R9.5, "A host
+    /// paired during the recovery"), unusable until the recovery `entry_hash`
+    /// takes effect at `effective_at` on the host's clock (its own 24 h, or
+    /// earlier once a manager approves it): show when the host becomes
+    /// usable, retry after `effective_at` (or after an approval).
+    HostWaitsForRecovery {
+        entry_hash: crate::Hash32,
+        effective_at: u64,
+    },
     /// `busy`: retry later.
     RetryLater,
     /// Anything else (`unauthorized`, `account_frozen`, a bad `sig_c`,
@@ -114,7 +124,13 @@ pub enum NextStep {
 }
 
 impl NextStep {
-    fn of(error: &SessionError) -> NextStep {
+    /// What a client does after the host refused its hello with `error`
+    /// (its first record, [`ConnectError::Refused`]): the one rule the
+    /// connection applies. A `busy` with both `entry_hash` and
+    /// `effective_at` is a host waiting for the account's recovery
+    /// ([`NextStep::HostWaitsForRecovery`]); with either alone, or neither, a
+    /// plain `busy`.
+    pub fn for_refusal(error: &SessionError) -> NextStep {
         match error.code.as_str() {
             code::MEMBERSHIP_INVALID if error.need_before.is_some() => NextStep::Reconnect {
                 need_before: error.need_before,
@@ -127,7 +143,13 @@ impl NextStep {
                 },
                 _ => NextStep::Stop,
             },
-            code::BUSY => NextStep::RetryLater,
+            code::BUSY => match (error.entry_hash, error.effective_at) {
+                (Some(entry_hash), Some(effective_at)) => NextStep::HostWaitsForRecovery {
+                    entry_hash,
+                    effective_at,
+                },
+                _ => NextStep::RetryLater,
+            },
             _ => NextStep::Stop,
         }
     }
@@ -411,7 +433,7 @@ impl AwaitWelcome {
             Incoming::Welcome(w) => *w,
             Incoming::Error(error) => {
                 self.channel.close();
-                let next = NextStep::of(&error);
+                let next = NextStep::for_refusal(&error);
                 return Err(ConnectError::Refused {
                     error: Box::new(error),
                     next,

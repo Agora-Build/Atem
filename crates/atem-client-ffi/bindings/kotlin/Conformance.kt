@@ -226,6 +226,38 @@ fun main(args: Array<String>) {
         eq(pending[0].effectiveAt, now.wallMs + 86400000uL)
         eq(log.member("dev-newmac")!!.status, MemberStatusKind.PENDING)
     }
+    // A host's refusal of a hello and the next step (r9-vectors-held-tail's
+    // hello_refusals; #234 item 2): a busy naming a recovery is a host paired
+    // during the account's recovery and waiting for it,
+    // HostWaitsForRecovery(entryHash, effectiveAt on the host's clock), apart
+    // from this device's own WaitForRecovery; a record the connection
+    // wouldn't read throws malformed.
+    check("hello refusals: the next step, a waiting host's recovery among them") {
+        val refusals = load("r9-vectors-held-tail")["hello_refusals"].arr()
+        eq(refusals.size, 12)
+        var waits = 0
+        for (c in refusals) {
+            val error = Json.write(c["error"])
+            val next = c["next"]
+            if (next == null) {
+                throwsCode("malformed") { refusedNextStep(error) }
+                continue
+            }
+            val want: NextStep = when (next["type"].s()) {
+                "host_waits_for_recovery" -> {
+                    waits++
+                    NextStep.HostWaitsForRecovery(next["entry_hash"].s(), next["effective_at"].l().toULong())
+                }
+                "wait_for_recovery" -> NextStep.WaitForRecovery(next["entry_hash"].s(), next["effective_at"].l().toULong())
+                "reconnect" -> NextStep.Reconnect((next["need_before"] as Long?)?.toULong())
+                "retry_later" -> NextStep.RetryLater
+                "stop" -> NextStep.Stop
+                else -> throw AssertionError("next ${next["type"]}")
+            }
+            eq(refusedNextStep(error), want, c["case"].s())
+        }
+        eq(waits, 2)
+    }
     check("the log's durable snapshot restores against the app's anchors") {
         val log = logL()
         log.extend(listOf(entry("R7")), now)
@@ -3138,17 +3170,22 @@ fun main(args: Array<String>) {
         eq(listed > 0, true, "a result listing the session")
     }
 
-    // Every workspaces, browse and workspace_deleted result of the vectors
-    // (results; host.workspaces) through hostWorkResultAnswers, as the answer
-    // to its request (workspace_list, workspace_browse_subdirectory and
-    // workspace_delete, whose id, host, directory and workspace every result
-    // of that kind names): it answers exactly when it is valid.
+    // Every workspaces, browse, workspace_deleted, launch and launch_report
+    // result of the vectors (results; host.workspaces, host.agent_options)
+    // through hostWorkResultAnswers, as the answer to its request
+    // (workspace_list, workspace_browse_subdirectory, workspace_delete,
+    // recover_launch and launch_report, whose id, host, directory, workspace
+    // and launch every result of that kind names): it answers exactly when it
+    // is valid. A launch's refusal is a string: settings_args (the agent's
+    // arguments passing --settings, in every mode) apart from settings_key (a
+    // key found in settings).
     check("host work: workspace results read as the core reads them (host.workspaces)") {
         for ((kind, name, count) in listOf(
             Triple("workspaces", "workspace_list", 73),
             Triple("browse", "workspace_browse_subdirectory", 44),
             Triple("workspace_deleted", "workspace_delete", 6),
             Triple("launch", "recover_launch", 22),
+            Triple("launch_report", "launch_report", 78),
         )) {
             val request = requests["cases"].arr().first { it["name"] == name }["message"]
             eq(hostWorkRequestValid(Json.write(request)), true, name)
@@ -3159,6 +3196,14 @@ fun main(args: Array<String>) {
                 eq(hostWorkResultAnswers(Json.write(request), Json.write(c["result"])), c["valid"] as Boolean, c["name"].s())
             }
         }
+        val refused = requests["results"].arr()
+            .filter { it["valid"] == true && it["result"]["result"]["kind"] == "launch_report" && it["result"]["result"]["report"]["refusal"] == "settings_args" }
+            .map { listOf(it["result"]["result"]["report"]["auth"]["mode"].s(), it["result"]["result"]["report"]["auth"]["check"].s()) }
+        eq(
+            refused,
+            listOf(listOf("oauth", "refused"), listOf("credentials", "refused"), listOf("none", "refused"), listOf("env", "refused")),
+            "settings_args",
+        )
     }
 
     // host_routes' workspace form (include_workspace: true; Astation's

@@ -14,7 +14,8 @@ ephemeral to the same bytes). It derives no verifier's verdict, but for
 `r9-vectors-held-tail` (a pairing's list held behind a pending
 `recovery_add`, #234 item 2), whose every chain's stop, held tail's
 verdict, decision and preview head, refusal and carriage outcome it derives
-with a model of R9.5's standing written here (`HeldModel`), and
+with a model of R9.5's standing written here (`HeldModel`), and each hello
+refusal's next step (a waiting host's `busy` naming the recovery), and
 `r9-vectors-host-envelope`, whose every check's verdict and reason it
 derives from the bytes, and `r9-vectors-host-route`'s relay replies and
 `service_suspended` notices, read with
@@ -9606,8 +9607,8 @@ AGENT_OPTIONS_KINDS = {"agent_options", "launch_report"}
 AUTH_MODES = {"env", "oauth", "none", "credentials"}
 AUTH_CHECKS = {"pending", "key", "signed_in", "signing_in", "not_checked", "refused"}
 LAUNCH_REFUSALS = {
-    "no_key", "settings_key", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected", "sign_in_canceled",
-    "cred_locked", "cred_no_grant", "cred_integrity", "cred_unavailable",
+    "no_key", "settings_key", "settings_args", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected",
+    "sign_in_canceled", "cred_locked", "cred_no_grant", "cred_integrity", "cred_unavailable",
 }
 SIGN_IN_DOMAINS = {"claude": {"claude.ai", "console.anthropic.com", "platform.claude.com"}, "codex": {"auth.openai.com"}}
 SIGN_IN_KINDS = {"claudeai", "console", "sso"}
@@ -9837,6 +9838,13 @@ def check_host_work_agent_options(file, data, report):
         reports = [c for c in results if c["result"]["result"]["kind"] == "launch_report"]
         modes = lambda c: c["result"]["result"]["report"].get("auth", {}) if isinstance(c["result"]["result"].get("report"), dict) else {}
         case.check(any(c["valid"] and modes(c) == {"mode": "none", "check": "not_checked"} for c in reports), "a none report not checked read")
+        # The agent's arguments passing --settings have their own refusal in
+        # every mode, apart from a key found in settings.
+        for mode in sorted(AUTH_MODES):
+            case.check(
+                any(c["valid"] and modes(c) == {"mode": mode, "check": "refused"} and c["result"]["result"]["report"].get("refusal") == "settings_args" for c in reports),
+                f"a {mode} report refused settings_args read",
+            )
         case.check(any(not c["valid"] and modes(c).get("mode") == "default" for c in reports), "a mode default refused")
         for state in sorted(SIGN_IN_STATES):
             case.check(
@@ -10390,6 +10398,47 @@ def check_held_model(base, on, tail):
     return ("held", decision, preview)
 
 
+def hello_refusal_next_step(message):
+    """What a client does after a host refused its hello with `message`, a
+    session `error` as sent (session-v1 R9.11; R9.5 "A host paired during
+    the recovery", #234 item 2): read as a client's reader reads it (`op`
+    `error`, `code` a string, the optional fields well typed, `entry_hash`
+    64 lowercase hex), else None; then `busy` with both `entry_hash` and
+    `effective_at` is a host waiting for the account's recovery
+    (`host_waits_for_recovery`), a plain `busy` otherwise; `recovery_pending`
+    with both is this device's own wait, else stop; `membership_invalid`
+    with `need_before` and `membership_incomplete` reconnect; anything else
+    stops."""
+    if not isinstance(message, dict) or message.get("type") != "session":
+        return None
+    data = message.get("data")
+    if not isinstance(data, dict) or data.get("op") != "error" or not isinstance(data.get("code"), str):
+        return None
+    u64 = lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**64
+    for key in ("id", "re", "detail"):
+        if key in data and not isinstance(data[key], str):
+            return None
+    for key in ("revision", "index", "need_before", "effective_at"):
+        if key in data and not u64(data[key]):
+            return None
+    if "entry_hash" in data and not (isinstance(data["entry_hash"], str) and re.fullmatch(HEX64, data["entry_hash"])):
+        return None
+    code, entry_hash, effective_at = data["code"], data.get("entry_hash"), data.get("effective_at")
+    if code == "busy":
+        if entry_hash is not None and effective_at is not None:
+            return {"type": "host_waits_for_recovery", "entry_hash": entry_hash, "effective_at": effective_at}
+        return {"type": "retry_later"}
+    if code == "recovery_pending":
+        if entry_hash is not None and effective_at is not None:
+            return {"type": "wait_for_recovery", "entry_hash": entry_hash, "effective_at": effective_at}
+        return {"type": "stop"}
+    if code == "membership_invalid" and data.get("need_before") is not None:
+        return {"type": "reconnect", "need_before": data["need_before"]}
+    if code == "membership_incomplete":
+        return {"type": "reconnect", "need_before": None}
+    return {"type": "stop"}
+
+
 def check_held_tail(file, data, report, context):
     log = context["membership_log"]
     account_id, genesis_hash = log["account_id"], log["genesis_hash"]
@@ -10495,6 +10544,18 @@ def check_held_tail(file, data, report, context):
                 case.equal(stop, (want["index"], ("deferred", entry_hash_of(entries[want["on"]]))), "stop")
             else:
                 case.equal(stop, (want["index"], ("invalid", want["reason"])), "stop")
+
+    r7 = entry_hash_of(entries["R7"])
+    with report.case(file, "hello refusals") as case:
+        refusals = data["hello_refusals"]
+        waits = [v for v in refusals if (v["next"] or {}).get("type") == "host_waits_for_recovery"]
+        case.check(bool(waits), "a host waiting for the account's recovery")
+        case.check(all(v["next"]["entry_hash"] == r7 for v in waits), "the recovery it waits for is R7")
+        case.check(any(v["next"] is None for v in refusals), "a refusal the client doesn't read")
+        for kind in ("retry_later", "wait_for_recovery", "reconnect", "stop"):
+            case.check(any((v["next"] or {}).get("type") == kind for v in refusals), f"a {kind}")
+        for v in refusals:
+            case.equal(hello_refusal_next_step(v["error"]), v["next"], v["case"])
 
 
 # ---------------------------------------------------------------------- main

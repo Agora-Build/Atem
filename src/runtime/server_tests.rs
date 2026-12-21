@@ -295,6 +295,65 @@ fn hello_launch_two_sessions_and_list_them() {
     });
 }
 
+/// A local launch of Claude Code whose arguments pass `--settings` (its
+/// own, or `CLAUDE_CLI_ARGS` in its environment) is refused with a clear
+/// message and starts nothing: Atem passes Claude Code its own settings
+/// file (designs/agent-auth.md §1). Codex isn't concerned, and Claude Code
+/// launches without it.
+#[test]
+fn a_local_claude_launch_passing_settings_is_refused() {
+    local(async {
+        let runtime = Runtime::new();
+        let agent = echo_agent(runtime.dir.path());
+        let mut client = runtime.client().await;
+        let with = |args: &[&str], cli_args: Option<&str>| {
+            let mut launch = runtime.launch("claude", "set", &agent);
+            if let ClientMsg::Launch {
+                args: a, env: e, ..
+            } = &mut launch
+            {
+                *a = args.iter().map(|s| s.to_string()).collect();
+                if let Some(value) = cli_args {
+                    e.0.push(("CLAUDE_CLI_ARGS".into(), value.into()));
+                }
+            }
+            launch
+        };
+        for launch in [
+            with(&["--settings", "/etc/agent.json"], None),
+            with(&["--verbose", "--settings=/etc/agent.json"], None),
+            with(&[], Some("--settings /etc/agent.json")),
+        ] {
+            client.send(&launch).await.unwrap();
+            let (text, op) = expect(&mut client, |m| match m {
+                RuntimeMsg::Error { text, op } => Some((text, op)),
+                RuntimeMsg::Launched { session } => panic!("launched {}", session.id),
+                _ => None,
+            })
+            .await;
+            assert_eq!(op.as_deref(), Some("launch"));
+            assert_eq!(text, crate::runtime::agent_auth::LOCAL_SETTINGS_ARGS);
+        }
+        let workers = runtime.state().join("workers");
+        let specs = std::fs::read_dir(&workers)
+            .map(|d| d.filter_map(Result::ok).count())
+            .unwrap_or(0);
+        assert_eq!(specs, 0, "nothing started");
+        client
+            .send(&with(&["--setting-sources", "user"], None))
+            .await
+            .unwrap();
+        launched(&mut client).await;
+        let mut codex = runtime.launch("codex", "other", &agent);
+        if let ClientMsg::Launch { args, .. } = &mut codex {
+            *args = vec!["--settings".into(), "x".into()];
+        }
+        client.send(&codex).await.unwrap();
+        launched(&mut client).await;
+        runtime.shutdown().await;
+    });
+}
+
 #[test]
 fn attach_restores_then_streams_output_and_input_and_resize_reach_the_pty() {
     local(async {

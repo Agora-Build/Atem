@@ -98,7 +98,7 @@ lists: below).
 | `host.messages` | `message_publish`, `message_query` | [Host work](atem-host-work-v1.md#5-messages) |
 | `host.workspaces` (listed with hosting on; the Stage 1 wire agreed with Astation, #120 comment 7476817767) | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch` (its required `workspace`: the core sends it only with this feature listed) | [Host work §3](atem-host-work-v1.md#workspaces-hostworkspaces) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
-| `host.agent_options` (listed with hosting on) | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (sent only with `host.workspaces` listed too). A `launch_report` answers both the report request and a sign-in action of the same `request_id` | [Host work §3](atem-host-work-v1.md#sign-in-modes-and-models-hostagent_options), [agent-auth](../agent-auth.md) |
+| `host.agent_options` (listed with hosting on) | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (sent only with `host.workspaces` listed too). A `launch_report` answers both the report request and a sign-in action of the same `request_id`. A report's `refusal` is a string the core reads (`host_work_result_answers` refuses an unknown one): `settings_args` (Claude Code's arguments pass `--settings`, any mode: Atem passes it its own settings file; a profile passing one doesn't load, so it comes from the environment's `CLAUDE_CLI_ARGS`) is apart from `settings_key` (a key found in settings): match the code, never the detail's text (Astation's ask, #120 7899896242); conformance: every `launch_report` result of `requests-v1.json` read as the core reads it | [Host work §3](atem-host-work-v1.md#sign-in-modes-and-models-hostagent_options), [agent-auth](../agent-auth.md) |
 | `session.last_message` (session-v1 §4; every host lists it; the contract, #120 comment 7668763574, and Atem's readings of #120 comment 7668801431 agreed with Astation, #120 comment 7669246858; the rest of session-v1 §4's readings, with the preview from the newest message with text only, agreed with Astation, #120 7689564172) | nothing to send: each descriptor's optional `last_message` (`SessionInfo.last_message`, a `LastMessageInfo{message_id, role, at, preview}`), the session's newest message with text as this attachment's chat history shows it (tool use only and approval cards never count). An older core drops it unread, so `ClientEvent::Session`'s re-serialized `json` simply lacks it. Unread state keys on `(session_id, process_gen, message_id)`. `session_descriptor_read(descriptor_json)` (WASM `sessionDescriptorRead`) reads one descriptor as the registry does: `None` when a v1 field is broken, else its `SessionInfo` | [session-v1 §4](atem-session-v1.md#4-session-registry) |
 | `chat.force_send` (session-v1 §6; every host lists it; the contract, #120 comment 7669873033, confirmed by Astation, #120 comments 7670129358 and 7670006426; the refusal texts and where the message shows in history are Atem's readings, for Astation's agreement) | `submit_prompt(session_id, request_id, text, deliver, now)` (WASM `submitPrompt(sessionId, requestId, text, nowMs, deliver)`, `deliver` last, the string `"force_send"` or `undefined`, so a four-argument caller is unchanged) with `deliver` `Deliver::ForceSend` marks the prompt `deliver: "force_send"`; refused (`Request` "host feature not available", nothing sealed) when the welcome doesn't list the feature (the rule for every mode: send `deliver: "X"` only when the welcome lists `chat.X`; `queue` is reserved for a future `chat.queue`), and so is a hand-built submit carrying `deliver` through `send_json`. An app sends the mark only to a host listing it and a plain prompt (`None`) otherwise; a host from before the feature would read the mark as a plain prompt (its decoder ignores unknown fields), never as a force send. Its receipt: a ready agent runs it as any prompt (`completed`, `done`/`interrupted`, with its `result`); a working one gets it written at once, `completed` with `detail` `delivered while busy` and no `result` (Astation shows **Delivered**), or `outcome_unknown` when the write's fate isn't known. Refused `busy` with its own `detail` at admission, nothing recorded and the lease untouched: an approval waiting or the agent's own dialog on screen, a question on screen, a task's turn running | [session-v1 §6](atem-session-v1.md#6-submissions-and-receipts) |
 | `chat.task_turns` (session-v1 r8 §B "Task turns"; every host lists it; agreed with Astation, #120 7689758065) | nothing to send: the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (the task's id, the sender's own text), and the core hands chat-v1 host messages to the app as they came (`ClientEvent::Family`), so the app reads it by key; no reader change, no new export. Render a message carrying it as a task bubble from `task.prompt` (the framed text when it is absent) and link it to the task by `task_id` | [session-v1 §B](atem-session-v1.md#b-history-pages-in-the-ordered-conversation-stream) |
@@ -258,8 +258,10 @@ The Rust core's tests run all of them; the Swift, Kotlin and WASM
 conformance suites run the framing vectors through the exports of
 [Prompt framing](#prompt-framing-delegated-host-work-design-iii2) (VII.C test
 40), the control records', the push hints', the envelopes' and results' and
-the Station calls' vectors, the acknowledgment fixtures and the session
-descriptors (through `session_descriptor_read`), and
+the Station calls' vectors, the acknowledgment fixtures, the session
+descriptors (through `session_descriptor_read`) and the hello refusals'
+next steps (`r9-vectors-held-tail`'s `hello_refusals`, through
+`refused_next_step`), and
 `scripts/check-atem-client-packages.sh` runs the framing vectors through the
 packaged WASM build. They are fixture data, not a live integration test: the
 host renders every prompt (`session::framing`); a client never does.
@@ -502,7 +504,19 @@ Effects and timers:
 - **`AtemError::Refused{code, detail, error_json, next}`**: `Reconnect
   {need_before}` → a new `ClientConnection` with that `need_before`;
   `WaitForRecovery{entry_hash, effective_at}` → show it, retry after;
-  `RetryLater` (busy); `Stop` → show the error, don't loop.
+  `HostWaitsForRecovery{entry_hash, effective_at}` (JS `{type:
+  "host_waits_for_recovery", entryHash, effectiveAt}`; Astation's ask,
+  #120 7899896242) → the host was paired during the account's recovery and
+  waits for it (#234 item 2; session-v1 R9.5): its `busy` names the pending
+  recovery (`entry_hash`, lowercase hex, as `pending_recovery` lists it) and
+  when the host becomes usable (`effective_at`, ms on the host's clock, its
+  own 24 h; earlier once a manager approves the recovery): show it, retry
+  after it (or after an approval); a `busy` without both is `RetryLater`
+  (busy); `Stop` → show the error, don't loop. `refused_next_step(error_json)`
+  (WASM `refusedNextStep`) gives the same `NextStep` for an `error_json`
+  (`malformed` for one the connection wouldn't read); vectors
+  `r9-vectors-held-tail`'s `hello_refusals`, run by tests/hello_refusals.rs
+  and the conformance suites.
 - **`AtemError::BadWelcome{check}`**: the host contradicted what the
   client verified; the channel is dropped. Report, don't retry blindly.
 - **`WelcomeInfo`**: `authorization_ms_left` bounds the channel (the
@@ -696,8 +710,8 @@ and `alert_id`) each fail `malformed` for the other kind; `book.offer`,
 An `outcome_unknown` hint has no resolved hint and no seen.
 
 **The `task_status` hint** (designs/offline-tasks.md §4.4, feature
-`host.task_hints`; session-v1 R9.9; behind the host's debug hook for now,
-so no host sends it yet): one entry point still, `verify_push_hint`, which
+`host.task_hints`; session-v1 R9.9; sent by every host listing it,
+wherever `host.delegated` is): one entry point still, `verify_push_hint`, which
 tells it by its `kind` (any other `kind` stays the alert verifier's
 `malformed`). `hint.state()` is `TaskStatus{device_id, enc_kid,
 sealed_hash}` (the recipient is the task's sender); `hint.task()` is a
@@ -1894,7 +1908,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (195 checks in JS, 197 in Kotlin and in Swift: the same 195
+- **Conformance** (196 checks in JS, 198 in Kotlin and in Swift: the same 196
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -1918,7 +1932,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 195 and 197 above): `custody/custody-v1.json`'s
+  language, of the 196 and 198 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2030,7 +2044,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   and `relay_decode_host_features`
   (`host_features_vectors_through_the_bindings`).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
-  in the FFI; two conformance checks per language, of the 195 and 197
+  in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through
   `verify_push_hint` by a client and by the relay, each opened by its
   sender only (JDK's and CryptoKit's HPKE open; JS the vector's key) to

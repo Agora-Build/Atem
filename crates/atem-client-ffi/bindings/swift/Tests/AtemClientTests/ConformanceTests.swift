@@ -384,6 +384,45 @@ final class ConformanceTests: XCTestCase {
             try eq(pending[0].effectiveAt, now.wallMs + 86_400_000)
             try eq(log.member(deviceId: "dev-newmac")!.status, .pending)
         }
+        // A host's refusal of a hello and the next step
+        // (r9-vectors-held-tail's hello_refusals; #234 item 2): a busy
+        // naming a recovery is a host paired during the account's recovery
+        // and waiting for it, .hostWaitsForRecovery(entryHash, effectiveAt
+        // on the host's clock), apart from this device's own
+        // .waitForRecovery; a record the connection wouldn't read throws
+        // malformed.
+        check("hello refusals: the next step, a waiting host's recovery among them") {
+            let refusals = a(try load("r9-vectors-held-tail")["hello_refusals"]).map(o)
+            try eq(refusals.count, 12)
+            func named(_ n: NextStep) -> String {
+                switch n {
+                case let .hostWaitsForRecovery(entryHash, effectiveAt): return "host_waits_for_recovery \(entryHash) \(effectiveAt)"
+                case let .waitForRecovery(entryHash, effectiveAt): return "wait_for_recovery \(entryHash) \(effectiveAt)"
+                case let .reconnect(needBefore): return "reconnect \(needBefore.map { String($0) } ?? "null")"
+                case .retryLater: return "retry_later"
+                case .stop: return "stop"
+                }
+            }
+            var waits = 0
+            for c in refusals {
+                let error = js(o(c["error"]))
+                guard let next = c["next"] as? [String: Any] else {
+                    try throwsCode("malformed") { _ = try refusedNextStep(errorJson: error) }
+                    continue
+                }
+                var want = s(next["type"])
+                switch want {
+                case "host_waits_for_recovery", "wait_for_recovery":
+                    want += " \(s(next["entry_hash"])) \(u(next["effective_at"]))"
+                    if s(next["type"]) == "host_waits_for_recovery" { waits += 1 }
+                case "reconnect":
+                    want += " " + ((next["need_before"] as? NSNumber).map { String($0.uint64Value) } ?? "null")
+                default: break
+                }
+                try eq(named(try refusedNextStep(errorJson: error)), want, s(c["case"]))
+            }
+            try eq(waits, 2)
+        }
         check("the log's durable snapshot restores against the app's anchors") {
             let log = try logL()
             _ = try log.extend(entries: [entry("R7")], now: now)
@@ -3712,18 +3751,22 @@ final class ConformanceTests: XCTestCase {
             try eq(listed > 0, true, "a result listing the session")
         }
 
-        // Every workspaces, browse and workspace_deleted result of the
-        // vectors (results; host.workspaces) through hostWorkResultAnswers,
-        // as the answer to its request (workspace_list,
-        // workspace_browse_subdirectory and workspace_delete, whose id, host,
-        // directory and workspace every result of that kind names): it
-        // answers exactly when it is valid.
+        // Every workspaces, browse, workspace_deleted, launch and
+        // launch_report result of the vectors (results; host.workspaces,
+        // host.agent_options) through hostWorkResultAnswers, as the answer to
+        // its request (workspace_list, workspace_browse_subdirectory,
+        // workspace_delete, recover_launch and launch_report, whose id, host,
+        // directory, workspace and launch every result of that kind names):
+        // it answers exactly when it is valid. A launch's refusal is a
+        // string: settings_args (the agent's arguments passing --settings, in
+        // every mode) apart from settings_key (a key found in settings).
         check("host work: workspace results read as the core reads them (host.workspaces)") {
             for (kind, name, count) in [
                 ("workspaces", "workspace_list", 73),
                 ("browse", "workspace_browse_subdirectory", 44),
                 ("workspace_deleted", "workspace_delete", 6),
                 ("launch", "recover_launch", 22),
+                ("launch_report", "launch_report", 78),
             ] {
                 guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
                     throw Failure(description: "\(name) missing")
@@ -3737,6 +3780,12 @@ final class ConformanceTests: XCTestCase {
                     try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(o(r["result"]))), r["valid"] as! Bool, s(r["name"]))
                 }
             }
+            let refused = a(requests["results"]).map(o)
+                .filter { ($0["valid"] as! Bool) && s(o(o($0["result"])["result"])["kind"]) == "launch_report" }
+                .map { o(o(o($0["result"])["result"])["report"]) }
+                .filter { ($0["refusal"] as? String) == "settings_args" }
+                .map { [s(o($0["auth"])["mode"]), s(o($0["auth"])["check"])] }
+            try eq(refused, [["oauth", "refused"], ["credentials", "refused"], ["none", "refused"], ["env", "refused"]], "settings_args")
         }
 
         // host_routes' workspace form (include_workspace: true; Astation's
@@ -4690,7 +4739,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 197)
+        XCTAssertEqual(passed, 198)
     }
 }
 

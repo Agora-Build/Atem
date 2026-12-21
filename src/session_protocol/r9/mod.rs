@@ -471,15 +471,16 @@ pub struct R9Host {
     /// `work_cancel` are still taken: stops (ruling T27a; `work_cancel` by
     /// the ruling of 2026-12-18), when the runtime can serve them.
     host_work_stops: bool,
-    /// `host.delegated`, `host.alerts`, `host.senders`,
-    /// `host.native_mail` and `host.task_hints` (the last four only with
-    /// `delegated`), as the runtime turned them on at its start (its opt-in
-    /// or the debug-only hook); listed only with hosting on.
+    /// `host.delegated`, `host.alerts`, `host.senders` and
+    /// `host.native_mail` (the last three only with `delegated`), as the
+    /// runtime turned them on at its start (its opt-in or the debug-only
+    /// hook); listed only with hosting on. `host.task_hints` has no switch:
+    /// it is listed with `host.delegated`
+    /// ([`R9Host::task_hints_advertised`]).
     delegated: bool,
     alerts: bool,
     senders: bool,
     native_mail: bool,
-    task_hints: bool,
     /// The Station's messages to this host go to the Station link
     /// ([`R9Host::relay_message`]): with `delegated`, and with the
     /// runtime's control feeds on without it (`HostFeatures::controls`: an
@@ -869,13 +870,6 @@ impl R9Host {
         self.native_mail = native_mail;
     }
 
-    /// The runtime's `host.task_hints` (designs/offline-tasks.md §4.4;
-    /// the debug hook only, for now). It requires `delegated`
-    /// ([`R9Host::set_delegated_features`]).
-    pub fn set_task_hints_feature(&mut self, task_hints: bool) {
-        self.task_hints = task_hints;
-    }
-
     /// The runtime's control feeds (`HostFeatures::controls`): the
     /// Station's messages to this host are taken for its Station link.
     /// `delegated` needs it; an opted-out host that keeps a control state
@@ -919,13 +913,14 @@ impl R9Host {
         self.host_work_enabled && self.delegated && self.alerts
     }
 
-    /// Whether this host's welcome lists `host.task_hints`: hosting on, and
-    /// the hook's `host.delegated` and `host.task_hints`. The one rule for
-    /// the welcome and the making (signing and first send) of `task_status`
-    /// hints (designs/offline-tasks.md §4.4), so the two can't disagree;
-    /// hints already made are resent whatever it says then.
+    /// Whether this host's welcome lists `host.task_hints`: hosting on and
+    /// `host.delegated` (in every build: task hints exist only for delegated
+    /// native tasks). The one rule for the welcome and the making (signing
+    /// and first send) of `task_status` hints (designs/offline-tasks.md
+    /// §4.4), so the two can't disagree; hints already made are resent
+    /// whatever it says then.
     fn task_hints_advertised(&self) -> bool {
-        self.host_work_enabled && self.delegated && self.task_hints
+        self.host_work_enabled && self.delegated
     }
 
     /// The features a welcome lists: the one source of what this host takes
@@ -978,7 +973,7 @@ impl R9Host {
                 features.push(atem_client::session::host_work::ALERTS_FEATURE.to_owned());
             }
             // A native task's `task_status` push hints to its sender
-            // (designs/offline-tasks.md §4.4): the debug hook only, for now.
+            // (designs/offline-tasks.md §4.4), wherever `host.delegated` is.
             if self.task_hints_advertised() {
                 features.push(atem_client::session::host_work::TASK_HINTS_FEATURE.to_owned());
             }
@@ -1121,7 +1116,6 @@ impl R9Host {
             alerts: false,
             senders: false,
             native_mail: false,
-            task_hints: false,
             station: false,
             unlock: false,
             unlock_calls: VecDeque::new(),
@@ -1306,10 +1300,8 @@ impl R9Host {
             self.push
                 .link_up(push_suppressed(parts), parts.now.host.wall_ms);
             // The tasks' facts kept while the link was down: signed now, as
-            // each would have been (`task_status` reads its rules again).
-            for fact in self.push.take_pending_tasks() {
-                self.task_status(&fact, parts);
-            }
+            // room allows (the rest wait for it, `sign_waiting_tasks`).
+            self.sign_waiting_tasks(parts);
         }
         effects
     }
@@ -3289,7 +3281,9 @@ impl R9Host {
     /// settled while either holds is never hinted for it later. While the
     /// link is down nothing is signed: the task's latest fact waits and is
     /// signed when the link returns ([`R9Host::link_up`]), its `created_at`
-    /// then, so the relay's skew bound never refuses it for the outage.
+    /// then, so the relay's skew bound never refuses it for the outage. A
+    /// new task's fact finding no room waits too, signed as room frees
+    /// ([`R9Host::sign_waiting_tasks`]). Only a recipient's fact waits.
     pub fn task_status<J: Journal>(
         &mut self,
         fact: &push::TaskStatusFact,
@@ -3298,11 +3292,50 @@ impl R9Host {
         if !self.task_hints_advertised() {
             return;
         }
-        self.push.suppress(push_suppressed(parts));
-        if !self.push.link_is_up() {
+        if let Some(why) = push_suppressed(parts) {
+            self.push.suppress(Some(why));
+            eprintln!(
+                "atem runtime: r9: push: task hint {}: no hint ({why})",
+                fact.hint_id
+            );
+            return;
+        }
+        self.push.suppress(None);
+        let DeviceList::Open { m, .. } = &parts.list else {
+            return;
+        };
+        if atem_client::push::task_hint_recipient(m.membership(), &fact.device_id).is_none() {
+            eprintln!(
+                "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding control); no hint",
+                fact.hint_id, fact.device_id
+            );
+            self.push.drop_pending_task(&fact.hint_id);
+            return;
+        }
+        if !self.push.task_signable(&fact.hint_id) {
             self.push.defer_task(fact.clone());
             return;
         }
+        self.sign_task(fact, parts);
+    }
+
+    /// The facts waiting ([`push::HostPush::defer_task`]) that can be
+    /// signed now, each signed in turn: at the link's return and at each
+    /// pass, a tracked task's at once and new tasks' in order while there is
+    /// room (an acknowledged task's slot, or one whose window ended). Only
+    /// while the welcome lists `host.task_hints`.
+    fn sign_waiting_tasks<J: Journal>(&mut self, parts: &mut Parts<'_, J>) {
+        if !self.task_hints_advertised() {
+            return;
+        }
+        while let Some(fact) = self.push.next_pending_task() {
+            self.sign_task(&fact, parts);
+        }
+    }
+
+    /// Signs `fact`'s hint now (the link is up and there is room): its
+    /// recipient read again at the head.
+    fn sign_task<J: Journal>(&mut self, fact: &push::TaskStatusFact, parts: &mut Parts<'_, J>) {
         let wall = parts.now.host.wall_ms;
         let DeviceList::Open { m, .. } = &parts.list else {
             return;
@@ -3797,6 +3830,9 @@ impl R9Host {
         }
         self.push_recipients(parts);
         self.push.tick(push_suppressed(parts), wall);
+        // Task facts waiting for room: signed as acknowledgments and ended
+        // windows free it.
+        self.sign_waiting_tasks(parts);
         // A custodian promoted while an unlock is open gets its hint
         // (unlock custody: "the host resends the hints when its custodian
         // set changes").

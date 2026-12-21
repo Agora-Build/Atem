@@ -722,7 +722,8 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
 /// request in the mode (check `key`); each refusal (`no_key` and the
 /// `cred_*` codes) spawns nothing, reports its code and fails the launch
 /// with its words; a key in the settings refuses `settings_key` before any
-/// read; a profile passing `--settings` takes no `credentials` launch.
+/// read; a launch whose arguments pass `--settings` (`CLAUDE_CLI_ARGS`) is
+/// refused `settings_args` before any read.
 #[test]
 fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
     use crate::runtime::cred_launch::CredRefused;
@@ -733,6 +734,7 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         // A relative `HOME`: the agent resolves it in its workspace.
         let rel_env = rig.root.join("rel.env");
         aa_private(&rel_env, "HOME=relhome\n");
+        let set_env = aa_settings_env(&rig);
         aa_configure_with(
             &mut rig,
             &format!(
@@ -741,7 +743,7 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
                  \"oauth\"]\nenv_names = [\"HOME\", \"CLAUDE_CLI_BIN\", \"FAKE_AUTH_FILE\", \
                  \"FAKE_LOGIN_CODE\"]\nenv_file = {claude_env:?}\n[[profiles]]\nid = \"set\"\nrevision \
                  = 1\nlabel = \"Set\"\nprovider = \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth \
-                 = [\"credentials\"]\nargs = [\"--settings\", \"/etc/agent.json\"]\n[[profiles]]\nid = \
+                 = [\"credentials\"]\nenv_names = [\"CLAUDE_CLI_ARGS\"]\nenv_file = {set_env:?}\n[[profiles]]\nid = \
                  \"rel\"\nrevision = 1\nlabel = \"Rel\"\nprovider = \"claude\"\nprincipals = \
                  [\"member:dev-phone\"]\nauth = [\"credentials\"]\nenv_names = [\"HOME\"]\nenv_file = \
                  {rel_env:?}\n",
@@ -973,16 +975,11 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         assert_eq!(aa_take(&mut rig, &id).request_id, id, "queued again");
         assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
 
-        // `--settings` in the args: no `credentials` launch.
-        let id = aa_id();
-        let req = aa_launch_req(&rig, &id, "set", Some(AuthMode::Credentials), None);
-        assert_eq!(
-            aa_ask(&mut rig, &phone, &req),
-            Err(aa_refused(
-                "forbidden",
-                Some(crate::runtime::agent_auth::CREDENTIALS_SETTINGS_ARG)
-            ))
-        );
+        // `--settings` in its arguments (`CLAUDE_CLI_ARGS`): refused
+        // `settings_args` before the spawn, nothing read.
+        let reads = creds.asked.lock().unwrap().len();
+        aa_settings_args(&mut rig, &phone, "set", AuthMode::Credentials);
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
         // A mode the profile doesn't list.
         let req = aa_launch_req(&rig, &aa_id(), "claude", Some(AuthMode::Credentials), None);
         assert_eq!(
@@ -1142,32 +1139,75 @@ fn aa_no_repo_config_keeps_the_checks_and_the_login_out_of_the_workspace() {
     });
 }
 
-/// A profile whose `args` pass `--settings` takes no `oauth` launch: a
-/// settings file no check reads could set a key. Its other modes launch.
+/// An environment file whose `CLAUDE_CLI_ARGS` pass Claude Code a settings
+/// file (a profile's own `args` passing one don't load).
+fn aa_settings_env(rig: &LocalRig) -> PathBuf {
+    let path = rig.root.join("settings.env");
+    aa_private(
+        &path,
+        "CLAUDE_CLI_ARGS=--verbose --settings /etc/agent.json\n",
+    );
+    path
+}
+
+/// `a`'s launch of `profile` in `mode`, its arguments passing `--settings`
+/// (`CLAUDE_CLI_ARGS`): accepted (`starting`), then refused `settings_args`
+/// before its spawn (designs/agent-auth.md §1, §2; its own refusal, never a
+/// text to match), whatever the mode: its report `refused` with the code,
+/// the launch `failed` with its detail, nothing spawned.
+fn aa_settings_args(rig: &mut LocalRig, a: &Sender, profile: &str, mode: AuthMode) {
+    let id = aa_launch(rig, a, profile, Some(mode), None);
+    let launch = aa_take(rig, &id);
+    let ready = launch
+        .prepare(
+            crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace),
+            crate::runtime::agent_auth::STATUS_TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(
+        ready.decision,
+        Decision::Refuse(Refusal::SettingsArgs),
+        "{mode:?}"
+    );
+    assert!(ready.refused.is_none(), "{mode:?}");
+    // As the runtime hands it back (`server.rs`): the code, and its detail.
+    let detail = crate::runtime::agent_auth::SETTINGS_ARGS_DETAIL;
+    assert!(rig.bridge.launch_prepared(
+        &id,
+        Prepared::Refused(Refusal::SettingsArgs, Some(detail.into()))
+    ));
+    let report = aa_report(rig, a, &id);
+    assert_eq!(report.auth.mode, mode);
+    assert_eq!(report.auth.check, AuthCheck::Refused);
+    assert_eq!(report.refusal, Some(Refusal::SettingsArgs));
+    assert_eq!(aa_state(rig, &id), LaunchState::Failed);
+    let store = rig.bridge.work.store.as_ref().unwrap();
+    let status = store.launch(&id).unwrap().unwrap().status;
+    assert_eq!(status.detail.as_deref(), Some(detail));
+}
+
+/// A launch whose arguments pass Claude Code a settings file
+/// (`CLAUDE_CLI_ARGS`: a profile's own `args` passing one don't load) is
+/// refused `settings_args` before its spawn in every mode, named or the
+/// profile's default: Atem passes Claude Code its own settings file, which
+/// a second one would replace or be ignored beside.
 #[test]
-fn aa_oauth_is_refused_for_a_profile_passing_settings() {
+fn aa_a_launch_passing_settings_is_refused_settings_args_in_every_mode() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
+        let set_env = aa_settings_env(&rig);
         aa_configure_with(
             &mut rig,
-            "[[profiles]]\nid = \"set\"\nrevision = 1\nlabel = \"Set\"\nprovider = \
-             \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"oauth\", \"none\"]\nargs \
-             = [\"--settings\", \"/etc/agent.json\"]\n",
+            &format!(
+                "[[profiles]]\nid = \"set\"\nrevision = 1\nlabel = \"Set\"\nprovider = \
+                 \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"oauth\", \"none\", \
+                 \"env\"]\nenv_names = [\"CLAUDE_CLI_ARGS\"]\nenv_file = {set_env:?}\n"
+            ),
         );
         let phone = aa_phone(&mut rig);
-        for auth in [Some(AuthMode::Oauth), None] {
-            let id = aa_id();
-            let req = aa_launch_req(&rig, &id, "set", auth, None);
-            assert_eq!(
-                aa_ask(&mut rig, &phone, &req),
-                Err(aa_refused(
-                    "forbidden",
-                    Some(crate::runtime::agent_auth::OAUTH_SETTINGS_ARG)
-                )),
-                "{auth:?}"
-            );
+        for mode in [AuthMode::Oauth, AuthMode::None, AuthMode::Env] {
+            aa_settings_args(&mut rig, &phone, "set", mode);
         }
-        aa_launch(&mut rig, &phone, "set", Some(AuthMode::None), None);
     });
 }
 

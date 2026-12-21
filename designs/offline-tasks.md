@@ -93,13 +93,14 @@ turn once at the restart; a re-verify retiring an unadmitted object;
 SIGKILL after a page's commit, after an admission's, and after a
 rollback's; the feature off and controls only; the gate on a LAN and with
 a native mailbox announced; forged, misrouted and unauthorized objects).
-Rows 4 to 8 are built. **Row 9 is built** (2026-12-20), behind the debug
-hook's `host.task_hints` until Atem and Astation turn it on together: the
-`task_status` push hint (§4.4; session-v1 R9.9, host-work-v1 §11.5 "The
-task hint", whose readings are Atem's, for Astation's agreement: the
-identity carries the hint's `created_at`, a later hint dominates, the
-sealed state and detail's bounds, the recipient rule), with its vectors,
-the independent checker, the bindings and the host; and **row 10**, the
+Rows 4 to 8 are built. **Row 9 is built** (2026-12-20) and **on in every
+build** wherever `host.delegated` is (2026-12-21; Astation's Station and
+apps take the hint, #120 7899896242): the `task_status` push hint (§4.4;
+session-v1 R9.9, host-work-v1 §11.5 "The task hint", whose readings are
+Atem's, for Astation's agreement: the identity carries the hint's
+`created_at`, a later hint dominates, the sealed state and detail's
+bounds, the recipient rule), with its vectors, the independent checker,
+the bindings and the host; and **row 10**, the
 documents. The final review's round (2026-12-16): rule 8's
 budget shared by the host's two mailboxes (§2.4), a rollback task taking
 its native's early stops (§3.5), a native's waiting objects holding its
@@ -938,16 +939,23 @@ the clients' first, so it ships with its own feature, which Atem and
 Astation enable together. Agreed in principle with Astation, #120
 7689760742 (item 11): it builds on Astation's outcome-hint ingress
 (Astation `remote_api/push_ingress/outcome_stages.rs`). **Built (§8 row
-9), behind the debug hook only** (`host.task_hints`; no release build
-lists it yet): the body, its seal, verifiers and vectors in the shared
-core, the bindings' reading of it, and the host (session-v1 R9.9,
+9) and on in every build** (2026-12-21: listed wherever `host.delegated`
+is, with hosting on; Astation's Station, on station-dev, and its apps take
+it, #120 7899896242): the body, its seal, verifiers and vectors in the
+shared core, the bindings' reading of it, and the host (session-v1 R9.9,
 "`task_status` hint"; host-work-v1 §11.5, "The task hint"). Where this
 section is silent, Atem's readings, for Astation's agreement: a hint's
 identity carries its `created_at` (a task's two hints share the `hint_id`
 and differ there; the ack names it), a task's later hint dominates its
 earlier one, the sealed state is the task's when the hint is signed (any
-but `outcome_unknown`), the detail is at most 256 bytes, cut by the host,
-and the hint goes only while the sender holds `control` at the head.
+but `outcome_unknown`), the detail is at most 256 bytes, cut by the host
+(line breaks a space, other control and format characters left out, no
+white space at either end), and the hint goes only while the sender holds
+`control` at the head. The host's bounds: 64 tasks' hints tracked; a new
+task's fact finding no room, or any fact while the link is down, waits
+(1,024 tasks' latest facts at most, the oldest dropped past that) and is
+signed as room frees, in order; a fact for a device that is no recipient
+never waits.
 
 ## 5. Copies
 
@@ -1112,7 +1120,7 @@ facts are sealed.
 |---|---|---|
 | `host.native_mail` | welcome, with `host.delegated` | The host reads natives' sealed objects from its native mailbox; the phone may seal to it while offline |
 | `host.native_mail` | `host_features` announcement | The Station adds `heads.native_mailbox` on that connection (its second announcement per link, §2.4) |
-| `host.task_hints` (stage 2) | welcome | The host signs `task_status` hints |
+| `host.task_hints` (stage 2) | welcome, with `host.delegated` (every build) | The host signs `task_status` hints |
 
 The phone offers offline sending to a host whose last welcome listed
 `host.native_mail` and whose `host_enc_key` its list holds. A cached welcome

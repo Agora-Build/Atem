@@ -1035,7 +1035,6 @@ impl HostBridge {
             .set_delegated_features(self.features.delegated, self.features.alerts);
         self.r9.set_senders_feature(self.features.senders);
         self.r9.set_native_mail_feature(self.features.native_mail);
-        self.r9.set_task_hints_feature(self.features.task_hints);
         self.r9.set_station_feature(self.features.controls);
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
@@ -2720,17 +2719,6 @@ impl HostBridge {
                 };
                 let mode = p.auth_mode(*auth).map_err(unapproved)?;
                 let launch_model = p.launch_model(model.as_deref()).map_err(unapproved)?;
-                // A settings file in its args, which no settings check
-                // reads, could set a key: no `oauth` or `credentials` for
-                // it (§2).
-                if p.passes_settings()
-                    && let Some(why) = crate::runtime::agent_auth::settings_arg_refusal(mode)
-                {
-                    return Err(HostWorkError {
-                        code: "forbidden",
-                        detail: Some(why.into()),
-                    });
-                }
                 // A launch naming neither digests as before them.
                 let digest = match (auth, model) {
                     (None, None) => serde_json::to_vec(&(

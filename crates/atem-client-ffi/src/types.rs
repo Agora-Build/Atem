@@ -280,6 +280,12 @@ data_enum! {
         /// This device is behind a pending recovery: show it, retry after
         /// `effective_at`.
         WaitForRecovery { entry_hash: String, effective_at: u64 },
+        /// `busy` naming a recovery: the host was paired during the
+        /// account's recovery and waits for it (#234 item 2), usable once
+        /// the recovery `entry_hash` (lowercase hex) takes effect at
+        /// `effective_at` (ms, the host's clock; earlier once a manager
+        /// approves it): show when the host becomes usable, retry after it.
+        HostWaitsForRecovery { entry_hash: String, effective_at: u64 },
         /// `busy`: retry later.
         RetryLater,
         /// Show the error; don't loop.

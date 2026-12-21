@@ -1328,6 +1328,14 @@ impl Server {
                 if let Err(error) = crate::session::check_env(&env.to_os()) {
                     return self.error(id, error, "launch");
                 }
+                // Atem passes Claude Code its own `--settings` (chat and
+                // approvals): a second one is refused, nothing started
+                // (designs/agent-auth.md §1).
+                if provider == Provider::Claude
+                    && super::agent_auth::claude_args_pass_settings(&env, &args)
+                {
+                    return self.error(id, super::agent_auth::LOCAL_SETTINGS_ARGS, "launch");
+                }
                 if self.live_count() + self.launching >= crate::session::MAX_LIVE {
                     return self.error(
                         id,
@@ -2422,12 +2430,21 @@ impl Server {
                             decision: Decision::Refuse(refusal),
                             refused,
                             ..
-                        })) => (
-                            request,
-                            Err(AuthRefused.into()),
-                            true,
-                            Some(Prepared::Refused(refusal, refused.map(|r| r.detail()))),
-                        ),
+                        })) => {
+                            // A `credentials` refusal and `settings_args`
+                            // say why in the launch's `detail` too.
+                            let detail = refused.map(|r| r.detail()).or_else(|| {
+                                (refusal
+                                    == atem_client::session::agent_options::Refusal::SettingsArgs)
+                                    .then(|| super::agent_auth::SETTINGS_ARGS_DETAIL.to_string())
+                            });
+                            (
+                                request,
+                                Err(AuthRefused.into()),
+                                true,
+                                Some(Prepared::Refused(refusal, detail)),
+                            )
+                        }
                         Ok(Ok(Ready {
                             env,
                             decision: Decision::SignIn,

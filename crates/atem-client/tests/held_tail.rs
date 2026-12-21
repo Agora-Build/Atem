@@ -401,6 +401,65 @@ fn chain(more: &[&str]) -> Vec<String> {
     E.iter().chain(more).map(|l| l.to_string()).collect()
 }
 
+/// When R7 takes effect on the waiting host's clock, in `hello_refusals`.
+const EFFECTIVE_AT: u64 = 1_793_350_600_000;
+
+/// A session `error` as a host sends it (`{"type":"session","data":…}`),
+/// answering hello `11111111-…`; `fields` beside `code`.
+fn session_error(code: &str, fields: Value) -> Value {
+    let mut data = json!({"v": 1, "op": "error", "id": "22222222-2222-4222-8222-222222222222",
+        "re": "11111111-1111-4111-8111-111111111111", "code": code});
+    for (k, v) in fields.as_object().unwrap() {
+        data[k] = v.clone();
+    }
+    json!({"type": "session", "data": data})
+}
+
+/// The hello refusals and the next step a client takes after each
+/// (`connect::NextStep::for_refusal`; the bindings' `refused_next_step`).
+fn hello_refusals() -> Value {
+    let r7 = parse(&log_entries()["R7"]).hash().to_hex();
+    let waits = "this host waits for the account's recovery";
+    json!([
+        {"case": "a host paired during the account's recovery waits for it: busy with the recovery's entry_hash and effective_at",
+         "error": session_error("busy", json!({"detail": waits, "entry_hash": r7, "effective_at": EFFECTIVE_AT})),
+         "next": {"type": "host_waits_for_recovery", "entry_hash": r7, "effective_at": EFFECTIVE_AT}},
+        {"case": "the same with no detail: the fields decide",
+         "error": session_error("busy", json!({"entry_hash": r7, "effective_at": EFFECTIVE_AT})),
+         "next": {"type": "host_waits_for_recovery", "entry_hash": r7, "effective_at": EFFECTIVE_AT}},
+        {"case": "a plain busy: retry later",
+         "error": session_error("busy", json!({"detail": "journal halted; restart Atem"})),
+         "next": {"type": "retry_later"}},
+        {"case": "busy with an entry_hash alone: a plain busy",
+         "error": session_error("busy", json!({"detail": waits, "entry_hash": r7})),
+         "next": {"type": "retry_later"}},
+        {"case": "busy with an effective_at alone: a plain busy",
+         "error": session_error("busy", json!({"detail": waits, "effective_at": EFFECTIVE_AT})),
+         "next": {"type": "retry_later"}},
+        {"case": "this device the subject of the pending recovery: recovery_pending, its own wait",
+         "error": session_error("recovery_pending", json!({"entry_hash": r7, "effective_at": EFFECTIVE_AT})),
+         "next": {"type": "wait_for_recovery", "entry_hash": r7, "effective_at": EFFECTIVE_AT}},
+        {"case": "recovery_pending without its effective_at: stop",
+         "error": session_error("recovery_pending", json!({"entry_hash": r7})),
+         "next": {"type": "stop"}},
+        {"case": "membership_invalid naming an earlier window: reconnect with it",
+         "error": session_error("membership_invalid", json!({"detail": "gap", "need_before": 3})),
+         "next": {"type": "reconnect", "need_before": 3}},
+        {"case": "membership_incomplete: reconnect",
+         "error": session_error("membership_incomplete", json!({})),
+         "next": {"type": "reconnect", "need_before": null}},
+        {"case": "unauthorized: stop",
+         "error": session_error("unauthorized", json!({"detail": "removed"})),
+         "next": {"type": "stop"}},
+        {"case": "busy with an entry_hash that isn't one: the record isn't read",
+         "error": session_error("busy", json!({"detail": waits, "entry_hash": "R7", "effective_at": EFFECTIVE_AT})),
+         "next": null},
+        {"case": "busy with an effective_at that isn't an integer: the record isn't read",
+         "error": session_error("busy", json!({"detail": waits, "entry_hash": r7, "effective_at": "tomorrow"})),
+         "next": null},
+    ])
+}
+
 /// The file: this module's entries and the expected verdicts.
 fn file() -> Value {
     let entries: Vec<Value> = generate()
@@ -415,7 +474,7 @@ fn file() -> Value {
         "name": NAME,
         "kind": "vectors",
         "requires": "r9",
-        "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire.",
+        "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire. hello_refusals: a host's refusal of a hello (its session error as sent) and the next step a client takes (connect::NextStep::for_refusal, the bindings' refused_next_step): a busy carrying both R7's entry_hash and effective_at is a host paired during the account's recovery waiting for it (host_waits_for_recovery, usable at effective_at on its clock or once a manager approves R7), a busy with either alone or neither retry_later, recovery_pending (this device R7's subject) wait_for_recovery or stop, membership_invalid with need_before and membership_incomplete reconnect, anything else stop; next null: a record the client doesn't read as a session error (malformed).",
         "entries": entries,
         "chains": [
             {"case": "the subject's add_host and host_enc_key wait behind R7: held",
@@ -503,6 +562,7 @@ fn file() -> Value {
              "carry": ["N8", "H9_add_host_b", "H10_host_enc_key_b", "A11_approve", "V12_veto_after_approve"],
              "head": "V12_veto_after_approve", "recovery": {"state": "active", "reason": "approved"}, "stop": null},
         ],
+        "hello_refusals": hello_refusals(),
     })
 }
 
@@ -737,4 +797,56 @@ fn refusals() {
         ran += 1;
     }
     assert_eq!(ran, 4);
+}
+
+/// `hello_refusals`: each refusal read as the connection reads its first
+/// record, and the next step it gives.
+#[test]
+fn hello_refusals_give_their_next_step() {
+    use atem_client::connect::NextStep;
+    use atem_client::session::r9::Incoming;
+    let file = load(NAME);
+    let mut ran = 0;
+    let mut waits = 0;
+    for case in file["hello_refusals"].as_array().unwrap() {
+        let name = case["case"].as_str().unwrap();
+        let text = case["error"].to_string();
+        let read = Incoming::parse(text.as_bytes());
+        let want = &case["next"];
+        if want.is_null() {
+            assert!(read.is_err(), "{name}: {read:?}");
+            ran += 1;
+            continue;
+        }
+        let Ok(Incoming::Error(error)) = read else {
+            panic!("{name}: {read:?}");
+        };
+        let hash = |v: &Value| Hash32::from_hex(v.as_str().unwrap()).unwrap();
+        let expected = match want["type"].as_str().unwrap() {
+            "host_waits_for_recovery" => {
+                waits += 1;
+                NextStep::HostWaitsForRecovery {
+                    entry_hash: hash(&want["entry_hash"]),
+                    effective_at: want["effective_at"].as_u64().unwrap(),
+                }
+            }
+            "wait_for_recovery" => NextStep::WaitForRecovery {
+                entry_hash: hash(&want["entry_hash"]),
+                effective_at: want["effective_at"].as_u64().unwrap(),
+            },
+            "reconnect" => NextStep::Reconnect {
+                need_before: want["need_before"].as_u64(),
+            },
+            "retry_later" => NextStep::RetryLater,
+            "stop" => NextStep::Stop,
+            other => panic!("{name}: next {other}"),
+        };
+        assert_eq!(NextStep::for_refusal(&error), expected, "{name}");
+        // The recovery a waiting host names is R7, the one it holds behind.
+        if let NextStep::HostWaitsForRecovery { entry_hash, .. } = expected {
+            assert_eq!(entry_hash, parse(&log_entries()["R7"]).hash(), "{name}");
+        }
+        ran += 1;
+    }
+    assert_eq!((ran, waits), (12, 2));
 }

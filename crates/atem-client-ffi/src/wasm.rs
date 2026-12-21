@@ -1509,6 +1509,17 @@ pub fn host_work_request_valid(message_json: String) -> bool {
 /// and answers a whole host-work request: the connection's reader and
 /// request correlation, not its channel binding (`attachment_gen`,
 /// `channel_id`).
+/// What a client does after the host refused its hello with `errorJson`
+/// (a refused connection's `errorJson`): its `next`, `{type, …}`; a `busy`
+/// naming a recovery is `{type: "host_waits_for_recovery", entryHash,
+/// effectiveAt}`, a host waiting for the account's recovery (#234 item 2).
+/// Throws `malformed` for what the connection would not read as a session
+/// `error`.
+#[wasm_bindgen(js_name = refusedNextStep)]
+pub fn refused_next_step(error_json: String) -> JsResult<JsValue> {
+    ok(crate::connection::refused_next_step(error_json))
+}
+
 #[wasm_bindgen(js_name = hostWorkResultAnswers)]
 pub fn host_work_result_answers(request_json: String, result_json: String) -> bool {
     crate::host_work::host_work_result_answers(request_json, result_json)
