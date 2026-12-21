@@ -1937,6 +1937,34 @@ fn runtime_check_flags_settings_in_cli_args() {
     assert!(check("codex", "CODEX_CLI_ARGS", "--settings x").is_none());
 }
 
+/// `atem runtime check` flags a Codex profile approving `credentials`
+/// whose `CODEX_CLI_ARGS` would take Codex past the key proxy (every such
+/// launch is refused `codex_args`), with the launch's own text and never
+/// the value; the same arguments in a profile without `credentials`, and
+/// harmless ones, pass.
+#[test]
+fn runtime_check_flags_codex_args_in_a_credentials_profile() {
+    let check = |auth: &str, value: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = dir.path().join("vars.json");
+        private(&vars, &format!(r#"{{"CODEX_CLI_ARGS": "{value}"}}"#));
+        let extra = format!(
+            "auth = {auth}\nenv_names = [\"CODEX_CLI_ARGS\"]\nenv_file = {:?}",
+            vars.to_str().unwrap()
+        );
+        private(&dir.path().join("runtime.toml"), &config("codex", &extra));
+        crate::runtime::host_work::validate(dir.path())
+            .err()
+            .map(|e| format!("{e:#}"))
+    };
+    let error = check(r#"["credentials"]"#, "-c model_provider=secretcorp").expect("refused");
+    assert!(error.contains("checking profile `agent`"), "{error}");
+    assert!(error.contains(CODEX_ARGS_DETAIL), "{error}");
+    assert!(!error.contains("secretcorp"), "{error}");
+    assert!(check(r#"["credentials"]"#, "--search").is_none());
+    assert!(check(r#"["oauth"]"#, "-c model_provider=secretcorp").is_none());
+}
+
 /// Codex loads `$CODEX_HOME/.env` (else `$HOME/.codex/.env`) over its
 /// environment, every name but the `CODEX_` ones: one naming a proxy
 /// variable (`NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, any case,

@@ -76,7 +76,9 @@ mode only (`-c` is how a user picks Codex's settings in the others): a
 and a Codex `credentials` launch whose arguments pass one anyway (the
 agent's environment's `CODEX_CLI_ARGS`) is refused before its spawn with
 `codex_args` (its report `refused` with the code, the launch `failed` with
-a detail).
+a detail); `atem runtime check` flags such a profile's `CODEX_CLI_ARGS`
+with the launch's text, never the value, as it does Claude Code's
+`CLAUDE_CLI_ARGS` passing `--settings`.
 
 These fields are launch settings, under the profile `revision` rule of
 [agent-hosting.md](agent-hosting.md) §2 ("Reloads"): raise `revision` when
