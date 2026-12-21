@@ -3444,9 +3444,11 @@ Also Atem's, from building the host's side (PR B):
 - an open key need (no current `K`, no state, `on` asked for, a migration
   not reported yet) holds the runtime's idle exit as unlock custody's
   rotation does (at most 30 minutes: hints go and managers reach the host
-  only while it runs), and with no runtime `atem status` says the runtime
-  asks while it runs (`atem runtime start`); at most 16 custodian calls
-  wait for the agent, then `busy`;
+  only while it runs); a status the agent can't give (no agent, a damaged
+  book, a failed read) and rows held for the owner hold nothing (`Memory
+  key:` says why); with no runtime `atem status` says the runtime migrates
+  and asks the managers (`atem runtime start`), never that either is under
+  way; at most 16 custodian calls wait for the agent, then `busy`;
 - an incoming v1 key message on the link (`encryptionMode`, `keyGrant`,
   `keyRequest`, `encryptionMigrationComplete`) is dropped with one
   runtime.log line per kind per socket, unanswered;

@@ -336,12 +336,10 @@ pub fn status_line(
     use atem_client::account_key::KeyNeed;
     let asking = |line: String| match asked {
         Some(0) => format!(
-            "{line}; no manager asked yet: no custodian is at the head, or the link is down"
+            "{line}; no manager asked yet: no custodian is at the head, the link is down, or hints wait (the device list's recovery, a halted journal)"
         ),
         Some(n) => format!("{line}; {n} manager{} asked", if n == 1 { "" } else { "s" }),
-        None => {
-            format!("{line}; Atem's runtime asks the managers while it runs: atem runtime start")
-        }
+        None => format!("{line}; {NO_RUNTIME}"),
     };
     let mut line = match status.current_kid.as_deref() {
         None => "none yet (the account has no K backup; a manager creates the key)".to_string(),
@@ -360,11 +358,17 @@ pub fn status_line(
                 "waiting for a manager's signed state ({})",
                 asking(format!("key {kid}"))
             ),
+            Some(KeyNeed::On) if asked.is_none() => {
+                format!("{kid} (migrated; waiting for a manager's on: {NO_RUNTIME})")
+            }
             Some(KeyNeed::On) => {
                 format!("{kid} (migrated; waiting for a manager's on)")
             }
             None => match (status.state, note) {
                 (Some(KeyMode::On), _) => format!("{kid} (on)"),
+                (Some(KeyMode::Enabling), _) if asked.is_none() => {
+                    format!("{kid} (a migration to it is due: {NO_RUNTIME})")
+                }
                 (Some(KeyMode::Enabling), Some(PassNote::Failed(failure))) => format!(
                     "{kid} (migrating to it; the last pass failed {} min ago: {}; tried again in {} min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)",
                     failure.ago_ms / 60_000,

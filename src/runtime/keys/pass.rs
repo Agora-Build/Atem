@@ -65,11 +65,13 @@ impl HostBridge {
     /// 2 of PR B, I4): the host lacks the current kid's `K` or a state, a
     /// manager's `on` is asked for, or a migration isn't reported yet (due,
     /// running, or tried again after a failure). The server holds the exit
-    /// then, for a bounded time, as custody's. Never while the last pass
-    /// held plain rows for the owner's decision (nothing the runtime does
-    /// moves that).
+    /// then, for a bounded time, as custody's. Never on a status the agent
+    /// can't give now (re-review of PR B, M-1: no agent, a damaged book, a
+    /// failed read: no need, and `Memory key:` says why), nor while the
+    /// last pass held plain rows for the owner's decision (nothing the
+    /// runtime does moves that).
     pub fn keys_holds_runtime(&self) -> bool {
-        if !self.keys_serving() {
+        if !self.keys_serving() || self.keys.unreadable.is_some() {
             return false;
         }
         self.keys.migration.is_running()

@@ -182,12 +182,21 @@ fn each_memory_key_line() {
         format!("{KID} (on)")
     );
     assert_eq!(
-        line(Some(KeyMode::Enabling), true, false, None),
+        line(Some(KeyMode::Enabling), true, false, Some(1)),
         format!("{KID} (migrating to it)")
     );
     assert_eq!(
-        line(Some(KeyMode::Enabling), true, true, None),
+        line(Some(KeyMode::Enabling), true, true, Some(1)),
         format!("{KID} (migrated; waiting for a manager's on)")
+    );
+    // No runtime: nothing migrates or asks (re-review of PR B, M-2).
+    assert_eq!(
+        line(Some(KeyMode::Enabling), true, false, None),
+        format!("{KID} (a migration to it is due: {NO_RUNTIME})")
+    );
+    assert_eq!(
+        line(Some(KeyMode::Enabling), true, true, None),
+        format!("{KID} (migrated; waiting for a manager's on: {NO_RUNTIME})")
     );
     assert_eq!(
         line(None, false, false, Some(2)),
@@ -199,15 +208,13 @@ fn each_memory_key_line() {
     );
     assert_eq!(
         line(None, false, false, None),
-        format!(
-            "waiting for a manager (this host lacks key {KID}; Atem's runtime asks the managers while it runs: atem runtime start)"
-        ),
+        format!("waiting for a manager (this host lacks key {KID}; {NO_RUNTIME})"),
         "no runtime: nothing asks (review 2 of PR B, I4)"
     );
     assert_eq!(
         line(None, false, false, Some(0)),
         format!(
-            "waiting for a manager (this host lacks key {KID}; no manager asked yet: no custodian is at the head, or the link is down)"
+            "waiting for a manager (this host lacks key {KID}; no manager asked yet: no custodian is at the head, the link is down, or hints wait (the device list's recovery, a halted journal))"
         )
     );
     let mut waiting = report(None, true, false).status;
