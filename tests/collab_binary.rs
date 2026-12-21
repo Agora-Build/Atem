@@ -29,6 +29,8 @@ struct Rig {
     context_hook: bool,
     /// `ATEM_TEST_PTY_FAULTS` for the runtime (debug builds' hooks).
     faults: Option<PathBuf>,
+    /// The pinned device list (none: `unstarted_as(false)`).
+    log: Option<TestLog>,
 }
 
 /// `runtime.toml`'s `[workspaces]` with the sandbox's home (canonical) as
@@ -49,8 +51,7 @@ impl Rig {
     }
 
     /// The same sandbox before its runtime starts, to prepare its files.
-    /// The account's encryption is on: vault context needs it (spec
-    /// section 8).
+    /// The account's key is `on`: vault context needs it (spec section 8).
     fn unstarted() -> Self {
         Self::unstarted_as(true)
     }
@@ -60,13 +61,14 @@ impl Rig {
     fn unstarted_as(pinned: bool) -> Self {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
-        write_encryption_mode(&sandbox.config(), "on");
-        if pinned {
+        let log = pinned.then(|| {
             let mut log = TestLog::genesis(ACCOUNT, &secret("collab astation"));
             let seed = secret("collab host");
             log.add_host(HOST, 1, &seed);
             write_pin(&sandbox.config(), &log, HOST, 1, &seed);
-        }
+            write_encryption_mode(&sandbox.config(), &mut log, "on");
+            log
+        });
         // The agents run in `home/<route>`: the workspaces under the root
         // `home`, each route reaching its own (`paths`).
         let mut config = format!(
@@ -101,7 +103,14 @@ paths = ["{route}"]
             config,
             context_hook: false,
             faults: None,
+            log,
         }
+    }
+
+    /// The account key's state (`write_encryption_mode`): `"on"` or `"off"`.
+    fn encryption(&mut self, mode: &str) {
+        let log = self.log.as_mut().expect("a pinned list");
+        write_encryption_mode(&self.sandbox.config(), log, mode);
     }
 
     fn start(&mut self) {
@@ -1016,7 +1025,7 @@ const NEEDS_E2E: &str = "vault context needs end-to-end encryption on";
 fn vault_context_needs_end_to_end_encryption_on() {
     let mut rig = Rig::unstarted();
     rig.context_hook = true;
-    write_encryption_mode(&rig.sandbox.config(), "off");
+    rig.encryption("off");
     rig.start();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
@@ -1053,7 +1062,7 @@ fn vault_context_needs_end_to_end_encryption_on() {
         Value::Null,
         "no reply stored"
     );
-    write_encryption_mode(&rig.sandbox.config(), "on");
+    rig.encryption("on");
     let accepted = rig.agent(&b, 2, &reply);
     assert_eq!(accepted["code"], 0, "{accepted}");
     within("reply submitted", || {
@@ -1090,7 +1099,7 @@ fn a_vault_send_whose_encryption_went_off_before_publication_is_refused() {
         &["--to", "tag:b", "--vault", "v-late:1@1", "late context"],
     );
     assert_eq!(rig.status(&id)["delivery"], "publishing");
-    write_encryption_mode(&rig.sandbox.config(), "off");
+    rig.encryption("off");
     hold_vault(&rig, "v-late:1@1", false);
     within("publication refused", || {
         rig.status(&id)["delivery"] == "refused"

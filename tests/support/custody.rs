@@ -781,8 +781,7 @@ fn write_custody_keys(sandbox: &Sandbox, before_custody: bool) {
             "device_pub": STANDARD.encode(device_pub),
             "device_sign_pub": STANDARD.encode(ed(&DEVICE_SIGN)),
             "unlock_auth_pub": STANDARD.encode(ed(&unlock_seed())),
-            "safety_code": "AAAA-BBBB-CCCC", "transcript": "", "epoch_floor": 1,
-            "account_state": null, "account_epoch": 0
+            "safety_code": "AAAA-BBBB-CCCC", "transcript": ""
         }},
         "pending": {},
         // As every pairing since the cutover starts it (the custody plan's

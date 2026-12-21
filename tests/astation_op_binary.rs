@@ -403,7 +403,7 @@ fn verified_before_lists(config: &std::path::Path, code: &str, keys: Option<&Key
         "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
         "device_pub": device_pub, "device_sign_pub": device_sign_pub,
         "unlock_auth_pub": unlock_auth_pub,
-        "safety_code": code, "epoch_floor": 0, "account_state": null, "account_epoch": 0,
+        "safety_code": code,
     });
     let mut store = json!({"version": 1, "astations": {ASTATION: entry}});
     if home {

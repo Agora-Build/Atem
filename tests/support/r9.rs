@@ -68,6 +68,27 @@ pub fn write_pin(
     std::fs::rename(&tmp, pairing.join("membership.json")).unwrap();
 }
 
+/// Commits `log`'s list in the profile `config` over the one pinned there
+/// (its host kept): `membership.json` and the applied head, as a commit
+/// with no fence writes them. Only while no runtime runs on it.
+pub fn commit_list(config: &Path, log: &TestLog) {
+    let pairing = config.join("pairing");
+    let journal = config.join("runtime").join("journal");
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(pairing.join("membership.json")).unwrap()).unwrap();
+    let head = log.log.head();
+    private_file(
+        &journal.join("membership_applied"),
+        &json!({"seq": head.seq, "hash": head.hash.to_hex()}).to_string(),
+    );
+    let mut state = log.log.to_stored();
+    state["v"] = json!(1);
+    state["host"] = stored["host"].clone();
+    let tmp = pairing.join("membership.json.pin");
+    private_file(&tmp, &state.to_string());
+    std::fs::rename(&tmp, pairing.join("membership.json")).unwrap();
+}
+
 /// The revoked grants' files a pin seeds (`r9::seed_revoked_journal`): the
 /// sidecar, then an empty `revoked_grants`.
 pub fn seed_revoked(journal: &Path) {

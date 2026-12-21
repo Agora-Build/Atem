@@ -418,8 +418,7 @@ impl KbHost {
                 "device_pub": STANDARD.encode(device_pub),
                 "device_sign_pub": STANDARD.encode(ed(&sign)),
                 "unlock_auth_pub": STANDARD.encode(ed(&unlock)),
-                "safety_code": "AAAA-BBBB-CCCC", "transcript": "", "epoch_floor": 1,
-                "account_state": null, "account_epoch": 0
+                "safety_code": "AAAA-BBBB-CCCC", "transcript": ""
             }},
             "pending": {}
         });
