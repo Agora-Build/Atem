@@ -875,13 +875,19 @@ pub(crate) async fn verify_device<U: OpUi>(
 /// the key this host still lacks, or the state it waits for.
 pub(crate) fn key_line(status: &atem_client::account_key::KeyStatus) -> Option<String> {
     use atem_client::account_key::KeyNeed;
-    let kid = status.current_kid.as_deref()?;
+    let Some(kid) = status.current_kid.as_deref() else {
+        // As `atem status` says it (review 2 of PR B, M7).
+        return Some(
+            "The account has no key yet (no K backup in the device list); a manager creates it, and this host asks for it then."
+                .into(),
+        );
+    };
     match status.need? {
         KeyNeed::Grant => Some(format!(
             "This host doesn't hold the account key {kid} yet; it asks the managers, and one that is online sends it."
         )),
         KeyNeed::State => Some(format!(
-            "This host waits for a manager's signed state for the account key {kid}; it asks the managers."
+            "This host waits for a manager's signed state for the account key {kid}; it asks the managers, and one that is online sends it."
         )),
         KeyNeed::On => None,
     }

@@ -41,7 +41,30 @@ pub enum Done {
     /// or the status a get read), when the agent said.
     Answered(Reply, Option<KeyReport>),
     /// A refresh: what counts now, or why the agent couldn't say.
-    Status(Result<KeyReport, String>),
+    Status(Result<KeyReport, Unread>),
+}
+
+/// Why what counts couldn't be read (review 2 of PR B, I2: `atem status`
+/// says which).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    /// No cred agent runs.
+    NoAgent,
+    /// The agent's key book doesn't read (`keys_unreadable`).
+    BookDamaged,
+    /// Any other failure, its text.
+    Failed(String),
+}
+
+impl Unread {
+    fn of(error: anyhow::Error) -> Unread {
+        match error.downcast_ref::<crate::memory::cred_keys::Coded>() {
+            Some(coded) if coded.code == crate::memory::cred_agent::KEYS_UNREADABLE => {
+                Unread::BookDamaged
+            }
+            _ => Unread::Failed(format!("{error:#}")),
+        }
+    }
 }
 
 enum Job {
@@ -74,6 +97,12 @@ impl Carrier {
             tx,
             rx,
         }
+    }
+
+    /// Another agent source (tests).
+    #[cfg(test)]
+    pub fn set_source(&mut self, source: Arc<dyn AgentSource>) {
+        self.source = source;
     }
 
     /// A custodian's op, queued for the agent; past `MAX_KEY_CALLS`
@@ -151,7 +180,9 @@ impl Carrier {
             let _scope = carried.enter();
             let failed = |job: &Job| match job {
                 Job::Call(call) => Done::Answered(busy(call), None),
-                Job::Refresh { .. } => Done::Status(Err("the cred agent's request failed".into())),
+                Job::Refresh { .. } => Done::Status(Err(Unread::Failed(
+                    "the cred agent's request failed".into(),
+                ))),
             };
             let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(source.as_ref(), &job)
@@ -186,7 +217,7 @@ fn run(source: &dyn AgentSource, job: &Job) -> Done {
     let Some(agent) = source.agent() else {
         return match job {
             Job::Call(call) => Done::Answered(busy(call), None),
-            Job::Refresh { .. } => Done::Status(Err("the cred agent isn't running".into())),
+            Job::Refresh { .. } => Done::Status(Err(Unread::NoAgent)),
         };
     };
     match job {
@@ -196,7 +227,7 @@ fn run(source: &dyn AgentSource, job: &Job) -> Done {
             } else {
                 agent.key_status()
             };
-            Done::Status(report.map_err(|error| format!("{error:#}")))
+            Done::Status(report.map_err(Unread::of))
         }
         Job::Call(call) => match &call.op {
             KeysOp::Get(get) => match agent.key_status() {

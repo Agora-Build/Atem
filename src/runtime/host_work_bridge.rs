@@ -4754,6 +4754,12 @@ mod local_tests {
         use atem_client::custody::CustodyObject;
         include!("custody/bridge_tests.rs");
     }
+    /// K rotation v2's keys pass in the bridge (review 2 of PR B, M8),
+    /// beside the rig.
+    mod keys_tests {
+        use super::*;
+        include!("keys/bridge_tests.rs");
+    }
     /// Unlock custody's r9 carrier (#234, the custody plan's row 11),
     /// beside the rig.
     mod custody_unlock_tests {

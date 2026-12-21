@@ -24,17 +24,55 @@ impl HostBridge {
 
     /// `atem status`'s `Memory key:` line (K rotation v2): while a list is
     /// pinned, what the cred agent last said counts, with the custodians the
-    /// open episode asked; `unknown` while the agent can't be read.
+    /// open episode asked and the migration's last failure; `unknown` and
+    /// why while the agent can't be read (review 2 of PR B, I2, I3).
     pub fn keys_status(&self) -> Option<String> {
         if !self.custody_list() {
             return None;
         }
+        let now = host_now().wall_ms;
         Some(match (&self.keys.report, &self.keys.unreadable) {
+            (_, Some(why)) => crate::runtime::keys::unread_line(why),
             (Some(report), None) => {
-                crate::runtime::keys::status_line(&report.status, Some(self.keys.asked.len()))
+                let failure = report.status.current_kid.as_deref().and_then(|kid| {
+                    self.keys.migration.failure(kid).map(|(at, why)| {
+                        crate::runtime::keys::PassFailure {
+                            ago_ms: now.saturating_sub(at),
+                            why,
+                            retry_in_ms: at
+                                .saturating_add(crate::runtime::keys::MIGRATION_RETRY_MS)
+                                .saturating_sub(now),
+                        }
+                    })
+                });
+                crate::runtime::keys::status_line(
+                    &report.status,
+                    Some(self.keys.asked.len()),
+                    failure,
+                )
             }
-            _ => crate::runtime::keys::STATUS_NO_AGENT.to_string(),
+            (None, None) => crate::runtime::keys::STATUS_NOT_READ.to_string(),
         })
+    }
+
+    /// Whether an open key need would be cut short by the idle exit (review
+    /// 2 of PR B, I4): the host lacks the current kid's `K` or a state, a
+    /// manager's `on` is asked for, or a migration isn't reported yet (due,
+    /// running, or tried again after a failure). The
+    /// server holds the exit then, for a bounded time, as custody's.
+    pub fn keys_holds_runtime(&self) -> bool {
+        if !self.keys_serving() {
+            return false;
+        }
+        self.keys.migration.is_running()
+            || self.keys.report.as_ref().is_some_and(|report| {
+                // A migration not reported yet (due now, or again after a
+                // failure) holds it too.
+                !report.status.locked
+                    && (report.status.need.is_some()
+                        || (report.status.state == Some(atem_client::account_key::KeyMode::Enabling)
+                            && report.migration.is_none()))
+            })
     }
 
     /// The keys pass (the module docs).
@@ -74,8 +112,11 @@ impl HostBridge {
                     self.keys.unreadable = None;
                 }
                 Done::Status(Err(why)) => {
-                    if self.keys.unreadable.as_deref() != Some(why.as_str()) {
-                        keys_log(&format!("what counts couldn't be read ({why})"));
+                    if self.keys.unreadable.as_ref() != Some(&why) {
+                        keys_log(&format!(
+                            "what counts couldn't be read ({})",
+                            crate::runtime::keys::unread_line(&why)
+                        ));
                     }
                     self.keys.unreadable = Some(why);
                 }
@@ -95,15 +136,30 @@ impl HostBridge {
         {
             self.keys.migration.start(kid);
         }
+        // No agent running counts as locked (review 2 of PR B, M3): the
+        // open episode ends, as custody reads an absent agent; any other
+        // failure changes nothing.
+        let status = match &self.keys.unreadable {
+            None => self.keys.report.as_ref().map(|report| report.status.clone()),
+            Some(crate::runtime::keys::carrier::Unread::NoAgent) => {
+                self.keys.report.as_ref().map(|report| {
+                    let mut status = report.status.clone();
+                    status.locked = true;
+                    status.need = None;
+                    status.held.clear();
+                    status.lacking = None;
+                    status
+                })
+            }
+            Some(_) => None,
+        };
+        // Push's own suppression (a halted journal, the recovery wait)
+        // opens no episode either (review 2 of PR B, M2).
+        let suppressed = self.r9_call(|r9, parts| r9.key_hints_suppressed(parts));
         let facts = NeedFacts {
-            status: self
-                .keys
-                .report
-                .as_ref()
-                .filter(|_| self.keys.unreadable.is_none())
-                .map(|report| report.status.clone()),
+            status,
             link_up: self.r9_link.is_some() && self.r9.relay_up(),
-            serving: self.keys_serving(),
+            serving: self.keys_serving() && suppressed.is_none(),
         };
         for action in self.keys.tracker.step(&facts, host.wall_ms) {
             match action {

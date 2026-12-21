@@ -28,7 +28,7 @@ use crate::memory::encoding::SecretBytes;
 /// `k_backup` at its committed head): sealed writes queue, never in plain
 /// text, never under an older kid, until a manager's grant arrives (its
 /// `key_needed` hint asks the managers).
-pub const MISSING_KEY: &str = "this host lacks the account's current key; a manager online sends it over the host's channel (see `atem status`)";
+pub const MISSING_KEY: &str = "this host lacks the account's current key; Atem's runtime asks the managers while it runs, and one online sends it over the host's channel (see `atem status`)";
 
 /// The account has no key yet (its device list holds no `k_backup`): no
 /// state counts, and sealed writes queue, never in plain text.
@@ -42,8 +42,7 @@ pub const KEY_RETIRED: &str =
 
 /// The current key is held but no manager's signed state for it counts yet
 /// (`enabling` or `on`): sealed writes queue.
-pub const WAITING_FOR_STATE: &str =
-    "waiting for a manager's signed state for the account's current key";
+pub const WAITING_FOR_STATE: &str = "waiting for a manager's signed state for the account's current key, which Atem's runtime asks for while it runs";
 
 /// The agent's refusal of a kid it doesn't hold (neither current nor a
 /// retained previous generation): `"<NOT_RETAINED> <kid>"`. The runtime's

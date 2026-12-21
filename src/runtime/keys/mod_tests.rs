@@ -118,8 +118,9 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
 /// `atem status`'s `Memory key:` value, each case from a fixed status.
 #[test]
 fn each_memory_key_line() {
-    let line =
-        |state, held, migration, asked| status_line(&report(state, held, migration).status, asked);
+    let line = |state, held, migration, asked| {
+        status_line(&report(state, held, migration).status, asked, None)
+    };
     assert_eq!(
         line(Some(KeyMode::On), true, false, None),
         format!("{KID} (on)")
@@ -142,14 +143,25 @@ fn each_memory_key_line() {
     );
     assert_eq!(
         line(None, false, false, None),
-        format!("waiting for a manager (this host lacks key {KID})")
+        format!(
+            "waiting for a manager (this host lacks key {KID}; Atem's runtime asks the managers while it runs: atem runtime start)"
+        ),
+        "no runtime: nothing asks (review 2 of PR B, I4)"
+    );
+    assert_eq!(
+        line(None, false, false, Some(0)),
+        format!(
+            "waiting for a manager (this host lacks key {KID}; no manager asked yet: no custodian is at the head, or the link is down)"
+        )
     );
     let mut waiting = report(None, true, false).status;
     waiting.need = Some(KeyNeed::State);
     waiting.pending = 2;
     assert_eq!(
-        status_line(&waiting, None),
-        format!("waiting for a manager's signed state (key {KID}), 2 items pending")
+        status_line(&waiting, Some(2), None),
+        format!(
+            "waiting for a manager's signed state (key {KID}; 2 managers asked), 2 items pending"
+        )
     );
     let mut none = report(None, false, false).status;
     none.current_kid = None;
@@ -158,7 +170,7 @@ fn each_memory_key_line() {
     none.need = None;
     none.pending = 1;
     assert_eq!(
-        status_line(&none, Some(0)),
+        status_line(&none, Some(0), None),
         "none yet (the account has no K backup; a manager creates the key), 1 item pending"
     );
     let mut locked = report(Some(KeyMode::On), false, false).status;
@@ -167,7 +179,64 @@ fn each_memory_key_line() {
     locked.lacking = None;
     locked.need = None;
     assert_eq!(
-        status_line(&locked, None),
+        status_line(&locked, None, None),
         format!("{KID} (locked: run `atem cred unlock`)")
     );
+    // A retired current kid (review 2 of PR B, M7).
+    let mut retired = report(Some(KeyMode::On), true, false).status;
+    retired.retired = vec![KID.into()];
+    assert_eq!(
+        status_line(&retired, Some(2), None),
+        format!("{KID} (retired here: sealed writes wait for a manager's new key)")
+    );
+    // A migration whose last pass failed (review 2 of PR B, I3).
+    let failing = report(Some(KeyMode::Enabling), true, false).status;
+    assert_eq!(
+        status_line(
+            &failing,
+            Some(2),
+            Some(PassFailure {
+                ago_ms: 3 * 60_000,
+                why: "the relay refused the session",
+                retry_in_ms: 7 * 60_000
+            })
+        ),
+        format!(
+            "{KID} (migrating to it; the last pass failed 3 min ago: the relay refused the session; tried again in 7 min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)"
+        )
+    );
+    // What the runtime says while the agent can't be read (review 2 of PR B, I2).
+    use crate::runtime::keys::carrier::Unread;
+    assert_eq!(unread_line(&Unread::NoAgent), STATUS_NO_AGENT);
+    assert_eq!(unread_line(&Unread::BookDamaged), STATUS_BOOK_DAMAGED);
+    assert_eq!(
+        unread_line(&Unread::Failed("list unavailable".into())),
+        "unknown (list unavailable)"
+    );
+}
+
+/// A pass's failure is kept for its kid until a later pass keeps a report
+/// (review 2 of PR B, I3).
+#[test]
+fn a_failed_pass_is_kept_until_one_reports() {
+    let scripted = Arc::new(Scripted {
+        answer: Mutex::new(Err("the relay refused the session".into())),
+        runs: Mutex::new(0),
+    });
+    let mut migration = Migration::new(scripted.clone());
+    migration.start(KID.into());
+    assert!(!wait(&mut migration, 20), "failed: no report");
+    assert_eq!(
+        migration.failure(KID),
+        Some((20, "the relay refused the session"))
+    );
+    assert_eq!(migration.failure("89abcdef"), None);
+    *scripted.answer.lock().unwrap() = Ok(Some(MigrationReport {
+        kid: KID.into(),
+        state_hash: Hash32([1; 32]),
+        key_proof: [2; 32],
+    }));
+    migration.start(KID.into());
+    assert!(wait(&mut migration, 40));
+    assert_eq!(migration.failure(KID), None);
 }

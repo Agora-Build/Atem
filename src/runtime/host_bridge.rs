@@ -1327,8 +1327,10 @@ impl HostBridge {
     /// generation goes on (envelopes of this pass are still served).
     fn restart_channels(&mut self, cx: &mut Cx) {
         // The old pin's approvals and their hints go with it (§R9.9: a
-        // hint is bound to the account, genesis and host trust generation).
+        // hint is bound to the account, genesis and host trust generation),
+        // and the key needs it tracked (review 2 of PR B, M1).
         self.r9.reset_push();
+        self.keys.reset_identity();
         let before = self.r9_attachments();
         // The closes are queued in the engine with the ones already there
         // and sent on this socket by the pass's flush.

@@ -970,10 +970,13 @@ impl Server {
         // Unlock custody with a rotation running or due (row 9's review,
         // M1/M2): held for a bounded time, so the first rotation after
         // `atem pair` or a keep-alive isn't cut short by the idle exit.
+        // An open key need (K rotation v2; review 2 of PR B, I4) holds it
+        // the same bounded time: no hint goes, no manager reaches the host
+        // and no migration runs while the runtime is down.
         let limit = if self
             .bridge
             .as_ref()
-            .is_some_and(HostBridge::custody_holds_runtime)
+            .is_some_and(|b| b.custody_holds_runtime() || b.keys_holds_runtime())
         {
             self.options.idle.max(CUSTODY_IDLE_HOLD)
         } else {

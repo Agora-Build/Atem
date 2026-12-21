@@ -92,6 +92,10 @@ pub struct Migration {
     /// The last pass that ended: its kid, when (host wall ms), whether it
     /// kept a report.
     last: Option<(String, u64, bool)>,
+    /// The last pass that failed, while no later one kept a report: its
+    /// kid, when (host wall ms) and why (review 2 of PR B, I3: `atem
+    /// status` says so).
+    failed: Option<(String, u64, String)>,
 }
 
 impl Migration {
@@ -100,7 +104,27 @@ impl Migration {
             migrator,
             running: None,
             last: None,
+            failed: None,
         }
+    }
+
+    /// Another migrator (tests).
+    #[cfg(test)]
+    pub fn set_migrator(&mut self, migrator: Arc<dyn Migrator>) {
+        self.migrator = migrator;
+    }
+
+    /// The last failure of a pass under `kid`: when (host wall ms) and why.
+    pub fn failure(&self, kid: &str) -> Option<(u64, &str)> {
+        self.failed
+            .as_ref()
+            .filter(|(failed, _, _)| failed == kid)
+            .map(|(_, at, why)| (*at, why.as_str()))
+    }
+
+    /// Whether a pass runs now.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
     }
 
     /// Whether a pass is due under `report` at `now`: the counting state
@@ -151,6 +175,7 @@ impl Migration {
         };
         let kid = kid.clone();
         self.running = None;
+        let failure = result.as_ref().err().cloned();
         let kept = match result {
             Ok(Some(report)) => {
                 log(&format!(
@@ -171,6 +196,11 @@ impl Migration {
                 false
             }
         };
+        self.failed = match failure {
+            Some(why) => Some((kid.clone(), now, why)),
+            None if kept => None,
+            None => self.failed.take(),
+        };
         self.last = Some((kid, now, kept));
         Some(kept)
     }
@@ -189,8 +219,8 @@ pub struct Keys {
     pub migration: Migration,
     /// What counts, as last read from the agent.
     pub report: Option<KeyReport>,
-    /// Why the last read failed, if it did (the agent not running).
-    pub unreadable: Option<String>,
+    /// Why the last read failed, if it did.
+    pub unreadable: Option<carrier::Unread>,
     /// The committed head the last refresh was asked at: a moved head
     /// reconciles.
     pub read_at: Option<Head>,
@@ -202,6 +232,18 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// A new host identity (a re-pin, an unpair): the episodes, the
+    /// custodians asked and what counts are the old identity's (review 2 of
+    /// PR B, M1).
+    pub fn reset_identity(&mut self) {
+        self.tracker = need::NeedTracker::new();
+        self.asked.clear();
+        self.report = None;
+        self.unreadable = None;
+        self.read_at = None;
+        self.next_refresh = 0;
+    }
+
     pub fn new(source: Arc<dyn AgentSource>, migrator: Arc<dyn Migrator>) -> Keys {
         Keys {
             carrier: carrier::Carrier::new(source),
@@ -216,35 +258,66 @@ impl Keys {
     }
 }
 
+/// The last failure of the runtime's migration pass under the current
+/// kid, for `atem status` (review 2 of PR B, I3): how long ago, why, and
+/// when it is tried again (ms).
+pub struct PassFailure<'a> {
+    pub ago_ms: u64,
+    pub why: &'a str,
+    pub retry_in_ms: u64,
+}
+
 /// `atem status`'s `Memory key:` value (K rotation v2): the account's
 /// current key on this host and what it waits for, from what the cred agent
 /// says counts (`status`), with the custodians the runtime asked for it in
-/// the open episode (`asked`; `None` when no runtime says), and the items
-/// kept pending.
-pub fn status_line(status: &atem_client::account_key::KeyStatus, asked: Option<usize>) -> String {
+/// the open episode (`asked`; `None` when no runtime says: then nothing is
+/// asking, and the line says the runtime asks while it runs), the
+/// migration's last failure (`failure`), and the items kept pending.
+pub fn status_line(
+    status: &atem_client::account_key::KeyStatus,
+    asked: Option<usize>,
+    failure: Option<PassFailure<'_>>,
+) -> String {
     use atem_client::account_key::KeyNeed;
+    let asking = |line: String| match asked {
+        Some(0) => format!(
+            "{line}; no manager asked yet: no custodian is at the head, or the link is down"
+        ),
+        Some(n) => format!("{line}; {n} manager{} asked", if n == 1 { "" } else { "s" }),
+        None => {
+            format!("{line}; Atem's runtime asks the managers while it runs: atem runtime start")
+        }
+    };
     let mut line = match status.current_kid.as_deref() {
         None => "none yet (the account has no K backup; a manager creates the key)".to_string(),
         Some(kid) if status.locked => {
             format!("{kid} (locked: run `atem cred unlock`)")
         }
+        Some(kid) if status.retired.iter().any(|retired| retired == kid) => {
+            format!("{kid} (retired here: sealed writes wait for a manager's new key)")
+        }
         Some(kid) => match status.need {
             Some(KeyNeed::Grant) => format!(
-                "waiting for a manager (this host lacks key {kid}{})",
-                asked
-                    .map(|n| format!("; {n} manager{} asked", if n == 1 { "" } else { "s" }))
-                    .unwrap_or_default()
+                "waiting for a manager ({})",
+                asking(format!("this host lacks key {kid}"))
             ),
-            Some(KeyNeed::State) => {
-                format!("waiting for a manager's signed state (key {kid})")
-            }
+            Some(KeyNeed::State) => format!(
+                "waiting for a manager's signed state ({})",
+                asking(format!("key {kid}"))
+            ),
             Some(KeyNeed::On) => {
                 format!("{kid} (migrated; waiting for a manager's on)")
             }
-            None => match status.state {
-                Some(KeyMode::On) => format!("{kid} (on)"),
-                Some(KeyMode::Enabling) => format!("{kid} (migrating to it)"),
-                None => format!("{kid} (no state yet)"),
+            None => match (status.state, failure) {
+                (Some(KeyMode::On), _) => format!("{kid} (on)"),
+                (Some(KeyMode::Enabling), Some(failure)) => format!(
+                    "{kid} (migrating to it; the last pass failed {} min ago: {}; tried again in {} min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)",
+                    failure.ago_ms / 60_000,
+                    crate::memory::unlock::shown(failure.why),
+                    failure.retry_in_ms.div_ceil(60_000)
+                ),
+                (Some(KeyMode::Enabling), None) => format!("{kid} (migrating to it)"),
+                (None, _) => format!("{kid} (no state yet)"),
             },
         },
     };
@@ -260,6 +333,25 @@ pub fn status_line(status: &atem_client::account_key::KeyStatus, asked: Option<u
 
 /// `atem status`'s `Memory key:` value when the cred agent isn't running.
 pub const STATUS_NO_AGENT: &str = "unknown (the cred agent isn't running)";
+
+/// `atem status`'s `Memory key:` value when the agent's key book doesn't
+/// read (review 2 of PR B, I2): the way out.
+pub const STATUS_BOOK_DAMAGED: &str =
+    "unknown (the account key book doesn't read: atem unpair, then atem pair)";
+
+/// `atem status`'s `Memory key:` value before the runtime's first read.
+pub const STATUS_NOT_READ: &str = "unknown (not read yet)";
+
+/// The `Memory key:` value for a read that failed (`why`).
+pub fn unread_line(why: &carrier::Unread) -> String {
+    match why {
+        carrier::Unread::NoAgent => STATUS_NO_AGENT.to_string(),
+        carrier::Unread::BookDamaged => STATUS_BOOK_DAMAGED.to_string(),
+        carrier::Unread::Failed(text) => {
+            format!("unknown ({})", crate::memory::unlock::shown(text))
+        }
+    }
+}
 
 pub(crate) fn log(line: &str) {
     eprintln!("atem runtime: keys: {line}");

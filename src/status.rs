@@ -604,7 +604,7 @@ fn memory_key_line(
         return None;
     }
     Some(Line::new(match (agent, agent_keys) {
-        (_, Some(Ok(report))) => crate::runtime::keys::status_line(&report.status, None),
+        (_, Some(Ok(report))) => crate::runtime::keys::status_line(&report.status, None, None),
         (Some(Ok(_)), Some(Err(error))) => format!("unknown ({error})"),
         _ => crate::runtime::keys::STATUS_NO_AGENT.to_string(),
     }))
