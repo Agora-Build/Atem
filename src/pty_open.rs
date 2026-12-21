@@ -39,19 +39,21 @@ pub struct Master {
     tty: PathBuf,
 }
 
-/// How many times [`open`] tries `/dev/ptmx` while it answers ENXIO.
-const MASTER_TRIES: u32 = 3;
+/// How many times [`open`] tries a PTY while the kernel answers ENXIO.
+const TRIES: u32 = 3;
 
 /// Opens a PTY of `rows` × `cols`.
 pub fn open(rows: u16, cols: u16) -> io::Result<Pair> {
-    let master = open_master(|| {
-        // `std` opens every file with `O_CLOEXEC`.
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open("/dev/ptmx")
-    })?;
+    again_on_enxio(|| open_once(rows, cols))
+}
+
+fn open_once(rows: u16, cols: u16) -> io::Result<Pair> {
+    // `std` opens every file with `O_CLOEXEC`.
+    let master = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open("/dev/ptmx")?;
     let fd = master.as_raw_fd();
     // SAFETY: plain calls on our own open master.
     if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
@@ -74,25 +76,26 @@ pub fn open(rows: u16, cols: u16) -> io::Result<Pair> {
     })
 }
 
-/// `open_ptmx`, tried again (up to [`MASTER_TRIES`] in all, a few
-/// milliseconds apart) while it fails with ENXIO, "Device not configured".
+/// `open_pty`, tried again (up to [`TRIES`] in all, a few milliseconds
+/// apart) while it fails with ENXIO, "Device not configured" (each failed
+/// try closes what it opened).
 ///
-/// macOS answers that far below `kern.tty.ptmx_max` (511) when a PTY is
-/// freed while another is opened at the moment every slot of its PTY vector
-/// is taken (XNU's bsd/kern/tty_ptmx.c): the open picks its minor first
-/// (`ptmx_clone`: one past the end), and allocates it after a free made a
-/// slot available, so the vector isn't grown and the minor is "out of
-/// range". The vector grows by 16 slots and never shrinks, so this can hit
-/// whenever the Mac's PTY count first reaches a multiple of 16 while
-/// another PTY closes (CI: the unit tests took the runner from 10 PTYs to
-/// 26, and one run failed at the first 16, the count far from the limit). A
-/// new open picks the freed slot. A Mac really out of PTYs answers ENXIO
-/// every time, so that still fails, a few milliseconds later.
-fn open_master(mut open_ptmx: impl FnMut() -> io::Result<File>) -> io::Result<File> {
+/// That is macOS's answer when `kern.tty.ptmx_max` (511) PTYs are in use,
+/// but it also gives it far below that, at the open of `/dev/ptmx`, while
+/// other PTYs open and close: on CI's macOS 15 runner, 16 threads opening
+/// and closing PTYs for a minute (never over 138 at once) met it 0 to 3
+/// times in about 2 million opens, and each time the next try opened one
+/// (five runs, 8 of 8). One path to it in XNU (bsd/kern/tty_ptmx.c): a
+/// new PTY's minor is picked (`ptmx_clone`) before its slot is allocated
+/// (`ptmx_get_ioctl`), which refuses a minor a concurrent close left out
+/// of range. The unit tests met it once (Intel runner, the PTY count sampled through the
+/// whole run: 10 before, at most 28). A Mac really out of PTYs answers
+/// ENXIO every time, so that still fails, a few milliseconds later.
+fn again_on_enxio<T>(mut open_pty: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 1;
     loop {
-        match open_ptmx() {
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) && tries < MASTER_TRIES => {
+        match open_pty() {
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) && tries < TRIES => {
                 std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(tries)));
                 tries += 1;
             }
@@ -590,36 +593,38 @@ mod tests {
         );
     }
 
-    /// ENXIO from `/dev/ptmx` (macOS's slot race) is tried again, a few
+    /// ENXIO (macOS's PTY slot lost on the way) is tried again, a few
     /// times at most; any other error isn't.
     #[test]
-    fn only_enxio_opens_the_master_again_and_only_a_few_times() {
+    fn only_enxio_opens_the_pty_again_and_only_a_few_times() {
         let enxio = || io::Error::from_raw_os_error(libc::ENXIO);
         let mut calls = 0;
-        let opened = open_master(|| {
+        let opened = again_on_enxio(|| {
             calls += 1;
-            if calls < MASTER_TRIES {
+            if calls < TRIES {
                 Err(enxio())
             } else {
-                File::open("/dev/null")
+                open(24, 80)
             }
         });
         assert!(opened.is_ok());
-        assert_eq!(calls, MASTER_TRIES);
+        assert_eq!(calls, TRIES);
         let mut calls = 0;
-        let error = open_master(|| {
+        let error = again_on_enxio(|| -> io::Result<Pair> {
             calls += 1;
             Err(enxio())
         })
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::ENXIO));
-        assert_eq!(calls, MASTER_TRIES);
+        assert_eq!(calls, TRIES);
         let mut calls = 0;
-        let error = open_master(|| {
+        let error = again_on_enxio(|| -> io::Result<Pair> {
             calls += 1;
             Err(io::Error::from_raw_os_error(libc::EMFILE))
         })
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
         assert_eq!(calls, 1);
     }
