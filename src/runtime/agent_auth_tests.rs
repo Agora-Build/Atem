@@ -323,14 +323,233 @@ fn a_mode_resolves_from_what_the_profile_approves() {
     );
 }
 
-/// `credentials` is for Claude Code: a Codex profile listing it doesn't
-/// load (the key proxy speaks Anthropic's API).
+/// `credentials` is for both agents (the key proxy speaks the agent's
+/// provider's API); a Codex profile approving it whose own `args` would
+/// take Codex past the proxy doesn't load, while the same `args` load in
+/// the other modes (`-c` is how a user picks Codex's settings there).
 #[test]
-fn credentials_is_for_claude_profiles_only() {
+fn credentials_loads_for_claude_and_codex() {
     assert_eq!(problem("claude", r#"auth = ["credentials"]"#), None);
+    assert_eq!(problem("codex", r#"auth = ["oauth", "credentials"]"#), None);
+    let refused = problem(
+        "codex",
+        "auth = [\"oauth\", \"credentials\"]\nargs = [\"-c\", \"model=o3\"]",
+    )
+    .expect("a credentials profile passing -c doesn't load");
+    assert!(
+        refused.starts_with("profile `agent`: args may not pass `-c` with auth mode `credentials`"),
+        "{refused}"
+    );
     assert_eq!(
-        problem("codex", r#"auth = ["oauth", "credentials"]"#).as_deref(),
-        Some("profile `agent`: auth mode `credentials` is for Claude Code profiles only")
+        problem("codex", "auth = [\"oauth\"]\nargs = [\"-c\", \"model=o3\"]"),
+        None
+    );
+    assert_eq!(problem("codex", "args = [\"--profile\", \"oss\"]"), None);
+    assert_eq!(
+        problem(
+            "codex",
+            "auth = [\"credentials\"]\nargs = [\"--search\", \"-s\", \"workspace-write\"]"
+        ),
+        None
+    );
+}
+
+/// What a Codex `credentials` launch refuses in its arguments: every form
+/// of `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`,
+/// `--remote`, `--remote-auth-token-env`, `--enable` and `--disable`, and a
+/// subcommand (a lowercase word where Codex reads one), never a value of
+/// another option or Codex's other flags.
+#[test]
+fn codex_args_that_route_past_the_proxy_are_refused() {
+    let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    for (list, what) in [
+        (&["-c", "model=o3"][..], "`-c`"),
+        (&["-cmodel=o3"], "`-c`"),
+        (&["--config", "k=v"], "`--config`"),
+        (&["--config=k=v"], "`--config`"),
+        (&["-p", "oss"], "`-p`"),
+        (&["-poss"], "`-p`"),
+        (&["--profile", "oss"], "`--profile`"),
+        (&["--profile=oss"], "`--profile`"),
+        (&["--oss"], "`--oss`"),
+        (&["--local-provider", "ollama"], "`--local-provider`"),
+        (&["--local-provider=lmstudio"], "`--local-provider`"),
+        (&["--remote", "ws://h"], "`--remote`"),
+        (&["--remote=unix:///s"], "`--remote`"),
+        (
+            &["--remote-auth-token-env", "T"],
+            "`--remote-auth-token-env`",
+        ),
+        (&["--enable", "memories"], "`--enable`"),
+        (&["--disable=x"], "`--disable`"),
+        (&["exec", "do it"], "the subcommand `exec`"),
+        (&["--search", "login"], "the subcommand `login`"),
+        (&["-m", "o3", "app-server"], "the subcommand `app-server`"),
+        (&["resume", "--last"], "the subcommand `resume`"),
+        (&["e"], "the subcommand `e`"),
+        (&["--", "review"], "the subcommand `review`"),
+    ] {
+        assert_eq!(
+            codex_args_refused(&args(list)).as_deref(),
+            Some(what),
+            "{list:?}"
+        );
+    }
+    for list in [
+        &[][..],
+        &["--search"],
+        &["-m", "o3"],
+        &["-mo3"],
+        &["--model=o3"],
+        &["-s", "workspace-write", "-a", "never"],
+        &["-C", "exec"],
+        &["--add-dir", "login", "--full-auto"],
+        &["--configure"],
+        &["-i", "shot.png"],
+        &["Fix the bug in main.rs"],
+        &["--no-daemon"],
+    ] {
+        assert_eq!(codex_args_refused(&args(list)), None, "{list:?}");
+    }
+}
+
+/// A Codex `credentials` launch's environment: every variable that could
+/// carry a key, a login or another endpoint out (each `OPENAI_*`,
+/// `CODEX_API_KEY`), the rest kept; its check is `credentials`, or
+/// `codex_args` when `CODEX_CLI_ARGS` pass `-c` (refused before the spawn).
+#[test]
+fn a_codex_credentials_launch_drops_keys_and_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, runtime) = keyed(dir.path(), "codex", r#"["credentials"]"#);
+    let var = |name: &str| runtime.get(name).cloned();
+    let env = p.launch_env_with(AuthMode::Credentials, var).unwrap();
+    assert_eq!(
+        (env.mode, env.check),
+        (AuthMode::Credentials, ModeCheck::Credentials)
+    );
+    for name in CODEX_KEY_NAMES {
+        assert!(!names(&env.env).contains(name), "{name}");
+    }
+    for name in CLAUDE_KEY_NAMES.iter().chain(&["OTHER", "HOME"]) {
+        assert!(names(&env.env).contains(name), "{name}");
+    }
+    for (name, strips) in [
+        ("OPENAI_API_KEY", true),
+        ("OPENAI_PROJECT", true),
+        ("CODEX_API_KEY", true),
+        ("CODEX_ACCESS_TOKEN", true),
+        ("CODEX_OSS_BASE_URL", true),
+        ("CODEX_OSS_PORT", true),
+        ("CODEX_EXEC_SERVER_URL", true),
+        ("CODEX_GUARDIAN_DECISIONS_API_KEY", true),
+        ("CODEX_AGENT_IDENTITY_JWT", true),
+        ("CODEX_HOME", false),
+        ("CODEX_CLI_ARGS", false),
+        ("CODEX_CLI_BIN", false),
+        ("HOME", false),
+    ] {
+        assert_eq!(codex_credentials_strips(name), strips, "{name}");
+    }
+    // `CODEX_CLI_ARGS` passing `-c`: refused `codex_args` before the spawn.
+    let file = dir.path().join("args.env");
+    private(&file, "CODEX_CLI_ARGS=--search -c model_provider=corp\n");
+    let args = profile(
+        "codex",
+        &format!(
+            "auth = [\"credentials\", \"none\"]\nenv_names = [\"CODEX_CLI_ARGS\"]\nenv_file = {:?}",
+            file.to_str().unwrap()
+        ),
+    );
+    let env = args
+        .launch_env_with(AuthMode::Credentials, |_| None)
+        .unwrap();
+    assert_eq!(env.check, ModeCheck::CodexArgs);
+    let place = CheckPlace {
+        workspace: dir.path(),
+        repo_config_loads: true,
+        private: dir.path(),
+        managed: &[],
+    };
+    assert_eq!(
+        decide(Provider::Codex, &env, place, false, Duration::from_secs(1)),
+        Decision::Refuse(Refusal::CodexArgs)
+    );
+    // Only `credentials` refuses them.
+    let none = args.launch_env_with(AuthMode::None, |_| None).unwrap();
+    assert_eq!(none.check, ModeCheck::None);
+}
+
+/// Codex's admin configuration (`/etc/codex/requirements.toml`,
+/// `managed_config.toml`) outranks `-c`: one forcing a model provider or a
+/// base URL refuses a Codex `credentials` launch `settings_key`; one that
+/// doesn't, or a file that isn't TOML, a missing one and Claude Code's JSON
+/// settings don't. Claude Code's check reads only its `.json` files.
+#[test]
+fn codex_s_admin_configuration_forcing_a_provider_refuses_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = managed_settings_under(Some(dir.path()));
+    assert!(managed.contains(&dir.path().join("etc/codex/requirements.toml")));
+    assert!(managed.contains(&dir.path().join("etc/codex/managed_config.toml")));
+    assert!(managed.contains(&dir.path().join("etc/claude-code/managed-settings.json")));
+    std::fs::create_dir_all(dir.path().join("etc/codex")).unwrap();
+    let requirements = dir.path().join("etc/codex/requirements.toml");
+    let managed_config = dir.path().join("etc/codex/managed_config.toml");
+    assert!(!codex_admin_forces_route(&managed), "no files");
+    for (file, text, forces) in [
+        (&requirements, "model_provider = \"corp\"", true),
+        (
+            &managed_config,
+            "[model_providers.corp]\nbase_url = \"https://c\"",
+            true,
+        ),
+        (
+            &managed_config,
+            "openai_base_url = \"https://corp.example\"",
+            true,
+        ),
+        (&requirements, "allowed_model_providers = [\"corp\"]", true),
+        (
+            &managed_config,
+            "[profiles.x]\nchatgpt_base_url = \"https://c\"",
+            true,
+        ),
+        (&requirements, "[features]\nweb_search = true", false),
+        (&managed_config, "approval_policy = \"never\"", false),
+        (&requirements, "not = toml = at all", false),
+    ] {
+        let _ = std::fs::remove_file(&requirements);
+        let _ = std::fs::remove_file(&managed_config);
+        std::fs::write(file, text).unwrap();
+        assert_eq!(codex_admin_forces_route(&managed), forces, "{text}");
+    }
+    // Claude Code's settings check reads none of Codex's files.
+    std::fs::write(&requirements, "model_provider = \"corp\"").unwrap();
+    assert!(!super::settings_key(
+        &env(&[("HOME", "/nonexistent")]),
+        dir.path(),
+        false,
+        &managed
+    ));
+    // A `credentials` launch of Codex there: `settings_key`.
+    let (p, runtime) = keyed(dir.path(), "codex", r#"["credentials"]"#);
+    let launch = p
+        .launch_env_with(AuthMode::Credentials, |name| runtime.get(name).cloned())
+        .unwrap();
+    let place = CheckPlace {
+        workspace: dir.path(),
+        repo_config_loads: true,
+        private: dir.path(),
+        managed: &managed,
+    };
+    let timeout = Duration::from_secs(1);
+    assert_eq!(
+        decide(Provider::Codex, &launch, place, false, timeout),
+        Decision::Refuse(Refusal::SettingsKey)
+    );
+    std::fs::write(&requirements, "[features]\nweb_search = true").unwrap();
+    assert_eq!(
+        decide(Provider::Codex, &launch, place, false, timeout),
+        Decision::Spawn(AuthCheck::Key)
     );
 }
 
@@ -1556,8 +1775,9 @@ fn the_fake_clis_sign_in() {
     }
 }
 
-/// The managed settings sit under the debug hook's directory in place of
-/// `/` (R2-2), or where Claude Code reads them.
+/// The managed settings (Claude Code's, and Codex's admin configuration)
+/// sit under the debug hook's directory in place of `/` (R2-2), or where
+/// each agent reads them.
 #[test]
 fn managed_settings_move_under_the_hook_directory() {
     let root = Path::new("/tmp/managed-root");
@@ -1566,9 +1786,15 @@ fn managed_settings_move_under_the_hook_directory() {
         [
             root.join("etc/claude-code/managed-settings.json"),
             root.join("Library/Application Support/ClaudeCode/managed-settings.json"),
+            root.join("etc/codex/requirements.toml"),
+            root.join("etc/codex/managed_config.toml"),
         ]
     );
-    let real: Vec<PathBuf> = MANAGED_SETTINGS.iter().map(PathBuf::from).collect();
+    let real: Vec<PathBuf> = MANAGED_SETTINGS
+        .iter()
+        .chain(CODEX_ADMIN_CONFIG)
+        .map(PathBuf::from)
+        .collect();
     assert_eq!(managed_settings_under(None), real);
 }
 

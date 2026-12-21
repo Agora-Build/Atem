@@ -55,6 +55,33 @@ fn the_credential_is_held_until_a_refresh_changes_it() {
         source.current().unwrap().base_url,
         "https://gateway.example.com/v1"
     );
+    // Codex's OpenAI key goes as a bearer token too.
+    let openai = CredSource::new(WireCredential {
+        kind: CredentialKind::OpenaiApiKey,
+        upstream: "https://api.openai.com".into(),
+        value: KEY.to_string().into(),
+    });
+    assert!(matches!(
+        openai.current().unwrap().header,
+        KeyHeader::Bearer(_)
+    ));
+    assert_eq!(value_of(&openai).as_deref(), Some(KEY));
+    assert_eq!(openai.current().unwrap().base_url, "https://api.openai.com");
+}
+
+/// Each provider takes only its own kind of credential: a key never
+/// reaches another provider's API.
+#[test]
+fn a_credential_kind_belongs_to_one_provider() {
+    use crate::session::Provider;
+    for (kind, claude, codex) in [
+        (CredentialKind::ApiKey, true, false),
+        (CredentialKind::AuthToken, true, false),
+        (CredentialKind::OpenaiApiKey, false, true),
+    ] {
+        assert_eq!(kind.for_provider(Provider::Claude), claude, "{kind:?}");
+        assert_eq!(kind.for_provider(Provider::Codex), codex, "{kind:?}");
+    }
 }
 
 /// `cred_locked`, `cred_no_grant`, `no_key` and `cred_integrity` drop the
@@ -338,18 +365,93 @@ fn the_agent_gets_the_proxy_and_no_key() {
     assert_eq!(get("PATH"), ["/bin"]);
 }
 
+/// Codex's environment: nothing that could carry a key, a login or another
+/// endpoint (every `OPENAI_*`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`,
+/// `CODEX_OSS_*`, `CODEX_EXEC_SERVER_URL` and the rest), its provider's
+/// token variable once with the session token, `NO_PROXY`/`no_proxy` naming
+/// the loopback; its home and everything else kept. Never `CODEX_API_KEY`.
+#[test]
+fn codex_gets_the_token_and_no_key_or_endpoint() {
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+        ("PATH", "/bin"),
+        ("CODEX_HOME", "/home/u/.codex"),
+        ("CODEX_CLI_ARGS", "--search"),
+        ("OPENAI_API_KEY", "sk-real"),
+        ("OPENAI_BASE_URL", "https://elsewhere"),
+        ("OPENAI_ORGANIZATION", "org"),
+        ("OPENAI_IDENTITY_TOKEN_FILE", "/tok"),
+        ("CODEX_API_KEY", "sk-codex"),
+        ("CODEX_ACCESS_TOKEN", "pat"),
+        ("CODEX_OSS_BASE_URL", "http://127.0.0.1:11434"),
+        ("CODEX_OSS_PORT", "11434"),
+        ("CODEX_EXEC_SERVER_URL", "ws://x"),
+        ("CODEX_GUARDIAN_DECISIONS_API_KEY", "g"),
+        ("CODEX_AUTHAPI_BASE_URL", "https://auth"),
+        ("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://r"),
+        ("CODEX_AGENT_IDENTITY_TOKEN", "t"),
+        ("ATEM_CODEX_PROXY_TOKEN", "an-earlier-token"),
+        ("HTTPS_PROXY", "http://corp:3128"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    let env = codex_env(vars, ("ATEM_CODEX_PROXY_TOKEN", "token".into()));
+    let get = |name: &str| -> Vec<String> {
+        env.iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .collect()
+    };
+    for gone in [
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_ORGANIZATION",
+        "OPENAI_IDENTITY_TOKEN_FILE",
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_OSS_BASE_URL",
+        "CODEX_OSS_PORT",
+        "CODEX_EXEC_SERVER_URL",
+        "CODEX_GUARDIAN_DECISIONS_API_KEY",
+        "CODEX_AUTHAPI_BASE_URL",
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+        "CODEX_AGENT_IDENTITY_TOKEN",
+    ] {
+        assert!(get(gone).is_empty(), "{gone}");
+    }
+    assert_eq!(get("ATEM_CODEX_PROXY_TOKEN"), ["token"]);
+    assert_eq!(get("CODEX_HOME"), ["/home/u/.codex"]);
+    assert_eq!(get("CODEX_CLI_ARGS"), ["--search"]);
+    assert_eq!(get("HTTPS_PROXY"), ["http://corp:3128"]);
+    assert_eq!(get("NO_PROXY"), ["127.0.0.1,localhost"]);
+    assert_eq!(get("no_proxy"), ["127.0.0.1,localhost"]);
+    assert_eq!(get("PATH"), ["/bin"]);
+    assert!(!env.iter().any(|(_, v)| v == "sk-real" || v == "sk-codex"));
+}
+
 /// The proxy takes an `http://` loopback upstream only in a test or debug
 /// build, and only for a credential that names one.
 #[test]
 fn an_http_upstream_is_allowed_only_for_a_loopback_fake() {
+    use crate::runtime::key_proxy::Api;
     assert!(
-        proxy_limits(&WireCredential {
-            upstream: "http://127.0.0.1:9".into(),
-            ..credential(KEY)
-        })
+        proxy_limits(
+            Api::Anthropic,
+            &WireCredential {
+                upstream: "http://127.0.0.1:9".into(),
+                ..credential(KEY)
+            }
+        )
         .allow_http_loopback
     );
-    assert!(!proxy_limits(&credential(KEY)).allow_http_loopback);
+    assert!(!proxy_limits(Api::Anthropic, &credential(KEY)).allow_http_loopback);
+    // Codex's proxy: OpenAI's paths.
+    let codex = proxy_limits(Api::OpenAi, &credential(KEY));
+    assert_eq!(codex.api, Api::OpenAi);
+    assert_eq!(
+        codex.allowed_paths,
+        ["/v1/responses", "/v1/memories/trace_summarize"]
+    );
 }
 
 /// The proxy refuses a request with each refusal's status while no
@@ -357,9 +459,12 @@ fn an_http_upstream_is_allowed_only_for_a_loopback_fake() {
 #[tokio::test]
 async fn the_proxy_answers_a_dropped_credential_with_its_code() {
     let source = CredSource::new(credential(KEY));
-    let proxy = crate::runtime::key_proxy::start(source.clone(), proxy_limits(&credential(KEY)))
-        .await
-        .unwrap();
+    let proxy = crate::runtime::key_proxy::start(
+        source.clone(),
+        proxy_limits(crate::runtime::key_proxy::Api::Anthropic, &credential(KEY)),
+    )
+    .await
+    .unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for (refusal, status, code) in [
         (Refusal::CredLocked, 503, "cred_locked"),
@@ -384,6 +489,49 @@ async fn the_proxy_answers_a_dropped_credential_with_its_code() {
                 .starts_with(&format!("{code}:")),
             "{body}"
         );
+    }
+    proxy.shutdown().await;
+}
+
+/// Codex's proxy refuses with each refusal's status in OpenAI's error shape
+/// (`{"error":{"message","type","code"}}`, the code #237's), naming the
+/// OpenAI key, without reaching any upstream.
+#[tokio::test]
+async fn codex_s_proxy_answers_a_dropped_credential_in_openai_s_shape() {
+    let openai = WireCredential {
+        kind: CredentialKind::OpenaiApiKey,
+        upstream: "https://api.openai.com".into(),
+        value: "sk-openai-dummy-worker-0001".to_string().into(),
+    };
+    let source = CredSource::new(openai.clone());
+    let proxy = crate::runtime::key_proxy::start(
+        source.clone(),
+        proxy_limits(crate::runtime::key_proxy::Api::OpenAi, &openai),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (refusal, status, code) in [
+        (Refusal::CredLocked, 503, "cred_locked"),
+        (Refusal::CredNoGrant, 403, "cred_no_grant"),
+        (Refusal::NoKey, 401, "no_key"),
+        (Refusal::CredIntegrity, 403, "cred_integrity"),
+    ] {
+        source.drop_now(refusal);
+        let resp = client
+            .post(format!("http://127.0.0.1:{}/v1/responses", proxy.port()))
+            .bearer_auth(proxy.token())
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{refusal:?}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], code, "{body}");
+        assert!(body.get("type").is_none(), "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&format!("{code}:")), "{body}");
+        assert!(!message.contains("Anthropic"), "{body}");
     }
     proxy.shutdown().await;
 }

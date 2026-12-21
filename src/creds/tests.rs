@@ -1,7 +1,7 @@
 //! The host's read path against the vectors
 //! (`designs/protocol/fixtures/credentials/credentials-v1.json`): the 13
-//! whole reads, the 11 `cred_get` cases and the 39 `resolve_anthropic`
-//! cases, each through `Reader` with the real in-process cred agent (its
+//! whole reads, the 11 `cred_get` cases, the 39 `resolve_anthropic` cases
+//! and the 17 `resolve_openai` cases (Codex's key), each through `Reader` with the real in-process cred agent (its
 //! credential ops, the device key of 32 × 11) and the Station's answers
 //! made by `scenario` with the shared core's builders; and what the cases
 //! leave to the host (fetches, the floor in `cred/state.json`, refusals of
@@ -322,6 +322,98 @@ fn the_vectors_resolve_anthropic_cases() {
                 assert_eq!(p.kind.name(), s(&expect["key"]), "{name}");
             }
             // Only a value tells these (or a row that doesn't come).
+            (Ok(_), Some("no_key"), Some("key_invalid" | "base_url_invalid")) => {}
+            (Ok(_), Some("cred_unavailable"), _) => {}
+            (Err(p), Some(code), detail) => {
+                assert_eq!(p.code, code, "{name}");
+                assert_eq!(p.detail, detail, "{name}");
+            }
+            (got, want, _) => panic!("{name}: preview {got:?}, expected {want:?}"),
+        }
+    }
+}
+
+/// The vectors' 17 `resolve_openai` cases (Codex's `credentials` launch):
+/// the scope, `OPENAI_API_KEY` sent as a bearer token and the upstream
+/// (the scope's `OPENAI_BASE_URL`, else `https://api.openai.com`), or the
+/// refusal's code, detail and scope; an Anthropic key counts for nothing.
+/// The preview agrees as `resolve_anthropic`'s does, fetching no value;
+/// a refresh with the rows kept gives the same.
+#[test]
+fn the_vectors_resolve_openai_cases() {
+    use super::read::KeyFamily;
+    let v = scenario::vectors();
+    let cases = v["resolve_openai"].as_array().unwrap();
+    assert_eq!(cases.len(), 17);
+    let account = Account::new();
+    for case in cases {
+        let name = s(&case["case"]);
+        let host = Host::new();
+        let doc = scenario::case_doc(&account, &v, case);
+        let station = FileStation::new(doc.clone());
+        let reader = host.reader(&station, &account.device);
+        let expect = &case["expect"];
+        match reader.resolve_openai(&case_order(case)) {
+            Ok(resolved) => {
+                assert!(expect.get("refused").is_none(), "{name}: {resolved:?}");
+                assert_eq!(scope_name(&resolved.scope), s(&expect["scope"]), "{name}");
+                assert_eq!(resolved.kind.name(), s(&expect["key"]), "{name}");
+                assert_eq!(resolved.kind.header(), s(&expect["header"]), "{name}");
+                assert_eq!(resolved.upstream, s(&expect["upstream"]), "{name}");
+                let entries = case["scopes"][s(&expect["scope"])]["entries"]
+                    .as_object()
+                    .unwrap();
+                let key = entries
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+                    .unwrap()
+                    .1;
+                assert_eq!(&*resolved.credential, s(key), "{name}");
+                // A refresh with nothing kept reads the same.
+                let again = FileStation::new(doc.clone());
+                let mut kept = super::read::KeptRows::default();
+                let refreshed = host
+                    .reader(&again, &account.device)
+                    .refresh_key(KeyFamily::OpenAi, &case_order(case), &mut kept)
+                    .unwrap();
+                assert_eq!(&*refreshed.credential, s(key), "{name}");
+                assert_eq!(refreshed.upstream, resolved.upstream, "{name}");
+            }
+            Err(refused) => {
+                assert_eq!(refused.code, s(&expect["refused"]), "{name}: {refused:?}");
+                assert_eq!(
+                    refused.detail,
+                    expect["detail"].as_str(),
+                    "{name}: {refused:?}"
+                );
+                assert_eq!(
+                    refused.scope.as_ref().map(scope_name),
+                    expect["scope"].as_str(),
+                    "{name}: {refused:?}"
+                );
+                assert!(!refused.text.contains("ANTHROPIC"), "{name}: {refused:?}");
+            }
+        }
+        let preview_station = FileStation::new(doc);
+        let preview = host
+            .reader(&preview_station, &account.device)
+            .preview_key(KeyFamily::OpenAi, &case_order(case));
+        assert!(
+            preview_station
+                .fetches()
+                .iter()
+                .all(|f| !f.starts_with("row ")),
+            "{name}"
+        );
+        match (
+            preview,
+            expect.get("refused").and_then(Value::as_str),
+            expect["detail"].as_str(),
+        ) {
+            (Ok(p), None, _) => {
+                assert_eq!(scope_name(&p.scope), s(&expect["scope"]), "{name}");
+                assert_eq!(p.kind.name(), s(&expect["key"]), "{name}");
+            }
             (Ok(_), Some("no_key"), Some("key_invalid" | "base_url_invalid")) => {}
             (Ok(_), Some("cred_unavailable"), _) => {}
             (Err(p), Some(code), detail) => {

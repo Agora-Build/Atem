@@ -6,8 +6,8 @@
 //!   (`atem_client::credentials`) with the Station fetches between, the
 //!   floor kept in `cred/cred_floors.json` ([`floors`], under `state.lock`),
 //!   the keys only in the cred agent (`memory::cred_keys`): `get`, `list`
-//!   and `resolve_anthropic` (with its manifest-only preview) for the
-//!   `credentials` launch mode;
+//!   and `resolve_anthropic` and `resolve_openai` (with their
+//!   manifest-only previews) for the `credentials` launch mode;
 //! - [`station`]: what the read asks of the Station (`GET device`, `POST
 //!   read`) in the agreed wire, over HTTP on the selected Station
 //!   (`HttpStation`); debug builds can read a stand-in instead

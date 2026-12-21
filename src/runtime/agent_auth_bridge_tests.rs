@@ -699,11 +699,14 @@ struct AaCreds {
         >,
     >,
     asked: std::sync::Mutex<Vec<Option<String>>>,
+    /// Whose key each resolution was for.
+    providers: std::sync::Mutex<Vec<crate::session::Provider>>,
 }
 
 impl crate::runtime::cred_launch::CredResolver for AaCreds {
     fn resolve(
         &self,
+        provider: crate::session::Provider,
         project: Option<&str>,
         _: &mut crate::creds::read::KeptRows,
     ) -> Result<
@@ -711,6 +714,7 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
         crate::runtime::cred_launch::CredRefused,
     > {
         self.asked.lock().unwrap().push(project.map(str::to_owned));
+        self.providers.lock().unwrap().push(provider);
         self.answer.lock().unwrap().clone()
     }
 }
@@ -757,6 +761,7 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
                 value: "sk-ant-dummy-aa-0001".to_string().into(),
             })),
             asked: Default::default(),
+            providers: Default::default(),
         });
         rig.bridge.work.creds = creds.clone();
         let phone = aa_phone(&mut rig);
@@ -799,6 +804,11 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
             &launch.workspace.project
         );
         assert!(launch.workspace.project.is_some());
+        assert_eq!(
+            creds.providers.lock().unwrap().last(),
+            Some(&crate::session::Provider::Claude),
+            "Claude Code's key"
+        );
         for name in crate::runtime::agent_auth::CLAUDE_KEY_NAMES {
             assert!(ready.env.0.iter().all(|(k, _)| k != name), "{name}");
         }
@@ -989,6 +999,162 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
                 Some("auth mode is not approved by the profile")
             ))
         );
+    });
+}
+
+/// Codex in the `credentials` mode (designs/agent-auth.md §2): listed for
+/// a Codex profile that approves it; a launch resolves the account's
+/// OpenAI key (the resolver asked for Codex's) before its spawn, for its
+/// workspace's project, and hands it on with check `key`, every variable
+/// that could carry a key, a login or another endpoint gone from the
+/// agent's environment; arguments that would take Codex past the key proxy
+/// (`CODEX_CLI_ARGS` passing `-c`) refuse `codex_args` before any read,
+/// the launch failed with its detail; an admin configuration of Codex's
+/// forcing a model provider or a base URL refuses `settings_key` before any
+/// read, and one that forces neither doesn't.
+#[test]
+fn aa_a_codex_credentials_launch_resolves_its_openai_key() {
+    use crate::runtime::worker_protocol::{CredentialKind, WireCredential};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let keyed_env = rig.root.join("cx.env");
+        aa_private(
+            &keyed_env,
+            "OPENAI_API_KEY=sk-host-own\nOPENAI_BASE_URL=https://elsewhere.example\n\
+             CODEX_API_KEY=sk-codex-own\nCODEX_ACCESS_TOKEN=pat\nCODEX_OSS_PORT=11434\n",
+        );
+        let args_env = rig.root.join("cx-args.env");
+        aa_private(
+            &args_env,
+            "CODEX_CLI_ARGS=--search -c model_provider=corp\n",
+        );
+        aa_configure_with(
+            &mut rig,
+            &format!(
+                "[[profiles]]\nid = \"cx\"\nrevision = 1\nlabel = \"Cx\"\nprovider = \
+                 \"codex\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"credentials\", \
+                 \"oauth\"]\nenv_names = [\"OPENAI_API_KEY\", \"OPENAI_BASE_URL\", \
+                 \"CODEX_API_KEY\", \"CODEX_ACCESS_TOKEN\", \"CODEX_OSS_PORT\"]\nenv_file = \
+                 {keyed_env:?}\n[[profiles]]\nid = \"cx-args\"\nrevision = 1\nlabel = \
+                 \"Cx args\"\nprovider = \"codex\"\nprincipals = [\"member:dev-phone\"]\nauth = \
+                 [\"credentials\"]\nenv_names = [\"CODEX_CLI_ARGS\"]\nenv_file = {args_env:?}\n"
+            ),
+        );
+        let creds = Arc::new(AaCreds {
+            answer: std::sync::Mutex::new(Ok(WireCredential {
+                kind: CredentialKind::OpenaiApiKey,
+                upstream: "https://api.openai.com".into(),
+                value: "sk-openai-dummy-aa-0001".to_string().into(),
+            })),
+            asked: Default::default(),
+            providers: Default::default(),
+        });
+        rig.bridge.work.creds = creds.clone();
+        let phone = aa_phone(&mut rig);
+        let asked = hw::Request::AgentOptions {
+            v: 1,
+            id: aa_id(),
+            host: rig.bridge.work_host(),
+        };
+        let ResultBody::AgentOptions { options } = aa_ask(&mut rig, &phone, &asked).unwrap() else {
+            panic!("not agent options")
+        };
+        let cx = options.iter().find(|o| o.profile_id == "cx").unwrap();
+        assert_eq!(cx.auth, [AuthMode::Credentials, AuthMode::Oauth]);
+
+        let prepare = |rig: &mut LocalRig, profile: &str| {
+            let id = aa_launch(rig, &phone, profile, None, None);
+            let launch = aa_take(rig, &id);
+            assert_eq!(launch.auth, AuthMode::Credentials, "the profile's default");
+            let ready = launch
+                .prepare(
+                    crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace),
+                    crate::runtime::agent_auth::STATUS_TIMEOUT,
+                )
+                .unwrap();
+            (id, launch, ready)
+        };
+        let (id, launch, ready) = prepare(&mut rig, "cx");
+        assert_eq!(ready.decision, Decision::Spawn(AuthCheck::Key));
+        assert!(ready.request.credentials);
+        assert_eq!(ready.request.provider, crate::session::Provider::Codex);
+        let credential = ready.credential.as_ref().unwrap();
+        assert_eq!(credential.kind, CredentialKind::OpenaiApiKey);
+        assert_eq!(credential.value.as_str(), "sk-openai-dummy-aa-0001");
+        assert_eq!(
+            creds.providers.lock().unwrap().last(),
+            Some(&crate::session::Provider::Codex),
+            "Codex's OpenAI key"
+        );
+        assert_eq!(
+            creds.asked.lock().unwrap().last().unwrap(),
+            &launch.workspace.project
+        );
+        for name in [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_OSS_PORT",
+        ] {
+            assert!(ready.env.0.iter().all(|(k, _)| k != name), "{name}");
+        }
+        assert!(
+            !rig.bridge
+                .launch_prepared(&id, Prepared::Checked(AuthCheck::Key))
+        );
+        assert_eq!(aa_report(&mut rig, &phone, &id).auth.check, AuthCheck::Key);
+
+        // `-c` in `CODEX_CLI_ARGS`: refused `codex_args`, nothing read.
+        let reads = creds.asked.lock().unwrap().len();
+        let (id, _, ready) = prepare(&mut rig, "cx-args");
+        assert_eq!(ready.decision, Decision::Refuse(Refusal::CodexArgs));
+        assert!(ready.credential.is_none() && ready.refused.is_none());
+        assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
+        let detail = crate::runtime::agent_auth::CODEX_ARGS_DETAIL;
+        assert!(rig.bridge.launch_prepared(
+            &id,
+            Prepared::Refused(Refusal::CodexArgs, Some(detail.into()))
+        ));
+        let report = aa_report(&mut rig, &phone, &id);
+        assert_eq!(
+            (report.auth.mode, report.auth.check, report.refusal),
+            (
+                AuthMode::Credentials,
+                AuthCheck::Refused,
+                Some(Refusal::CodexArgs)
+            )
+        );
+        assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let status = store.launch(&id).unwrap().unwrap().status;
+        assert_eq!(status.detail.as_deref(), Some(detail));
+
+        // An admin configuration forcing a model provider: refused
+        // `settings_key` before any read; one forcing nothing launches.
+        let admin = rig.root.join("etc/codex/requirements.toml");
+        std::fs::create_dir_all(admin.parent().unwrap()).unwrap();
+        rig.bridge.work.sign_ins.managed = vec![admin.clone()];
+        for (text, forces) in [
+            ("model_provider = \"corp\"\n", true),
+            ("[model_providers.corp]\nname = \"Corp\"\n", true),
+            ("openai_base_url = \"https://corp.example\"\n", true),
+            ("[features]\nweb_search = true\n", false),
+        ] {
+            std::fs::write(&admin, text).unwrap();
+            let reads = creds.asked.lock().unwrap().len();
+            let (_, _, ready) = prepare(&mut rig, "cx");
+            if forces {
+                assert_eq!(
+                    ready.decision,
+                    Decision::Refuse(Refusal::SettingsKey),
+                    "{text}"
+                );
+                assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
+            } else {
+                assert_eq!(ready.decision, Decision::Spawn(AuthCheck::Key), "{text}");
+            }
+        }
     });
 }
 

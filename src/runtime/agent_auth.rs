@@ -32,6 +32,36 @@ pub const CLAUDE_KEY_NAMES: &[&str] = &[
 /// Codex's provider key names, removed from an `oauth` launch's environment.
 pub const CODEX_KEY_NAMES: &[&str] = &["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"];
 
+/// Codex's variables a `credentials` launch removes besides every
+/// `OPENAI_*` and `CODEX_OSS_*`/`CODEX_AGENT_IDENTITY_*` one
+/// ([`codex_credentials_strips`]): each carries a key, a login or an
+/// endpoint that could take Codex past its key proxy (research on Codex
+/// 0.173: `CODEX_API_KEY` beats a stored login where Codex reads it,
+/// `CODEX_ACCESS_TOKEN` is a login, the rest are endpoints and an API key
+/// of their own).
+pub const CODEX_CREDENTIALS_NAMES: &[&str] = &[
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_GUARDIAN_DECISIONS_API_KEY",
+    "CODEX_EXEC_SERVER_URL",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+];
+
+/// Whether a Codex `credentials` launch removes `name` from the agent's
+/// environment: `OPENAI_*` (keys, base URLs, workload identity),
+/// `CODEX_OSS_*` (the OSS provider's endpoint), `CODEX_AGENT_IDENTITY_*`,
+/// and [`CODEX_CREDENTIALS_NAMES`]. Atem never sets `CODEX_API_KEY` or
+/// `forced_login_method` in their place: on a mismatch with the user's
+/// stored login Codex deletes it.
+pub fn codex_credentials_strips(name: &str) -> bool {
+    name.starts_with("OPENAI_")
+        || name.starts_with("CODEX_OSS_")
+        || name.starts_with("CODEX_AGENT_IDENTITY_")
+        || CODEX_CREDENTIALS_NAMES.contains(&name)
+}
+
 /// An `env` launch of Claude Code needs one of these, non-empty (`no_key`
 /// without). Third-party platforms (`CLAUDE_CODE_USE_*`) don't count: a
 /// host set up for them uses `none`.
@@ -143,10 +173,15 @@ pub enum ModeCheck {
     /// environment's `CLAUDE_CLI_ARGS`: a profile's `args` passing it don't
     /// load): refused (`settings_args`, [`SETTINGS_ARGS_WHY`]).
     SettingsArg,
-    /// `credentials` (Claude Code): the settings check (§2), then the
-    /// account's credential resolved before the spawn
-    /// (`runtime::cred_launch`); check `key`.
+    /// `credentials`: the settings check (§2; Codex's: its admin
+    /// configuration, [`codex_admin_forces_route`]), then the account's
+    /// credential resolved before the spawn (`runtime::cred_launch`);
+    /// check `key`.
     Credentials,
+    /// `credentials`, Codex: its arguments (`CODEX_CLI_ARGS` first, then
+    /// the profile's) would take it past the key proxy or change its
+    /// configuration ([`codex_args_refused`]): refused (`codex_args`).
+    CodexArgs,
 }
 
 /// The agent's environment under a mode, and what is left to check.
@@ -257,13 +292,22 @@ impl Profile {
             // mode", "Before the spawn"): the provider key names out,
             // whatever `env_file` or the runtime's environment holds; the
             // worker gives the agent the key proxy's two in their place.
-            AuthMode::Credentials => {
-                if provider != Provider::Claude {
-                    return Err(anyhow!("auth mode `credentials` is for Claude Code only"));
-                }
+            AuthMode::Credentials if provider == Provider::Claude => {
                 env.0
                     .retain(|(name, _)| !CLAUDE_KEY_NAMES.contains(&name.as_str()));
                 ModeCheck::Credentials
+            }
+            // Codex: every variable that could carry a key, a login or
+            // another endpoint out; the worker gives it its custom
+            // provider's token and the proxy's address (in `-c`). Its
+            // arguments that would take it past the proxy refuse it.
+            AuthMode::Credentials => {
+                env.0.retain(|(name, _)| !codex_credentials_strips(name));
+                if codex_args_refused(&effective_args(self, &env)).is_some() {
+                    ModeCheck::CodexArgs
+                } else {
+                    ModeCheck::Credentials
+                }
             }
         };
         Ok(ModeEnv { mode, env, check })
@@ -292,14 +336,23 @@ pub(super) fn profile_problem(p: &Profile) -> Option<String> {
                     "auth mode {mode:?} is not one of `env`, `oauth`, `none` and `credentials`"
                 ));
             }
-            // The key proxy speaks Anthropic's API (e2e-encryption.md
-            // "The `credentials` launch mode": a Claude Code agent).
-            if AuthMode::parse(mode) == Some(AuthMode::Credentials) && p.provider != "claude" {
-                return Some("auth mode `credentials` is for Claude Code profiles only".into());
-            }
             if !seen.insert(mode) {
                 return Some(format!("auth lists `{mode}` twice"));
             }
+        }
+        // A Codex profile approving `credentials` whose own `args` would
+        // take Codex past the key proxy could never launch in that mode:
+        // it doesn't load (the environment's `CODEX_CLI_ARGS` is refused
+        // at a launch, `codex_args`). Other modes keep `-c` and the rest.
+        if p.provider == "codex"
+            && auth
+                .iter()
+                .any(|m| AuthMode::parse(m) == Some(AuthMode::Credentials))
+            && let Some(what) = codex_args_refused(&p.args)
+        {
+            return Some(format!(
+                "args may not pass {what} with auth mode `credentials`: {CODEX_ARGS_WHY}"
+            ));
         }
     }
     if let Some(models) = &p.models
@@ -359,6 +412,135 @@ fn model_flag(args: &[String], codex: bool) -> Option<&'static str> {
 fn passes_settings(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+}
+
+/// Why a Codex `credentials` launch takes none of [`codex_args_refused`]'s
+/// arguments (designs/agent-auth.md §2): Atem points Codex at its key
+/// proxy with a model provider of its own in `-c`, last, and `--no-daemon`;
+/// these would replace that provider or its endpoint, change Codex's
+/// configuration past it, or run Codex as something else than its
+/// interactive TUI.
+pub const CODEX_ARGS_WHY: &str = "Atem points Codex at its key proxy with a model provider of its own (`-c`, `--no-daemon`), which these could replace or route around";
+
+/// The `detail` of a remote launch refused `codex_args` before its spawn
+/// (`host_launch_query`; its report names the code).
+pub const CODEX_ARGS_DETAIL: &str = "the agent's arguments (`CODEX_CLI_ARGS` or the profile's) pass `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`, `--remote`, `--remote-auth-token-env`, `--enable`, `--disable` or a subcommand: Atem points Codex at its key proxy with a model provider of its own";
+
+/// Codex's options that take a value in the next argument (Codex 0.173's
+/// `--help`), so a scan for a subcommand never reads a value as one.
+const CODEX_VALUE_FLAGS: &[&str] = &[
+    "-m",
+    "--model",
+    "-c",
+    "--config",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "-C",
+    "--cd",
+    "-i",
+    "--image",
+    "--add-dir",
+    "--local-provider",
+    "--remote",
+    "--remote-auth-token-env",
+    "--enable",
+    "--disable",
+];
+
+/// The first of `args` (Codex's, in order) a `credentials` launch refuses,
+/// as words for a message: `-c`/`--config` (`-cK=V`, `--config=K=V`),
+/// `-p`/`--profile` (`-pNAME`, `--profile=NAME`), `--oss`,
+/// `--local-provider`, `--remote`, `--remote-auth-token-env`, `--enable`
+/// and `--disable` (each also with `=…`), or a subcommand: the first
+/// argument that is neither an option nor the value of one
+/// ([`CODEX_VALUE_FLAGS`]), when it is a lowercase word (`exec`, `login`,
+/// `app-server`, `resume`, … and any later one), which Codex would run in
+/// place of its interactive TUI. A prompt of one lowercase word reads as
+/// one too (refused, fail closed).
+pub fn codex_args_refused(args: &[String]) -> Option<String> {
+    const LONG: &[&str] = &[
+        "--config",
+        "--profile",
+        "--oss",
+        "--local-provider",
+        "--remote",
+        "--remote-auth-token-env",
+        "--enable",
+        "--disable",
+    ];
+    for arg in args {
+        if let Some(flag) = LONG
+            .iter()
+            .find(|f| arg == **f || arg.strip_prefix(**f).is_some_and(|r| r.starts_with('=')))
+        {
+            return Some(format!("`{flag}`"));
+        }
+        if !arg.starts_with("--") && (arg.starts_with("-c") || arg.starts_with("-p")) {
+            return Some(format!("`{}`", &arg[..2]));
+        }
+    }
+    let mut words = args.iter();
+    let mut options = true;
+    while let Some(arg) = words.next() {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg.len() > 1 {
+            if CODEX_VALUE_FLAGS.contains(&arg.as_str()) {
+                words.next();
+            }
+            continue;
+        }
+        let word = !arg.is_empty()
+            && arg.as_bytes()[0].is_ascii_lowercase()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        return word.then(|| format!("the subcommand `{arg}`"));
+    }
+    None
+}
+
+/// Codex's admin configuration, which outranks every other layer, `-c`
+/// included (research on Codex 0.173): `requirements.toml` and
+/// `managed_config.toml` under `/etc/codex`.
+pub const CODEX_ADMIN_CONFIG: &[&str] = &[
+    "/etc/codex/requirements.toml",
+    "/etc/codex/managed_config.toml",
+];
+
+/// Whether one of Codex's admin configuration files among `managed`
+/// ([`managed_settings`]: those named `.toml`) forces a model provider or a
+/// base URL, which Atem's own provider can't override (a Codex
+/// `credentials` launch is refused `settings_key`, as Claude Code's
+/// managed settings with a key are): a key, at any depth, naming a model
+/// provider (`model_provider`, `model_providers`, any key holding
+/// `model_provider`) or ending in `base_url` (`openai_base_url`,
+/// `chatgpt_base_url`, a provider's `base_url`). A missing, unreadable,
+/// not regular, over-1 MiB or non-TOML file is skipped, as Claude Code's
+/// settings check skips one.
+pub fn codex_admin_forces_route(managed: &[PathBuf]) -> bool {
+    fn forces(value: &toml::Value) -> bool {
+        match value {
+            toml::Value::Table(table) => table.iter().any(|(key, value)| {
+                key.contains("model_provider") || key.ends_with("base_url") || forces(value)
+            }),
+            toml::Value::Array(items) => items.iter().any(forces),
+            _ => false,
+        }
+    }
+    managed
+        .iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "toml"))
+        .filter_map(|path| read_bounded(path, SETTINGS_CAP))
+        .filter_map(|bytes| String::from_utf8(bytes).ok())
+        .filter_map(|text| toml::from_str::<toml::Table>(&text).ok())
+        .any(|table| forces(&toml::Value::Table(table)))
 }
 
 /// The arguments the agent is spawned with before the model's, as the
@@ -446,11 +628,15 @@ pub const MANAGED_SETTINGS: &[&str] = &[
     "/Library/Application Support/ClaudeCode/managed-settings.json",
 ];
 
-/// [`MANAGED_SETTINGS`] under `root` in place of `/` (the debug-build hook
-/// `ATEM_TEST_MANAGED_SETTINGS`), else as they are.
+/// [`MANAGED_SETTINGS`] and Codex's [`CODEX_ADMIN_CONFIG`] under `root` in
+/// place of `/` (the debug-build hook `ATEM_TEST_MANAGED_SETTINGS`), else
+/// as they are. Each check reads its own provider's: Claude Code's the
+/// `.json` ones ([`settings_key`]), Codex's the `.toml` ones
+/// ([`codex_admin_forces_route`]).
 pub fn managed_settings_under(root: Option<&Path>) -> Vec<PathBuf> {
     MANAGED_SETTINGS
         .iter()
+        .chain(CODEX_ADMIN_CONFIG)
         .map(|path| match root {
             Some(root) => root.join(path.trim_start_matches('/')),
             None => PathBuf::from(path),
@@ -488,7 +674,11 @@ pub fn settings_key(
             .or_else(dirs::home_dir)
             .map(|home| home.join(".claude")),
     };
-    let mut files: Vec<PathBuf> = managed.iter().map(|path| path.to_path_buf()).collect();
+    let mut files: Vec<PathBuf> = managed
+        .iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .map(|path| path.to_path_buf())
+        .collect();
     files.extend(user.map(|dir| dir.join("settings.json")));
     if repo_config_loads {
         let project = workspace.join(".claude");
@@ -706,17 +896,23 @@ pub fn decide(
         ModeCheck::Key => Decision::Spawn(AuthCheck::Key),
         ModeCheck::NoKey => Decision::Refuse(Refusal::NoKey),
         ModeCheck::SettingsArg => Decision::Refuse(Refusal::SettingsArgs),
+        ModeCheck::CodexArgs => Decision::Refuse(Refusal::CodexArgs),
         // The settings check as `oauth`'s (a key or a base URL in a
-        // settings file would take the agent past its proxy); the
+        // settings file would take the agent past its proxy; for Codex,
+        // its admin configuration forcing a provider or a base URL); the
         // credential itself is resolved by the caller
         // (`RemoteLaunch::prepare`), which refuses with its code.
         ModeCheck::Credentials => {
-            if settings_key(
-                &env.env,
-                place.workspace,
-                place.repo_config_loads,
-                place.managed,
-            ) {
+            let past_the_proxy = match provider {
+                Provider::Claude => settings_key(
+                    &env.env,
+                    place.workspace,
+                    place.repo_config_loads,
+                    place.managed,
+                ),
+                Provider::Codex => codex_admin_forces_route(place.managed),
+            };
+            if past_the_proxy {
                 Decision::Refuse(Refusal::SettingsKey)
             } else {
                 Decision::Spawn(AuthCheck::Key)

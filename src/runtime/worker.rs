@@ -314,13 +314,17 @@ pub const NO_REPO_CONFIG_CLAUDE: [&str; 3] = ["--setting-sources", "user", "--st
 /// stays out, designs/agent-workspaces.md §5), Claude Code loads only the
 /// user's settings and no MCP server ([`NO_REPO_CONFIG_CLAUDE`]); Codex is
 /// refused (its CLI has no flag that keeps a project's configuration out:
-/// owner decision 2026-12-12).
+/// owner decision 2026-12-12). A Codex `credentials` session gets
+/// `proxy_args` last (`--no-daemon` and its model provider through the key
+/// proxy, [`crate::codex_client::proxy_provider_args`]), and none starts
+/// without them.
 fn agent_command(
     spec: &WorkerSpec,
     env: Option<&[(OsString, OsString)]>,
     chat_root: &Path,
     claude_approvals: bool,
     script: Option<&Path>,
+    proxy_args: Option<&[String]>,
 ) -> Result<Launch> {
     let provider = Provider::from_alias(&spec.provider)
         .ok_or_else(|| anyhow!("unknown provider {:?}", spec.provider))?;
@@ -365,6 +369,9 @@ fn agent_command(
             bail!("{}", super::workspace_launch::CODEX_REPO_CONFIG_OFF)
         }
         Provider::Codex => {
+            if spec.credentials && proxy_args.is_none() {
+                bail!("a credentials launch of Codex without its key proxy's provider");
+            }
             let client = env
                 .map(crate::codex_client::CodexClient::from_env)
                 .unwrap_or_else(crate::codex_client::CodexClient::new);
@@ -404,7 +411,8 @@ fn agent_command(
                 .map(|d| (d.to_path_buf(), Agent::Codex));
             Launch {
                 binary: client.binary().to_string(),
-                args: launch_args,
+                // Atem's model provider last: a later `-c` wins.
+                args: [launch_args, proxy_args.unwrap_or_default().to_vec()].concat(),
                 adapter: adapter.map(|a| ChatAdapter::Codex(Box::new(a))),
                 approvals,
                 notice,
@@ -762,8 +770,10 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     let (rows, cols) = (spec.rows.clamp(2, 200), spec.cols.clamp(2, 400));
     // The `credentials` launch mode: the session's key proxy first, its
     // address and token in the agent's environment in place of any key
-    // (designs/agent-auth.md §2). Nothing starts without both.
-    let (env, cred) = match key_proxy_for(&spec, env, credential, &options).await {
+    // (Codex: its token, and its address in a model provider of Atem's own
+    // among the arguments; designs/agent-auth.md §2). Nothing starts
+    // without both.
+    let (env, cred, proxy_args) = match key_proxy_for(&spec, env, credential, &options).await {
         Ok(started) => started,
         Err(error) => {
             conn.send(&WorkerMsg::Error {
@@ -784,6 +794,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
                 &options.chat_root,
                 options.claude_approvals,
                 options.approval_script.as_deref(),
+                proxy_args.as_deref(),
             )
         })
         .and_then(|launch| {
@@ -902,34 +913,70 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     Ok(())
 }
 
+/// What [`key_proxy_for`] starts: the agent's environment, a
+/// `credentials` session's proxy and refreshes, and Codex's arguments for
+/// its model provider (put last, [`crate::codex_client::proxy_provider_args`]).
+type Proxied = (
+    Option<Vec<(OsString, OsString)>>,
+    Option<WorkerCred>,
+    Option<Vec<String>>,
+);
+
 /// A `credentials` session's key proxy, started before its agent
-/// (`spec.credentials`), and the agent's environment with the proxy's two
-/// entries ([`super::worker_creds::agent_env`]); any other session's
-/// environment as it came. Either both a credentials spec and a credential,
-/// or neither.
+/// (`spec.credentials`) for its provider's API, and the agent's environment
+/// with the proxy's entries (Claude Code: its base URL and token,
+/// [`super::worker_creds::agent_env`]; Codex: its token,
+/// [`super::worker_creds::codex_env`], the base URL going in its model
+/// provider's arguments); any other session's environment as it came.
+/// Either both a credentials spec and a credential of its provider's kind
+/// ([`super::worker_protocol::CredentialKind::for_provider`]), or neither.
 async fn key_proxy_for(
     spec: &WorkerSpec,
     env: Option<Vec<(OsString, OsString)>>,
     credential: Option<super::worker_protocol::WireCredential>,
     options: &WorkerOptions,
-) -> Result<(Option<Vec<(OsString, OsString)>>, Option<WorkerCred>)> {
-    use super::worker_creds::{CredSource, Refreshes, agent_env, proxy_limits};
+) -> Result<Proxied> {
+    use super::key_proxy::Api;
+    use super::worker_creds::{CredSource, Refreshes, agent_env, codex_env, proxy_limits};
     match (spec.credentials, credential) {
-        (false, None) => Ok((env, None)),
+        (false, None) => Ok((env, None, None)),
         (false, Some(_)) => bail!("a credential for a session that isn't in the credentials mode"),
         (true, None) => bail!("the credentials launch carried no credential"),
         (true, Some(credential)) => {
-            if spec.provider != Provider::Claude.as_str() {
-                bail!("the credentials mode is for Claude Code only");
+            let provider = Provider::from_alias(&spec.provider)
+                .ok_or_else(|| anyhow!("unknown provider {:?}", spec.provider))?;
+            // A key only ever reaches its own provider's API.
+            if !credential.kind.for_provider(provider) {
+                bail!("the credential isn't one {} takes", spec.provider);
             }
-            let limits = proxy_limits(&credential);
+            let api = match provider {
+                Provider::Claude => Api::Anthropic,
+                Provider::Codex => Api::OpenAi,
+            };
+            let limits = proxy_limits(api, &credential);
             let times = options.creds.times;
             let source = CredSource::keeping(credential, times.keep);
             let proxy = super::key_proxy::start(source.clone(), limits)
                 .await
                 .context("starting the key proxy")?;
             let vars = env.unwrap_or_else(|| std::env::vars_os().collect());
-            let vars = agent_env(vars, super::key_proxy::agent_env(&proxy));
+            let (vars, args) = match provider {
+                Provider::Claude => (agent_env(vars, super::key_proxy::agent_env(&proxy)), None),
+                Provider::Codex => {
+                    let client = crate::codex_client::CodexClient::from_env(&vars);
+                    let given = [client.launch_args(), &spec.args[..]].concat();
+                    let args = crate::codex_client::proxy_provider_args(
+                        &given,
+                        &crate::codex_client::proxy_provider_id(),
+                        &super::key_proxy::codex_base_url(&proxy),
+                        super::key_proxy::CODEX_TOKEN_ENV,
+                    );
+                    (
+                        codex_env(vars, super::key_proxy::codex_env(&proxy)),
+                        Some(args),
+                    )
+                }
+            };
             Ok((
                 Some(vars),
                 Some(WorkerCred {
@@ -937,6 +984,7 @@ async fn key_proxy_for(
                     refreshes: Refreshes::new(source, times),
                     probe: None,
                 }),
+                args,
             ))
         }
     }
@@ -2334,7 +2382,8 @@ mod approval_settings_tests {
     fn claude_approvals_follow_the_setting() {
         let root = tempfile::tempdir().unwrap();
         for on in [true, false] {
-            let launch = agent_command(&spec("claude"), Some(&[]), root.path(), on, None).unwrap();
+            let launch =
+                agent_command(&spec("claude"), Some(&[]), root.path(), on, None, None).unwrap();
             let v = settings(&launch);
             assert_eq!(v["hooks"].get("PermissionRequest").is_some(), on);
             assert_eq!(launch.approvals.is_some(), on);
@@ -2353,7 +2402,7 @@ mod approval_settings_tests {
         let mut off = spec("claude");
         off.no_repo_config = true;
         off.args = vec!["--model".into(), "x".into()];
-        let launch = agent_command(&off, Some(&[]), root.path(), true, None).unwrap();
+        let launch = agent_command(&off, Some(&[]), root.path(), true, None, None).unwrap();
         let at = launch
             .args
             .iter()
@@ -2365,17 +2414,17 @@ mod approval_settings_tests {
         );
         assert!(at > launch.args.iter().position(|a| a == "--settings").unwrap());
         assert!(at < launch.args.iter().position(|a| a == "--model").unwrap());
-        let on = agent_command(&spec("claude"), Some(&[]), root.path(), true, None).unwrap();
+        let on = agent_command(&spec("claude"), Some(&[]), root.path(), true, None, None).unwrap();
         assert!(
             !on.args
                 .iter()
                 .any(|a| a == "--setting-sources" || a == "--strict-mcp-config")
         );
         let mut codex = spec("codex");
-        let launch = agent_command(&codex, Some(&[]), root.path(), true, None).unwrap();
+        let launch = agent_command(&codex, Some(&[]), root.path(), true, None, None).unwrap();
         assert!(launch.args.is_empty(), "{:?}", launch.args);
         codex.no_repo_config = true;
-        let refused = agent_command(&codex, Some(&[]), root.path(), true, None)
+        let refused = agent_command(&codex, Some(&[]), root.path(), true, None, None)
             .err()
             .expect("Codex refused");
         assert_eq!(
@@ -2384,16 +2433,57 @@ mod approval_settings_tests {
         );
     }
 
+    /// A Codex `credentials` session: its key proxy's provider arguments
+    /// last, after `CODEX_CLI_ARGS` and the spec's; none starts without
+    /// them.
+    #[test]
+    fn a_codex_credentials_session_gets_its_provider_last() {
+        let root = tempfile::tempdir().unwrap();
+        let mut codex = spec("codex");
+        codex.credentials = true;
+        codex.args = vec!["-m".into(), "o3".into()];
+        let refused = agent_command(&codex, Some(&[]), root.path(), true, None, None)
+            .err()
+            .expect("no provider, no start");
+        assert!(refused.to_string().contains("key proxy"), "{refused}");
+        let env = [(OsString::from("CODEX_CLI_ARGS"), OsString::from("--search"))];
+        let proxy = [
+            "--no-daemon".to_string(),
+            "-c".into(),
+            "model_provider=\"atem_x\"".into(),
+        ];
+        let launch =
+            agent_command(&codex, Some(&env), root.path(), true, None, Some(&proxy)).unwrap();
+        assert_eq!(
+            launch.args,
+            [
+                "--search",
+                "-m",
+                "o3",
+                "--no-daemon",
+                "-c",
+                "model_provider=\"atem_x\""
+            ]
+        );
+    }
+
     /// Codex approvals off: no stable script, no session directory.
     #[test]
     fn codex_approvals_only_when_consented() {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("hooks").join("approval-hook.sh");
-        let off = agent_command(&spec("codex"), Some(&[]), root.path(), true, None).unwrap();
+        let off = agent_command(&spec("codex"), Some(&[]), root.path(), true, None, None).unwrap();
         assert!(off.approvals.is_none() && off.adapter.is_none());
         assert!(!script.exists());
-        let on =
-            agent_command(&spec("codex"), Some(&[]), root.path(), true, Some(&script)).unwrap();
+        let on = agent_command(
+            &spec("codex"),
+            Some(&[]),
+            root.path(),
+            true,
+            Some(&script),
+            None,
+        )
+        .unwrap();
         assert!(matches!(on.adapter, Some(ChatAdapter::Codex(_))));
         let dir = on.approvals.clone().unwrap().0;
         assert!(dir.join("events").is_dir());
@@ -2413,11 +2503,18 @@ mod approval_settings_tests {
         let home = root.path().join("codex-home");
         let env = [(OsString::from("CODEX_HOME"), home.clone().into_os_string())];
         let hooks = home.join("hooks.json");
-        let off = agent_command(&spec("codex"), Some(&env), root.path(), true, None).unwrap();
+        let off = agent_command(&spec("codex"), Some(&env), root.path(), true, None, None).unwrap();
         assert!(off.notice.is_none());
         assert!(!home.exists(), "never written without consent");
-        let on =
-            agent_command(&spec("codex"), Some(&env), root.path(), true, Some(&script)).unwrap();
+        let on = agent_command(
+            &spec("codex"),
+            Some(&env),
+            root.path(),
+            true,
+            Some(&script),
+            None,
+        )
+        .unwrap();
         assert!(on.notice.is_none(), "{:?}", on.notice);
         let text = std::fs::read_to_string(&hooks).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -2426,14 +2523,28 @@ mod approval_settings_tests {
         }
         // idempotent
         drop(on);
-        let again =
-            agent_command(&spec("codex"), Some(&env), root.path(), true, Some(&script)).unwrap();
+        let again = agent_command(
+            &spec("codex"),
+            Some(&env),
+            root.path(),
+            true,
+            Some(&script),
+            None,
+        )
+        .unwrap();
         assert!(again.notice.is_none());
         assert_eq!(std::fs::read_to_string(&hooks).unwrap(), text);
         // a file it can't merge: left as it is, a notice, chat still set up
         std::fs::write(&hooks, "not json").unwrap();
-        let bad =
-            agent_command(&spec("codex"), Some(&env), root.path(), true, Some(&script)).unwrap();
+        let bad = agent_command(
+            &spec("codex"),
+            Some(&env),
+            root.path(),
+            true,
+            Some(&script),
+            None,
+        )
+        .unwrap();
         assert!(
             bad.notice
                 .as_deref()
