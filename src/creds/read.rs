@@ -240,6 +240,33 @@ pub enum KeyFamily {
     OpenAi,
 }
 
+/// An `OPENAI_BASE_URL` that is exactly OpenAI's own host with no path (or
+/// only `/`): the value takes `/v1` as OpenAI's SDKs do, so the agent's
+/// `/responses` would 404 on every turn. Other hosts are left alone (a
+/// gateway may have no `/v1`).
+fn openai_base_lacks_v1(base: &str) -> bool {
+    let rest = base.strip_prefix("https://").unwrap_or(base);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    rest.eq_ignore_ascii_case("api.openai.com")
+}
+
+#[cfg(test)]
+mod openai_base_tests {
+    use super::openai_base_lacks_v1 as lacks;
+
+    #[test]
+    fn only_openais_bare_host() {
+        assert!(lacks("https://api.openai.com"));
+        assert!(lacks("https://api.openai.com/"));
+        assert!(lacks("https://API.openai.com"));
+        assert!(!lacks("https://api.openai.com/v1"));
+        assert!(!lacks("https://api.openai.com/v1/"));
+        assert!(!lacks("https://api.openai.com:8443"));
+        assert!(!lacks("https://gateway.example.com"));
+        assert!(!lacks("https://openrouter.ai/api/v1"));
+    }
+}
+
 impl KeyFamily {
     /// The key kinds a scope may hold (two at once is `both_kinds`).
     fn kinds(self) -> &'static [KeyKind] {
@@ -1167,6 +1194,15 @@ impl Reader<'_> {
                             "base_url_invalid",
                             format!(
                                 "{words}: {base_url} isn't an https URL with a DNS name (no user info, query or fragment)"
+                            ),
+                        )));
+                    }
+                    if family == KeyFamily::OpenAi && openai_base_lacks_v1(&base) {
+                        return Ok(Err(LaunchRefusal::no_key(
+                            scope,
+                            "base_url_invalid",
+                            format!(
+                                "{words}: {base_url} is OpenAI's host with no path; it takes `/v1` (https://api.openai.com/v1)"
                             ),
                         )));
                     }

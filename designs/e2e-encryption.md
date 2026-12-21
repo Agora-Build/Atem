@@ -5110,7 +5110,13 @@ refresh, lock and refusal rules:
   `https://openrouter.ai/api/v1`, an Azure resource's
   `https://<res>.openai.azure.com/openai/v1` or a LiteLLM server's
   `https://<host>/v1`), as `atem cred get OPENAI_BASE_URL` gives it to any
-  script; the key proxy maps Codex's `/v1/<path>` to `<base>/<path>`.
+  script; the key proxy maps Codex's `/v1/<path>` to `<base>/<path>`. An
+  `OPENAI_BASE_URL` that is exactly OpenAI's host with no path
+  (`https://api.openai.com`, with or without a trailing slash) is refused at
+  resolution, `no_key`, `base_url_invalid`, saying it takes `/v1`: it would
+  404 every turn. This is the host's reader's rule only (the shared core's
+  `base_url_ok` and the vectors are unchanged); any other host with no path
+  stays valid, as a gateway may have none.
   `resolve_openai` (`src/creds/read.rs`, `KeyFamily`)
   takes the scopes as `resolve_anthropic` does, stopping at the first that
   holds `OPENAI_API_KEY` or `OPENAI_BASE_URL`; an Anthropic key in a scope
