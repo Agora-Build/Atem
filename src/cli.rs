@@ -100,7 +100,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: SkillCommands,
     },
-    /// This device's keys: unlock with Touch ID on your Mac, lock (status: `atem status`; see designs/e2e-encryption.md)
+    /// This device's keys: unlock (approve on your Astation device), lock (status: `atem status`; see designs/e2e-encryption.md)
     Cred {
         #[command(subcommand)]
         command: CredCommands,
@@ -542,7 +542,7 @@ pub enum ServCommands {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum PairCommands {
-    /// Verify this device with the paired Astation (safety code + Touch ID); no re-pairing
+    /// Verify this device with the paired Astation (safety code + approval on your Astation device); no re-pairing
     Verify,
 }
 
@@ -577,7 +577,7 @@ pub enum CredCommands {
     },
     /// Send known Git projects to Astation's credential picker (keys must be unlocked)
     Projects,
-    /// Unlock this device's keys (approve with Touch ID on your Mac)
+    /// Unlock this device's keys (approve on your Astation device)
     Unlock,
     /// Wipe the unlocked keys from memory and stop the cred agent
     Lock,

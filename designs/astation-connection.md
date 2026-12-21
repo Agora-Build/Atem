@@ -93,7 +93,7 @@ The saved session:
 5. Atem binds the pairing in the next host trust generation (`pairing::bind_new`), installs the link as the runtime's link, and verifies the device on it.
 
 - No account credentials cross during pairing, or after it.
-- Device verification is commit-then-reveal: a 12-character safety code the user compares, Touch ID on the Mac, then the signed `deviceVerified` applied atomically. A failure keeps the pairing, and `atem pair verify` retries. See AGENTS.md ("SSO auth") and [e2e-encryption.md](e2e-encryption.md#devices).
+- Device verification is commit-then-reveal: a 12-character safety code the user compares, the approval on the Astation device (a Mac, an iPhone or an Android phone), then the signed `deviceVerified` applied atomically. A failure keeps the pairing, and `atem pair verify` retries. See AGENTS.md ("SSO auth") and [e2e-encryption.md](e2e-encryption.md#devices).
 - `atem pair verify` runs on the runtime's link, authenticated with the saved session. It first moves the pairing to a new binding in the next host trust generation (`pairing::rebind_for_verification`, durable before `verifyCommit`), because every ceremony reveals a fresh `host_channel_key`. The Astation and session stay.
 - Verification pins the account's signed device list. Relay only (a paired host's) and the host route proof build on it. See [account-trust.md](account-trust.md).
 - On a re-verify the Station delivers `deviceVerified`, then closes that socket with 1013, so the host reconnects and proves its route under the new list (Astation PR #81). The certificate is applied as on a live link and the verification succeeds (K rotation v2 sends nothing after it on the link: a host lacking `K` hints the managers, `key_needed`).

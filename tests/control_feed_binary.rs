@@ -4320,7 +4320,7 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
     rig.astation.send(on, keys.to_string());
     let (on, _) = astation_saw(rig, "verifyReveal");
     assert_eq!(on, rig.link());
-    cli.shows("Does the code on your Mac match?");
+    cli.shows("Does the code on your Astation device match?");
     cli
 }
 

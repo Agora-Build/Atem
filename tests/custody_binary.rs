@@ -749,7 +749,7 @@ fn pair(
     let (certificate, _) = ceremony
         .device_verified(&reveal["data"], true)
         .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"));
-    cli.shows("Does the code on your Mac match? Type y or n:");
+    cli.shows("Does the code on your Astation device match? Type y or n:");
     cli.send(b"y\r");
     rig.astation.send(link, certificate.to_string());
     std::mem::swap(&mut rig.log, &mut ceremony.log);

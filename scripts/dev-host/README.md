@@ -158,7 +158,7 @@ same ROOT (the host keeps its pairing), `env.sh setup`, then `env.sh`.
 2. `"$ROOT/env.sh" pair`: the local step is refused at once (port 1); Atem takes a pairing
    room on the dev Station and prints its code, which the owner enters in Astation. The device
    is verified in the same run: both show a 12-character safety code, the owner compares them,
-   answers `codes match? [y/N]` with `y` and confirms with Touch ID. If verification doesn't
+   answers `y` and approves on the Astation device. If verification doesn't
    finish: `"$ROOT/env.sh" pair verify`.
 3. `"$ROOT/env.sh" status`: `Pairing: paired (<astation id>, trust gen N)`, `Verification:
    verified (…)`, `Device list:` beginning `pinned`, `Relay: connected via relay

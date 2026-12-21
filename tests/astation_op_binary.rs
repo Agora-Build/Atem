@@ -130,7 +130,7 @@ fn pair_verify_runs_through_the_auto_started_runtime() {
     support::r9log::reveal_host_enc_key(&reveal, "acct-bin", &genesis, host_id, 2)
         .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"));
     cli.shows("Safety code:");
-    cli.shows("Does the code on your Mac match? Type y or n:");
+    cli.shows("Does the code on your Astation device match? Type y or n:");
     // The CLI answers from its terminal; a refusal reaches Astation.
     cli.send(b"n\r");
     let abort = saw(&seen, "verifyAbort");
@@ -250,7 +250,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
     let (certificate, _) = ceremony
         .device_verified(&reveal["data"], false)
         .unwrap_or_else(|e| panic!("the reveal: {e}"));
-    cli.shows("Does the code on your Mac match? Type y or n:");
+    cli.shows("Does the code on your Astation device match? Type y or n:");
     cli.send(b"y\r");
     astation.send(link, certificate.to_string());
     let (_, abort) = astation_saw(&astation, "verifyAbort");
@@ -314,7 +314,7 @@ fn pair_verify_keeps_the_encryption_key_it_revealed() {
             json!({"v": 2, "host_trust_gen": 2, "kids": [kid], "retired": [], "requests": []}),
             "{key_entry}"
         );
-        cli.shows("Does the code on your Mac match? Type y or n:");
+        cli.shows("Does the code on your Astation device match? Type y or n:");
         cli.send(b"y\r");
         astation.send(link, certificate.to_string());
         // No escrow (unlock custody's cutover): the verification is done
@@ -436,7 +436,7 @@ fn pair_verify_verifies_again_with_fresh_keys() {
     assert_ne!(reveal["device_pub"], keys.device_pub.as_str(), "{reveal}");
     assert_ne!(reveal["device_sign_pub"], keys.device_sign_pub.as_str());
     assert_ne!(reveal["unlock_auth_pub"], keys.unlock_auth_pub.as_str());
-    cli.shows("Does the code on your Mac match? Type y or n:");
+    cli.shows("Does the code on your Astation device match? Type y or n:");
     cli.send(b"n\r");
     let abort = saw(&seen, "verifyAbort");
     assert_eq!(abort["reason"], "codes didn't match on atem");

@@ -1332,7 +1332,7 @@ fn a_re_check_under_another_trust_generation_ends_the_phones_channel() {
     let mut ceremony = Ceremony::new(ACCOUNT);
     router.send_raw(ceremony.verify_keys(&commit["data"]).to_string());
     link_message(&mut router, |v| v["type"] == "verifyReveal");
-    cli.shows("Does the code on your Mac match?");
+    cli.shows("Does the code on your Astation device match?");
     cli.send(b"n\r");
     link_message(&mut router, |v| v["type"] == "verifyAbort");
     assert!(!cli.exits(), "a refused code fails the command");
