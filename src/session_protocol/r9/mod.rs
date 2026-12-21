@@ -68,6 +68,8 @@ pub mod route;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod keys_tests;
+#[cfg(test)]
 mod unlock_tests;
 
 use super::host::{Attach, Effect, SessionHost};
@@ -465,6 +467,26 @@ pub enum UnlockOp {
 /// pass); one more is `busy`.
 const MAX_UNLOCK_CALLS: usize = 64;
 
+/// A `host.keys` op of a custodian at the host's committed head (K rotation
+/// v2, session-v1 R9.16), read strictly and checked here in
+/// `host_enc_key_get`'s order (`unsupported_version`, `invalid_request`,
+/// `forbidden`, `busy` beyond [`atem_client::session::keys::MAX_KEY_CALLS`]
+/// waiting), waiting for the runtime, which asks the cred agent and answers
+/// it ([`R9Host::keys_reply`]): `key_info`, `key_put_result`, or `busy`
+/// when the agent is unavailable.
+pub struct KeysCall {
+    pub attachment: String,
+    /// The caller's device id: a custodian when it called.
+    pub manager: String,
+    pub op: KeysOp,
+}
+
+/// [`KeysCall`]'s op.
+pub enum KeysOp {
+    Get(atem_client::session::keys::KeyGet),
+    Put(Box<atem_client::session::keys::KeyPut>),
+}
+
 pub struct R9Host {
     host_work_enabled: bool,
     /// While host work is off (hosting paused), `work_interrupt` and
@@ -496,6 +518,15 @@ pub struct R9Host {
     /// Hints signed by the pass for custodians promoted while an unlock is
     /// open, per unlock, not taken by the runtime yet.
     unlock_hinted: Vec<(String, Vec<String>)>,
+    /// K rotation v2's carrier (`host.keys`, session-v1 R9.16): served on a
+    /// host with a pinned list, hosting on or off, as the runtime says each
+    /// pass ([`R9Host::set_keys_feature`]).
+    keys: bool,
+    /// The key ops waiting for the runtime, oldest first.
+    keys_calls: VecDeque<KeysCall>,
+    /// Hints signed by the pass for custodians promoted while a key need's
+    /// episode is open, per `need_id`, not taken by the runtime yet.
+    key_hinted: Vec<(String, Vec<String>)>,
     host_work_requests: VecDeque<HostWorkRequest>,
     control_records: VecDeque<ControlRecordsCall>,
     limits: Limits,
@@ -762,7 +793,8 @@ fn close_reason(e: &ChannelError) -> &'static str {
 /// either, designs/offline-tasks.md §3.1); `work_interrupt` and
 /// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s;
 /// and, not delegated work's but refused the same way, `unlock_get` and
-/// `unlock_answer` are `host.unlock`'s (unlock custody, session-v1 R9.15).
+/// `unlock_answer` are `host.unlock`'s (unlock custody, session-v1 R9.15),
+/// `key_get` and `key_put` `host.keys`' (K rotation v2, R9.16).
 fn delegated_features_of(op: &str) -> Option<&'static [&'static str]> {
     use atem_client::session::host_work::{
         ALERTS_FEATURE, DELEGATED_FEATURE, NATIVE_MAIL_FEATURE, SENDERS_FEATURE,
@@ -770,6 +802,7 @@ fn delegated_features_of(op: &str) -> Option<&'static [&'static str]> {
     use atem_client::session::unlock::UNLOCK_FEATURE;
     match op {
         "unlock_get" | "unlock_answer" => Some(&[UNLOCK_FEATURE]),
+        "key_get" | "key_put" => Some(&[atem_client::session::keys::KEYS_FEATURE]),
         "control_records" => Some(&[SENDERS_FEATURE]),
         "host_enc_key_get" | "host_enc_key_new" => Some(&[SENDERS_FEATURE, NATIVE_MAIL_FEATURE]),
         "work_interrupt" | "work_resolve" => Some(&[DELEGATED_FEATURE]),
@@ -897,6 +930,17 @@ impl R9Host {
         self.unlock = unlock;
     }
 
+    /// Whether the welcome lists `host.keys` and the key ops are served (K
+    /// rotation v2, session-v1 R9.16): a pinned list, set by the runtime
+    /// each pass. Off, calls still waiting for the runtime are dropped.
+    pub fn set_keys_feature(&mut self, keys: bool) {
+        if !keys {
+            self.keys_calls.clear();
+            self.key_hinted.clear();
+        }
+        self.keys = keys;
+    }
+
     /// Whether this host currently offers `host.senders` in its welcome.
     fn senders_advertised(&self) -> bool {
         self.host_work_enabled && self.delegated && self.senders
@@ -991,6 +1035,11 @@ impl R9Host {
         // a custodian unlocks this host's keys, not its agents.
         if self.unlock {
             features.push(atem_client::session::unlock::UNLOCK_FEATURE.to_owned());
+        }
+        // K rotation v2's carrier (session-v1 R9.16), hosting on or off: a
+        // custodian hands this host the account's key, not its agents' work.
+        if self.keys {
+            features.push(atem_client::session::keys::KEYS_FEATURE.to_owned());
         }
         features
     }
@@ -1126,6 +1175,9 @@ impl R9Host {
             unlock: false,
             unlock_calls: VecDeque::new(),
             unlock_hinted: Vec::new(),
+            keys: false,
+            keys_calls: VecDeque::new(),
+            key_hinted: Vec::new(),
             host_work_requests: VecDeque::new(),
             control_records: VecDeque::new(),
             limits,
@@ -2685,6 +2737,12 @@ impl R9Host {
                     self.unlock_op(att, authority, plain, get, re.as_deref(), parts);
                     return Vec::new();
                 }
+                // Only with `host.keys` listed (refused above otherwise).
+                Some(op @ ("key_get" | "key_put")) => {
+                    let get = op == "key_get";
+                    self.keys_op(att, authority, plain, get, re.as_deref(), parts);
+                    return Vec::new();
+                }
                 _ => {}
             }
         }
@@ -2903,6 +2961,69 @@ impl R9Host {
     /// The unlock ops waiting for the runtime, oldest first.
     pub fn take_unlock_calls(&mut self) -> Vec<UnlockCall> {
         self.unlock_calls.drain(..).collect()
+    }
+
+    /// `key_get` or `key_put` (K rotation v2, session-v1 R9.16; only with
+    /// `host.keys` listed, else `unsupported_version` above): read strictly
+    /// (`invalid_request`, with the reader's reason), then the caller a
+    /// custodian at the committed head (`may_keys`: a native member in
+    /// effect holding `manage` with a P-256 `auth_key`, and the key it was
+    /// admitted with; `forbidden` otherwise, on a frozen list too), checked
+    /// on every request (a demoted manager is refused at its next one).
+    /// Then handed to the runtime, which asks the cred agent ([`KeysCall`];
+    /// `busy` beyond `MAX_KEY_CALLS` waiting).
+    fn keys_op<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        plain: &[u8],
+        get: bool,
+        re: Option<&str>,
+        parts: &mut Parts<'_, J>,
+    ) {
+        use atem_client::session::keys::{BUSY_CALLS, KeyGet, KeyPut, KeysError, MAX_KEY_CALLS};
+        let mono = parts.now.host.mono_ms;
+        let refuse = |me: &mut Self, refusal: KeysError| {
+            me.seal_to(att, &refusal.to_error(re).to_bytes(), mono);
+        };
+        let op = if get {
+            KeyGet::decode(plain).map(KeysOp::Get)
+        } else {
+            KeyPut::decode(plain).map(|p| KeysOp::Put(Box::new(p)))
+        };
+        let op = match op {
+            Ok(op) => op,
+            Err(why) => return refuse(self, KeysError::InvalidRequest(why)),
+        };
+        let manager = match &parts.list {
+            DeviceList::Open { m, .. } => keys_manager(m.membership(), authority),
+            _ => None,
+        };
+        let Some(manager) = manager else {
+            return refuse(self, KeysError::Forbidden);
+        };
+        if self.keys_calls.len() >= MAX_KEY_CALLS {
+            self.input_log
+                .log(mono, || "a key op refused busy (too many waiting)".into());
+            return refuse(self, KeysError::Busy(BUSY_CALLS));
+        }
+        self.keys_calls.push_back(KeysCall {
+            attachment: att.to_owned(),
+            manager,
+            op,
+        });
+    }
+
+    /// The key ops waiting for the runtime, oldest first.
+    pub fn take_keys_calls(&mut self) -> Vec<KeysCall> {
+        self.keys_calls.drain(..).collect()
+    }
+
+    /// The runtime's answer to a key op that came on `attachment`
+    /// (`key_info`, `key_put_result`, or a session `error`). Nothing when
+    /// the attachment is gone.
+    pub fn keys_reply(&mut self, attachment: &str, bytes: &[u8], now_mono: u64) {
+        self.seal_to(attachment, bytes, now_mono);
     }
 
     /// The runtime's answer to an unlock op that came on `attachment`
@@ -3430,6 +3551,58 @@ impl R9Host {
         self.push.unlock_delivered()
     }
 
+    /// A key need's episode `need_id` opened at `created_at` (K rotation
+    /// v2, §R9.9's `key_needed`): its open hints, one per custodian at the
+    /// head, `plain` (the current kid, the need) sealed to each. Gives the
+    /// custodians hinted, or why none was.
+    pub fn key_need_opened<J: Journal>(
+        &mut self,
+        need_id: &str,
+        created_at: u64,
+        plain: atem_client::push::KeyPlain,
+        parts: &mut Parts<'_, J>,
+    ) -> Result<Vec<String>, String> {
+        self.push.suppress(push_suppressed(parts));
+        let wall = parts.now.host.wall_ms;
+        let DeviceList::Open { m, .. } = &parts.list else {
+            return Err(push::NO_LIST.to_string());
+        };
+        let pin = m.pin_of();
+        let key = atem_client::push::KeyNeedKey::new(
+            m.membership(),
+            &pin.host_id,
+            pin.host_trust_gen,
+            need_id,
+        );
+        self.push
+            .key_need_opened(key, created_at, &plain, signer_of(&parts.list), wall)
+    }
+
+    /// These key needs ended (`reason`): each one's resolved hint, once.
+    pub fn key_need_closed<J: Journal>(
+        &mut self,
+        need_ids: &[String],
+        reason: atem_client::push::KeyReason,
+        parts: &mut Parts<'_, J>,
+    ) {
+        self.push.suppress(push_suppressed(parts));
+        let wall = parts.now.host.wall_ms;
+        self.push
+            .key_need_closed(need_ids, reason, signer_of(&parts.list), wall);
+    }
+
+    /// Hints the pass signed for custodians promoted while a key need's
+    /// episode is open, per `need_id`.
+    pub fn take_key_hinted(&mut self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.key_hinted)
+    }
+
+    /// The key needs whose hints the host tracks (tests).
+    #[cfg(test)]
+    pub fn key_need_ids(&self) -> Vec<String> {
+        self.push.key_need_ids()
+    }
+
     /// Hints the pass signed for custodians promoted while their unlock is
     /// open, per unlock.
     pub fn take_unlock_hinted(&mut self) -> Vec<(String, Vec<String>)> {
@@ -3845,6 +4018,10 @@ impl R9Host {
         // set changes").
         let hinted = self.push.unlock_custodians(signer_of(&parts.list), wall);
         self.unlock_hinted.extend(hinted);
+        // So does one promoted while a key need's episode is open (K
+        // rotation v2).
+        let hinted = self.push.key_need_custodians(signer_of(&parts.list), wall);
+        self.key_hinted.extend(hinted);
         effects
     }
 
@@ -4219,6 +4396,21 @@ pub(crate) fn unlock_custodian(
         return None;
     };
     (atem_client::session::unlock::may_unlock(list, &authority.principal)
+        && atem_client::custody::custodian(list, device_id)
+            .is_some_and(|c| c.auth_key == authority.key))
+    .then(|| device_id.clone())
+}
+
+/// The caller of a key op: a custodian at `list`'s head (`may_keys`)
+/// admitted with that custodian's `auth_key`.
+pub(crate) fn keys_manager(
+    list: &atem_client::membership::Membership,
+    authority: &Authority,
+) -> Option<String> {
+    let Principal::Native { device_id } = &authority.principal else {
+        return None;
+    };
+    (atem_client::session::keys::may_keys(list, &authority.principal)
         && atem_client::custody::custodian(list, device_id)
             .is_some_and(|c| c.auth_key == authority.key))
     .then(|| device_id.clone())
