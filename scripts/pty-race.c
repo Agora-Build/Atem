@@ -15,14 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <util.h>
-#else
-#include <pty.h>
-#endif
 
 static long long now_ns(void) {
     struct timespec ts;
@@ -115,11 +111,48 @@ static void *swapper(void *arg) {
     return NULL;
 }
 
-/* Churn: threads open full pairs (openpty(3)) and close them at random,
- * unsynchronized, each holding up to 8. Counts failures by errno. */
+/* Churn: threads open full pairs (as openpty(3) does, step by step) and
+ * close them at random, unsynchronized, each holding up to 8. Counts the
+ * failures by step and errno, and whether trying again (as Atem's
+ * pty_open does: up to 3 tries, 5 and 10 ms apart) opened one. */
 static atomic_long churn_opened;
-static long churn_fail[128];
+static long fail_step[4][128];
+static long retried_ok, retried_fail;
 static int churn_seconds;
+static const char *step_names[4] = {"open /dev/ptmx", "grantpt/unlockpt", "the slave name", "open slave"};
+
+/* 0 and the pair, or -(step + 1) with errno set. */
+static int open_pair(int *master, int *slave) {
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    if (m < 0) return -1;
+    if (grantpt(m) || unlockpt(m)) {
+        int e = errno;
+        close(m);
+        errno = e;
+        return -2;
+    }
+    char name[128];
+#ifdef __APPLE__
+    if (ioctl(m, TIOCPTYGNAME, name) != 0) {
+#else
+    if (ptsname_r(m, name, sizeof name) != 0) {
+#endif
+        int e = errno;
+        close(m);
+        errno = e;
+        return -3;
+    }
+    int s = open(name, O_RDWR | O_NOCTTY);
+    if (s < 0) {
+        int e = errno;
+        close(m);
+        errno = e;
+        return -4;
+    }
+    *master = m;
+    *slave = s;
+    return 0;
+}
 
 static void *churner(void *arg) {
     unsigned seed = 777u + (unsigned)(long)arg;
@@ -135,14 +168,25 @@ static void *churner(void *arg) {
             n--;
         } else {
             int master, slave;
-            if (openpty(&master, &slave, NULL, NULL, NULL) == 0) {
+            int r = open_pair(&master, &slave);
+            int e = errno;
+            if (r < 0) {
+                __atomic_fetch_add(&fail_step[-r - 1][e < 128 ? e : 0], 1, __ATOMIC_SEQ_CST);
+                if (e == ENXIO) {
+                    int ok = 0;
+                    for (int t = 1; t < 3 && !ok; t++) {
+                        usleep(5000 * t);
+                        ok = open_pair(&master, &slave) == 0;
+                    }
+                    __atomic_fetch_add(ok ? &retried_ok : &retried_fail, 1, __ATOMIC_SEQ_CST);
+                    r = ok ? 0 : -1;
+                }
+            }
+            if (r == 0) {
                 m[n] = master;
                 sl[n] = slave;
                 n++;
                 atomic_fetch_add(&churn_opened, 1);
-            } else {
-                int e = errno < 128 ? errno : 0;
-                __atomic_fetch_add(&churn_fail[e], 1, __ATOMIC_SEQ_CST);
             }
         }
     }
@@ -162,9 +206,11 @@ int main(int argc, char **argv) {
         for (int i = 0; i < threads && i < 64; i++) pthread_join(t[i], NULL);
         printf("[pty-race-c] churn: %d threads, %d s: %ld PTYs opened", threads, churn_seconds,
                (long)atomic_load(&churn_opened));
-        for (int e = 0; e < 128; e++)
-            if (churn_fail[e]) printf(", %s: %ld", strerror(e), churn_fail[e]);
-        printf(" (machine PTYs now %d)\n", machine_ptys());
+        for (int st = 0; st < 4; st++)
+            for (int e = 0; e < 128; e++)
+                if (fail_step[st][e]) printf(", %s failed %s: %ld", step_names[st], strerror(e), fail_step[st][e]);
+        printf("; after ENXIO, tried again: opened %ld, failed %ld (machine PTYs now %d)\n", retried_ok,
+               retried_fail, machine_ptys());
         return 0;
     }
     rounds = argc > 1 ? atoi(argv[1]) : 2000;
