@@ -356,10 +356,24 @@ impl VaultClient {
     /// Every vault's sealed fields moved under the counting `enabling`
     /// state's kid: what it held (C1) and the vault list's digest.
     pub async fn migrate_encryption(&self) -> Result<VaultPass> {
+        self.migrate_encryption_as(None).await
+    }
+
+    /// [`VaultClient::migrate_encryption`] judged on the pass's one reading
+    /// of the history (`expected`, re-review 2 of PR B, M-2): what a plain
+    /// summary does is decided on it, and a context that reads another
+    /// fails the pass, to be tried again.
+    pub async fn migrate_encryption_as(
+        &self,
+        expected: Option<crate::memory::cred_agent::KeyHistory>,
+    ) -> Result<VaultPass> {
         use crate::memory::crypto::EncryptionMode;
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
             return Ok(VaultPass::default());
+        }
+        if expected.is_some_and(|expected| expected != encryption.history) {
+            anyhow::bail!(crate::memory::crypto::HISTORY_CHANGED);
         }
 
         let list: Vec<VaultListItem> = self

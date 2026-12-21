@@ -1439,6 +1439,11 @@ pub struct MigrationPass {
 /// and is tried again.
 pub const FLOOR_UNREAD: &str = "cred/retired_kids.json can't be read, so this host can't tell a plain row the relay serves from a legacy one; the migration is tried again later";
 
+/// What the host knows of the account's keys changed during a pass
+/// (re-review 2 of PR B, M-2): its stores judged on one reading, so it
+/// fails and is tried again.
+pub const HISTORY_CHANGED: &str = "what this host knows of the account's earlier keys changed during the migration pass; it is tried again";
+
 /// What counts now, read live (never the memo).
 async fn live_context(
     astation_id: &str,
@@ -1460,9 +1465,10 @@ async fn live_context(
 /// counting `enabling` state (K rotation v2: every protected field moved
 /// under its kid, then read back) for the profile `src`, with `agent`:
 /// what the pass held once read back, `None` when no `enabling` state
-/// counts. A kid that moves during the pass stops it (`KEY_CHANGED`), and a
+/// counts. A kid that moves during the pass stops it (`KEY_CHANGED`), a
 /// floor that can't be read, at its start or its end, fails it
-/// (`FLOOR_UNREAD`). Callers run it through `migration::migrate_and_report`.
+/// (`FLOOR_UNREAD`), and so does a history that changed from its start's
+/// (`HISTORY_CHANGED`): every store judges on that one reading. Callers run it through `migration::migrate_and_report`.
 pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
@@ -1475,12 +1481,15 @@ pub async fn migrate_account_in(
     if encryption.history == KeyHistory::Unread {
         bail!(FLOOR_UNREAD);
     }
+    // One reading of the history for the whole pass (re-review 2 of PR B,
+    // M-2): each store judges on it, and a change by the end fails the pass.
+    let history = encryption.history;
     let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
     let (mut held, mut head) = knowledge
-        .migrate_encryption()
+        .migrate_encryption_as(Some(history))
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    let vaults = vault.migrate_encryption().await?;
+    let vaults = vault.migrate_encryption_as(Some(history)).await?;
     held.vault_fields = vaults.held_fields;
     head.vaults = vaults.list;
     knowledge
@@ -1495,9 +1504,12 @@ pub async fn migrate_account_in(
     if after.history == KeyHistory::Unread {
         bail!(FLOOR_UNREAD);
     }
+    if after.history != history {
+        bail!(HISTORY_CHANGED);
+    }
     Ok(Some(MigrationPass {
         held,
-        history: after.history,
+        history,
         head,
     }))
 }

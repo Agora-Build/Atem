@@ -1224,3 +1224,49 @@ async fn a_sync_that_starts_encrypting_never_takes_plain_text_after() {
         "not a sync's: off"
     );
 }
+
+/// One reading of the history for a whole pass (re-review 2 of PR B, M-2):
+/// a store whose context reads another than the pass's start fails, so the
+/// pass is tried again, and nothing is held or rewritten.
+#[tokio::test]
+async fn a_store_that_reads_another_history_than_the_pass_fails_it() {
+    use crate::memory::cred_agent::KeyHistory;
+    let directory = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(directory.path());
+    device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
+    device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let state = Arc::new(Mutex::new(RelayState::seeded()));
+    let base = stub_relay(state.clone()).await;
+    let (knowledge, vault) = clients(&base, &device);
+    let before = state.lock().unwrap().next_seq;
+    let error = knowledge
+        .migrate_encryption_as(Some(KeyHistory::Encrypted))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(crate::memory::crypto::HISTORY_CHANGED),
+        "{error}"
+    );
+    let error = format!(
+        "{:#}",
+        vault
+            .migrate_encryption_as(Some(KeyHistory::Encrypted))
+            .await
+            .unwrap_err()
+    );
+    assert!(
+        error.contains(crate::memory::crypto::HISTORY_CHANGED),
+        "{error}"
+    );
+    let relay = state.lock().unwrap();
+    assert_eq!(relay.next_seq, before, "nothing rewritten");
+    assert_eq!(relay.vault_summary, "production access");
+    drop(relay);
+    // The same reading: the pass goes on (it holds the plain rows).
+    let (held, _) = knowledge
+        .migrate_encryption_as(Some(KeyHistory::Unknown))
+        .await
+        .unwrap();
+    assert_eq!(held.memories, 1);
+}

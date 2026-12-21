@@ -3258,7 +3258,10 @@ reading).
     (#130's quarantine); a manager may still sign `on` without this host's
     report;
   - a **floor that can't be read** (an I/O error) is evidence of neither:
-    plain text isn't read, and the migration fails, to be tried again.
+    plain text isn't read, and the migration fails, to be tried again;
+  - a pass reads the history **once**, at its start: every store (memory,
+    skills, vaults) and the report are judged on that reading, and one that
+    changed by the end fails the pass, to be tried again.
 - **Open** **[R-9]**: under a listed kid whose `K` is held and that isn't
   retired: the current kid, or another listed kid until the counting state
   is `on` (after `on`, a field under an older kid is refused: a removed

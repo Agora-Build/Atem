@@ -860,9 +860,24 @@ impl KnowledgeClient {
     pub async fn migrate_encryption(
         &self,
     ) -> Result<(crate::memory::crypto::HeldPlain, crate::memory::crypto::RelayHead), ApiError> {
+        self.migrate_encryption_as(None).await
+    }
+
+    /// [`KnowledgeClient::migrate_encryption`] judged on the pass's one
+    /// reading of the history (`expected`, re-review 2 of PR B, M-2): a
+    /// context that reads another fails the pass, to be tried again.
+    pub async fn migrate_encryption_as(
+        &self,
+        expected: Option<crate::memory::cred_agent::KeyHistory>,
+    ) -> Result<(crate::memory::crypto::HeldPlain, crate::memory::crypto::RelayHead), ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
             return Ok(Default::default());
+        }
+        if expected.is_some_and(|expected| expected != encryption.history) {
+            return Err(ApiError::Encryption(
+                crate::memory::crypto::HISTORY_CHANGED.into(),
+            ));
         }
 
         let mut memories = Vec::new();
