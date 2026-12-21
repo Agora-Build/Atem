@@ -866,16 +866,26 @@ fn welcome_list_leases_terminal_input_and_local_input() {
     });
 }
 
+/// Remote input still queued at the worker when local input takes over is
+/// dropped there, never written. No timing decides it: the agent reads
+/// nothing until its terminal is resized to 30x100, which only the local
+/// frontend does, after its input. The broker sends the worker the raised
+/// input epoch before that input and the resize after it, on the one
+/// connection the worker reads in order, so the epoch is raised at the
+/// write boundary before the agent reads a byte, while the remote chunks
+/// the terminal couldn't take (a Linux PTY takes about 20 KiB of their
+/// 192) are still queued.
 #[test]
 fn queued_remote_bytes_are_dropped_at_the_worker_when_local_input_takes_over() {
     local(async {
         let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
-        // Raw, no echo: reads nothing for two seconds, so writes queue.
+        // Raw, no echo: reads nothing until the resize, so writes queue.
         let agent = script(
             rt.dir.path(),
             "sleepy",
-            "stty raw -echo\nprintf 'SLEEPING\\r\\n'\nsleep 2\nexec cat",
+            "stty raw -echo\nprintf 'SLEEPING\\r\\n'\n\
+             while [ \"$(stty size)\" != '30 100' ]; do sleep 0.02; done\nexec cat",
         );
         let session = rt.launch(&mut client, "codex", &agent, None).await;
         let (sid, pg) = (session.id.clone(), session.generation.clone());
@@ -896,7 +906,12 @@ fn queued_remote_bytes_are_dropped_at_the_worker_when_local_input_takes_over() {
                 Some(epoch),
             );
         }
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // The channel's requests are handled in order, and a pass hands its
+        // remote writes to the worker before it sends its replies: with this
+        // reply back every chunk was admitted under the lease and handed to
+        // the worker (24, within the 32 writes a session has in flight),
+        // none left waiting in the bridge.
+        listed(peer, &sid).await;
         client
             .send(&ClientMsg::Attach {
                 session_id: sid.clone(),
@@ -906,6 +921,15 @@ fn queued_remote_bytes_are_dropped_at_the_worker_when_local_input_takes_over() {
             .await
             .unwrap();
         client.send(&ClientMsg::input(&sid, b"L")).await.unwrap();
+        // The lease is gone by now, so the runtime applies the local size.
+        client
+            .send(&ClientMsg::Resize {
+                session_id: sid.clone(),
+                rows: 30,
+                cols: 100,
+            })
+            .await
+            .unwrap();
         let peer = &mut rt.peer;
         let changed = peer.wait(|v| is_session(v, "lease_changed")).await;
         assert_eq!(changed["data"]["reason"], "local_input");
