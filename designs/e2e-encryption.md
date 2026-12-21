@@ -3315,6 +3315,20 @@ promoted while a need is open gets its own hint at the next pass.
   never its failure (a pairing during the account's recovery may carry
   items signed by a manager who isn't one at the pinned head yet); one
   pending is kept.
+- **[R-19]** (review 1 of PR B, I1) `account_state` and `grants` ride the
+  Astation link, which the relay reads and can rewrite: only the
+  certificate and the list entries are bound to the ceremony, and a v2
+  state names no host and no time. So an `enabling` state from
+  `deviceVerified` doesn't count: the host asks for a state (`need:
+  state`) and takes it only over its channel (`key_put`), so a relay can't
+  replay an old `enabling` into a new host's pairing to reopen an older
+  kid or plain text ([R-18]). An `on` for the current kid is taken and may
+  count (with `on` only the current kid opens). A fresh book from a
+  pairing opens only the current kid until a channel-delivered state
+  counts. The cost: one hint round trip for a host paired during a real
+  migration. An item whose signer the pinned list doesn't hold is refused
+  (a warning), never kept pending, and at most 8 grants are taken, so the
+  link can't evict real pending items.
 
 ### The migration report
 
@@ -3371,7 +3385,9 @@ older listed kid only until `on`; R-10 `key_info`'s extra fields; R-11 the
 state before the grants; R-12 no memo; R-13 the `state` and `on` needs;
 R-14 15-minute back-to-back episodes, resolved only when the need ends;
 R-15 the certificate tied to a custodian's `auth_key`; R-16 the migration
-report in `key_info`; R-17 a refused `deviceVerified` item a warning. R-9
+report in `key_info`; R-17 a refused `deviceVerified` item a warning;
+R-18 plain text only under the first key's `enabling`; R-19 no `enabling`
+from `deviceVerified`. R-9
 is amended after review: an applied `on` retires every kid listed after
 its own for good ("What counts on the host"), not only until the next
 rotation; on the host the retired kids are also kept outside the book and

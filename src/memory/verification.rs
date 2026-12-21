@@ -402,11 +402,12 @@ pub fn complete_verification(
     let retired_line = retirement_line(paths, &retired, &mut warnings);
     // The verification is saved: items the agent can't take now come again
     // from a manager (the host asks, `key_needed`), never a reason to fail.
+    let (account_state, grants) = pairing_items(list, account_state, grants, &mut warnings);
     let key = if account_state.is_none() && grants.is_empty() {
         agent.key_status().map(|report| report.status)
     } else {
         agent
-            .key_put_json(account_state.cloned(), grants.to_vec())
+            .key_put_json(account_state, grants)
             .map(|done| {
                 let items = done
                     .state
@@ -443,6 +444,78 @@ pub fn complete_verification(
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
         retired: retired_line,
     })
+}
+
+/// The key items of a `deviceVerified`, as the cred agent may take them
+/// (review 1 of PR B, I1 and M2). They ride the Astation link, which the
+/// relay reads and can rewrite: only the certificate and the list entries
+/// are bound to the ceremony. So:
+/// - an `enabling` state isn't handed (Atem's reading R-19): it counts only
+///   when a manager sends it over the host's channel (`key_put`), and the
+///   host asks for it (`need: state`) meanwhile, so a relay can't replay an
+///   old `enabling` into a new host's pairing to reopen older kids or plain
+///   text; an `on` for the current kid is handed and may count;
+/// - an item whose signer isn't in the list this pairing pinned is refused
+///   (a warning), never kept pending, so junk can't evict real pending items;
+/// - at most `MAX_GRANTS` grants, as `key_put` takes.
+fn pairing_items(
+    list: &Membership,
+    account_state: Option<&serde_json::Value>,
+    grants: &[serde_json::Value],
+    warnings: &mut Vec<String>,
+) -> (Option<serde_json::Value>, Vec<serde_json::Value>) {
+    use atem_client::account_key::{AccountStateV2, KGrantV2, KGrantWire, KeyMode, SignedStatement};
+    use atem_client::session::keys::MAX_GRANTS;
+    let unknown = |what: &str, signer: &str| {
+        format!(
+            "{what} from Astation was refused (signer_unknown: {signer} isn't in the device list this pairing pinned); a manager sends it again when this host asks"
+        )
+    };
+    let state = account_state.and_then(|value| {
+        let Some(state) = SignedStatement::from_json(value)
+            .ok()
+            .and_then(|signed| AccountStateV2::parse(&signed.statement).ok())
+        else {
+            // The agent's judgement says why it doesn't read.
+            return Some(value.clone());
+        };
+        if list.member(&state.signer).is_none() {
+            warnings.push(unknown("the account state", &state.signer));
+            None
+        } else if state.mode == KeyMode::Enabling {
+            eprintln!(
+                "atem: the pairing's enabling state of {} isn't applied: it counts only when a manager sends it over this host's channel, which the host asks for",
+                state.kid
+            );
+            None
+        } else {
+            Some(value.clone())
+        }
+    });
+    if grants.len() > MAX_GRANTS {
+        warnings.push(format!(
+            "{} key grants beyond {MAX_GRANTS} from Astation were left out; a manager sends them again when this host asks",
+            grants.len() - MAX_GRANTS
+        ));
+    }
+    let grants = grants
+        .iter()
+        .take(MAX_GRANTS)
+        .filter(|value| {
+            match KGrantWire::from_json(value)
+                .ok()
+                .and_then(|wire| KGrantV2::parse(&wire.statement).ok())
+            {
+                Some(grant) if list.member(&grant.signer).is_none() => {
+                    warnings.push(unknown("a key grant", &grant.signer));
+                    false
+                }
+                _ => true,
+            }
+        })
+        .cloned()
+        .collect();
+    (state, grants)
 }
 
 fn remove_if_exists(path: &Path) -> Result<()> {
@@ -1264,6 +1337,76 @@ mod ceremony_tests {
         let key = outcome.key.unwrap();
         assert_eq!(key.pending, 2);
         assert_eq!(key.current_kid, None, "no key yet");
+    }
+
+    /// I1 (review 1 of PR B): `deviceVerified`'s items ride the link, which
+    /// the relay can rewrite. An old `enabling` it kept and swaps into a new
+    /// host's pairing (the honest grants of both listed kids beside it)
+    /// counts for nothing: the host asks for a state (`need: state`), the
+    /// older kid stays closed and plain text stays refused. A manager's same
+    /// state over the channel counts. An item whose signer isn't in the list
+    /// is refused (a warning), never kept pending; at most 8 grants.
+    #[test]
+    fn a_replayed_enabling_from_the_link_never_counts() {
+        use crate::memory::crypto::EncryptionContext;
+        use crate::memory::fake_astation::make_current;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CredPaths::in_dir(dir.path());
+        let agent = std::sync::Arc::new(test_agent(&paths));
+        let fake = FakeAstation::new();
+        let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
+        // The account rotated: `[k2, k1]`.
+        make_current(&paths, &fake, "0123abcd");
+        make_current(&paths, &fake, "89abcdef");
+        let replayed = state(&fake, EncryptionMode::Enabling, Some("89abcdef"), 2);
+        let device_pub = certificate.device_pub;
+        let mut grants = vec![
+            seal_k_grant(&fake, "acct", "dev-1", device_pub, "89abcdef", [8; 32]),
+            seal_k_grant(&fake, "acct", "dev-1", device_pub, "0123abcd", [7; 32]),
+        ];
+        // A grant signed by someone the list doesn't hold, and junk past 8.
+        let stranger = FakeAstation::new();
+        let mut unknown = seal_k_grant(&stranger, "acct", "dev-1", device_pub, "89abcdef", [8; 32]);
+        let grant: atem_client::account_key::KGrantWire =
+            atem_client::account_key::KGrantWire::from_json(&unknown).unwrap();
+        let mut body = atem_client::account_key::KGrantV2::parse(&grant.statement).unwrap();
+        body.signer = "dev-stranger".into();
+        unknown["grant"] = serde_json::to_value(stranger.sign(&body.encode())).unwrap();
+        grants.push(unknown);
+        grants.extend(std::iter::repeat_n(grants[0].clone(), 7));
+        let outcome = complete_verification(
+            &paths,
+            agent.as_ref(),
+            ASTATION_ID,
+            handshake.into_keys(),
+            &fake.sign(&certificate.encode()),
+            &replayed,
+            &grants,
+        )
+        .unwrap();
+        let warning = outcome.warning.unwrap();
+        assert!(warning.contains("signer_unknown: dev-stranger"), "{warning}");
+        assert!(warning.contains("2 key grants beyond 8"), "{warning}");
+        let key = outcome.key.unwrap();
+        assert_eq!(key.state, None, "an enabling from the link doesn't count");
+        assert_eq!(key.need, Some(KeyNeed::State));
+        assert_eq!(key.held, ["89abcdef", "0123abcd"]);
+        assert_eq!(key.retired, ["0123abcd"], "the older kid stays closed");
+        assert_eq!(key.pending, 0, "nothing of the link's kept pending");
+        assert!(!key.may_open("0123abcd"));
+        let context =
+            EncryptionContext::for_astation_with(ASTATION_ID, &paths, agent.clone()).unwrap();
+        let plain = crate::memory::model::Memory {
+            id: "mem-1".into(),
+            content: "relay text".into(),
+            ..Default::default()
+        };
+        assert!(context.decrypt_memory(plain).is_err(), "plain text refused");
+        // The manager's same state over the channel counts.
+        let signed = atem_client::account_key::SignedStatement::from_json(replayed.as_ref().unwrap())
+            .unwrap();
+        let done = agent.key_put(Some(&signed), &[]).unwrap();
+        assert_eq!(done.report.status.state, Some(atem_client::account_key::KeyMode::Enabling));
     }
 
     #[test]
