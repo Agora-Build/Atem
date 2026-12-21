@@ -852,7 +852,7 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
     }
     // Close-on-exec from the start: no process spawned meanwhile by another
     // thread keeps the PTY ([`pty_open`]).
-    let pair = pty_open::open(rows, cols)?;
+    let pair = pty_open::open(rows, cols).map_err(|error| anyhow!("failed to openpty: {error}"))?;
     let mut command = pty_open::Command::new(binary, cwd);
     command.args(args);
     if let Some(env) = env {

@@ -83,14 +83,13 @@ fn open_once(rows: u16, cols: u16) -> io::Result<Pair> {
 /// That is macOS's answer when `kern.tty.ptmx_max` (511) PTYs are in use,
 /// but it also gives it far below that, at the open of `/dev/ptmx`, while
 /// other PTYs open and close: on CI's macOS 15 runner, 16 threads opening
-/// and closing PTYs for a minute (never over 138 at once) met it 0 to 3
-/// times in about 2 million opens, and each time the next try opened one
-/// (five runs, 8 of 8). One path to it in XNU (bsd/kern/tty_ptmx.c): a
-/// new PTY's minor is picked (`ptmx_clone`) before its slot is allocated
-/// (`ptmx_get_ioctl`), which refuses a minor a concurrent close left out
-/// of range. The unit tests met it once (Intel runner, the PTY count sampled through the
-/// whole run: 10 before, at most 28). A Mac really out of PTYs answers
-/// ENXIO every time, so that still fails, a few milliseconds later.
+/// and closing PTYs for a minute (never over 138 at once) met it 0 to 4
+/// times in 1.4 to 2.4 million opens (ten runs), and the next try opened
+/// one each time it was counted (8 of 8). Which kernel path answers it was
+/// not found. The unit tests met it once (Intel runner, its PTY count
+/// sampled through the whole run: 10 before, at most 28). A Mac really out
+/// of PTYs answers ENXIO every time, so that still fails, a few
+/// milliseconds later.
 fn again_on_enxio<T>(mut open_pty: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 1;
     loop {
@@ -210,6 +209,9 @@ pub struct Command {
     args: Vec<OsString>,
     cwd: PathBuf,
     env: BTreeMap<OsString, OsString>,
+    /// Tests: the child's sweep by `fcntl` alone, as without `close_range`.
+    #[cfg(test)]
+    sweep_by_fcntl: bool,
 }
 
 impl Command {
@@ -220,6 +222,8 @@ impl Command {
             args: Vec::new(),
             cwd: cwd.into(),
             env: std::env::vars_os().collect(),
+            #[cfg(test)]
+            sweep_by_fcntl: false,
         }
     }
 
@@ -245,16 +249,24 @@ impl Command {
 
 /// Starts `command` on `slave` as `portable-pty` does: in a session of its
 /// own whose controlling terminal is the PTY (stdin, stdout and stderr), its
-/// signal dispositions and mask reset, every other descriptor closed, and
-/// `SHELL` set (the environment's, else the user's login shell). A `cwd`
-/// that isn't a directory fails it (`portable-pty` started it in `HOME`).
+/// signal dispositions and mask reset, no other descriptor of this process
+/// past its exec, and `SHELL` set (the environment's, else the user's login
+/// shell). A `cwd` that isn't a directory fails it (`portable-pty` started
+/// it in `HOME`), and so does a program that can't be executed: unlike
+/// `portable-pty`, which closed std's exec-error pipe with every other
+/// descriptor, so such a spawn "succeeded" and its child aborted on the
+/// terminal.
 pub fn spawn(slave: &File, command: Command) -> Result<Box<dyn portable_pty::Child + Send + Sync>> {
     let Command {
         program,
         args,
         cwd,
         mut env,
+        #[cfg(test)]
+        sweep_by_fcntl,
     } = command;
+    #[cfg(not(test))]
+    let sweep_by_fcntl = false;
     if !cwd.is_dir() {
         bail!("{} is not a directory", cwd.display());
     }
@@ -262,6 +274,8 @@ pub fn spawn(slave: &File, command: Command) -> Result<Box<dyn portable_pty::Chi
         env.insert("SHELL".into(), login_shell());
     }
     let resolved = search_path(&program, &cwd, env.get(OsStr::new("PATH")))?;
+    // Read before the fork: the child may only make plain syscalls.
+    let sweep_to = sweep_bound();
     let mut cmd = std::process::Command::new(resolved);
     cmd.arg0(&program)
         .args(&args)
@@ -271,10 +285,10 @@ pub fn spawn(slave: &File, command: Command) -> Result<Box<dyn portable_pty::Chi
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave.try_clone()?));
-    // SAFETY: between fork and exec, only plain syscalls and
-    // `portable-pty`'s descriptor sweep, exactly what its spawn runs there.
+    // SAFETY: between fork and exec, only async-signal-safe syscalls; no
+    // allocation, no lock.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             for signal in [
                 libc::SIGCHLD,
                 libc::SIGHUP,
@@ -295,11 +309,62 @@ pub fn spawn(slave: &File, command: Command) -> Result<Box<dyn portable_pty::Chi
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
-            portable_pty::unix::close_random_fds();
+            no_descriptor_past_exec(sweep_to, sweep_by_fcntl);
             Ok(())
         });
     }
     Ok(Box::new(cmd.spawn()?))
+}
+
+/// Where the child's `fcntl` sweep stops (no `close_range`: macOS, or Linux
+/// before 5.11): this process's descriptor limit, at most 65536 (also for
+/// an unlimited one), so a huge limit doesn't make every spawn slow.
+fn sweep_bound() -> libc::c_int {
+    const MOST: libc::c_long = 65_536;
+    // SAFETY: plain call.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    (if limit <= 0 { MOST } else { limit.min(MOST) }) as libc::c_int
+}
+
+/// In the child, between fork and exec: every descriptor from 3 on is made
+/// close-on-exec (0 to 2 are the PTY), so the exec closes whatever this
+/// process held without close-on-exec, and std's own exec-error pipe, which
+/// is close-on-exec already, still reports a failed exec. Only
+/// async-signal-safe calls: a closing sweep that lists `/dev/fd`, as
+/// `portable-pty`'s does, allocates after the fork of a multithreaded
+/// process, and closes that pipe.
+///
+/// # Safety
+///
+/// Only between fork and exec, in the child.
+unsafe fn no_descriptor_past_exec(sweep_to: libc::c_int, by_fcntl: bool) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = by_fcntl;
+    #[cfg(target_os = "linux")]
+    if !by_fcntl {
+        // SAFETY: a plain syscall; it fails (ENOSYS, EINVAL) on a kernel
+        // without it, and the loop below does the work.
+        let marked = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if marked == 0 {
+            return;
+        }
+    }
+    for fd in 3..sweep_to {
+        // SAFETY: plain `fcntl`s; EBADF for a descriptor that isn't open.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 /// The user's login shell if it is executable, else `/bin/sh`
@@ -319,11 +384,17 @@ fn login_shell() -> OsString {
 }
 
 fn access(path: &Path, mode: libc::c_int) -> bool {
-    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    checked_access(path, mode).is_ok()
+}
+
+/// access(2), with why it failed.
+fn checked_access(path: &Path, mode: libc::c_int) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: a NUL-terminated path.
-    unsafe { libc::access(path.as_ptr(), mode) == 0 }
+    if unsafe { libc::access(path.as_ptr(), mode) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn executable(path: &Path) -> bool {
@@ -343,15 +414,15 @@ fn search_path(program: &OsStr, cwd: &Path, path: Option<&OsString>) -> Result<O
                 exe.display()
             );
         }
-        if !executable(exe) {
+        if let Err(error) = checked_access(exe, libc::X_OK) {
             if access(exe, libc::F_OK) {
                 bail!(
-                    "Unable to spawn {} because it is not executable",
+                    "Unable to spawn {} because it is not executable ({error})",
                     exe.display()
                 );
             }
             bail!(
-                "Unable to spawn {} because it doesn't exist on the filesystem",
+                "Unable to spawn {} because it doesn't exist on the filesystem ({error})",
                 exe.display()
             );
         }
@@ -413,6 +484,13 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    /// Whether these are the `atem` binary's own unit tests. The binary
+    /// tests include this file too (`tests/support`): the tests that start
+    /// processes run only here, not again in each of them.
+    fn atems_own_tests() -> bool {
+        env!("CARGO_CRATE_NAME") == "atem"
+    }
+
     /// Whether `fd` is close-on-exec.
     fn cloexec(fd: RawFd) -> bool {
         // SAFETY: plain `fcntl` on an open descriptor.
@@ -470,6 +548,9 @@ mod tests {
     /// was given, and runs in `cwd`.
     #[test]
     fn a_command_runs_in_its_own_session_on_the_pty() {
+        if !atems_own_tests() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let pair = open(24, 80).unwrap();
         let tty = pair.master.tty_name().to_owned();
@@ -496,10 +577,9 @@ mod tests {
         assert_eq!(lines[4], "only=this home=unset shell=set", "{out}");
     }
 
-    /// The child holds its three descriptors on the PTY and nothing else.
+    /// The child's descriptors once it runs its program, by number.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn the_child_holds_only_its_three_descriptors() {
+    fn descriptors_after_exec(by_fcntl: bool) -> (Vec<(String, PathBuf)>, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let pair = open(24, 80).unwrap();
         let tty = pair.master.tty_name().to_owned();
@@ -514,6 +594,7 @@ mod tests {
         assert!(!cloexec(stray.as_raw_fd()));
         let mut command = Command::new("sh", dir.path());
         command.args(["-c", "echo up; exec sleep 30"]);
+        command.sweep_by_fcntl = by_fcntl;
         let mut child = spawn(&pair.slave, command).unwrap();
         drop(stray);
         let mut reader = pair.master.try_clone().unwrap();
@@ -535,13 +616,109 @@ mod tests {
         fds.sort();
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(
-            fds,
-            [
-                ("0".to_string(), tty.clone()),
-                ("1".to_string(), tty.clone()),
-                ("2".to_string(), tty)
-            ]
+        (fds, tty)
+    }
+
+    /// The child holds its three descriptors on the PTY and nothing else,
+    /// with the sweep by `close_range` and by `fcntl` alike.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_child_holds_only_its_three_descriptors() {
+        if !atems_own_tests() {
+            return;
+        }
+        for by_fcntl in [false, true] {
+            let (fds, tty) = descriptors_after_exec(by_fcntl);
+            assert_eq!(
+                fds,
+                [
+                    ("0".to_string(), tty.clone()),
+                    ("1".to_string(), tty.clone()),
+                    ("2".to_string(), tty)
+                ],
+                "swept by fcntl: {by_fcntl}"
+            );
+        }
+    }
+
+    /// A program that is found but can't be executed (here, its script's
+    /// interpreter is gone) is the spawn's error: std's exec-error pipe
+    /// survives the sweep. `portable-pty`'s sweep closed it, so such a
+    /// spawn "succeeded" and the child aborted on the terminal.
+    #[test]
+    fn a_program_that_cant_be_executed_is_a_spawn_error() {
+        if !atems_own_tests() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent");
+        std::fs::write(&script, "#!/nonexistent/interpreter\necho ran\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        for by_fcntl in [false, true] {
+            let pair = open(24, 80).unwrap();
+            let mut command = Command::new(&script, dir.path());
+            command.sweep_by_fcntl = by_fcntl;
+            // The exec's own error (ENOENT on Linux), never a child.
+            let spawned = spawn(&pair.slave, command);
+            assert!(
+                spawned.is_err(),
+                "swept by fcntl: {by_fcntl}: the spawn succeeded"
+            );
+        }
+    }
+
+    /// No process another thread spawns while PTYs are opened gets one of
+    /// their descriptors. `portable-pty`'s `openpty` set close-on-exec
+    /// after openpty(3) returned: a child spawned in between kept the PTY
+    /// (measured: 1551 of 6780 children in 10 s), so this fails with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_child_spawned_meanwhile_inherits_a_pty() {
+        if !atems_own_tests() {
+            return;
+        }
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let opening = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let mut opened = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    drop(open(24, 80).unwrap());
+                    opened += 1;
+                }
+                opened
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (mut children, mut inherited) = (0, Vec::new());
+        while std::time::Instant::now() < deadline {
+            // A plain spawn, with no sweep of its own.
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", "ls -l /proc/$$/fd"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .unwrap();
+            children += 1;
+            let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+            if listing.contains("/dev/ptmx") || listing.contains("/dev/pts/") {
+                inherited.push(listing);
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        let opened = opening.join().unwrap();
+        assert!(
+            opened > 100 && children > 50,
+            "{opened} PTYs, {children} children"
+        );
+        assert!(
+            inherited.is_empty(),
+            "{} of {children} children inherited a PTY, e.g.:\n{}",
+            inherited.len(),
+            inherited[0]
         );
     }
 
