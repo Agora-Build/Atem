@@ -952,7 +952,7 @@ impl KnowledgeClient {
             crate::memory::crypto::HeldPlain {
                 memories: held_memories,
                 skills: held_skills,
-                vault_fields: 0,
+                ..Default::default()
             },
             head,
         ))

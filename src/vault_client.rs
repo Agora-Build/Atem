@@ -402,6 +402,7 @@ impl VaultClient {
         let under = |value: &str| crate::memory::crypto::under_kid(value, "e1", &kid);
         let mut held = 0;
         let mut waiting = Vec::new();
+        let mut waiting_sealed = 0;
         let snapshot: Vec<(VaultListItem, Vec<VaultEntry>)> = snapshot
             .into_iter()
             .filter_map(|(mut item, entries)| {
@@ -418,6 +419,9 @@ impl VaultClient {
                 if encryption.holds_vault_field(&item.summary) {
                     held += 1;
                     if encryption.history != crate::memory::cred_agent::KeyHistory::Encrypted {
+                        // Its sealed entries stay under their key meanwhile
+                        // (re-review 2 of PR B, M-3: counted and said).
+                        waiting_sealed += entries.len();
                         waiting.push(item.vault_id);
                         return None;
                     }
@@ -464,6 +468,7 @@ impl VaultClient {
         let done = VaultPass {
             held_fields: held,
             waiting,
+            waiting_sealed,
             list: list_digest,
         };
         let mut snapshot = snapshot.into_iter();
@@ -496,6 +501,9 @@ impl VaultClient {
 pub struct VaultPass {
     pub held_fields: usize,
     pub waiting: Vec<String>,
+    /// The sealed entries of the waiting vaults not yet under the counting
+    /// kid: they stay under their key until the owner decides.
+    pub waiting_sealed: usize,
     pub list: [u8; 32],
 }
 

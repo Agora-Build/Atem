@@ -1301,7 +1301,7 @@ def key_put_result_ok(text):
 
 
 KEY_INFO_FIELDS = ["id", "re", "device_id", "device_pub", "head", "current_kid", "locked", "held", "lacking",
-                   "state", "need", "pending", "migration", "held_plain"]
+                   "state", "need", "pending", "migration", "held_plain", "held_vaults"]
 MAX_SAFE_INTEGER = 2 ** 53 - 1
 
 
@@ -1350,6 +1350,12 @@ def key_info_ok(text):
             raise ValueError("migration")
     if held_plain > 0 and (migration is not None or state is None or state["mode"] != "enabling"):
         raise ValueError("held_plain")
+    # Of those, the vaults that wait whole for a plain summary.
+    held_vaults = d["held_vaults"]
+    if type(held_vaults) is not int or not 0 <= held_vaults <= MAX_SAFE_INTEGER:
+        raise ValueError("held_vaults")
+    if held_vaults > 0 and held_plain == 0:
+        raise ValueError("held_vaults")
     if current is None:
         if held or lacking is not None or state is not None or need is not None or migration is not None:
             raise ValueError("no current kid")
@@ -1380,7 +1386,7 @@ def valid(reader, text):
         return False
 
 
-def key_info_message(re_, status, migration, held_plain=0):
+def key_info_message(re_, status, migration, held_plain=0, held_vaults=0):
     st = status["status"]
     return session({
         "v": 1, "op": "key_info", "id": ID, "re": re_,
@@ -1396,6 +1402,7 @@ def key_info_message(re_, status, migration, held_plain=0):
         "pending": st["pending"],
         "migration": migration,
         "held_plain": held_plain,
+        "held_vaults": held_vaults,
     })
 
 
@@ -1752,7 +1759,7 @@ def build():
         ("state_needed", key_info_message(RE, state_needed, None)),
         ("on_needed", key_info_message(RE, on_needed, migration)),
         ("locked", key_info_message(RE, locked, None)),
-        ("plain_rows_held", key_info_message(RE, migrating, None, 3)),
+        ("plain_rows_held", key_info_message(RE, migrating, None, 3, 1)),
     ]
     on_info = infos[3][1]
     lack_info = infos[1][1]
@@ -1821,6 +1828,12 @@ def build():
             ("held_plain_a_string", edited(infos[5][1], setter(d + ("held_plain",), "3"))),
             ("held_plain_a_bool", edited(infos[5][1], setter(d + ("held_plain",), True))),
             ("held_plain_past_2_53", edited(infos[5][1], setter(d + ("held_plain",), MAX_SAFE_INTEGER + 1))),
+            ("no_held_vaults", edited(on_info, drop("held_vaults"))),
+            ("held_vaults_without_held_plain", edited(infos[5][1], setter(d + ("held_plain",), 0))),
+            ("held_vaults_negative", edited(infos[5][1], setter(d + ("held_vaults",), -1))),
+            ("held_vaults_a_string", edited(infos[5][1], setter(d + ("held_vaults",), "1"))),
+            ("held_vaults_a_bool", edited(infos[5][1], setter(d + ("held_vaults",), True))),
+            ("held_vaults_past_2_53", edited(infos[5][1], setter(d + ("held_vaults",), MAX_SAFE_INTEGER + 1))),
         ], [("pending_a_float", compact(on_info).replace('"pending":0', '"pending":0.5')),
             ("held_plain_a_float", compact(infos[5][1]).replace('"held_plain":3', '"held_plain":3.0'))]),
         "key_put": ops_cases("key_put", key_put_ok, [

@@ -8,7 +8,7 @@
 //!
 //! - `key_get{id}` ([`key_get`], [`KeyGet`]) → `key_info{re, device_id,
 //!   device_pub, head, current_kid, locked, held, lacking, state, need,
-//!   pending, migration, held_plain}` ([`KeyInfo`]): what a grant must name
+//!   pending, migration, held_plain, held_vaults}` ([`KeyInfo`]): what a grant must name
 //!   (the list carries no `device_pub`) and what counts on the host at its
 //!   committed head;
 //! - `key_put{id, state?, grants}` ([`key_put`], [`KeyPut`]): an optional
@@ -48,7 +48,11 @@
 //!   be legacy rows a rotation cut off from the account's first migration,
 //!   so the host keeps no report (no `need: on`) until the owner decides in
 //!   Astation (#130's quarantine); 0 otherwise (also when the host holds
-//!   such rows on evidence: they are the relay's, and it reports);
+//!   such rows on evidence: they are the relay's, and it reports); and
+//!   `key_info.held_vaults`, of those, the vaults that wait whole for a
+//!   plain summary (the relay's rewrite can't leave a summary out): their
+//!   sealed entries stay under the older key, so a manager signing `on`
+//!   without this host's report would lose them;
 //! - the readers take only shapes: statements, signatures and seals are the
 //!   judgement's (`refused`), never `invalid_request` (as R9.15).
 use base64::Engine;
@@ -205,13 +209,17 @@ pub struct KeyInfo {
     /// in plain text, and the host has no evidence the account was
     /// encrypted before. Nonzero only under `enabling` with no report.
     pub held_plain: u64,
+    /// Of those, the vaults that wait whole for a plain summary (R-20):
+    /// their sealed entries stay under the older key until the owner
+    /// decides. Nonzero only beside a nonzero `held_plain`.
+    pub held_vaults: u64,
 }
 
 impl KeyInfo {
     /// The host's answer to the `key_get` `re` (a fresh `id`) from its cred
     /// agent's status at its committed head, its own device, the migration
     /// report the book serves and the items its last pass held without one
-    /// (`held_plain`, R-20).
+    /// (`held_plain`, R-20), with the vaults that wait whole (`held_vaults`).
     pub fn of_status(
         re: &str,
         device_id: &str,
@@ -219,6 +227,7 @@ impl KeyInfo {
         status: &KeyStatus,
         migration: Option<&MigrationReport>,
         held_plain: u64,
+        held_vaults: u64,
     ) -> Result<Self, &'static str> {
         if !is_uuid_v4(re) {
             return Err("re");
@@ -241,6 +250,7 @@ impl KeyInfo {
             pending: status.pending as u64,
             migration: migration.cloned(),
             held_plain,
+            held_vaults,
         };
         info.check()?;
         Ok(info)
@@ -275,6 +285,11 @@ impl KeyInfo {
                         .is_none_or(|s| s.mode != KeyMode::Enabling)))
         {
             return Err("held_plain");
+        }
+        if self.held_vaults > crate::canonical::MAX_SAFE_INTEGER
+            || (self.held_vaults > 0 && self.held_plain == 0)
+        {
+            return Err("held_vaults");
         }
         let Some(current) = &self.current_kid else {
             // No key yet: nothing held, lacking, counting or needed.
@@ -338,6 +353,7 @@ impl KeyInfo {
             "pending": self.pending,
             "migration": self.migration.as_ref().map(MigrationReport::to_json),
             "held_plain": self.held_plain,
+            "held_vaults": self.held_vaults,
         }))
     }
 
@@ -364,6 +380,7 @@ impl KeyInfo {
                 "pending",
                 "migration",
                 "held_plain",
+                "held_vaults",
             ],
         )
         .ok_or("fields")?;
@@ -437,6 +454,10 @@ impl KeyInfo {
                 .get("held_plain")
                 .and_then(Value::as_u64)
                 .ok_or("held_plain")?,
+            held_vaults: o
+                .get("held_vaults")
+                .and_then(Value::as_u64)
+                .ok_or("held_vaults")?,
         };
         info.check()?;
         Ok(info)

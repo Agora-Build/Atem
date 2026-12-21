@@ -1206,6 +1206,7 @@ impl HostConn {
                             &agent.status(&log, now),
                             agent.book.migration(&log),
                             0,
+                            0,
                         )
                         .unwrap();
                         if let Some(rewrite) = override_info {

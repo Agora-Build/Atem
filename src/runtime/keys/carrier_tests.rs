@@ -89,17 +89,26 @@ fn key_get_says_what_the_last_pass_held_without_a_report() {
         let Done::Answered(reply, _) = &done[0] else {
             panic!("{done:?}")
         };
-        KeyInfo::from_data(&data(reply)).unwrap().held_plain
+        let info = KeyInfo::from_data(&data(reply)).unwrap();
+        (info.held_plain, info.held_vaults)
     };
-    assert_eq!(held_plain(&mut carrier, RE), 0);
-    carrier.set_held_plain(Some(("0123abcd".into(), 7)));
-    assert_eq!(held_plain(&mut carrier, RE2), 7);
-    carrier.set_held_plain(Some(("89abcdef".into(), 7)));
-    assert_eq!(held_plain(&mut carrier, RE), 0, "another kid's");
+    // 3 plain items, one of them the summary of a vault that waits whole.
+    let held = crate::memory::crypto::HeldPlain {
+        memories: 2,
+        vault_fields: 1,
+        vaults_waiting: 1,
+        waiting_sealed: 4,
+        ..Default::default()
+    };
+    assert_eq!(held_plain(&mut carrier, RE), (0, 0));
+    carrier.set_held_plain(Some(("0123abcd".into(), held)));
+    assert_eq!(held_plain(&mut carrier, RE2), (3, 1));
+    carrier.set_held_plain(Some(("89abcdef".into(), held)));
+    assert_eq!(held_plain(&mut carrier, RE), (0, 0), "another kid's");
     // Under `on` nothing is held for the owner any more.
-    carrier.set_held_plain(Some(("0123abcd".into(), 7)));
+    carrier.set_held_plain(Some(("0123abcd".into(), held)));
     device.state(EncryptionMode::On, Some("0123abcd"));
-    assert_eq!(held_plain(&mut carrier, RE2), 0);
+    assert_eq!(held_plain(&mut carrier, RE2), (0, 0));
 }
 
 /// `key_put` gets each item as the agent judged it; a resend is judged

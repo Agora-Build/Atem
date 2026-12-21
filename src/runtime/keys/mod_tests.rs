@@ -145,6 +145,7 @@ fn a_pass_that_held_plain_rows_keeps_no_report_and_is_run_again_only_on_a_change
         memories: 2,
         skills: 1,
         vault_fields: 3,
+        ..Default::default()
     };
     let head = RelayHead {
         memories: 9,
@@ -190,12 +191,33 @@ fn a_pass_that_held_plain_rows_keeps_no_report_and_is_run_again_only_on_a_change
             &ready.status,
             Some(2),
             Some(PassNote::Held {
-                rows: held.total(),
+                held,
                 retry_in_ms: 4 * 60_000,
             })
         ),
         format!(
             "{KID} (migrating to it; 6 items the relay served in plain text are held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine); checked again in 4 min)"
+        )
+    );
+    // The vaults that wait whole, and what signing `on` without this
+    // host's report would lose (re-review 2 of PR B, M-3).
+    let waiting = HeldPlain {
+        vault_fields: 1,
+        vaults_waiting: 1,
+        waiting_sealed: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        status_line(
+            &ready.status,
+            Some(2),
+            Some(PassNote::Held {
+                held: waiting,
+                retry_in_ms: 60_000,
+            })
+        ),
+        format!(
+            "{KID} (migrating to it; 1 item the relay served in plain text is held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine); 1 vault waits whole for a plain summary, so 3 sealed entries stay under the old key until then: a manager signing on without this host's report would lose them; checked again in 1 min)"
         )
     );
     // A failure keeps what was held beside it.

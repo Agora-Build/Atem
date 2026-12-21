@@ -3253,7 +3253,9 @@ reading).
     the account's first migration (a device removed while the first key
     was migrating), so the pass keeps **no report** (no `need: on`;
     nothing strands them), `atem status` says how many it held and why,
-    `key_info.held_plain` says so to the managers ([R-20]), the runtime
+    and how many vaults wait whole with how many sealed entries still under
+    the old key (lost if a manager signs `on` without this host's report),
+    `key_info.held_plain` and `held_vaults` say so to the managers ([R-20]), the runtime
     checks again every 10 minutes, and the owner decides in Astation
     (#130's quarantine); a manager may still sign `on` without this host's
     report;
@@ -3289,8 +3291,10 @@ must name (`device_id` and `device_pub`: the list carries no
 `device_pub`), and what counts on the host (its head, the current kid,
 whether the cred agent is locked, the kids held, the kid lacking, the
 counting state, the need, how many items are pending, the migration
-report, and `held_plain`: the items its last migration pass held without a
-report, [R-18]'s no-evidence case). `key_put{state?, grants[0..8]}` answers
+report, `held_plain`: the items its last migration pass held without a
+report, [R-18]'s no-evidence case, and `held_vaults`: of those, the vaults
+that wait whole for a plain summary, whose sealed entries stay under the
+older key and would be lost by an `on` signed without this host's report). `key_put{state?, grants[0..8]}` answers
 `key_put_result`, one outcome per item, the state judged before the grants
 **[R-11]**. The wire, the order of refusals and the readers are session-v1
 R9.16; **[R-10]** `key_info`'s fields beyond the agreed four, **[R-12]** no

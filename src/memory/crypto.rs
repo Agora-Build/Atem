@@ -1396,15 +1396,21 @@ fn skill_record(skill: &Skill) -> String {
 
 /// What a migration pass held (C1): the rows, and the vault fields, the
 /// relay served in plain text while plain text isn't readable; never
-/// sealed, never applied to agents.
+/// sealed, never applied to agents. And the vaults that wait whole for a
+/// plain summary (the relay's rewrite can't leave a summary out), with
+/// their sealed entries not yet under the counting kid, which stay under
+/// their key until the owner decides (re-review 2 of PR B, M-3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeldPlain {
     pub memories: usize,
     pub skills: usize,
     pub vault_fields: usize,
+    pub vaults_waiting: usize,
+    pub waiting_sealed: usize,
 }
 
 impl HeldPlain {
+    /// The items the relay served in plain text that were held.
     pub fn total(&self) -> usize {
         self.memories + self.skills + self.vault_fields
     }
@@ -1491,6 +1497,8 @@ pub async fn migrate_account_in(
         .map_err(|error| anyhow!(error.to_string()))?;
     let vaults = vault.migrate_encryption_as(Some(history)).await?;
     held.vault_fields = vaults.held_fields;
+    held.vaults_waiting = vaults.waiting.len();
+    held.waiting_sealed = vaults.waiting_sealed;
     head.vaults = vaults.list;
     knowledge
         .verify_encryption_migration()

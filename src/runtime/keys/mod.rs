@@ -387,8 +387,16 @@ impl Migration {
             }
             Ok(Some(Migrated::Held { held, head })) => {
                 log(&format!(
-                    "the migration under {kid} held {} row(s) or field(s) the relay served in plain text, with no evidence the account was encrypted before: no report is kept; the owner decides in Astation; the relay is checked again in {} minutes, and a pass runs again when it or what counts moves",
+                    "the migration under {kid} held {} row(s) or field(s) the relay served in plain text, with no evidence the account was encrypted before: no report is kept; the owner decides in Astation{}; the relay is checked again in {} minutes, and a pass runs again when it or what counts moves",
                     held.total(),
+                    if held.vaults_waiting > 0 {
+                        format!(
+                            "; {} vault(s) wait whole for a plain summary, {} sealed entr(y/ies) still under the old key (signing on without this host's report would lose them)",
+                            held.vaults_waiting, held.waiting_sealed
+                        )
+                    } else {
+                        String::new()
+                    },
                     MIGRATION_RETRY_MS / 60_000
                 ));
                 self.failed = None;
@@ -487,12 +495,42 @@ pub struct PassFailure<'a> {
 pub enum PassNote<'a> {
     Failed(PassFailure<'a>),
     /// It held plain rows with no evidence the account was encrypted
-    /// before (re-review of PR B, I-1 (a)): how many, and when it checks
-    /// again (ms).
+    /// before (re-review of PR B, I-1 (a)): what, and when it checks again
+    /// (ms).
     Held {
-        rows: usize,
+        held: HeldPlain,
         retry_in_ms: u64,
     },
+}
+
+/// What a pass held for the owner, as `atem status` says it: the plain
+/// items, and the vaults that wait whole with their sealed entries, which
+/// signing `on` without this host's report would lose (re-review 2 of PR B,
+/// M-3).
+fn held_text(held: &HeldPlain, retry_in_ms: u64) -> String {
+    let rows = held.total();
+    let mut text = format!(
+        "{rows} item{} the relay served in plain text {} held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine)",
+        if rows == 1 { "" } else { "s" },
+        if rows == 1 { "is" } else { "are" },
+    );
+    if held.vaults_waiting > 0 {
+        text.push_str(&format!(
+            "; {} vault{} wait{} whole for a plain summary, so {} sealed entr{} stay{} under the old key until then: a manager signing on without this host's report would lose {}",
+            held.vaults_waiting,
+            if held.vaults_waiting == 1 { "" } else { "s" },
+            if held.vaults_waiting == 1 { "s" } else { "" },
+            held.waiting_sealed,
+            if held.waiting_sealed == 1 { "y" } else { "ies" },
+            if held.waiting_sealed == 1 { "s" } else { "" },
+            if held.waiting_sealed == 1 { "it" } else { "them" },
+        ));
+    }
+    text.push_str(&format!(
+        "; checked again in {} min",
+        retry_in_ms.div_ceil(60_000)
+    ));
+    text
 }
 
 /// The tail every line takes when no runtime says (`atem status` with none
@@ -555,12 +593,9 @@ pub fn status_line(
                     crate::memory::unlock::shown(failure.why),
                     failure.retry_in_ms.div_ceil(60_000)
                 ),
-                (Some(KeyMode::Enabling), Some(PassNote::Held { rows, retry_in_ms })) => format!(
-                    "{kid} (migrating to it; {rows} item{} the relay served in plain text {} held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine); checked again in {} min)",
-                    if rows == 1 { "" } else { "s" },
-                    if rows == 1 { "is" } else { "are" },
-                    retry_in_ms.div_ceil(60_000)
-                ),
+                (Some(KeyMode::Enabling), Some(PassNote::Held { held, retry_in_ms })) => {
+                    format!("{kid} (migrating to it; {})", held_text(&held, retry_in_ms))
+                }
                 (Some(KeyMode::Enabling), None) => format!("{kid} (migrating to it)"),
                 (None, _) => format!("{kid} (no state yet)"),
             },

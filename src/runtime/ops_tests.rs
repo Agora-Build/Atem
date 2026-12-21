@@ -3097,8 +3097,10 @@ fn on_evidence_a_rotation_holds_what_the_relay_planted_and_still_reports() {
 /// counting kid as it is, so a held pass tried again rewrites nothing on
 /// the relay (no fresh `seq` for every host to pull), whatever triggers it.
 /// Here the first key's rows were migrated, a rotation came before any
-/// `on`, and the relay serves a plain fact: the first pass moves the rows
-/// under the new kid and holds the fact; two more post nothing.
+/// `on`, and the relay serves a plain fact and a plain vault summary: the
+/// first pass moves the rows under the new kid, holds the fact and leaves
+/// the vault waiting whole, its three sealed entries under the old kid
+/// (counted apart: re-review 2 of PR B, M-3); two more post nothing.
 #[test]
 fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
     local(async {
@@ -3122,6 +3124,7 @@ fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
             legacy.content = "a legacy fact".into();
             legacy.seq = seq;
             relay.memories.push(legacy);
+            relay.vault_summary = "a legacy summary".into();
         }
         let snapshot = |relay: &crate::memory::e2e_tests::RelayState| {
             (
@@ -3145,7 +3148,16 @@ fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
             panic!("the legacy fact is held, with no report")
         };
         assert_eq!(held.memories, 1);
+        assert_eq!((held.vaults_waiting, held.waiting_sealed), (1, 3));
+        assert_eq!(held.vault_fields, 1, "the plain summary");
         let moved = snapshot(&relay.lock().unwrap());
+        assert!(
+            moved.4.iter().all(|entry| entry["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("e1.{FIRST_KID}."))),
+            "the waiting vault's entries stay under the old kid"
+        );
         assert!(
             moved
                 .1

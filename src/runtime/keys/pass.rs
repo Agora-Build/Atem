@@ -50,7 +50,7 @@ impl HostBridge {
                         })
                         .or_else(|| {
                             migration.held(kid).map(|(at, held)| PassNote::Held {
-                                rows: held.total(),
+                                held,
                                 retry_in_ms: retry_in(at),
                             })
                         })
@@ -148,7 +148,7 @@ impl HostBridge {
             let held = self.keys.report.as_ref().and_then(|report| {
                 let kid = report.status.current_kid.clone()?;
                 let (_, held) = self.keys.migration.held(&kid)?;
-                Some((kid, held.total() as u64))
+                Some((kid, held))
             });
             self.keys.carrier.set_held_plain(held);
             self.keys.carrier.refresh(false);

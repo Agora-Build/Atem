@@ -25,6 +25,7 @@ use atem_client::session::keys::{
 };
 
 use crate::memory::cred_agent::KeyReport;
+use crate::memory::crypto::HeldPlain;
 use crate::runtime::custody::jobs::AgentSource;
 use crate::session_protocol::r9::{KeysCall, KeysOp};
 
@@ -82,9 +83,9 @@ pub struct Carrier {
     running_call: bool,
     /// Answers given at once (a call over the bound), for the next poll.
     ready: Vec<Done>,
-    /// The items the runtime's last migration pass held without a report,
-    /// and its kid (`key_info.held_plain`, R-20).
-    held_plain: Option<(String, u64)>,
+    /// What the runtime's last migration pass held without a report, and
+    /// its kid (`key_info.held_plain` and `held_vaults`, R-20).
+    held_plain: Option<(String, HeldPlain)>,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
 }
@@ -107,7 +108,7 @@ impl Carrier {
     /// What the runtime's last migration pass under a kid held without a
     /// report (`None`: nothing), which the next `key_info`s say while that
     /// kid's `enabling` counts with no report.
-    pub fn set_held_plain(&mut self, held: Option<(String, u64)>) {
+    pub fn set_held_plain(&mut self, held: Option<(String, HeldPlain)>) {
         self.held_plain = held;
     }
 
@@ -228,24 +229,26 @@ fn re_of(call: &KeysCall) -> &str {
     }
 }
 
-/// `key_info.held_plain` (R-20) for what counts in `report`: the runtime's
-/// held items while their kid's `enabling` counts with no report, else 0.
-fn held_plain(report: &KeyReport, held: Option<&(String, u64)>) -> u64 {
+/// `key_info.held_plain` and `held_vaults` (R-20) for what counts in
+/// `report`: the runtime's held items and waiting vaults while their kid's
+/// `enabling` counts with no report, else 0.
+fn held_plain(report: &KeyReport, held: Option<&(String, HeldPlain)>) -> (u64, u64) {
     match held {
-        Some((kid, items))
+        Some((kid, held))
             if report.status.current_kid.as_ref() == Some(kid)
                 && report.status.state == Some(atem_client::account_key::KeyMode::Enabling)
-                && report.migration.is_none() =>
+                && report.migration.is_none()
+                && held.total() > 0 =>
         {
-            *items
+            (held.total() as u64, held.vaults_waiting as u64)
         }
-        _ => 0,
+        _ => (0, 0),
     }
 }
 
-/// `job` against the agent `source` finds (`held`: the runtime's last
-/// migration pass's held items).
-fn run(source: &dyn AgentSource, job: &Job, held: Option<&(String, u64)>) -> Done {
+/// `job` against the agent `source` finds (`held`: what the runtime's last
+/// migration pass held).
+fn run(source: &dyn AgentSource, job: &Job, held: Option<&(String, HeldPlain)>) -> Done {
     let Some(agent) = source.agent() else {
         return match job {
             Job::Call(call) => Done::Answered(busy(call), None),
@@ -270,7 +273,8 @@ fn run(source: &dyn AgentSource, job: &Job, held: Option<&(String, u64)>) -> Don
                         &report.device_pub,
                         &report.status,
                         report.migration.as_ref(),
-                        held_plain(&report, held),
+                        held_plain(&report, held).0,
+                        held_plain(&report, held).1,
                     ) {
                         Ok(info) => Done::Answered(
                             Reply {
