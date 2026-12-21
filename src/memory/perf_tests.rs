@@ -19,6 +19,7 @@ use crate::memory::crypto::{CRYPT_OP_MAX_BYTES, EncryptionContext, EncryptionMod
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
 use crate::memory::fake_astation::{
     ACCOUNT, ASTATION_ID, UnlockedDevice, custodian_list, pin, set_state, signed_grant,
+    signed_state,
 };
 use crate::memory::fake_station_skills;
 use crate::memory::model::{Memory, Scope, Skill, content_hash, skill_hash};
@@ -346,6 +347,8 @@ struct RealAgent {
     paths: CredPaths,
     build: String,
     started: Duration,
+    astation: FakeAstation,
+    device_pub: [u8; 32],
 }
 
 impl Drop for RealAgent {
@@ -396,7 +399,32 @@ impl RealAgent {
             paths,
             build: status.build,
             started,
+            astation,
+            device_pub: keys.device_pub(),
         }
+    }
+
+    /// Makes [`NEW_KID`] current over [`KID`] (`enabling`: the older kid is
+    /// listed after it and still opens), its `K` held: a rotation's start.
+    fn rotate(&self) {
+        let state = signed_state(
+            &self.paths,
+            &self.astation,
+            atem_client::account_key::KeyMode::Enabling,
+            NEW_KID,
+        );
+        let grant = signed_grant(
+            &self.paths,
+            &self.astation,
+            self.device_pub,
+            NEW_KID,
+            NEW_KEY,
+        );
+        let done = self.reuse_client().key_put(Some(&state), &[grant]).unwrap();
+        assert!(matches!(
+            done.grants[0].outcome,
+            atem_client::session::keys::ItemOutcome::Applied
+        ));
     }
 
     fn reuse(&self) -> Arc<CredAgentClient> {
@@ -1796,48 +1824,74 @@ struct MigrationRun {
     http: usize,
 }
 
-/// Seeds `relay` with `n` plain-text facts, `skills` skills of 10 × 4 KiB
-/// files and one vault of `entries` 1 KiB entries, then migrates and reads
-/// everything back under `agent`.
+/// What the relay holds before a migration: `n` facts, `skills` skills of
+/// 10 × 4 KiB files and one vault of `entries` 1 KiB entries, every field
+/// sealed under the older kid. K rotation v2: a host never reads plain text,
+/// so a migration is a rotation, re-sealing what is under an older kid into
+/// the current one.
+struct Seed {
+    memories: Vec<Memory>,
+    skills: Vec<Skill>,
+    entries: Vec<String>,
+    summary: String,
+}
+
+impl Seed {
+    fn sealed_under(context: &EncryptionContext, n: usize, skills: usize, entries: usize) -> Self {
+        Self {
+            memories: context
+                .encrypt_memories((0..n).map(fact).collect())
+                .unwrap(),
+            skills: context
+                .encrypt_skills((0..skills).map(|i| skill(i, 10, 4 << 10)).collect())
+                .unwrap(),
+            entries: (0..entries)
+                .map(|e| {
+                    context
+                        .seal("v-1", "content", text(1 << 10, e).as_bytes())
+                        .unwrap()
+                })
+                .collect(),
+            summary: context.seal("v-1", "summary", b"perf vault").unwrap(),
+        }
+    }
+
+    fn records(&self) -> usize {
+        self.memories.len() + self.skills.len() + self.entries.len()
+    }
+
+    /// The relay emptied, then holding the seed.
+    fn put(&self, relay: &Relay) {
+        relay.reset();
+        let mut data = relay.data.lock().unwrap();
+        for memory in self.memories.clone() {
+            data.put_memory(memory);
+        }
+        for skill in self.skills.clone() {
+            data.put_skill(skill);
+        }
+        let rows = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(e, content)| {
+                json!({"seq": e + 1, "entry_no": e + 1, "version": 1, "kind": "content",
+                    "writer_id": "seed", "content": content, "created_at": "2026-11-08T00:00:00Z"})
+            })
+            .collect();
+        data.vaults.insert("v-1".into(), (self.summary.clone(), rows));
+    }
+}
+
+/// Puts `seed` on `relay`, then migrates and reads everything back under
+/// `agent`.
 async fn migrate_run(
     relay: &Relay,
     paths: &CredPaths,
     agent: Arc<dyn CredAgentApi>,
-    n: usize,
-    skills: usize,
-    entries: usize,
-    sealed_under: Option<&EncryptionContext>,
+    seed: &Seed,
 ) -> MigrationRun {
-    relay.reset();
-    {
-        let mut memories: Vec<Memory> = (0..n).map(fact).collect();
-        let mut all_skills: Vec<Skill> = (0..skills).map(|i| skill(i, 10, 4 << 10)).collect();
-        if let Some(context) = sealed_under {
-            memories = context.encrypt_memories(memories).unwrap();
-            all_skills = context.encrypt_skills(all_skills).unwrap();
-        }
-        let mut data = relay.data.lock().unwrap();
-        for memory in memories {
-            data.put_memory(memory);
-        }
-        for skill in all_skills {
-            data.put_skill(skill);
-        }
-        let mut rows = Vec::new();
-        for e in 0..entries {
-            let mut content = text(1 << 10, e);
-            if let Some(context) = sealed_under {
-                content = context.seal("v-1", "content", content.as_bytes()).unwrap();
-            }
-            rows.push(json!({"seq": e + 1, "entry_no": e + 1, "version": 1, "kind": "content", "writer_id": "seed",
-                "content": content, "created_at": "2026-11-08T00:00:00Z"}));
-        }
-        let summary = match sealed_under {
-            Some(context) => context.seal("v-1", "summary", b"perf vault").unwrap(),
-            None => "perf vault".to_string(),
-        };
-        data.vaults.insert("v-1".into(), (summary, rows));
-    }
+    seed.put(relay);
     let (agent, counts) = metered(agent);
     let knowledge = relay.knowledge(paths, agent.clone());
     let vault = relay.vault(paths, agent);
@@ -1873,27 +1927,42 @@ async fn migrate_run(
 #[ignore]
 async fn perf_4_migration() {
     let relay = Relay::start();
-    // K rotation v2: no `disabling` state, so no plain-text baseline runs
-    // a migration; each row is compared with the in-process agent's.
+    // K rotation v2: a host never reads plain text, so the migration is a
+    // rotation: every row sealed under `KID`, re-sealed under `NEW_KID`.
+    // The seed is sealed once, before the rotation, by the in-process
+    // agent; the socket agent holds the same `K` of both kids.
     let on_dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(on_dir.path());
     device.set_key(EncryptionMode::Enabling, KID, KEY);
+    let old =
+        EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+            .unwrap();
+    let sizes = [
+        (10usize, 1usize, 10usize),
+        (100, 10, 100),
+        (1000, 10, 1000),
+        (5000, 10, 1000),
+    ];
+    let seeds: Vec<Seed> = sizes
+        .iter()
+        .map(|&(n, skills, entries)| Seed::sealed_under(&old, n, skills, entries))
+        .collect();
+    drop(old);
+    device.set_key(EncryptionMode::Enabling, NEW_KID, NEW_KEY);
     let real = RealAgent::start(EncryptionMode::Enabling, None);
+    real.rotate();
+    // The seed's project names, as the device that sealed them first knows
+    // them (a rotation's read-back opens each project's hash by its name).
+    std::fs::copy(&device.paths.project_names, &real.paths.project_names).unwrap();
     println!(
-        "\n## 4. Migration off → on (enabling): rewrite every row, then the read-back pass; median of 3"
+        "\n## 4. Migration (a rotation, enabling a new kid over rows sealed under the old one): rewrite every row, then the read-back pass; median of 3"
     );
     println!(
         "| facts | skills (10×4 KiB files) | vault entries (1 KiB) | mode | memory+skills rewrite ms | vault rewrite ms | read-back ms | total ms | added vs in-process ms | records/s | agent calls | Crypt reqs (rewrite / vault / read-back) | HTTP reqs |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
-    for (n, skills, entries) in [
-        (10usize, 1usize, 10usize),
-        (100, 10, 100),
-        (1000, 10, 1000),
-        (5000, 10, 1000),
-    ] {
-        let mut base_total = 0.0;
-        let modes: Vec<(&str, CredPaths, Arc<dyn CredAgentApi>)> = vec![
+    let modes = || -> Vec<(&'static str, CredPaths, Arc<dyn CredAgentApi>)> {
+        vec![
             (
                 "in-process agent",
                 device.paths.clone(),
@@ -1909,13 +1978,14 @@ async fn perf_4_migration() {
                 real.paths.clone(),
                 real.production() as Arc<dyn CredAgentApi>,
             ),
-        ];
-        for (name, paths, agent) in modes {
+        ]
+    };
+    for (&(n, skills, entries), seed) in sizes.iter().zip(&seeds) {
+        let mut base_total = 0.0;
+        for (name, paths, agent) in modes() {
             let mut runs = Vec::new();
             for _ in 0..3 {
-                runs.push(
-                    migrate_run(&relay, &paths, agent.clone(), n, skills, entries, None).await,
-                );
+                runs.push(migrate_run(&relay, &paths, agent.clone(), seed).await);
             }
             runs.sort_by_key(|run| run.knowledge + run.vault + run.verify);
             let run = runs.remove(1);
@@ -1923,7 +1993,6 @@ async fn perf_4_migration() {
             if base_total == 0.0 {
                 base_total = total;
             }
-            let records = n + skills + entries;
             println!(
                 "| {n} | {skills} | {entries} | {name} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.0} | {} | {} / {} / {} | {} |",
                 ms(run.knowledge),
@@ -1931,7 +2000,7 @@ async fn perf_4_migration() {
                 ms(run.verify),
                 total,
                 total - base_total,
-                records as f64 / (total / 1e3),
+                seed.records() as f64 / (total / 1e3),
                 run.calls,
                 run.crypts.0,
                 run.crypts.1,
@@ -1943,33 +2012,22 @@ async fn perf_4_migration() {
     // The same against a relay with a round trip: what encryption adds once
     // the network sets the pace.
     println!(
-        "\n### 4''. Migration against a relay that answers each request after 20 ms, median of 3"
+        "\n### 4'. Migration against a relay that answers each request after 20 ms, median of 3"
     );
     println!(
         "| facts | skills | vault entries | mode | total ms | added vs in-process ms | added % | Crypt reqs (rewrite / vault / read-back) | HTTP reqs |"
     );
     println!("|---|---|---|---|---|---|---|---|---|");
     relay.set_latency(Duration::from_millis(20));
-    for (n, skills, entries) in [(1000usize, 10usize, 1000usize), (5000, 10, 1000)] {
+    for (&(n, skills, entries), seed) in sizes.iter().zip(&seeds).skip(2) {
         let mut base_total = 0.0;
-        let modes: Vec<(&str, CredPaths, Arc<dyn CredAgentApi>)> = vec![
-            (
-                "in-process agent",
-                device.paths.clone(),
-                device.agent.clone() as Arc<dyn CredAgentApi>,
-            ),
-            (
-                "socket, production (one client per process)",
-                real.paths.clone(),
-                real.production() as Arc<dyn CredAgentApi>,
-            ),
-        ];
-        for (name, paths, agent) in modes {
+        for (name, paths, agent) in modes() {
+            if name == "socket, client reused" {
+                continue;
+            }
             let mut runs = Vec::new();
             for _ in 0..3 {
-                runs.push(
-                    migrate_run(&relay, &paths, agent.clone(), n, skills, entries, None).await,
-                );
+                runs.push(migrate_run(&relay, &paths, agent.clone(), seed).await);
             }
             runs.sort_by_key(|run| run.knowledge + run.vault + run.verify);
             let run = runs.remove(1);
@@ -1990,74 +2048,6 @@ async fn perf_4_migration() {
         }
     }
     relay.set_latency(Duration::ZERO);
-    // Key rotation: every row already sealed under the old kid, re-sealed under the new one.
-    println!(
-        "\n### 4'. Rotation (enabling with a new kid over rows sealed under the old one), in-process agent"
-    );
-    for (n, skills, entries) in [(1000usize, 10usize, 1000usize), (5000, 10, 1000)] {
-        let rot_dir = tempfile::tempdir().unwrap();
-        let mut rotating = UnlockedDevice::new(rot_dir.path());
-        rotating.set_key(EncryptionMode::Enabling, KID, KEY);
-        let old = EncryptionContext::for_astation_with(
-            ASTATION_ID,
-            &rotating.paths,
-            rotating.agent.clone(),
-        )
-        .unwrap();
-        // Seal the seed under the old kid first, then rotate.
-        relay.reset();
-        let seeded = {
-            let memories = old.encrypt_memories((0..n).map(fact).collect()).unwrap();
-            let skills_sealed = old
-                .encrypt_skills((0..skills).map(|i| skill(i, 10, 4 << 10)).collect())
-                .unwrap();
-            let rows: Vec<String> = (0..entries)
-                .map(|e| {
-                    old.seal("v-1", "content", text(1 << 10, e).as_bytes())
-                        .unwrap()
-                })
-                .collect();
-            (
-                memories,
-                skills_sealed,
-                rows,
-                old.seal("v-1", "summary", b"perf vault").unwrap(),
-            )
-        };
-        rotating.set_key(EncryptionMode::Enabling, NEW_KID, NEW_KEY);
-        let mut times = Vec::new();
-        for _ in 0..3 {
-            relay.reset();
-            {
-                let mut data = relay.data.lock().unwrap();
-                for memory in seeded.0.clone() {
-                    data.put_memory(memory);
-                }
-                for skill in seeded.1.clone() {
-                    data.put_skill(skill);
-                }
-                let rows = seeded.2.iter().enumerate().map(|(e, content)| json!({"seq": e + 1, "entry_no": e + 1, "version": 1,
-                    "kind": "content", "writer_id": "seed", "content": content, "created_at": "2026-11-08T00:00:00Z"})).collect();
-                data.vaults.insert("v-1".into(), (seeded.3.clone(), rows));
-            }
-            let (agent, counts) = metered(rotating.agent.clone() as Arc<dyn CredAgentApi>);
-            let knowledge = relay.knowledge(&rotating.paths, agent.clone());
-            let vault = relay.vault(&rotating.paths, agent);
-            let start = Instant::now();
-            knowledge.migrate_encryption().await.unwrap();
-            vault.migrate_encryption().await.unwrap();
-            knowledge.verify_encryption_migration().await.unwrap();
-            vault.verify_encryption_migration().await.unwrap();
-            times.push((start.elapsed(), counts.calls.load(Ordering::SeqCst)));
-        }
-        times.sort();
-        let (time, calls) = times[1];
-        println!(
-            "- {n} facts + {skills} skills + {entries} vault entries: {:.1} ms ({:.0} records/s), {calls} agent calls",
-            ms(time),
-            (n + skills + entries) as f64 / time.as_secs_f64()
-        );
-    }
 }
 
 // ───────────────────────── 5. Cold start, unlock, memory ─────────────────────────
