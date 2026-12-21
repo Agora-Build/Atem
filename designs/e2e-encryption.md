@@ -3381,7 +3381,13 @@ them. Removed with the host's side (#234 PR B). With them went the
 seals (with no key or no counting state its sealed writes queue), and
 only an unverified device is plain. The v1 fields `epoch_floor`,
 `account_state` and `account_epoch` of `cred/state.json` are no longer
-read or written.
+read or written. **Downgrade** (review 1 of PR B, M5): every build before
+K rotation v2 requires `epoch_floor` and `account_epoch`, so once this build
+rewrote `cred/state.json` no earlier CLI, runtime or cred agent reads it
+(every trust read fails, custody's included), and an older unlocked agent
+left running after the upgrade fails closed until `atem cred lock`. There is
+no downgrade path: an earlier build needs `cred/` moved aside and the host
+paired again.
 
 ### Atem's readings and open questions
 
