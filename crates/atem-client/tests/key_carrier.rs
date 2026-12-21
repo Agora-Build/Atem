@@ -1499,3 +1499,785 @@ fn the_host_record_of_a_need() {
     bad.need_id = V5.into();
     assert!(HostKeyNeed::new(bad, NOW).is_err());
 }
+
+// ======================================== keys/keys-v1.json's key_ops
+
+/// Each op's messages as received: what the strict readers take and
+/// refuse, a result's correlation with its put, and the host's errors.
+#[test]
+fn the_vector_key_ops() {
+    let v = load("keys/keys-v1");
+    let ops = &v["key_ops"];
+    let cases = |name: &str| ops[name].as_array().unwrap().clone();
+    let mut counted = 0;
+    for case in cases("key_get") {
+        let text = case["text"].as_str().unwrap();
+        assert_eq!(
+            KeyGet::decode(text.as_bytes()).is_ok(),
+            case["valid"].as_bool().unwrap(),
+            "key_get {}",
+            case["name"]
+        );
+        counted += 1;
+    }
+    for case in cases("key_put") {
+        let text = case["text"].as_str().unwrap();
+        assert_eq!(
+            KeyPut::decode(text.as_bytes()).is_ok(),
+            case["valid"].as_bool().unwrap(),
+            "key_put {}",
+            case["name"]
+        );
+        counted += 1;
+    }
+    for case in cases("key_info") {
+        let text = case["text"].as_str().unwrap();
+        let read = matches!(Incoming::parse(text.as_bytes()), Ok(Incoming::KeyInfo(_)));
+        assert_eq!(
+            read,
+            case["valid"].as_bool().unwrap(),
+            "key_info {}",
+            case["name"]
+        );
+        if let Ok(Incoming::KeyInfo(info)) = Incoming::parse(text.as_bytes()) {
+            // What it says reads back exactly.
+            let again = serde_json::from_str::<Value>(text).unwrap();
+            assert_eq!(
+                info.to_json()["data"]["device_pub"],
+                again["data"]["device_pub"]
+            );
+            assert_eq!(KeyInfo::from_data(&info.to_json()["data"]), Ok(*info));
+        }
+        counted += 1;
+    }
+    for case in cases("key_put_result") {
+        let text = case["text"].as_str().unwrap();
+        let read = matches!(
+            Incoming::parse(text.as_bytes()),
+            Ok(Incoming::KeyPutResult(_))
+        );
+        assert_eq!(
+            read,
+            case["valid"].as_bool().unwrap(),
+            "key_put_result {}",
+            case["name"]
+        );
+        counted += 1;
+    }
+    assert!(counted > 60);
+    let put_named = |name: &str| {
+        let case = cases("key_put")
+            .into_iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        KeyPut::decode(case["text"].as_str().unwrap().as_bytes()).unwrap()
+    };
+    for a in ops["answers"].as_array().unwrap() {
+        let put = put_named(a["put"].as_str().unwrap());
+        let Ok(Incoming::KeyPutResult(result)) =
+            Incoming::parse(a["result"].as_str().unwrap().as_bytes())
+        else {
+            panic!("a result: {a}")
+        };
+        assert_eq!(result.answers(&put), a["answers"].as_bool().unwrap(), "{a}");
+    }
+    for e in ops["errors"].as_array().unwrap() {
+        let error = match e["name"].as_str().unwrap() {
+            "forbidden" => KeysError::Forbidden,
+            "unsupported" => KeysError::Unsupported,
+            "busy_agent" => KeysError::Busy(BUSY_AGENT),
+            "busy_calls" => KeysError::Busy(BUSY_CALLS),
+            other => panic!("{other}"),
+        };
+        assert_eq!(error.code(), e["code"].as_str().unwrap());
+        assert_eq!(error.detail(), e["detail"].as_str().unwrap());
+    }
+}
+
+// ============================== r9-vectors-push-hint's key_* entries
+
+const N1: &str = "4b1e2c3d-5a6f-4e7d-8c9b-0a1b2c3d4e5f";
+const N2: &str = "5c2f3d4e-6b7a-4f8e-9d0c-1b2c3d4e5f60";
+
+fn log_l() -> Membership {
+    Membership::verify_chain(
+        ACCOUNT,
+        &genesis_hash(),
+        &Vectors::load().entries(&["E1", "E2", "E3", "E4", "E5", "E6"]),
+        &Clock::at(push_now()).now,
+    )
+    .unwrap()
+    .membership
+}
+
+fn push_now() -> u64 {
+    load("r9-vectors-push-hint")["verifier_now"]
+        .as_u64()
+        .unwrap()
+}
+
+/// `ikmE = SHA-256(enc(["atem-r9-test-ikm", label]))`, as the file's other
+/// hints derive theirs.
+fn push_ikm(label: &str) -> [u8; 32] {
+    Hash32::of_enc(&[b"atem-r9-test-ikm", label.as_bytes()]).0
+}
+
+/// An episode of the push vectors: its need id, its window, what it asks.
+struct VecNeed {
+    name: &'static str,
+    need_id: &'static str,
+    created_at: u64,
+    plain: KeyPlain,
+}
+
+fn vec_needs(now: u64) -> [VecNeed; 2] {
+    [
+        VecNeed {
+            name: "N1",
+            need_id: N1,
+            created_at: now + 2_000,
+            plain: KeyPlain {
+                kid: KID2.into(),
+                need: KeyNeed::Grant,
+            },
+        },
+        VecNeed {
+            name: "N2",
+            need_id: N2,
+            created_at: now + 5_000,
+            plain: KeyPlain {
+                kid: KID2.into(),
+                need: KeyNeed::On,
+            },
+        },
+    ]
+}
+
+/// The `key_*` entries of `r9-vectors-push-hint` (beside the file's other
+/// fields, whose bytes never move): every value from the crate's own
+/// builders, ephemerals derived from labels, ids fixed.
+fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Value> {
+    use atem_client::encoding::hex;
+    let log = log_l();
+    let now = push_now();
+    let needs = vec_needs(now);
+    let host = KeyId::new(HOST_KEY);
+    let key_of = |n: &VecNeed| KeyNeedKey::new(&log, "host-a", 1, n.need_id);
+    let mut hints = Vec::new();
+    let mut details = Vec::new();
+    let mut acks = Vec::new();
+    let mut open = |n: &VecNeed, device: &str| {
+        let label = format!("key-{}-{device}", n.name);
+        let enc_key = book.public(&format!("{device}/enc"));
+        let expires_at = n.created_at + WINDOW;
+        let object = push::key_hint_with_ikm(
+            &book.provider,
+            &host,
+            &key_of(n),
+            n.created_at,
+            expires_at,
+            device,
+            &enc_key,
+            &n.plain,
+            &push_ikm(&label),
+        )
+        .unwrap();
+        let kid = atem_client::keys::enc_kid(&enc_key).unwrap();
+        let sealed = object.sealed().unwrap();
+        let info = push::key_seal_info(&key_of(n), n.created_at, expires_at, device, &kid).unwrap();
+        details.push(json!({
+            "need": n.name,
+            "device_id": device,
+            "enc_kid": kid,
+            "ikm_label": label,
+            "ikmE_hex": hex(&push_ikm(&label)),
+            "info_hex": hex(&info),
+            "plain_jcs": format!(r#"{{"kid":"{}","need":"{}"}}"#, n.plain.kid, n.plain.need.as_str()),
+            "sealed_hash": Hash32::of_enc(&[&sealed.enc, &sealed.ct]).to_hex(),
+            "enc_hex": hex(&sealed.enc),
+            "ct_hex": hex(&sealed.ct),
+            "signing_input_hex": hex(object.signing_input().as_bytes()),
+        }));
+        acks.push(
+            Identity::KeyOpen {
+                key: key_of(n),
+                device_id: device.into(),
+            }
+            .to_ack(),
+        );
+        hints.push(object.to_json());
+    };
+    open(&needs[0], "dev-mac");
+    open(&needs[0], "dev-phone");
+    open(&needs[1], "dev-mac");
+    for (n, reason) in [
+        (&needs[0], KeyReason::Applied),
+        (&needs[1], KeyReason::Ended),
+    ] {
+        let object = push::key_resolved_hint(
+            &book.provider,
+            &host,
+            &key_of(n),
+            n.created_at,
+            n.created_at + WINDOW,
+            reason,
+            now + 22_000,
+        )
+        .unwrap();
+        details.push(json!({
+            "need": n.name,
+            "signing_input_hex": hex(object.signing_input().as_bytes()),
+        }));
+        acks.push(Identity::KeyResolved { key: key_of(n) }.to_ack());
+        hints.push(object.to_json());
+    }
+    let wire = |i: usize| SignedObject::from_strict(&strict(&hints[i])).unwrap();
+    let (n1_phone, n1_resolved) = (wire(1), wire(3));
+    let resign = |o: &SignedObject, signer: &str, f: &dyn Fn(&mut Value)| {
+        let mut body = o.body().clone();
+        f(&mut body);
+        let signed = SignedObject::sign(&book.provider, &KeyId::new(signer), body).unwrap();
+        match o.sealed() {
+            Some(s) => signed.with_sealed(s.clone()),
+            None => signed,
+        }
+    };
+    let edit = |o: &SignedObject, f: &dyn Fn(&mut Value)| resign(o, HOST_KEY, f).to_json();
+
+    // Refused hints: re-signed bodies of N1's hints (an open keeps its sealed
+    // envelope), so only the stated rule refuses each; each with the codes
+    // of both verifiers at its clock.
+    let mut invalid = Vec::new();
+    let mut case = |name: &str,
+                    hint: Value,
+                    at: u64,
+                    client: &str,
+                    relay: &str,
+                    book_: &[usize],
+                    reason: &str| {
+        invalid.push(json!({
+            "name": name, "hint": hint, "now": at, "client": client, "relay": relay,
+            "book": book_, "reason": reason,
+        }));
+    };
+    for (name, hint, reason) in [
+        (
+            "unknown_field",
+            edit(&n1_phone, &|b| b["extra"] = json!(1)),
+            "an unknown field",
+        ),
+        (
+            "kid_in_the_clear",
+            edit(&n1_phone, &|b| b["kid"] = json!(KID2)),
+            "the kid beside the identity: only the sealed part names it",
+        ),
+        (
+            "no_kind",
+            edit(&n1_phone, &|b| {
+                b.as_object_mut().unwrap().remove("kind");
+            }),
+            "no kind",
+        ),
+        (
+            "another_kind",
+            edit(&n1_phone, &|b| b["kind"] = json!("key_rotated")),
+            "kind `key_rotated`: the kind is `key_needed`",
+        ),
+        (
+            "unknown_state",
+            edit(&n1_phone, &|b| b["state"] = json!("seen")),
+            "state `seen`",
+        ),
+        (
+            "unlock_id_instead",
+            edit(&n1_phone, &|b| {
+                b.as_object_mut().unwrap().remove("need_id");
+                b["unlock_id"] = json!(N1);
+            }),
+            "an unlock's `unlock_id` where the `need_id` belongs",
+        ),
+        (
+            "need_id_v5",
+            edit(&n1_phone, &|b| b["need_id"] = json!(V5)),
+            "a need_id that isn't a UUID v4",
+        ),
+        (
+            "need_id_upper_case",
+            edit(&n1_phone, &|b| b["need_id"] = json!(N1.to_uppercase())),
+            "a need_id in upper case",
+        ),
+        (
+            "host_trust_gen_zero",
+            edit(&n1_phone, &|b| b["host_trust_gen"] = json!(0)),
+            "host_trust_gen 0",
+        ),
+        (
+            "reason_on_an_open",
+            edit(&n1_phone, &|b| b["reason"] = json!("applied")),
+            "a resolved hint's reason on an open one",
+        ),
+        (
+            "recipient_on_a_resolved",
+            edit(&n1_resolved, &|b| {
+                b["recipient"] = json!({"device_id": "dev-mac", "enc_kid": "00".repeat(8)})
+            }),
+            "a recipient on a resolved hint",
+        ),
+        (
+            "an_unlocks_reason",
+            edit(&n1_resolved, &|b| b["reason"] = json!("granted")),
+            "an unlock's reason: a need ends applied or ended",
+        ),
+        (
+            "no_resolved_at",
+            edit(&n1_resolved, &|b| {
+                b.as_object_mut().unwrap().remove("resolved_at");
+            }),
+            "a resolved hint without resolved_at",
+        ),
+    ] {
+        case(name, hint, now, "malformed", "malformed", &[], reason);
+    }
+    case(
+        "signed_by_another_host",
+        resign(&n1_phone, "host-b/host_key", &|_| {}).to_json(),
+        now,
+        "bad_signature",
+        "bad_signature",
+        &[],
+        "signed by host-b's key, not host-a's newest",
+    );
+    case(
+        "another_generation",
+        edit(&n1_phone, &|b| b["host_trust_gen"] = json!(2)),
+        now,
+        "binding",
+        "binding",
+        &[],
+        "host_trust_gen 2: not host-a's in log L",
+    );
+    case(
+        "another_account",
+        edit(&n1_phone, &|b| b["account_id"] = json!("acct-test-2")),
+        now,
+        "binding",
+        "binding",
+        &[],
+        "another account",
+    );
+    case(
+        "an_unknown_host",
+        edit(&n1_phone, &|b| b["host_id"] = json!("host-z")),
+        now,
+        "binding",
+        "binding",
+        &[],
+        "a host log L doesn't hold",
+    );
+    let c = needs[0].created_at;
+    case(
+        "an_empty_window",
+        edit(&n1_phone, &|b| b["expires_at"] = json!(c)),
+        now,
+        "invalid_times",
+        "invalid_times",
+        &[],
+        "expires_at = created_at",
+    );
+    case(
+        "a_window_over_15_minutes",
+        edit(&n1_phone, &|b| b["expires_at"] = json!(c + WINDOW + 1)),
+        now,
+        "invalid_times",
+        "invalid_times",
+        &[],
+        "expires_at 15 minutes and 1 ms after created_at",
+    );
+    let at = |by: i64| {
+        edit(&n1_phone, &|b| {
+            let created = (now as i64 + by) as u64;
+            b["created_at"] = json!(created);
+            b["expires_at"] = json!(created + WINDOW);
+        })
+    };
+    case(
+        "created_at_the_relays_bound",
+        at(120_000),
+        now,
+        "accepted",
+        "accepted",
+        &[],
+        "created 120 s ahead of the clock: both take it",
+    );
+    case(
+        "created_behind_the_relay",
+        at(-120_001),
+        now,
+        "accepted",
+        "skew",
+        &[],
+        "created 120 s and 1 ms behind: the relay's skew bound, not a client's",
+    );
+    case(
+        "created_ahead_of_the_relay",
+        at(120_001),
+        now,
+        "accepted",
+        "skew",
+        &[],
+        "created 120 s and 1 ms ahead",
+    );
+    case(
+        "created_at_the_clients_bound",
+        at(300_000),
+        now,
+        "accepted",
+        "skew",
+        &[],
+        "created 300 s ahead: a client takes it",
+    );
+    case(
+        "created_far_ahead",
+        at(300_001),
+        now,
+        "skew",
+        "skew",
+        &[],
+        "created 300 s and 1 ms ahead",
+    );
+    let resolved_ahead = edit(&n1_resolved, &|b| {
+        b["created_at"] = json!(now + 200_000);
+        b["expires_at"] = json!(now + 200_000 + WINDOW);
+    });
+    case(
+        "a_resolved_ahead_of_the_relay",
+        resolved_ahead,
+        now,
+        "accepted",
+        "accepted",
+        &[],
+        "a resolved hint created 200 s ahead: the relay's bound is an open's",
+    );
+    let expires = n1_resolved.body()["expires_at"].as_u64().unwrap();
+    case(
+        "stale",
+        n1_resolved.to_json(),
+        expires + 300_000,
+        "stale",
+        "stale",
+        &[],
+        "at expires_at + 300 s",
+    );
+    case(
+        "stale_bound",
+        n1_resolved.to_json(),
+        expires + 299_999,
+        "accepted",
+        "accepted",
+        &[],
+        "1 ms before staleness",
+    );
+    let other = wire(0);
+    let mut swapped = n1_phone.to_json();
+    swapped["ct"] = other.to_json()["ct"].clone();
+    case(
+        "another_seal",
+        swapped,
+        now,
+        "bad_sealed",
+        "bad_sealed",
+        &[],
+        "dev-mac's ciphertext under dev-phone's sealed_hash",
+    );
+    let mut bare = n1_phone.to_json();
+    bare.as_object_mut().unwrap().remove("enc");
+    bare.as_object_mut().unwrap().remove("ct");
+    case(
+        "open_without_its_seal",
+        bare,
+        now,
+        "bad_sealed",
+        "bad_sealed",
+        &[],
+        "an open hint without its sealed part",
+    );
+    let mut carrying = n1_resolved.to_json();
+    carrying["enc"] = n1_phone.to_json()["enc"].clone();
+    carrying["ct"] = n1_phone.to_json()["ct"].clone();
+    case(
+        "resolved_with_a_seal",
+        carrying,
+        now,
+        "bad_sealed",
+        "bad_sealed",
+        &[],
+        "a resolved hint carrying a sealed part",
+    );
+    let again = push::key_hint_with_ikm(
+        &book.provider,
+        &host,
+        &key_of(&needs[0]),
+        needs[0].created_at,
+        needs[0].created_at + WINDOW,
+        "dev-phone",
+        &book.public("dev-phone/enc"),
+        &needs[0].plain,
+        &push_ikm("key-N1-dev-phone-again"),
+    )
+    .unwrap();
+    case(
+        "duplicate",
+        again.to_json(),
+        now,
+        "duplicate",
+        "duplicate",
+        &[1],
+        "the identity of key_needed[1] with other bytes (another ephemeral), offered after it: the first stays",
+    );
+
+    let sequences = json!([
+        {"name": "opens_then_resolved", "hints": [0, 1, 3, 0], "verdicts": ["accepted", "accepted", "accepted", "ignored_after_resolved"]},
+        {"name": "resolved_first", "hints": [3, 1], "verdicts": ["accepted", "ignored_after_resolved"]},
+        {"name": "the_same_bytes_again", "hints": [2, 2], "verdicts": ["accepted", "idempotent"]},
+        {"name": "another_episode_is_its_own_need", "hints": [3, 2, 4, 2], "verdicts": ["accepted", "accepted", "accepted", "ignored_after_resolved"]},
+    ]);
+    let cross_kind = json!([
+        {"name": "key_open_to_the_approval_verifier", "from": "key_needed", "index": 0, "verifier": "approval", "code": "malformed"},
+        {"name": "key_open_to_the_alert_verifier", "from": "key_needed", "index": 0, "verifier": "alert", "code": "malformed"},
+        {"name": "key_open_to_the_unlock_verifier", "from": "key_needed", "index": 0, "verifier": "unlock", "code": "malformed"},
+        {"name": "key_open_to_the_task_verifier", "from": "key_needed", "index": 0, "verifier": "task", "code": "malformed"},
+        {"name": "key_resolved_to_the_unlock_verifier", "from": "key_needed", "index": 3, "verifier": "unlock", "code": "malformed"},
+        {"name": "approval_open_to_the_key_verifier", "from": "open", "index": 0, "verifier": "key", "code": "malformed"},
+        {"name": "alert_to_the_key_verifier", "from": "outcome_unknown", "index": 0, "verifier": "key", "code": "malformed"},
+        {"name": "unlock_open_to_the_key_verifier", "from": "unlock_requested", "index": 0, "verifier": "key", "code": "malformed"},
+        {"name": "unlock_resolved_to_the_key_verifier", "from": "unlock_requested", "index": 5, "verifier": "key", "code": "malformed"},
+        {"name": "task_to_the_key_verifier", "from": "task_status", "index": 0, "verifier": "key", "code": "malformed"},
+    ]);
+    let open_ack = acks[1].clone();
+    let resolved_ack = acks[3].clone();
+    let ack_edit = |a: &Value, f: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+        let mut a = a.clone();
+        f(a.as_object_mut().unwrap());
+        a
+    };
+    let invalid_acks = json!([
+        {"name": "a_device_on_a_resolved", "ack": ack_edit(&resolved_ack, &|a| { a.insert("device_id".into(), json!("dev-phone")); })},
+        {"name": "an_open_without_its_device", "ack": ack_edit(&open_ack, &|a| { a.remove("device_id"); })},
+        {"name": "an_unknown_field", "ack": ack_edit(&open_ack, &|a| { a.insert("extra".into(), json!(1)); })},
+        {"name": "no_state", "ack": ack_edit(&resolved_ack, &|a| { a.remove("state"); })},
+        {"name": "a_seens_state", "ack": ack_edit(&open_ack, &|a| { a.insert("state".into(), json!("seen")); })},
+        {"name": "a_need_id_v5", "ack": ack_edit(&open_ack, &|a| { a.insert("need_id".into(), json!(V5)); })},
+        {"name": "a_need_id_upper_case", "ack": ack_edit(&open_ack, &|a| { a.insert("need_id".into(), json!(N1.to_uppercase())); })},
+        {"name": "host_trust_gen_zero", "ack": ack_edit(&resolved_ack, &|a| { a.insert("host_trust_gen".into(), json!(0)); })},
+        {"name": "genesis_upper_case", "ack": ack_edit(&resolved_ack, &|a| { let g = a["genesis_hash"].as_str().unwrap().to_uppercase(); a.insert("genesis_hash".into(), json!(g)); })},
+        {"name": "an_empty_account", "ack": ack_edit(&open_ack, &|a| { a.insert("account_id".into(), json!("")); })},
+        {"name": "an_unlock_id_instead", "ack": ack_edit(&open_ack, &|a| { a.remove("need_id"); a.insert("unlock_id".into(), json!(N1)); })},
+    ]);
+    std::collections::BTreeMap::from([
+        ("key_cross_kind", cross_kind),
+        ("key_needed", Value::Array(hints)),
+        ("key_needed_acks", Value::Array(acks)),
+        ("key_needed_details", Value::Array(details)),
+        ("key_needed_invalid", Value::Array(invalid)),
+        ("key_needed_invalid_acks", invalid_acks),
+        ("key_needed_sequences", sequences),
+        (
+            "key_note",
+            json!(
+                "Hints of kind key_needed (e2e-encryption.md \"K rotation v2 (#234)\", \"The key_needed push hint\"; Atem's readings, for Astation's confirmation, #234): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` with a `state` (open: recipient and sealed_hash; resolved: reason applied or ended, and resolved_at, no recipient or seal). Its identity is a need's episode, need_id (a UUID v4 the host draws for each 15-minute episode). The sealed plaintext is jcs({\"kid\", \"need\"}), need grant, state or on. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"key_needed\", need_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). key_needed: N1's opens to dev-mac and dev-phone (need grant), N2's to dev-mac (need on), then N1's resolved hint (applied) and N2's (ended). The window is expires_at after created_at by at most 900000 ms (the host's episodes are exactly that). key_needed_acks are the push_ack entries, device_id on opens only (8 and 7 keys). Each key_needed_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps N1's dev-phone envelope unless the case is about the seal. key_needed_sequences: the relay's verdicts as the hints come. key_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). key_needed_invalid_acks: ack entries of the kind that don't read."
+            ),
+        ),
+    ])
+}
+
+/// Adds the `key_*` entries to `r9-vectors-push-hint`: text insertion
+/// before `kind` (the fields are in byte order), so every other byte stays.
+/// A file that already has them is rewritten from the old fields.
+#[test]
+#[ignore = "writes the key_needed push hint vectors"]
+fn write_key_push_vectors() {
+    let path = fixtures_dir().join("r9-vectors-push-hint.json");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let anchor = "  \"kind\": ";
+    if let Some(start) = text.find("\n  \"key_").map(|at| at + 1) {
+        let end = text.find(anchor).unwrap();
+        text.replace_range(start..end, "");
+    }
+    let fields = key_push_vectors(&Book::load());
+    let pretty = serde_json::to_string_pretty(&serde_json::Map::from_iter(
+        fields.iter().map(|(k, v)| ((*k).to_owned(), v.clone())),
+    ))
+    .unwrap();
+    let lines: Vec<&str> = pretty.lines().collect();
+    let mut block = lines[1..lines.len() - 1].join("\n");
+    block.push_str(",\n");
+    let at = text.find(anchor).unwrap();
+    text.insert_str(at, &block);
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    for (key, value) in &fields {
+        assert_eq!(parsed[key], *value, "{key}");
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// What a verifier makes of a key hint at `now`, after the hints of `book`
+/// were offered: its refusal's code, or `accepted`.
+fn key_verdict(
+    object: &SignedObject,
+    log: &Membership,
+    now: u64,
+    verifier: Verifier,
+    book: &[SignedObject],
+) -> String {
+    let mut b = HintBook::new();
+    for o in book {
+        b.offer_key(KeyHint::verify(o, log, now, verifier).unwrap())
+            .unwrap();
+    }
+    match KeyHint::verify(object, log, now, verifier) {
+        Err(r) => r.code().to_owned(),
+        Ok(hint) => match b.offer_key(hint) {
+            Err(r) => r.code().to_owned(),
+            Ok(_) => "accepted".to_owned(),
+        },
+    }
+}
+
+/// `r9-vectors-push-hint`'s key entries: exactly what the core builds; every
+/// hint verified by a client and by the relay, opened by its custodian only,
+/// its ack entry; each refused case's codes from the core's verifier and
+/// book; the relay ledger's verdicts over the sequences; each kind's
+/// verifier refusing the others.
+#[test]
+fn the_push_hint_files_key_vectors() {
+    let file = load("r9-vectors-push-hint");
+    let book = Book::load();
+    let log = log_l();
+    let now = push_now();
+    for (key, value) in key_push_vectors(&book) {
+        assert_eq!(
+            file[key], value,
+            "{key}: the file holds what the core builds"
+        );
+    }
+    let object = |w: &Value| SignedObject::from_strict(&strict(w)).unwrap();
+    let hints: Vec<SignedObject> = file["key_needed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(object)
+        .collect();
+    let details = file["key_needed_details"].as_array().unwrap();
+    let acks = file["key_needed_acks"].as_array().unwrap();
+    assert_eq!((hints.len(), details.len(), acks.len()), (5, 5, 5));
+    for ((o, d), ack) in hints.iter().zip(details).zip(acks) {
+        for verifier in [Verifier::Client, Verifier::Relay] {
+            let hint = KeyHint::verify(o, &log, now, verifier).unwrap();
+            hint.check_sealed().unwrap();
+            assert_eq!(&hint.identity().to_ack(), ack);
+            if let KeyHintState::Open { device_id, .. } = hint.state() {
+                let plain = hint
+                    .open(
+                        &book.provider,
+                        &KeyId::new(format!("{device_id}/enc")),
+                        device_id,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    d["plain_jcs"].as_str().unwrap(),
+                    format!(
+                        r#"{{"kid":"{}","need":"{}"}}"#,
+                        plain.kid,
+                        plain.need.as_str()
+                    )
+                );
+                let other = if device_id == "dev-mac" {
+                    "dev-phone"
+                } else {
+                    "dev-mac"
+                };
+                assert!(
+                    hint.open(&book.provider, &KeyId::new(format!("{other}/enc")), other)
+                        .is_err()
+                );
+            }
+        }
+        assert_eq!(Identity::from_ack(ack).unwrap().to_ack(), *ack);
+    }
+    for c in file["key_needed_invalid"].as_array().unwrap() {
+        let before: Vec<SignedObject> = c["book"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| hints[i.as_u64().unwrap() as usize].clone())
+            .collect();
+        let at = c["now"].as_u64().unwrap();
+        let o = object(&c["hint"]);
+        assert_eq!(
+            key_verdict(&o, &log, at, Verifier::Client, &before),
+            c["client"].as_str().unwrap(),
+            "{}: client",
+            c["name"]
+        );
+        assert_eq!(
+            key_verdict(&o, &log, at, Verifier::Relay, &before),
+            c["relay"].as_str().unwrap(),
+            "{}: relay",
+            c["name"]
+        );
+    }
+    for s in file["key_needed_sequences"].as_array().unwrap() {
+        let mut ledger = RelayLedger::new();
+        let got: Vec<String> = s["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                ledger
+                    .receive_hint(&hints[i.as_u64().unwrap() as usize], &log, now)
+                    .0
+                    .code()
+                    .to_owned()
+            })
+            .collect();
+        let want: Vec<&str> = s["verdicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(got, want, "{}", s["name"]);
+    }
+    for c in file["key_cross_kind"].as_array().unwrap() {
+        let source = &file[c["from"].as_str().unwrap()];
+        let wire = match c.get("index") {
+            Some(i) => &source[i.as_u64().unwrap() as usize],
+            None => source,
+        };
+        let o = object(wire);
+        for verifier in [Verifier::Client, Verifier::Relay] {
+            let code = match c["verifier"].as_str().unwrap() {
+                "approval" => Hint::verify(&o, &log, now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                "alert" => AlertHint::verify(&o, &log, now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                "unlock" => UnlockHint::verify(&o, &log, now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                "task" => TaskHint::verify(&o, &log, now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                "key" => KeyHint::verify(&o, &log, now, verifier)
+                    .err()
+                    .map(|r| r.code()),
+                other => panic!("{other}"),
+            };
+            assert_eq!(code, c["code"].as_str(), "{}", c["name"]);
+        }
+    }
+    for c in file["key_needed_invalid_acks"].as_array().unwrap() {
+        assert!(Identity::from_ack(&c["ack"]).is_err(), "{}", c["name"]);
+    }
+}

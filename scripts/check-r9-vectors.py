@@ -100,7 +100,12 @@ the `atem_id` rule (ASCII only) and the `display_name` rule (NFC, trimmed,
 1-64 scalar values, no Cc, Cf (but ZWNJ, ZWJ and tag characters), Zl, Zp
 or Co), each case's verdict derived
 here, and the r9 welcome's optional `display_name` read by that rule
-(`r9-vectors-delegated-wire`).
+(`r9-vectors-delegated-wire`). And K rotation v2 (e2e-encryption.md "K
+rotation v2 (#234)"): r9-vectors-push-hint's `key_needed` entries, every
+verdict derived here as for the unlock hints, and keys/keys-v1.json's
+`host.keys` messages read by readers written here (not the generator's),
+its statements' signatures, its grants' seals opened with the host's
+device key and its migration reports' proofs.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -2305,6 +2310,7 @@ def check_push_hint(file, data, report, context):
         case.check(kinds.count(True) == 1, "the deferred blank-reason case: a delegated task's blank reason (Astation's review of PR 2)")
     check_unlock_requested(file, data, report, context)
     check_task_status(file, data, report, context)
+    check_key_needed(file, data, report, context)
 
 
 # The unlock_requested hints and the host.unlock ops (unlock custody,
@@ -3041,6 +3047,395 @@ def check_unlock_requested(file, data, report, context):
             case.equal(unlock_answer_digest(c["a"]) == unlock_answer_digest(b), c["same"], "the same answer" if c["same"] else "another answer")
             if c["same"]:
                 case.check(c["a"]["data"]["id"] != b["data"]["id"], "a resend's fresh id")
+
+
+# The key_needed hints (K rotation v2, e2e-encryption.md "K rotation v2
+# (#234)", "The key_needed push hint"; Atem's readings, for Astation's
+# confirmation on #234), read here from the contract: the hint's fields, the
+# host's signature and binding against log L, its window (after created_at,
+# by at most 900 s), each verifier's skew rule, staleness, the book (a
+# resolved dominates its need's opens; the same identity with other bytes a
+# duplicate), its sealed part and the sealed {kid, need}.
+KEY_KIND = "key_needed"
+KEY_WINDOW_MS = 900_000
+KEY_BASE_KEYS = {
+    "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
+    "need_id", "created_at", "expires_at", "state",
+}
+KEY_REASONS = ("applied", "ended")
+KEY_NEEDS = ("grant", "state", "on")
+KEY_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
+
+
+def key_identity(body):
+    """(account, genesis, host, generation, need_id, state, device or None)."""
+    device = body["recipient"]["device_id"] if body["state"] == "open" else None
+    return (body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"], body["need_id"], body["state"], device)
+
+
+def key_hint_verdict(wire, now, verifier, log, book):
+    """What `verifier` ("client" or "relay") makes of a key hint at `now`,
+    after the hints in `book` (an UnlockBook: the same rules): a refusal's
+    code, or accepted, idempotent, ignored_after_resolved."""
+    account, genesis, hosts = log
+    body = wire.get("body")
+    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != KEY_KIND:
+        return "malformed"
+    state = body.get("state")
+    own = {"open": {"recipient", "sealed_hash"}, "resolved": {"reason", "resolved_at"}}.get(state)
+    if own is None or set(body) != KEY_BASE_KEYS | own:
+        return "malformed"
+    if not (
+        isinstance(body["account_id"], str) and body["account_id"]
+        and isinstance(body["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["genesis_hash"])
+        and isinstance(body["host_id"], str) and body["host_id"]
+        and _unlock_nat(body["host_trust_gen"]) and body["host_trust_gen"] >= 1
+        and isinstance(body["need_id"], str) and re.fullmatch(UUID_V4, body["need_id"])
+        and _unlock_nat(body["created_at"]) and _unlock_nat(body["expires_at"])
+    ):
+        return "malformed"
+    if state == "open":
+        r = body["recipient"]
+        if not (
+            isinstance(r, dict) and sorted(r) == ["device_id", "enc_kid"] and isinstance(r["device_id"], str)
+            and isinstance(r["enc_kid"], str) and re.fullmatch(r"[0-9a-f]{16}", r["enc_kid"])
+            and isinstance(body["sealed_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["sealed_hash"])
+        ):
+            return "malformed"
+    elif body["reason"] not in KEY_REASONS or not _unlock_nat(body["resolved_at"]):
+        return "malformed"
+    if body["host_id"] not in hosts:
+        return "binding"
+    gen, alg, public = hosts[body["host_id"]]
+    if not verify(alg, public, b64u_decode(wire["sig"]), enc(["atem-push-hint-v1", jcs(body)])):
+        return "bad_signature"
+    if body["account_id"] != account or body["genesis_hash"] != genesis or body["host_trust_gen"] != gen:
+        return "binding"
+    created, expires = body["created_at"], body["expires_at"]
+    if not (expires > created and expires - created <= KEY_WINDOW_MS):
+        return "invalid_times"
+    if verifier == "client" and created > now + 300_000:
+        return "skew"
+    if verifier == "relay" and state == "open" and abs(created - now) > 120_000:
+        return "skew"
+    if expires + 300_000 <= now:
+        return "stale"
+    identity = key_identity(body)
+    if state == "open" and identity[:5] in book.resolved:
+        return "ignored_after_resolved"
+    if identity in book.held:
+        return "idempotent" if book.held[identity] == wire else "duplicate"
+    sealed = "enc" in wire and "ct" in wire
+    if state == "open":
+        if not sealed or sha256(enc([b64u_decode(wire["enc"]), b64u_decode(wire["ct"])])).hex() != body["sealed_hash"]:
+            return "bad_sealed"
+    elif "enc" in wire or "ct" in wire:
+        return "bad_sealed"
+    book.held[identity] = wire
+    if state == "resolved":
+        book.resolved.add(identity[:5])
+    return "accepted"
+
+
+def relay_receive_key(wire, now, log, book):
+    """The relay's verdict on a received key hint: bytes it holds are
+    idempotent whenever they come (or ignored, an open of a resolved need),
+    before any check; else the relay's verification and its book."""
+    for identity, held in book.held.items():
+        if held == wire:
+            return "ignored_after_resolved" if identity[5] == "open" and identity[:5] in book.resolved else "idempotent"
+    return key_hint_verdict(wire, now, "relay", log, book)
+
+
+def key_ack_ok(a):
+    """A key hint's push_ack entry, exactly: `kind`, the five identity
+    fields read as a hint's, `state`, and `device_id` (a string) on an open
+    only (8 and 7 keys)."""
+    if not isinstance(a, dict) or a.get("kind") != KEY_KIND:
+        return False
+    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", "need_id", "state"}
+    if a.get("state") == "open":
+        keys = keys | {"device_id"}
+    elif a.get("state") != "resolved":
+        return False
+    if set(a) != keys:
+        return False
+    return (
+        isinstance(a["account_id"], str) and a["account_id"] != ""
+        and isinstance(a["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", a["genesis_hash"]) is not None
+        and isinstance(a["host_id"], str) and a["host_id"] != ""
+        and _unlock_nat(a["host_trust_gen"]) and a["host_trust_gen"] >= 1
+        and _uuid4(a["need_id"])
+        and (a["state"] != "open" or isinstance(a["device_id"], str))
+    )
+
+
+def check_key_needed(file, data, report, context):
+    """r9-vectors-push-hint's key entries: every hint's signing input and
+    host signature, enc_kid, seal info from its fields, its sealed part
+    opened here and sealed again from ikmE, the plaintext exactly {kid,
+    need}; each hint's ack entry; every verdict of the refused cases and
+    sequences derived here; each kind's verifier refusing the others."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+    replay = Replay([entries[label] for label in LOG_L])
+    gens = [g for (h, g) in replay.hosts if h == "host-a"]
+    host_key = replay.hosts[("host-a", max(gens))]
+    log = (mlog["account_id"], mlog["genesis_hash"], {"host-a": (max(gens), host_key["alg"], b64u_decode(host_key["pub"]))})
+    secrets = data["recipient_secrets"]
+    now = data["verifier_now"]
+
+    hints = data["key_needed"]
+    details = data["key_needed_details"]
+    acks = data["key_needed_acks"]
+    with report.case(file, "key_needed: shape") as case:
+        case.equal((len(hints), len(details), len(acks)), (5, 5, 5), "five hints, each with its details and ack")
+        case.equal([h["body"]["state"] for h in hints], ["open"] * 3 + ["resolved"] * 2, "three opens, then two resolved hints")
+        case.equal(len({h["body"]["need_id"] for h in hints}), 2, "two episodes")
+    for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
+        with report.case(file, f"key_needed[{i}]") as case:
+            body = wire["body"]
+            signing_input = enc(["atem-push-hint-v1", jcs(body)])
+            case.equal(signing_input.hex(), d["signing_input_hex"], "signing input")
+            for verifier in ("client", "relay"):
+                case.equal(key_hint_verdict(wire, now, verifier, log, UnlockBook()), "accepted", f"taken by a {verifier} at verifier_now")
+            case.equal(body["expires_at"] - body["created_at"], KEY_WINDOW_MS, "a 15-minute episode")
+            want = {"kind": KEY_KIND, "state": body["state"]}
+            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("need_id",)})
+            if body["state"] == "open":
+                want["device_id"] = body["recipient"]["device_id"]
+            case.equal(ack, want, "ack entry (device_id on opens only)")
+            case.check(key_ack_ok(ack), "the ack reads")
+            if body["state"] == "resolved":
+                case.check("enc" not in wire and "ct" not in wire, "no sealed part")
+                continue
+            device = body["recipient"]["device_id"]
+            case.equal(enc_kid(keys.public(device, "enc")), body["recipient"]["enc_kid"], f"{device}'s enc_kid")
+            info = enc([
+                "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
+                u64(body["host_trust_gen"]), KEY_KIND, body["need_id"], u64(body["created_at"]),
+                u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
+            ])
+            case.equal(info.hex(), d["info_hex"], "seal info from the body's fields (11 fields)")
+            enc_bytes, ct = b64u_decode(wire["enc"]), b64u_decode(wire["ct"])
+            case.equal((enc_bytes.hex(), ct.hex()), (d["enc_hex"], d["ct_hex"]), "enc and ct")
+            case.equal(sha256(enc([enc_bytes, ct])).hex(), body["sealed_hash"], "sealed_hash = SHA-256(enc([enc, ct]))")
+            plain = hpke_open(unhex(secrets[device]), enc_bytes, ct, info)
+            case.equal(plain.decode(), d["plain_jcs"], f"opens for {device}")
+            parsed = json.loads(plain, object_pairs_hook=_no_duplicates)
+            case.check(sorted(parsed) == ["kid", "need"] and re.fullmatch(r"[0-9a-f]{8}", parsed["kid"]) is not None and parsed["need"] in KEY_NEEDS, "exactly {kid, need}")
+            case.equal(jcs(parsed), plain.decode(), "the plaintext is canonical")
+            case.equal(sha256(enc(["atem-r9-test-ikm", d["ikm_label"]])).hex(), d["ikmE_hex"], "ikmE from its label")
+            case.equal(hpke_seal(keys.public(device, "enc"), info, plain, unhex(d["ikmE_hex"])), (enc_bytes, ct), "sealed again from ikmE")
+
+    invalid = data["key_needed_invalid"]
+    seen = set()
+    for c in invalid:
+        with report.case(file, f"key_needed_invalid {c['name']}") as case:
+            for verifier in ("client", "relay"):
+                book = UnlockBook()
+                for i in c["book"]:
+                    case.equal(key_hint_verdict(hints[i], c["now"], verifier, log, book), "accepted", f"book: key_needed[{i}]")
+                got = key_hint_verdict(c["hint"], c["now"], verifier, log, book)
+                case.equal(got, c[verifier], f"{verifier}: {c['reason']}")
+                seen.add(got)
+    with report.case(file, "key_needed_invalid: coverage") as case:
+        case.check(set(KEY_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(KEY_REFUSALS) - seen)}")
+        case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
+
+    for s in data["key_needed_sequences"]:
+        with report.case(file, f"key_needed_sequences {s['name']}") as case:
+            book = UnlockBook()
+            got = [relay_receive_key(hints[i], now, log, book) for i in s["hints"]]
+            case.equal(got, s["verdicts"], "the relay's verdicts in order")
+
+    verdicts = {
+        "approval": lambda w, v: "accepted" if approval_hint_shaped(w["body"]) else "malformed",
+        "alert": lambda w, v: "accepted" if alert_hint_shaped(w["body"]) else "malformed",
+        "unlock": lambda w, v: unlock_hint_verdict(w, now, v, log, UnlockBook()),
+        "task": lambda w, v: task_hint_verdict(w, now, v, log, TaskBook()),
+        "key": lambda w, v: key_hint_verdict(w, now, v, log, UnlockBook()),
+    }
+    for c in data["key_cross_kind"]:
+        with report.case(file, f"key_cross_kind {c['name']}") as case:
+            source = data[c["from"]]
+            wire = source[c["index"]] if "index" in c else source
+            for verifier in ("client", "relay"):
+                case.equal(verdicts[c["verifier"]](wire, verifier), c["code"], f"{c['verifier']} verifier ({verifier})")
+
+    with report.case(file, "key_needed_invalid_acks") as case:
+        for c in data["key_needed_invalid_acks"]:
+            case.check(not key_ack_ok(c["ack"]), f"{c['name']}: refused")
+        case.check(len(data["key_needed_invalid_acks"]) >= 11, "eleven refused forms")
+
+
+# keys/keys-v1.json (K rotation v2): the host.keys ops' messages read again
+# by readers written here (not scripts/gen-key-vectors.py's), every
+# statement's signature checked against its signer's auth_key in the
+# file's keys, every grant's seal opened with the host's device key, and
+# the migration reports' proofs.
+KEY_CODES = (
+    "malformed", "signer_unknown", "signer_not_p256", "signer_not_manager", "bad_signature", "mismatch",
+    "kid_not_listed", "not_current_kid", "locked", "open_failed", "key_conflict",
+)
+KEY_PENDING = ("signer_unknown", "kid_not_listed", "locked")
+
+
+def _kid(v):
+    return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8}", v) is not None
+
+
+def _keys_data(text, op, required, optional=()):
+    try:
+        m = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=lambda s: (_ for _ in ()).throw(ValueError(s)))
+    except Exception:
+        return None
+    if not isinstance(m, dict) or sorted(m) != ["data", "type"] or m["type"] != "session":
+        return None
+    d = m["data"]
+    if not isinstance(d, dict) or d.get("op") != op or not (isinstance(d.get("v"), int) and not isinstance(d.get("v"), bool) and d["v"] == 1):
+        return None
+    rest = set(d) - {"v", "op"}
+    if not (set(required) <= rest <= set(required) | set(optional)):
+        return None
+    return d
+
+
+def _signed_ok(v):
+    return isinstance(v, dict) and sorted(v) == ["signature", "statement"] and std_b64(v["statement"], 1024) is not None and std_b64(v["signature"], 1024) is not None
+
+
+def _grant_wire_ok(v):
+    return (isinstance(v, dict) and sorted(v) == ["ciphertext", "encapped_key", "grant"] and _signed_ok(v["grant"])
+            and std_b64(v["encapped_key"], 1024) is not None and std_b64(v["ciphertext"], 1024) is not None)
+
+
+def key_op_ok(op, text):
+    if op == "key_get":
+        d = _keys_data(text, "key_get", ["id"])
+        return d is not None and _uuid4(d["id"])
+    if op == "key_put":
+        d = _keys_data(text, "key_put", ["id", "grants"], ["state"])
+        if d is None or not _uuid4(d["id"]) or not isinstance(d["grants"], list) or len(d["grants"]) > 8:
+            return False
+        if "state" in d and not _signed_ok(d["state"]):
+            return False
+        return all(_grant_wire_ok(g) for g in d["grants"]) and ("state" in d or len(d["grants"]) > 0)
+    if op == "key_put_result":
+        d = _keys_data(text, "key_put_result", ["id", "re", "grants"], ["state"])
+        if d is None or not (_uuid4(d["id"]) and _uuid4(d["re"])) or not isinstance(d["grants"], list) or len(d["grants"]) > 8:
+            return False
+
+        def item(v):
+            if not isinstance(v, dict) or "outcome" not in v or not set(v) <= {"outcome", "code", "detail"}:
+                return False
+            o, c = v["outcome"], v.get("code")
+            code_ok = (o in ("applied", "duplicate") and c is None) or (o == "pending" and c in KEY_PENDING) or (
+                o == "refused" and c in KEY_CODES and c not in KEY_PENDING)
+            return code_ok and ("detail" not in v or service_text_ok(v["detail"]))
+
+        items = ([d["state"]] if "state" in d else []) + d["grants"]
+        return all(item(v) for v in items) and len(items) > 0
+    if op == "key_info":
+        d = _keys_data(text, "key_info", ["id", "re", "device_id", "device_pub", "head", "current_kid", "locked", "held",
+                                          "lacking", "state", "need", "pending", "migration"])
+        if d is None or not (_uuid4(d["id"]) and _uuid4(d["re"])):
+            return False
+        if not (isinstance(d["device_id"], str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", d["device_id"])):
+            return False
+        pub = std_b64(d["device_pub"], 32)
+        if pub is None or len(pub) != 32:
+            return False
+        h = d["head"]
+        if not (isinstance(h, dict) and sorted(h) == ["hash", "seq"] and isinstance(h["seq"], int) and not isinstance(h["seq"], bool)
+                and h["seq"] >= 1 and isinstance(h["hash"], str) and re.fullmatch(r"[0-9a-f]{64}", h["hash"])):
+            return False
+        cur, lack, held, st, need, mig = d["current_kid"], d["lacking"], d["held"], d["state"], d["need"], d["migration"]
+        if any(k is not None and not _kid(k) for k in (cur, lack)) or not isinstance(d["locked"], bool):
+            return False
+        if not (isinstance(held, list) and len(held) <= 8 and all(_kid(k) for k in held) and len(set(held)) == len(held)):
+            return False
+        if st is not None and not (isinstance(st, dict) and sorted(st) == ["kid", "mode"] and _kid(st["kid"]) and st["mode"] in ("enabling", "on")):
+            return False
+        if need not in (None, "grant", "state", "on"):
+            return False
+        if not (isinstance(d["pending"], int) and not isinstance(d["pending"], bool) and 0 <= d["pending"] <= 8):
+            return False
+        if mig is not None and not (isinstance(mig, dict) and sorted(mig) == ["key_proof", "kid", "state_hash"] and _kid(mig["kid"])
+                                    and isinstance(mig["state_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", mig["state_hash"])
+                                    and isinstance(mig["key_proof"], str) and re.fullmatch(r"[0-9a-f]{64}", mig["key_proof"])):
+            return False
+        if cur is None:
+            return not held and lack is None and st is None and need is None and mig is None
+        rules = [
+            not (d["locked"] and (held or lack is not None or need is not None)),
+            lack is None or (lack == cur and lack not in held),
+            d["locked"] or lack is not None or cur in held,
+            st is None or st["kid"] == cur,
+            mig is None or (st is not None and st["mode"] == "enabling" and st["kid"] == mig["kid"]),
+            need != "grant" or lack is not None,
+            need != "state" or (lack is None and st is None),
+            need != "on" or (lack is None and mig is not None),
+        ]
+        return all(rules)
+    raise ValueError(op)
+
+
+def check_key_ops(file, data, report, context):
+    """keys/keys-v1.json: each op case read by its reader here; each
+    statement's signature by its signer's key (P-256, or Ed25519 for an
+    Ed25519 manager's), each grant's seal opened with host-a's device key
+    (32 bytes for the honest ones), each migration report's proof."""
+    keys = data["inputs"]["keys"]
+    for op in ("key_get", "key_info", "key_put", "key_put_result"):
+        cases = data["key_ops"][op]
+        for c in cases:
+            with report.case(file, f"key_ops {op} {c['name']}") as case:
+                case.equal(key_op_ok(op, c["text"]), c["valid"], "read" if c["valid"] else "refused")
+        with report.case(file, f"key_ops {op}: coverage") as case:
+            case.equal({c["valid"] for c in cases}, {True, False}, "read and refused forms")
+    signed = 0
+    for r in data["statements"] + data["grants"]:
+        statement, signature = unhex(r["statement_hex"]), unhex(r["signature_hex"])
+        k = keys.get(r["signer"])
+        if k is None or "auth_alg" not in k or not statement.startswith(len(b"atem-account-state-v2").to_bytes(4, "big")):
+            continue
+        with report.case(file, f"statement {r['name']}") as case:
+            ok = verify(k["auth_alg"], unhex(k["auth_pub"]), signature, statement)
+            case.equal(sha256(statement).hex(), r.get("state_hash", sha256(statement).hex()), "state_hash = SHA-256(statement)")
+            if r["name"] in ("S9", "S14"):
+                case.check(not ok, "refused by the signer's key (a high S, another key)")
+            else:
+                case.check(ok, f"signed by {r['signer']}'s auth_key")
+                signed += 1
+    device = unhex(data["inputs"]["host"]["device_secret"])
+    for r in data["grants"]:
+        with report.case(file, f"grant {r['name']}") as case:
+            try:
+                plain = hpke_open(device, unhex(r["encapped_key_hex"]), unhex(r["ciphertext_hex"]), unhex(r["info_hex"]))
+            except Exception:
+                plain = None
+            if r["name"] in ("G1", "G2", "G3", "G10"):
+                kid = r["kid"]
+                case.equal(plain.hex() if plain else None, data["inputs"]["k"][kid]["secret"], f"opens to {kid}'s K")
+                info = enc(["atem-grant-info-v2", data["inputs"]["account_id"], "host-a", unhex(data["inputs"]["host"]["device_pub"]), kid])
+                case.equal(info.hex(), r["info_hex"], "info = enc([atem-grant-info-v2, account, device_id, device_pub, kid])")
+                fields = enc([b"atem-grant-v2", data["inputs"]["account_id"], r["signer"], "host-a", unhex(data["inputs"]["host"]["device_pub"]), kid,
+                              sha256(enc([unhex(r["encapped_key_hex"]), unhex(r["ciphertext_hex"])]))])
+                case.equal(fields.hex(), r["statement_hex"], "the statement's seven fields")
+                case.check(verify("p256", unhex(keys[r["signer"]]["auth_pub"]), unhex(r["signature_hex"]), fields), "signed by its manager")
+            elif r["name"] in ("G7", "G8"):
+                case.check(plain is None or len(plain) != 32, "no 32-byte key opens")
+    with report.case(file, "statements: coverage") as case:
+        case.check(signed >= 15, f"{signed} signatures checked")
+    for r in data["migration_reports"]["reports"]:
+        with report.case(file, f"migration report {r['name']}") as case:
+            data_ = enc(["atem-migration-complete-v2", r["account"], r["device_id"], r["kid"], unhex(r["state_hash"]), u64(7), u64(0)])
+            case.equal(data_.hex(), r["proof_input_hex"], "proof_input")
+            k = unhex(data["inputs"]["k"][r["kid"]]["secret"])
+            derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"atem-migration-proof-v1").derive(k)
+            case.equal(hmac.new(derived, data_, hashlib.sha256).hexdigest(), r["key_proof"], "HMAC(HKDF(K), proof_input)")
 
 
 # R9.2's table of actions, in its order: the eleven of version 1 (v0.8.2 to
@@ -10622,6 +11017,8 @@ def main(argv):
     check_session_submit(submits, load_strict(fixtures / f"{submits}.json"), report)
     identity = "session/identity-v1"
     check_identity(identity, load_strict(fixtures / f"{identity}.json"), report)
+    keys_v1 = "keys/keys-v1"
+    check_key_ops(keys_v1, load_strict(fixtures / f"{keys_v1}.json"), report, context)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

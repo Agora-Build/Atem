@@ -2298,6 +2298,22 @@ fn push_hint() {
         run.get(field);
     }
     run.pass("task_status*: run by tests/task_hint.rs");
+    // The key_needed entries (K rotation v2, e2e-encryption.md "K rotation
+    // v2 (#234)"): their runner is tests/key_carrier.rs
+    // (`the_push_hint_files_key_vectors`).
+    for field in [
+        "key_cross_kind",
+        "key_needed",
+        "key_needed_acks",
+        "key_needed_details",
+        "key_needed_invalid",
+        "key_needed_invalid_acks",
+        "key_needed_sequences",
+        "key_note",
+    ] {
+        run.get(field);
+    }
+    run.pass("key_*: run by tests/key_carrier.rs");
     run.finish();
 }
 

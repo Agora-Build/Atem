@@ -1175,3 +1175,487 @@ fn the_migration_report_asks_for_on() {
         "dropped"
     );
 }
+
+// ======================================== keys/keys-v1.json (the vectors)
+
+/// `keys/keys-v1.json`, written by `scripts/gen-key-vectors.py`, with the
+/// lists at each head its judgements and books name (`"frozen-11"`: the
+/// list at 11 frozen by the file's sibling).
+struct KeyVectors {
+    v: serde_json::Value,
+    lists: std::collections::BTreeMap<String, Membership>,
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+impl KeyVectors {
+    fn load() -> KeyVectors {
+        let v = load("keys/keys-v1");
+        let entries: Vec<atem_client::membership::Entry> = v["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                atem_client::membership::Entry::from_strict(&strict(&item["entry"])).unwrap()
+            })
+            .collect();
+        let now = Clock::at(v["inputs"]["judge_now"].as_u64().unwrap()).now;
+        let mut lists = std::collections::BTreeMap::new();
+        for seq in 6..=entries.len() {
+            let list = Membership::verify_chain(ACCOUNT, &genesis_hash(), &entries[..seq], &now)
+                .unwrap()
+                .membership;
+            lists.insert(seq.to_string(), list);
+        }
+        let sibling =
+            atem_client::SignedObject::from_strict(&strict(&v["frozen"]["sibling"]["entry"]))
+                .unwrap();
+        let frozen = lists["11"].evaluate_objects(&[sibling], &now).next;
+        assert!(frozen.frozen().is_some());
+        lists.insert("frozen-11".into(), frozen);
+        KeyVectors { v, lists }
+    }
+
+    fn list(&self, head: &serde_json::Value) -> &Membership {
+        let key = match head {
+            serde_json::Value::String(s) => s.clone(),
+            n => n.to_string(),
+        };
+        &self.lists[&key]
+    }
+
+    fn record(&self, name: &str) -> &serde_json::Value {
+        ["statements", "grants"]
+            .iter()
+            .flat_map(|k| self.v[*k].as_array().unwrap())
+            .find(|r| r["name"] == name)
+            .unwrap_or_else(|| panic!("no record {name}"))
+    }
+
+    fn state(&self, name: &str) -> SignedStatement {
+        let r = self.record(name);
+        let signed = SignedStatement {
+            statement: unhex(r["statement_hex"].as_str().unwrap()),
+            signature: unhex(r["signature_hex"].as_str().unwrap()),
+        };
+        assert_eq!(SignedStatement::from_json(&r["wire"]).unwrap(), signed);
+        signed
+    }
+
+    fn grant(&self, name: &str) -> KGrantWire {
+        let r = self.record(name);
+        let wire = KGrantWire::from_json(&r["wire"]).unwrap();
+        assert_eq!(wire.statement, unhex(r["statement_hex"].as_str().unwrap()));
+        assert_eq!(
+            wire.encapped_key,
+            unhex(r["encapped_key_hex"].as_str().unwrap())
+        );
+        assert_eq!(
+            wire.ciphertext,
+            unhex(r["ciphertext_hex"].as_str().unwrap())
+        );
+        assert_eq!(
+            wire.sealed_hash().to_hex(),
+            r["sealed_hash"].as_str().unwrap()
+        );
+        wire
+    }
+
+    fn host(&self) -> HostKeyIdentity {
+        let h = &self.v["inputs"]["host"];
+        HostKeyIdentity {
+            account_id: h["account_id"].as_str().unwrap().into(),
+            device_id: h["device_id"].as_str().unwrap().into(),
+            device_pub: unhex32(h["device_pub"].as_str().unwrap()),
+        }
+    }
+
+    fn device_secret(&self) -> [u8; 32] {
+        unhex32(self.v["inputs"]["host"]["device_secret"].as_str().unwrap())
+    }
+
+    /// A record's name by its statement's hash (the book names dropped and
+    /// re-judged items so).
+    fn name_of(&self, hash: &Hash32) -> String {
+        ["statements", "grants"]
+            .iter()
+            .flat_map(|k| self.v[*k].as_array().unwrap())
+            .find(|r| Hash32::of(&unhex(r["statement_hex"].as_str().unwrap())) == *hash)
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .unwrap()
+    }
+}
+
+fn outcome_pair(outcome: &Outcome) -> (String, Option<String>) {
+    (
+        outcome.as_str().to_owned(),
+        outcome.code().map(|c| c.as_str().to_owned()),
+    )
+}
+
+fn expected_pair(e: &serde_json::Value) -> (String, Option<String>) {
+    (
+        e["outcome"].as_str().unwrap().to_owned(),
+        e["code"].as_str().map(str::to_owned),
+    )
+}
+
+/// The chain the vectors write is the one the core drafts and signs
+/// (`support::keys`), byte for byte, and each head's kids and custodians
+/// are the core's.
+#[test]
+fn the_vector_chain_is_the_cores() {
+    let kv = KeyVectors::load();
+    let chain = KeysChain::build();
+    let file = kv.v["chain"].as_array().unwrap();
+    assert_eq!(file.len(), chain.entries.len());
+    for (item, object) in file.iter().zip(&chain.entries) {
+        assert_eq!(object.to_json(), item["entry"], "{}", item["label"]);
+        assert_eq!(object.jcs(), item["jcs"].as_str().unwrap());
+    }
+    for head in kv.v["heads"].as_array().unwrap() {
+        let list = kv.list(&head["seq"]);
+        assert_eq!(list.head().hash.to_hex(), head["hash"].as_str().unwrap());
+        assert_eq!(current_kid(list), head["current_kid"].as_str());
+        let listed: Vec<String> = serde_json::from_value(head["listed"].clone()).unwrap();
+        assert_eq!(listed_kids(list), listed.as_slice());
+        let custodians: Vec<String> = atem_client::custody::custodians(list)
+            .into_iter()
+            .map(|c| c.device_id)
+            .collect();
+        assert_eq!(
+            custodians,
+            head["custodians"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+    // The file's frozen sibling is the core's own fork at 11.
+    let frozen = chain.frozen_at(11);
+    assert_eq!(
+        frozen.head(),
+        kv.list(&serde_json::json!("frozen-11")).head()
+    );
+    assert_eq!(
+        kv.v["inputs"]["host"]["device_pub"].as_str().unwrap(),
+        atem_client::encoding::hex(&host_device_pub())
+    );
+    for kid in [KID1, KID2] {
+        assert_eq!(
+            kv.v["inputs"]["k"][kid]["secret"].as_str().unwrap(),
+            atem_client::encoding::hex(&k_of(kid))
+        );
+    }
+}
+
+/// Each honest statement and grant is what a manager's builder makes at a
+/// head where it signs: the same bytes, the same RFC 6979 signature (low
+/// S), the same seal from the vector's ephemeral.
+#[test]
+fn the_vector_statements_are_the_builders() {
+    let kv = KeyVectors::load();
+    let chain = KeysChain::build();
+    for (name, head, signer, mode, kid) in [
+        ("S1", 8, "dev-mac", KeyMode::Enabling, KID1),
+        ("S2", 8, "dev-mac", KeyMode::On, KID1),
+        ("S3", 8, "dev-phone", KeyMode::Enabling, KID1),
+        ("S4", 11, "dev-mac", KeyMode::Enabling, KID2),
+        ("S5", 11, "dev-mac", KeyMode::On, KID2),
+        ("S6", 11, "dev-laptop", KeyMode::Enabling, KID2),
+    ] {
+        let request = key_state_request(chain.at(head), signer, mode, kid).unwrap();
+        let KeySigned::State(signed) = sign_key_statement(
+            &chain.book.provider,
+            &KeyId::new(format!("{signer}/auth")),
+            &request,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(signed, kv.state(name), "{name}");
+        assert_eq!(
+            state_hash(&signed.statement).to_hex(),
+            kv.record(name)["state_hash"].as_str().unwrap()
+        );
+    }
+    for (name, head, signer, kid) in [
+        ("G1", 8, "dev-mac", KID1),
+        ("G2", 11, "dev-mac", KID2),
+        ("G3", 11, "dev-laptop", KID2),
+        ("G10", 8, "dev-phone", KID1),
+    ] {
+        let r = kv.record(name);
+        let ikm = unhex32(r["ikmE_hex"].as_str().unwrap());
+        let request = atem_client::account_key::key_grant_request_with_ikm(
+            chain.at(head),
+            signer,
+            &kv.host(),
+            kid,
+            &k_of(kid),
+            &ikm,
+        )
+        .unwrap();
+        let KeySigned::Grant(wire) = sign_key_statement(
+            &chain.book.provider,
+            &KeyId::new(format!("{signer}/auth")),
+            &request,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(wire, kv.grant(name), "{name}");
+        let KeyStatement::Grant(statement) = request.statement() else {
+            panic!()
+        };
+        assert_eq!(
+            atem_client::encoding::hex(&statement.info()),
+            r["info_hex"].as_str().unwrap()
+        );
+    }
+    // Every statement that parses re-encodes to its bytes.
+    for r in kv.v["statements"].as_array().unwrap() {
+        let bytes = unhex(r["statement_hex"].as_str().unwrap());
+        if let Ok(state) = AccountStateV2::parse(&bytes) {
+            assert_eq!(state.encode(), bytes);
+        }
+    }
+}
+
+/// Every judgement: each item at each head (and on the frozen list at 11),
+/// steps 1 to 5, and for a grant that passes them the open with the host's
+/// device key.
+#[test]
+fn the_vector_judgements() {
+    let kv = KeyVectors::load();
+    let host = kv.host();
+    let secret = kv.device_secret();
+    let judgements = kv.v["judgements"].as_array().unwrap();
+    assert!(judgements.len() > 200);
+    for j in judgements {
+        let list = kv.list(&j["head"]);
+        let name = j["item"].as_str().unwrap();
+        let what = format!("{name} at {}", j["head"]);
+        let (outcome, code, opened) = if j["kind"] == "state" {
+            match check_state(list, &kv.state(name)) {
+                Ok(_) => ("ok".to_owned(), None, None),
+                Err(r) => (
+                    Outcome::of_refusal(r.clone()).as_str().to_owned(),
+                    Some(r.code.as_str().to_owned()),
+                    None,
+                ),
+            }
+        } else {
+            match check_k_grant(list, &host, &kv.grant(name)) {
+                Ok(checked) => {
+                    let opened = match checked.open_with_secret(&secret) {
+                        Ok(_) => checked.kid().to_owned(),
+                        Err(r) => r.code.as_str().to_owned(),
+                    };
+                    ("ok".to_owned(), None, Some(opened))
+                }
+                Err(r) => (
+                    Outcome::of_refusal(r.clone()).as_str().to_owned(),
+                    Some(r.code.as_str().to_owned()),
+                    None,
+                ),
+            }
+        };
+        assert_eq!(outcome, j["outcome"].as_str().unwrap(), "{what}");
+        assert_eq!(code.as_deref(), j["code"].as_str(), "{what}");
+        assert_eq!(
+            opened.as_deref(),
+            j.get("opened").and_then(serde_json::Value::as_str),
+            "{what}"
+        );
+    }
+}
+
+/// Every book: each step's outcome, re-judgement, drop and status, the
+/// cred agent's install modelled beside it (a new kid applied, the same
+/// bytes duplicate, other bytes a conflict).
+#[test]
+fn the_vector_books() {
+    let kv = KeyVectors::load();
+    let host = kv.host();
+    let secret = kv.device_secret();
+    let reports: Vec<MigrationReport> = kv.v["migration_reports"]["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            MigrationReport::from_json(&serde_json::json!({
+                "kid": r["kid"], "state_hash": r["state_hash"], "key_proof": r["key_proof"],
+            }))
+            .unwrap()
+        })
+        .collect();
+    let report_named = |name: &str| {
+        let i = kv.v["migration_reports"]["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| r["name"] == name)
+            .unwrap();
+        reports[i].clone()
+    };
+    for book_v in kv.v["books"].as_array().unwrap() {
+        let mut book = KeyBook::new(ACCOUNT);
+        let mut held: std::collections::BTreeMap<String, [u8; 32]> = Default::default();
+        let install =
+            |checked: &atem_client::account_key::CheckedKGrant,
+             held: &mut std::collections::BTreeMap<String, [u8; 32]>| {
+                match checked.open_with_secret(&secret) {
+                    Err(r) => Outcome::Refused(r),
+                    Ok(k) => Outcome::of_installed(match held.get(checked.kid()) {
+                        None => {
+                            held.insert(checked.kid().to_owned(), *k);
+                            Installed::New
+                        }
+                        Some(h) if *h == *k => Installed::Same,
+                        Some(_) => Installed::Conflict,
+                    }),
+                }
+            };
+        for (i, step) in book_v["steps"].as_array().unwrap().iter().enumerate() {
+            let what = format!("{} step {i}", book_v["name"]);
+            let list = kv.list(&step["head"]);
+            let now = step["now"].as_u64().unwrap();
+            let locked = step["locked"].as_bool().unwrap();
+            let e = &step["expect"];
+            match step["op"].as_str().unwrap() {
+                "offer_state" => {
+                    let got =
+                        book.offer_state(list, &kv.state(step["item"].as_str().unwrap()), now);
+                    assert_eq!(outcome_pair(&got), expected_pair(e), "{what}");
+                }
+                "offer_grant" => {
+                    let wire = kv.grant(step["item"].as_str().unwrap());
+                    let got = match book.offer_grant(list, &host, &wire, locked, now) {
+                        GrantStep::Open(checked) => install(&checked, &mut held),
+                        GrantStep::Done(o) => o,
+                    };
+                    assert_eq!(outcome_pair(&got), expected_pair(e), "{what}");
+                }
+                "list_moved" => {
+                    let r = book.list_moved(list, &host, locked, now);
+                    let mut states: Vec<serde_json::Value> = r
+                        .states
+                        .iter()
+                        .map(|(h, o)| {
+                            let (out, code) = outcome_pair(o);
+                            serde_json::json!([kv.name_of(h), out, code])
+                        })
+                        .collect();
+                    let mut grants: Vec<serde_json::Value> = r
+                        .grants
+                        .iter()
+                        .map(|(h, o)| {
+                            let (out, code) = outcome_pair(o);
+                            serde_json::json!([kv.name_of(h), out, code])
+                        })
+                        .collect();
+                    for checked in &r.grants_to_open {
+                        let (out, code) = outcome_pair(&install(checked, &mut held));
+                        let name = kv.name_of(&Hash32::of(&checked.wire().statement));
+                        grants.push(serde_json::json!([name, out, code]));
+                    }
+                    let key = |v: &serde_json::Value| v[0].as_str().unwrap().to_owned();
+                    states.sort_by_key(key);
+                    grants.sort_by_key(key);
+                    assert_eq!(serde_json::Value::from(states), e["states"], "{what}");
+                    assert_eq!(serde_json::Value::from(grants), e["grants"], "{what}");
+                    let dropped: Vec<String> = r.dropped.iter().map(|h| kv.name_of(h)).collect();
+                    assert_eq!(serde_json::json!(dropped), e["dropped"], "{what}");
+                }
+                "take_dropped" => {
+                    let dropped: Vec<String> =
+                        book.take_dropped().iter().map(|h| kv.name_of(h)).collect();
+                    assert_eq!(serde_json::json!(dropped), e["dropped"], "{what}");
+                }
+                "keep_migration" => {
+                    let result = match book
+                        .keep_migration(list, report_named(step["report"].as_str().unwrap()))
+                    {
+                        Ok(()) => "kept",
+                        Err(r) => r.code.as_str(),
+                    };
+                    assert_eq!(result, e["result"].as_str().unwrap(), "{what}");
+                }
+                "status" => {
+                    let kids: BTreeSet<String> = held.keys().cloned().collect();
+                    let status = book.status(list, &kids, locked);
+                    assert_eq!(status.to_json(), e["status"], "{what}");
+                    assert_eq!(
+                        KeyStatus::from_json(&status.to_json()),
+                        Some(status.clone())
+                    );
+                    assert_eq!(
+                        status.may_seal(),
+                        e["may_seal"].as_bool().unwrap(),
+                        "{what}"
+                    );
+                    for (kid, may) in e["may_open"].as_object().unwrap() {
+                        assert_eq!(
+                            status.may_open(kid),
+                            may.as_bool().unwrap(),
+                            "{what}: {kid}"
+                        );
+                    }
+                }
+                op => panic!("{op}"),
+            }
+        }
+        // The book reads back as it is.
+        assert_eq!(KeyBook::from_json(&book.to_json()), Some(book.clone()));
+    }
+}
+
+/// The migration reports: their input and proof, and a custodian's check
+/// with each `K`.
+#[test]
+fn the_vector_migration_reports() {
+    let kv = KeyVectors::load();
+    let k = |kid: &str| unhex32(kv.v["inputs"]["k"][kid]["secret"].as_str().unwrap());
+    let reports = kv.v["migration_reports"]["reports"].as_array().unwrap();
+    for r in reports {
+        let kid = r["kid"].as_str().unwrap();
+        let state = Hash32::from_hex(r["state_hash"].as_str().unwrap()).unwrap();
+        let account = r["account"].as_str().unwrap();
+        let device = r["device_id"].as_str().unwrap();
+        let input = migration_proof_input(account, device, kid, &state);
+        assert_eq!(
+            atem_client::encoding::hex(&input),
+            r["proof_input_hex"].as_str().unwrap()
+        );
+        let made = migration_report(&k(kid), account, device, kid, &state);
+        assert_eq!(
+            atem_client::encoding::hex(&made.key_proof),
+            r["key_proof"].as_str().unwrap()
+        );
+    }
+    for c in kv.v["migration_reports"]["checks"].as_array().unwrap() {
+        let r = reports.iter().find(|r| r["name"] == c["report"]).unwrap();
+        let report = MigrationReport::from_json(&serde_json::json!({
+            "kid": r["kid"], "state_hash": r["state_hash"], "key_proof": r["key_proof"],
+        }))
+        .unwrap();
+        assert_eq!(
+            verify_migration_report(
+                &k(c["k_kid"].as_str().unwrap()),
+                c["account"].as_str().unwrap(),
+                c["device_id"].as_str().unwrap(),
+                &report
+            ),
+            c["verified"].as_bool().unwrap(),
+            "{c}"
+        );
+    }
+}
