@@ -3443,7 +3443,11 @@ Also Atem's, from building the host's side (PR B):
   failed, why, and the way out: a manager signs `on` without this host's
   report, or the host is paired again); a pass under a kid that moved
   reports nothing; a pass that held plain rows with no evidence keeps no
-  report and is checked again every 10 minutes ([R-18]);
+  report and is checked again every 10 minutes ([R-18]); a pass leaves a
+  row, skill version or vault field already under the counting kid as it
+  is (no rewrite, which would give it a fresh `seq` every host pulls
+  again; the read-back still opens and checks it), so a pass tried again
+  rewrites only what it hasn't moved yet;
 - an open key need (no current `K`, no state, `on` asked for, a migration
   not reported yet) holds the runtime's idle exit as unlock custody's
   rotation does (at most 30 minutes: hints go and managers reach the host

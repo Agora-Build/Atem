@@ -380,6 +380,11 @@ impl VaultClient {
         // relay's rewrite sets it): on evidence the account was encrypted
         // before, a plain one is the relay's and goes empty; without it the
         // vault waits whole, for the owner (the pass keeps no report then).
+        // A field already under the counting kid is left out too, and a
+        // vault with nothing else to move isn't rewritten (re-review 2 of
+        // PR B, I-1 (a)); the read-back still checks it.
+        let kid = encryption.kid.clone().unwrap_or_default();
+        let under = |value: &str| crate::memory::crypto::under_kid(value, "e1", &kid);
         let mut held = 0;
         let mut waiting = Vec::new();
         let snapshot: Vec<(VaultListItem, Vec<VaultEntry>)> = snapshot
@@ -391,6 +396,10 @@ impl VaultClient {
                     .filter(|entry| !encryption.holds_vault_field(&entry.content))
                     .collect();
                 held += total - entries.len();
+                let entries: Vec<VaultEntry> = entries
+                    .into_iter()
+                    .filter(|entry| !under(&entry.content))
+                    .collect();
                 if encryption.holds_vault_field(&item.summary) {
                     held += 1;
                     if encryption.history != crate::memory::cred_agent::KeyHistory::Encrypted {
@@ -398,6 +407,8 @@ impl VaultClient {
                         return None;
                     }
                     item.summary = String::new();
+                } else if under(&item.summary) && entries.is_empty() {
+                    return None;
                 }
                 Some((item, entries))
             })

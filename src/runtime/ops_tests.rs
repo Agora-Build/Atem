@@ -3092,6 +3092,80 @@ fn on_evidence_a_rotation_holds_what_the_relay_planted_and_still_reports() {
     });
 }
 
+/// Re-review 2 of PR B, I-1 (a): a pass leaves what is already under the
+/// counting kid as it is, so a held pass tried again rewrites nothing on
+/// the relay (no fresh `seq` for every host to pull), whatever triggers it.
+/// Here the first key's rows were migrated, a rotation came before any
+/// `on`, and the relay serves a plain fact: the first pass moves the rows
+/// under the new kid and holds the fact; two more post nothing.
+#[test]
+fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
+    local(async {
+        use crate::memory::crypto::EncryptionMode;
+        use crate::memory::migration::Migrated;
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (mut device, relay) = migrating_device(&profile).await;
+        assert!(matches!(
+            run_migrator(&profile, &device).await.unwrap(),
+            Some(Migrated::Reported(_))
+        ));
+        device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
+        {
+            let mut relay = relay.lock().unwrap();
+            let seq = relay.next_seq;
+            relay.next_seq += 1;
+            let mut legacy = relay.memories[0].clone();
+            legacy.id = "mem-legacy".into();
+            legacy.project = String::new();
+            legacy.content = "a legacy fact".into();
+            legacy.seq = seq;
+            relay.memories.push(legacy);
+        }
+        let snapshot = |relay: &crate::memory::e2e_tests::RelayState| {
+            (
+                relay.next_seq,
+                relay
+                    .memories
+                    .iter()
+                    .map(|m| m.content.clone())
+                    .collect::<Vec<_>>(),
+                relay
+                    .skills
+                    .iter()
+                    .map(|s| (s.project.clone(), s.files.clone()))
+                    .collect::<Vec<_>>(),
+                relay.vault_summary.clone(),
+                relay.vault_entries.clone(),
+            )
+        };
+        let Some(Migrated::Held(held)) = run_migrator(&profile, &device).await.unwrap() else {
+            panic!("the legacy fact is held, with no report")
+        };
+        assert_eq!(held.memories, 1);
+        let moved = snapshot(&relay.lock().unwrap());
+        assert!(
+            moved
+                .1
+                .iter()
+                .filter(|c| *c != "a legacy fact")
+                .all(|c| c.starts_with(&format!("e1.{SECOND_KID}."))),
+            "the first pass moved the rest under the new kid"
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                run_migrator(&profile, &device).await.unwrap(),
+                Some(Migrated::Held(_))
+            ));
+            assert_eq!(
+                snapshot(&relay.lock().unwrap()),
+                moved,
+                "nothing posted, nothing rewritten"
+            );
+        }
+    });
+}
+
 /// Re-review of PR B, I-1 (b): a floor that can't be read (an I/O error)
 /// is evidence of nothing: under the first key, plain text isn't read
 /// meanwhile, and the migration fails, holding and sealing nothing, to be

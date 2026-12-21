@@ -624,6 +624,37 @@ pub fn plain_skill(skill: &Skill) -> bool {
     plain_field(&skill.project, "h1.") || skill.files.keys().any(|path| plain_field(path, "e1."))
 }
 
+/// A protected field already under `kid` (empty, or `<prefix>.<kid>.`):
+/// what the read-back checks (`migration::verify_field`), so a migration
+/// leaves it as it is (re-review 2 of PR B, I-1 (a)). The relay can't forge
+/// a seal under a kid it holds no key for; the read-back still opens it.
+pub(crate) fn under_kid(value: &str, prefix: &str, kid: &str) -> bool {
+    value.is_empty()
+        || value
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.strip_prefix(kid))
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// A memory row whose protected fields are all under `kid`.
+pub fn memory_under_kid(memory: &Memory, kid: &str) -> bool {
+    under_kid(&memory.content, "e1", kid)
+        && under_kid(&memory.project, "h1", kid)
+        && under_kid(&memory.content_hash, "h1", kid)
+}
+
+/// A skill version whose protected fields are all under `kid`: its project
+/// and hash, every file's path and content.
+pub fn skill_under_kid(skill: &Skill, kid: &str) -> bool {
+    under_kid(&skill.project, "h1", kid)
+        && under_kid(&skill.content_hash, "h1", kid)
+        && skill.files.iter().all(|(path, content)| {
+            under_kid(path, "e1", kid)
+                && std::str::from_utf8(content).is_ok_and(|text| under_kid(text, "e1", kid))
+        })
+}
+
 impl EncryptionContext {
     pub fn for_astation(astation_id: &str) -> Result<Self> {
         Self::for_astation_with(
@@ -1481,6 +1512,25 @@ mod tests {
     use std::collections::BTreeMap;
     use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice};
     use crate::memory::cred_agent::{Reply, Request};
+
+    /// What a migration leaves as it is (re-review 2 of PR B, I-1 (a)):
+    /// an empty field, or one under exactly the counting kid.
+    #[test]
+    fn a_field_under_the_kid_is_left_as_it_is() {
+        for (value, under) in [
+            ("", true),
+            ("e1.0123abcd.ct", true),
+            ("e1.0123abcd.", true),
+            ("e1.0123abcdx.ct", false),
+            ("e1.89abcdef.ct", false),
+            ("h1.0123abcd.ct", false),
+            ("e1.0123abc.ct", false),
+            ("plain", false),
+            ("e10123abcd.ct", false),
+        ] {
+            assert_eq!(under_kid(value, "e1", "0123abcd"), under, "{value:?}");
+        }
+    }
 
     /// An agent an off context must never reach.
     struct NoAgent;

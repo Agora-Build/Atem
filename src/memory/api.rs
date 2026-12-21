@@ -902,6 +902,14 @@ impl KnowledgeClient {
             memories.retain(|row| !encryption.holds_memory(row));
             skills.retain(|row| !encryption.holds_skill(row));
         }
+        // A row already under the counting kid is left as it is (re-review
+        // 2 of PR B, I-1 (a)): a pass tried again rewrites nothing it moved
+        // before (the relay gives each rewrite a fresh `seq`, which every
+        // host would pull again); the read-back still checks it.
+        if let Some(kid) = encryption.kid.as_deref() {
+            memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
+            skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
+        }
 
         let enabling = encryption.mode == EncryptionMode::Enabling;
         let none = Cost::default();
