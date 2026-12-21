@@ -751,7 +751,8 @@ impl App {
                         .map(|advice| advice.0.clone());
                     // Connection failed — schedule a background retry, every
                     // 30 s, slower while the relay refuses this host's route
-                    // `unknown_host` (`app/retry.rs`). Instant is monotonic and
+                    // `unknown_host`, sooner once after an HTTP 503 at the
+                    // upgrade (`app/retry.rs`). Instant is monotonic and
                     // pauses during system sleep, so the timer only counts
                     // awake time — no battery drain while the device sleeps.
                     self.astation_connect_rx = None;
@@ -786,6 +787,13 @@ impl App {
                             wait.as_secs()
                         );
                         self.status_message = Some(format!("Astation: {text}"));
+                    } else if failure == retry::Failure::Unavailable {
+                        self.pairing_unreadable = None;
+                        eprintln!(
+                            "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in {} ms",
+                            wait.as_millis()
+                        );
+                        self.status_message = Some("Astation offline — retrying…".to_string());
                     } else {
                         self.pairing_unreadable = None;
                         self.status_message = Some(

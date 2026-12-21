@@ -777,6 +777,20 @@ impl std::fmt::Display for RouteRefusedError {
 
 impl std::error::Error for RouteRefusedError {}
 
+/// The WebSocket upgrade was answered HTTP 503 (a replica draining, say):
+/// the App's first retry after it comes soon (`app/retry.rs`; Astation's
+/// note, #120 7908054663 item 3).
+#[derive(Debug)]
+pub struct UpgradeUnavailableError(pub(crate) String);
+
+impl std::fmt::Display for UpgradeUnavailableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UpgradeUnavailableError {}
+
 /// The relay's verdict while the connect path waits for Astation (§R9.7b).
 #[derive(Default)]
 struct RouteWait {
@@ -1428,7 +1442,18 @@ impl AstationClient {
         let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(5), connect_async_with_config(url, Some(link_ws_config()), false))
             .await
             .map_err(|_| anyhow!("WebSocket connection timed out after 5s"))?
-            .map_err(|e| anyhow!("Failed to connect to WebSocket: {}", e))?;
+            .map_err(|e| {
+                let text = format!("Failed to connect to WebSocket: {e}");
+                match &e {
+                    tokio_tungstenite::tungstenite::Error::Http(response)
+                        if response.status()
+                            == tokio_tungstenite::tungstenite::http::StatusCode::SERVICE_UNAVAILABLE =>
+                    {
+                        anyhow::Error::new(UpgradeUnavailableError(text))
+                    }
+                    _ => anyhow!(text),
+                }
+            })?;
 
         let (mut write, mut read) = ws_stream.split();
         let (tx, rx) = mpsc::channel::<AstationMessage>(64);

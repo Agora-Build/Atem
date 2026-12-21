@@ -40,7 +40,7 @@ The runtime connects when it starts and whenever it has no link (`App::spawn_ast
 1. Read `pairing/pairing.enc` and the Station to use (`station_route::destination`). An unreadable record fails closed: no local attempt, no relay, the error as the status (`app::PAIRING_UNREADABLE`), the 30 s retry. So does an unreadable `pairing/station_route.json` ("selected Station state unreadable; no routing fallback").
 2. Local: connect `astation_ws` (5 s) and authenticate without pairing. Skipped on a paired host (below).
 3. Relay: only with a pairing record. Join the paired Astation's identity room on the chosen Station and authenticate without pairing, or be routed (r9). A selected Station that is down never falls back to another one.
-4. Both fail: no link, and another attempt in 30 s.
+4. Both fail: no link, and another attempt in 30 s. An HTTP 503 at the WebSocket upgrade (a reconnect that reached a replica still draining, say) gets one sooner, after 1–2 s with jitter, then the usual 30 s until a link comes up (`app/retry.rs`; Astation's note, #120 7908054663 item 3).
 
 - A link whose socket ended counts as dropped only once its reader's queue is empty: what it read before the close is handled first, in order (at most 32 a pass, the rest at the next). A reply just before a close, such as `deviceVerified` before the Station's 1013, is never lost to it.
 - A dropped authenticated link reconnects at once after it stayed up for ten seconds; shorter-lived links retry after 30 seconds to avoid flicker. Deliberate selected-Station migrations reconnect at once, and so does the Station's 1013 close right after a verification's certificate on a relay link (see [Pairing](#pairing)).

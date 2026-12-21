@@ -894,6 +894,9 @@ pub enum Reply {
     Nothing,
     /// `host_route_ok`, then the relay closes the connection at once.
     OkThenClose { host_id: String, head: Value },
+    /// The WebSocket upgrade answered HTTP 503 (a replica draining), no
+    /// link: reported as [`RelayEvent::Closed`].
+    Unavailable,
     /// No verdict and no proof expected: after the challenge the link
     /// carries what the test sends (a pairing-code room's link, which
     /// answers no challenge, gets the pairing introduction from the test).
@@ -1088,12 +1091,22 @@ async fn relay_link(
     (auth, tap, nonces): (Arc<Mutex<AuthReply>>, Tap, RelayNonces),
 ) {
     let mut query = String::new();
+    let unavailable = matches!(reply, Reply::Unavailable);
     let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                     response| {
         query = request.uri().query().unwrap_or_default().to_owned();
+        if unavailable {
+            return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(503)
+                .body(None)
+                .unwrap());
+        }
         Ok(response)
     };
     let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+        if unavailable {
+            let _ = relay.send(RelayEvent::Closed(n));
+        }
         return;
     };
     let query: Vec<(String, String)> = query
@@ -1232,7 +1245,8 @@ async fn relay_link(
         | Reply::Nothing
         | Reply::AstationFirst { .. }
         | Reply::Serve
-        | Reply::Station { .. } => {}
+        | Reply::Station { .. }
+        | Reply::Unavailable => {}
     }
     serve(n, socket, events, commands, auth, tap).await;
     let _ = relay.send(RelayEvent::Closed(n));

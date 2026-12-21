@@ -18,6 +18,8 @@
 //! - `host_route_refused` closes it and the runtime retries (`unknown_host`
 //!   in a row more slowly, and `atem status` says the Station doesn't hold
 //!   the host);
+//! - an HTTP 503 at the upgrade is tried again after 1–2 s once, then at
+//!   the usual 30 s;
 //! - a held host answers no challenge;
 //! - with Astation in the room challenging first (`Reply::AstationFirst`),
 //!   an `ok` that arrives during the authentication (before or after
@@ -853,6 +855,55 @@ fn a_relay_that_doesnt_know_the_host_is_shown_and_retried_slower() {
         "{log}"
     );
     assert!(rig.status().contains(SAYS));
+}
+
+/// Astation's note (#120 7908054663 item 3): a connect the relay answers
+/// HTTP 503 at the upgrade (a replica draining) is tried again after 1–2 s
+/// once, then after the usual 30 s; the next one is routed.
+#[test]
+fn a_503_at_the_upgrade_is_retried_soon_once() {
+    let rig = Rig::start(false, |n, head| {
+        if n <= 2 {
+            Reply::Unavailable
+        } else {
+            ok(n, head)
+        }
+    });
+    rig.closed(1, Duration::from_secs(20));
+    let first = Instant::now();
+    rig.closed(2, Duration::from_secs(5));
+    let soon = first.elapsed();
+    assert!(
+        soon >= Duration::from_millis(800) && soon < Duration::from_secs(4),
+        "{soon:?}\n{}",
+        rig.runtime_log()
+    );
+    let second = Instant::now();
+    rig.proof(3, RETRY + Duration::from_secs(15));
+    assert!(
+        second.elapsed() >= RETRY - Duration::from_secs(2),
+        "{:?}",
+        second.elapsed()
+    );
+    within("the route to be held", || {
+        rig.runtime_log().contains("relay route held (no Astation)")
+    });
+    let log = rig.runtime_log();
+    let tries: Vec<u64> = log
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix(
+                "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in ",
+            )?
+            .strip_suffix(" ms")?
+            .parse()
+            .ok()
+        })
+        .collect();
+    assert!(
+        matches!(tries[..], [soon, 30_000] if (1_000..=2_000).contains(&soon)),
+        "{log}"
+    );
 }
 
 /// (b): an `ok` before the challenge holds nothing: the link is dropped at
