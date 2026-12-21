@@ -107,6 +107,17 @@
 //!   every custodian) and [`session::unlock`]'s `host.unlock` ops
 //!   (`unlock_get`, `unlock_answer`).
 //!
+//! K rotation v2 (e2e-encryption.md "K rotation v2 (#234)", agreed on
+//! #234):
+//!
+//! - [`account_key`]: a manager's `atem-account-state-v2` and
+//!   `atem-grant-v2`, built and read strictly, the host's judgement of each
+//!   at its committed head, the book of what counts (the current kid is
+//!   `kids[0]` of the newest `k_backup`), a manager's builders and signer,
+//!   and a host's migration report;
+//! - the carrier: [`session::keys`]'s `host.keys` ops (`key_get`,
+//!   `key_put`) and [`push`]'s `key_needed` hint.
+//!
 //! Delegated host work (`designs/delegated-host-work.md`):
 //!
 //! - [`control`]: control records (`atem-host-work-control`, I.5.3), the
@@ -122,6 +133,7 @@
 //!   and opened by a receiver's checks 1 to 6 (II.4.2) and the sending host's
 //!   check of a result (II.4.4).
 
+pub mod account_key;
 pub mod backup;
 pub mod backup_writer;
 pub mod canonical;

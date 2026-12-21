@@ -171,6 +171,8 @@ impl From<SignLabelKind> for SignLabel {
             SignLabelKind::CredGrant => SignLabel::CredGrant,
             SignLabelKind::Custody => SignLabel::Custody,
             SignLabelKind::UnlockGrantV2 => SignLabel::UnlockGrantV2,
+            SignLabelKind::AccountStateV2 => SignLabel::AccountStateV2,
+            SignLabelKind::GrantV2 => SignLabel::GrantV2,
         }
     }
 }
@@ -225,6 +227,13 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // whose `sign_request()` carries them in `body_json`, and a
         // provider refuses an `UnlockGrant` request without one.
         SignLabel::UnlockGrantV2 => (SigningPurpose::UnlockGrant, None),
+        // K rotation v2 (e2e-encryption.md "K rotation v2 (#234)"): a
+        // manager's state of one kid asks a fresh confirmation; its grant of
+        // `K` to a host is routine (Atem's proposal, pending Astation's
+        // answer). Over fields, so no body (`KeyStatementRequest.statement()`
+        // shows them).
+        SignLabel::AccountStateV2 => (SigningPurpose::KeyState, None),
+        SignLabel::GrantV2 => (SigningPurpose::KeyGrant, None),
         // A host's unlock request, by its unlock-auth key: the host's own
         // signing (the cred agent's key), never an app's; over fields.
         SignLabel::UnlockRequest => (SigningPurpose::HostSigning, None),
@@ -521,6 +530,10 @@ impl AppKeyProvider for SoftwareKeyStore {
             // software key).
             SignLabel::Custody,
             SignLabel::UnlockGrantV2,
+            // K rotation v2 (#234): a manager's state and grant, signed here
+            // by the conformance suites only.
+            SignLabel::AccountStateV2,
+            SignLabel::GrantV2,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == label)
@@ -530,7 +543,14 @@ impl AppKeyProvider for SoftwareKeyStore {
         // One payload after the label, or a host's `enc_sig` fields (II.4.1)
         // or an unlock grant's.
         let payload = &fields[1..];
-        if payload.len() != 1 && !matches!(label, SignLabel::HostEncKey | SignLabel::UnlockGrantV2)
+        if payload.len() != 1
+            && !matches!(
+                label,
+                SignLabel::HostEncKey
+                    | SignLabel::UnlockGrantV2
+                    | SignLabel::AccountStateV2
+                    | SignLabel::GrantV2
+            )
         {
             return Err(ProviderError::Failed {
                 reason: "not a signing input".into(),
@@ -825,6 +845,37 @@ mod tests {
         assert!(!request.fresh_confirmation);
         assert_eq!(request.label, "atem-unlock-request-v1");
         assert_eq!(request.body_json, None);
+    }
+
+    /// K rotation v2's statements (e2e-encryption.md "K rotation v2
+    /// (#234)"), each over fields, so no body: a manager's state asks a
+    /// fresh confirmation, its grant to a host is routine (Atem's proposal,
+    /// pending Astation's answer).
+    #[test]
+    fn the_key_statements_name_their_purposes() {
+        for (label, kind, purpose, fresh) in [
+            (
+                SignLabel::AccountStateV2,
+                SignLabelKind::AccountStateV2,
+                SigningPurpose::KeyState,
+                true,
+            ),
+            (
+                SignLabel::GrantV2,
+                SignLabelKind::GrantV2,
+                SigningPurpose::KeyGrant,
+                false,
+            ),
+        ] {
+            let input = SigningInput::fields(label, &[b"acct-1", b"dev-mac"]);
+            let request = sign_request(&KeyId::new("k"), &input);
+            assert_eq!(request.purpose, purpose);
+            assert_eq!(request.fresh_confirmation, fresh);
+            assert_eq!(purpose.needs_fresh_confirmation(), fresh);
+            assert_eq!(request.label, label.as_str());
+            assert_eq!(request.body_json, None);
+            assert_eq!(SignLabel::from(kind), label);
+        }
     }
 
     /// A control record's purpose follows its signer (I.5.4): a native
