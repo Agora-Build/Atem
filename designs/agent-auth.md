@@ -193,21 +193,27 @@ cred agent locked at its next refresh). The contract, its refreshes and Atem's r
 
 **`credentials` for Codex** (owner decision 2026-12-20, #236 7903606597)
 takes the account's OpenAI key, `OPENAI_API_KEY`, and its scope's
-`OPENAI_BASE_URL` (else `https://api.openai.com`), under the same rules
-and refusals. Codex 0.173 reads no `OPENAI_BASE_URL` for its model calls,
+`OPENAI_BASE_URL`, under the same rules and refusals. `OPENAI_BASE_URL` is
+the value as OpenAI's SDKs take it, its `/v1` included (such as
+`https://openrouter.ai/api/v1`); without one the base URL is
+`https://api.openai.com/v1` (`ANTHROPIC_BASE_URL` keeps Anthropic's
+convention, no `/v1`). Codex 0.173 reads no `OPENAI_BASE_URL` for its model calls,
 and its built-in `openai` provider uses its stored login, not
 `OPENAI_API_KEY`, so the key reaches Codex through a **custom model
 provider** (Atem's check report, #236 7904065698), never its built-in one:
 - Its arguments end with `--no-daemon` (unless they hold it already) and,
   last, `-c model_provider="atem_<random>"` and that provider's
   `name="Atem key proxy"`, `base_url="http://127.0.0.1:<port>/v1"`,
-  `env_key="ATEM_CODEX_PROXY_TOKEN"`, `wire_api="responses"`,
+  `env_key="CODEX_ATEM_PROXY_TOKEN"`, `wire_api="responses"`,
   `requires_openai_auth=false` and `supports_websockets=false`: Codex sends
   every turn as `POST <base_url>/responses` (SSE) with the variable's value
   as `Authorization: Bearer`, ahead of any stored login and with no
   fallback, never a WebSocket and no `/models`.
-- Its environment holds `ATEM_CODEX_PROXY_TOKEN` (the session token) and
-  `127.0.0.1` in `NO_PROXY` and `no_proxy`, and nothing that could carry a
+- Its environment holds `CODEX_ATEM_PROXY_TOKEN` (the session token:
+  `CODEX_`-prefixed, because Codex loads `$CODEX_HOME/.env` over its
+  environment before it starts, every name but those starting `CODEX_`, so
+  that file can't replace it) and `127.0.0.1` in `NO_PROXY` and
+  `no_proxy`, and nothing that could carry a
   key, a login or another endpoint: every `OPENAI_*`, `CODEX_API_KEY`,
   `CODEX_ACCESS_TOKEN`, `CODEX_OSS_*`, `CODEX_EXEC_SERVER_URL`,
   `CODEX_GUARDIAN_DECISIONS_API_KEY`, `CODEX_AUTHAPI_BASE_URL`,
@@ -215,28 +221,55 @@ provider** (Atem's check report, #236 7904065698), never its built-in one:
   `CODEX_AGENT_IDENTITY_*` are removed. Atem never sets
   `forced_login_method` or `CODEX_API_KEY`: on a mismatch with the user's
   stored login Codex deletes it. The user's own `CODEX_HOME` is kept, so
-  Atem's hooks and rollout reading work; a stored ChatGPT login there isn't
-  used for the model's requests.
+  Atem's hooks and rollout reading work; a login stored there (ChatGPT's
+  or an API key) isn't used for the model's requests, and isn't refused
+  (see the residuals below).
 - Refused before the spawn: arguments that would take Codex past the proxy
   (`codex_args`, §1): `-c`/`--config`, `-p`/`--profile`, `--oss`,
   `--local-provider`, `--remote`, `--remote-auth-token-env`, `--enable`,
-  `--disable`, each in any of its forms, and a subcommand other than the
-  interactive TUI (a lowercase word where Codex reads one: `exec`, `login`,
-  `resume`, …; a prompt of one lowercase word reads as one too); and
-  Codex's admin configuration, which outranks `-c`
+  `--disable`, each in any of its forms, `--` (Atem's own arguments go
+  last, and after it Codex would read them as its prompt), and a
+  subcommand other than the interactive TUI (a lowercase word where Codex
+  reads one: `exec`, `login`, `resume`, `fork`, … and any later one; a
+  prompt of one lowercase word reads as one too, failing closed). Refused
+  `settings_key`: Codex's admin configuration, which outranks `-c`
   (`/etc/codex/requirements.toml`, `/etc/codex/managed_config.toml`; under
-  the test directory in a debug build, as Claude Code's managed settings)
+  the test directory in a debug build, as Claude Code's managed settings),
   forcing a model provider or a base URL (a key at any depth holding
-  `model_provider` or ending in `base_url`): `settings_key`.
+  `model_provider` or ending in `base_url`; conservative: only
+  `model_provider` could replace Atem's provider of a random id), or one
+  that is there and can't be judged (unreadable, over 1 MiB, not TOML);
+  and Codex's own `.env` (`$CODEX_HOME/.env`, else `$HOME/.codex/.env`)
+  naming `NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` (any case),
+  which would replace Atem's `NO_PROXY` or send the session token through
+  a proxy (one that can't be read counts too).
 - The proxy speaks OpenAI's API: it forwards `POST /v1/responses` and
   `POST /v1/memories/trace_summarize` (only with Codex's `memories`
   feature on, which the user's own `config.toml` can turn on; the same
-  upstream and key), answers a WebSocket upgrade 426 (Codex falls back to
-  HTTP at once), and its own errors take OpenAI's shape,
-  `{"error":{"message","type","code"}}`.
+  upstream and key), the agent's `/v1/<path>` going to the base URL +
+  `/<path>` (`https://api.openai.com/v1/responses`), answers a WebSocket
+  upgrade 426 (Codex falls back to HTTP at once), and its own errors take
+  OpenAI's shape, `{"error":{"message","type","code"}}`.
+- Residuals (none exposes the account's key): Codex's admin configuration
+  through macOS's managed preferences (MDM, `com.openai.codex`) and a
+  ChatGPT business login's cloud requirements aren't read, and either can
+  force another `model_provider` above `-c` (Codex would then use the
+  admin's provider with the stored login: a fallback the proxy sees as no
+  requests); a login stored in `CODEX_HOME` (ChatGPT's or an API key) is
+  used, as without Atem, for Codex's side traffic (analytics to
+  `chatgpt_base_url`, ChatGPT-backend calls), never for the model's
+  requests; Codex's `respect_system_proxy` feature (macOS's system proxy)
+  can put a proxy between Codex and its key proxy, which then sees the
+  session token, never the key; OpenAI's own 401 body echoes a masked key
+  (its last four characters) through the proxy; FedRAMP keys
+  (`sk-proj-fedramp-`, `sk-svcacct-fedramp-`) aren't supported (Codex
+  derives their `X-OpenAI-Fedramp: true` header from its own key, here the
+  session token).
 
 The same refreshes, `atem cred lock`, `check: "key"` and refusals as for
-Claude Code apply.
+Claude Code apply. A real-Codex check of the custom provider (an ignored
+test, `codex_credentials_with_the_real_codex`, against a fake upstream)
+runs with `ATEM_REAL_AGENTS=1`.
 
 **`none`** (also a profile without `auth`): the environment is built as
 before this design, with no removals and no checks. Whatever the host's CLI

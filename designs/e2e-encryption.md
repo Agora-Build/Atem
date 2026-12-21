@@ -5103,11 +5103,15 @@ refresh, lock and refusal rules:
 - **The credential kind.** `OPENAI_API_KEY`, the name the pinned formats
   already use (the vectors hold a global one), sent upstream as
   `Authorization: Bearer <key>`; the scope's base URL is `OPENAI_BASE_URL`,
-  under `ANTHROPIC_BASE_URL`'s rules, else `https://api.openai.com`. As for
-  Anthropic, a base URL is the prefix the agent's own path (`/v1/…`) goes
-  after: `https://gateway.example.com`, not `…/v1` (Atem's reading; OpenAI's
-  SDKs write `OPENAI_BASE_URL` with `/v1`, which here would give
-  `/v1/v1/responses`). `resolve_openai` (`src/creds/read.rs`, `KeyFamily`)
+  under `ANTHROPIC_BASE_URL`'s rules, else `https://api.openai.com/v1`.
+  A base URL means what its provider's own SDK means (the review of #307,
+  I-1): `ANTHROPIC_BASE_URL` has no `/v1`, and `OPENAI_BASE_URL` is the
+  value as OpenAI's SDKs take it, its `/v1` included (such as
+  `https://openrouter.ai/api/v1`, an Azure resource's
+  `https://<res>.openai.azure.com/openai/v1` or a LiteLLM server's
+  `https://<host>/v1`), as `atem cred get OPENAI_BASE_URL` gives it to any
+  script; the key proxy maps Codex's `/v1/<path>` to `<base>/<path>`.
+  `resolve_openai` (`src/creds/read.rs`, `KeyFamily`)
   takes the scopes as `resolve_anthropic` does, stopping at the first that
   holds `OPENAI_API_KEY` or `OPENAI_BASE_URL`; an Anthropic key in a scope
   counts for nothing; there is one key kind, so no `both_kinds`. The
@@ -5126,7 +5130,7 @@ refresh, lock and refusal rules:
   configuration layer can name it) with that provider's `name="Atem key
   proxy"` (never "OpenAI", which Codex reads as its built-in provider's),
   `base_url="http://127.0.0.1:<port>/v1"`,
-  `env_key="ATEM_CODEX_PROXY_TOKEN"`, `wire_api="responses"`,
+  `env_key="CODEX_ATEM_PROXY_TOKEN"`, `wire_api="responses"`,
   `requires_openai_auth=false` and `supports_websockets=false`, after
   `--no-daemon`. Codex then sends every turn as `POST <base_url>/responses`
   (SSE) with the `env_key` variable's value as `Authorization: Bearer`,
@@ -5135,9 +5139,14 @@ refresh, lock and refusal rules:
   (any non-feature `-c` forces it too) keeps the TUI off a shared
   background server whose environment and configuration would serve the
   requests instead.
-- **The environment.** `ATEM_CODEX_PROXY_TOKEN` (the session token) and
-  `127.0.0.1` in `NO_PROXY` and `no_proxy`; removed: every `OPENAI_*` (keys,
-  base URLs, organization and project, workload identity),
+- **The environment.** `CODEX_ATEM_PROXY_TOKEN` (the session token) and
+  `127.0.0.1` in `NO_PROXY` and `no_proxy`. The token's name starts
+  `CODEX_` because Codex loads `$CODEX_HOME/.env` over its environment
+  before it starts and sets every name in it but those (`arg0`'s
+  `load_dotenv`, `ILLEGAL_ENV_VAR_PREFIX`, Codex 0.173), so that file can't
+  replace it; a `.env` naming a proxy variable is refused (below).
+  Removed: every `OPENAI_*` (keys, base URLs, organization and project,
+  workload identity),
   `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_OSS_*`,
   `CODEX_EXEC_SERVER_URL`, `CODEX_GUARDIAN_DECISIONS_API_KEY`,
   `CODEX_AUTHAPI_BASE_URL`, `CODEX_REFRESH_TOKEN_URL_OVERRIDE`,
@@ -5145,21 +5154,31 @@ refresh, lock and refusal rules:
   never sets `forced_login_method` or `CODEX_API_KEY`: on a mismatch with
   the user's stored login Codex logs out and deletes it. The user's own
   `CODEX_HOME` stays, so Atem's hooks and rollout reading work as for any
-  Codex session; a ChatGPT login stored there isn't used for the model's
-  requests (only, as without Atem, for ChatGPT-backend side traffic,
-  which carries no session token).
+  Codex session; a login stored there, ChatGPT's or an API key, isn't used
+  for the model's requests (only, as without Atem, for side traffic,
+  below) and isn't refused: it is the user's own, not the account's, and
+  readable by any process of theirs in every mode.
 - **Refused before the spawn.** Codex's equivalent of Claude Code's
   `--settings`, in this mode only (`-c` is how a user picks settings in the
   others): `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`,
   `--remote`, `--remote-auth-token-env`, `--enable` and `--disable` in any
-  of their forms, and a subcommand other than the interactive TUI (a
-  lowercase word where Codex reads one; a prompt of one lowercase word reads
-  as one too), in `CODEX_CLI_ARGS` or the profile's `args` (a profile
-  listing `credentials` with them doesn't load): `codex_args`. Codex's
-  admin configuration, which outranks `-c` (`/etc/codex/requirements.toml`,
+  of their forms, `--` (Atem's own arguments go last, and after it Codex
+  would read them as its prompt), and a subcommand other than the
+  interactive TUI (a lowercase word where Codex reads one, `resume` and
+  `fork` included: an exact list would fail open on Codex's next
+  subcommand; a prompt of one lowercase word reads as one too), in
+  `CODEX_CLI_ARGS` or the profile's `args` (a profile listing `credentials`
+  with them doesn't load): `codex_args`. Codex's admin configuration, which
+  outranks `-c` (`/etc/codex/requirements.toml`,
   `/etc/codex/managed_config.toml`), forcing a model provider or a base URL
-  (a key at any depth holding `model_provider` or ending in `base_url`):
-  `settings_key`, as Claude Code's managed settings with a key. A project's
+  (a key at any depth holding `model_provider` or ending in `base_url`,
+  conservative: only `model_provider` could replace Atem's provider of a
+  random id), or there and not readable as TOML: `settings_key`, as Claude
+  Code's managed settings with a key. Codex's `.env` (`$CODEX_HOME/.env`,
+  else `$HOME/.codex/.env`) naming `NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`
+  or `ALL_PROXY` (any case; or there and unreadable): `settings_key` too,
+  since it would replace Atem's `NO_PROXY` or send the session token
+  through a proxy. A project's
   own `.codex/config.toml` can't set a provider or a base URL (Codex's
   project-local denylist), and the user's `config.toml` and
   `/etc/codex/config.toml` sit below `-c`.
@@ -5167,21 +5186,48 @@ refresh, lock and refusal rules:
   (`Api::OpenAi`): `POST /v1/responses`, and `POST
   /v1/memories/trace_summarize` (Codex's `memories` feature, off by
   default, which the user's `config.toml` can turn on: the same upstream
-  and key; Atem's choice), each with the base URL's own path prefix; a
+  and key; Atem's choice), each `/v1/<path>` going to the base URL +
+  `/<path>`; a
   WebSocket upgrade is 426 (Codex falls back to HTTP at once); any other
   path 404, another method 405; the proxy's own errors in OpenAI's shape,
   `{"error":{"message","type","code"}}`, the code #237's where there is
   one. The `Host` and token checks, streaming, the 401 refresh and the
   limits are Claude Code's.
-- **Residuals.** As Codex's default shell policy passes `*KEY*`/`*TOKEN*`
-  variables to the commands the agent runs, the session token reaches
-  them: it is good only for this session's proxy. Codex's other traffic
-  (its metrics to `ab.chatgpt.com`, an update check) carries no token and
-  is unchanged.
+- **Residuals** (none exposes the account's key).
+  - As Codex's default shell policy passes `*KEY*`/`*TOKEN*` variables to
+    the commands the agent runs, the session token reaches them: it is
+    good only for this session's proxy.
+  - Codex's other traffic (its metrics to `ab.chatgpt.com`, an update
+    check) carries no token and is unchanged; a login stored in
+    `CODEX_HOME` (ChatGPT's or an API key) goes, as without Atem, with its
+    side traffic (analytics to `chatgpt_base_url`, ChatGPT-backend calls),
+    never with the model's requests.
+  - Admin configuration Atem doesn't read: macOS's managed preferences
+    (MDM, `com.openai.codex`, its `requirements_toml_base64` and
+    `config_toml_base64`) and a ChatGPT business login's cloud
+    requirements can force another `model_provider` above `-c`; Codex then
+    uses the admin's provider with its stored login (a fallback the proxy
+    sees as no requests). Reading the MDM plist is a follow-up.
+  - Codex's `respect_system_proxy` feature (macOS's system proxy) can put
+    a proxy between Codex and its key proxy, which then sees the session
+    token.
+  - OpenAI's own 401 body echoes a masked key (its last four characters)
+    through the proxy, as the upstream sent it.
+  - FedRAMP keys (`sk-proj-fedramp-`, `sk-svcacct-fedramp-`) aren't
+    supported: Codex derives their `X-OpenAI-Fedramp: true` header from its
+    own key, here the session token.
+- **Checked with the real Codex**: `codex_credentials_with_the_real_codex`
+  (ignored; `ATEM_REAL_AGENTS=1`, a debug build) launches the real CLI in
+  this mode against a fake upstream with a dummy key (no API call),
+  checks one turn reaches it through the proxy with the dummy as a bearer
+  token, that Codex never sees the key, and that a stored `auth.json` is
+  left byte for byte.
 
 **What it doesn't change.** The agent still runs with the user's
-permissions. It can run `atem cred get ANTHROPIC_API_KEY`, or speak to the
-cred agent's socket, as any process of the user can (question 7). The mode
+permissions. It can run `atem cred get ANTHROPIC_API_KEY` (a Codex agent
+`atem cred get OPENAI_API_KEY`), or speak to the cred agent's socket, as
+any process of the user can (question 7; no `atem cred get` guard, owner
+decision 2026-12-14, #255). The mode
 keeps the credential out of the agent's environment, its transcripts and
 its own settings, not out of reach of the user's own processes.
 
@@ -6032,8 +6078,8 @@ by the script's reader and rules, not typed):
   both kinds in one scope; no index grant; a `local:` key reads global
   only; names matched case-insensitively;
 - 17 `resolve_openai` cases (Codex's `credentials` launch: `OPENAI_API_KEY`
-  sent as a bearer token, `OPENAI_BASE_URL`, `https://api.openai.com`
-  without one): the same scope rules and refusals (a base URL alone, no
+  sent as a bearer token, `OPENAI_BASE_URL` with its `/v1`,
+  `https://api.openai.com/v1` without one): the same scope rules and refusals (a base URL alone, no
   fallback, a manifest or row that doesn't come, key and base URL validity,
   no index grant, a `local:` key, names matched case-insensitively), and an
   Anthropic key in a scope counting for nothing (passed over, or `no_key`
