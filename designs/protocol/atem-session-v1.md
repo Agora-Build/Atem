@@ -5061,27 +5061,16 @@ with a `state`:
   staleness; duplicates as for opens; then the sealed part (`bad_sealed`).
   The approval, alert, unlock and task verifiers refuse it `malformed`,
   and its verifier refuses theirs.
-- Delivery and schedule are an unlock hint's: resent every 10 s and at
-  each reconnect until acknowledged, the episode's resolved hint is
-  acknowledged, or `expires_at + 300 000`; the resolved hint cancels what
-  is left and replaces what went (`RelayLedger`, which forgets an episode
-  once its hints are stale). No seen.
-- **Collapse id** (**Atem's reading, for Astation's agreement**): one per
-  host for every episode of its need, never the `need_id`:
-  `key-` and the first 32 hex digits of `SHA-256(enc(["key_needed",
-  account_id, genesis_hash (hex), host_id, u64(host_trust_gen)]))`
-  (`KeyNeedKey::collapse_id`), which a relay derives from the body. The kid
-  is sealed, and a host has one need at a time, so an unanswered need's
-  back-to-back episodes replace each other's notification instead of
-  stacking one every 15 minutes. So a resolved episode replaces only what
-  it opened itself: an episode older than its host's newest one that
-  opened (by `created_at`, then `need_id`) sends nothing more, its
-  `replace` included, whatever order the hints came in (`RelayLedger`), so
-  it never overwrites the next episode's live notification. How a hint is presented is Astation's: it
-  is meant to be silent (Atem suggests a background answer on the Mac,
-  phones answering when in the foreground; an open question on #234); the
-  reference ledger's schedule (an unlock's: desktop at once, mobile at
-  60 s) is provisional until Astation answers.
+- Delivery is an unlock hint's: resent every 10 s and at each reconnect
+  until acknowledged, the episode's resolved hint is acknowledged, or
+  `expires_at + 300 000`; the relay forgets an episode once its hints are
+  stale (`RelayLedger`). No seen.
+- **Silent** (Astation, #234 7927553143): the Mac answers it at once in
+  the background, a phone while Astation is in the foreground, with no
+  notification and no provider push, so the relay schedules no push of any
+  kind for it (no desktop, mobile or `replace` push, no timer: the
+  reference `RelayLedger`) and there is no collapse id; it reaches a
+  custodian's connected client as any relay message does.
 - **The host** (not yet built): signs an episode's first hints only while
   Atem's link carries relay messages, within 120 s of its `created_at`;
   the suppression and message bounds of the unlocks. The relay must accept
@@ -6461,7 +6450,10 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   `need` `grant`, `state`, `on` or `null` (R9.9's hint); `pending` 0 to 8;
   `migration` `null` or the host's report for the counting `enabling`
   state (`{kid, state_hash, key_proof}`, e2e-encryption.md "The migration
-  report"). Exactly these fields, and consistent (the host's builder and
+  report": `key_proof` is over `atem-migration-complete-v2`'s input, whose
+  two fixed fields are `MIGRATION_STORES` = 7, the stores covered as bits,
+  memory 1, skills 2, vault 4, and `MIGRATION_REMAINING` = 0, the rows
+  left). Exactly these fields, and consistent (the host's builder and
   the client's reader alike, **Atem's reading**): with no current kid
   nothing held, lacking, counting, needed or reported; locked: nothing
   held or lacking and no need; `lacking` only the current kid, and

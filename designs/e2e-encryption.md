@@ -3297,15 +3297,10 @@ promoted while a need is open gets its own hint at the next pass.
   `key_get`, then `key_put`. There is no Station grant store (owner,
   2026-12-20): a host offline during a rotation gets its grant after it
   comes back while a manager is online; its sealed writes queue meanwhile.
-- **Presentation** (Astation's to decide): the hint is meant to be
-  silent, a background answer on the Mac, phones answering when in the
-  foreground. Its notifications collapse on one id per host for every
-  episode (`KeyNeedKey::collapse_id`: `key-` and 32 hex digits of a hash
-  of the host's identity, never the `need_id`; the kid is sealed, and a
-  host has one need at a time), so an unanswered need's episodes replace
-  each other instead of stacking one every 15 minutes, and a resolved
-  episode replaces only what it opened itself, never the next episode's
-  live notification (Atem's reading).
+- **Silent** (Astation, #234 7927553143): the Mac answers at once in the
+  background, a phone while Astation is in the foreground, with no
+  notification and no provider push; the relay schedules no push for it
+  (the reference `RelayLedger`), so it needs no collapse id.
 
 ### `deviceVerified`
 
@@ -3358,13 +3353,17 @@ counting `enabling` state, the host keeps a report, serves it in
 ```
 
 ```text
-proof_input = enc("atem-migration-complete-v2", account, device_id, kid, state_hash, u64(7), u64(0))
+proof_input = enc("atem-migration-complete-v2", account, device_id, kid, state_hash,
+                  u64(MIGRATION_STORES), u64(MIGRATION_REMAINING))
 key_proof   = HMAC-SHA256(HKDF-SHA256(K_kid, salt = "", info = "atem-migration-proof-v1", 32), proof_input)
 ```
 
 `state_hash` is SHA-256 of the applied `enabling` statement's bytes;
-`u64(7)` the stores (memory 1, skills with their history 2, vault with
-its history 4) and `u64(0)` the rows remaining. The channel authenticates
+`MIGRATION_STORES` = 7, the stores the report covers as bits (memory 1,
+skills with their history 2, vault with its history 4), and
+`MIGRATION_REMAINING` = 0, the rows it says are left: both fixed in every
+report (`account_key::MIGRATION_STORES`, `MIGRATION_REMAINING`; v1's
+`stores` and `remaining`). The channel authenticates
 the host, so there is no device signature; the proof shows possession of
 `K`. A custodian holding `K` checks it against the `enabling` it expects
 (`account_key::verify_migration_report(K, account, device_id, kid,
@@ -3464,14 +3463,12 @@ Also Atem's, from building the shared core:
   collapse on one id per host across episodes;
 - a pending item's result carries a fixed `detail` saying why it waits.
 
-Three questions only Astation answers: whether a grant answering a hint
-needs the owner's confirmation (Atem proposes `SigningPurpose::KeyGrant`
-routine, `KeyState` a fresh confirmation, as the bindings now say); how a
-`key_needed` hint is presented (Atem suggests silent: a background answer
-on the Mac, phones answer when in the foreground; with the stable collapse
-id an unanswered need shows one notification, not one per episode); and
-whether `key_put_result` should also carry the updated `key_info` (Atem:
-no, call `key_get` again). The rollout
+Astation's answers (#234 7927553143): a manager's state and its grant
+answering a hint are both routine, `SigningPurpose::KeyState` and
+`KeyGrant` with no confirmation (owner, 2026-12-20); a `key_needed` hint is
+silent (the Mac answers at once in the background, phones while Astation is
+in the foreground, no notification, no provider push); and `key_put_result`
+doesn't carry the updated `key_info` (Astation calls `key_get` again). The rollout
 needs Astation's v2 signer, its hint answering and the relay accepting the
 new hint kind first, and every encrypted account's `k_backup` checked: a
 host stops syncing (writes queue) until a manager signs v2 for `kids[0]`.
@@ -4134,7 +4131,7 @@ checks).
 | Vault | write plus read-back adds at most 0.5 ms for entries up to 4 KiB, at most 3 ms at 64 KiB, at most 15 ms per MiB | +0.10 ms at 1 KiB; +0.46 ms at 64 KiB; +6.0 ms at 1 MiB (F1) | met |
 | Migration | off to on including the read-back at least 10,000 records/s; at most 1 `Crypt` request per 64-record rewrite batch (the statuses before POSTs of rows prepared by an earlier request are counted apart: owner decision 2026-11-08, "allow lock checks", F2's measurements) | about 21,900 records/s (6,010 records in 274 ms; 14,800 records/s for 2,010). `Crypt` requests for 1,000 / 5,000 facts and 10 skills: rewrite 6 / 16 for 17 / 80 POSTs, vault 2, read-back 9 / 29; and 15 / 78 statuses before POSTs prepared ahead. Against a 20 ms relay the migration adds 1.3% / 2.9% (no budget row) (final run, `perf_4`) | met |
 | Cold command | first agent contact at most 50 ms after spawn; agent startup at most 25 ms; unlock at most 10 ms on the agent side (Touch ID and the network excluded); `atem memory search` and the apply never touch the agent | 5.4 to 5.7 ms; 2.2 to 2.5 ms (2.2 ms without `mlockall`, which now locks pages as they are touched; it took about 10 ms of 13 before F5); about 5 ms; 0 (F5, `perf_5c` and `perf_5`, 2026-11-09) | met |
-| Agent memory | at most 16 MiB RSS at rest unlocked without mlock and at most 48 MiB peak; at most 48 MiB when `mlockall` applies | The same with and without mlock (F5: one thread, pages locked as they are touched). At rest unlocked (holding `K`) 13.0 to 13.6 MiB (11.0 to 11.3 MiB while the agent is locked), and again 13.0 to 14.3 MiB 1.5 s after the last request. Peak 32.4 to 32.9 MiB through `perf_5`'s requests on JSON lines (as measured before), 37.6 to 38.0 MiB adding the largest field a client sends (2,359,208 B, sealed and opened) and the largest keyed hash it allows, 25.9 to 26.6 MiB for all of them over frames (F5, `perf_5`, 2026-11-09, runs before and after the review fixes). Before F5: 71.3 MiB at rest and 94.9 MiB peak with mlock (118.4 MiB adding the largest field, 110.4 MiB still held once idle), 13.6 and 35.4 MiB without. K rotation v2 (PR B, 2026-12-21): at rest unlocked with `K` 18.1 to 18.2 MiB without mlock (18.0 to 18.1 MiB with it), peak 42.9 MiB on JSON lines and 31.3 MiB over frames. Split (no mlock, KiB, `perf_5`): RssAnon (private) 1,880 unlocked with `K`, 1,880 after a `custody_status`, 1,764 idle 3 s later; RssFile (file-backed code pages) 16,700, 16,892 and 16,892. `main` with unlock custody, measured the same way on the same host: RssAnon 1,888, 1,888 and 1,752; RssFile 14,652, 16,252 and 16,252 (VmRSS 16.3 to 16.5 MiB unlocked with `K`). So the private memory is unchanged and the growth is file-backed pages the key judgement touches: +2.0 MiB before any custody request, +0.6 MiB once custody's verifier ran | peak met; at rest over 16 MiB by file-backed pages only (`main` with custody is 16.3 to 16.5 MiB already), for the owner's decision |
+| Agent memory | at most 16 MiB of private memory (RssAnon) at rest unlocked without mlock, and at most 48 MiB peak; at most 48 MiB when `mlockall` applies. File-backed code pages (RssFile: the binary's own pages, shared and reclaimable) aren't counted (owner decision 2026-12-21) | K rotation v2 (PR B, 2026-12-21, `perf_5`, no mlock, KiB): RssAnon 1,872 unlocked with `K`, 1,872 after a `custody_status`, 1,756 idle 3 s later (`main` with unlock custody, the same host: 1,888, 1,888 and 1,752); RssFile 16,592 to 16,784 beside it, not counted. Peak (VmHWM) 42.6 MiB through `perf_5`'s requests on JSON lines and 30.3 MiB over frames. Before K rotation v2 (F5, `perf_5`, 2026-11-09): at rest 13.0 to 13.6 MiB VmRSS, peak 32.4 to 32.9 MiB on JSON lines, 37.6 to 38.0 MiB adding the largest field a client sends and the largest keyed hash it allows, 25.9 to 26.6 MiB over frames; before F5, 71.3 MiB at rest and 94.9 MiB peak with mlock | met |
 | Wire size | at most 52 B + 1.34x per field; skill files at most 1.4x raw on the wire | memory and vault met. Skill files with F8 (`perf_7`): a sealed file's value is 1.333x at 64 KiB and 1 MiB and 1.398x at 1 KiB (was 1.78x and 1.87x); a 1 MiB push or pull body is 1.334x (was 1.778x). A 1 KiB skill's push body is 1.81x (was 2.26x), mostly the fixed part (sealed path, hashes, names, JSON) | met with F8 (released together with the Station's skill file transport, #130) |
 
 **The push and migration bound, as built** (owner decision 2026-11-08: a
