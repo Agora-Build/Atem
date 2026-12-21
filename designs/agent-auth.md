@@ -38,8 +38,29 @@ are they in the arguments the agent gets first from its environment
 environment is refused when it is built, at a launch and by `atem runtime
 check`, naming the variable). Other arguments can still choose a model, and
 Atem doesn't look inside them: Codex's `-c model=…` (or a `model` in its
-`config.toml`) and, in modes other than `oauth`, Claude Code's `--settings`
-file. The descriptor's `model` is then what Atem asked for, not what runs.
+`config.toml`). The descriptor's `model` is then what Atem asked for, not
+what runs.
+
+**No `--settings` for Claude Code** (the coordinator's decision of
+2026-12-21, on Astation's ask for its own refusal code, #120 7899896242).
+Atem passes Claude Code its own settings file (`--settings`, its chat and
+approval hooks) before any other argument. Claude Code takes one
+`--settings`, so a second would replace Atem's (the session silently
+without chat and approvals) or be ignored; Atem merges no settings files.
+So, in every mode:
+- a `claude` profile whose `args` pass `--settings` or `--settings=…`
+  doesn't load: `Config::validate`'s error names the profile and the field
+  and says why, and `atem runtime check` and `atem status`'s `Agent
+  hosting:` line show it as any load error (use `model`/`models`,
+  `env_file` or Claude Code's user settings instead);
+- a Claude Code launch whose arguments pass one anyway (the agent's
+  environment's `CLAUDE_CLI_ARGS`, a profile's or a local launch's) is
+  refused before its spawn: a remote, delegated or on-message launch with
+  `settings_args` (its report `refused` with the code, the launch `failed`
+  with a detail), a local `atem agent launch claude --settings …` with a
+  message, no worker started.
+
+`settings_key` stays for a key found in Claude Code's settings (§2).
 
 These fields are launch settings, under the profile `revision` rule of
 [agent-hosting.md](agent-hosting.md) §2 ("Reloads"): raise `revision` when
@@ -77,17 +98,9 @@ by `env` or `oauth`; a host set up for them uses `none`.
 provider configuration.
 
 **`oauth`.** The provider key names are removed from the agent's
-environment whatever `env_file` or the runtime's environment holds. A profile
-whose `args` pass Claude Code a settings file (`--settings`, `--settings=…`)
-takes no `oauth` launch: that file could set a key, and no check below reads
-it. Such a launch is refused `settings_args`, its own code (Astation's ask,
-#120 7899896242; a key found in a settings file is `settings_key`, another
-cause): `host_launch` naming `oauth` (or defaulting to it) records the
-launch and answers it `failed` at once, its `detail` "auth mode `oauth` is
-not available: the profile's args pass `--settings`", its report `refused`
-`settings_args`, nothing resolved or started; a launch whose environment's
-`CLAUDE_CLI_ARGS` passes one, and a local or delegated launch of such a
-profile, is refused `settings_args` before its spawn. A relative `HOME`,
+environment whatever `env_file` or the runtime's environment holds. No
+settings file reaches the agent through its arguments (§1, "No `--settings`
+for Claude Code": `settings_args` in every mode). A relative `HOME`,
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `XDG_CONFIG_HOME` is made absolute
 against the launch's workspace, where the agent resolves it, since the
 checks and the login below may run elsewhere.
@@ -144,12 +157,10 @@ names. Only the source and the delivery differ: the key comes from the
 account's Atem Credentials (the workspace's project scope, then global)
 instead of the host, and it reaches the agent through a per-session local
 proxy instead of its environment. As for `oauth`, the provider key names are
-removed from the agent's environment, the settings check runs (a key, a
-helper or a base URL in a settings file refuses it `settings_key`), and a
-profile whose `args` pass `--settings` takes no `credentials` launch
-(`settings_args`, as for `oauth`: answered `failed` at once, "auth mode
-`credentials` is not available: the profile's args pass `--settings`").
-Then the credential is resolved before the spawn (the
+removed from the agent's environment and the settings check runs (a key, a
+helper or a base URL in a settings file refuses it `settings_key`; no
+settings file reaches it through its arguments, §1). Then the credential
+is resolved before the spawn (the
 check `key`); a refusal spawns nothing and is one of `no_key`,
 `cred_locked` (the host's cred agent locked or not running: refused at
 once, no unlock asked), `cred_no_grant`, `cred_integrity` or
@@ -204,10 +215,9 @@ Two optional fields, omitted when absent: `auth` (`env`, `oauth`, `none` or
 as well as `host.workspaces`; the client core gates it. A mode or model the
 profile doesn't approve (a profile without `auth` approves only `none`), or a
 model named for a profile without `models`, is `forbidden` (`auth mode is not approved by the profile`,
-`model is not approved by the profile`). `oauth` and `credentials` for a
-profile whose `args` pass `--settings` (§2) are no `forbidden`: the launch
-is recorded and answered `failed` at once with the mode's detail, its
-report `refused` `settings_args`. Both enter the request digest, so a
+`model is not approved by the profile`). A launch whose arguments pass
+`--settings` (§1) is accepted and refused before its spawn, its report
+`refused` `settings_args`. Both enter the request digest, so a
 repeated `request_id` with other values is `request_id_reused`.
 
 ### `host_launch_report`
@@ -241,8 +251,9 @@ sign-in just failed), so a launch can be signed in from another device:
 - `refusal`: with `check: "refused"`, one of `no_key`, `settings_key` (a
   key, a key helper or, for `credentials`, a base URL found in a settings
   file the check reads, or a key the host set up for the CLI),
-  `settings_args` (the profile's `args`, or the environment's
-  `CLAUDE_CLI_ARGS`, pass `--settings`: `oauth` and `credentials`),
+  `settings_args` (Claude Code's arguments pass `--settings`: the
+  environment's `CLAUDE_CLI_ARGS`, a profile's own not loading; any mode,
+  §1; the launch's `detail` says so),
   `sign_in_failed`, `sign_in_expired`, `sign_in_link_rejected`,
   `sign_in_canceled`, and for `credentials` `cred_locked`, `cred_no_grant`,
   `cred_integrity`, `cred_unavailable` (e2e-encryption.md "The

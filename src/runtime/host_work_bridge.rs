@@ -2719,13 +2719,6 @@ impl HostBridge {
                 };
                 let mode = p.auth_mode(*auth).map_err(unapproved)?;
                 let launch_model = p.launch_model(model.as_deref()).map_err(unapproved)?;
-                // A settings file in its args, which no settings check
-                // reads, could set a key: no `oauth` or `credentials` for
-                // it (§2), refused `settings_args` below.
-                let settings_args = p
-                    .passes_settings()
-                    .then(|| crate::runtime::agent_auth::settings_arg_refusal(mode))
-                    .flatten();
                 // A launch naming neither digests as before them.
                 let digest = match (auth, model) {
                     (None, None) => serde_json::to_vec(&(
@@ -2758,40 +2751,6 @@ impl HostBridge {
                 }
                 if *expires_at <= wall || *expires_at > wall.saturating_add(hw::MAX_LIFETIME_MS) {
                     return Err("invalid_request".into());
-                }
-                // Its `--settings` (§2, §3): recorded `failed` at once, its
-                // report `refused` `settings_args` with its mode and model,
-                // nothing resolved, reserved or started; the answer its
-                // status, its `detail` naming the mode.
-                if let Some(why) = settings_args {
-                    let mut report = LaunchAuth::pending(mode, launch_model);
-                    report.refused(atem_client::session::agent_options::Refusal::SettingsArgs);
-                    let record = LaunchRecord {
-                        principal: principal.clone(),
-                        profile_id: p.id.clone(),
-                        profile_revision: p.revision,
-                        expires_at: *expires_at,
-                        digest,
-                        status: LaunchStatus {
-                            request_id: request_id.clone(),
-                            session_id: SessionId::new().to_string(),
-                            process_gen: uuid::Uuid::new_v4().to_string(),
-                            state: LaunchState::Failed,
-                            detail: Some(why.into()),
-                        },
-                        workspace: None,
-                        report: Some(report),
-                    };
-                    store
-                        .reserve_launch(&record)
-                        .map_err(crate::runtime::store_busy::store_busy("launched"))?;
-                    eprintln!(
-                        "atem runtime: launch {request_id} refused before its spawn: {}",
-                        atem_client::session::agent_options::Refusal::SettingsArgs.as_str()
-                    );
-                    return Ok(ResultBody::Launch {
-                        launch: record.status,
-                    });
                 }
                 if cx.sessions.values().filter(|s| s.is_live()).count()
                     + self.work.pending.len()

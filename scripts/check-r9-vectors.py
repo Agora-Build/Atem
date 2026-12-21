@@ -9838,9 +9838,9 @@ def check_host_work_agent_options(file, data, report):
         reports = [c for c in results if c["result"]["result"]["kind"] == "launch_report"]
         modes = lambda c: c["result"]["result"]["report"].get("auth", {}) if isinstance(c["result"]["result"].get("report"), dict) else {}
         case.check(any(c["valid"] and modes(c) == {"mode": "none", "check": "not_checked"} for c in reports), "a none report not checked read")
-        # A profile's args passing --settings has its own refusal in both
-        # modes that refuse it, apart from a key found in settings.
-        for mode in ("oauth", "credentials"):
+        # The agent's arguments passing --settings have their own refusal in
+        # every mode, apart from a key found in settings.
+        for mode in sorted(AUTH_MODES):
             case.check(
                 any(c["valid"] and modes(c) == {"mode": mode, "check": "refused"} and c["result"]["result"]["report"].get("refusal") == "settings_args" for c in reports),
                 f"a {mode} report refused settings_args read",

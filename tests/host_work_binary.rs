@@ -6626,15 +6626,16 @@ fn walkdir(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// A profile whose `args` pass `--settings` takes no `credentials` or
-/// `oauth` launch (designs/agent-auth.md §2, §3), refused with its own code,
-/// `settings_args`, never a text to match: `host_launch` answers the launch
-/// `failed` at once with the mode's detail, its report is `refused`
-/// `settings_args` (a key found in settings stays `settings_key`), the same
-/// request again answers the same, and nothing is started; the profile's
-/// `none` still launches.
+/// Claude Code takes no `--settings` from Atem's callers (designs/agent-auth.md
+/// §1): Atem passes it its own settings file, which a second one would
+/// replace or be ignored beside. A Claude profile whose `args` pass one
+/// doesn't load (`atem runtime check` and `atem status` name the profile,
+/// the field and why); a launch whose arguments pass one through its
+/// environment's `CLAUDE_CLI_ARGS` is accepted, then refused with its own
+/// code, `settings_args`, before its spawn in every mode (its report
+/// `refused`, the launch `failed` with a detail), nothing started.
 #[test]
-fn a_profile_passing_settings_refuses_credentials_and_oauth_settings_args() {
+fn claude_takes_no_settings_from_a_profile_or_its_cli_args() {
     let mut rig = Rig::prepared("claude", |_| {});
     let dir = rig.sandbox.dir.path().to_path_buf();
     let bin =
@@ -6642,11 +6643,12 @@ fn a_profile_passing_settings_refuses_credentials_and_oauth_settings_args() {
     let env_file = dir.join("set.json");
     private(
         &env_file,
-        &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": rig.fake}).to_string(),
+        &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": rig.fake,
+                "CLAUDE_CLI_ARGS": "--verbose --settings /etc/agent.json"})
+        .to_string(),
     );
-    private(
-        &rig.sandbox.config().join("runtime.toml"),
-        &format!(
+    let toml = |args: &str| {
+        format!(
             r#"
 version = 2
 enabled = true
@@ -6657,58 +6659,70 @@ revision = 1
 label = "Set"
 provider = "claude"
 principals = ["member:{MAC}"]
-env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
+env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "CLAUDE_CLI_ARGS"]
 env_file = {env_file:?}
-auth = ["credentials", "oauth", "none"]
-args = ["--settings", "/etc/agent.json"]
+auth = ["none", "env", "oauth", "credentials"]
+{args}
 "#,
             workspaces = support::workspaces_toml(&rig.sandbox.home),
             env_file = env_file.to_str().unwrap()
-        ),
+        )
+    };
+    let config = rig.sandbox.config().join("runtime.toml");
+    private(
+        &config,
+        &toml(r#"args = ["--settings", "/etc/agent.json"]"#),
     );
+    let (out, err, ok) = rig.sandbox.atem(&["runtime", "check"]);
+    assert!(!ok, "{out}{err}");
+    assert!(
+        err.contains("profile `set`: args may not pass `--settings`: Atem passes Claude Code its own settings file"),
+        "{err}"
+    );
+    let (status, _, _) = rig.sandbox.atem(&["status"]);
+    let hosting = status
+        .lines()
+        .find(|l| l.starts_with("Agent hosting:"))
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!(
+        hosting.contains("profile `set`: args may not pass `--settings`"),
+        "{hosting}"
+    );
+
+    private(&config, &toml(""));
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let home = rig.sandbox.home.clone();
-    for mode in ["credentials", "oauth"] {
+    for mode in ["none", "env", "oauth", "credentials"] {
         let rid = uuid();
         let request = json!({"op":"host_launch","host":host(),"request_id":rid,
             "profile_id":"set","profile_revision":1,
             "expires_at":r9log::host_now().wall_ms+15*60_000,
             "workspace":home_workspace(&home),"auth":mode});
         let answer = launch_answer(|| dev.request(&mut r, request.clone()));
-        let launch = &answer["result"]["launch"];
-        assert_eq!(launch["state"], "failed", "{answer}");
+        assert_eq!(answer["result"]["launch"]["state"], "starting", "{answer}");
+        let report = report_until(&mut dev, &mut r, &rid, |v| v["auth"]["check"] != "pending");
         assert_eq!(
-            launch["detail"],
-            format!("auth mode `{mode}` is not available: the profile's args pass `--settings`"),
-            "{answer}"
-        );
-        let report = launch_report(&mut dev, &mut r, &rid);
-        assert_eq!(
-            report["result"]["report"],
+            report,
             json!({"request_id":rid,"auth":{"mode":mode,"check":"refused"},
                 "refusal":"settings_args"}),
-            "{report}"
+            "{mode}"
         );
-        let again = dev.request(&mut r, request.clone());
-        assert_eq!(again["result"], answer["result"], "{again}");
-        let query = dev.request(
+        let launch = dev.request(
             &mut r,
             json!({"op":"host_launch_query","host":host(),"request_id":rid}),
+        )["result"]["launch"]
+            .clone();
+        assert_eq!(launch["state"], "failed", "{launch}");
+        assert!(
+            launch["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("pass `--settings`")),
+            "{launch}"
         );
-        assert_eq!(query["result"], answer["result"], "{query}");
     }
     assert!(!rig.fake.join("argv").exists(), "the agent started");
-    let rid = uuid();
-    let request = json!({"op":"host_launch","host":host(),"request_id":rid,
-        "profile_id":"set","profile_revision":1,
-        "expires_at":r9log::host_now().wall_ms+15*60_000,
-        "workspace":home_workspace(&home),"auth":"none"});
-    let answer = launch_answer(|| dev.request(&mut r, request.clone()));
-    assert_eq!(answer["result"]["launch"]["state"], "starting", "{answer}");
-    let launched = dev.launched(&mut r, &rid);
-    assert_eq!(launched["state"], "started", "{launched}");
 }
 
 /// A locked (here: not running) cred agent refuses a `credentials` launch

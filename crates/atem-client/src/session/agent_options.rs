@@ -155,10 +155,11 @@ pub enum Refusal {
     /// base URL in a settings file the settings check reads, or (`oauth`)
     /// a status check finding a key the host set up.
     SettingsKey,
-    /// `oauth` or `credentials`: the profile's `args` (or the arguments
-    /// the agent's environment puts first, `CLAUDE_CLI_ARGS`) pass Claude
-    /// Code a settings file (`--settings`, `--settings=…`) that no check
-    /// reads (designs/agent-auth.md §2).
+    /// Any mode, Claude Code: its arguments (the ones the agent's
+    /// environment puts first, `CLAUDE_CLI_ARGS`; a profile's own `args`
+    /// passing one don't load) pass it a settings file (`--settings`,
+    /// `--settings=…`), which would replace Atem's own (its chat and
+    /// approval hooks) or be ignored (designs/agent-auth.md §1).
     SettingsArgs,
     SignInFailed,
     SignInExpired,

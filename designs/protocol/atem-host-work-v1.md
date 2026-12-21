@@ -257,15 +257,14 @@ existing result gains a field.
   `model` is a model name, 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]`. Both are
   omitted when absent, never `null` or empty. A mode or model the profile
   doesn't approve is `forbidden` with its detail (`auth mode is not approved
-  by the profile`, `model is not approved by the profile`). `oauth` and
-  `credentials` (named, or the profile's default) for a profile whose
-  `args` pass `--settings` are refused with their own code (Astation's ask,
-  #120 7899896242): the launch is recorded and answered `failed` at once,
-  its `detail` "auth mode `oauth` is not available: the profile's args pass
-  `--settings`" (the same naming `credentials`), and its report `refused`
-  with `refusal: "settings_args"` (a key found in settings stays
-  `settings_key`); nothing is resolved or started, and the same request
-  again answers the same.
+  by the profile`, `model is not approved by the profile`). Claude Code
+  takes no `--settings` from Atem's callers (../agent-auth.md §1: Atem
+  passes it its own settings file): a profile whose `args` pass one doesn't
+  load, and a launch whose arguments pass one anyway (the environment's
+  `CLAUDE_CLI_ARGS`) is accepted, then refused before its spawn in every
+  mode with its own code (Astation's ask, #120 7899896242): its report
+  `refused` with `refusal: "settings_args"` (a key found in settings stays
+  `settings_key`), the launch `failed` with a detail.
 - `host_agent_options` answers `agent_options`: the profiles `host_profiles`
   lists, in its order, each once and at most 64. Each has exactly
   `profile_id`, `profile_revision`, `auth` (1–4 distinct modes, `["none"]`

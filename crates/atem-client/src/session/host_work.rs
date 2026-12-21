@@ -2402,11 +2402,14 @@ mod tests {
             ("agent_options_model_not_in_models", false),
             ("launch_report_none_not_checked", true),
             ("launch_report_refused_no_key", true),
-            // A key found in settings, and a profile's args passing
-            // `--settings` (designs/agent-auth.md §2): two refusals.
+            // A key found in settings, and the agent's arguments passing
+            // `--settings` in any mode (designs/agent-auth.md §1, §2): two
+            // refusals.
             ("launch_report_refused_settings_key", true),
             ("launch_report_refused_settings_args", true),
             ("launch_report_credentials_refused_settings_args", true),
+            ("launch_report_none_refused_settings_args", true),
+            ("launch_report_env_refused_settings_args", true),
             // The `credentials` mode (e2e-encryption.md "The `credentials`
             // launch mode"): its check `key` and its refusals; no
             // `unlocking` (a locked cred agent is refused at once).

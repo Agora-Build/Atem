@@ -94,27 +94,36 @@ impl std::fmt::Display for Unapproved {
 
 impl std::error::Error for Unapproved {}
 
-/// The `detail` of an `oauth` launch of a profile whose `args` pass
-/// `--settings`, refused `settings_args` (`host_launch` answers it
-/// `failed` at once, its report `refused`): a settings file the agent reads
-/// that no settings check sees, which can set a key or `apiKeyHelper`.
-pub const OAUTH_SETTINGS_ARG: &str =
-    "auth mode `oauth` is not available: the profile's args pass `--settings`";
+/// Why Claude Code takes no `--settings` from Atem's callers (§1): Atem
+/// passes it its own settings file (the chat and approval hooks), and a
+/// second `--settings` would replace that file (the session silently
+/// without chat and approvals) or be ignored; Atem merges no settings
+/// files. A profile's `args` passing one don't load ([`profile_problem`]);
+/// a launch whose arguments pass one (the environment's `CLAUDE_CLI_ARGS`,
+/// a local launch's own) is refused before its spawn, in every mode
+/// (`settings_args`).
+pub const SETTINGS_ARGS_WHY: &str = "Atem passes Claude Code its own settings file (`--settings`, its chat and approval hooks), which a second one would replace or be ignored beside";
 
-/// The same for a `credentials` launch: such a file could set a key or a
-/// base URL that takes the agent past its key proxy.
-pub const CREDENTIALS_SETTINGS_ARG: &str =
-    "auth mode `credentials` is not available: the profile's args pass `--settings`";
+/// What to use instead of `--settings` ([`SETTINGS_ARGS_WHY`]).
+pub const SETTINGS_ARGS_INSTEAD: &str =
+    "use `model`/`models`, `env_file` or Claude Code's user settings instead";
 
-/// The `detail` of a launch in a mode whose `args` pass `--settings`
-/// ([`Profile::passes_settings`]), refused `settings_args`: `oauth` and
-/// `credentials` take none (§2); `None` for any other mode.
-pub fn settings_arg_refusal(mode: AuthMode) -> Option<&'static str> {
-    match mode {
-        AuthMode::Oauth => Some(OAUTH_SETTINGS_ARG),
-        AuthMode::Credentials => Some(CREDENTIALS_SETTINGS_ARG),
-        AuthMode::Env | AuthMode::None => None,
-    }
+/// The `detail` of a remote launch refused `settings_args` before its
+/// spawn (`host_launch_query`; its report names the code).
+pub const SETTINGS_ARGS_DETAIL: &str = "the agent's arguments pass `--settings` (`CLAUDE_CLI_ARGS`): Atem passes Claude Code its own settings file for chat and approvals";
+
+/// A local launch of Claude Code whose arguments pass `--settings` (its
+/// own, or `CLAUDE_CLI_ARGS` in its environment): refused, nothing started.
+pub const LOCAL_SETTINGS_ARGS: &str = "Claude Code can't be launched with `--settings` (in its arguments or `CLAUDE_CLI_ARGS`): Atem passes it its own settings file for chat and approvals; use Claude Code's user settings instead";
+
+/// Whether a Claude Code launch with `env` (its launch environment, whose
+/// `CLAUDE_CLI_ARGS` the worker puts first) and `args` passes Claude Code a
+/// settings file ([`SETTINGS_ARGS_WHY`]): refused before its spawn.
+pub fn claude_args_pass_settings(env: &LaunchEnv, args: &[String]) -> bool {
+    let first = crate::claude_client::ClaudeClient::from_env(&env.to_os())
+        .launch_args()
+        .to_vec();
+    passes_settings(&first) || passes_settings(args)
 }
 
 /// What a mode's environment leaves the launch to do (§2).
@@ -130,9 +139,9 @@ pub enum ModeCheck {
     NotChecked,
     /// `oauth`: run [`oauth_check`] before launching.
     SignIn,
-    /// `oauth` or `credentials` for a profile whose `args` pass
-    /// `--settings` ([`Profile::passes_settings`]): refused
-    /// (`settings_args`).
+    /// Claude Code, any mode, its arguments passing `--settings` (the
+    /// environment's `CLAUDE_CLI_ARGS`: a profile's `args` passing it don't
+    /// load): refused (`settings_args`, [`SETTINGS_ARGS_WHY`]).
     SettingsArg,
     /// `credentials` (Claude Code): the settings check (§2), then the
     /// account's credential resolved before the spawn
@@ -212,14 +221,6 @@ impl Profile {
         args
     }
 
-    /// Whether its `args` pass Claude Code a settings file (`--settings`,
-    /// `--settings=…`): one no settings check reads, so an `oauth` launch
-    /// is refused. At the spawn the arguments `CLAUDE_CLI_ARGS` puts first
-    /// count too ([`effective_args`]).
-    pub fn passes_settings(&self) -> bool {
-        passes_settings(&self.args)
-    }
-
     /// The agent's environment under `mode` (from [`Profile::auth_mode`]):
     /// [`Profile::env`], with the provider key names removed for `oauth`,
     /// and the check the mode leaves. `none` is exactly [`Profile::env`].
@@ -236,7 +237,11 @@ impl Profile {
         let provider =
             Provider::from_alias(&self.provider).ok_or_else(|| anyhow!("unknown provider"))?;
         let mut env = self.env_with(var)?;
+        // Claude Code's `--settings` in the arguments the worker puts first
+        // (a profile's own don't load): refused in every mode (§1).
+        let settings = provider == Provider::Claude && passes_settings(&effective_args(self, &env));
         let check = match mode {
+            _ if settings => ModeCheck::SettingsArg,
             AuthMode::None => ModeCheck::None,
             AuthMode::Env => match provider {
                 Provider::Claude if holds_key(&env) => ModeCheck::Key,
@@ -246,11 +251,7 @@ impl Profile {
             AuthMode::Oauth => {
                 let names = key_names(provider);
                 env.0.retain(|(name, _)| !names.contains(&name.as_str()));
-                if passes_settings(&effective_args(self, &env)) {
-                    ModeCheck::SettingsArg
-                } else {
-                    ModeCheck::SignIn
-                }
+                ModeCheck::SignIn
             }
             // As `oauth` (e2e-encryption.md "The `credentials` launch
             // mode", "Before the spawn"): the provider key names out,
@@ -262,11 +263,7 @@ impl Profile {
                 }
                 env.0
                     .retain(|(name, _)| !CLAUDE_KEY_NAMES.contains(&name.as_str()));
-                if passes_settings(&effective_args(self, &env)) {
-                    ModeCheck::SettingsArg
-                } else {
-                    ModeCheck::Credentials
-                }
+                ModeCheck::Credentials
             }
         };
         Ok(ModeEnv { mode, env, check })
@@ -328,6 +325,11 @@ pub(super) fn profile_problem(p: &Profile) -> Option<String> {
         {
             return Some(format!("model `{model}` is not in models"));
         }
+    }
+    if p.provider == "claude" && passes_settings(&p.args) {
+        return Some(format!(
+            "args may not pass `--settings`: {SETTINGS_ARGS_WHY}; {SETTINGS_ARGS_INSTEAD}"
+        ));
     }
     if (p.model.is_some() || p.models.is_some())
         && let Some(flag) = model_flag(&p.args, p.provider == "codex")

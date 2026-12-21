@@ -2551,7 +2551,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 91);
+  eq(requests.answers.length, 90);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2699,15 +2699,16 @@ check("host work: routes results read as the core reads them (host_routes)", () 
 // (workspace_list, workspace_browse_subdirectory, workspace_delete,
 // recover_launch and launch_report, whose id, host, directory, workspace and
 // launch every result of that kind names): it answers exactly when it is
-// valid. A launch's refusal is a string: settings_args (a profile's args
-// passing --settings) apart from settings_key (a key found in settings).
+// valid. A launch's refusal is a string: settings_args (the agent's
+// arguments passing --settings, in every mode) apart from settings_key (a
+// key found in settings).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
     ["workspaces", "workspace_list", 73],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
-    ["launch_report", "launch_report", 76],
+    ["launch_report", "launch_report", 78],
   ]) {
     const request = requests.cases.find((c) => c.name === name).message;
     eq(m.hostWorkRequestValid(str(request)), true, name);
@@ -2719,7 +2720,7 @@ check("host work: workspace results read as the core reads them (host.workspaces
   const refused = requests.results
     .filter((c) => c.valid && c.result.result.kind === "launch_report" && c.result.result.report.refusal === "settings_args")
     .map((c) => [c.result.result.report.auth.mode, c.result.result.report.auth.check]);
-  eq(refused, [["oauth", "refused"], ["credentials", "refused"]], "settings_args");
+  eq(refused, [["oauth", "refused"], ["credentials", "refused"], ["none", "refused"], ["env", "refused"]], "settings_args");
 });
 
 // host_routes' workspace form (include_workspace: true; Astation's choice,

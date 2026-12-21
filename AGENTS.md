@@ -94,7 +94,7 @@ src/
 │   ├── commands.rs      #   `atem agent launch|attach|list|stop` as runtime clients; `atem message …` and the owner's `atem task list --unknown|resolve` (only to a running runtime)
 │   ├── broker.rs        #   BrokerSession per session: worker connection, screen mirror, chat state, activity, input epoch, exit
 │   ├── adopt.rs         #   spawn workers; adopt survivors (session id + process generation + OS start time), else interrupted/recovery_required
-│   ├── agent_auth.rs    #   a profile's sign-in modes and models (designs/agent-auth.md §1, §2): `auth`/`model`/`models` rules (the core's `AuthMode` and model-name check), each mode's environment (`launch_env`: `oauth` removes the provider key names and is refused for a profile whose `args` pass `--settings`, `env` needs an Anthropic key for Claude), the settings check (managed, user and, when the workspace's configuration loads, its settings; regular files only, never a FIFO) and the provider status check (`oauth_check`: Codex's exact login lines; in the workspace only when its configuration loads, else in a fresh private directory, `private_dir`; output reduced to a category), the model argument; `decide` turns a launch's mode into spawn, refuse or sign in (§2, §4)
+│   ├── agent_auth.rs    #   a profile's sign-in modes and models (designs/agent-auth.md §1, §2): `auth`/`model`/`models` rules (the core's `AuthMode` and model-name check), each mode's environment (`launch_env`: `oauth` removes the provider key names, `env` needs an Anthropic key for Claude, and a Claude launch whose arguments pass `--settings` (`CLAUDE_CLI_ARGS`) is refused `settings_args` in every mode; a Claude profile whose `args` pass it doesn't load, `profile_problem`), the settings check (managed, user and, when the workspace's configuration loads, its settings; regular files only, never a FIFO) and the provider status check (`oauth_check`: Codex's exact login lines; in the workspace only when its configuration loads, else in a fresh private directory, `private_dir`; output reduced to a category), the model argument; `decide` turns a launch's mode into spawn, refuse or sign in (§2, §4)
 │   ├── dotenv.rs        #   a profile's `env_file` read as dotenv (agent-auth.md §1): `.env` names not starting with `{`, strict `NAME=value` lines, errors naming the line, never its text
 │   ├── key_proxy.rs     #   the `credentials` mode's per-session key proxy (designs/agent-auth.md §2 and e2e-encryption.md "The `credentials` launch mode", #237; run by the session's worker, `worker_creds.rs`): 127.0.0.1 only, `Host` and a 256-bit session token checked, the real key from a `KeySource` injected (`x-api-key` or `Authorization: Bearer`; #237's key and base-URL rules), allowed paths and methods only (405 otherwise), bodies streamed both ways, no redirects, an upstream 401 invalidates the key at most once in 10 s, the upstream client rebuilt when the key changes; tests use a fake http upstream (`allow_http_loopback`, test builds only)
 │   ├── sign_in.rs       #   the terminal a provider CLI is signed in with (agent-auth.md §4): `claude auth login --claudeai|--console|--sso` or `codex login --device-auth` in a terminal of `pty_open`'s (close-on-exec from its opening; its own session and process group, the terminal its controlling TTY), exit and group kill through `pty_session`'s helpers (`child_state`, `signal_group`), the master non-blocking (writes with a deadline, a reader that stops); the first `https://` link (an OSC 8 target, a wrapped line joined) on the core's domain list, Codex's user code, Claude's code written back with Enter apart; output kept bounded only until read, never logged, `Debug` without the link or a code
@@ -499,8 +499,11 @@ hosting on) serves `host_agent_options`, `host_launch_report` and
 digest). `env` refuses a Claude launch without an Anthropic key (`no_key`);
 `oauth` removes the provider key names, refuses a key in Claude Code's managed,
 user or (when it loads) workspace settings or an API-key Codex login (`settings_key`),
-refuses a profile whose `args` pass `--settings` with its own code (`settings_args`, also
-`credentials`; `host_launch` answers it `failed` at once, its report `refused`), and runs the CLI's status check
+and runs the CLI's status check. Claude Code takes no `--settings` from Atem's callers in
+any mode (Atem passes it its own settings file, chat and approvals): a Claude profile whose
+`args` pass one doesn't load, a launch whose arguments pass one (`CLAUDE_CLI_ARGS`) is refused
+`settings_args` before its spawn, and a local `atem agent launch claude --settings …` with a
+message, no worker started. The status check runs
 (in the workspace only when its configuration loads, else in a private
 directory) off the async thread before the spawn. A signed-out CLI's login
 (`claude auth login`, `codex login --device-auth`) runs in a terminal of its
@@ -519,8 +522,8 @@ a draft until their Enter is written); the descriptor shows `model`, `models`
 and `sign_in: "needed"` when Claude Code answers `Not logged in · Please run
 /login`. **`credentials`** (Claude Code only; `runtime/cred_launch.rs`,
 `worker_creds.rs`, `key_proxy.rs`; e2e-encryption.md "The `credentials` launch
-mode"): as `oauth`, the provider key names out and the settings check (a
-profile passing `--settings` is `forbidden`); then, before the spawn and off
+mode"): as `oauth`, the provider key names out and the settings check (no
+`--settings` in its arguments: `settings_args`); then, before the spawn and off
 the async thread, the account's Anthropic credential for the workspace's
 project (`creds::cmd::refresh_anthropic`; a project that couldn't be read is
 `cred_unavailable`), refused at once `cred_locked` with the cred agent locked

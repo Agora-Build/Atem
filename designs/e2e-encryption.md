@@ -4611,10 +4611,10 @@ for Astation's confirmation):
 - **Which launches.** Every launch of a profile listing `credentials`:
   `host_launch` (naming it or defaulting to it), a local route's or a host
   sender's launch on message, a delegated sender's launch. A Codex profile
-  listing it doesn't load; a profile whose `args` pass `--settings` takes
-  no `credentials` launch (refused `settings_args`, answered `failed` at
-  once with "auth mode `credentials` is not available: the profile's args
-  pass `--settings`", agent-auth.md §2), as `oauth`. The
+  listing it doesn't load, as doesn't a Claude profile whose `args` pass
+  `--settings`; a launch whose arguments pass one anyway
+  (`CLAUDE_CLI_ARGS`) is refused `settings_args` before anything is read,
+  in every mode (agent-auth.md §1). The
   settings check also refuses a settings file setting `ANTHROPIC_BASE_URL`
   (it is one of the provider key names): it would take the agent past its
   proxy.

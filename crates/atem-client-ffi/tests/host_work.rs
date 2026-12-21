@@ -168,7 +168,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 91);
+    assert_eq!(cases.len(), 90);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -554,7 +554,7 @@ fn every_workspace_result_reads_as_the_vectors_say() {
         ("launch", "recover_launch", 22),
         // A launch's report (designs/agent-auth.md §3): its refusal a
         // string the core reads, `settings_args` among them.
-        ("launch_report", "launch_report", 76),
+        ("launch_report", "launch_report", 78),
     ] {
         let request = named(request);
         assert!(host_work_request_valid(request.to_string()), "{kind}");
@@ -575,7 +575,8 @@ fn every_workspace_result_reads_as_the_vectors_say() {
             );
         }
     }
-    // `settings_args`, in both modes that refuse it, read as valid reports.
+    // `settings_args`, in every mode (Claude Code takes no `--settings`
+    // from Atem's callers), read as valid reports.
     let refused: Vec<(&str, &str)> = file["results"]
         .as_array()
         .unwrap()
@@ -592,7 +593,12 @@ fn every_workspace_result_reads_as_the_vectors_say() {
         .collect();
     assert_eq!(
         refused,
-        [("oauth", "refused"), ("credentials", "refused")],
+        [
+            ("oauth", "refused"),
+            ("credentials", "refused"),
+            ("none", "refused"),
+            ("env", "refused")
+        ],
         "{refused:?}"
     );
 }

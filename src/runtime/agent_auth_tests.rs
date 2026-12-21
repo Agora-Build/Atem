@@ -338,7 +338,7 @@ fn credentials_is_for_claude_profiles_only() {
 /// spawn"): every Claude Code provider key name out, whatever the profile's
 /// environment holds (the worker adds the proxy's two); its check runs the
 /// settings check, then the credential is resolved by its caller; a
-/// profile passing `--settings` is refused `settings_key`.
+/// profile passing `--settings` doesn't load (every mode's rule).
 #[test]
 fn a_credentials_launch_drops_the_key_names_and_checks_settings() {
     let dir = tempfile::tempdir().unwrap();
@@ -359,22 +359,15 @@ fn a_credentials_launch_drops_the_key_names_and_checks_settings() {
     for name in CODEX_KEY_NAMES.iter().chain(&["OTHER", "HOME"]) {
         assert!(names(&env.env).contains(name), "{name}");
     }
-    let settings = profile(
+    let refused = problem(
         "claude",
         "auth = [\"credentials\"]\nargs = [\"--settings\", \"/etc/agent.json\"]",
+    )
+    .expect("a profile passing --settings doesn't load");
+    assert!(
+        refused.contains("profile `agent`: args may not pass `--settings`"),
+        "{refused}"
     );
-    assert_eq!(
-        settings
-            .launch_env_with(AuthMode::Credentials, |_| None)
-            .unwrap()
-            .check,
-        ModeCheck::SettingsArg
-    );
-    assert_eq!(
-        super::settings_arg_refusal(AuthMode::Credentials),
-        Some(super::CREDENTIALS_SETTINGS_ARG)
-    );
-    assert_eq!(super::settings_arg_refusal(AuthMode::Env), None);
 }
 
 #[test]
@@ -561,25 +554,29 @@ fn oauth_removes_the_provider_key_names() {
     }
 }
 
-/// A profile whose `args` pass Claude Code a settings file (`--settings`,
-/// `--settings=…`) is refused in `oauth`: no settings check reads that
-/// file. Other modes don't care.
+/// A Claude profile whose `args` pass Claude Code a settings file
+/// (`--settings`, `--settings=…`) doesn't load, whatever its modes (none
+/// listed included): Atem passes Claude Code its own settings file, which a
+/// second would replace or be ignored beside. The error names the profile,
+/// the field and why, and what to use instead. A Codex profile isn't
+/// concerned, nor other arguments.
 #[test]
-fn oauth_refuses_a_settings_file_in_the_args() {
+fn a_claude_profile_passing_settings_doesnt_load() {
     for args in [r#"["--settings", "/s.json"]"#, r#"["--settings=/s.json"]"#] {
-        let p = profile(
-            "claude",
-            &format!("auth = [\"oauth\", \"none\"]\nargs = {args}"),
-        );
-        assert!(p.passes_settings(), "{args}");
-        let oauth = p.launch_env_with(AuthMode::Oauth, |_| None).unwrap();
-        assert_eq!(oauth.check, ModeCheck::SettingsArg, "{args}");
-        let none = p.launch_env_with(AuthMode::None, |_| None).unwrap();
-        assert_eq!(none.check, ModeCheck::None, "{args}");
+        for auth in ["", "auth = [\"none\"]", "auth = [\"oauth\", \"env\"]"] {
+            let error = problem("claude", &format!("{auth}\nargs = {args}"))
+                .unwrap_or_else(|| panic!("{args} {auth}: loads"));
+            assert!(
+                error.starts_with("profile `agent`: args may not pass `--settings`: "),
+                "{error}"
+            );
+            assert!(error.contains(super::SETTINGS_ARGS_WHY), "{error}");
+            assert!(error.contains(super::SETTINGS_ARGS_INSTEAD), "{error}");
+        }
+        assert_eq!(problem("codex", &format!("args = {args}")), None, "{args}");
     }
     for args in [r#"["--setting-sources", "user"]"#, r#"["--verbose"]"#, "[]"] {
         let p = profile("claude", &format!("auth = [\"oauth\"]\nargs = {args}"));
-        assert!(!p.passes_settings(), "{args}");
         let oauth = p.launch_env_with(AuthMode::Oauth, |_| None).unwrap();
         assert_eq!(oauth.check, ModeCheck::SignIn, "{args}");
     }
@@ -1603,8 +1600,9 @@ fn relative_credential_locations_resolve_against_the_launch_directory() {
 
 /// The arguments the worker puts first (`CLAUDE_CLI_ARGS`,
 /// `CODEX_CLI_ARGS`) count as the profile's `args` do (m3): `--settings`
-/// there refuses `oauth`, and a model flag there is refused beside `model`
-/// or `models`, naming the variable, never its value.
+/// there refuses a Claude launch in every mode (`settings_args`), and a
+/// model flag there is refused beside `model` or `models`, naming the
+/// variable, never its value.
 #[test]
 fn the_cli_args_variables_count_as_args() {
     let dir = tempfile::tempdir().unwrap();
@@ -1619,15 +1617,28 @@ fn the_cli_args_variables_count_as_args() {
             ),
         )
     };
-    let settings = with_file(
+    for flag in ["--settings=/etc/agent.json", "--settings /etc/agent.json"] {
+        let settings = with_file(
+            "claude",
+            r#"auth = ["oauth", "none", "env", "credentials"]"#,
+            &format!(r#"{{"CLAUDE_CLI_ARGS": "--verbose {flag}"}}"#),
+        );
+        for mode in [
+            AuthMode::Oauth,
+            AuthMode::None,
+            AuthMode::Env,
+            AuthMode::Credentials,
+        ] {
+            let env = settings.launch_env_with(mode, |_| None).unwrap();
+            assert_eq!(env.check, ModeCheck::SettingsArg, "{flag} {mode:?}");
+        }
+    }
+    let plain = with_file(
         "claude",
-        r#"auth = ["oauth", "none"]"#,
-        r#"{"CLAUDE_CLI_ARGS": "--verbose --settings=/etc/agent.json"}"#,
+        r#"auth = ["none"]"#,
+        r#"{"CLAUDE_CLI_ARGS": "--verbose --setting-sources user"}"#,
     );
-    assert!(!settings.passes_settings(), "not in args");
-    let oauth = settings.launch_env_with(AuthMode::Oauth, |_| None).unwrap();
-    assert_eq!(oauth.check, ModeCheck::SettingsArg);
-    let none = settings.launch_env_with(AuthMode::None, |_| None).unwrap();
+    let none = plain.launch_env_with(AuthMode::None, |_| None).unwrap();
     assert_eq!(none.check, ModeCheck::None);
     for (provider, var, flag) in [
         ("claude", "CLAUDE_CLI_ARGS", "--model=opus"),
