@@ -523,7 +523,10 @@ async fn missing_encryption_key_keeps_sync_operations_queued() {
     let outcome = run_sync(&store, Some(&knowledge), &context, &options).await.unwrap();
     assert!(outcome.relay_error);
     assert!(
-        outcome.notes.iter().any(|note| note.contains(crate::memory::account_keys::MISSING_KEY)),
+        outcome
+            .notes
+            .iter()
+            .any(|note| note.contains(crate::memory::account_keys::MISSING_KEY)),
         "{:?}",
         outcome.notes
     );
@@ -577,13 +580,20 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
         let mut relay = state.lock().unwrap();
         let seq = relay.next_seq;
         relay.next_seq += 1;
-        relay.memories.push(fact("mem-planted", Scope::Global, "", planted, seq));
+        relay
+            .memories
+            .push(fact("mem-planted", Scope::Global, "", planted, seq));
     }
-    let context = EncryptionContext::for_astation_with(ASTATION, &device.paths, device.agent.clone()).unwrap();
+    let context =
+        EncryptionContext::for_astation_with(ASTATION, &device.paths, device.agent.clone())
+            .unwrap();
     assert_eq!(context.mode, EncryptionMode::Enabling);
     assert!(!context.plain_readable(), "a rotation reads no plain text");
     let error = format!("{:#}", knowledge.pull_memories(0).await.unwrap_err());
-    assert!(error.contains("plain-text") && error.contains("key rotation"), "{error}");
+    assert!(
+        error.contains("plain-text") && error.contains("key rotation"),
+        "{error}"
+    );
     // Never applied: a sync's pull refuses the page.
     let store = Store::open_in_memory().unwrap();
     let ctx = Ctx {
@@ -593,7 +603,14 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
         allow_tracked: false,
     };
     std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
-    let outcome = run_sync(&store, Some(&knowledge), &ctx, &SyncOptions { harvest: false }).await.unwrap();
+    let outcome = run_sync(
+        &store,
+        Some(&knowledge),
+        &ctx,
+        &SyncOptions { harvest: false },
+    )
+    .await
+    .unwrap();
     assert!(outcome.relay_error, "{:?}", outcome.notes);
     assert!(store.get_memory("mem-planted").unwrap().is_none());
     let block = std::fs::read_to_string(ctx.home.join(".claude/CLAUDE.md")).unwrap_or_default();
@@ -605,10 +622,22 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     vault.verify_encryption_migration().await.unwrap();
     {
         let relay = state.lock().unwrap();
-        let row = relay.memories.iter().find(|row| row.id == "mem-planted").unwrap();
+        let row = relay
+            .memories
+            .iter()
+            .find(|row| row.id == "mem-planted")
+            .unwrap();
         assert_eq!(row.content, planted, "held, never sealed");
-        let seed = relay.memories.iter().find(|row| row.id == "mem-seed").unwrap();
-        assert!(seed.content.starts_with(&format!("e1.{NEW_KID}.")), "{}", seed.content);
+        let seed = relay
+            .memories
+            .iter()
+            .find(|row| row.id == "mem-seed")
+            .unwrap();
+        assert!(
+            seed.content.starts_with(&format!("e1.{NEW_KID}.")),
+            "{}",
+            seed.content
+        );
     }
     let report = device.agent.migration_report(NEW_KID).unwrap();
     assert_eq!(report.kid, NEW_KID);

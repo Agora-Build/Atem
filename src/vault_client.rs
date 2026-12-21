@@ -227,7 +227,9 @@ impl VaultClient {
         let astation_id = self.astation_id.clone();
         let with = self.encryption_with.clone();
         crate::memory::cred_agent::blocking(move || match with {
-            Some((paths, agent)) => EncryptionContext::for_astation_with(&astation_id, &paths, agent),
+            Some((paths, agent)) => {
+                EncryptionContext::for_astation_with(&astation_id, &paths, agent)
+            }
             None => EncryptionContext::for_astation(&astation_id),
         })
         .await
@@ -399,7 +401,9 @@ impl VaultClient {
         let mut prepared_ahead = false;
         loop {
             if prepared_ahead {
-                encryption.blocking(|encryption| encryption.confirm_current()).await?;
+                encryption
+                    .blocking(|encryption| encryption.confirm_current())
+                    .await?;
             }
             let Some(next) = snapshot.next() else {
                 post(vault_id, body).await?;

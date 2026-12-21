@@ -265,10 +265,7 @@ fn an_episode_hints_each_custodian_once() {
     rig.relay_in(&cpush::push_ack(&[hs[0].identity()]));
     rig.advance(10_000);
     let out = rig.relay_out();
-    let left: Vec<String> = hints(&rig, &out[0])
-        .iter()
-        .map(recipient)
-        .collect();
+    let left: Vec<String> = hints(&rig, &out[0]).iter().map(recipient).collect();
     assert_eq!(left, [MAC]);
 }
 
@@ -333,10 +330,7 @@ fn a_promoted_custodian_is_hinted_and_a_demoted_one_refused() {
     assert_eq!(hs.iter().map(recipient).collect::<Vec<_>>(), ["dev-phone"]);
     rig.advance(10_000);
     let out = rig.relay_out();
-    let again: Vec<String> = hints(&rig, &out[0])
-        .iter()
-        .map(recipient)
-        .collect();
+    let again: Vec<String> = hints(&rig, &out[0]).iter().map(recipient).collect();
     assert_eq!(again, [MAC, "dev-phone"]);
     rig.advance(1000);
     rig.connect("ch-keeper", keeper());

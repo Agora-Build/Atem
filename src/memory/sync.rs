@@ -1288,9 +1288,16 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         // Ops the agent sealed in an earlier request: still unlocked, and
         // still under the kid that counts (K rotation v2)? A moved kid seals
         // the chunk again, never sends it under the older one.
-        let (wire, state) = match if unchecked { client.confirm_sealed(&state).await } else { Ok(true) } {
+        let (wire, state) = match if unchecked {
+            client.confirm_sealed(&state).await
+        } else {
+            Ok(true)
+        } {
             Ok(true) => (wire, state),
-            Ok(false) => match client.seal_ops(named.iter().map(|(_, op)| op.clone()).collect()).await {
+            Ok(false) => match client
+                .seal_ops(named.iter().map(|(_, op)| op.clone()).collect())
+                .await
+            {
                 Ok((now, sealed)) => (sealed.into_iter().map(|(_, wire)| wire).collect(), now),
                 Err(e) => return group_failed(store, e, &chunk, is_mem, out),
             },
@@ -1307,7 +1314,10 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         let posted = if let Some(&(through, _)) = next.last() {
             ahead.through = through;
             let (ns, ops): (Vec<i64>, Vec<PendingOp>) = next.into_iter().unzip();
-            let (posted, sealed) = tokio::join!(client.post_ops(&wire, is_mem), client.seal_ops_in(&context, ops));
+            let (posted, sealed) = tokio::join!(
+                client.post_ops(&wire, is_mem),
+                client.seal_ops_in(&context, ops)
+            );
             match sealed {
                 Ok((state, sealed)) => ahead.add(state, &ns, sealed),
                 Err(e) => ahead_failed = Some(e),
@@ -1336,12 +1346,19 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                         // sealed waits for the unlocked check, so a lock
                         // while the chunk was in flight stops it.
                         Ok((now, renamed)) if reusable(sent, &state, &renamed[0], &now) => {
-                            let current = if sealed_by_agent(sent, &state) { client.confirm_sealed(&state).await } else { Ok(true) };
+                            let current = if sealed_by_agent(sent, &state) {
+                                client.confirm_sealed(&state).await
+                            } else {
+                                Ok(true)
+                            };
                             match current {
                                 Ok(true) => Ok((now, vec![sealed.clone()])),
                                 // The kid moved since: sealed again.
-                                Ok(false) => client.seal_ops(vec![one[0].1.clone()]).await
-                                    .map(|(now, ops)| (now, ops.into_iter().map(|(_, wire)| wire).collect())),
+                                Ok(false) => client.seal_ops(vec![one[0].1.clone()]).await.map(
+                                    |(now, ops)| {
+                                        (now, ops.into_iter().map(|(_, wire)| wire).collect())
+                                    },
+                                ),
                                 Err(e) => Err(e),
                             }
                         }

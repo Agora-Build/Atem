@@ -75,7 +75,8 @@ pub fn load(path: &std::path::Path) -> std::result::Result<Retired, FloorError> 
             )));
         }
     };
-    let unreadable = |why: &str| FloorError::Damaged(format!("{} doesn't read: {why}", path.display()));
+    let unreadable =
+        |why: &str| FloorError::Damaged(format!("{} doesn't read: {why}", path.display()));
     let file: RetiredFile =
         serde_json::from_slice(&raw).map_err(|error| unreadable(&error.to_string()))?;
     if file.version != 1 {
@@ -84,7 +85,9 @@ pub fn load(path: &std::path::Path) -> std::result::Result<Retired, FloorError> 
     let mut retired = Retired::new();
     for (account, kids) in file.accounts {
         if kids.len() > MAX_KEPT
-            || kids.iter().any(|kid| !atem_client::credentials::statements::kid_ok(kid))
+            || kids
+                .iter()
+                .any(|kid| !atem_client::credentials::statements::kid_ok(kid))
             || kids.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(unreadable(&format!(
@@ -217,7 +220,10 @@ mod tests {
         // left as it is: tried again, never rebuilt (review 1 of PR B, M1).
         std::fs::remove_file(&paths.retired_kids).unwrap();
         std::fs::create_dir(&paths.retired_kids).unwrap();
-        assert!(matches!(load(&paths.retired_kids), Err(FloorError::Unread(_))));
+        assert!(matches!(
+            load(&paths.retired_kids),
+            Err(FloorError::Unread(_))
+        ));
         assert!(raise(&paths, "acct", &set(&["89abcdef"]), &all, &set(&[])).is_err());
         assert!(paths.retired_kids.is_dir());
         std::fs::remove_dir(&paths.retired_kids).unwrap();

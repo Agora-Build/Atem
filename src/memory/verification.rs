@@ -475,7 +475,10 @@ pub(crate) fn set_aside_damaged_book(paths: &CredPaths) -> Result<Option<String>
         let aside = paths.dir.join(format!("keys.damaged-{ms}.json"));
         crate::memory::crypto::write_private(&aside, &serde_json::to_vec_pretty(book)?)?;
         store.clear_keys();
-        eprintln!("atem: the damaged key book was set aside as {}", aside.display());
+        eprintln!(
+            "atem: the damaged key book was set aside as {}",
+            aside.display()
+        );
         line = Some(format!(
             "the account key book in cred/state.json didn't read; it was set aside as {} and a fresh one started",
             aside.display()
@@ -532,7 +535,9 @@ fn pairing_items(
     grants: &[serde_json::Value],
     warnings: &mut Vec<String>,
 ) -> (Option<serde_json::Value>, Vec<serde_json::Value>) {
-    use atem_client::account_key::{AccountStateV2, KGrantV2, KGrantWire, KeyMode, SignedStatement};
+    use atem_client::account_key::{
+        AccountStateV2, KGrantV2, KGrantWire, KeyMode, SignedStatement,
+    };
     use atem_client::session::keys::MAX_GRANTS;
     let unknown = |what: &str, signer: &str| {
         format!(
@@ -1453,7 +1458,10 @@ mod ceremony_tests {
         )
         .unwrap();
         let warning = outcome.warning.unwrap();
-        assert!(warning.contains("signer_unknown: dev-stranger"), "{warning}");
+        assert!(
+            warning.contains("signer_unknown: dev-stranger"),
+            "{warning}"
+        );
         assert!(warning.contains("2 key grants beyond 8"), "{warning}");
         let key = outcome.key.unwrap();
         assert_eq!(key.state, None, "an enabling from the link doesn't count");
@@ -1471,10 +1479,14 @@ mod ceremony_tests {
         };
         assert!(context.decrypt_memory(plain).is_err(), "plain text refused");
         // The manager's same state over the channel counts.
-        let signed = atem_client::account_key::SignedStatement::from_json(replayed.as_ref().unwrap())
-            .unwrap();
+        let signed =
+            atem_client::account_key::SignedStatement::from_json(replayed.as_ref().unwrap())
+                .unwrap();
         let done = agent.key_put(Some(&signed), &[]).unwrap();
-        assert_eq!(done.report.status.state, Some(atem_client::account_key::KeyMode::Enabling));
+        assert_eq!(
+            done.report.status.state,
+            Some(atem_client::account_key::KeyMode::Enabling)
+        );
     }
 
     /// I2 (review 1 of PR B): a damaged key book stops `K` until the next
@@ -1493,7 +1505,14 @@ mod ceremony_tests {
         make_current(&paths, &fake, "0123abcd");
         make_current(&paths, &fake, "89abcdef");
         let on = state(&fake, EncryptionMode::On, Some("89abcdef"), 2);
-        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "89abcdef", [8; 32]);
+        let grant = seal_k_grant(
+            &fake,
+            "acct",
+            "dev-1",
+            certificate.device_pub,
+            "89abcdef",
+            [8; 32],
+        );
         complete_verification(
             &paths,
             &agent,
@@ -1505,13 +1524,21 @@ mod ceremony_tests {
         )
         .unwrap();
         assert_eq!(agent.key_status().unwrap().status.retired, ["0123abcd"]);
-        let mut store: Value = serde_json::from_slice(&std::fs::read(&paths.trust).unwrap()).unwrap();
+        let mut store: Value =
+            serde_json::from_slice(&std::fs::read(&paths.trust).unwrap()).unwrap();
         store["keys"]["applied"] = serde_json::json!("damaged");
         std::fs::write(&paths.trust, serde_json::to_vec(&store).unwrap()).unwrap();
         let stopped = format!("{:#}", agent.key_status().unwrap_err());
         assert!(stopped.contains("key book"), "{stopped}: {KEYS_UNREADABLE}");
         let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 8, 3);
-        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "89abcdef", [8; 32]);
+        let grant = seal_k_grant(
+            &fake,
+            "acct",
+            "dev-1",
+            certificate.device_pub,
+            "89abcdef",
+            [8; 32],
+        );
         let outcome = complete_verification(
             &paths,
             &agent,
@@ -1536,7 +1563,12 @@ mod ceremony_tests {
         assert_eq!(aside.len(), 1);
         // `atem unpair`'s reset: no book, no floor.
         reset_key_state(&paths).unwrap();
-        assert!(TrustStore::load_from(&paths.trust).unwrap().keys().is_none());
+        assert!(
+            TrustStore::load_from(&paths.trust)
+                .unwrap()
+                .keys()
+                .is_none()
+        );
         assert!(!paths.retired_kids.exists());
     }
 

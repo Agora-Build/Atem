@@ -57,6 +57,8 @@ mod host_enc_rotation_tests;
 mod host_enc_tests;
 #[cfg(test)]
 mod host_senders_status_tests;
+#[cfg(test)]
+mod keys_tests;
 pub mod peek;
 pub mod push;
 #[cfg(test)]
@@ -67,8 +69,6 @@ mod revoked;
 pub mod route;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod keys_tests;
 #[cfg(test)]
 mod unlock_tests;
 

@@ -70,7 +70,8 @@ impl HostBridge {
                 // failure) holds it too.
                 !report.status.locked
                     && (report.status.need.is_some()
-                        || (report.status.state == Some(atem_client::account_key::KeyMode::Enabling)
+                        || (report.status.state
+                            == Some(atem_client::account_key::KeyMode::Enabling)
                             && report.migration.is_none()))
             })
     }
@@ -140,7 +141,11 @@ impl HostBridge {
         // open episode ends, as custody reads an absent agent; any other
         // failure changes nothing.
         let status = match &self.keys.unreadable {
-            None => self.keys.report.as_ref().map(|report| report.status.clone()),
+            None => self
+                .keys
+                .report
+                .as_ref()
+                .map(|report| report.status.clone()),
             Some(crate::runtime::keys::carrier::Unread::NoAgent) => {
                 self.keys.report.as_ref().map(|report| {
                     let mut status = report.status.clone();

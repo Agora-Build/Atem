@@ -574,7 +574,10 @@ impl KnowledgeClient {
         let encryption = crate::memory::cred_agent::blocking(move || {
             let (paths, agent) = match with {
                 Some(with) => with,
-                None => (crate::paths::CredPaths::default_paths(), crate::memory::cred_agent::default_agent()),
+                None => (
+                    crate::paths::CredPaths::default_paths(),
+                    crate::memory::cred_agent::default_agent(),
+                ),
             };
             if live {
                 EncryptionContext::for_astation_live(&astation_id, &paths, agent)
@@ -595,7 +598,10 @@ impl KnowledgeClient {
     /// would be sealed now (`named_ops`; project_names.json is read only
     /// when some op has a project pulled as a hash). An op sealed earlier
     /// goes out as sealed only while both are unchanged (`sync::reusable`).
-    pub async fn seal_state(&self, ops: Vec<PendingOp>) -> Result<(SealState, Vec<PendingOp>), ApiError> {
+    pub async fn seal_state(
+        &self,
+        ops: Vec<PendingOp>,
+    ) -> Result<(SealState, Vec<PendingOp>), ApiError> {
         let encryption = self.encryption().await?;
         self.seal_state_in(&encryption, ops)
     }
@@ -607,7 +613,11 @@ impl KnowledgeClient {
     }
 
     /// [`KnowledgeClient::seal_state`] under `encryption`.
-    pub fn seal_state_in(&self, encryption: &EncryptionContext, ops: Vec<PendingOp>) -> Result<(SealState, Vec<PendingOp>), ApiError> {
+    pub fn seal_state_in(
+        &self,
+        encryption: &EncryptionContext,
+        ops: Vec<PendingOp>,
+    ) -> Result<(SealState, Vec<PendingOp>), ApiError> {
         let named = named_ops(encryption, ops)?;
         Ok((SealState::of(encryption), named))
     }
@@ -623,7 +633,11 @@ impl KnowledgeClient {
     }
 
     /// [`KnowledgeClient::seal_ops`] under `encryption`.
-    pub async fn seal_ops_in(&self, encryption: &EncryptionContext, ops: Vec<PendingOp>) -> Result<(SealState, Vec<(PendingOp, Value)>), ApiError> {
+    pub async fn seal_ops_in(
+        &self,
+        encryption: &EncryptionContext,
+        ops: Vec<PendingOp>,
+    ) -> Result<(SealState, Vec<(PendingOp, Value)>), ApiError> {
         let state = SealState::of(encryption);
         let sealed = encryption.blocking(move |encryption| {
             let ops = named_ops(encryption, ops)?;
@@ -871,8 +885,14 @@ impl KnowledgeClient {
         // C1: in a rotation, a plain row is the relay's: held, never sealed
         // (and left out of the read-back), so a planted row can neither be
         // laundered under the new kid nor stall the rotation.
-        let held_memories = memories.iter().filter(|row| encryption.holds_memory(row)).count();
-        let held_skills = skills.iter().filter(|row| encryption.holds_skill(row)).count();
+        let held_memories = memories
+            .iter()
+            .filter(|row| encryption.holds_memory(row))
+            .count();
+        let held_skills = skills
+            .iter()
+            .filter(|row| encryption.holds_skill(row))
+            .count();
         if held_memories + held_skills > 0 {
             eprintln!(
                 "atem: the key rotation's migration held {held_memories} memory and {held_skills} skill rows the relay served in plain text (never sealed, never applied)"
@@ -931,7 +951,9 @@ impl KnowledgeClient {
                 return Err(ApiError::Encryption("a migration batch lost rows".into()));
             }
             if !prepared_now {
-                encryption.blocking(|encryption| encryption.confirm_current()).await?;
+                encryption
+                    .blocking(|encryption| encryption.confirm_current())
+                    .await?;
             }
             let ops: Vec<Value> = ready.drain(..end - sent).collect();
             // Prepare the next group while this POST is in flight, once what is

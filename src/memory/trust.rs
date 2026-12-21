@@ -686,7 +686,10 @@ mod tests {
         value["astations"][ASTATION]["account_state"] =
             serde_json::json!({"statement": "AA==", "signature": "AA=="});
         let read: TrustStore = serde_json::from_value(value).unwrap();
-        assert_eq!(read.verified(ASTATION).unwrap().safety_code, "DDDD-EEEE-FFFF");
+        assert_eq!(
+            read.verified(ASTATION).unwrap().safety_code,
+            "DDDD-EEEE-FFFF"
+        );
     }
 
     /// A fresh storage kid is never the current one nor one to avoid.

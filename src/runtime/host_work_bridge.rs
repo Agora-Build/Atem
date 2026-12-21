@@ -82,8 +82,6 @@ mod collab_launch_bridge;
 mod custody_pass;
 #[path = "custody/unlock_pass.rs"]
 mod custody_unlock_pass;
-#[path = "keys/pass.rs"]
-mod keys_pass;
 #[path = "delegated/admit_native.rs"]
 mod delegated_admit_native;
 #[path = "delegated/admit_pass.rs"]
@@ -92,6 +90,8 @@ mod delegated_admit_pass;
 mod delegated_dispatch;
 #[path = "delegated/feed_pass.rs"]
 mod delegated_feed_pass;
+#[path = "keys/pass.rs"]
+mod keys_pass;
 pub(super) use delegated_feed_pass::sync_clocks;
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
