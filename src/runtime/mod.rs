@@ -19,6 +19,7 @@ pub mod host_bridge;
 pub mod host_clock;
 pub mod host_work;
 pub mod key_proxy;
+pub mod keys;
 pub mod op_client;
 pub mod ops;
 pub mod project_scope;

@@ -1,0 +1,256 @@
+//! K rotation v2's carrier on the runtime (`host.keys`, session-v1 R9.16;
+//! e2e-encryption.md "K rotation v2 (#234)", "The `host.keys` carrier"): a
+//! custodian's `key_get` and `key_put` (handed over by the r9 host, which
+//! read them and checked the caller), and the runtime's own reads of what
+//! counts, each answered by the cred agent off the pass, one at a time, on
+//! a thread of its own (custody's `AgentSource`: the running agent, never
+//! started for it):
+//!
+//! - `key_get` → `key_info` from the agent's `KeyStatus` (what counts at the
+//!   committed head, the migration report its book serves, the host's
+//!   device id and pinned device key);
+//! - `key_put` → `key_put_result`, each item as the agent judged it (no
+//!   memo, Atem's reading R-12: a resend is judged again);
+//! - a refresh (`KeyStatus`, or `KeyReconcile` when the committed head
+//!   moved) → the status the pass decides its hints by.
+//!
+//! An agent that isn't running, or fails, answers a custodian `busy`
+//! (`the cred agent is unavailable`).
+use std::collections::VecDeque;
+use std::sync::{Arc, mpsc};
+
+use atem_client::session::keys::{BUSY_AGENT, KeyInfo, KeyPutResult, KeysError};
+
+use crate::memory::cred_agent::KeyReport;
+use crate::runtime::custody::jobs::AgentSource;
+use crate::session_protocol::r9::{KeysCall, KeysOp};
+
+/// An answer for the custodian on `attachment`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub attachment: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What a finished job gives the pass.
+#[derive(Debug)]
+pub enum Done {
+    /// An answer to a custodian's op, and what counts after it (a put's,
+    /// or the status a get read), when the agent said.
+    Answered(Reply, Option<KeyReport>),
+    /// A refresh: what counts now, or why the agent couldn't say.
+    Status(Result<KeyReport, String>),
+}
+
+enum Job {
+    Call(KeysCall),
+    Refresh { reconcile: bool },
+}
+
+/// The agent's jobs, one at a time (the module docs).
+pub struct Carrier {
+    source: Arc<dyn AgentSource>,
+    queue: VecDeque<Job>,
+    running: bool,
+    tx: mpsc::Sender<Done>,
+    rx: mpsc::Receiver<Done>,
+}
+
+impl Carrier {
+    pub fn new(source: Arc<dyn AgentSource>) -> Carrier {
+        let (tx, rx) = mpsc::channel();
+        Carrier {
+            source,
+            queue: VecDeque::new(),
+            running: false,
+            tx,
+            rx,
+        }
+    }
+
+    /// Another agent source (tests).
+    #[cfg(test)]
+    pub fn set_source(&mut self, source: Arc<dyn AgentSource>) {
+        self.source = source;
+    }
+
+    /// A custodian's op, queued for the agent.
+    pub fn call(&mut self, call: KeysCall) {
+        self.queue.push_back(Job::Call(call));
+        self.start_next();
+    }
+
+    /// A read of what counts (`reconcile`: the pending items judged again
+    /// first, the committed head having moved), unless one is queued.
+    pub fn refresh(&mut self, reconcile: bool) {
+        for job in self.queue.iter_mut() {
+            if let Job::Refresh { reconcile: queued } = job {
+                *queued |= reconcile;
+                return;
+            }
+        }
+        self.queue.push_back(Job::Refresh { reconcile });
+        self.start_next();
+    }
+
+    /// Whether nothing is queued or with the agent.
+    pub fn idle(&self) -> bool {
+        self.queue.is_empty() && !self.running
+    }
+
+    /// The jobs that finished since the last poll; the next one started.
+    pub fn poll(&mut self) -> Vec<Done> {
+        let done: Vec<Done> = self.rx.try_iter().collect();
+        if !done.is_empty() {
+            self.running = false;
+        }
+        self.start_next();
+        done
+    }
+
+    fn start_next(&mut self) {
+        if self.running {
+            return;
+        }
+        let Some(job) = self.queue.pop_front() else {
+            return;
+        };
+        self.running = true;
+        let (source, tx) = (self.source.clone(), self.tx.clone());
+        #[cfg(test)]
+        let carried = crate::test_profile::carry();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            let _scope = carried.enter();
+            let failed = |job: &Job| match job {
+                Job::Call(call) => Done::Answered(busy(call), None),
+                Job::Refresh { .. } => Done::Status(Err("the cred agent's request failed".into())),
+            };
+            let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(source.as_ref(), &job)
+            })) {
+                Ok(done) => done,
+                Err(_) => failed(&job),
+            };
+            let _ = tx.send(done);
+        });
+    }
+}
+
+/// `busy` (`the cred agent is unavailable`) for `call`.
+fn busy(call: &KeysCall) -> Reply {
+    Reply {
+        attachment: call.attachment.clone(),
+        bytes: KeysError::Busy(BUSY_AGENT)
+            .to_error(Some(re_of(call)))
+            .to_bytes(),
+    }
+}
+
+fn re_of(call: &KeysCall) -> &str {
+    match &call.op {
+        KeysOp::Get(get) => &get.id,
+        KeysOp::Put(put) => &put.id,
+    }
+}
+
+/// `job` against the agent `source` finds.
+fn run(source: &dyn AgentSource, job: &Job) -> Done {
+    let Some(agent) = source.agent() else {
+        return match job {
+            Job::Call(call) => Done::Answered(busy(call), None),
+            Job::Refresh { .. } => Done::Status(Err("the cred agent isn't running".into())),
+        };
+    };
+    match job {
+        Job::Refresh { reconcile } => {
+            let report = if *reconcile {
+                agent.key_reconcile()
+            } else {
+                agent.key_status()
+            };
+            Done::Status(report.map_err(|error| format!("{error:#}")))
+        }
+        Job::Call(call) => match &call.op {
+            KeysOp::Get(get) => match agent.key_status() {
+                Ok(report) => {
+                    match KeyInfo::of_status(
+                        &get.id,
+                        &report.device_id,
+                        &report.device_pub,
+                        &report.status,
+                        report.migration.as_ref(),
+                    ) {
+                        Ok(info) => Done::Answered(
+                            Reply {
+                                attachment: call.attachment.clone(),
+                                bytes: info.to_json().to_string().into_bytes(),
+                            },
+                            Some(report),
+                        ),
+                        Err(why) => {
+                            log(&format!(
+                                "key_get from {}: the agent's status doesn't make a key_info ({why})",
+                                call.manager
+                            ));
+                            Done::Answered(busy(call), Some(report))
+                        }
+                    }
+                }
+                Err(error) => {
+                    log(&format!(
+                        "key_get from {}: the cred agent couldn't say ({error:#})",
+                        call.manager
+                    ));
+                    Done::Answered(busy(call), None)
+                }
+            },
+            KeysOp::Put(put) => match agent.key_put(put.state.as_ref(), &put.grants) {
+                Ok(done) => {
+                    let outcomes: Vec<&str> = done
+                        .state
+                        .iter()
+                        .chain(&done.grants)
+                        .map(|r| r.outcome.as_str())
+                        .collect();
+                    log(&format!(
+                        "key_put from {}: {}",
+                        call.manager,
+                        outcomes.join(", ")
+                    ));
+                    match KeyPutResult::new(&put.id, done.state, done.grants) {
+                        Ok(result) => Done::Answered(
+                            Reply {
+                                attachment: call.attachment.clone(),
+                                bytes: result.to_json().to_string().into_bytes(),
+                            },
+                            Some(done.report),
+                        ),
+                        Err(why) => {
+                            log(&format!(
+                                "key_put from {}: the agent's results don't make a key_put_result ({why})",
+                                call.manager
+                            ));
+                            Done::Answered(busy(call), Some(done.report))
+                        }
+                    }
+                }
+                Err(error) => {
+                    log(&format!(
+                        "key_put from {}: the cred agent couldn't judge it ({error:#})",
+                        call.manager
+                    ));
+                    Done::Answered(busy(call), None)
+                }
+            },
+        },
+    }
+}
+
+fn log(line: &str) {
+    eprintln!("atem runtime: keys: {line}");
+}
+
+#[cfg(test)]
+#[path = "carrier_tests.rs"]
+mod tests;

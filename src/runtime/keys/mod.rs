@@ -1,0 +1,231 @@
+//! K rotation v2 on the runtime (e2e-encryption.md "K rotation v2 (#234)"):
+//! the cred agent judges and keeps; the runtime carries.
+//!
+//! - [`carrier`]: a custodian's `key_get` and `key_put` (`host.keys`, on its
+//!   end-to-end channel, which authenticates this host by its
+//!   `host_channel_key`) answered by the agent off the pass, and the
+//!   runtime's own reads of what counts;
+//! - [`need`]: when the host asks the managers for what it lacks (the
+//!   `key_needed` push hint's episodes, Atem's reading R-14);
+//! - the migration under the counting `enabling` state: run off the pass
+//!   once the host holds its key, then the agent's report kept, which the
+//!   next hint asks `on` for (`memory::migration::migrate_and_report`).
+//!
+//! `keys/pass.rs` (`impl HostBridge`) is the glue, each pass after the
+//! unlock carrier's: the committed head moved → the agent reconciles; the
+//! status read on every change and every [`REFRESH_MS`]; the hints opened
+//! and closed; a migration run when due.
+pub mod carrier;
+pub mod need;
+
+use std::sync::{Arc, mpsc};
+
+use atem_client::account_key::{KeyMode, MigrationReport};
+use atem_client::membership::Head;
+
+use crate::memory::cred_agent::KeyReport;
+use crate::runtime::custody::jobs::AgentSource;
+
+/// How often the runtime reads what counts with nothing changed (a moved
+/// head, a custodian's put and a migration read it at once): an unlock
+/// shows within this.
+pub const REFRESH_MS: u64 = 15_000;
+
+/// How long after a migration pass that failed the next one is tried.
+pub const MIGRATION_RETRY_MS: u64 = 10 * 60_000;
+
+/// What runs this host's migration under the counting `enabling` state
+/// (blocking, on a thread of its own): the report kept, `None` when there
+/// was nothing to migrate, or why it failed.
+pub trait Migrator: Send + Sync {
+    fn migrate(&self) -> Result<Option<MigrationReport>, String>;
+}
+
+/// The runtime's migrator: the profile's relay data through the running
+/// cred agent (`memory::migration::migrate_and_report`), on a runtime of
+/// its own.
+pub struct RelayMigrator {
+    pub src: crate::profile::Sources,
+    pub source: Arc<dyn AgentSource>,
+}
+
+impl Migrator for RelayMigrator {
+    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+        let agent: Arc<dyn crate::memory::cred_agent::CredAgentApi> = self
+            .source
+            .agent()
+            .map(Arc::from)
+            .ok_or_else(|| "the cred agent isn't running".to_string())?;
+        let paired = crate::auth::pairing_session_in(&self.src)
+            .map_err(|_| crate::auth::pairing_gate_message("The key migration"))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("{error}"))?;
+        runtime
+            .block_on(crate::memory::migration::migrate_and_report(
+                &paired.astation_id,
+                &self.src,
+                agent,
+            ))
+            .map_err(|error| format!("{error:#}"))
+    }
+}
+
+/// No migration (a runtime without a profile, unit tests).
+pub struct NoMigrator;
+
+impl Migrator for NoMigrator {
+    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+        Ok(None)
+    }
+}
+
+/// The migration's state on the runtime.
+pub struct Migration {
+    migrator: Arc<dyn Migrator>,
+    /// The kid a pass runs under, and its answer when it comes.
+    running: Option<(
+        String,
+        mpsc::Receiver<Result<Option<MigrationReport>, String>>,
+    )>,
+    /// The last pass that ended: its kid, when (host wall ms), whether it
+    /// kept a report.
+    last: Option<(String, u64, bool)>,
+}
+
+impl Migration {
+    pub fn new(migrator: Arc<dyn Migrator>) -> Migration {
+        Migration {
+            migrator,
+            running: None,
+            last: None,
+        }
+    }
+
+    /// Another migrator (tests).
+    #[cfg(test)]
+    pub fn set_migrator(&mut self, migrator: Arc<dyn Migrator>) {
+        self.migrator = migrator;
+    }
+
+    /// Whether a pass is due under `report` at `now`: the counting state
+    /// is `enabling` for the current kid, its `K` held, no report served
+    /// yet, none running, and none under this kid ended in the last
+    /// [`MIGRATION_RETRY_MS`] (a pass that kept a report is never run again
+    /// for its kid while the report is served).
+    pub fn due(&self, report: &KeyReport, now: u64) -> Option<String> {
+        let status = &report.status;
+        let kid = status.current_kid.clone()?;
+        let ready = status.state == Some(KeyMode::Enabling)
+            && !status.locked
+            && status.held.contains(&kid)
+            && report.migration.is_none()
+            && self.running.is_none();
+        let recent = self.last.as_ref().is_some_and(|(last, at, _)| {
+            *last == kid && now < at.saturating_add(MIGRATION_RETRY_MS)
+        });
+        (ready && !recent).then_some(kid)
+    }
+
+    /// Starts a pass under `kid` on a thread of its own.
+    pub fn start(&mut self, kid: String) {
+        let (tx, rx) = mpsc::channel();
+        let migrator = self.migrator.clone();
+        log(&format!("a migration pass under {kid} started"));
+        #[cfg(test)]
+        let carried = crate::test_profile::carry();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            let _scope = carried.enter();
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| migrator.migrate()))
+                    .unwrap_or_else(|_| Err("the migration pass failed".into()));
+            let _ = tx.send(result);
+        });
+        self.running = Some((kid, rx));
+    }
+
+    /// A pass that ended since the last poll (at `now`): whether it kept a
+    /// report (what counts is read again then).
+    pub fn poll(&mut self, now: u64) -> Option<bool> {
+        let (kid, rx) = self.running.as_ref()?;
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err("the migration pass ended".into()),
+        };
+        let kid = kid.clone();
+        self.running = None;
+        let kept = match result {
+            Ok(Some(report)) => {
+                log(&format!(
+                    "the migration under {} is read back; its report is kept for the managers",
+                    report.kid
+                ));
+                true
+            }
+            Ok(None) => {
+                log(&format!("no migration under {kid} was due"));
+                false
+            }
+            Err(why) => {
+                log(&format!(
+                    "the migration pass under {kid} failed ({why}); tried again in {} minutes",
+                    MIGRATION_RETRY_MS / 60_000
+                ));
+                false
+            }
+        };
+        self.last = Some((kid, now, kept));
+        Some(kept)
+    }
+
+    /// Whether a pass runs now (tests).
+    #[cfg(test)]
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
+/// The runtime's keys state (the module docs).
+pub struct Keys {
+    pub carrier: carrier::Carrier,
+    pub tracker: need::NeedTracker,
+    pub migration: Migration,
+    /// What counts, as last read from the agent.
+    pub report: Option<KeyReport>,
+    /// Why the last read failed, if it did (the agent not running).
+    pub unreadable: Option<String>,
+    /// The committed head the last refresh was asked at: a moved head
+    /// reconciles.
+    pub read_at: Option<Head>,
+    /// When the next refresh is due (host wall ms).
+    pub next_refresh: u64,
+    /// The custodians hinted in the open episode, by device id (`atem
+    /// status`).
+    pub asked: Vec<String>,
+}
+
+impl Keys {
+    pub fn new(source: Arc<dyn AgentSource>, migrator: Arc<dyn Migrator>) -> Keys {
+        Keys {
+            carrier: carrier::Carrier::new(source),
+            tracker: need::NeedTracker::new(),
+            migration: Migration::new(migrator),
+            report: None,
+            unreadable: None,
+            read_at: None,
+            next_refresh: 0,
+            asked: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn log(line: &str) {
+    eprintln!("atem runtime: keys: {line}");
+}
+
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;
