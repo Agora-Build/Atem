@@ -112,3 +112,60 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
     assert!(wait(&mut migration, 20 + MIGRATION_RETRY_MS));
     assert_eq!(*scripted.runs.lock().unwrap(), 2);
 }
+
+/// `atem status`'s `Memory key:` value, each case from a fixed status.
+#[test]
+fn each_memory_key_line() {
+    let line =
+        |state, held, migration, asked| status_line(&report(state, held, migration).status, asked);
+    assert_eq!(
+        line(Some(KeyMode::On), true, false, None),
+        format!("{KID} (on)")
+    );
+    assert_eq!(
+        line(Some(KeyMode::Enabling), true, false, None),
+        format!("{KID} (migrating to it)")
+    );
+    assert_eq!(
+        line(Some(KeyMode::Enabling), true, true, None),
+        format!("{KID} (migrated; waiting for a manager's on)")
+    );
+    assert_eq!(
+        line(None, false, false, Some(2)),
+        format!("waiting for a manager (this host lacks key {KID}; 2 managers asked)")
+    );
+    assert_eq!(
+        line(None, false, false, Some(1)),
+        format!("waiting for a manager (this host lacks key {KID}; 1 manager asked)")
+    );
+    assert_eq!(
+        line(None, false, false, None),
+        format!("waiting for a manager (this host lacks key {KID})")
+    );
+    let mut waiting = report(None, true, false).status;
+    waiting.need = Some(KeyNeed::State);
+    waiting.pending = 2;
+    assert_eq!(
+        status_line(&waiting, None),
+        format!("waiting for a manager's signed state (key {KID}), 2 items pending")
+    );
+    let mut none = report(None, false, false).status;
+    none.current_kid = None;
+    none.listed.clear();
+    none.lacking = None;
+    none.need = None;
+    none.pending = 1;
+    assert_eq!(
+        status_line(&none, Some(0)),
+        "none yet (the account has no K backup; a manager creates the key), 1 item pending"
+    );
+    let mut locked = report(Some(KeyMode::On), false, false).status;
+    locked.locked = true;
+    locked.held.clear();
+    locked.lacking = None;
+    locked.need = None;
+    assert_eq!(
+        status_line(&locked, None),
+        format!("{KID} (locked: run `atem cred unlock`)")
+    );
+}

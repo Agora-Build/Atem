@@ -1990,6 +1990,7 @@ impl Server {
             host_key: app.host_features.host_key(),
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
+            keys: self.bridge.as_ref().and_then(HostBridge::keys_status),
         }
     }
 

@@ -222,6 +222,51 @@ impl Keys {
     }
 }
 
+/// `atem status`'s `Memory key:` value (K rotation v2): the account's
+/// current key on this host and what it waits for, from what the cred agent
+/// says counts (`status`), with the custodians the runtime asked for it in
+/// the open episode (`asked`; `None` when no runtime says), and the items
+/// kept pending.
+pub fn status_line(status: &atem_client::account_key::KeyStatus, asked: Option<usize>) -> String {
+    use atem_client::account_key::KeyNeed;
+    let mut line = match status.current_kid.as_deref() {
+        None => "none yet (the account has no K backup; a manager creates the key)".to_string(),
+        Some(kid) if status.locked => {
+            format!("{kid} (locked: run `atem cred unlock`)")
+        }
+        Some(kid) => match status.need {
+            Some(KeyNeed::Grant) => format!(
+                "waiting for a manager (this host lacks key {kid}{})",
+                asked
+                    .map(|n| format!("; {n} manager{} asked", if n == 1 { "" } else { "s" }))
+                    .unwrap_or_default()
+            ),
+            Some(KeyNeed::State) => {
+                format!("waiting for a manager's signed state (key {kid})")
+            }
+            Some(KeyNeed::On) => {
+                format!("{kid} (migrated; waiting for a manager's on)")
+            }
+            None => match status.state {
+                Some(KeyMode::On) => format!("{kid} (on)"),
+                Some(KeyMode::Enabling) => format!("{kid} (migrating to it)"),
+                None => format!("{kid} (no state yet)"),
+            },
+        },
+    };
+    if status.pending > 0 {
+        line.push_str(&format!(
+            ", {} item{} pending",
+            status.pending,
+            if status.pending == 1 { "" } else { "s" }
+        ));
+    }
+    line
+}
+
+/// `atem status`'s `Memory key:` value when the cred agent isn't running.
+pub const STATUS_NO_AGENT: &str = "unknown (the cred agent isn't running)";
+
 pub(crate) fn log(line: &str) {
     eprintln!("atem runtime: keys: {line}");
 }

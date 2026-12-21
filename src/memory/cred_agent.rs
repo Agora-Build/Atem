@@ -2264,6 +2264,26 @@ pub fn look_custody(paths: &CredPaths, timeout: std::time::Duration) -> Option<c
     rx.recv_timeout(timeout).ok().flatten()
 }
 
+/// The running agent's own `key_status` (`atem status`'s `Memory key:`
+/// when the runtime gives none), asked within `timeout` of an agent that
+/// already runs (never started); `None` when none answers it.
+pub fn look_keys(paths: &CredPaths, timeout: std::time::Duration) -> Option<Result<KeyReport, String>> {
+    let client = crate::memory::agent_socket::CredAgentClient::for_paths(
+        paths,
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        None,
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let report = match client.probe() {
+            Ok(true) => Some(client.key_status().map_err(|e| format!("{e:#}"))),
+            _ => None,
+        };
+        let _ = tx.send(report);
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
 /// The running agent, without starting one.
 pub fn running_agent() -> Option<Box<dyn CredAgentApi>> {
     #[cfg(test)]

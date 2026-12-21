@@ -525,6 +525,11 @@ pub struct RuntimeStatus {
     /// pair` waits for (the custody plan's row 12, ruling O7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_progress: Option<CustodyProgress>,
+    /// K rotation v2's `Memory key:` line (`HostBridge::keys_status`):
+    /// only while a list is pinned; the account's current key and what this
+    /// host waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
 }
 
 /// Unlock custody's progress (`RuntimeStatus::custody_progress`).

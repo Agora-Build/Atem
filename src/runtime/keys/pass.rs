@@ -22,6 +22,21 @@ impl HostBridge {
                 .is_some_and(|m| !m.is_frozen() && m.faulted().is_none() && m.held().is_none())
     }
 
+    /// `atem status`'s `Memory key:` line (K rotation v2): while a list is
+    /// pinned, what the cred agent last said counts, with the custodians the
+    /// open episode asked; `unknown` while the agent can't be read.
+    pub fn keys_status(&self) -> Option<String> {
+        if !self.custody_list() {
+            return None;
+        }
+        Some(match (&self.keys.report, &self.keys.unreadable) {
+            (Some(report), None) => {
+                crate::runtime::keys::status_line(&report.status, Some(self.keys.asked.len()))
+            }
+            _ => crate::runtime::keys::STATUS_NO_AGENT.to_string(),
+        })
+    }
+
     /// The keys pass (the module docs).
     pub(in crate::runtime::host_bridge) fn keys_pass(&mut self) {
         let pinned = self.custody_list();
