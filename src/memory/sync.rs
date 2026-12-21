@@ -1257,7 +1257,14 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         // The state ops are sealed under now, and the chunk's ops as they
         // would be sealed now (a project hash named since under its name):
         // what an op sealed ahead must still be to go out as sealed.
-        let (state, named) = match client.seal_state(chunk.iter().map(|(_, op)| op.clone()).collect()) {
+        // One context for the group's steps (review 1 of PR B: what counts
+        // read once per group, not per step); the check before a POST of
+        // ops sealed ahead stays live (`confirm_sealed`).
+        let context = match client.context().await {
+            Ok(context) => context,
+            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+        };
+        let (state, named) = match client.seal_state_in(&context, chunk.iter().map(|(_, op)| op.clone()).collect()) {
             Ok((state, named)) => (state, chunk.iter().map(|&(n, _)| n).zip(named).collect::<Vec<_>>()),
             Err(e) => return group_failed(store, e, &chunk, is_mem, out),
         };
@@ -1300,7 +1307,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         let posted = if let Some(&(through, _)) = next.last() {
             ahead.through = through;
             let (ns, ops): (Vec<i64>, Vec<PendingOp>) = next.into_iter().unzip();
-            let (posted, sealed) = tokio::join!(client.post_ops(&wire, is_mem), client.seal_ops(ops));
+            let (posted, sealed) = tokio::join!(client.post_ops(&wire, is_mem), client.seal_ops_in(&context, ops));
             match sealed {
                 Ok((state, sealed)) => ahead.add(state, &ns, sealed),
                 Err(e) => ahead_failed = Some(e),
@@ -1324,7 +1331,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                         continue;
                     }
                     let one = [(*n, op)];
-                    let single = match client.seal_state(vec![one[0].1.clone()]) {
+                    let single = match client.seal_state(vec![one[0].1.clone()]).await {
                         // Sealed before the chunk's POST: an op the agent
                         // sealed waits for the unlocked check, so a lock
                         // while the chunk was in flight stops it.

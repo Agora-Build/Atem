@@ -267,6 +267,21 @@ fn spawn_agent(home: &Path, run: &Path, log: &Path, memlock: Option<u64>) -> std
     command.spawn().unwrap()
 }
 
+/// The process's private and file-backed resident memory (RssAnon,
+/// RssFile, KiB).
+fn rss_split(pid: u32) -> (u64, u64) {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|line| line.starts_with(name))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    };
+    (field("RssAnon:"), field("RssFile:"))
+}
+
 fn rss_kib(pid: u32) -> (u64, u64) {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let field = |name: &str| {
@@ -2288,6 +2303,28 @@ fn perf_5_cold_start_unlock_and_memory() {
                 locked_kib(real.pid())
             );
         }
+    }
+
+    // (e') Memory at rest split into private (RssAnon) and file-backed
+    // (RssFile, the binary's pages touched) KiB, without mlock: unlocked
+    // with K, then after one `custody_status` (which reads and verifies the
+    // committed list, as unlock custody does on every host), idle 1.5 s
+    // later (review 1 of PR B: the budget is the owner's to restate).
+    {
+        let real = RealAgent::start(EncryptionMode::On, Some(8u64 << 20));
+        std::thread::sleep(Duration::from_millis(50));
+        let with_k = rss_split(real.pid());
+        let client = real.reuse();
+        let _ = client.custody_status();
+        std::thread::sleep(Duration::from_millis(50));
+        let after_custody = rss_split(real.pid());
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = client.status();
+        std::thread::sleep(Duration::from_millis(1500));
+        let idle = rss_split(real.pid());
+        println!(
+            "- at rest, no mlockall, (RssAnon, RssFile) KiB: unlocked with K {with_k:?}; after a custody_status {after_custody:?}; idle 3 s later {idle:?}"
+        );
     }
 
     // (f) A cold `atem memory search` touches no agent: the local FTS query alone.

@@ -555,7 +555,7 @@ pub(crate) const RACY_WINDOW: std::time::Duration = std::time::Duration::from_se
 /// it: its device, inode, size, and modification and change times with
 /// nanoseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StateFileKey {
+pub(crate) struct StateFileKey {
     dev: u64,
     ino: u64,
     size: u64,
@@ -596,7 +596,7 @@ impl StateFileKey {
 /// A version of a file the agent reads: present (its `StateFileKey`) or
 /// absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum FileVersion {
+pub(crate) enum FileVersion {
     Absent,
     Present(StateFileKey),
 }
@@ -604,7 +604,7 @@ enum FileVersion {
 impl FileVersion {
     /// The version of `path` now; `None` (read it again, keep nothing) when
     /// its metadata can't be read or it changed within `window` of now.
-    fn of(path: &std::path::Path, window: std::time::Duration) -> Option<Self> {
+    pub(crate) fn of(path: &std::path::Path, window: std::time::Duration) -> Option<Self> {
         match std::fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self::Absent),
             Err(_) => None,

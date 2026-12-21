@@ -508,6 +508,99 @@ fn one<T>(items: Vec<T>) -> Result<T> {
     items.into_iter().next().ok_or_else(|| anyhow!("encryption returned nothing"))
 }
 
+/// What counts on this host, as the cred agent last said it, remembered per
+/// process to build contexts (review 1 of PR B, performance; plan R2). An
+/// entry serves while every file what counts derives from is the version
+/// it was read at (the agent's own rule, `FileVersion` with
+/// `RACY_WINDOW`: cred/state.json, the floor, the sealed files, the
+/// committed list with its freeze marker, fault record and mirror) and for
+/// at most `MAX_AGE`, which bounds what changes in the agent's memory only
+/// (a lock or an unlock, a `K` whose write failed). Safe: the agent derives
+/// what counts again at every `Crypt` and seals only under its current kid,
+/// so a stale entry can only try a seal the agent refuses (the write
+/// queues) or label a `SealState` with an older kid (the live check before
+/// the POST then seals again); never plain text ("verified" comes from
+/// cred/state.json, in the key) nor an older kid's seal. The checks before
+/// a POST of ops sealed ahead (`for_astation_live`) and a migration's
+/// `confirm_current` never read it.
+mod memo {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use crate::memory::cred_agent::{CredAgentApi, FileVersion, KeyReport, RACY_WINDOW};
+    use crate::paths::CredPaths;
+
+    /// The longest an entry serves.
+    pub const MAX_AGE: Duration = Duration::from_secs(1);
+
+    struct Entry {
+        key: Vec<FileVersion>,
+        at: Instant,
+        report: KeyReport,
+    }
+
+    fn entries() -> &'static Mutex<HashMap<PathBuf, Entry>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+        ENTRIES.get_or_init(Default::default)
+    }
+
+    /// The versions of the files what counts derives from, or `None` (keep
+    /// nothing) when one can't be looked at or changed within the window.
+    fn key(paths: &CredPaths) -> Option<Vec<FileVersion>> {
+        let pairing = crate::memory::custody::pairing_of(paths);
+        [
+            paths.trust.clone(),
+            paths.retired_kids.clone(),
+            paths.device_keys_sealed.clone(),
+            paths.device_keys_next.clone(),
+            paths.device_keys_prev.clone(),
+            pairing.membership.clone(),
+            pairing.freeze.clone(),
+            pairing.fault.clone(),
+            crate::session_protocol::membership::journal_of(&pairing).join("membership_fault"),
+        ]
+        .iter()
+        .map(|path| FileVersion::of(path, RACY_WINDOW))
+        .collect()
+    }
+
+    /// What counts for `paths`' profile: the remembered report while it
+    /// serves, else `agent`'s, remembered.
+    pub fn report(paths: &CredPaths, agent: &dyn CredAgentApi) -> anyhow::Result<KeyReport> {
+        let key = key(paths);
+        if let Some(key) = &key {
+            let entries = entries().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = entries.get(&paths.dir)
+                && entry.key == *key
+                && entry.at.elapsed() < MAX_AGE
+            {
+                return Ok(entry.report.clone());
+            }
+        }
+        let at = Instant::now();
+        let report = agent.key_status()?;
+        let mut entries = entries().lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(key) => {
+                entries.insert(
+                    paths.dir.clone(),
+                    Entry {
+                        key,
+                        at,
+                        report: report.clone(),
+                    },
+                );
+            }
+            None => {
+                entries.remove(&paths.dir);
+            }
+        }
+        Ok(report)
+    }
+}
+
 /// A protected field the relay sent in plain text: not empty and without
 /// its sealed prefix (`e1.`, `h1.`).
 fn plain_field(value: &str, prefix: &str) -> bool {
@@ -535,7 +628,20 @@ impl EncryptionContext {
         )
     }
 
+    /// What counts for `astation_id` in `paths`' profile, read through the
+    /// per-process memo (`memo`). Blocking (the agent's socket): from async
+    /// code, call it inside `cred_agent::blocking`.
     pub(crate) fn for_astation_with(astation_id: &str, paths: &CredPaths, agent: Arc<dyn CredAgentApi>) -> Result<Self> {
+        Self::build(astation_id, paths, agent, false)
+    }
+
+    /// [`EncryptionContext::for_astation_with`] asking the agent now (the
+    /// live check before a POST of ops sealed ahead).
+    pub(crate) fn for_astation_live(astation_id: &str, paths: &CredPaths, agent: Arc<dyn CredAgentApi>) -> Result<Self> {
+        Self::build(astation_id, paths, agent, true)
+    }
+
+    fn build(astation_id: &str, paths: &CredPaths, agent: Arc<dyn CredAgentApi>, live: bool) -> Result<Self> {
         let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
         let Some(entry) = trust.verified(astation_id) else {
             // Unverified: `off`, never the agent (its keys aren't this
@@ -552,7 +658,7 @@ impl EncryptionContext {
                 plain_readable: false,
             });
         };
-        let report = agent.key_status()?;
+        let report = if live { agent.key_status()? } else { memo::report(paths, agent.as_ref())? };
         let plain_readable = report.plain_readable && report.status.state == Some(KeyMode::Enabling);
         let status = report.status;
         let (mode, kid) = match status.state {
@@ -1249,7 +1355,10 @@ pub async fn migrate_account_in(
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
 ) -> Result<Option<&'static str>> {
-    let encryption = EncryptionContext::for_astation_with(astation_id, &src.paths.cred, agent.clone())?;
+    let encryption = {
+        let (astation_id, cred, agent) = (astation_id.to_string(), src.paths.cred.clone(), agent.clone());
+        crate::memory::cred_agent::blocking(move || EncryptionContext::for_astation_live(&astation_id, &cred, agent)).await?
+    };
     if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
         return Ok(None);
     }

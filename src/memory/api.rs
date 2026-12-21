@@ -557,14 +557,32 @@ impl KnowledgeClient {
         Ok(resp)
     }
 
-    /// The account's encryption state now (read at every seal and open);
-    /// during a sync, admitted by its `SyncFloor` first.
-    fn encryption(&self) -> Result<EncryptionContext, ApiError> {
-        let encryption = if let Some((paths, agent)) = &self.encryption_with {
-            EncryptionContext::for_astation_with(&self.astation_id, paths, agent.clone())
-        } else {
-            EncryptionContext::for_astation(&self.astation_id)
-        }
+    /// The account's encryption state now (read at every seal and open,
+    /// through the per-process memo of what counts), built off the async
+    /// thread (the agent's socket); during a sync, admitted by its
+    /// `SyncFloor` first.
+    async fn encryption(&self) -> Result<EncryptionContext, ApiError> {
+        self.encryption_as(false).await
+    }
+
+    /// [`KnowledgeClient::encryption`] with `live`: what counts asked of the
+    /// agent now, never the memo (the check before a POST of ops sealed
+    /// ahead).
+    async fn encryption_as(&self, live: bool) -> Result<EncryptionContext, ApiError> {
+        let astation_id = self.astation_id.clone();
+        let with = self.encryption_with.clone();
+        let encryption = crate::memory::cred_agent::blocking(move || {
+            let (paths, agent) = match with {
+                Some(with) => with,
+                None => (crate::paths::CredPaths::default_paths(), crate::memory::cred_agent::default_agent()),
+            };
+            if live {
+                EncryptionContext::for_astation_live(&astation_id, &paths, agent)
+            } else {
+                EncryptionContext::for_astation_with(&astation_id, &paths, agent)
+            }
+        })
+        .await
         .map_err(ApiError::from)?;
         if let Some(floor) = &self.sync_floor {
             floor.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -577,10 +595,21 @@ impl KnowledgeClient {
     /// would be sealed now (`named_ops`; project_names.json is read only
     /// when some op has a project pulled as a hash). An op sealed earlier
     /// goes out as sealed only while both are unchanged (`sync::reusable`).
-    pub fn seal_state(&self, ops: Vec<PendingOp>) -> Result<(SealState, Vec<PendingOp>), ApiError> {
-        let encryption = self.encryption()?;
-        let named = named_ops(&encryption, ops)?;
-        Ok((SealState::of(&encryption), named))
+    pub async fn seal_state(&self, ops: Vec<PendingOp>) -> Result<(SealState, Vec<PendingOp>), ApiError> {
+        let encryption = self.encryption().await?;
+        self.seal_state_in(&encryption, ops)
+    }
+
+    /// The context a push group's steps share (`seal_state_in`,
+    /// `seal_ops_in`): one per group, not one per step.
+    pub async fn context(&self) -> Result<EncryptionContext, ApiError> {
+        self.encryption().await
+    }
+
+    /// [`KnowledgeClient::seal_state`] under `encryption`.
+    pub fn seal_state_in(&self, encryption: &EncryptionContext, ops: Vec<PendingOp>) -> Result<(SealState, Vec<PendingOp>), ApiError> {
+        let named = named_ops(encryption, ops)?;
+        Ok((SealState::of(encryption), named))
     }
 
     /// `ops` in their wire form, sealed while the account is encrypted, and
@@ -589,8 +618,13 @@ impl KnowledgeClient {
     /// Ops planned with `seal_cost` to fit one batch are one `Crypt` request
     /// per step.
     pub async fn seal_ops(&self, ops: Vec<PendingOp>) -> Result<(SealState, Vec<(PendingOp, Value)>), ApiError> {
-        let encryption = self.encryption()?;
-        let state = SealState::of(&encryption);
+        let encryption = self.encryption().await?;
+        self.seal_ops_in(&encryption, ops).await
+    }
+
+    /// [`KnowledgeClient::seal_ops`] under `encryption`.
+    pub async fn seal_ops_in(&self, encryption: &EncryptionContext, ops: Vec<PendingOp>) -> Result<(SealState, Vec<(PendingOp, Value)>), ApiError> {
+        let state = SealState::of(encryption);
         let sealed = encryption.blocking(move |encryption| {
             let ops = named_ops(encryption, ops)?;
             let wire = encrypted_ops(encryption, &ops)?;
@@ -608,7 +642,7 @@ impl KnowledgeClient {
     /// are sealed again, never sent under an older kid. Nothing to confirm
     /// while the account isn't encrypting.
     pub async fn confirm_sealed(&self, sealed_under: &SealState) -> Result<bool, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption_as(true).await?;
         if !encryption.should_encrypt() {
             return Ok(true);
         }
@@ -651,7 +685,7 @@ impl KnowledgeClient {
     /// plain text is refused while encryption is on, and a well-formed
     /// project hash this Atem can't name stays as it is (unresolved).
     pub async fn open_memories(&self, rows: Vec<Memory>) -> Result<Vec<Memory>, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         encryption.blocking(move |encryption| encryption.decrypt_pulled_memories(rows)).await.map_err(ApiError::from)
     }
 
@@ -673,7 +707,7 @@ impl KnowledgeClient {
     /// `open_memories`, and a row whose files don't open here is held, not
     /// the page. `names`: project_names.json, read once for the pull.
     pub async fn open_skills(&self, rows: Vec<Skill>, names: std::sync::Arc<std::sync::OnceLock<crate::memory::project_names::ProjectNames>>) -> Result<Vec<PulledSkill>, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         encryption.blocking(move |encryption| encryption.open_pulled_skills(rows, &names)).await.map_err(ApiError::from)
     }
 
@@ -706,13 +740,13 @@ impl KnowledgeClient {
     /// recording `current` (the checkout a sync runs in) and the projects it
     /// knows first. See `EncryptionContext::learn_project_names`.
     pub async fn learn_project_names(&self, hashes: Vec<String>, current: Option<String>) -> Result<ProjectNaming, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         encryption.blocking(move |encryption| encryption.learn_project_names(&hashes, current.as_deref())).await.map_err(ApiError::from)
     }
 
     /// A skill's history, newest first (no files).
     pub async fn skill_versions(&self, scope: Scope, project: &str, name: &str) -> Result<Vec<SkillVersionInfo>, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let project = project.to_string();
         let project = encryption.blocking(move |encryption| encryption.wire_project(&project)).await.map_err(ApiError::from)?;
         let req = skill_versions_request(&self.base, &self.client_id, scope, &project, name);
@@ -723,7 +757,7 @@ impl KnowledgeClient {
     /// One version with its files. 404 unknown (the Station's "no such skill
     /// version"), 410 purged (as `ApiError::Http`).
     pub async fn skill_version(&self, scope: Scope, project: &str, name: &str, version: i64) -> Result<Skill, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let project = project.to_string();
         let project = encryption.blocking(move |encryption| encryption.wire_project(&project)).await.map_err(ApiError::from)?;
         let req = skill_version_request(&self.base, &self.client_id, scope, &project, name, version);
@@ -735,7 +769,7 @@ impl KnowledgeClient {
     /// Read every returned historical row back and authenticate its migrated
     /// fields, page by page, each page checked while the next one is fetched.
     pub async fn verify_encryption_migration(&self) -> Result<(), ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| ApiError::Encryption("migration key is missing".into()))?;
         let encryption = &encryption;
         self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
@@ -808,7 +842,7 @@ impl KnowledgeClient {
     /// allocate fresh sequence values, so interleaving pull and rewrite could
     /// otherwise keep rediscovering our own migration writes.
     pub async fn migrate_encryption(&self) -> Result<(), ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
             return Ok(());
         }

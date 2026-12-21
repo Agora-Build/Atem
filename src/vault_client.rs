@@ -221,11 +221,16 @@ impl VaultClient {
         self
     }
 
-    fn encryption(&self) -> Result<EncryptionContext> {
-        if let Some((paths, agent)) = &self.encryption_with {
-            return EncryptionContext::for_astation_with(&self.astation_id, paths, agent.clone());
-        }
-        EncryptionContext::for_astation(&self.astation_id)
+    /// The account's encryption state now (through the per-process memo of
+    /// what counts), built off the async thread (the agent's socket).
+    async fn encryption(&self) -> Result<EncryptionContext> {
+        let astation_id = self.astation_id.clone();
+        let with = self.encryption_with.clone();
+        crate::memory::cred_agent::blocking(move || match with {
+            Some((paths, agent)) => EncryptionContext::for_astation_with(&astation_id, &paths, agent),
+            None => EncryptionContext::for_astation(&astation_id),
+        })
+        .await
     }
 
     async fn send(&self, req: VaultRequest) -> Result<reqwest::Response> {
@@ -247,7 +252,7 @@ impl VaultClient {
     }
 
     pub async fn create(&self, summary: &str) -> Result<CreatedVault> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let initial = if encryption.should_encrypt() { "" } else { summary };
         let req = create_vault_request(&self.base, &self.client_id, initial);
         let created: CreatedVault = self.send(req).await?.json().await?;
@@ -259,14 +264,14 @@ impl VaultClient {
 
     pub async fn list(&self) -> Result<Vec<VaultListItem>> {
         let req = list_vaults_request(&self.base, &self.client_id);
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let items: Vec<VaultListItem> = self.send(req).await?.json().await?;
         encryption.blocking(move |encryption| open_summaries(encryption, items)).await
     }
 
     pub async fn read(&self, vault_id: &str, since: Option<u64>, history: bool) -> Result<Vec<VaultEntry>> {
         let req = read_vault_request(&self.base, &self.client_id, vault_id, since, history);
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         if self.encryption_on_only && !encryption.counting_on() {
             return Err(anyhow!(crate::runtime::collab_context::VAULT_NEEDS_E2E));
         }
@@ -282,7 +287,7 @@ impl VaultClient {
     }
 
     pub async fn write(&self, vault_id: &str, text: &str, entry_id: Option<u32>) -> Result<WriteResult> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let text = if encryption.should_encrypt() {
             let (id, plain) = (vault_id.to_string(), text.to_string());
             encryption.blocking(move |encryption| encryption.seal(&id, "content", plain.as_bytes())).await?
@@ -292,7 +297,7 @@ impl VaultClient {
     }
 
     pub async fn set_summary(&self, vault_id: &str, text: &str) -> Result<()> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let text = if encryption.should_encrypt() {
             let (id, plain) = (vault_id.to_string(), text.to_string());
             encryption.blocking(move |encryption| encryption.seal(&id, "summary", plain.as_bytes())).await?
@@ -310,7 +315,7 @@ impl VaultClient {
     /// Reads every vault's history back and checks its migrated fields,
     /// each vault checked while the next one's history is fetched.
     pub async fn verify_encryption_migration(&self) -> Result<()> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| anyhow!("migration key is missing"))?;
         let list: Vec<VaultListItem> = self.send(list_vaults_request(&self.base, &self.client_id)).await?.json().await?;
         let check = |item: VaultListItem, entries: Vec<VaultEntry>| {
@@ -342,7 +347,7 @@ impl VaultClient {
 
     pub async fn migrate_encryption(&self) -> Result<()> {
         use crate::memory::crypto::EncryptionMode;
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
             return Ok(());
         }
