@@ -33,6 +33,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use serde_json::{Value, json};
 
+use super::report::MigrationReport;
 use super::statements::{AccountStateV2, KGrantWire, KeyMode, SignedStatement, state_hash};
 use super::verify::{CheckedKGrant, HostKeyIdentity, check_k_grant, check_state, listed_kids};
 use super::{KeyCode, KeyRefusal};
@@ -337,6 +338,7 @@ pub struct KeyBook {
     account: String,
     applied: Vec<AppliedState>,
     pending: VecDeque<PendingItem>,
+    migration: Option<MigrationReport>,
     dropped: Vec<Hash32>,
 }
 
@@ -347,6 +349,7 @@ impl KeyBook {
             account: account.to_owned(),
             applied: Vec::new(),
             pending: VecDeque::new(),
+            migration: None,
             dropped: Vec::new(),
         }
     }
@@ -397,6 +400,43 @@ impl KeyBook {
         self.strongest(listed_kids(list).first()?)
     }
 
+    /// The host's migration report while it still answers the counting
+    /// state at `list`'s head: an `enabling` for its kid whose statement
+    /// hashes to its `state_hash`. Served in `key_info.migration`.
+    pub fn migration(&self, list: &Membership) -> Option<&MigrationReport> {
+        let report = self.migration.as_ref()?;
+        let counting = self.counting_state(list)?;
+        (counting.state.mode == KeyMode::Enabling
+            && counting.state.kid == report.kid
+            && counting.state_hash() == report.state_hash)
+            .then_some(report)
+    }
+
+    /// Keeps the host's migration report (the cred agent computed it with
+    /// the kid's `K` after a successful pass): only for the counting
+    /// `enabling` state at `list`'s head (`mismatch` otherwise: a pass under
+    /// a replaced kid or state reports nothing). It replaces an earlier one.
+    pub fn keep_migration(
+        &mut self,
+        list: &Membership,
+        report: MigrationReport,
+    ) -> Result<(), KeyRefusal> {
+        let counting = self.counting_state(list).ok_or_else(|| {
+            KeyRefusal::new(KeyCode::Mismatch, "no state counts at the host's head")
+        })?;
+        if counting.state.mode != KeyMode::Enabling
+            || counting.state.kid != report.kid
+            || counting.state_hash() != report.state_hash
+        {
+            return Err(KeyRefusal::new(
+                KeyCode::Mismatch,
+                "the report doesn't answer the counting enabling state",
+            ));
+        }
+        self.migration = Some(report);
+        Ok(())
+    }
+
     /// Step 6: a state for this kid with this mode or a stronger one already
     /// applied is `duplicate` (whoever signed it); else it is applied (an
     /// identical copy kept pending goes).
@@ -409,6 +449,11 @@ impl KeyBook {
         }
         self.pending
             .retain(|p| !matches!(&p.item, PendingKind::State(s) if s == signed));
+        if state.mode == KeyMode::On && self.migration.as_ref().is_some_and(|m| m.kid == state.kid)
+        {
+            // `on` answered the report.
+            self.migration = None;
+        }
         self.applied.push(AppliedState {
             signed: signed.clone(),
             state,
@@ -538,6 +583,9 @@ impl KeyBook {
         }
         let listed = listed_kids(list);
         self.applied.retain(|a| listed.contains(&a.state.kid));
+        if self.migration(list).is_none() {
+            self.migration = None;
+        }
         for item in std::mem::take(&mut self.pending) {
             let id = item.id();
             match &item.item {
@@ -591,6 +639,8 @@ impl KeyBook {
             Some(KeyNeed::Grant)
         } else if state.is_none() {
             Some(KeyNeed::State)
+        } else if self.migration(list).is_some() {
+            Some(KeyNeed::On)
         } else {
             None
         };
@@ -608,8 +658,9 @@ impl KeyBook {
     }
 
     /// `{"v": 1, "account", "applied": [{statement, signature}…],
-    /// "pending": [{"kind": "state" | "grant", "item", "code", "kept_at"}…]}`:
-    /// what the cred agent keeps in `cred/state.json`.
+    /// "pending": [{"kind": "state" | "grant", "item", "code", "kept_at"}…],
+    /// "migration": null | {kid, state_hash, key_proof}}`: what the cred
+    /// agent keeps in `cred/state.json`.
     pub fn to_json(&self) -> Value {
         json!({
             "v": 1,
@@ -621,6 +672,7 @@ impl KeyBook {
                 "code": p.code.as_str(),
                 "kept_at": p.kept_at,
             })).collect::<Vec<_>>(),
+            "migration": self.migration.as_ref().map(MigrationReport::to_json),
         })
     }
 
@@ -631,7 +683,7 @@ impl KeyBook {
     /// reading for PR B).
     pub fn from_json(value: &Value) -> Option<KeyBook> {
         let o = value.as_object()?;
-        if o.len() != 4 || o.get("v")?.as_u64()? != 1 {
+        if o.len() != 5 || o.get("v")?.as_u64()? != 1 {
             return None;
         }
         let account = o.get("account")?.as_str().filter(|a| !a.is_empty())?;
@@ -678,6 +730,10 @@ impl KeyBook {
                 kept_at,
             });
         }
+        book.migration = match o.get("migration")? {
+            Value::Null => None,
+            v => Some(MigrationReport::from_json(v)?),
+        };
         Some(book)
     }
 }

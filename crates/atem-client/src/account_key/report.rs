@@ -1,0 +1,210 @@
+//! A host's migration report (e2e-encryption.md "K rotation v2 (#234)",
+//! "The migration report"; Atem's reading R-16, replacing
+//! `encryptionMigrationComplete` and `atem-migration-complete-v1`): after a
+//! successful migration pass under the counting `enabling` state, the host
+//! keeps a report, serves it in `key_info.migration` and hints `need:
+//! "on"`; a custodian holding `K` checks it ([`verify_migration_report`])
+//! and signs `on` for the kid.
+//!
+//! ```text
+//! proof_input = enc("atem-migration-complete-v2", account, device_id, kid, state_hash, u64(7), u64(0))
+//! key_proof   = HMAC-SHA256(HKDF-SHA256(K_kid, salt = "", info = "atem-migration-proof-v1", 32), proof_input)
+//! ```
+//!
+//! `state_hash` is SHA-256 of the applied `enabling` statement's bytes. The
+//! channel authenticates the host (its `host_channel_key`), so there is no
+//! device signature; the proof shows possession of `K`. The HKDF step is
+//! v1's (`AccountKeys::migration_proof`): only the input moved.
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+use crate::credentials::statements::kid_ok;
+use crate::domain::{MIGRATION_COMPLETE_V2, MIGRATION_PROOF};
+use crate::encoding::{Hash32, ct_eq, enc, hex, hex_decode_array, u64_field};
+
+/// A host's report that every protected field is under `kid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub kid: String,
+    /// SHA-256 of the applied `enabling` statement's bytes.
+    pub state_hash: Hash32,
+    pub key_proof: [u8; 32],
+}
+
+impl MigrationReport {
+    /// `{"kid", "state_hash", "key_proof"}`, hashes as 64 lowercase hex.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "kid": self.kid,
+            "state_hash": self.state_hash.to_hex(),
+            "key_proof": hex(&self.key_proof),
+        })
+    }
+
+    /// Exactly those fields, strictly.
+    pub fn from_json(value: &Value) -> Option<MigrationReport> {
+        let o = value.as_object().filter(|o| o.len() == 3)?;
+        let kid = o.get("kid")?.as_str().filter(|k| kid_ok(k))?;
+        Some(MigrationReport {
+            kid: kid.to_owned(),
+            state_hash: Hash32::from_hex(o.get("state_hash")?.as_str()?).ok()?,
+            key_proof: hex_decode_array(o.get("key_proof")?.as_str()?).ok()?,
+        })
+    }
+}
+
+/// `enc(["atem-migration-complete-v2", account, device_id, kid,
+/// state_hash, u64(7), u64(0)])`.
+pub fn migration_proof_input(
+    account: &str,
+    device_id: &str,
+    kid: &str,
+    state_hash: &Hash32,
+) -> Vec<u8> {
+    enc(&[
+        MIGRATION_COMPLETE_V2.as_bytes(),
+        account.as_bytes(),
+        device_id.as_bytes(),
+        kid.as_bytes(),
+        state_hash.as_bytes(),
+        &u64_field(7),
+        &u64_field(0),
+    ])
+}
+
+/// `HMAC-SHA256(HKDF-SHA256(K, salt = empty, info =
+/// "atem-migration-proof-v1", 32), input)`.
+pub fn migration_proof(k: &[u8; 32], input: &[u8]) -> [u8; 32] {
+    let mut derived = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, k)
+        .expand(MIGRATION_PROOF.as_bytes(), &mut *derived)
+        .expect("32 bytes is a valid HKDF-SHA256 length");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(&*derived).expect("HMAC takes any key length");
+    mac.update(input);
+    mac.finalize().into_bytes().into()
+}
+
+/// The host's report for `kid` under the applied `enabling` state whose
+/// statement hashes to `state_hash`, with that kid's `K`.
+pub fn migration_report(
+    k: &[u8; 32],
+    account: &str,
+    device_id: &str,
+    kid: &str,
+    state_hash: &Hash32,
+) -> MigrationReport {
+    MigrationReport {
+        kid: kid.to_owned(),
+        state_hash: *state_hash,
+        key_proof: migration_proof(
+            k,
+            &migration_proof_input(account, device_id, kid, state_hash),
+        ),
+    }
+}
+
+/// A custodian's check of a host's report with the kid's `K` (constant
+/// time): the proof is the one `K` gives for this account and host.
+pub fn verify_migration_report(
+    k: &[u8; 32],
+    account: &str,
+    device_id: &str,
+    report: &MigrationReport,
+) -> bool {
+    let expected = migration_report(k, account, device_id, &report.kid, &report.state_hash);
+    ct_eq(&expected.key_proof, &report.key_proof)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Known answers computed with Python's `cryptography` (HKDF with no
+    /// salt, then HMAC-SHA256), the HKDF step v1's `migration_proof` used.
+    #[test]
+    fn the_proof_matches_a_known_answer() {
+        let k = [0x11; 32];
+        let state_hash = Hash32::of(b"a state");
+        let input = migration_proof_input("acct-test-1", "host-a", "7a3c9e10", &state_hash);
+        assert_eq!(
+            hex(&input),
+            "0000001a6174656d2d6d6967726174696f6e2d636f6d706c6574652d76320000000b616363742d746573742d3100000006686f73742d61000000083761336339653130000000201b1c710d2a8092f41088d53fd665c74ec0048ee40c6411264ce927b450785c2a000000080000000000000007000000080000000000000000"
+        );
+        assert_eq!(
+            hex(&migration_proof(&k, &input)),
+            "c6dcc2335faa5d843250a31165bc15253dee2010c0a1a54bf38f8cb2aab6fd40"
+        );
+        // The HKDF step alone, over another input (v1's step).
+        assert_eq!(
+            hex(&migration_proof(&k, b"x")),
+            "ae0fd95526aabf0f314645e134794fd489e8a1bfa9ecc133657f4f51aca713d2"
+        );
+        let report = migration_report(&k, "acct-test-1", "host-a", "7a3c9e10", &state_hash);
+        assert!(verify_migration_report(
+            &k,
+            "acct-test-1",
+            "host-a",
+            &report
+        ));
+        assert!(!verify_migration_report(
+            &[0x12; 32],
+            "acct-test-1",
+            "host-a",
+            &report
+        ));
+        assert!(!verify_migration_report(
+            &k,
+            "acct-test-1",
+            "host-b",
+            &report
+        ));
+        assert!(!verify_migration_report(
+            &k,
+            "acct-other",
+            "host-a",
+            &report
+        ));
+        let other_state = MigrationReport {
+            state_hash: Hash32([1; 32]),
+            ..report.clone()
+        };
+        assert!(!verify_migration_report(
+            &k,
+            "acct-test-1",
+            "host-a",
+            &other_state
+        ));
+        let other_kid = MigrationReport {
+            kid: "b982533d".into(),
+            ..report.clone()
+        };
+        assert!(!verify_migration_report(
+            &k,
+            "acct-test-1",
+            "host-a",
+            &other_kid
+        ));
+    }
+
+    #[test]
+    fn a_report_reads_back_exactly() {
+        let report = migration_report(&[0x11; 32], "acct", "host-a", "7a3c9e10", &Hash32([3; 32]));
+        let v = report.to_json();
+        assert_eq!(v["state_hash"], "03".repeat(32));
+        assert_eq!(MigrationReport::from_json(&v), Some(report));
+        for bad in [
+            json!({"kid": "7A3C9E10", "state_hash": "03".repeat(32), "key_proof": "00".repeat(32)}),
+            json!({"kid": "7a3c9e10", "state_hash": "03".repeat(31), "key_proof": "00".repeat(32)}),
+            json!({"kid": "7a3c9e10", "state_hash": "03".repeat(32), "key_proof": "00".repeat(33)}),
+            json!({"kid": "7a3c9e10", "state_hash": "03".repeat(32)}),
+            json!({"kid": "7a3c9e10", "state_hash": "03".repeat(32), "key_proof": "00".repeat(32), "x": 1}),
+            json!(null),
+        ] {
+            assert_eq!(MigrationReport::from_json(&bad), None, "{bad}");
+        }
+    }
+}

@@ -9,9 +9,11 @@ use std::collections::BTreeSet;
 
 use atem_client::account_key::{
     AccountStateV2, GrantStep, HostKeyIdentity, Installed, KGrantV2, KGrantWire, KeyBook, KeyCode,
-    KeyMode, KeyNeed, KeyRefusal, KeyStatus, MAX_PENDING, Outcome, PENDING_TTL_MS, Rejudged,
-    SignedStatement, check_k_grant, check_state, current_kid, k_grant_info, listed_kids,
-    signer_key,
+    KeyMode, KeyNeed, KeyRefusal, KeySigned, KeyStatement, KeyStatementRequest, KeyStatus,
+    MAX_PENDING, MigrationReport, Outcome, PENDING_TTL_MS, Rejudged, SignedStatement,
+    check_k_grant, check_state, current_kid, k_grant_info, key_grant_request, key_state_request,
+    listed_kids, migration_proof, migration_proof_input, migration_report, sign_key_statement,
+    signer_key, state_hash, verify_migration_report,
 };
 use atem_client::encoding::Hash32;
 use atem_client::hpke;
@@ -876,4 +878,300 @@ fn the_book_reads_back_and_refuses_damage() {
         edit(&mut damaged);
         assert_eq!(KeyBook::from_json(&damaged), None, "edit {i}");
     }
+}
+
+// ------------------------------------------------------------ the builders
+
+fn signed_state(request: &KeyStatementRequest, chain: &KeysChain, key: &str) -> SignedStatement {
+    match sign_key_statement(&chain.book.provider, &KeyId::new(key), request).unwrap() {
+        KeySigned::State(s) => s,
+        other => panic!("not a state: {other:?}"),
+    }
+}
+
+fn signed_grant(request: &KeyStatementRequest, chain: &KeysChain, key: &str) -> KGrantWire {
+    match sign_key_statement(&chain.book.provider, &KeyId::new(key), request).unwrap() {
+        KeySigned::Grant(g) => g,
+        other => panic!("not a grant: {other:?}"),
+    }
+}
+
+/// What a manager builds and signs, a host applies.
+#[test]
+fn a_built_item_is_applied() {
+    let chain = KeysChain::build();
+    let host = host();
+    let list = chain.at(11);
+    let request = key_state_request(list, "dev-mac", KeyMode::Enabling, KID2).unwrap();
+    assert_eq!(request.signer(), "dev-mac");
+    assert_eq!(
+        request.statement(),
+        &KeyStatement::State(state_by("dev-mac", KeyMode::Enabling, KID2))
+    );
+    assert_eq!(
+        request.bytes(),
+        state_by("dev-mac", KeyMode::Enabling, KID2).encode()
+    );
+    let state = signed_state(&request, &chain, "dev-mac/auth");
+    let mut book = KeyBook::new(ACCOUNT);
+    assert_eq!(book.offer_state(list, &state, NOW), Outcome::Applied);
+    let request = key_grant_request(list, "dev-mac", &host, KID2, &k_of(KID2)).unwrap();
+    let KeyStatement::Grant(statement) = request.statement() else {
+        panic!("a grant")
+    };
+    assert_eq!(statement.device_id, HOST);
+    assert_eq!(statement.device_pub, host_device_pub());
+    let wire = signed_grant(&request, &chain, "dev-mac/auth");
+    assert_eq!(wire.sealed_hash(), statement.sealed_hash);
+    let GrantStep::Open(checked) = book.offer_grant(list, &host, &wire, false, NOW) else {
+        panic!("to open")
+    };
+    assert_eq!(
+        *checked.open_with_secret(&host_device_secret()).unwrap(),
+        k_of(KID2)
+    );
+    // A grant of an older listed kid too.
+    let request = key_grant_request(list, "dev-mac", &host, KID1, &k_of(KID1)).unwrap();
+    let wire = signed_grant(&request, &chain, "dev-mac/auth");
+    assert!(matches!(
+        book.judge_grant(list, &host, &wire, false),
+        GrantStep::Open(_)
+    ));
+    // Each seal is fresh.
+    let again = key_grant_request(list, "dev-mac", &host, KID2, &k_of(KID2)).unwrap();
+    assert_ne!(again.bytes(), request.bytes());
+}
+
+/// The builder refuses before any signature what a host would refuse.
+#[test]
+fn the_builders_refuse_before_signing() {
+    let chain = KeysChain::build();
+    let host = host();
+    let state_code = |list: &Membership, signer: &str, kid: &str| {
+        key_state_request(list, signer, KeyMode::On, kid)
+            .map(|_| ())
+            .map_err(|r| r.code)
+    };
+    let grant_code = |list: &Membership, signer: &str, host: &HostKeyIdentity, kid: &str| {
+        key_grant_request(list, signer, host, kid, &[5; 32])
+            .map(|_| ())
+            .map_err(|r| r.code)
+    };
+    let list = chain.at(11);
+    assert_eq!(state_code(list, "dev-mac", KID2), Ok(()));
+    assert_eq!(
+        state_code(&chain.frozen_at(11), "dev-mac", KID2),
+        Err(KeyCode::SignerNotManager)
+    );
+    assert_eq!(
+        state_code(list, "dev-phone", KID2),
+        Err(KeyCode::SignerNotManager)
+    );
+    assert_eq!(
+        state_code(list, "dev-desk", KID2),
+        Err(KeyCode::SignerNotP256)
+    );
+    assert_eq!(
+        state_code(list, "dev-nobody", KID2),
+        Err(KeyCode::SignerUnknown)
+    );
+    assert_eq!(
+        state_code(list, "dev-mac", KID1),
+        Err(KeyCode::NotCurrentKid)
+    );
+    assert_eq!(
+        state_code(list, "dev-mac", "00000000"),
+        Err(KeyCode::KidNotListed)
+    );
+    assert_eq!(
+        state_code(list, "dev-mac", "7A3C9E10"),
+        Err(KeyCode::Malformed)
+    );
+    assert_eq!(
+        state_code(chain.at(7), "dev-mac", KID1),
+        Err(KeyCode::KidNotListed)
+    );
+    assert_eq!(grant_code(list, "dev-mac", &host, KID1), Ok(()));
+    assert_eq!(
+        grant_code(&chain.frozen_at(11), "dev-mac", &host, KID2),
+        Err(KeyCode::SignerNotManager)
+    );
+    let host_b = HostKeyIdentity {
+        device_id: "host-b".into(),
+        ..host.clone()
+    };
+    assert_eq!(
+        grant_code(list, "dev-mac", &host_b, KID2),
+        Err(KeyCode::Mismatch)
+    );
+    let other = HostKeyIdentity {
+        account_id: "acct-other".into(),
+        ..host.clone()
+    };
+    assert_eq!(
+        grant_code(list, "dev-mac", &other, KID2),
+        Err(KeyCode::Mismatch)
+    );
+    let bad_id = HostKeyIdentity {
+        device_id: "host a".into(),
+        ..host.clone()
+    };
+    assert_eq!(
+        grant_code(list, "dev-mac", &bad_id, KID2),
+        Err(KeyCode::Malformed)
+    );
+    assert_eq!(
+        grant_code(list, "dev-mac", &host, "00000000"),
+        Err(KeyCode::KidNotListed)
+    );
+    assert_eq!(
+        grant_code(chain.at(8), "dev-mac", &host, KID2),
+        Err(KeyCode::KidNotListed)
+    );
+    let low_order = HostKeyIdentity {
+        device_pub: [0; 32],
+        ..host.clone()
+    };
+    assert_eq!(
+        grant_code(list, "dev-mac", &low_order, KID2),
+        Err(KeyCode::Mismatch)
+    );
+}
+
+/// `finish` takes either S of the signer's own signature over the held
+/// statement, and gives it with low S; anything else is `bad_signature`.
+#[test]
+fn a_signature_is_finished_to_low_s() {
+    let chain = KeysChain::build();
+    let request = key_state_request(chain.at(11), "dev-mac", KeyMode::On, KID2).unwrap();
+    let raw = chain
+        .book
+        .provider
+        .sign(&KeyId::new("dev-mac/auth"), &request.signing_input())
+        .unwrap();
+    let low = low_s(&raw);
+    for given in [low.clone(), high_s(&low)] {
+        let KeySigned::State(signed) = request.finish(&given).unwrap() else {
+            panic!("a state")
+        };
+        assert_eq!(signed.signature, low);
+        assert_eq!(signed.statement, request.bytes());
+    }
+    assert_eq!(
+        request.finish(&low[..63]).unwrap_err().code,
+        KeyCode::BadSignature
+    );
+    let other = chain
+        .book
+        .provider
+        .sign(&KeyId::new("dev-phone/auth"), &request.signing_input())
+        .unwrap();
+    assert_eq!(
+        request.finish(&other).unwrap_err().code,
+        KeyCode::BadSignature
+    );
+    // Through the provider: another manager's key, or a key it doesn't hold.
+    assert_eq!(
+        sign_key_statement(
+            &chain.book.provider,
+            &KeyId::new("dev-phone/auth"),
+            &request
+        )
+        .unwrap_err()
+        .code,
+        KeyCode::BadSignature
+    );
+    assert_eq!(
+        sign_key_statement(&chain.book.provider, &KeyId::new("nobody/auth"), &request)
+            .unwrap_err()
+            .code,
+        KeyCode::SigningFailed
+    );
+}
+
+// ------------------------------------------------------------ the report
+
+/// A host's migration report under the counting `enabling` state: kept,
+/// served, needing `on`; a custodian holding `K` checks it; `on` answers it.
+#[test]
+fn the_migration_report_asks_for_on() {
+    let chain = KeysChain::build();
+    let list = chain.at(11);
+    let mut book = KeyBook::new(ACCOUNT);
+    let k2 = k_of(KID2);
+    let report_for = |state: &SignedStatement| {
+        migration_report(&k2, ACCOUNT, HOST, KID2, &state_hash(&state.statement))
+    };
+    let enabling = state(&chain, "dev-mac", KeyMode::Enabling, KID2);
+    // No state counts yet: nothing kept.
+    assert_eq!(
+        book.keep_migration(list, report_for(&enabling))
+            .unwrap_err()
+            .code,
+        KeyCode::Mismatch
+    );
+    book.offer_state(list, &enabling, NOW);
+    let report = report_for(&enabling);
+    // A report of a statement that never applied.
+    let other = migration_report(&k2, ACCOUNT, HOST, KID2, &Hash32([1; 32]));
+    assert!(book.keep_migration(list, other).is_err());
+    let stale = migration_report(
+        &k_of(KID1),
+        ACCOUNT,
+        HOST,
+        KID1,
+        &state_hash(&enabling.statement),
+    );
+    assert!(book.keep_migration(list, stale).is_err(), "another kid");
+    book.keep_migration(list, report.clone()).unwrap();
+    assert_eq!(book.migration(list), Some(&report));
+    let status = book.status(list, &held(&[KID2, KID1]), false);
+    assert_eq!(status.need, Some(KeyNeed::On));
+    assert!(verify_migration_report(&k2, ACCOUNT, HOST, &report));
+    assert!(!verify_migration_report(
+        &k_of(KID1),
+        ACCOUNT,
+        HOST,
+        &report
+    ));
+    assert_eq!(
+        report.key_proof,
+        migration_proof(
+            &k2,
+            &migration_proof_input(ACCOUNT, HOST, KID2, &state_hash(&enabling.statement))
+        )
+    );
+    // The book keeps it across a restart.
+    let reread = KeyBook::from_json(&book.to_json()).unwrap();
+    assert_eq!(reread.migration(list), Some(&report));
+    assert_eq!(
+        MigrationReport::from_json(&report.to_json()),
+        Some(report.clone())
+    );
+    // `on` answers it.
+    book.offer_state(list, &state(&chain, "dev-mac", KeyMode::On, KID2), NOW);
+    assert_eq!(book.migration(list), None);
+    let status = book.status(list, &held(&[KID2, KID1]), false);
+    assert_eq!(status.need, None);
+    assert_eq!(book.to_json()["migration"], serde_json::Value::Null);
+    // A report for a state that stopped counting isn't served.
+    let mut book = KeyBook::new(ACCOUNT);
+    let enabling1 = state(&chain, "dev-mac", KeyMode::Enabling, KID1);
+    book.offer_state(chain.at(8), &enabling1, NOW);
+    let report1 = migration_report(
+        &k_of(KID1),
+        ACCOUNT,
+        HOST,
+        KID1,
+        &state_hash(&enabling1.statement),
+    );
+    book.keep_migration(chain.at(8), report1.clone()).unwrap();
+    assert_eq!(book.migration(chain.at(10)), Some(&report1));
+    assert_eq!(book.migration(chain.at(11)), None, "KID2 is current");
+    book.list_moved(chain.at(11), &host(), false, NOW);
+    assert_eq!(
+        book.to_json()["migration"],
+        serde_json::Value::Null,
+        "dropped"
+    );
 }

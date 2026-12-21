@@ -27,12 +27,24 @@
 //! words. A code is either kept **pending** (the host's list may be behind,
 //! or its cred agent is locked: [`KeyCode::is_pending`]) or **refused**.
 pub mod book;
+pub mod report;
+pub mod sign;
 pub mod statements;
 pub mod verify;
 
 pub use book::{
     AppliedState, GrantStep, Installed, KeyBook, KeyNeed, KeyStatus, MAX_PENDING, Outcome,
     PENDING_TTL_MS, PendingItem, PendingKind, Rejudged,
+};
+pub use report::{
+    MigrationReport, migration_proof, migration_proof_input, migration_report,
+    verify_migration_report,
+};
+#[cfg(feature = "test-vectors")]
+pub use sign::key_grant_request_with_ikm;
+pub use sign::{
+    KeySigned, KeyStatement, KeyStatementRequest, key_grant_request, key_state_request,
+    sign_key_statement,
 };
 pub use statements::{
     AccountStateV2, KGrantV2, KGrantWire, KeyMode, MAX_STATEMENT_BYTES, SignedStatement,
@@ -153,7 +165,7 @@ impl KeyRefusal {
         }
     }
 
-    pub(crate) fn malformed(reason: impl Into<String>) -> Self {
+    pub fn malformed(reason: impl Into<String>) -> Self {
         KeyRefusal::new(KeyCode::Malformed, reason)
     }
 
