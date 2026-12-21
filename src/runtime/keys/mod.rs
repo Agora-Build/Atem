@@ -271,6 +271,8 @@ impl Keys {
     /// custodians asked and what counts are the old identity's (review 2 of
     /// PR B, M1).
     pub fn reset_identity(&mut self) {
+        self.migration.forget();
+        self.carrier.set_held_plain(None);
         self.tracker = need::NeedTracker::new();
         self.asked.clear();
         self.report = None;

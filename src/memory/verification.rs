@@ -498,21 +498,22 @@ pub(crate) fn set_aside_damaged_book(paths: &CredPaths) -> Result<Option<String>
 /// byte); a cred/state.json that doesn't read is left to the caller's other
 /// notices.
 pub(crate) fn reset_key_state(paths: &CredPaths) -> Result<()> {
-    let Ok(store) = TrustStore::load_from(&paths.trust) else {
+    // Under one lock, the book first (review of PR B, N-4): a crash between
+    // the two leaves a floor with no book (it still retires its kids,
+    // failing closed), never a book whose retired kids raise the floor
+    // again, which would be no reset.
+    let _lock = TrustStore::lock(&paths.trust)?;
+    let Ok(mut store) = TrustStore::load_from(&paths.trust) else {
         return Ok(());
     };
-    let _lock = TrustStore::lock(&paths.trust)?;
+    if store.keys().is_some() {
+        store.clear_keys();
+        store.save_to(&paths.trust)?;
+    }
     match std::fs::remove_file(&paths.retired_kids) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
-    }
-    if store.keys().is_some() {
-        drop(_lock);
-        TrustStore::update(&paths.trust, |store| {
-            store.clear_keys();
-            Ok(())
-        })?;
     }
     Ok(())
 }

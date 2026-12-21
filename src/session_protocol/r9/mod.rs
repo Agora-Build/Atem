@@ -3551,10 +3551,6 @@ impl R9Host {
         self.push.unlock_delivered()
     }
 
-    /// A key need's episode `need_id` opened at `created_at` (K rotation
-    /// v2, §R9.9's `key_needed`): its open hints, one per custodian at the
-    /// head, `plain` (the current kid, the need) sealed to each. Gives the
-    /// custodians hinted, or why none was.
     /// Why no `key_needed` hint may be signed now (push's own reasons: a
     /// halted journal, a frozen, faulted or held list, the recovery wait),
     /// so the runtime opens no episode meanwhile (review 2 of PR B, M2).
@@ -3562,6 +3558,10 @@ impl R9Host {
         push_suppressed(parts)
     }
 
+    /// A key need's episode `need_id` opened at `created_at` (K rotation
+    /// v2, §R9.9's `key_needed`): its open hints, one per custodian at the
+    /// head, `plain` (the current kid, the need) sealed to each. Gives the
+    /// custodians hinted, or why none was.
     pub fn key_need_opened<J: Journal>(
         &mut self,
         need_id: &str,

@@ -18,8 +18,11 @@
 //!   draws fresh device keys and starts both fresh). One whose content
 //!   doesn't read is rebuilt failing closed (every listed kid but the
 //!   current one retired), never taken for empty; one that can't be read
-//!   (an I/O error) fails the request, which is tried again, and nothing is
-//!   written or wiped meanwhile;
+//!   (an I/O error) fails what would write it (a put, a raise: tried
+//!   again), writes and wipes nothing, is evidence of nothing (a migration
+//!   fails: `crypto::FLOOR_UNREAD`), and meanwhile `KeyStatus` and `Crypt`
+//!   are served failing closed (every listed kid but the current one
+//!   retired, no plain text read);
 //! - the cred agent wipes a retired kid's `K` from its sealed file as soon
 //!   as it holds it unlocked (rows under it were migrated before the `on`
 //!   that retired it), so the flag is never the only barrier.

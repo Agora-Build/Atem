@@ -538,8 +538,11 @@ one whose content doesn't read is rebuilt failing closed: every listed kid
 but the current one retired, for good, so during a migration this host can
 no longer read rows under the older kid (another host migrates them, or
 this one is paired again: `atem unpair` resets the floor with the book);
-one that can't be read, an I/O error, fails the request, which is tried
-again, writing and wiping nothing); the agent wipes a retired kid's `K` from the sealed
+one that can't be read, an I/O error, fails what would write it (a put,
+a raise: tried again), writes and wipes nothing, is evidence of nothing (a
+migration fails, to be tried again, [R-18]), and meanwhile `KeyStatus` and
+`Crypt` are served failing closed: every listed kid but the current one
+retired, no plain text read); the agent wipes a retired kid's `K` from the sealed
 file as soon as it holds it unlocked (rows under it were migrated before
 the `on`); and while no state counts (a book lost or fresh) only the
 current kid opens, until a manager's state counts again. A damaged book
