@@ -515,11 +515,11 @@ impl KnowledgeClient {
     /// or acked. The state is read again at each chunk and page as before
     /// (a new key is followed). A sync that starts with encryption off, and
     /// never sees it encrypting, is unchanged.
-    pub fn for_sync(&self) -> Self {
+    pub async fn for_sync(&self) -> Self {
         let client = Self { sync_floor: Some(Default::default()), ..self.clone() };
         // The state it starts under; one that can't be read latches nothing
         // (every later read fails the same way).
-        let _ = client.encryption();
+        let _ = client.encryption().await;
         client
     }
 

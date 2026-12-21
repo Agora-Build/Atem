@@ -60,14 +60,6 @@ pub enum FloorError {
     Damaged(String),
 }
 
-impl FloorError {
-    pub fn text(&self) -> &str {
-        match self {
-            FloorError::Unread(text) | FloorError::Damaged(text) => text,
-        }
-    }
-}
-
 /// The file at `path` (empty when there is none), or why it couldn't be
 /// read, or why its content doesn't read: another version, a kid that isn't
 /// 8 lowercase hex, a kid list not sorted or not each once, more than
