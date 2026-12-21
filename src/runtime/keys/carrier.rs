@@ -68,12 +68,6 @@ impl Carrier {
         }
     }
 
-    /// Another agent source (tests).
-    #[cfg(test)]
-    pub fn set_source(&mut self, source: Arc<dyn AgentSource>) {
-        self.source = source;
-    }
-
     /// A custodian's op, queued for the agent.
     pub fn call(&mut self, call: KeysCall) {
         self.queue.push_back(Job::Call(call));

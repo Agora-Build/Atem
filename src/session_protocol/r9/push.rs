@@ -1106,12 +1106,6 @@ impl HostPush {
         }
     }
 
-    /// The key needs tracked, by `need_id` (tests).
-    #[cfg(test)]
-    pub fn key_need_ids(&self) -> Vec<String> {
-        self.key_need_order.iter().cloned().collect()
-    }
-
     /// A delegated native task was admitted or settled (its record
     /// committed; designs/offline-tasks.md §4.4): one `task_status` hint to
     /// its sender `device_id` (the caller checked it is a recipient at the

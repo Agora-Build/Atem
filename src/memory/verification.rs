@@ -1174,27 +1174,6 @@ mod ceremony_tests {
         );
     }
 
-    /// What a first verification attempt may have left on disk.
-    fn assert_nothing_written(paths: &CredPaths) {
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert!(
-            trust.verified(ASTATION_ID).is_none(),
-            "no verified entry may be saved"
-        );
-        assert!(
-            !paths.device_keys.exists() && !paths.device_keys_sealed.exists(),
-            "device keys must not be written"
-        );
-        assert!(
-            !paths.unlock_auth_key.exists(),
-            "unlock_auth_key must not be written"
-        );
-        assert!(
-            !paths.project_names.exists(),
-            "project_names.json must not be written"
-        );
-    }
-
     /// Runs a first verification with certificate epoch `cert_epoch`, the
     /// given signed state and grants (built for this device).
     fn first_verification(

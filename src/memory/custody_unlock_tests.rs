@@ -65,7 +65,6 @@ struct CustodianLink {
     requests: Vec<(SignedWire, String)>,
     /// Everything else sent.
     other: Vec<AstationMessage>,
-    printed: Vec<String>,
     /// With nothing queued, `recv` ends (the connection closed) instead of
     /// waiting.
     closes: bool,
@@ -83,7 +82,6 @@ impl CustodianLink {
             inbox: VecDeque::new(),
             requests: Vec::new(),
             other: Vec::new(),
-            printed: Vec::new(),
             closes: false,
             on_request: None,
             refuses_sends: false,
@@ -151,7 +149,6 @@ impl AstationLink for CustodianLink {
             None => std::future::pending().await,
         }
     }
-
 }
 
 /// A verified host (`fake_astation`'s device) whose committed list makes

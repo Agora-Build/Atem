@@ -312,11 +312,11 @@ exact fields are in "Credentials formats (build step 5)".
 
 | Statement | Signed by | Fields | Purpose |
 |---|---|---|---|
-| `atem-account-state-v1` | signing key | account, sign_gen, mode, kid, epoch | **Retiring** (K rotation v2: removed with the host's side): memory encryption mode. atem keeps the highest epoch and never moves toward plain text without one. |
-| `atem-account-state-v2` (agreed for #234) | a current manager's `auth_key` (P-256, `manage` at the host's committed head) | account, signer, mode (`enabling` / `on`), kid | `K`'s migration state for a kid; counts only for `kids[0]` of the newest `k_backup`, `on` over `enabling` ("K rotation v2 (#234)"). Built in the shared core; the host reads it once its side lands. |
+| `atem-account-state-v1` | signing key | account, sign_gen, mode, kid, epoch | **Retired** (K rotation v2: no code signs or reads it, and a state under this label is refused `malformed`): was the memory encryption mode, the highest epoch kept. |
+| `atem-account-state-v2` (agreed for #234) | a current manager's `auth_key` (P-256, `manage` at the host's committed head) | account, signer, mode (`enabling` / `on`), kid | `K`'s migration state for a kid; counts only for `kids[0]` of the newest `k_backup`, `on` over `enabling` ("K rotation v2 (#234)"). Built: the shared core, and the host's cred agent judges it at its committed list. |
 | `atem-device-verified-v1` | signing key | account, sign_gen, device_id, device_pub, device_sign_pub, unlock_auth_pub, transcript, epoch | Certifies a device after the safety code; gives the device its first epoch floor. `transcript` binds it to one ceremony (see "Verification"). |
-| `atem-grant-v1` | signing key | account, sign_gen, type (`K`), device_id, device_pub, kid, scope_hmac (empty), SHA-256(sealed key) | **Retiring** (K rotation v2: removed with the host's side): proves Astation, not the relay, sealed `K` to this device. The `index` and `scope` types this row planned moved to `atem-cred-grant-v1` (#236). |
-| `atem-grant-v2` (agreed for #234) | a current manager's `auth_key` | account, signer, device_id, device_pub, kid, SHA-256(sealed key) | Proves a manager, not the relay, sealed `K` of a kid the newest `k_backup` lists to this host's device key (HPKE info `atem-grant-info-v2`). Built in the shared core; the host reads it once its side lands. |
+| `atem-grant-v1` | signing key | account, sign_gen, type (`K`), device_id, device_pub, kid, scope_hmac (empty), SHA-256(sealed key) | **Retired** (K rotation v2: no code signs or opens it): proved Astation, not the relay, sealed `K` to this device. The `index` and `scope` types this row planned moved to `atem-cred-grant-v1` (#236). |
+| `atem-grant-v2` (agreed for #234) | a current manager's `auth_key` | account, signer, device_id, device_pub, kid, SHA-256(sealed key) | Proves a manager, not the relay, sealed `K` of a kid the newest `k_backup` lists to this host's device key (HPKE info `atem-grant-info-v2`). Built: the shared core, and the host's cred agent judges and opens it. |
 | `atem-cred-grant-v1` | a current manager's `auth_key` (owner decision 2026-12-13) | account, signer, type (`index` / `scope`), device_id, device_pub, kid, scope_hmac, dir_counter (at least 1), SHA-256(sealed key) | Proves a manager, not the relay, sealed a credential key to this device, and raises the device's directory floor (`dir_counter`). |
 | `atem-scope-directory-v1` | a current manager's `auth_key` | account, signer, counter, index_kid, [(scope_hmac, manifest counter, manifest_hash, current scope kid)] | Every credential scope that exists, each pinned to exactly one manifest (its counter, the SHA-256 of its statement and its kid), so a missing project scope can't be faked and no other manifest passes for the pinned one. |
 | `atem-cred-row-v1` | a current manager's `auth_key` | account, signer, scope_hmac, kid, name_hmac, version, ct_hash (SHA-256 of the value's `c1.` text), name_ct_hash (SHA-256 of the display name's `c1.` text) | One credential version. |
@@ -331,7 +331,7 @@ exact fields are in "Credentials formats (build step 5)".
 | `atem-storage-abandon-v1` | device signing key | account, device_id, storage_kid | **Retired at the cutover:** the device gave up a pending storage key it held no file for. |
 | `atem-custody` (an r9 signed object, label `atem-custody-v1`; agreed for #234) | the host's `host_channel_key` (its `add_host`'s `host_key`) | account_id, genesis_hash, host_id, host_trust_gen, unlock_auth_pub, custodian {device_id, enc_kid}, epoch, storage_kid, prev_storage_kid, key_check, created_at, signed_at_head, sealed_hash | A copy of the host's new storage key for one custodian, sealed to its `enc_key`, kept by the Station ("Unlock custody (#234)"). Built. |
 | `atem-unlock-grant-v2` (agreed for #234) | a custodian's `auth_key` (P-256, `manage` at the host's committed head) | account, signer, device_id, storage_kid, SHA-256(request statement bytes), SHA-256(sealed storage key) | A custodian's answer to exactly one unlock request; replaces `atem-unlock-grant-v1`. Built. |
-| `atem-migration-complete-v1` | device signing key | account, sign_gen, device_id, target (`on` / `off`), kid, state_epoch, stores, remaining, key_proof | **Retiring** (K rotation v2: replaced by the migration report, `atem-migration-complete-v2`'s proof input, unsigned, in `key_info.migration`): attests completion of a migration under an Astation-approved pending state; see "Migration completion lifecycle". |
+| `atem-migration-complete-v1` | device signing key | account, sign_gen, device_id, target (`on` / `off`), kid, state_epoch, stores, remaining, key_proof | **Retired** (K rotation v2: replaced by the migration report, `atem-migration-complete-v2`'s proof input, unsigned, in `key_info.migration`; no code signs it): attested completion of a migration under an Astation-approved pending state; see "Migration completion lifecycle". |
 | `atem-sign-rotate-v1` | — | — | Withdrawn: recovery is the r9 membership-log `recovery_add` with a 24-hour wait, and the kit is replaced with `set_recovery_key` ("Recovery kit"). |
 | `atem-sign-veto-v1` | current signing key | account, sign_gen, vetoed new_gen | Cancels a pending replacement from the current Mac. |
 
@@ -348,9 +348,11 @@ custody (#234; in every build since the cutover, plan row 13):
 `atem-custody` and `atem-unlock-grant-v2`, in the shared core
 (`atem_client::custody`) and its bindings (`atem-client-ffi`'s
 custody.rs). Built for K rotation v2 (#234) in the shared core
-(`atem_client::account_key`) and its bindings (`account_key.rs`), not yet
-read by the host: `atem-account-state-v2` and `atem-grant-v2`; their v1
-rows and `atem-migration-complete-v1` go with the host's side. Retired at the cutover: `atem-unlock-grant-v1` and the four
+(`atem_client::account_key`) and its bindings (`account_key.rs`), and
+judged by the host's cred agent at its committed list:
+`atem-account-state-v2` and `atem-grant-v2`; their v1 rows and
+`atem-migration-complete-v1` are retired with no compatibility (PR B of
+#234). Retired at the cutover: `atem-unlock-grant-v1` and the four
 `atem-storage-*` statements (no code signs or reads them; a v1 grant is
 refused as `malformed`). atem signs or verifies every other statement
 above.
@@ -391,9 +393,12 @@ for two key sets that produce the same short code: it gets one guess with a
    that verifies again with the same keys can't be handed a recorded
    certificate from an earlier ceremony.
 7. Astation pins the device's three public keys (in the Keychain, never on
-   the relay) and sends the current `atem-account-state-v1`,
-   `atem-scope-directory-v1`, `atem-revoked-v1`, and signed grants: `K`, the
-   index key, and each ticked scope key. The device seals its first storage
+   the relay) and sends the account's key items, K rotation v2's: the
+   counting `atem-account-state-v2` and `atem-grant-v2`s of the listed kids
+   to the revealed device key, each signed by a manager at the device list
+   the certificate carries ("K rotation v2 (#234)", "`deviceVerified`"),
+   and planned `atem-scope-directory-v1`, `atem-revoked-v1`, the index key
+   and each ticked scope key. The device seals its first storage
    key to Astation's encryption key (see "Keys on disk").
    **Not implemented:** the scope directory, the revocation list and index or
    scope-key grants; atem accepts only `K` grants (`src/memory/grant.rs`).
@@ -402,33 +407,30 @@ for two key sets that produce the same short code: it gets one guess with a
    directory and the index and scope grants come from the Station (`GET
    device`), because the manager that verifies a host need not be the
    credentials' custodian ("Credentials: open questions (#236)").
-8. **Epochs.** Astation signs the certificate at epoch `E` and then
-   re-signs the current account state at a later epoch (`E+1`), so in
-   `deviceVerified` the account state's epoch is always `>=` the
-   certificate's. atem rejects a state older than the certificate. The
-   certificate's epoch becomes the device's floor.
-9. atem checks everything in `deviceVerified` (certificate, account state,
-   kid, every grant) before writing anything. If any check fails, nothing
-   is saved: no pin, no device keys, no key, no mode.
+8. **Epochs** (v1; retired by K rotation v2, which keeps no epoch floor):
+   Astation signed the certificate at epoch `E` and re-signed the account
+   state at `E+1`; atem rejected a state older than the certificate.
+9. atem checks the certificate (for its own keys and ceremony, signed by a
+   custodian at the head it pins: Atem's reading R-15) and the device list
+   before writing anything; if any check fails, nothing is saved. The key
+   items are then handed to the cred agent, which judges each at the
+   committed list: one refused is a warning, never a failed verification
+   (a pairing during the account's recovery may carry items its signer
+   can't yet sign at the pinned head), one pending is kept.
 10. On a device's **first** verification with an Astation, atem drops what
     the old unauthenticated path stored for it: that Astation's mode entry
     and the account's `K`, rotation history and project names. Only what
     arrives signed is kept.
-11. If the signed state needs `K` and none arrived (or none is stored),
-    atem sends `keyRequest` right after verification and waits up to 15 s
-    on the verification's link, applying what comes, until `K` is
-    installed or the signed state needs none (a `keyGrant` with no grant,
-    or one that installs nothing, doesn't end the wait): the host is
-    paired from the pin on, so a local link is dropped once the operation
-    ended (relay only), a grant still on its way with it. It does the same
-    when an `encryptionMode` repeats the stored state while `K` is still
-    missing.
+11. If the host still lacks the current kid's `K` (or a state for it), the
+    command says so (`This host doesn't hold the account key <kid> yet;
+    it asks the managers, and one that is online sends it.`) and ends: K
+    rotation v2 sends no `keyRequest` and waits for nothing. The runtime's
+    `key_needed` hint asks every custodian at the committed head, and one
+    online answers over the host's channel (`host.keys`).
 
-**Re-verification.** Verifying again with an Astation this device already
-trusts never moves it backwards: a certificate older than the account
-state already applied is rejected, the epoch floor only rises
-(`max(old floor, old state epoch, certificate epoch)`), and the stored
-signed state is kept until a newer one arrives.
+**Re-verification.** Verifying again keeps the key book (it is the
+account's): the applied states stay, and the `K` the old device keys held
+is granted again to the fresh ones (every verification draws fresh keys).
 
 ```mermaid
 sequenceDiagram
@@ -457,10 +459,13 @@ sequenceDiagram
   A->>R: first storage key sealed to Astation enc key, signed
 ```
 
-**Verification comes before any sync.** atem uploads memory only once it
-holds a signed `atem-account-state-v1`, which arrives with verification.
-That's true even for accounts with encryption off, so a hostile relay can't
-make a new device upload plain text by claiming the account is off.
+**Verification comes before any sync.** atem uploads memory sealed only
+once a manager's state counts at its committed list; a verified host whose
+account has no key yet, or no counting state, queues its sealed writes and
+never sends plain text (K rotation v2 has no `off` state), so a hostile
+relay can't make a device upload plain text by claiming the account is off.
+An unverified device sends plain text, which a relay of an encrypting
+account refuses for now.
 
 If a device key changes (reinstall, deleted files), Astation refuses grants
 until you verify again. Devices that received `K` under the earlier
@@ -476,21 +481,21 @@ safety code.
 
 Every key travels as **HPKE (RFC 9180)**, base mode, DHKEM(X25519,
 HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, which binds the ephemeral
-and recipient public keys into the key schedule. For `K` the HPKE `info`
-is `enc("atem-grant-info-v1", account, "K", device_id, device_pub, kid,
-"")`, and Astation signs the `atem-grant-v1` statement, which adds
-`SHA-256(enc(encapped_key, ciphertext))`. (The info can't contain a hash
-of the seal's own output.) atem opens a `K` grant only if the signature
-verifies, `device_id` and `device_pub` are its own and equal its pinned
-device key, `sign_gen` is pinned, and it names no scope. The index and
+and recipient public keys into the key schedule. For `K` (K rotation v2) the HPKE
+`info` is `atem-grant-info-v2`'s and a manager signs the `atem-grant-v2`
+statement, which adds `SHA-256(enc(encapped_key, ciphertext))` (the info
+can't contain a hash of the seal's own output); the cred agent opens it
+only as "The host's judgement of one item" says (a manager at the
+committed head, a listed kid, this host's own `device_id` and pinned
+device key). v1's `atem-grant-info-v1` and `atem-grant-v1` are retired. The index and
 scope keys travel the same way under `atem-cred-grant-info-v1` and the
 signed `atem-cred-grant-v1`, which names its `signer` instead of a
 `sign_gen` ("Credentials formats (build step 5)"). The relay can carry
 grants but can't make one.
 
 The #36 wrap (no salt, no device id, no signature) has been replaced by
-this, and `keyGrant` carries the signed statement; `keyGrant` messages
-without one are ignored.
+this. The link's `keyGrant` is retired (K rotation v2): grants come with
+`deviceVerified` or over the host's channel (`key_put`).
 
 ### Keys on disk (atem)
 
@@ -502,6 +507,41 @@ kept here as the design they were. Since the cutover the storage key is
 held by the device list's custodians and rotated by the runtime ("Unlock
 custody (#234)"); the sealed file, `unlock_auth_key`, the cred agent and
 the files' names stay.
+
+**`K` since K rotation v2 (built, #234 PR B).** The account keys `K` are
+still sealed in `device_keys.sealed` (one ring per account, the newest
+first: the wire is unchanged), but what may be used comes from the device
+list, never from a stored mode ("K rotation v2 (#234)"): the cred agent
+reads the committed list itself (`pairing/membership.json` with its freeze
+marker, fault record and mirror, verified once and cached while those
+files are unchanged and settled) and keeps the **key book** (the applied
+`atem-account-state-v2`s, the pending items, the migration report and the
+retired kids) as `keys` in `cred/state.json`. Its requests: `KeyStatus`
+(what counts, with this host's `device_id` and pinned device key),
+`KeyReconcile` (the pending items judged again: the runtime sends it when
+the committed head moves), `KeyPut` (a state and grants judged at the
+committed head; a grant that passes is opened with the device key and
+installed, `K` written to the sealed file before the book forgets the
+grant, and one kid never names two keys: `key_conflict`) and
+`MigrationReport` (kept for the counting `enabling` state). They replace
+v1's `InstallGrant`, `CheckGrant`, `HeldKid` and `MigrationComplete`.
+`Crypt` seals and hashes only under the current kid while it may seal and
+opens only what `KeyStatus::may_open` allows, else refuses with why
+(`no key yet`, `missing key`, `waiting for state`, `key retired`) and the
+write queues. A pending item, or a key put while the agent is locked,
+waits (at most 8, 24 h): the next unlock or committed head judges it again.
+**Retired kids stay retired** (PR A's re-review A-M1): besides the book,
+`cred/retired_kids.json` keeps the kids an applied `on` retired, per
+account, only ever grown (under `state.lock`, written before the book, so
+a book restored from an older copy, lost or replaced never un-retires one;
+one that doesn't read is rebuilt failing closed: every listed kid but the
+current one retired); the agent wipes a retired kid's `K` from the sealed
+file as soon as it holds it unlocked (rows under it were migrated before
+the `on`); and while no state counts (a book lost or fresh) only the
+current kid opens, until a manager's state counts again. A damaged book
+stops `K` only (`keys_unreadable`; re-pair). The bullets below that name
+the signed account state's mode and epoch, `effective_state`,
+`InstallGrant` or `keyRequest` are v1's.
 
 Every file below lives in `~/.config/atem/cred/` (0700). Build step 1 kept
 the device keys in a plain `device_keys` file, protected only by mode 0600,
@@ -824,7 +864,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   the keys. Every path that re-seals the file (rotation phase 1, a `.next`
   promotion, the first escrow, a migration, a lone-`.prev` promotion) carries
   the account keys.
-- **Installing `K`.** `InstallGrant` (protocol v2) opens a signed grant with
+- **Installing `K`** (v1; K rotation v2: `KeyPut`, above). `InstallGrant` (protocol v2) opened a signed grant with
   the unchanged checks, requires its kid to be the kid of the latest signed
   account state, and re-seals the file the agent holds the storage key for
   (and a pending rotation's `.next`) under the same storage key: temp file,
@@ -836,7 +876,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   install fails instead of reporting a key that was dropped at once. The old
   and the new file open with the same storage key, so no crash leaves a key
   only in a file nothing can open; at worst a newly installed `K` is
-  missing, and atem asks for it again (`keyRequest`), since a `K` always
+  missing, and atem asks for it again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`), since a `K` always
   arrives as a signed grant. A re-seal refuses a file whose storage kid isn't
   the one the agent holds. Kids are validated before install.
 - **The agent never hands out `K`.** No reply carries it: `OpenGrant` and its
@@ -861,7 +901,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   first request) reports the stop-and-retry hint, and `atem status`
   against a v1 agent prints the version-mismatch line and the same hint
   instead of failing.
-- **Mode and kid** come only from the latest signed account state in
+- **Mode and kid** (v1; K rotation v2: what counts, above) came only from the latest signed account state in
   `cred/state.json`; there is no stored mode and no "local state doesn't
   match" check. When several verified Astations name one account the newest
   signed state wins; on an equal epoch the lexicographically smallest
@@ -877,7 +917,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   the one in the newest signed state across all verified Astations naming
   the account, and a locked agent counts as "K missing"), so a stale
   Astation never loops key requests.
-- **Retired keys.** An `off` state drops the account's keys; `on` with the
+- **Retired keys** (v1; K rotation v2: retired kids, above). An `off` state dropped the account's keys; `on` with the
   current kid drops the previous keys. The agent applies this at its next
   request for that account (a failed prune re-seal is logged once and does
   not fail the request), when a running agent is told of a new `off` state,
@@ -915,17 +955,15 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   second time (besides the fresh-key verification below). Accepted: it
   only happens while that legacy file still exists, the CLI runs as the
   same user, and the buffers are wiped.
-- **Fresh-key verification.** A freshly verified device has no agent-held
-  storage key yet, so `atem pair` opens the `K` grant inside its own process
-  (it holds the fresh device key anyway) with the usual checks, drops `K`
-  at once, saves the pins, and only then has the agent
-  install the grant. An install failure after a saved verification is a
-  warning, not an error.
+- **Fresh-key verification.** The verification saves the pins and the
+  device list, then hands `deviceVerified`'s key items to the agent
+  (`KeyPut`, K rotation v2), which judges them at the list just pinned. A
+  failure after a saved verification is a warning, not an error.
 - **Accepted costs.**
   - Before the first escrow a restarted agent re-seals the plain
     `device_keys` under a new storage key and can't open the earlier sealed
     file, so a `K` installed after step 2b, and any previous keys, are lost
-    and asked for again (`keyRequest`); older rotation history may not be
+    and asked for again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`); older rotation history may not be
     re-grantable. Pre-2b history comes back from `data_keys.enc` while that
     file still exists.
   - An unlock that opened the sealed file via `.prev` keeps `data_keys.enc`
@@ -933,7 +971,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   - A `K` installed while the agent held keys opened from `.prev`, or one
     that reached only a `.next` later discarded, is lost when that file is
     replaced or deleted before the `K` reaches the current file. Only the current kid is
-    asked for again (`keyRequest`); previous keys held only there may not
+    asked for again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`); previous keys held only there may not
     be re-grantable.
   - A step-2a binary refuses a v2 `device_keys.sealed` (see above). To
     downgrade after a `K` was installed, wait for a fresh grant. (Since
@@ -2408,7 +2446,7 @@ owner's decisions of 2026-12-12):
     copies of an earlier rotation). It is kept as `.prev` until the
     rotation that follows completes, which seals `.next` from the opened
     file's account keys: a `K` only the replaced file carried is asked for
-    again (`keyRequest`), and a retired `K` only it carried goes with it at
+    again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`), and a retired `K` only it carried goes with it at
     that completion. Astation and the account's other devices still hold
     such a key; the host's pulls of fields under it wait until it is
     granted again or the migration that retired it completes.
@@ -2606,7 +2644,7 @@ O7 on the wait).
   new generation) and an agent restarted from an old plain file finds no
   pin to take it under; `atem pair verify` verifies again with fresh keys.
   A failure in step 3 renames the old files back and leaves the agent as
-  step 1 left it (locked). `K` is asked for again (`keyRequest`).
+  step 1 left it (locked). `K` is asked for again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`).
 - **Storage key ids.** The new sealed file's kid, and the one the agent
   draws when it re-seals a plain file at its start, avoid every kid
   custody's records name (`custody::recorded_kids`, read once; at most 64
@@ -3005,14 +3043,16 @@ the migration report, the `host.keys` messages and the `key_needed` hint
 (`atem_client::account_key`, `session::keys`, `push`; atem-client-ffi's
 `account_key.rs`), with vectors `protocol/fixtures/keys/keys-v1.json`
 (written by `scripts/gen-key-vectors.py`) and the `key_*` entries of
-`r9-vectors-push-hint.json`. **Not built (the host's side, next):** the
-cred agent judging and keeping the book (in `cred/state.json`), the data
-path queueing sealed writes when no key may seal, `deviceVerified`'s v2
-items, the `host.keys` dispatch and the hints. Until it lands a host runs
-v1 ("Signed statements": `atem-account-state-v1`, `atem-grant-v1`, the
-link's `encryptionMode`, `keyGrant`, `keyRequest` and
-`encryptionMigrationComplete`), which it then removes with no
-compatibility path ("Removed").
+`r9-vectors-push-hint.json`. **Built on the host (#234 PR B):** the cred
+agent judging at the committed list and keeping the book (in
+`cred/state.json`, "Keys on disk (atem)"), the data path queueing sealed
+writes when no key may seal, `deviceVerified`'s v2 items, the `host.keys`
+dispatch and the `key_needed` hints in the runtime (`runtime/keys/`,
+`session_protocol/r9`), the migration run by the runtime, and `atem
+status`'s `Memory key:` line. v1 ("Signed statements":
+`atem-account-state-v1`, `atem-grant-v1`, the link's `encryptionMode`,
+`keyGrant`, `keyRequest` and `encryptionMigrationComplete`) is removed
+with no compatibility path ("Removed").
 
 v2 replaces Astation's signing key as `K`'s authority with the device
 list: any current manager signs, the order comes from the list's newest
@@ -3166,7 +3206,11 @@ reading).
   it. So a key a removed device holds stays refused through the next
   rotation. This is v1's rule per host: v1's key ring dropped the previous
   keys once `on` counted for the current kid, so an older key was gone
-  before the next rotation began.
+  before the next rotation began. On the host the book isn't the only
+  barrier (A-M1, "Keys on disk (atem)"): the retired kids are also kept in
+  `cred/retired_kids.json`, which only grows, and a retired kid's `K` is
+  wiped from the sealed file; with no state counting, only the current kid
+  opens.
 - **Seal and keyed hash**: only under the current kid, only while its `K`
   is held, a state counts and the kid isn't retired
   (`KeyStatus::may_seal`). Otherwise sealed writes queue (as while the cred
@@ -3181,9 +3225,11 @@ reading).
   (`k1` retired), then `k3`: `k1` never opens again, `k2` opens until
   `on k3`.
 - **Retention**: `K` is kept for every kid the newest `k_backup` lists
-  (grants count for any listed kid); a key whose kid it no longer lists is
-  wiped at the next reconcile. Keyed hashes under an older listed kid stay
-  available (services' `projects` scopes). Managers drop a kid only after
+  that isn't retired (grants count for any listed kid); a key whose kid it
+  no longer lists, or that an `on` retired, is wiped at the next
+  reconcile. Keyed hashes under an older listed kid stay available until
+  then (services' `projects` scopes; once wiped, `no retained key`, and the
+  runtime drops its cached hashes under that kid). Managers drop a kid only after
   `on` for its successor: rows still under a dropped kid become unreadable
   on every host.
 
@@ -3256,6 +3302,10 @@ promoted while a need is open gets its own hint at the next pass.
   the pinned head (it is, Astation 7891927757 item 2), tying the
   certificate to the list.
 - `keyRequest` after a verification goes: a host without `K` hints.
+- **[R-17]** An item the host refuses is a warning of the verification,
+  never its failure (a pairing during the account's recovery may carry
+  items signed by a manager who isn't one at the pinned head yet); one
+  pending is kept.
 
 ### The migration report
 
@@ -3294,8 +3344,12 @@ host's `astation_sign_pub`/`sign_gen`/epoch checks of states, the link's
 `encryptionMigrationComplete` (an incoming one is dropped with one
 runtime.log line, as the removed ops), and `atem-migration-complete-v1`.
 Their labels stay reserved in the shared core so no other statement takes
-them. Removed with the host's side (not yet built), not before: until then
-the host's v1 code is unchanged.
+them. Removed with the host's side (#234 PR B). With them went the
+`disabling` mode and a verified host's `off`: a verified host always
+seals (with no key or no counting state its sealed writes queue), and
+only an unverified device is plain. The v1 fields `epoch_floor`,
+`account_state` and `account_epoch` of `cred/state.json` are no longer
+read or written.
 
 ### Atem's readings and open questions
 
@@ -3308,9 +3362,25 @@ older listed kid only until `on`; R-10 `key_info`'s extra fields; R-11 the
 state before the grants; R-12 no memo; R-13 the `state` and `on` needs;
 R-14 15-minute back-to-back episodes, resolved only when the need ends;
 R-15 the certificate tied to a custodian's `auth_key`; R-16 the migration
-report in `key_info`. R-9 is amended after review: an applied `on`
-retires every kid listed after its own for good ("What counts on the
-host"), not only until the next rotation.
+report in `key_info`; R-17 a refused `deviceVerified` item a warning. R-9
+is amended after review: an applied `on` retires every kid listed after
+its own for good ("What counts on the host"), not only until the next
+rotation; on the host the retired kids are also kept outside the book and
+their `K` wiped (A-M1, "Keys on disk (atem)").
+
+Also Atem's, from building the host's side (PR B):
+- the runtime migrates (not `atem cred unlock`): when the counting state
+  is `enabling`, the agent holds its `K` and no report is kept, one pass
+  at a time, again a minute after a failure; a pass under a kid that
+  moved reports nothing;
+- an incoming v1 key message on the link (`encryptionMode`, `keyGrant`,
+  `keyRequest`, `encryptionMigrationComplete`) is dropped with one
+  runtime.log line per kind per socket, unanswered;
+- `atem status`'s `Memory key:` line says what counts (`<kid> (on)`,
+  `<kid> (migrating to it)`, `waiting for a manager (this host lacks key
+  <kid>; N managers asked)`, `waiting for a manager's signed state (key
+  <kid>)`, `<kid> (migrated; waiting for a manager's on)`, `none yet`,
+  `unknown (the cred agent isn't running)`, `, N items pending`).
 
 Also Atem's, from building the shared core:
 - a manager's builder signs nothing on a frozen list (`signer_not_manager`)
@@ -3422,11 +3492,16 @@ the only mode").
 3. It signs `atem-account-state-v1 { mode: enabling, kid, epoch+1 }` and
    sends it to the relay (`relayEncryption`) and to every atem
    (`encryptionMode` now carries the signed statement). The relay stores the
-   mode per account.
+   mode per account. (K rotation v2: a manager commits a `k_backup` and
+   signs `atem-account-state-v2` `enabling`; hosts take it over their
+   channels, "K rotation v2 (#234)".)
 4. A verified device without `K` sends `keyRequest` and receives a signed
    `keyGrant`. After a verified device has migrated and verified all shared
    stores, Astation durably accepts its signed completion and signs `on`.
-   Completion does not require every Atem process to be online.
+   Completion does not require every Atem process to be online. (K
+   rotation v2: the host hints `key_needed`, a manager's `key_put` brings
+   the grant, and the migration report in `key_info` replaces the signed
+   completion.)
 
 **While it's on**, atem refuses to upload plain text and **rejects any
 downloaded field that isn't encrypted** (`e1.`/`h1.`), so the relay can't
@@ -3434,8 +3509,10 @@ inject plain-text memory into the managed blocks that agents read. The
 relay also refuses plain-text uploads, so an old atem gets a clear error
 ("this account requires encryption; update atem").
 
-**Turning it off** (confirmation and Touch ID required; it warns that the
-data becomes readable on the server again):
+**Turning it off** (v1; K rotation v2 has no `disabling` and no `off`
+state, and a verified host never goes back to plain text; confirmation and
+Touch ID required; it warns that the data becomes readable on the server
+again):
 1. Astation signs `disabling` (the Secure Enclave signature needs Touch ID).
    atem acts only on a signed statement with a higher epoch than the one it
    holds; an unsigned or older mode message is ignored.
@@ -3602,8 +3679,8 @@ itself; content it only pulled from the relay is held back from agents (see
 
 ### Rotation
 
-K rotation v2 ("K rotation v2 (#234)"; built in the shared core, the
-host's side not yet): when a manager removes a device, Astation rotates
+K rotation v2 ("K rotation v2 (#234)"; built in the shared core and on
+the host): when a manager removes a device, Astation rotates
 `K` automatically (owner decision 2026-12-20). A manager makes a new `K`
 with a new `kid`, commits a `k_backup` listing it first (`kids[0]`), and
 signs `atem-account-state-v2` `enabling` for it. Each host finds the new
@@ -3614,16 +3691,25 @@ kid, re-encrypts what it holds and pushes it again, and once its read-back
 passes it serves its migration report and hints `need: "on"`; a manager
 checks the report and signs `on`. Until `on` a host still opens fields
 under an older listed kid; once `on` applies, those kids are retired on
-that host for good, through every later rotation. A removed device can
-still read anything it already downloaded, and can forge rows under an old
-kid it holds until `on` for its successor applies on a host, never after.
+that host for good, through every later rotation, and their `K` is wiped
+there. A removed device can still read anything it already downloaded,
+and can forge rows under an old kid it holds until `on` for its successor
+applies on a host, never after. On the host the runtime runs the pass:
+once the counting state is `enabling` and the agent holds its `K`, it
+moves every protected field under the kid, reads them back and has the
+agent keep the report (`runtime/keys`).
 
-Until the host's side lands, v1 holds: Astation signs a new
-`atem-account-state-v1` and grants it to the remaining verified devices,
-which re-encrypt and push again, keeping the previous key until migration
-finishes.
+v1's rotation (a new `atem-account-state-v1` granted to the remaining
+verified devices over the link) is retired.
 
 ### Migration completion lifecycle
+
+**K rotation v2 (built, #234):** step 2 below is the host's part, run by
+the runtime (its keys pass) under the counting `enabling` state; steps 3
+and 4's signed completion, `encryptionMigrationComplete`, is replaced by
+the unsigned migration report the cred agent keeps and `key_info.migration`
+serves ("The migration report"), which a manager checks before it signs
+`on`. Astation's journal below is v1's.
 
 Atem is an ephemeral CLI. Once Astation has accepted a completion message,
 closing the command, its WebSocket, or its pairing transport must not undo
@@ -6154,14 +6240,15 @@ binary values are base64. `SignedWire` is `{statement, signature}`;
 | `verifyCommit` | atem → Astation | `device_id` (this atem's `atem_id`, which Astation checks against the id the connection authenticated as), `commitment` |
 | `verifyKeys` | Astation → atem | `sign_pub` (65-byte uncompressed SEC1 point, CryptoKit `x963Representation`), `enc_pub`, `recovery_sign_pub`, `nonce` |
 | `verifyReveal` | atem → Astation | `device_pub`, `device_sign_pub`, `unlock_auth_pub`, `nonce` |
-| `deviceVerified` | Astation → atem | `device_verified: SignedWire`, `account_state: SignedWire`, `grants: [GrantWire]` |
+| `deviceVerified` | Astation → atem | `device_verified: SignedWire`, `account_state: SignedWire`, `grants: [GrantWire]` (K rotation v2: `account_state` optional, a v2 state; `grants` v2 grants: "K rotation v2 (#234)", "`deviceVerified`") |
 | `verifyAbort` | either | `reason` |
-| `encryptionMode` | Astation → atem | `account_state: SignedWire` (messages without it are ignored) |
-| `keyRequest` | atem → Astation | `public_key` (the verified device key); sent after verification, on a repeated `encryptionMode`, or after `atem cred unlock`, when the signed state needs `K` and atem doesn't hold it |
-| `keyGrant` | Astation → atem | `grant: GrantWire` (messages without it are ignored) |
-| `encryptionMigrationComplete` | atem → Astation | `mode`, `kid`, `completion: SignedWire` (`atem-migration-complete-v1`); unsigned legacy packets cannot authorize completion |
+| `encryptionMode` | Astation → atem | **Retired (K rotation v2):** `account_state: SignedWire`; an incoming one is dropped with one runtime.log line |
+| `keyRequest` | atem → Astation | **Retired (K rotation v2: the runtime's `key_needed` hint):** `public_key` (the verified device key) |
+| `keyGrant` | Astation → atem | **Retired (K rotation v2: `key_put` over the host's channel):** `grant: GrantWire`; an incoming one is dropped with one runtime.log line |
+| `encryptionMigrationComplete` | atem → Astation | **Retired (K rotation v2: the migration report in `key_info`):** `mode`, `kid`, `completion: SignedWire` (`atem-migration-complete-v1`) |
 
-atem applies `encryptionMode` and `keyGrant` whenever they arrive, also
+What follows is v1's handling of the four retired messages, kept as the
+design it was. atem applied `encryptionMode` and `keyGrant` whenever they arrived, also
 while it waits for another reply (`atem cred unlock`, a rotation, an
 escrow): Astation sends them right after connect. Ones that arrive before
 atem knows the Astation's id (`atem pair`'s pairing-code relay connection)
@@ -6257,21 +6344,24 @@ Outputs:
 | commitment | `44c67e878ff3ab25acc7f0b84ad08b3e0ca107aba9fe3ce98d351c48f31661c4` |
 | safety code | `UVCK-F5EV-JFQ7` |
 | transcript | `8e38877976a0c0ca63cfbb24ffa209178b2eb2f290de41544279d38305fe8007` |
-| `atem-account-state-v1` | `000000156174656d2d6163636f756e742d73746174652d763100000006616363742d31000000080000000000000001000000026f6e000000083031323361626364000000080000000000000002` |
+| `atem-account-state-v1` (**retired**, K rotation v2: no longer checked) | `000000156174656d2d6163636f756e742d73746174652d763100000006616363742d31000000080000000000000001000000026f6e000000083031323361626364000000080000000000000002` |
 | `atem-device-verified-v1` | `000000176174656d2d6465766963652d76657269666965642d763100000006616363742d31000000080000000000000001000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000020a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f00000002017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce000000208e38877976a0c0ca63cfbb24ffa209178b2eb2f290de41544279d38305fe8007000000080000000000000001` |
-| grant `info` | `000000126174656d2d6772616e742d696e666f2d763100000006616363742d31000000014b000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008303132336162636400000000` |
+| grant `info` (**retired**, v1's `atem-grant-info-v1`) | `000000126174656d2d6772616e742d696e666f2d763100000006616363742d31000000014b000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008303132336162636400000000` |
 | `encapped_key` | `b5aad53eeb4319e1d910ec0440f849d19e0a3aa9fe3bcb91342bd80e48835755` |
 | `ciphertext` | `c3f37d28128d3516989f0a41d3c087f40ef8b17cbaa114ab928e4f5ae764136eba6d809254b08bd347694a94c6510500` |
 | `sealed_hash` | `5373b5bb2fa7696625db127b4a17bcd30e87ce858fee861f85ddcf7c41dcfc7c` |
-| `atem-grant-v1` | `0000000d6174656d2d6772616e742d763100000006616363742d31000000080000000000000001000000014b000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008303132336162636400000000000000205373b5bb2fa7696625db127b4a17bcd30e87ce858fee861f85ddcf7c41dcfc7c` |
+| `atem-grant-v1` (**retired**) | `0000000d6174656d2d6772616e742d763100000006616363742d31000000080000000000000001000000014b000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008303132336162636400000000000000205373b5bb2fa7696625db127b4a17bcd30e87ce858fee861f85ddcf7c41dcfc7c` |
 | certificate signature (`r ‖ s`) | `d6cc6dec219c3365efa911d66e3ce76dcc716e6f505559e326902864b521e20b33ef21d4b1bedd5ebd014fe8c4a079b500e5d444be043890cdb5c024c49b5ab9` |
-| grant signature (`r ‖ s`) | `01848754ec7cdc93c706a49cd176b683575115a9f838c3f23a092710703b90ae02f746331708f148a01b2e774472bf48851f8ad1f5ee33e430cd5925e48fc0e6` |
+| grant signature (`r ‖ s`) (**retired**) | `01848754ec7cdc93c706a49cd176b683575115a9f838c3f23a092710703b90ae02f746331708f148a01b2e774472bf48851f8ad1f5ee33e430cd5925e48fc0e6` |
 
 The HPKE seal is randomized; `encapped_key` and `ciphertext` above came
 from a seeded RNG, and atem must open them to `K` with the device key. The
 two signatures are RFC 6979 (deterministic); CryptoKit's signatures are
 randomized, so Swift checks that they verify against `sign_pub` rather
-than comparing bytes. Everything else must match exactly.
+than comparing bytes. Everything else must match exactly. The rows marked
+retired (the v1 state, the v1 grant's info, statement, seal and
+signature) are no longer checked by `kat_tests.rs` (K rotation v2: their
+vectors are `protocol/fixtures/keys/keys-v1.json`).
 
 ## Wire messages (build step 2a)
 

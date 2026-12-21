@@ -1108,11 +1108,6 @@ impl AstationClient {
         SessionError::new(problem, paired, message).into()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_capture_for_test(&mut self, capture: crate::pairing::Captured) {
-        self.capture = Some(capture);
-    }
-
     /// Advise on pairing errors from `profile` instead of this user's profile.
     pub(crate) fn with_profile(mut self, profile: crate::profile::Sources) -> Self {
         self.profile = Some(profile);

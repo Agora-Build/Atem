@@ -155,12 +155,15 @@ once, without it after the same wait and veto). Atem has no command for
 it, and it is not a trust reset. Exact rules: atem-session r9, §R9.5.
 
 **The order of `K`** (K rotation v2, agreed with Astation on #234; owner
-decisions 2026-12-20; built in the shared core, the host's side not yet;
+decisions 2026-12-20; built in the shared core and on the host, whose cred
+agent judges every state and grant at its committed head;
 e2e-encryption.md "K rotation v2 (#234)"). The device list's newest
 `k_backup` orders the account's keys: its `kids[0]` is the current kid,
 the one a host seals under, and the others are the older keys hosts keep
 and still open until `on` for the current kid, never again after it (an
-applied `on` retires them on that host for good, through later rotations). No `k_backup` means no
+applied `on` retires them on that host for good, through later rotations,
+and wipes their `K` there; a key book rolled back or lost never un-retires
+one: the host keeps the retired kids outside it too). No `k_backup` means no
 key yet: a host seals nothing and queues its writes. Rotating `K` (a
 manager's removal of a device rotates it automatically) is a new
 `k_backup` listing the new kid first, then a manager's signed state and

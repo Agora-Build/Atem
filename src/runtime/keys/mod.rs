@@ -103,12 +103,6 @@ impl Migration {
         }
     }
 
-    /// Another migrator (tests).
-    #[cfg(test)]
-    pub fn set_migrator(&mut self, migrator: Arc<dyn Migrator>) {
-        self.migrator = migrator;
-    }
-
     /// Whether a pass is due under `report` at `now`: the counting state
     /// is `enabling` for the current kid, its `K` held, no report served
     /// yet, none running, and none under this kid ended in the last

@@ -3597,12 +3597,6 @@ impl R9Host {
         std::mem::take(&mut self.key_hinted)
     }
 
-    /// The key needs whose hints the host tracks (tests).
-    #[cfg(test)]
-    pub fn key_need_ids(&self) -> Vec<String> {
-        self.push.key_need_ids()
-    }
-
     /// Hints the pass signed for custodians promoted while their unlock is
     /// open, per unlock.
     pub fn take_unlock_hinted(&mut self) -> Vec<(String, Vec<String>)> {

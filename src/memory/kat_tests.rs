@@ -36,7 +36,6 @@ fn unhex(text: &str) -> Vec<u8> {
 
 const ACCOUNT: &str = "acct-1";
 const DEVICE_ID: &str = "dev-1";
-const KID: &str = "0123abcd";
 
 fn device_keys() -> DeviceKeys {
     DeviceKeys::from_secrets([0x11; 32], [0x22; 32], [0x33; 32])
