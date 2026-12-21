@@ -31,9 +31,9 @@ Recovery Kit (`crates/atem-client`, Atem v0.8.0; "Recovery kit").
 memory writes and bound associated data, the revocation list, `atem cred
 add`, auto-unlock and ticket rolling (`atem cred unlock|lock|projects` are
 built, and so is the host's credentials read path with its Station calls
-over HTTP: the cred agent's credential ops, the floor, `atem cred get|list`
-and `resolve_anthropic`; "Reading"; and the `credentials` launch mode, "The
-`credentials` launch mode").
+over HTTP: the cred agent's credential ops, the floor, `atem cred get|list`,
+`resolve_anthropic` and `resolve_openai`; "Reading"; and the `credentials`
+launch mode for Claude Code and Codex, "The `credentials` launch mode").
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081):** the
 credential formats are pinned, with vectors, in "Credentials formats (build
 step 5)" and "Test vectors (build step 5)"; the `credentials` launch mode's
@@ -4848,7 +4848,8 @@ agent-auth.md defines the sign-in modes a profile allows (`none`, `env`,
 refusal; this section is the `credentials` mode's contract. It needs the
 read path above and no Station change beyond it.
 
-In this mode a Claude Code agent gets its Anthropic credential from the
+In this mode a Claude Code agent gets its Anthropic credential (and a Codex
+agent its OpenAI key: "Codex" below) from the
 account's Credentials, through a per-session proxy on 127.0.0.1 held by the
 session's worker (Astation's `src/runtime/key_proxy.rs`, behind a
 `KeySource` Atem implements over `resolve_anthropic`). The agent never holds
@@ -5003,9 +5004,10 @@ for Astation's confirmation):
   its worker's record names.
 - **Which launches.** Every launch of a profile listing `credentials`:
   `host_launch` (naming it or defaulting to it), a local route's or a host
-  sender's launch on message, a delegated sender's launch. A Codex profile
-  listing it doesn't load, and neither does a Claude profile whose `args` pass
-  `--settings`; a launch whose arguments pass one anyway
+  sender's launch on message, a delegated sender's launch. A Claude profile
+  whose `args` pass `--settings` doesn't load (nor a Codex `credentials`
+  profile whose `args` pass `codex_args`'s, "Codex" below); a launch whose
+  arguments pass one anyway
   (`CLAUDE_CLI_ARGS`) is refused `settings_args` before anything is read,
   in every mode (agent-auth.md §1). The
   settings check also refuses a settings file setting `ANTHROPIC_BASE_URL`
@@ -5092,6 +5094,90 @@ for Astation's confirmation):
   `ANTHROPIC_BASE_URL`; a 0600 Unix socket (`ANTHROPIC_UNIX_SOCKET`) in
   place of the loopback port; the launch sheet's preview has no op on the
   wire yet (`preview_anthropic` is there for one).
+
+**Codex** (owner decision 2026-12-20, #236 7903606597: "credentials also
+need to support codex … credentials come from atem credentials. no need env
+file", the key reaching it through the key proxy; built). A Codex agent gets
+the account's **OpenAI key** the same way, under the same project, scope,
+refresh, lock and refusal rules:
+- **The credential kind.** `OPENAI_API_KEY`, the name the pinned formats
+  already use (the vectors hold a global one), sent upstream as
+  `Authorization: Bearer <key>`; the scope's base URL is `OPENAI_BASE_URL`,
+  under `ANTHROPIC_BASE_URL`'s rules, else `https://api.openai.com`. As for
+  Anthropic, a base URL is the prefix the agent's own path (`/v1/…`) goes
+  after: `https://gateway.example.com`, not `…/v1` (Atem's reading; OpenAI's
+  SDKs write `OPENAI_BASE_URL` with `/v1`, which here would give
+  `/v1/v1/responses`). `resolve_openai` (`src/creds/read.rs`, `KeyFamily`)
+  takes the scopes as `resolve_anthropic` does, stopping at the first that
+  holds `OPENAI_API_KEY` or `OPENAI_BASE_URL`; an Anthropic key in a scope
+  counts for nothing; there is one key kind, so no `both_kinds`. The
+  vectors' 17 `resolve_openai` cases ("Test vectors (build step 5)") derive
+  each outcome.
+- **A custom model provider, not `OPENAI_BASE_URL`, and why** (Atem's
+  check report, #236 7904065698, from Codex's source at `rust-v0.173.0`,
+  the installed binary; 0.179.0 spot-checked the same). Codex 0.173 reads
+  no `OPENAI_BASE_URL` for its model calls (only its sandbox's network
+  proxy does), and its built-in `openai` provider authenticates with its
+  stored login (`auth.json`: a ChatGPT login or a stored key), not
+  `OPENAI_API_KEY`; pointed at the proxy with `openai_base_url`, it would
+  send the user's ChatGPT access token there, and open a WebSocket. So Atem
+  defines a provider of its own, last, on Codex's command line: `-c
+  model_provider="atem_<random>"` (a fresh id per launch, no dot, so no
+  configuration layer can name it) with that provider's `name="Atem key
+  proxy"` (never "OpenAI", which Codex reads as its built-in provider's),
+  `base_url="http://127.0.0.1:<port>/v1"`,
+  `env_key="ATEM_CODEX_PROXY_TOKEN"`, `wire_api="responses"`,
+  `requires_openai_auth=false` and `supports_websockets=false`, after
+  `--no-daemon`. Codex then sends every turn as `POST <base_url>/responses`
+  (SSE) with the `env_key` variable's value as `Authorization: Bearer`,
+  ahead of any stored login, and fails, never falls back, when it is
+  missing; it fetches no `/models` and opens no WebSocket. `--no-daemon`
+  (any non-feature `-c` forces it too) keeps the TUI off a shared
+  background server whose environment and configuration would serve the
+  requests instead.
+- **The environment.** `ATEM_CODEX_PROXY_TOKEN` (the session token) and
+  `127.0.0.1` in `NO_PROXY` and `no_proxy`; removed: every `OPENAI_*` (keys,
+  base URLs, organization and project, workload identity),
+  `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_OSS_*`,
+  `CODEX_EXEC_SERVER_URL`, `CODEX_GUARDIAN_DECISIONS_API_KEY`,
+  `CODEX_AUTHAPI_BASE_URL`, `CODEX_REFRESH_TOKEN_URL_OVERRIDE`,
+  `CODEX_REVOKE_TOKEN_URL_OVERRIDE` and `CODEX_AGENT_IDENTITY_*`. Atem
+  never sets `forced_login_method` or `CODEX_API_KEY`: on a mismatch with
+  the user's stored login Codex logs out and deletes it. The user's own
+  `CODEX_HOME` stays, so Atem's hooks and rollout reading work as for any
+  Codex session; a ChatGPT login stored there isn't used for the model's
+  requests (only, as without Atem, for ChatGPT-backend side traffic,
+  which carries no session token).
+- **Refused before the spawn.** Codex's equivalent of Claude Code's
+  `--settings`, in this mode only (`-c` is how a user picks settings in the
+  others): `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`,
+  `--remote`, `--remote-auth-token-env`, `--enable` and `--disable` in any
+  of their forms, and a subcommand other than the interactive TUI (a
+  lowercase word where Codex reads one; a prompt of one lowercase word reads
+  as one too), in `CODEX_CLI_ARGS` or the profile's `args` (a profile
+  listing `credentials` with them doesn't load): `codex_args`. Codex's
+  admin configuration, which outranks `-c` (`/etc/codex/requirements.toml`,
+  `/etc/codex/managed_config.toml`), forcing a model provider or a base URL
+  (a key at any depth holding `model_provider` or ending in `base_url`):
+  `settings_key`, as Claude Code's managed settings with a key. A project's
+  own `.codex/config.toml` can't set a provider or a base URL (Codex's
+  project-local denylist), and the user's `config.toml` and
+  `/etc/codex/config.toml` sit below `-c`.
+- **The proxy.** The same `key_proxy.rs`, speaking OpenAI's API
+  (`Api::OpenAi`): `POST /v1/responses`, and `POST
+  /v1/memories/trace_summarize` (Codex's `memories` feature, off by
+  default, which the user's `config.toml` can turn on: the same upstream
+  and key; Atem's choice), each with the base URL's own path prefix; a
+  WebSocket upgrade is 426 (Codex falls back to HTTP at once); any other
+  path 404, another method 405; the proxy's own errors in OpenAI's shape,
+  `{"error":{"message","type","code"}}`, the code #237's where there is
+  one. The `Host` and token checks, streaming, the 401 refresh and the
+  limits are Claude Code's.
+- **Residuals.** As Codex's default shell policy passes `*KEY*`/`*TOKEN*`
+  variables to the commands the agent runs, the session token reaches
+  them: it is good only for this session's proxy. Codex's other traffic
+  (its metrics to `ab.chatgpt.com`, an update check) carries no token and
+  is unchanged.
 
 **What it doesn't change.** The agent still runs with the user's
 permissions. It can run `atem cred get ANTHROPIC_API_KEY`, or speak to the
@@ -5944,7 +6030,14 @@ by the script's reader and rules, not typed):
   an all-digit middle label, `https://api.123.example.com/v1`, and a name
   with a port and a path pass);
   both kinds in one scope; no index grant; a `local:` key reads global
-  only; names matched case-insensitively.
+  only; names matched case-insensitively;
+- 17 `resolve_openai` cases (Codex's `credentials` launch: `OPENAI_API_KEY`
+  sent as a bearer token, `OPENAI_BASE_URL`, `https://api.openai.com`
+  without one): the same scope rules and refusals (a base URL alone, no
+  fallback, a manifest or row that doesn't come, key and base URL validity,
+  no index grant, a `local:` key, names matched case-insensitively), and an
+  Anthropic key in a scope counting for nothing (passed over, or `no_key`
+  when no scope holds an OpenAI key).
 
 The seals are randomized in use; the vectors' ephemeral keys are
 `DeriveKeyPair(ikm_e)` (RFC 9180 §7.1.3), what the `hpke` crate does with
@@ -6458,9 +6551,10 @@ Suggested build order:
    step 5)") in the shared core `atem_client::credentials`, with UniFFI and
    WASM exports; the host's read path (`src/creds/`: the cred agent's ops,
    the floor, `atem cred get/list` with their exit codes,
-   `resolve_anthropic`), run against the vectors' reads, `cred_get` and
-   `resolve_anthropic` cases; its Station calls over HTTP; the
-   `credentials` launch mode (#236 item 5). **Not implemented:** relay
+   `resolve_anthropic`, `resolve_openai`), run against the vectors' reads,
+   `cred_get`, `resolve_anthropic` and `resolve_openai` cases; its Station
+   calls over HTTP; the `credentials` launch mode (#236 item 5), for Codex
+   too (owner decision 2026-12-20, #236 7903606597). **Not implemented:** relay
    tables (Astation's).
 6. Astation Credentials and Devices tabs (Astation's; its Credentials editor
    today is a local Keychain store, see `docs/credentials.md`).
