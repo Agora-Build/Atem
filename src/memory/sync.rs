@@ -1556,11 +1556,13 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// A fetched page: the cursor it was fetched from, its row count, and its
-/// rows being opened on a task of their own.
+/// A fetched page: the cursor it was fetched from, its row count, its
+/// highest `seq` as the relay sent it, and its rows being opened on a task
+/// of their own.
 struct FetchedPage<R> {
     since: i64,
     len: usize,
+    max: i64,
     opened: AbortOnDrop<std::result::Result<Vec<R>, ApiError>>,
 }
 
@@ -1612,7 +1614,7 @@ impl<R: Send + 'static> PagesInFlight<R> {
                         // a short page or one that doesn't move the cursor.
                         let next = (len >= PULL_LIMIT as usize && max > since).then_some(max);
                         let opened = AbortOnDrop(tokio::spawn(open(rows)));
-                        (Ok(FetchedPage { since, len, opened }), next)
+                        (Ok(FetchedPage { since, len, max, opened }), next)
                     }
                     Err(e) => (Err(e), None),
                 };
@@ -1631,8 +1633,9 @@ impl<R: Send + 'static> PagesInFlight<R> {
 
 /// Pulls one kind's pages from its committed cursor `key`. Each page's rows
 /// and its cursor commit in one transaction, before the page is counted: the
-/// cursor never passes a row that isn't stored, and a page cut short (an
-/// error, a crash) is pulled again whole (upserts are idempotent).
+/// cursor never passes a row that isn't stored, but for one the relay served
+/// in plain text, which a verified host drops unread, and a page cut short
+/// (an error, a crash) is pulled again whole (upserts are idempotent).
 ///
 /// The next page is fetched and opened while this one is applied
 /// (`PagesInFlight`, F2), from the cursor this one ends at. A page's
@@ -1684,7 +1687,7 @@ where
             in_flight = PagesInFlight::start(since, fetch.clone(), open.clone(), seq);
             continue;
         }
-        let len = page.len;
+        let (len, raw_max) = (page.len, page.max);
         let opened = match page.opened().await {
             Ok(opened) => opened,
             Err(e) => {
@@ -1692,8 +1695,12 @@ where
                 return Ok(false);
             }
         };
+        // The cursor passes a row the opening dropped (one the relay served
+        // in plain text: a verified host never reads it), so it never stops
+        // the pull.
         let (max, notes) = store.in_transaction(|| {
             let (max, notes) = apply(store, &opened)?;
+            let max = max.max(raw_max);
             store.set_state(key, max.max(since))?;
             Ok((max, notes))
         })?;

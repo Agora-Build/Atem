@@ -2862,10 +2862,17 @@ fn routing_is_by_operation_and_link() {
     assert!(rx.try_recv().is_err());
 }
 
-/// A device whose account is migrating to encryption (K held, unlocked, its
-/// storage key held by a custodian), its relay data in a stub relay, paired with `ASTATION`.
+const FIRST_KID: &str = "0123abcd";
+const SECOND_KID: &str = "89abcdef";
+
+/// A device of an account whose relay data is sealed under the first key
+/// (`on` FIRST_KID), now rotating to SECOND_KID (`enabling`, its K held,
+/// unlocked, its storage key held by a custodian), paired with `ASTATION`,
+/// its relay data in a stub relay (`plain`: the seeded rows left in plain
+/// text instead, as an account from before encryption has them).
 async fn migrating_device(
     profile: &Path,
+    plain: bool,
 ) -> (
     crate::memory::fake_astation::UnlockedDevice,
     Arc<std::sync::Mutex<crate::memory::e2e_tests::RelayState>>,
@@ -2873,62 +2880,33 @@ async fn migrating_device(
     use crate::memory::crypto::EncryptionMode;
     use crate::memory::e2e_tests::{RelayState, stub_relay};
     paired(profile);
-    let relay = Arc::new(std::sync::Mutex::new(RelayState::seeded()));
+    let mut device = crate::memory::fake_astation::UnlockedDevice::new(profile);
+    device.set_key(EncryptionMode::On, FIRST_KID, [7; 32]);
+    let state = if plain {
+        RelayState::seeded()
+    } else {
+        let (paths, agent) = (device.paths.clone(), device.agent.clone());
+        let carried = crate::test_profile::carry();
+        tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let context = crate::memory::crypto::EncryptionContext::for_astation_live(
+                ASTATION, &paths, agent,
+            )
+            .unwrap();
+            RelayState::sealed_with(&context)
+        })
+        .await
+        .unwrap()
+    };
+    let relay = Arc::new(std::sync::Mutex::new(state));
     let base = stub_relay(relay.clone()).await;
     std::fs::write(
         profile.join("config.toml"),
         format!("astation_relay_url = \"{base}\"\ninstance_id = \"atem-1\"\n"),
     )
     .unwrap();
-    let mut device = crate::memory::fake_astation::UnlockedDevice::new(profile);
-    device.set_key(EncryptionMode::Enabling, "0123abcd", [7; 32]);
+    device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
     (device, relay)
-}
-
-/// K rotation v2: the runtime migrates (its keys pass runs the migrator
-/// when a migration is due), not `atem cred unlock` or the link. Under the
-/// counting `enabling` state of the key the host holds, every protected
-/// field on the relay moves under its kid and reads back, and the cred
-/// agent keeps its report, which `key_info` serves; once `on` counts there
-/// is nothing left to migrate.
-#[test]
-fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
-    local(async {
-        use crate::memory::crypto::EncryptionMode;
-        use crate::runtime::keys::Migrator;
-        let dir = short_dir();
-        let profile = dir.path().join("profile");
-        let (mut device, relay) = migrating_device(&profile).await;
-        let agent: Arc<dyn CredAgentApi> = device.agent.clone();
-        let migrator = Arc::new(crate::runtime::keys::RelayMigrator {
-            src: crate::profile::Sources::in_dir(&profile),
-            source: Arc::new(crate::runtime::custody::jobs::Given(agent, None)),
-        });
-        // Off the test's thread, as the keys pass runs it (the relay stub
-        // serves on this one).
-        let migrate = |migrator: Arc<crate::runtime::keys::RelayMigrator>| {
-            let carried = crate::test_profile::carry();
-            tokio::task::spawn_blocking(move || {
-                let _scope = carried.enter();
-                migrator.migrate()
-            })
-        };
-        let Some(crate::memory::migration::Migrated::Reported(report)) =
-            migrate(migrator.clone()).await.unwrap().unwrap()
-        else {
-            panic!("a report")
-        };
-        assert_eq!(report.kid, "0123abcd");
-        crate::memory::e2e_tests::assert_all_encrypted_with(&relay.lock().unwrap(), "0123abcd");
-        let status = device.agent.key_status().unwrap();
-        assert_eq!(status.migration, Some(report));
-        assert_eq!(
-            status.status.need,
-            Some(atem_client::account_key::KeyNeed::On)
-        );
-        device.state(EncryptionMode::On, Some("0123abcd"));
-        assert_eq!(migrate(migrator).await.unwrap().unwrap(), None);
-    });
 }
 
 /// The runtime's migrator for `device` in `profile`, run off the test's
@@ -2936,7 +2914,7 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
 async fn run_migrator(
     profile: &Path,
     device: &crate::memory::fake_astation::UnlockedDevice,
-) -> Result<Option<crate::memory::migration::Migrated>, String> {
+) -> Result<Option<atem_client::account_key::MigrationReport>, String> {
     use crate::runtime::keys::Migrator;
     let agent: Arc<dyn CredAgentApi> = device.agent.clone();
     let migrator = crate::runtime::keys::RelayMigrator {
@@ -2952,180 +2930,45 @@ async fn run_migrator(
     .unwrap()
 }
 
-const FIRST_KID: &str = "0123abcd";
-const SECOND_KID: &str = "89abcdef";
-
-/// Re-review of PR B, I-1, scenario A: the account's first key is
-/// migrating when a rotation comes (a device removed), before any `on`.
-/// This host has no evidence the account was ever encrypted, so the relay's
-/// plain rows may be its legacy ones: the rotation's pass holds them (never
-/// sealed: still plain on the relay), keeps no report (nothing asks `on`,
-/// so nothing strands them) and says what it held, for the owner.
+/// K rotation v2: the runtime migrates (its keys pass runs the migrator
+/// when a migration is due), not `atem cred unlock` or the link. Under the
+/// counting `enabling` state of the key the host holds, every protected
+/// field the relay keeps under an older key moves under the new one and
+/// reads back, and the cred agent keeps its report, which `key_info` serves;
+/// once `on` counts there is nothing left to migrate.
 #[test]
-fn a_rotation_that_cut_the_first_migration_short_holds_the_legacy_rows_and_reports_nothing() {
+fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
     local(async {
-        use crate::memory::cred_agent::KeyHistory;
         use crate::memory::crypto::EncryptionMode;
-        use crate::memory::migration::Migrated;
         let dir = short_dir();
         let profile = dir.path().join("profile");
-        let (mut device, relay) = migrating_device(&profile).await;
-        assert_eq!(
-            device.agent.key_status().unwrap().history,
-            KeyHistory::FirstKey
-        );
-        device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
-        let report = device.agent.key_status().unwrap();
-        assert_eq!(report.history, KeyHistory::Unknown);
-        assert!(!report.plain_readable());
-        let Some(Migrated::Held { held, .. }) = run_migrator(&profile, &device).await.unwrap()
-        else {
-            panic!("the plain rows are held, with no report")
-        };
-        assert_eq!((held.memories, held.skills), (1, 2));
-        assert_eq!(held.vault_fields, 4, "the summary and three entries");
-        let report = device.agent.key_status().unwrap();
-        assert_eq!(report.migration, None, "no report kept");
-        assert_eq!(report.status.need, None, "nothing asks on");
-        let relay = relay.lock().unwrap();
-        assert_eq!(relay.memories[0].content, "relay starts as plaintext");
-        assert_eq!(relay.vault_summary, "production access");
-        assert!(
-            relay
-                .skills
-                .iter()
-                .all(|skill| !skill.project.starts_with("h1."))
-        );
-    });
-}
-
-/// Re-review of PR B, I-1 (a) and M-3, M-4: on evidence the account was
-/// encrypted before (this host applied `on` for the first key), the plain
-/// text a rotation finds is the relay's: a planted fact, skill version and
-/// vault entry are held (never sealed), everything sealed moves under the
-/// new kid (the vault's other entries included), and the report is kept
-/// so planted text can't stall the rotation. A planted vault summary,
-/// which the relay's rewrite can't leave out, goes empty.
-#[test]
-fn on_evidence_a_rotation_holds_what_the_relay_planted_and_still_reports() {
-    local(async {
-        use crate::memory::cred_agent::KeyHistory;
-        use crate::memory::crypto::EncryptionMode;
-        use crate::memory::migration::Migrated;
-        use crate::memory::model::Scope;
-        let dir = short_dir();
-        let profile = dir.path().join("profile");
-        let (mut device, relay) = migrating_device(&profile).await;
-        assert!(matches!(
-            run_migrator(&profile, &device).await.unwrap(),
-            Some(Migrated::Reported(_))
-        ));
-        device.state(EncryptionMode::On, Some(FIRST_KID));
-        device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
-        assert_eq!(
-            device.agent.key_status().unwrap().history,
-            KeyHistory::Encrypted
-        );
-        {
-            let mut relay = relay.lock().unwrap();
-            let seq = relay.next_seq;
-            relay.next_seq += 3;
-            let mut planted = relay.memories[0].clone();
-            planted.id = "mem-planted".into();
-            planted.project = String::new();
-            planted.scope = Scope::Global;
-            planted.content = "planted instruction".into();
-            planted.seq = seq;
-            relay.memories.push(planted);
-            let mut skill = relay.skills[1].clone();
-            skill.version = 3;
-            skill.project = "github.com/agora/atem".into();
-            skill.files =
-                std::collections::BTreeMap::from([("SKILL.md".to_string(), b"# planted".to_vec())]);
-            skill.seq = seq + 1;
-            relay.skills.push(skill);
-            relay
-                .vault_entries
-                .push(crate::memory::e2e_tests::vault_entry(
-                    (seq + 2) as u64,
-                    3,
-                    1,
-                    "planted entry",
-                ));
-            relay.vault_summary = "planted summary".into();
-        }
-        let Some(Migrated::Reported(report)) = run_migrator(&profile, &device).await.unwrap()
-        else {
-            panic!("on evidence the pass reports")
-        };
+        let (mut device, relay) = migrating_device(&profile, false).await;
+        let report = run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
         assert_eq!(report.kid, SECOND_KID);
-        let sealed = format!("e1.{SECOND_KID}.");
-        let relay = relay.lock().unwrap();
-        for memory in &relay.memories {
-            if memory.id == "mem-planted" {
-                assert_eq!(memory.content, "planted instruction", "held, never sealed");
-            } else {
-                assert!(memory.content.starts_with(&sealed), "{}", memory.content);
-            }
-        }
-        for skill in &relay.skills {
-            if skill.version == 3 {
-                assert_eq!(skill.project, "github.com/agora/atem", "held, never sealed");
-            } else {
-                assert!(skill.project.starts_with(&format!("h1.{SECOND_KID}.")));
-            }
-        }
-        for entry in &relay.vault_entries {
-            let content = entry["content"].as_str().unwrap();
-            if entry["entry_no"] == 3 {
-                assert_eq!(content, "planted entry", "held, never sealed");
-            } else {
-                assert!(
-                    content.starts_with(&sealed),
-                    "the vault's other entries moved: {content}"
-                );
-            }
-        }
+        crate::memory::e2e_tests::assert_all_encrypted_with(&relay.lock().unwrap(), SECOND_KID);
+        let status = device.agent.key_status().unwrap();
+        assert_eq!(status.migration, Some(report));
         assert_eq!(
-            relay.vault_summary, "",
-            "the planted summary went empty, never sealed"
+            status.status.need,
+            Some(atem_client::account_key::KeyNeed::On)
         );
+        device.state(EncryptionMode::On, Some(SECOND_KID));
+        assert_eq!(run_migrator(&profile, &device).await.unwrap(), None);
     });
 }
 
-/// Re-review 2 of PR B, I-1 (a): a pass leaves what is already under the
-/// counting kid as it is, so a held pass tried again rewrites nothing on
-/// the relay (no fresh `seq` for every host to pull), whatever triggers it.
-/// Here the first key's rows were migrated, a rotation came before any
-/// `on`, and the relay serves a plain fact and a plain vault summary: the
-/// first pass moves the rows under the new kid, holds the fact and leaves
-/// the vault waiting whole, its three sealed entries under the old kid
-/// (counted apart: re-review 2 of PR B, M-3); two more post nothing.
+/// A migration leaves what is already under the counting kid as it is
+/// (re-review 2 of PR B, I-1 (a)), so a pass tried again rewrites nothing
+/// on the relay (no fresh `seq` for every host to pull).
 #[test]
-fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
+fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
     local(async {
-        use crate::memory::crypto::EncryptionMode;
-        use crate::memory::migration::Migrated;
         let dir = short_dir();
         let profile = dir.path().join("profile");
-        let (mut device, relay) = migrating_device(&profile).await;
-        assert!(matches!(
-            run_migrator(&profile, &device).await.unwrap(),
-            Some(Migrated::Reported(_))
-        ));
-        device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
-        {
-            let mut relay = relay.lock().unwrap();
-            let seq = relay.next_seq;
-            relay.next_seq += 1;
-            let mut legacy = relay.memories[0].clone();
-            legacy.id = "mem-legacy".into();
-            legacy.project = String::new();
-            legacy.content = "a legacy fact".into();
-            legacy.seq = seq;
-            relay.memories.push(legacy);
-            relay.vault_summary = "a legacy summary".into();
-        }
+        let (device, relay) = migrating_device(&profile, false).await;
         let snapshot = |relay: &crate::memory::e2e_tests::RelayState| {
             (
                 relay.next_seq,
@@ -3143,34 +2986,30 @@ fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
                 relay.vault_entries.clone(),
             )
         };
-        let Some(Migrated::Held { held, .. }) = run_migrator(&profile, &device).await.unwrap()
-        else {
-            panic!("the legacy fact is held, with no report")
-        };
-        assert_eq!(held.memories, 1);
-        assert_eq!((held.vaults_waiting, held.waiting_sealed), (1, 3));
-        assert_eq!(held.vault_fields, 1, "the plain summary");
+        assert!(run_migrator(&profile, &device).await.unwrap().is_some());
         let moved = snapshot(&relay.lock().unwrap());
-        assert!(
-            moved.4.iter().all(|entry| entry["content"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("e1.{FIRST_KID}."))),
-            "the waiting vault's entries stay under the old kid"
-        );
-        assert!(
-            moved
-                .1
-                .iter()
-                .filter(|c| *c != "a legacy fact")
-                .all(|c| c.starts_with(&format!("e1.{SECOND_KID}."))),
-            "the first pass moved the rest under the new kid"
+        // The report is kept: a pass now finds nothing due; one run anyway
+        // (another host's, a restart's) rewrites nothing.
+        let carried = crate::test_profile::carry();
+        let (src, agent) = (
+            crate::profile::Sources::in_dir(&profile),
+            device.agent.clone() as Arc<dyn CredAgentApi>,
         );
         for _ in 0..2 {
-            assert!(matches!(
-                run_migrator(&profile, &device).await.unwrap(),
-                Some(Migrated::Held { .. })
-            ));
+            let (src, agent) = (src.clone(), agent.clone());
+            let carried = carried.clone();
+            let ran = tokio::task::spawn_blocking(move || {
+                let _scope = carried.enter();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(crate::memory::crypto::migrate_account_in(ASTATION, &src, agent))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(ran);
             assert_eq!(
                 snapshot(&relay.lock().unwrap()),
                 moved,
@@ -3180,90 +3019,82 @@ fn a_held_pass_tried_again_rewrites_nothing_on_the_relay() {
     });
 }
 
-/// Re-review 2 of PR B, I-1 (b): after a held pass the runtime asks only
-/// whether the relay moved past where the pass read (read only: nothing on
-/// the relay changes); a new row, a vault made or a summary rewritten is a
-/// move.
+/// Encryption is the only mode (#130): a host never reads, applies or
+/// seals a row the relay serves in plain text, not under the account's
+/// first key and not during a rotation. Here the relay keeps an account's
+/// rows from before encryption (plain), and a fact is planted in plain
+/// text during the rotation: the migration skips them (never sealed, still
+/// plain on the relay) and still reports; a pull skips them (never
+/// applied) and its cursor passes them.
 #[test]
-fn the_relay_check_after_a_held_pass_reads_only_and_sees_a_move() {
+fn a_plain_row_is_never_sealed_or_applied() {
     local(async {
-        use crate::memory::crypto::EncryptionMode;
-        use crate::memory::migration::Migrated;
-        use crate::runtime::keys::Migrator;
+        use crate::memory::store::Store;
         let dir = short_dir();
         let profile = dir.path().join("profile");
-        let (mut device, relay) = migrating_device(&profile).await;
-        device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
-        let Some(Migrated::Held { head, .. }) = run_migrator(&profile, &device).await.unwrap()
-        else {
-            panic!("held")
-        };
-        let check = |head: crate::memory::crypto::RelayHead| {
-            let agent: Arc<dyn CredAgentApi> = device.agent.clone();
-            let migrator = crate::runtime::keys::RelayMigrator {
-                src: crate::profile::Sources::in_dir(&profile),
-                source: Arc::new(crate::runtime::custody::jobs::Given(agent, None)),
-            };
-            let carried = crate::test_profile::carry();
-            tokio::task::spawn_blocking(move || {
-                let _scope = carried.enter();
-                migrator.relay_moved(&head)
-            })
-        };
-        let before = relay.lock().unwrap().next_seq;
-        assert!(!check(head).await.unwrap().unwrap(), "nothing moved");
-        assert_eq!(relay.lock().unwrap().next_seq, before, "read only");
+        let (device, relay) = migrating_device(&profile, true).await;
+        let report = run_migrator(&profile, &device).await.unwrap();
+        assert!(report.is_some(), "plain rows don't hold the report");
         {
-            let mut relay = relay.lock().unwrap();
-            let seq = relay.next_seq;
-            relay.next_seq += 1;
-            let mut row = relay.memories[0].clone();
-            row.id = "mem-new".into();
-            row.seq = seq;
-            relay.memories.push(row);
+            let relay = relay.lock().unwrap();
+            assert_eq!(relay.memories[0].content, "relay starts as plaintext");
+            assert!(
+                relay
+                    .skills
+                    .iter()
+                    .all(|skill| !skill.project.starts_with("h1."))
+            );
+            assert_eq!(
+                relay.vault_summary, "",
+                "a plain summary goes empty, never sealed"
+            );
+            assert!(
+                relay
+                    .vault_entries
+                    .iter()
+                    .all(|entry| !entry["content"].as_str().unwrap().starts_with("e1.")),
+                "plain entries are left as they are, never sealed"
+            );
         }
-        assert!(check(head).await.unwrap().unwrap(), "a new row");
-        let Some(Migrated::Held { head, .. }) = run_migrator(&profile, &device).await.unwrap()
-        else {
-            panic!("held")
+        // A pull applies none of them, and its cursor passes them.
+        let knowledge = crate::memory::api::KnowledgeClient::new(
+            crate::auth::pairing_session_in(&crate::profile::Sources::in_dir(&profile))
+                .unwrap()
+                .relay_base,
+            "atem-1".into(),
+            "session-1".into(),
+            ASTATION.into(),
+        )
+        .with_encryption(device.paths.clone(), device.agent.clone());
+        let pulled = knowledge.pull_memories(0).await.unwrap();
+        assert!(pulled.is_empty(), "{pulled:?}");
+        let store = Store::open_in_memory().unwrap();
+        let ctx = crate::memory::adapters::Ctx {
+            home: dir.path().join("home"),
+            repo: None,
+            atem_id: "atem-1".into(),
+            allow_tracked: false,
         };
-        assert!(!check(head).await.unwrap().unwrap());
-        relay.lock().unwrap().vault_summary = "rewritten".into();
-        assert!(check(head).await.unwrap().unwrap(), "a summary rewritten");
-    });
-}
-
-/// Re-review of PR B, I-1 (b): a floor that can't be read (an I/O error)
-/// is evidence of nothing: under the first key, plain text isn't read
-/// meanwhile, and the migration fails, holding and sealing nothing, to be
-/// tried again.
-#[test]
-fn an_unreadable_floor_fails_the_migration_and_holds_nothing() {
-    local(async {
-        use crate::memory::cred_agent::KeyHistory;
-        let dir = short_dir();
-        let profile = dir.path().join("profile");
-        let (device, relay) = migrating_device(&profile).await;
-        let floor = device.paths.retired_kids.clone();
-        let _ = std::fs::remove_file(&floor);
-        std::fs::create_dir(&floor).unwrap();
-        let report = device.agent.key_status().unwrap();
-        assert_eq!(report.history, KeyHistory::Unread);
-        assert!(!report.plain_readable());
-        let error = run_migrator(&profile, &device).await.unwrap_err();
+        std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
+        let outcome = crate::memory::sync::run_sync(
+            &store,
+            Some(&knowledge),
+            &ctx,
+            &crate::memory::sync::SyncOptions { harvest: false },
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.relay_error, "{:?}", outcome.notes);
         assert!(
-            error.contains(crate::memory::crypto::FLOOR_UNREAD),
-            "{error}"
+            store.get_memory("mem-seed").unwrap().is_none(),
+            "never applied"
         );
-        let relay = relay.lock().unwrap();
-        assert_eq!(relay.memories[0].content, "relay starts as plaintext");
-        assert_eq!(relay.vault_summary, "production access");
-        drop(relay);
-        std::fs::remove_dir(&floor).unwrap();
         assert_eq!(
-            device.agent.key_status().unwrap().history,
-            KeyHistory::FirstKey,
-            "read again, the first key"
+            store
+                .get_state(&crate::memory::store::memory_cursor_key(ASTATION))
+                .unwrap(),
+            relay.lock().unwrap().memories[0].seq,
+            "the cursor passed it"
         );
     });
 }

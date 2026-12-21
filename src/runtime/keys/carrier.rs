@@ -8,8 +8,7 @@
 //!
 //! - `key_get` → `key_info` from the agent's `KeyStatus` (what counts at the
 //!   committed head, the migration report its book serves, the host's
-//!   device id and pinned device key) and the items the runtime's last
-//!   migration pass held without a report (`held_plain`, R-20);
+//!   device id and pinned device key);
 //! - `key_put` → `key_put_result`, each item as the agent judged it (no
 //!   memo, Atem's reading R-12: a resend is judged again);
 //! - a refresh (`KeyStatus`, or `KeyReconcile` when the committed head
@@ -25,7 +24,6 @@ use atem_client::session::keys::{
 };
 
 use crate::memory::cred_agent::KeyReport;
-use crate::memory::crypto::HeldPlain;
 use crate::runtime::custody::jobs::AgentSource;
 use crate::session_protocol::r9::{KeysCall, KeysOp};
 
@@ -83,9 +81,6 @@ pub struct Carrier {
     running_call: bool,
     /// Answers given at once (a call over the bound), for the next poll.
     ready: Vec<Done>,
-    /// What the runtime's last migration pass held without a report, and
-    /// its kid (`key_info.held_plain` and `held_vaults`, R-20).
-    held_plain: Option<(String, HeldPlain)>,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
 }
@@ -99,17 +94,9 @@ impl Carrier {
             running: false,
             running_call: false,
             ready: Vec::new(),
-            held_plain: None,
             tx,
             rx,
         }
-    }
-
-    /// What the runtime's last migration pass under a kid held without a
-    /// report (`None`: nothing), which the next `key_info`s say while that
-    /// kid's `enabling` counts with no report.
-    pub fn set_held_plain(&mut self, held: Option<(String, HeldPlain)>) {
-        self.held_plain = held;
     }
 
     /// Another agent source (tests).
@@ -185,11 +172,7 @@ impl Carrier {
         };
         self.running = true;
         self.running_call = matches!(job, Job::Call(_));
-        let (source, tx, held) = (
-            self.source.clone(),
-            self.tx.clone(),
-            self.held_plain.clone(),
-        );
+        let (source, tx) = (self.source.clone(), self.tx.clone());
         #[cfg(test)]
         let carried = crate::test_profile::carry();
         std::thread::spawn(move || {
@@ -202,7 +185,7 @@ impl Carrier {
                 ))),
             };
             let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(source.as_ref(), &job, held.as_ref())
+                run(source.as_ref(), &job)
             })) {
                 Ok(done) => done,
                 Err(_) => failed(&job),
@@ -229,26 +212,8 @@ fn re_of(call: &KeysCall) -> &str {
     }
 }
 
-/// `key_info.held_plain` and `held_vaults` (R-20) for what counts in
-/// `report`: the runtime's held items and waiting vaults while their kid's
-/// `enabling` counts with no report, else 0.
-fn held_plain(report: &KeyReport, held: Option<&(String, HeldPlain)>) -> (u64, u64) {
-    match held {
-        Some((kid, held))
-            if report.status.current_kid.as_ref() == Some(kid)
-                && report.status.state == Some(atem_client::account_key::KeyMode::Enabling)
-                && report.migration.is_none()
-                && held.total() > 0 =>
-        {
-            (held.total() as u64, held.vaults_waiting as u64)
-        }
-        _ => (0, 0),
-    }
-}
-
-/// `job` against the agent `source` finds (`held`: what the runtime's last
-/// migration pass held).
-fn run(source: &dyn AgentSource, job: &Job, held: Option<&(String, HeldPlain)>) -> Done {
+/// `job` against the agent `source` finds.
+fn run(source: &dyn AgentSource, job: &Job) -> Done {
     let Some(agent) = source.agent() else {
         return match job {
             Job::Call(call) => Done::Answered(busy(call), None),
@@ -273,8 +238,6 @@ fn run(source: &dyn AgentSource, job: &Job, held: Option<&(String, HeldPlain)>) 
                         &report.device_pub,
                         &report.status,
                         report.migration.as_ref(),
-                        held_plain(&report, held).0,
-                        held_plain(&report, held).1,
                     ) {
                         Ok(info) => Done::Answered(
                             Reply {

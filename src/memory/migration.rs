@@ -10,8 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use atem_client::account_key::MigrationReport;
 use std::sync::Arc;
 
-use crate::memory::cred_agent::{CredAgentApi, KeyHistory};
-use crate::memory::crypto::{EncryptionMode, HeldPlain, RelayHead};
+use crate::memory::cred_agent::CredAgentApi;
+use crate::memory::crypto::EncryptionMode;
 
 /// A successful rewrite is insufficient: check every protected field on the read-back pass.
 pub fn verify_field(value: &str, prefix: &str, mode: EncryptionMode, kid: &str) -> Result<()> {
@@ -39,25 +39,6 @@ pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> Arc<tokio::sync:
     locks.entry(cred.dir.clone()).or_default().clone()
 }
 
-/// What a migration pass came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Migrated {
-    /// Read back, and the agent's report kept for the managers.
-    Reported(MigrationReport),
-    /// It held rows the relay served in plain text, and this host has no
-    /// evidence the account was encrypted before (`KeyHistory::Unknown`):
-    /// they may be honest legacy rows a rotation cut off from the account's
-    /// first migration, so no report is kept (nothing asks `on`, nothing
-    /// strands them); they wait, never sealed or applied, for the owner's
-    /// decision in Astation (#130's quarantine). `head` is where the pass
-    /// read the relay to, for the read-only checks that follow.
-    Held { held: HeldPlain, head: RelayHead },
-}
-
-/// Plain rows held under the account's first key: what counts changed
-/// during the pass (a misread floor's, say); tried again.
-pub const HELD_UNDER_FIRST_KEY: &str = "the migration held plain rows under the account's first key (what counts changed during the pass); it is tried again";
-
 /// This host's migration under the counting `enabling` state of
 /// `astation_id`'s account (`crypto::migrate_account_in`: every row moved
 /// under its kid, then read back), one at a time per profile, then the
@@ -65,23 +46,16 @@ pub const HELD_UNDER_FIRST_KEY: &str = "the migration held plain rows under the 
 /// state counts (nothing to migrate). A pass under a kid that moved stops
 /// (`crypto::KEY_CHANGED`), and the agent refuses a report for a state that
 /// no longer counts (`cred_agent::MIGRATION_STALE`): either is an error.
-/// A pass that held plain rows reports only on evidence the account was
-/// encrypted before (re-review of PR B, I-1 (a)): then they are the
-/// relay's, and holding them must not stall the rotation; without it, it
-/// keeps no report ([`Migrated::Held`]).
 pub async fn migrate_and_report(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<Option<Migrated>> {
+) -> Result<Option<MigrationReport>> {
     let lock = migration_lock(&src.paths.cred);
     let _one = lock.lock_owned().await;
     let kid = {
-        let (astation_id, cred, agent) = (
-            astation_id.to_string(),
-            src.paths.cred.clone(),
-            agent.clone(),
-        );
+        let (astation_id, cred, agent) =
+            (astation_id.to_string(), src.paths.cred.clone(), agent.clone());
         crate::memory::cred_agent::blocking(move || {
             let context = crate::memory::crypto::EncryptionContext::for_astation_with(
                 &astation_id,
@@ -97,42 +71,13 @@ pub async fn migrate_and_report(
     let Some(kid) = kid else {
         return Ok(None);
     };
-    let Some(pass) =
-        crate::memory::crypto::migrate_account_in(astation_id, src, agent.clone()).await?
-    else {
+    if !crate::memory::crypto::migrate_account_in(astation_id, src, agent.clone()).await? {
         return Ok(None);
-    };
-    if pass.held.total() > 0 {
-        match pass.history {
-            // The relay's: held, and the rotation goes on.
-            KeyHistory::Encrypted => {}
-            KeyHistory::Unknown => {
-                return Ok(Some(Migrated::Held {
-                    held: pass.held,
-                    head: pass.head,
-                }));
-            }
-            KeyHistory::FirstKey => bail!(HELD_UNDER_FIRST_KEY),
-            KeyHistory::Unread => bail!(crate::memory::crypto::FLOOR_UNREAD),
-        }
     }
     let report = crate::memory::cred_agent::blocking(move || agent.migration_report(&kid))
         .await
         .map_err(|error| anyhow!("the migration report wasn't kept: {error:#}"))?;
-    Ok(Some(Migrated::Reported(report)))
-}
-
-/// Whether `astation_id`'s relay moved past `since`, where a held pass
-/// read it to (`crypto::relay_moved`): the read-only check the runtime makes
-/// instead of a full pass while nothing else changed (re-review 2 of PR B,
-/// I-1 (b)).
-pub async fn relay_moved(
-    astation_id: &str,
-    src: &crate::profile::Sources,
-    agent: Arc<dyn CredAgentApi>,
-    since: &RelayHead,
-) -> Result<bool> {
-    crate::memory::crypto::relay_moved(astation_id, src, agent, since).await
+    Ok(Some(report))
 }
 
 #[cfg(test)]

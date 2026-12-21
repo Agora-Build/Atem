@@ -364,10 +364,6 @@ pub struct KeyReportWire {
     pub migration: Option<serde_json::Value>,
     pub device_id: String,
     pub device_pub: String,
-    /// [`KeyReport::history`] (`KeyHistory::as_str`; absent: `unread`,
-    /// failing closed: no plain text, no migration).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history: Option<String>,
 }
 
 /// `key_put`'s answer on the agent's socket: each item's `ItemResult`, the
@@ -391,76 +387,15 @@ pub struct KeyReport {
     /// grant names.
     pub device_id: String,
     pub device_pub: [u8; 32],
-    /// What this host knows of the account's keys before the current one
-    /// ([`KeyHistory`]): whether a plain row from the relay is a legacy one
-    /// (the first key's), the relay's (the account was encrypted before), or
-    /// can't be told.
-    pub history: KeyHistory,
-}
-
-/// What this host knows of the account's keys before its current kid (K
-/// rotation v2; C1 of review 1 of PR B and I-1 of its re-review): what a
-/// plain row the relay serves is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyHistory {
-    /// The current kid is the account's first key: every `k_backup` the
-    /// committed list holds names it alone, and no kid was ever retired
-    /// (the book's, the floor's). A plain row is a legacy one, which the
-    /// first key's `enabling` reads and its migration seals.
-    FirstKey,
-    /// The account was encrypted before: this host applied an `on` for
-    /// another kid, or a kid is retired in its book or its floor. A plain
-    /// row is the relay's: refused, held out of a migration, which still
-    /// reports (so planted text can't stall a rotation).
-    Encrypted,
-    /// Neither: a rotation came, but this host has no evidence the account
-    /// was ever fully encrypted, so a plain row may be an honest legacy one
-    /// a rotation cut off from the account's first migration. Refused and
-    /// held, never sealed or applied, and a migration that held one keeps no
-    /// report: the owner decides in Astation (#130's quarantine).
-    Unknown,
-    /// The floor (`cred/retired_kids.json`) can't be read (an I/O error):
-    /// evidence of neither. Plain text is refused and a migration fails, to
-    /// be tried again.
-    Unread,
-}
-
-impl KeyHistory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            KeyHistory::FirstKey => "first_key",
-            KeyHistory::Encrypted => "encrypted",
-            KeyHistory::Unknown => "unknown",
-            KeyHistory::Unread => "unread",
-        }
-    }
-
-    /// The wire's value; anything else, or none, reads as `Unread`
-    /// (failing closed).
-    pub fn of_str(text: Option<&str>) -> KeyHistory {
-        match text {
-            Some("first_key") => KeyHistory::FirstKey,
-            Some("encrypted") => KeyHistory::Encrypted,
-            Some("unknown") => KeyHistory::Unknown,
-            _ => KeyHistory::Unread,
-        }
-    }
 }
 
 impl KeyReport {
-    /// Plain text from the relay is a legacy row to read and migrate: only
-    /// under the `enabling` of the account's first key (C1).
-    pub fn plain_readable(&self) -> bool {
-        self.history == KeyHistory::FirstKey && self.status.state == Some(KeyMode::Enabling)
-    }
-
     fn to_wire(&self) -> KeyReportWire {
         KeyReportWire {
             status: self.status.to_json(),
             migration: self.migration.as_ref().map(MigrationReport::to_json),
             device_id: self.device_id.clone(),
             device_pub: STANDARD.encode(self.device_pub),
-            history: Some(self.history.as_str().to_string()),
         }
     }
 
@@ -475,7 +410,6 @@ impl KeyReport {
                 .transpose()?,
             device_id: wire.device_id.clone(),
             device_pub: *decode32(&wire.device_pub, "device key")?,
-            history: KeyHistory::of_str(wire.history.as_deref()),
         })
     }
 }
@@ -721,7 +655,7 @@ fn files_digest(paths: &[std::path::PathBuf]) -> Option<[u8; 32]> {
 
 /// cred/retired_kids.json read (`memory::retired_kids`), or why it doesn't.
 type FloorView = std::result::Result<
-    crate::memory::retired_kids::Floor,
+    crate::memory::retired_kids::Retired,
     crate::memory::retired_kids::FloorError,
 >;
 
@@ -761,52 +695,6 @@ impl KeyNow {
             retired.extend(kept.iter().cloned());
         }
         retired
-    }
-}
-
-/// What this host knows of the account's keys before `status`'s current
-/// kid ([`KeyHistory`]): a floor that can't be read is `Unread` (evidence of
-/// nothing); the first key when the newest `k_backup` lists it alone, every
-/// `k_backup` the committed list holds named it alone and no kid was ever
-/// retired (the book's, the floor's; a damaged floor, rebuilt failing
-/// closed, is never the first key's); else `Encrypted` on evidence (an `on`
-/// this host applied for another kid, a kid an `on` retired in its book or
-/// floor; never one a rebuild after damage put there, re-review 2 of PR B,
-/// M-1),
-/// `Unknown` without.
-fn history(now: &KeyNow, status: &KeyStatus) -> KeyHistory {
-    use crate::memory::retired_kids::FloorError;
-    let list = now.list();
-    let floor_kids = match now.floor.as_ref() {
-        Err(FloorError::Unread(_)) => return KeyHistory::Unread,
-        // A kid a rebuild after damage put there is no evidence (re-review
-        // 2 of PR B, M-1): only one an applied `on` retired.
-        Ok(floor) => floor.retired_by_on(list.account_id()),
-        Err(FloorError::Damaged(_)) => false,
-    };
-    let Some(current) = status.current_kid.as_deref() else {
-        return KeyHistory::Unknown;
-    };
-    let encrypted = floor_kids
-        || !now.book.retired().is_empty()
-        || now
-            .book
-            .applied()
-            .iter()
-            .any(|applied| applied.state.mode == KeyMode::On && applied.state.kid != current);
-    if encrypted {
-        return KeyHistory::Encrypted;
-    }
-    let only_current = list.entries().iter().all(|entry| match &entry.action {
-        atem_client::membership::entry::Action::KBackup(record) => {
-            record.kids.iter().all(|kid| kid == current)
-        }
-        _ => true,
-    });
-    if status.listed == [current] && now.floor.is_ok() && only_current {
-        KeyHistory::FirstKey
-    } else {
-        KeyHistory::Unknown
     }
 }
 
@@ -1118,17 +1006,11 @@ impl CredAgent {
         let account = list.account_id();
         let floor = self.floor_view();
         let behind = match floor.as_ref() {
-            // Behind: the book retired a kid the floor lacks, or one the
-            // floor counts as a rebuild's (an `on` retired it since).
             Ok(kept) => {
                 !book.retired().is_empty()
-                    && (kept
+                    && kept
                         .get(account)
                         .is_none_or(|kept| !book.retired().is_subset(kept))
-                        || kept
-                            .rebuilt
-                            .get(account)
-                            .is_some_and(|marked| !marked.is_disjoint(book.retired())))
             }
             // Not read (an I/O error): the request fails and is tried
             // again, nothing written or wiped (review 1 of PR B, M1);
@@ -1422,13 +1304,11 @@ impl CredAgent {
 
     fn report_of(&self, now: &KeyNow) -> KeyReport {
         let status = self.status_of(now);
-        let history = history(now, &status);
         KeyReport {
             status,
             migration: now.book.migration(now.list()).cloned(),
             device_id: now.host.device_id.clone(),
             device_pub: now.host.device_pub,
-            history,
         }
     }
 

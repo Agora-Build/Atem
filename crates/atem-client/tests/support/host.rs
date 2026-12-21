@@ -1205,8 +1205,6 @@ impl HostConn {
                             &agent.device_pub(),
                             &agent.status(&log, now),
                             agent.book.migration(&log),
-                            0,
-                            0,
                         )
                         .unwrap();
                         if let Some(rewrite) = override_info {

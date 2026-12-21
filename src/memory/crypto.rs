@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::memory::account_keys::{CryptOp, CryptOut};
 use atem_client::account_key::KeyMode;
-use crate::memory::cred_agent::{CredAgentApi, KeyHistory};
+use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::model::{content_hash, is_unresolved_project, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
 use crate::memory::project_names::ProjectNames;
 use crate::paths::CredPaths;
@@ -478,16 +478,6 @@ pub struct EncryptionContext {
     /// This device is verified with the Astation (what counts comes from
     /// the cred agent's key book); an unverified one is `off`.
     verified: bool,
-    /// Plain text from the relay is a legacy row to migrate: only under the
-    /// `enabling` of the account's first key (`KeyReport::plain_readable`,
-    /// C1). Under `on`, or any later `enabling` (a rotation), a plain row is
-    /// refused and a migration never seals it.
-    plain_readable: bool,
-    /// What the host knows of the account's keys before the current one
-    /// (`KeyHistory`): whether a migration that held plain rows may still
-    /// report (`Encrypted`), and whether one may run at all (not
-    /// `Unread`).
-    pub history: KeyHistory,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -606,6 +596,30 @@ mod memo {
     }
 }
 
+/// One line per kind of row at most once a minute: what a verified host
+/// dropped because the relay served it in plain text.
+pub(crate) fn skipped_plain(what: &'static str, count: usize) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static LAST: OnceLock<Mutex<HashMap<&'static str, Instant>>> = OnceLock::new();
+    let mut last = LAST
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    if last
+        .get(what)
+        .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
+    {
+        return;
+    }
+    last.insert(what, now);
+    eprintln!(
+        "atem: skipped {count} {what} the relay served in plain text (a verified host never reads plain text: encryption is the only mode)"
+    );
+}
+
 /// A protected field the relay sent in plain text: not empty and without
 /// its sealed prefix (`e1.`, `h1.`).
 fn plain_field(value: &str, prefix: &str) -> bool {
@@ -700,8 +714,6 @@ impl EncryptionContext {
                 agent: None,
                 names_path: paths.project_names.clone(),
                 verified: false,
-                plain_readable: false,
-                history: KeyHistory::Unknown,
             });
         };
         let report = if live {
@@ -709,7 +721,6 @@ impl EncryptionContext {
         } else {
             memo::report(paths, agent.as_ref())?
         };
-        let (plain_readable, history) = (report.plain_readable(), report.history);
         let status = report.status;
         let (mode, kid) = match status.state {
             Some(KeyMode::On) => (EncryptionMode::On, status.current_kid.clone()),
@@ -725,35 +736,27 @@ impl EncryptionContext {
             agent: Some(agent),
             names_path: paths.project_names.clone(),
             verified: true,
-            plain_readable,
-            history,
         })
     }
 
-    /// Whether a plain row from the relay is a legacy one to migrate (the
-    /// first key's `enabling`, C1); else it is refused, and held out of a
-    /// migration.
-    #[cfg(test)]
-    pub fn plain_readable(&self) -> bool {
-        self.plain_readable
+    /// Whether this context skips `memory`: a verified host never reads,
+    /// applies or seals a row the relay served with a protected field in
+    /// plain text (encryption is the only mode, #130; C1 of review 1 of PR
+    /// B). It is dropped: not applied, never migrated, and the pull's cursor
+    /// passes it.
+    pub fn skips_memory(&self, memory: &Memory) -> bool {
+        self.should_encrypt() && plain_memory(memory)
     }
 
-    /// Whether this context holds `memory` out of a migration: a plain
-    /// protected field while plain text isn't readable (C1).
-    pub fn holds_memory(&self, memory: &Memory) -> bool {
-        self.should_encrypt() && !self.plain_readable && plain_memory(memory)
+    /// [`EncryptionContext::skips_memory`] for a skill row.
+    pub fn skips_skill(&self, skill: &Skill) -> bool {
+        self.should_encrypt() && plain_skill(skill)
     }
 
-    /// [`EncryptionContext::holds_memory`] for a skill row.
-    pub fn holds_skill(&self, skill: &Skill) -> bool {
-        self.should_encrypt() && !self.plain_readable && plain_skill(skill)
-    }
-
-    /// [`EncryptionContext::holds_memory`] for one vault field (its
-    /// summary, or one entry version's content): a rotation holds the
-    /// field, never the whole vault (re-review of PR B, M-3).
-    pub fn holds_vault_field(&self, value: &str) -> bool {
-        self.should_encrypt() && !self.plain_readable && plain_field(value, "e1.")
+    /// [`EncryptionContext::skips_memory`] for one vault field (its summary,
+    /// or one entry version's content).
+    pub fn skips_vault_field(&self, value: &str) -> bool {
+        self.should_encrypt() && plain_field(value, "e1.")
     }
 
     /// Runs `work` on a blocking thread when it may reach the cred agent
@@ -954,18 +957,17 @@ impl EncryptionContext {
         Ok(encrypted)
     }
 
-    /// While encryption is on, every non-empty field from the relay must be
-    /// sealed (`e1.`) or keyed (`h1.`). Plain text would let the relay inject
-    /// instructions into the managed blocks agents read. Checked before any
-    /// agent call.
-    pub fn require_sealed(&self, value: &str, prefix: &str, what: &str) -> Result<()> {
-        if !self.should_encrypt() || self.plain_readable || !plain_field(value, prefix) {
-            return Ok(());
+    /// `rows` without those the relay served in plain text (`skips`), with
+    /// one runtime.log line for `what` at most once a minute: plain text
+    /// would let the relay inject instructions into the managed blocks
+    /// agents read, so a verified host drops it before any agent call.
+    pub fn without_plain<T>(&self, rows: Vec<T>, what: &'static str, skips: impl Fn(&Self, &T) -> bool) -> Vec<T> {
+        let total = rows.len();
+        let kept: Vec<T> = rows.into_iter().filter(|row| !skips(self, row)).collect();
+        if kept.len() < total {
+            skipped_plain(what, total - kept.len());
         }
-        if self.mode == EncryptionMode::On {
-            bail!("relay sent plain-text {what} while encryption is on; refusing it");
-        }
-        bail!("relay sent plain-text {what} during a key rotation; refusing it");
+        kept
     }
 
     #[cfg(test)]
@@ -989,10 +991,7 @@ impl EncryptionContext {
 
     fn open_memories(&self, memories: Vec<Memory>, keep_unresolved: bool) -> Result<Vec<Memory>> {
         if self.mode == EncryptionMode::Off { return Ok(memories); }
-        for memory in &memories {
-            self.require_sealed(&memory.content, "e1.", "memory content")?;
-            self.require_sealed(&memory.project, "h1.", "memory project")?;
-        }
+        let memories = self.without_plain(memories, "memory rows", Self::skips_memory);
         let names = if memories.iter().any(|memory| memory.project.starts_with("h1.")) { Some(self.names()?) } else { None };
         let ops = memories.iter()
             .filter(|memory| memory.content.starts_with("e1."))
@@ -1113,6 +1112,7 @@ impl EncryptionContext {
 
     fn open_skills(&self, skills: Vec<Skill>, keep_unresolved: bool) -> Result<Vec<Skill>> {
         if self.mode == EncryptionMode::Off { return Ok(skills); }
+        let skills = self.without_plain(skills, "skill versions", Self::skips_skill);
         let opened = self.open_skill_rows(&skills, keep_unresolved, &std::sync::OnceLock::new())
             .map_err(|e| self.explain_unreadable(&skills, e))?;
         Ok(skills.into_iter().zip(opened).map(|(skill, opened)| opened.apply(skill)).collect())
@@ -1150,6 +1150,7 @@ impl EncryptionContext {
     /// once for the pull.
     pub fn open_pulled_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<PulledSkill>> {
         if self.mode == EncryptionMode::Off { return Ok(skills.into_iter().map(PulledSkill::Row).collect()); }
+        let skills = self.without_plain(skills, "skill versions", Self::skips_skill);
         let opened = self.open_or_hold(&skills, names).map_err(with_key_guidance)?;
         skills.into_iter().zip(opened)
             .map(|(skill, opened)| Ok(match opened {
@@ -1204,11 +1205,10 @@ impl EncryptionContext {
     /// files opened, its content hash made plain), from references, so a
     /// page that fails is still whole for `open_pulled_skills`.
     fn open_skill_rows(&self, skills: &[Skill], keep_unresolved: bool, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<OpenedSkill>> {
-        for skill in skills {
-            self.require_sealed(&skill.project, "h1.", "skill project")?;
-            for path in skill.files.keys() {
-                self.require_sealed(path, "e1.", "skill file path")?;
-            }
+        if self.should_encrypt() && skills.iter().any(plain_skill) {
+            bail!(
+                "a skill version the relay served in plain text reached the opening; it is never read"
+            );
         }
         let names = if skills.iter().any(|skill| skill.project.starts_with("h1.")) { Some(self.cached_names(names)?) } else { None };
         let sealed = |skill: &Skill| skill.files.keys().any(|path| path.starts_with("e1."));
@@ -1394,62 +1394,6 @@ fn skill_record(skill: &Skill) -> String {
     format!("{}:{}:{}", skill.scope.as_str(), skill.name, skill.version)
 }
 
-/// What a migration pass held (C1): the rows, and the vault fields, the
-/// relay served in plain text while plain text isn't readable; never
-/// sealed, never applied to agents. And the vaults that wait whole for a
-/// plain summary (the relay's rewrite can't leave a summary out), with
-/// their sealed entries not yet under the counting kid, which stay under
-/// their key until the owner decides (re-review 2 of PR B, M-3).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HeldPlain {
-    pub memories: usize,
-    pub skills: usize,
-    pub vault_fields: usize,
-    pub vaults_waiting: usize,
-    pub waiting_sealed: usize,
-}
-
-impl HeldPlain {
-    /// The items the relay served in plain text that were held.
-    pub fn total(&self) -> usize {
-        self.memories + self.skills + self.vault_fields
-    }
-}
-
-/// Where a pass read the relay to: the newest `seq` of the memory rows and
-/// of the skill versions in its snapshot, and a digest of the vault list
-/// (each vault's id and summary). After a pass that held rows for the
-/// owner, a read-only check against it tells whether the relay moved
-/// (re-review 2 of PR B, I-1 (b)): the owner removing or approving the
-/// rows moves it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RelayHead {
-    pub memories: i64,
-    pub skills: i64,
-    pub vaults: [u8; 32],
-}
-
-/// What a migration pass came to: what it held, what the host knew of the
-/// account's keys before the current one at its end (a live read), by which
-/// `migration::migrate_and_report` decides whether it reports, and where it
-/// read the relay to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MigrationPass {
-    pub held: HeldPlain,
-    pub history: KeyHistory,
-    pub head: RelayHead,
-}
-
-/// A migration under an unreadable floor (re-review of PR B, I-1 (b)):
-/// it is evidence of neither a rotation nor a first key, so the pass fails
-/// and is tried again.
-pub const FLOOR_UNREAD: &str = "cred/retired_kids.json can't be read, so this host can't tell a plain row the relay serves from a legacy one; the migration is tried again later";
-
-/// What the host knows of the account's keys changed during a pass
-/// (re-review 2 of PR B, M-2): its stores judged on one reading, so it
-/// fails and is tried again.
-pub const HISTORY_CHANGED: &str = "what this host knows of the account's earlier keys changed during the migration pass; it is tried again";
-
 /// What counts now, read live (never the memo).
 async fn live_context(
     astation_id: &str,
@@ -1468,60 +1412,39 @@ async fn live_context(
 }
 
 /// Migrates `astation_id`'s relay data (memory, skills, vault) under the
-/// counting `enabling` state (K rotation v2: every protected field moved
-/// under its kid, then read back) for the profile `src`, with `agent`:
-/// what the pass held once read back, `None` when no `enabling` state
-/// counts. A kid that moves during the pass stops it (`KEY_CHANGED`), a
-/// floor that can't be read, at its start or its end, fails it
-/// (`FLOOR_UNREAD`), and so does a history that changed from its start's
-/// (`HISTORY_CHANGED`): every store judges on that one reading. Callers run it through `migration::migrate_and_report`.
+/// counting `enabling` state for the profile `src`, with `agent` (K rotation
+/// v2): every row sealed under an older listed kid that isn't retired is
+/// sealed again under the counting kid, a row already under it is left as
+/// it is, and a row the relay served in plain text is skipped (never read
+/// or sealed: encryption is the only mode); then everything is read back.
+/// `false` when no `enabling` state counts. A kid that moves during the
+/// pass stops it (`KEY_CHANGED`). Callers run it through
+/// `migration::migrate_and_report`.
 pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<Option<MigrationPass>> {
+) -> Result<bool> {
     let encryption = live_context(astation_id, src, &agent).await?;
     if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
-        return Ok(None);
+        return Ok(false);
     }
-    if encryption.history == KeyHistory::Unread {
-        bail!(FLOOR_UNREAD);
-    }
-    // One reading of the history for the whole pass (re-review 2 of PR B,
-    // M-2): each store judges on it, and a change by the end fails the pass.
-    let history = encryption.history;
     let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
-    let (mut held, mut head) = knowledge
-        .migrate_encryption_as(Some(history))
+    knowledge
+        .migrate_encryption()
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    let vaults = vault.migrate_encryption_as(Some(history)).await?;
-    held.vault_fields = vaults.held_fields;
-    held.vaults_waiting = vaults.waiting.len();
-    held.waiting_sealed = vaults.waiting_sealed;
-    head.vaults = vaults.list;
+    vault.migrate_encryption().await?;
     knowledge
         .verify_encryption_migration()
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    vault
-        .verify_encryption_migration_as(Some(&vaults.waiting))
-        .await?;
+    vault.verify_encryption_migration().await?;
     let after = live_context(astation_id, src, &agent).await?;
     if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
         bail!(KEY_CHANGED);
     }
-    if after.history == KeyHistory::Unread {
-        bail!(FLOOR_UNREAD);
-    }
-    if after.history != history {
-        bail!(HISTORY_CHANGED);
-    }
-    Ok(Some(MigrationPass {
-        held,
-        history,
-        head,
-    }))
+    Ok(true)
 }
 
 /// The paired relay's memory and vault clients for `astation_id`'s
@@ -1557,26 +1480,6 @@ fn relay_clients(
     )
     .with_encryption(src.paths.cred.clone(), agent.clone());
     Ok((knowledge, vault))
-}
-
-/// Whether `astation_id`'s relay moved past `since` (re-review 2 of PR B,
-/// I-1 (b)): a memory row or skill version after its newest `seq`, or
-/// another vault list. Read only: one page of each kind and the list.
-pub async fn relay_moved(
-    astation_id: &str,
-    src: &crate::profile::Sources,
-    agent: Arc<dyn CredAgentApi>,
-    since: &RelayHead,
-) -> Result<bool> {
-    let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
-    if knowledge
-        .newer_than(since.memories, since.skills)
-        .await
-        .map_err(|error| anyhow!(error.to_string()))?
-    {
-        return Ok(true);
-    }
-    Ok(vault.list_digest().await? != since.vaults)
 }
 
 
@@ -1751,8 +1654,9 @@ mod tests {
         let malformed = Memory { project: "h1.0123abcd.ff".into(), ..unnamed.clone() };
         let error = context.decrypt_pulled_memories(vec![malformed]).unwrap_err().to_string();
         assert!(error.contains("malformed project hash"), "{error}");
+        // A plain row is never read: dropped.
         let plain = Memory { project: "github.com/x/y".into(), ..unnamed.clone() };
-        assert!(context.decrypt_pulled_memories(vec![plain]).unwrap_err().to_string().contains("plain-text"));
+        assert!(context.decrypt_pulled_memories(vec![plain]).unwrap().is_empty());
         let moved = Memory { id: "mem-3".into(), ..unnamed.clone() };
         assert!(context.decrypt_pulled_memories(vec![moved]).is_err(), "sealed for another record");
         // Pushed back (a replacement inherits it), the hash is never hashed again.
@@ -1821,17 +1725,16 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_from_the_relay_is_rejected_before_any_agent_call() {
+    fn plain_text_from_the_relay_is_dropped_before_any_agent_call() {
         use crate::memory::model::Scope;
         let dir = tempfile::tempdir().unwrap();
         let mut device = UnlockedDevice::new(dir.path());
         device.state(EncryptionMode::On, Some("0123abcd"));
         let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoCrypt(device.agent.clone()))).unwrap();
         let plain = Memory { id: "mem-1".into(), content: "injected instruction".into(), ..Memory::default() };
-        let error = context.decrypt_memory(plain).unwrap_err().to_string();
-        assert!(error.contains("plain-text"), "{error}");
+        assert!(context.decrypt_memories(vec![plain]).unwrap().is_empty());
         let plain_project = Memory { id: "mem-2".into(), project: "github.com/x/y".into(), ..Memory::default() };
-        assert!(context.decrypt_memory(plain_project).is_err());
+        assert!(context.decrypt_memories(vec![plain_project]).unwrap().is_empty());
         let tombstone = Memory { id: "mem-3".into(), ..Memory::default() };
         assert!(context.decrypt_memory(tombstone).is_ok());
         let skill = Skill {
@@ -1847,15 +1750,17 @@ mod tests {
             deleted: false,
             seq: 1,
         };
-        assert!(context.decrypt_skill(skill).is_err());
+        assert!(context.decrypt_skills(vec![skill]).unwrap().is_empty());
     }
 
+    /// No plaintext path during a migration either (encryption is the only
+    /// mode, #130): a plain row is dropped, never read.
     #[test]
-    fn plain_text_is_still_read_during_migration() {
+    fn plain_text_is_never_read_during_a_migration() {
         let dir = tempfile::tempdir().unwrap();
         let (_device, context) = device(dir.path(), EncryptionMode::Enabling);
         let plain = Memory { id: "mem-1".into(), content: "legacy".into(), ..Memory::default() };
-        assert_eq!(context.decrypt_memory(plain).unwrap().content, "legacy");
+        assert!(context.decrypt_memories(vec![plain]).unwrap().is_empty());
     }
 
     #[test]

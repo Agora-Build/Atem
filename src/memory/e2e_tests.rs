@@ -81,6 +81,38 @@ impl RelayState {
     }
 }
 
+impl RelayState {
+    /// The seeded rows sealed under `context`'s kid, as hosts writing
+    /// under the account's key leave them: what a migration moves to a newer
+    /// kid (a verified host never reads or seals plain text, #130).
+    pub(crate) fn sealed_with(context: &EncryptionContext) -> Self {
+        let mut state = Self::seeded();
+        state.memories = context.encrypt_memories(state.memories).unwrap();
+        state.skills = context.encrypt_skills(state.skills).unwrap();
+        state.vault_summary = context
+            .seal("v-test", "summary", state.vault_summary.as_bytes())
+            .unwrap();
+        for entry in &mut state.vault_entries {
+            let plain = entry["content"].as_str().unwrap().to_string();
+            entry["content"] = json!(context.seal("v-test", "content", plain.as_bytes()).unwrap());
+        }
+        state
+    }
+}
+
+/// The kid the account's rows were sealed under before the tests' rotations.
+const FIRST_KID: &str = "fedcba98";
+
+/// `device` at `on` for FIRST_KID, and the seeded rows sealed under it: the
+/// relay a rotation starts from.
+fn sealed_relay(device: &mut UnlockedDevice) -> RelayState {
+    device.set_key(EncryptionMode::On, FIRST_KID, [6; 32]);
+    let context =
+        EncryptionContext::for_astation_with(ASTATION, &device.paths, device.agent.clone())
+            .unwrap();
+    RelayState::sealed_with(&context)
+}
+
 pub(crate) fn vault_entry(seq: u64, entry_no: u32, version: u32, content: &str) -> Value {
     json!({
         "seq": seq,
@@ -304,16 +336,10 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
 async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
-    let relay_state = Arc::new(Mutex::new(RelayState::seeded()));
+    let relay_state = Arc::new(Mutex::new(sealed_relay(&mut device)));
     let base = stub_relay(relay_state.clone()).await;
     let (knowledge, vault) = clients(&base, &device);
-
-    {
-        let state = relay_state.lock().unwrap();
-        assert_eq!(state.memories[0].content, "relay starts as plaintext");
-        assert_eq!(state.skills.len(), 2);
-        assert_eq!(state.vault_entries.len(), 3);
-    }
+    assert_all_encrypted_with(&relay_state.lock().unwrap(), FIRST_KID);
 
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
     knowledge.migrate_encryption().await.unwrap();
@@ -390,7 +416,7 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
 /// The vault client collaboration reads context with (`encryption_on_only`)
 /// reads only while the counting state is `on`: with no key yet or
 /// migrating it refuses; on, it opens the sealed entries and refuses one the
-/// relay sent in the clear.
+/// relay sent in the clear (it is never read).
 #[tokio::test]
 async fn a_context_vault_client_reads_only_with_encryption_on() {
     use crate::runtime::collab_context::VAULT_NEEDS_E2E;
@@ -403,6 +429,7 @@ async fn a_context_vault_client_reads_only_with_encryption_on() {
     // No key yet (K rotation v2: never plain on a verified host).
     assert_eq!(context.read("v-test", None, true).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
     assert_eq!(context.read_back("v-test", 1, 1, 4).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
+    *relay_state.lock().unwrap() = sealed_relay(&mut device);
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
     vault.migrate_encryption().await.unwrap();
     assert_eq!(context.read("v-test", None, true).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
@@ -413,9 +440,16 @@ async fn a_context_vault_client_reads_only_with_encryption_on() {
         vec!["first secret", "rotated secret", "recovery note"]
     );
     assert_eq!(context.read_back("v-test", 1, 2, 5).await.unwrap(), "rotated secret");
+    // An entry the relay writes in the clear is never read.
     relay_state.lock().unwrap().vault_entries[1]["content"] = json!("written by the relay");
-    let error = context.read("v-test", None, true).await.unwrap_err();
-    assert!(format!("{error:#}").contains("plain-text vault entry"), "{error:#}");
+    let entries = context.read("v-test", None, true).await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first secret", "recovery note"]
+    );
 }
 
 /// K rotation v2: a migration cut short (knowledge rewritten, the vault's
@@ -428,8 +462,8 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
 
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
+    let state = Arc::new(Mutex::new(sealed_relay(&mut device)));
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    let state = Arc::new(Mutex::new(RelayState::seeded()));
     let base = stub_relay(state.clone()).await;
 
     let (knowledge, vault) = clients(&base, &device);
@@ -466,8 +500,9 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
 async fn migration_verification_checks_readback_and_every_vault_history_version() {
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
+    let state = Arc::new(Mutex::new(sealed_relay(&mut device)));
+    let unmigrated = state.lock().unwrap().vault_entries[0]["content"].clone();
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    let state = Arc::new(Mutex::new(RelayState::seeded()));
     let base = stub_relay(state.clone()).await;
     let (knowledge, vault) = clients(&base, &device);
     assert!(knowledge.verify_encryption_migration().await.is_err());
@@ -478,7 +513,8 @@ async fn migration_verification_checks_readback_and_every_vault_history_version(
     state.lock().unwrap().memories[0].content = format!("e1.{OLD_KID}.AA==");
     assert!(knowledge.verify_encryption_migration().await.is_err());
     *state.lock().unwrap() = migrated.clone();
-    state.lock().unwrap().vault_entries[0]["content"] = json!("unmigrated historical version");
+    // A historical version still under the older key.
+    state.lock().unwrap().vault_entries[0]["content"] = unmigrated;
     assert!(vault.verify_encryption_migration().await.is_err());
     *state.lock().unwrap() = migrated;
     knowledge.verify_encryption_migration().await.unwrap();
@@ -540,8 +576,11 @@ async fn missing_encryption_key_keeps_sync_operations_queued() {
     assert_eq!(store.pending_count().unwrap(), 1);
 }
 
+/// Encryption is the only mode (#130): while `on`, what the relay serves in
+/// plain text is never read. A plain fact or vault entry is skipped, and a
+/// plain summary reads as empty.
 #[tokio::test]
-async fn relay_injected_plain_text_is_rejected_while_on() {
+async fn relay_injected_plain_text_is_skipped_while_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, OLD_KID, [7; 32]);
@@ -549,27 +588,24 @@ async fn relay_injected_plain_text_is_rejected_while_on() {
     let base = stub_relay(state.clone()).await;
     let (knowledge, vault) = clients(&base, &device);
 
-    let error = knowledge.pull_memories(0).await.unwrap_err().to_string();
-    assert!(error.contains("plain-text"), "{error}");
-
-    let vault_error = vault.list().await.unwrap_err().to_string();
-    assert!(vault_error.contains("plain-text"), "{vault_error}");
+    assert!(knowledge.pull_memories(0).await.unwrap().is_empty());
+    assert!(knowledge.pull_skills(0).await.unwrap().is_empty());
+    assert_eq!(vault.list().await.unwrap()[0].summary, "");
+    assert!(vault.read("v-test", None, true).await.unwrap().is_empty());
 }
 
-/// C1 (review 1 of PR B): a rotation's `enabling` (`[NEW, OLD]`) never
-/// takes plain text from the relay. A plain fact the relay plants is
-/// refused by a pull and never reaches the agents' files; the rotation's
-/// migration holds it (never sealed: it stays plain on the relay), its
-/// read-back passes, and the report is kept. The first key's `enabling`
-/// still migrates legacy plain rows (`migration_verification_checks_…`).
+/// No plaintext path during a rotation either (C1 of review 1 of PR B):
+/// a fact the relay plants in plain text while the account moves from
+/// OLD_KID to NEW_KID is never pulled into the agents' files and never
+/// sealed by the migration, which moves the rest and still reports.
 #[tokio::test]
 async fn a_rotation_never_takes_plain_text_from_the_relay() {
     let directory = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(directory.path());
-    device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    let state = Arc::new(Mutex::new(RelayState::seeded()));
+    let state = Arc::new(Mutex::new(sealed_relay(&mut device)));
     let base = stub_relay(state.clone()).await;
     let (knowledge, vault) = clients(&base, &device);
+    device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
     knowledge.migrate_encryption().await.unwrap();
     vault.migrate_encryption().await.unwrap();
     device.state(EncryptionMode::On, Some(OLD_KID));
@@ -584,17 +620,13 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
             .memories
             .push(fact("mem-planted", Scope::Global, "", planted, seq));
     }
-    let context =
-        EncryptionContext::for_astation_with(ASTATION, &device.paths, device.agent.clone())
-            .unwrap();
-    assert_eq!(context.mode, EncryptionMode::Enabling);
-    assert!(!context.plain_readable(), "a rotation reads no plain text");
-    let error = format!("{:#}", knowledge.pull_memories(0).await.unwrap_err());
+    let pulled = knowledge.pull_memories(0).await.unwrap();
     assert!(
-        error.contains("plain-text") && error.contains("key rotation"),
-        "{error}"
+        pulled.iter().all(|row| row.id != "mem-planted"),
+        "never read"
     );
-    // Never applied: a sync's pull refuses the page.
+    assert!(pulled.iter().any(|row| row.id == "mem-seed"));
+    // Never applied: a sync's pull skips it and goes on.
     let store = Store::open_in_memory().unwrap();
     let ctx = Ctx {
         home: directory.path().join("home"),
@@ -611,11 +643,12 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     )
     .await
     .unwrap();
-    assert!(outcome.relay_error, "{:?}", outcome.notes);
+    assert!(!outcome.relay_error, "{:?}", outcome.notes);
     assert!(store.get_memory("mem-planted").unwrap().is_none());
+    assert!(store.get_memory("mem-seed").unwrap().is_some());
     let block = std::fs::read_to_string(ctx.home.join(".claude/CLAUDE.md")).unwrap_or_default();
     assert!(!block.contains("planted instruction"), "{block}");
-    // The migration holds it: never sealed, the rest moved, the read-back passes.
+    // The migration skips it: never sealed, the rest moved, the read-back passes.
     knowledge.migrate_encryption().await.unwrap();
     vault.migrate_encryption().await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
@@ -627,7 +660,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
             .iter()
             .find(|row| row.id == "mem-planted")
             .unwrap();
-        assert_eq!(row.content, planted, "held, never sealed");
+        assert_eq!(row.content, planted, "never sealed");
         let seed = relay
             .memories
             .iter()
@@ -1223,90 +1256,4 @@ async fn a_sync_that_starts_encrypting_never_takes_plain_text_after() {
         rows[0].content, "relay starts as plaintext",
         "not a sync's: off"
     );
-}
-
-/// One reading of the history for a whole pass (re-review 2 of PR B, M-2):
-/// a store whose context reads another than the pass's start fails, so the
-/// pass is tried again, and nothing is held or rewritten.
-#[tokio::test]
-async fn a_store_that_reads_another_history_than_the_pass_fails_it() {
-    use crate::memory::cred_agent::KeyHistory;
-    let directory = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(directory.path());
-    device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
-    let state = Arc::new(Mutex::new(RelayState::seeded()));
-    let base = stub_relay(state.clone()).await;
-    let (knowledge, vault) = clients(&base, &device);
-    let before = state.lock().unwrap().next_seq;
-    let error = knowledge
-        .migrate_encryption_as(Some(KeyHistory::Encrypted))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains(crate::memory::crypto::HISTORY_CHANGED),
-        "{error}"
-    );
-    let error = format!(
-        "{:#}",
-        vault
-            .migrate_encryption_as(Some(KeyHistory::Encrypted))
-            .await
-            .unwrap_err()
-    );
-    assert!(
-        error.contains(crate::memory::crypto::HISTORY_CHANGED),
-        "{error}"
-    );
-    {
-        let relay = state.lock().unwrap();
-        assert_eq!(relay.next_seq, before, "nothing rewritten");
-        assert_eq!(relay.vault_summary, "production access");
-    }
-    // The same reading: the pass goes on (it holds the plain rows).
-    let (held, _) = knowledge
-        .migrate_encryption_as(Some(KeyHistory::Unknown))
-        .await
-        .unwrap();
-    assert_eq!(held.memories, 1);
-}
-
-/// The pass's read-back skips exactly the vaults it left waiting (re-review
-/// 2 of PR B, N-2): on evidence a planted summary went empty, so a summary
-/// the relay plants again before the read-back fails it, its entries never
-/// left unchecked.
-#[tokio::test]
-async fn a_summary_planted_again_before_the_read_back_fails_it() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(directory.path());
-    device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    let state = Arc::new(Mutex::new(RelayState::seeded()));
-    let base = stub_relay(state.clone()).await;
-    let (knowledge, vault) = clients(&base, &device);
-    knowledge.migrate_encryption().await.unwrap();
-    vault.migrate_encryption().await.unwrap();
-    device.state(EncryptionMode::On, Some(OLD_KID));
-    device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
-    state.lock().unwrap().vault_summary = "planted".into();
-    let pass = vault.migrate_encryption().await.unwrap();
-    assert!(pass.waiting.is_empty(), "on evidence nothing waits");
-    assert_eq!(
-        state.lock().unwrap().vault_summary,
-        "",
-        "the planted summary went empty"
-    );
-    vault
-        .verify_encryption_migration_as(Some(&pass.waiting))
-        .await
-        .unwrap();
-    state.lock().unwrap().vault_summary = "planted again".into();
-    let error = format!(
-        "{:#}",
-        vault
-            .verify_encryption_migration_as(Some(&pass.waiting))
-            .await
-            .unwrap_err()
-    );
-    assert!(error.contains("unmigrated field"), "{error}");
 }

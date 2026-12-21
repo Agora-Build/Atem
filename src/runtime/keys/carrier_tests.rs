@@ -74,43 +74,6 @@ fn key_get_answers_with_what_counts() {
     assert_eq!(info.state.map(|s| s.mode), Some(KeyMode::Enabling));
 }
 
-/// `key_info.held_plain` (R-20): what the runtime's last pass under the
-/// counting `enabling` held without a report, only while that kid's
-/// `enabling` counts with none; 0 for another kid.
-#[test]
-fn key_get_says_what_the_last_pass_held_without_a_report() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::Enabling, "0123abcd", [3; 32]);
-    let mut carrier = Carrier::new(Arc::new(Given(device.agent.clone(), None)));
-    let held_plain = |carrier: &mut Carrier, re: &str| {
-        carrier.call(get(re));
-        let done = wait(carrier, 1);
-        let Done::Answered(reply, _) = &done[0] else {
-            panic!("{done:?}")
-        };
-        let info = KeyInfo::from_data(&data(reply)).unwrap();
-        (info.held_plain, info.held_vaults)
-    };
-    // 3 plain items, one of them the summary of a vault that waits whole.
-    let held = crate::memory::crypto::HeldPlain {
-        memories: 2,
-        vault_fields: 1,
-        vaults_waiting: 1,
-        waiting_sealed: 4,
-        ..Default::default()
-    };
-    assert_eq!(held_plain(&mut carrier, RE), (0, 0));
-    carrier.set_held_plain(Some(("0123abcd".into(), held)));
-    assert_eq!(held_plain(&mut carrier, RE2), (3, 1));
-    carrier.set_held_plain(Some(("89abcdef".into(), held)));
-    assert_eq!(held_plain(&mut carrier, RE), (0, 0), "another kid's");
-    // Under `on` nothing is held for the owner any more.
-    carrier.set_held_plain(Some(("0123abcd".into(), held)));
-    device.state(EncryptionMode::On, Some("0123abcd"));
-    assert_eq!(held_plain(&mut carrier, RE2), (0, 0));
-}
-
 /// `key_put` gets each item as the agent judged it; a resend is judged
 /// again (no memo, Atem's reading R-12): `duplicate` for what applied.
 #[test]

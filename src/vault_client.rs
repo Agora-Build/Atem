@@ -315,38 +315,23 @@ impl VaultClient {
     }
 
     /// Reads every vault's history back and checks its migrated fields,
-    /// each vault checked while the next one's history is fetched.
+    /// each vault checked while the next one's history is fetched. A field
+    /// the relay served in plain text is never read (the migration dropped
+    /// it): left out of the check.
     pub async fn verify_encryption_migration(&self) -> Result<()> {
-        self.verify_encryption_migration_as(None).await
-    }
-
-    /// [`VaultClient::verify_encryption_migration`] skipping exactly the
-    /// vaults the pass left `waiting` (re-review 2 of PR B, N-2): a plain
-    /// summary anywhere else fails it, so a summary the relay plants again
-    /// after the pass emptied it leaves no entry unchecked. `None` skips
-    /// every vault whose summary is plain (a read-back of its own).
-    pub async fn verify_encryption_migration_as(&self, waiting: Option<&[String]>) -> Result<()> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| anyhow!("migration key is missing"))?;
         let list: Vec<VaultListItem> = self.send(list_vaults_request(&self.base, &self.client_id)).await?.json().await?;
-        let waiting: Option<Vec<String>> = waiting.map(<[String]>::to_vec);
         let check = |item: VaultListItem, entries: Vec<VaultEntry>| {
             let kid = kid.clone();
-            let waiting = waiting.clone();
             encryption.blocking(move |context| {
-                // What a rotation's migration held (C1) isn't read back: a
-                // vault whose summary waits (`migrate_encryption`), and
-                // each plain entry.
-                let waits = match &waiting {
-                    Some(waiting) => waiting.contains(&item.vault_id),
-                    None => context.holds_vault_field(&item.summary),
-                };
-                if waits {
-                    return Ok(());
+                let mut item = item;
+                if context.skips_vault_field(&item.summary) {
+                    item.summary = String::new();
                 }
                 let entries: Vec<VaultEntry> = entries
                     .into_iter()
-                    .filter(|entry| !context.holds_vault_field(&entry.content))
+                    .filter(|entry| !context.skips_vault_field(&entry.content))
                     .collect();
                 crate::memory::migration::verify_field(&item.summary, "e1", context.mode, &kid)?;
                 for entry in &entries {
@@ -369,26 +354,18 @@ impl VaultClient {
     }
 
     /// Every vault's sealed fields moved under the counting `enabling`
-    /// state's kid: what it held (C1) and the vault list's digest.
-    pub async fn migrate_encryption(&self) -> Result<VaultPass> {
-        self.migrate_encryption_as(None).await
-    }
-
-    /// [`VaultClient::migrate_encryption`] judged on the pass's one reading
-    /// of the history (`expected`, re-review 2 of PR B, M-2): what a plain
-    /// summary does is decided on it, and a context that reads another
-    /// fails the pass, to be tried again.
-    pub async fn migrate_encryption_as(
-        &self,
-        expected: Option<crate::memory::cred_agent::KeyHistory>,
-    ) -> Result<VaultPass> {
+    /// state's kid. A field the relay served in plain text is dropped, never
+    /// read or sealed (encryption is the only mode): a plain entry is left
+    /// out of the rewrite (the relay keeps it, and nothing reads it), and a
+    /// plain summary, which the relay's rewrite always sets, goes empty. A
+    /// field already under the counting kid is left out too, and a vault
+    /// with nothing else to move isn't rewritten (re-review 2 of PR B, I-1
+    /// (a)); the read-back checks the sealed ones.
+    pub async fn migrate_encryption(&self) -> Result<()> {
         use crate::memory::crypto::EncryptionMode;
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
-            return Ok(VaultPass::default());
-        }
-        if expected.is_some_and(|expected| expected != encryption.history) {
-            anyhow::bail!(crate::memory::crypto::HISTORY_CHANGED);
+            return Ok(());
         }
 
         let list: Vec<VaultListItem> = self
@@ -396,50 +373,23 @@ impl VaultClient {
             .await?
             .json()
             .await?;
-        let list_digest = digest_of(&list);
         let mut snapshot = Vec::with_capacity(list.len());
         for item in list {
             let entries = self.history(&item.vault_id).await?;
             snapshot.push((item, entries));
         }
-        // C1: in a rotation, a field in plain text is held, never sealed,
-        // so planted text can't be laundered under the new kid; the vault's
-        // sealed fields still move (re-review of PR B, M-3), so none is left
-        // under a key `on` retires. A plain entry is left out of the
-        // rewrite (the relay keeps it as it is). The summary can't be (the
-        // relay's rewrite sets it): on evidence the account was encrypted
-        // before, a plain one is the relay's and goes empty; without it the
-        // vault waits whole, for the owner (the pass keeps no report then).
-        // A field already under the counting kid is left out too, and a
-        // vault with nothing else to move isn't rewritten (re-review 2 of
-        // PR B, I-1 (a)); the read-back still checks it.
         let kid = encryption.kid.clone().unwrap_or_default();
         let under = |value: &str| crate::memory::crypto::under_kid(value, "e1", &kid);
-        let mut held = 0;
-        let mut waiting = Vec::new();
-        let mut waiting_sealed = 0;
         let snapshot: Vec<(VaultListItem, Vec<VaultEntry>)> = snapshot
             .into_iter()
             .filter_map(|(mut item, entries)| {
-                let total = entries.len();
-                let entries: Vec<VaultEntry> = entries
-                    .into_iter()
-                    .filter(|entry| !encryption.holds_vault_field(&entry.content))
-                    .collect();
-                held += total - entries.len();
-                let entries: Vec<VaultEntry> = entries
-                    .into_iter()
-                    .filter(|entry| !under(&entry.content))
-                    .collect();
-                if encryption.holds_vault_field(&item.summary) {
-                    held += 1;
-                    if encryption.history != crate::memory::cred_agent::KeyHistory::Encrypted {
-                        // Its sealed entries stay under their key meanwhile
-                        // (re-review 2 of PR B, M-3: counted and said).
-                        waiting_sealed += entries.len();
-                        waiting.push(item.vault_id);
-                        return None;
-                    }
+                let entries =
+                    encryption.without_plain(entries, "vault entries", |context, entry: &VaultEntry| {
+                        context.skips_vault_field(&entry.content)
+                    });
+                let entries: Vec<VaultEntry> =
+                    entries.into_iter().filter(|entry| !under(&entry.content)).collect();
+                if encryption.skips_vault_field(&item.summary) {
                     item.summary = String::new();
                 } else if under(&item.summary) && entries.is_empty() {
                     return None;
@@ -447,19 +397,6 @@ impl VaultClient {
                 Some((item, entries))
             })
             .collect();
-        if held > 0 {
-            eprintln!(
-                "atem: the key rotation's migration held {held} vault field(s) the relay served in plain text (never sealed, never applied){}",
-                if waiting.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; waiting whole for its plain summary: {}",
-                        waiting.join(", ")
-                    )
-                }
-            );
-        }
 
         // Each vault is opened and sealed again while the one before it is
         // POSTed; a vault prepared that way is POSTed only while the cred
@@ -480,15 +417,9 @@ impl VaultClient {
             ),
             body: Some(body),
         });
-        let done = VaultPass {
-            held_fields: held,
-            waiting,
-            waiting_sealed,
-            list: list_digest,
-        };
         let mut snapshot = snapshot.into_iter();
         let Some(first) = snapshot.next() else {
-            return Ok(done);
+            return Ok(());
         };
         let (mut vault_id, mut body) = prepare(first).await?;
         let mut prepared_ahead = false;
@@ -500,7 +431,7 @@ impl VaultClient {
             }
             let Some(next) = snapshot.next() else {
                 post(vault_id, body).await?;
-                return Ok(done);
+                return Ok(());
             };
             let (posted, prepared) = tokio::join!(post(vault_id, body), prepare(next));
             posted?;
@@ -510,53 +441,20 @@ impl VaultClient {
     }
 }
 
-/// What a vault migration did: the fields it held, the vaults left waiting
-/// whole for a plain summary, and the vault list's digest (`digest_of`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VaultPass {
-    pub held_fields: usize,
-    pub waiting: Vec<String>,
-    /// The sealed entries of the waiting vaults not yet under the counting
-    /// kid: they stay under their key until the owner decides.
-    pub waiting_sealed: usize,
-    pub list: [u8; 32],
-}
-
-/// SHA-256 over the vault list, each vault's id and summary as
-/// length-prefixed fields in id order: what moves when a vault is made,
-/// removed or its summary rewritten (a read-only check after a held pass,
-/// re-review 2 of PR B, I-1 (b)).
-fn digest_of(list: &[VaultListItem]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut items: Vec<&VaultListItem> = list.iter().collect();
-    items.sort_by(|a, b| a.vault_id.cmp(&b.vault_id));
-    let mut hash = Sha256::new();
-    for item in items {
-        for field in [&item.vault_id, &item.summary] {
-            hash.update((field.len() as u64).to_be_bytes());
-            hash.update(field.as_bytes());
-        }
-    }
-    hash.finalize().into()
-}
-
-impl VaultClient {
-    /// The vault list's digest now (`digest_of`), read only.
-    pub(crate) async fn list_digest(&self) -> Result<[u8; 32]> {
-        let list: Vec<VaultListItem> = self
-            .send(list_vaults_request(&self.base, &self.client_id))
-            .await?
-            .json()
-            .await?;
-        Ok(digest_of(&list))
-    }
-}
-
-/// Opens every sealed summary in one cred-agent round trip; plain text is
-/// refused while encryption is on.
+/// Opens every sealed summary in one cred-agent round trip; a summary the
+/// relay served in plain text is never read: it reads as empty.
 fn open_summaries(encryption: &EncryptionContext, mut items: Vec<VaultListItem>) -> Result<Vec<VaultListItem>> {
-    for item in &items {
-        encryption.require_sealed(&item.summary, "e1.", "vault summary")?;
+    let plain = items
+        .iter()
+        .filter(|item| encryption.skips_vault_field(&item.summary))
+        .count();
+    if plain > 0 {
+        crate::memory::crypto::skipped_plain("vault summaries", plain);
+        for item in &mut items {
+            if encryption.skips_vault_field(&item.summary) {
+                item.summary = String::new();
+            }
+        }
     }
     let opened = {
         let sealed: Vec<(&str, &str, &str)> = items.iter()
@@ -575,11 +473,12 @@ fn open_summaries(encryption: &EncryptionContext, mut items: Vec<VaultListItem>)
     Ok(items)
 }
 
-/// Opens every sealed entry of `vault_id` in one cred-agent round trip.
-fn open_entries(encryption: &EncryptionContext, vault_id: &str, mut entries: Vec<VaultEntry>) -> Result<Vec<VaultEntry>> {
-    for entry in &entries {
-        encryption.require_sealed(&entry.content, "e1.", "vault entry")?;
-    }
+/// Opens every sealed entry of `vault_id` in one cred-agent round trip; an
+/// entry the relay served in plain text is never read: it is dropped.
+fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<VaultEntry>) -> Result<Vec<VaultEntry>> {
+    let mut entries = encryption.without_plain(entries, "vault entries", |context, entry: &VaultEntry| {
+        context.skips_vault_field(&entry.content)
+    });
     let opened = {
         let sealed: Vec<(&str, &str, &str)> = entries.iter()
             .filter(|entry| entry.content.starts_with("e1."))

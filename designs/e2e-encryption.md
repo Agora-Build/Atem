@@ -535,17 +535,13 @@ waits (at most 8, 24 h): the next unlock or committed head judges it again.
 account, only ever grown (under `state.lock`, written before the book, so
 a book restored from an older copy, lost or replaced never un-retires one;
 one whose content doesn't read is rebuilt failing closed: every listed kid
-but the current one retired, for good, and marked `rebuilt` (no `on`
-retired them, so they are no evidence the account was encrypted before,
-[R-18]; an applied `on` that retires one clears its mark), so during a
-migration this host can
+but the current one retired, for good, so during a migration this host can
 no longer read rows under the older kid (another host migrates them, or
 this one is paired again: `atem unpair` resets the floor with the book);
 one that can't be read, an I/O error, fails what would write it (a put,
-a raise: tried again), writes and wipes nothing, is evidence of nothing (a
-migration fails, to be tried again, [R-18]), and meanwhile `KeyStatus` and
-`Crypt` are served failing closed: every listed kid but the current one
-retired, no plain text read); the agent wipes a retired kid's `K` from the sealed
+a raise: tried again), writes and wipes nothing, and meanwhile
+`KeyStatus` and `Crypt` are served failing closed: every listed kid but
+the current one retired); the agent wipes a retired kid's `K` from the sealed
 file as soon as it holds it unlocked (rows under it were migrated before
 the `on`); and while no state counts (a book lost or fresh) only the
 current kid opens, until a manager's state counts again. A damaged book
@@ -3232,38 +3228,16 @@ reading).
   agent is locked), never plain text, never under an older kid. A current
   kid that is a retired one (a manager listed it first again) never counts
   and asks nothing.
-- **Plain text from the relay** **[R-18]** (review 1 of PR B, C1; its
-  re-review, I-1): read (and sealed by a migration) only under the
-  `enabling` of the account's first key: the newest `k_backup` lists one
-  kid, every `k_backup` the list holds named only it, and no kid was ever
-  retired (the legacy rows of an account that was off). In any later
-  `enabling` (a rotation) a pull refuses a plain row, so it never reaches
-  the agents' files, and the migration holds it: never sealed, left out
-  of the read-back, one log line. A vault is held field by field: its
-  plain entries are left out of the relay's rewrite and its sealed fields
-  move under the new kid, so none stays under a key `on` retires; a plain
-  summary, which the rewrite can't leave out, goes empty on evidence (below)
-  and otherwise keeps its vault waiting whole. Whether the pass still
-  reports depends on what the host knows (`KeyHistory`):
-  - **evidence** the account was encrypted before (this host applied an
-    `on` for another kid, or a kid is retired in its book or floor): the
-    plain rows are the relay's, so the pass reports, and planted text
-    can't stall the rotation;
-  - **no evidence**: they may be honest legacy rows a rotation cut off from
-    the account's first migration (a device removed while the first key
-    was migrating), so the pass keeps **no report** (no `need: on`;
-    nothing strands them), `atem status` says how many it held and why,
-    and how many vaults wait whole with how many sealed entries still under
-    the old key (lost if a manager signs `on` without this host's report),
-    `key_info.held_plain` and `held_vaults` say so to the managers ([R-20]), the runtime
-    checks again every 10 minutes, and the owner decides in Astation
-    (#130's quarantine); a manager may still sign `on` without this host's
-    report;
-  - a **floor that can't be read** (an I/O error) is evidence of neither:
-    plain text isn't read, and the migration fails, to be tried again;
-  - a pass reads the history **once**, at its start: every store (memory,
-    skills, vaults) and the report are judged on that reading, and one that
-    changed by the end fails the pass, to be tried again.
+- **Plain text from the relay** **[R-18]**: plain text is never accepted.
+  A verified host never reads, applies or seals a row or field the relay
+  serves in plain text, under the account's first key or in a rotation
+  (encryption is the only mode, #130; owner decision 2026-12-21: there is
+  no plaintext migration, so an account's rows from before encryption are
+  not read). Such a row is dropped with one rate-limited log line: a pull
+  skips it and its cursor passes it, a migration skips it (a plain vault
+  entry is left out of the relay's rewrite, a plain summary, which the
+  rewrite always sets, goes empty), and the read-back leaves it out. It
+  never blocks a pull or holds a migration's report.
 - **Open** **[R-9]**: under a listed kid whose `K` is held and that isn't
   retired: the current kid, or another listed kid until the counting state
   is `on` (after `on`, a field under an older kid is refused: a removed
@@ -3290,18 +3264,13 @@ them, nobody on a frozen list. `key_get` answers `key_info`: what a grant
 must name (`device_id` and `device_pub`: the list carries no
 `device_pub`), and what counts on the host (its head, the current kid,
 whether the cred agent is locked, the kids held, the kid lacking, the
-counting state, the need, how many items are pending, the migration
-report, `held_plain`: the items its last migration pass held without a
-report, [R-18]'s no-evidence case, and `held_vaults`: of those, the vaults
-that wait whole for a plain summary, whose sealed entries stay under the
-older key and would be lost by an `on` signed without this host's report). `key_put{state?, grants[0..8]}` answers
-`key_put_result`, one outcome per item, the state judged before the grants
-**[R-11]**. The wire, the order of refusals and the readers are session-v1
-R9.16; **[R-10]** `key_info`'s fields beyond the agreed four, **[R-12]** no
-memo (a resend after a lost result is judged again and gets `duplicate`
-for what applied), **[R-20]** `held_plain` (re-review of PR B, I-1: so the
-managers see why no report comes; nonzero only under `enabling` with no
-report, 0 when the host holds plain rows on evidence and reports).
+counting state, the need, how many items are pending and the migration
+report). `key_put{state?, grants[0..8]}` answers `key_put_result`, one
+outcome per item, the state judged before the grants **[R-11]**. The wire,
+the order of refusals and the readers are session-v1 R9.16; **[R-10]**
+`key_info`'s fields beyond the agreed four, **[R-12]** no memo (a resend
+after a lost result is judged again and gets `duplicate` for what
+applied).
 
 ### The `key_needed` push hint
 
@@ -3452,24 +3421,18 @@ Also Atem's, from building the host's side (PR B):
   at a time, again 10 minutes after a failure (`atem status` says it
   failed, why, and the way out: a manager signs `on` without this host's
   report, or the host is paired again); a pass under a kid that moved
-  reports nothing; a pass that held plain rows with no evidence keeps no
-  report ([R-18]), and then no full pass runs on the timer: every 10
-  minutes a read-only check whether the relay moved past where the pass
-  read (a page of memory rows and of skill versions after its newest
-  `seq`, and the vault list's ids and summaries), and a pass at once when
-  it moved or what counts changed (the committed head, the listed or
-  retired kids, the counting state, the keys held, the lock, the history);
-  a pass leaves a
-  row, skill version or vault field already under the counting kid as it
-  is (no rewrite, which would give it a fresh `seq` every host pulls
-  again; the read-back still opens and checks it), so a pass tried again
-  rewrites only what it hasn't moved yet;
+  reports nothing; a pass re-seals only what is under an older listed kid
+  that isn't retired, skips plain text ([R-18]), and leaves a row, skill
+  version or vault field already under the counting kid as it is (no
+  rewrite, which would give it a fresh `seq` every host pulls again; the
+  read-back still opens and checks it), so a pass tried again rewrites
+  only what it hasn't moved yet;
 - an open key need (no current `K`, no state, `on` asked for, a migration
   not reported yet) holds the runtime's idle exit as unlock custody's
   rotation does (at most 30 minutes: hints go and managers reach the host
   only while it runs); a status the agent can't give (no agent, a damaged
-  book, a failed read) and rows held for the owner hold nothing (`Memory
-  key:` says why); with no runtime `atem status` says the runtime migrates
+  book, a failed read) holds nothing (`Memory key:` says why); with no
+  runtime `atem status` says the runtime migrates
   and asks the managers (`atem runtime start`), never that either is under
   way; at most 16 custodian calls wait for the agent, then `busy`;
 - an incoming v1 key message on the link (`encryptionMode`, `keyGrant`,
@@ -3478,10 +3441,8 @@ Also Atem's, from building the host's side (PR B):
 - `atem status`'s `Memory key:` line says what counts (`<kid> (on)`,
   `<kid> (migrating to it)`, `waiting for a manager (this host lacks key
   <kid>; N managers asked)`, `waiting for a manager's signed state (key
-  <kid>)`, `<kid> (migrated; waiting for a manager's on)`, `<kid>
-  (migrating to it; N items the relay served in plain text are held, …;
-  the owner decides in Astation …)`, `none yet`, `unknown (the cred agent
-  isn't running)`, `, N items pending`).
+  <kid>)`, `<kid> (migrated; waiting for a manager's on)`, `none yet`,
+  `unknown (the cred agent isn't running)`, `, N items pending`).
 
 Also Atem's, from building the shared core:
 - a manager's builder signs nothing on a frozen list (`signer_not_manager`)
@@ -3936,6 +3897,15 @@ state. All failure paths retain enough durable state for safe recovery.
 
 ## Encryption becomes the only mode (planned)
 
+**On the host, since K rotation v2 (#234 PR B; owner, 2026-12-21):** a
+verified host never reads plain text. There is no plaintext migration: a
+migration only moves rows from an older key to the current one, and the
+rows an account kept in plain text from before encryption are not read
+(skipped, never applied or sealed, [R-18]); step 2's forced migration of
+plain rows and its quarantine below are dropped for the host. What stays
+planned is Astation's and the relay's (new accounts on, plain writes
+refused) and an unverified device syncing nothing.
+
 **Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
 vault notes stops being optional. Tracked in Atem issue #130. It needs
 Astation's agreement: Astation owns the encryption switch, the relay and
@@ -3987,6 +3957,9 @@ direction, the gate, and the text elsewhere that says encryption is optional.
 Performance is a requirement of this change ("Performance").
 
 ### Quarantine of relay-sourced content at the migration (planned)
+
+**Dropped for the host (owner, 2026-12-21):** a verified host never reads
+plain text, so there is nothing to quarantine on it ([R-18]).
 
 **Planned (owner decision 2026-11-08), not implemented:** at the forced migration, content that only came
 from the relay is held back from agents.

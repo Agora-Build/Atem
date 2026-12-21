@@ -789,8 +789,9 @@ impl KnowledgeClient {
         self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
-                // Rows a rotation's migration held (C1) aren't read back.
-                let page: Vec<Memory> = page.into_iter().filter(|row| !context.holds_memory(row)).collect();
+                // A row the relay served in plain text is never read (the
+                // migration skipped it).
+                let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(row)).collect();
                 for row in &page {
                     for (value, prefix) in [(&row.content, "e1"), (&row.project, "h1"), (&row.content_hash, "h1")] {
                         crate::memory::migration::verify_field(value, prefix, context.mode, &kid)?;
@@ -803,7 +804,7 @@ impl KnowledgeClient {
         self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
-                let page: Vec<Skill> = page.into_iter().filter(|row| !context.holds_skill(row)).collect();
+                let page: Vec<Skill> = page.into_iter().filter(|row| !context.skips_skill(row)).collect();
                 for row in &page {
                     for value in [&row.project, &row.content_hash] {
                         crate::memory::migration::verify_field(value, "h1", context.mode, &kid)?;
@@ -854,32 +855,11 @@ impl KnowledgeClient {
 
     /// Snapshot every historical row before rewriting any of them. Rewrites
     /// allocate fresh sequence values, so interleaving pull and rewrite could
-    /// otherwise keep rediscovering our own migration writes. What it held
-    /// (C1) and where it read the relay to (`vault_fields` and `vaults` are
-    /// the vault's to fill). Tests' form; a pass judges on one reading
-    /// (`migrate_encryption_as`).
-    #[cfg(test)]
-    pub async fn migrate_encryption(
-        &self,
-    ) -> Result<(crate::memory::crypto::HeldPlain, crate::memory::crypto::RelayHead), ApiError> {
-        self.migrate_encryption_as(None).await
-    }
-
-    /// [`KnowledgeClient::migrate_encryption`] judged on the pass's one
-    /// reading of the history (`expected`, re-review 2 of PR B, M-2): a
-    /// context that reads another fails the pass, to be tried again.
-    pub async fn migrate_encryption_as(
-        &self,
-        expected: Option<crate::memory::cred_agent::KeyHistory>,
-    ) -> Result<(crate::memory::crypto::HeldPlain, crate::memory::crypto::RelayHead), ApiError> {
+    /// otherwise keep rediscovering our own migration writes.
+    pub async fn migrate_encryption(&self) -> Result<(), ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
-            return Ok(Default::default());
-        }
-        if expected.is_some_and(|expected| expected != encryption.history) {
-            return Err(ApiError::Encryption(
-                crate::memory::crypto::HISTORY_CHANGED.into(),
-            ));
+            return Ok(());
         }
 
         let mut memories = Vec::new();
@@ -893,7 +873,6 @@ impl KnowledgeClient {
             if count < PULL_LIMIT as usize { break; }
         }
 
-        let memories_to = since;
         let mut skills = Vec::new();
         since = 0;
         loop {
@@ -904,34 +883,16 @@ impl KnowledgeClient {
             skills.extend(page);
             if count < PULL_LIMIT as usize { break; }
         }
-        let head = crate::memory::crypto::RelayHead {
-            memories: memories_to,
-            skills: since,
-            vaults: [0; 32],
-        };
-        // C1: in a rotation, a plain row is held, never sealed (and left out
-        // of the read-back), so a planted row can't be laundered under the
-        // new kid; whether the pass still reports is
-        // `migration::migrate_and_report`'s (re-review of PR B, I-1).
-        let held_memories = memories
-            .iter()
-            .filter(|row| encryption.holds_memory(row))
-            .count();
-        let held_skills = skills
-            .iter()
-            .filter(|row| encryption.holds_skill(row))
-            .count();
-        if held_memories + held_skills > 0 {
-            eprintln!(
-                "atem: the key rotation's migration held {held_memories} memory and {held_skills} skill rows the relay served in plain text (never sealed, never applied to agents)"
-            );
-            memories.retain(|row| !encryption.holds_memory(row));
-            skills.retain(|row| !encryption.holds_skill(row));
-        }
-        // A row already under the counting kid is left as it is (re-review
-        // 2 of PR B, I-1 (a)): a pass tried again rewrites nothing it moved
-        // before (the relay gives each rewrite a fresh `seq`, which every
-        // host would pull again); the read-back still checks it.
+        // Only rows sealed under an older kid are sealed again: a row the
+        // relay served in plain text is skipped, never read or sealed
+        // (encryption is the only mode), and one already under the counting
+        // kid is left as it is (re-review 2 of PR B, I-1 (a): a rewrite gets
+        // a fresh `seq` every host pulls again). The read-back checks the
+        // sealed ones.
+        let mut memories =
+            encryption.without_plain(memories, "memory rows", EncryptionContext::skips_memory);
+        let mut skills =
+            encryption.without_plain(skills, "skill versions", EncryptionContext::skips_skill);
         if let Some(kid) = encryption.kid.as_deref() {
             memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
             skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
@@ -949,22 +910,7 @@ impl KnowledgeClient {
             },
             rewritten_skills,
         )
-        .await?;
-        Ok((
-            crate::memory::crypto::HeldPlain {
-                memories: held_memories,
-                skills: held_skills,
-                ..Default::default()
-            },
-            head,
-        ))
-    }
-
-    /// Whether the relay holds a memory row after `memories` or a skill
-    /// version after `skills` (their `seq`): one page of each, read only.
-    pub(crate) async fn newer_than(&self, memories: i64, skills: i64) -> Result<bool, ApiError> {
-        Ok(!self.fetch_memories(memories).await?.is_empty()
-            || !self.fetch_skills(skills).await?.is_empty())
+        .await
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST, in order.

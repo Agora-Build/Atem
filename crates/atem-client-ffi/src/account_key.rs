@@ -612,15 +612,6 @@ record! {
         pub need: Option<KeyNeedKind>,
         pub pending: u64,
         pub migration: Option<KeyMigrationReport>,
-        /// The items the host's last migration pass held without a report:
-        /// the relay served them in plain text and the host has no evidence
-        /// the account was encrypted before (R-20). Nonzero only under
-        /// `enabling` with no report; the owner decides (#130's quarantine).
-        pub held_plain: u64,
-        /// Of those, the vaults that wait whole for a plain summary: their
-        /// sealed entries stay under the older key, so signing `on` without
-        /// this host's report would lose them.
-        pub held_vaults: u64,
     }
 }
 
@@ -736,8 +727,6 @@ pub fn key_info_read(message_json: String) -> Result<KeyInfoMessage> {
         need: info.need.map(need_info),
         pending: info.pending,
         migration: info.migration.as_ref().map(report_info),
-        held_plain: info.held_plain,
-        held_vaults: info.held_vaults,
     })
 }
 

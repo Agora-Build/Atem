@@ -523,13 +523,6 @@ fn the_key_ops() {
         if let Ok(info) = read {
             assert_eq!(key_info_host(info.clone()).device_pub, host(&f).device_pub);
             assert_eq!(info.device_id, "host-a");
-            if case["name"] == "plain_rows_held" {
-                // The values (re-review 2 of PR B, M-4).
-                assert_eq!((info.held_plain, info.held_vaults), (3, 1));
-                assert!(info.migration.is_none());
-            } else {
-                assert_eq!((info.held_plain, info.held_vaults), (0, 0));
-            }
         }
     }
     for case in f["key_ops"]["key_put_result"].as_array().unwrap() {

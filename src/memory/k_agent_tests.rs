@@ -1168,59 +1168,10 @@ fn a_lock_drops_the_cached_state() {
     assert!(!device.agent.lock().unwrap().trust_cached());
 }
 
-/// What the host knows of the account's keys before its current one (C1
-/// and the re-review of PR B, I-1): the first key's `enabling` reads plain
-/// text; a rotation before any `on` gives no evidence (`Unknown`), one
-/// after an `on` for the older kid does (`Encrypted`); a floor that can't
-/// be read is evidence of neither (`Unread`), and reads again once it can.
-#[test]
-fn what_the_host_knows_of_the_keys_before_its_current_one() {
-    use crate::memory::cred_agent::KeyHistory;
-    let history = |device: &UnlockedDevice| device.agent.key_status().unwrap().history;
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    assert_eq!(history(&device), KeyHistory::FirstKey);
-    assert!(device.agent.key_status().unwrap().plain_readable());
-    let floor = device.paths.retired_kids.clone();
-    let _ = std::fs::remove_file(&floor);
-    std::fs::create_dir(&floor).unwrap();
-    assert_eq!(history(&device), KeyHistory::Unread);
-    assert!(!device.agent.key_status().unwrap().plain_readable());
-    std::fs::remove_dir(&floor).unwrap();
-    assert_eq!(history(&device), KeyHistory::FirstKey);
-    // A rotation before any `on`: no evidence.
-    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    assert_eq!(history(&device), KeyHistory::Unknown);
-    assert!(!device.agent.key_status().unwrap().plain_readable());
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    device.state(EncryptionMode::On, Some(A));
-    assert_eq!(
-        history(&device),
-        KeyHistory::FirstKey,
-        "on: nothing plain is read anyway"
-    );
-    assert!(!device.agent.key_status().unwrap().plain_readable());
-    // A rotation after `on A`: the account was encrypted before.
-    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    assert_eq!(history(&device), KeyHistory::Encrypted);
-    let floor = device.paths.retired_kids.clone();
-    let _ = std::fs::remove_file(&floor);
-    std::fs::create_dir(&floor).unwrap();
-    assert_eq!(history(&device), KeyHistory::Unread, "never evidence");
-}
-
 /// A floor damaged in its content is rebuilt failing closed (every listed
-/// kid but the current one retired), but what the rebuild put there is no
-/// evidence the account was encrypted (re-review 2 of PR B, M-1): under
-/// `[B, A]` with no `on`, `A` is retired and the history stays `Unknown`;
-/// an `on` this host applies is evidence again.
+/// kid but the current one retired): under `[B, A]`, A no longer opens.
 #[test]
-fn a_rebuilt_floor_retires_but_is_no_evidence() {
-    use crate::memory::cred_agent::KeyHistory;
+fn a_damaged_floor_is_rebuilt_retiring_the_older_kids() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
@@ -1228,21 +1179,7 @@ fn a_rebuilt_floor_retires_but_is_no_evidence() {
     std::fs::write(&device.paths.retired_kids, b"{").unwrap();
     let report = device.agent.key_status().unwrap();
     assert_eq!(report.status.retired, [A], "rebuilt failing closed");
-    assert_eq!(report.history, KeyHistory::Unknown, "no evidence");
+    assert!(!report.status.may_open(A));
     let floor = crate::memory::retired_kids::load(&device.paths.retired_kids).unwrap();
-    assert_eq!(floor.rebuilt[ACCOUNT].iter().collect::<Vec<_>>(), [A]);
-    assert!(!floor.retired_by_on(ACCOUNT));
-    // An `on` for B (retiring A for good): evidence.
-    device.state(EncryptionMode::On, Some(B));
-    let report = device.agent.key_status().unwrap();
-    assert_eq!(
-        report.status.state,
-        Some(atem_client::account_key::KeyMode::On)
-    );
-    let floor = crate::memory::retired_kids::load(&device.paths.retired_kids).unwrap();
-    assert!(
-        floor.retired_by_on(ACCOUNT),
-        "the on's retirement isn't a rebuild's"
-    );
-    assert!(floor.rebuilt.is_empty());
+    assert_eq!(floor[ACCOUNT].iter().collect::<Vec<_>>(), [A]);
 }
