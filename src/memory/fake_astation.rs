@@ -604,7 +604,8 @@ pub(crate) fn key_mode(mode: EncryptionMode) -> atem_client::account_key::KeyMod
 
 /// Makes `kid` the current kid (a `k_backup`) and applies `astation`'s
 /// (the custodian's) v2 state of it with `mode` to the host's key book in
-/// `paths.trust` (`write_book_state`: book only, no agent). `_epoch` is v1's, kept so callers read as before.
+/// `paths.trust` (`write_book_state`: book only, no agent). `_epoch` is
+/// v1's, kept so callers read as before.
 pub(crate) fn set_state(
     paths: &CredPaths,
     astation: &FakeAstation,

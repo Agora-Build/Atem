@@ -1106,6 +1106,21 @@ impl CredAgent {
     /// when a retired kid's `K` went.
     fn retire_held(&mut self, now: &KeyNow) -> Result<()> {
         let list = now.list();
+        // Only copy the keys when one of them is to go (review 1 of PR B,
+        // N3): the floor is still kept up with the book either way.
+        let retired = now.retired();
+        let wipes = self.unlocked.as_ref().is_some_and(|u| {
+            // A damaged floor is rebuilt by `retire`, which may retire more.
+            now.floor.is_err()
+                || u.accounts
+                    .held(list.account_id())
+                    .iter()
+                    .any(|kid| retired.contains(kid))
+        });
+        if !wipes {
+            self.retire(list, &now.book, None)?;
+            return Ok(());
+        }
         let mut accounts = self.unlocked.as_ref().map(|u| u.accounts.clone());
         if self.retire(list, &now.book, accounts.as_mut())? {
             let accounts = accounts.expect("wiped while unlocked");
