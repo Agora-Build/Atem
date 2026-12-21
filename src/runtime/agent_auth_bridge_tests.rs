@@ -973,16 +973,12 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         assert_eq!(aa_take(&mut rig, &id).request_id, id, "queued again");
         assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
 
-        // `--settings` in the args: no `credentials` launch.
+        // `--settings` in the args: no `credentials` launch, refused
+        // `settings_args` at once (its status `failed`, its report
+        // `refused`), nothing handed to the runtime.
         let id = aa_id();
         let req = aa_launch_req(&rig, &id, "set", Some(AuthMode::Credentials), None);
-        assert_eq!(
-            aa_ask(&mut rig, &phone, &req),
-            Err(aa_refused(
-                "forbidden",
-                Some(crate::runtime::agent_auth::CREDENTIALS_SETTINGS_ARG)
-            ))
-        );
+        aa_settings_args(&mut rig, &phone, &req, AuthMode::Credentials);
         // A mode the profile doesn't list.
         let req = aa_launch_req(&rig, &aa_id(), "claude", Some(AuthMode::Credentials), None);
         assert_eq!(
@@ -1142,8 +1138,42 @@ fn aa_no_repo_config_keeps_the_checks_and_the_login_out_of_the_workspace() {
     });
 }
 
+/// `req`, a launch of a profile whose `args` pass `--settings` in `mode`
+/// (`oauth` or `credentials`), asked of `a`: refused `settings_args` at
+/// once (designs/agent-auth.md §2, §3; its own refusal, never a text to
+/// match): answered with its status, `failed` with the mode's detail;
+/// recorded so, its report `refused` `settings_args`; nothing handed to
+/// the runtime. The same request again answers the same.
+fn aa_settings_args(rig: &mut LocalRig, a: &Sender, req: &hw::Request, mode: AuthMode) {
+    let hw::Request::Launch { request_id, .. } = req else {
+        panic!("a launch: {req:?}");
+    };
+    let detail = crate::runtime::agent_auth::settings_arg_refusal(mode).unwrap();
+    let answer = aa_ask(rig, a, req).unwrap();
+    let ResultBody::Launch { launch } = &answer else {
+        panic!("a launch: {answer:?}");
+    };
+    assert_eq!(launch.request_id, *request_id);
+    assert_eq!(launch.state, LaunchState::Failed);
+    assert_eq!(launch.detail.as_deref(), Some(detail));
+    assert_eq!(aa_state(rig, request_id), LaunchState::Failed);
+    let report = aa_report(rig, a, request_id);
+    assert_eq!(report.auth.mode, mode);
+    assert_eq!(report.auth.check, AuthCheck::Refused);
+    assert_eq!(report.refusal, Some(Refusal::SettingsArgs));
+    assert!(
+        !rig.bridge
+            .take_remote_launches()
+            .iter()
+            .any(|l| l.request_id == *request_id),
+        "handed to the runtime"
+    );
+    assert_eq!(aa_ask(rig, a, req).unwrap(), answer, "the same again");
+}
+
 /// A profile whose `args` pass `--settings` takes no `oauth` launch: a
-/// settings file no check reads could set a key. Its other modes launch.
+/// settings file no check reads could set a key. Refused `settings_args`
+/// at once, whether named or the profile's default. Its other modes launch.
 #[test]
 fn aa_oauth_is_refused_for_a_profile_passing_settings() {
     local_test(async |root| {
@@ -1158,14 +1188,7 @@ fn aa_oauth_is_refused_for_a_profile_passing_settings() {
         for auth in [Some(AuthMode::Oauth), None] {
             let id = aa_id();
             let req = aa_launch_req(&rig, &id, "set", auth, None);
-            assert_eq!(
-                aa_ask(&mut rig, &phone, &req),
-                Err(aa_refused(
-                    "forbidden",
-                    Some(crate::runtime::agent_auth::OAUTH_SETTINGS_ARG)
-                )),
-                "{auth:?}"
-            );
+            aa_settings_args(&mut rig, &phone, &req, AuthMode::Oauth);
         }
         aa_launch(&mut rig, &phone, "set", Some(AuthMode::None), None);
     });

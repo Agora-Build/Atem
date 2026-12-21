@@ -257,10 +257,15 @@ existing result gains a field.
   `model` is a model name, 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]`. Both are
   omitted when absent, never `null` or empty. A mode or model the profile
   doesn't approve is `forbidden` with its detail (`auth mode is not approved
-  by the profile`, `model is not approved by the profile`), and so are
-  `oauth` and `credentials` (named, or the profile's default) for a profile
-  whose `args` pass `--settings` ("auth mode `oauth` is not available: the
-  profile's args pass `--settings`", the same naming `credentials`).
+  by the profile`, `model is not approved by the profile`). `oauth` and
+  `credentials` (named, or the profile's default) for a profile whose
+  `args` pass `--settings` are refused with their own code (Astation's ask,
+  #120 7899896242): the launch is recorded and answered `failed` at once,
+  its `detail` "auth mode `oauth` is not available: the profile's args pass
+  `--settings`" (the same naming `credentials`), and its report `refused`
+  with `refusal: "settings_args"` (a key found in settings stays
+  `settings_key`); nothing is resolved or started, and the same request
+  again answers the same.
 - `host_agent_options` answers `agent_options`: the profiles `host_profiles`
   lists, in its order, each once and at most 64. Each has exactly
   `profile_id`, `profile_revision`, `auth` (1–4 distinct modes, `["none"]`
@@ -268,7 +273,8 @@ existing result gains a field.
   default `model` only when it is one of `models`.
 - `host_launch_report` names a launch's `request_id` and answers
   `launch_report`: `request_id`, `auth` (`mode` and `check`), and optional
-  `model`, `refusal` (exactly with `check: "refused"`) and `sign_in`
+  `model`, `refusal` (exactly with `check: "refused"`: one of
+  ../agent-auth.md §3's codes, `settings_args` among them) and `sign_in`
   (exactly with `check: "signing_in"`). A report answers a request only for
   the same `request_id`. An unknown `request_id`, another principal's
   launch or a changed profile is `forbidden`, as for `host_launch_query`;

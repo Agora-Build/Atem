@@ -498,8 +498,9 @@ hosting on) serves `host_agent_options`, `host_launch_report` and
 `host_launch_sign_in`, and `host_launch` takes `auth` and `model` (in its
 digest). `env` refuses a Claude launch without an Anthropic key (`no_key`);
 `oauth` removes the provider key names, refuses a key in Claude Code's managed,
-user or (when it loads) workspace settings, an API-key Codex login, or a profile
-whose `args` pass `--settings` (`settings_key`), and runs the CLI's status check
+user or (when it loads) workspace settings or an API-key Codex login (`settings_key`),
+refuses a profile whose `args` pass `--settings` with its own code (`settings_args`, also
+`credentials`; `host_launch` answers it `failed` at once, its report `refused`), and runs the CLI's status check
 (in the workspace only when its configuration loads, else in a private
 directory) off the async thread before the spawn. A signed-out CLI's login
 (`claude auth login`, `codex login --device-auth`) runs in a terminal of its

@@ -2526,7 +2526,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 90);
+  eq(requests.answers.length, 91);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2668,17 +2668,21 @@ check("host work: routes results read as the core reads them (host_routes)", () 
   eq(listed > 0, true, "a result listing the session");
 });
 
-// Every workspaces, browse and workspace_deleted result of the vectors
-// (results; host.workspaces) through hostWorkResultAnswers, as the answer to
-// its request (workspace_list, workspace_browse_subdirectory and
-// workspace_delete, whose id, host, directory and workspace every result of
-// that kind names): it answers exactly when it is valid.
+// Every workspaces, browse, workspace_deleted, launch and launch_report
+// result of the vectors (results; host.workspaces, host.agent_options)
+// through hostWorkResultAnswers, as the answer to its request
+// (workspace_list, workspace_browse_subdirectory, workspace_delete,
+// recover_launch and launch_report, whose id, host, directory, workspace and
+// launch every result of that kind names): it answers exactly when it is
+// valid. A launch's refusal is a string: settings_args (a profile's args
+// passing --settings) apart from settings_key (a key found in settings).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
     ["workspaces", "workspace_list", 73],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
+    ["launch_report", "launch_report", 76],
   ]) {
     const request = requests.cases.find((c) => c.name === name).message;
     eq(m.hostWorkRequestValid(str(request)), true, name);
@@ -2687,6 +2691,10 @@ check("host work: workspace results read as the core reads them (host.workspaces
     eq(results.some((c) => c.valid), true, `${kind}: a valid result`);
     for (const c of results) eq(m.hostWorkResultAnswers(str(request), str(c.result)), c.valid, c.name);
   }
+  const refused = requests.results
+    .filter((c) => c.valid && c.result.result.kind === "launch_report" && c.result.result.report.refusal === "settings_args")
+    .map((c) => [c.result.result.report.auth.mode, c.result.result.report.auth.check]);
+  eq(refused, [["oauth", "refused"], ["credentials", "refused"]], "settings_args");
 });
 
 // host_routes' workspace form (include_workspace: true; Astation's choice,

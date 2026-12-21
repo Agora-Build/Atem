@@ -168,7 +168,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 90);
+    assert_eq!(cases.len(), 91);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -523,13 +523,16 @@ fn every_routes_result_reads_as_the_vectors_say() {
     assert!(listed > 0);
 }
 
-/// Every `workspaces`, `browse` and `workspace_deleted` result of the
-/// vectors (`results`; `host.workspaces`) through `host_work_result_answers`,
-/// as the answer to its request (`workspace_list`, `workspace_browse_subdirectory`
-/// and `workspace_delete`, whose `id`, `host`, directory and workspace every
-/// result of that kind names): it answers exactly when it is valid, so every
-/// form, positive and negative, is read by the bindings as the core reads
-/// it.
+/// Every `workspaces`, `browse`, `workspace_deleted`, `launch` and
+/// `launch_report` result of the vectors (`results`; `host.workspaces`,
+/// `host.agent_options`) through `host_work_result_answers`, as the answer
+/// to its request (`workspace_list`, `workspace_browse_subdirectory`,
+/// `workspace_delete`, `recover_launch` and `launch_report`, whose `id`,
+/// `host`, directory, workspace and launch every result of that kind
+/// names): it answers exactly when it is valid, so every form, positive and
+/// negative, is read by the bindings as the core reads it. A launch's
+/// refusal is a string: `settings_args` (a profile's `args` passing
+/// `--settings`) apart from `settings_key` (a key found in settings).
 #[test]
 fn every_workspace_result_reads_as_the_vectors_say() {
     use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
@@ -549,6 +552,9 @@ fn every_workspace_result_reads_as_the_vectors_say() {
         ("workspace_deleted", "workspace_delete", 6),
         // A launch's status: a detail only on a failed launch (Stage 2).
         ("launch", "recover_launch", 22),
+        // A launch's report (designs/agent-auth.md §3): its refusal a
+        // string the core reads, `settings_args` among them.
+        ("launch_report", "launch_report", 76),
     ] {
         let request = named(request);
         assert!(host_work_request_valid(request.to_string()), "{kind}");
@@ -569,6 +575,26 @@ fn every_workspace_result_reads_as_the_vectors_say() {
             );
         }
     }
+    // `settings_args`, in both modes that refuse it, read as valid reports.
+    let refused: Vec<(&str, &str)> = file["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["valid"] == true)
+        .map(|c| &c["result"]["result"]["report"])
+        .filter(|r| r["refusal"] == "settings_args")
+        .map(|r| {
+            (
+                r["auth"]["mode"].as_str().unwrap(),
+                r["auth"]["check"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [("oauth", "refused"), ("credentials", "refused")],
+        "{refused:?}"
+    );
 }
 
 /// `host_routes`' workspace form (Astation's choice, #120 comment

@@ -1311,7 +1311,7 @@ fn decide_carries_out_each_modes_check() {
         (ModeCheck::NoKey, Decision::Refuse(Refusal::NoKey)),
         (
             ModeCheck::SettingsArg,
-            Decision::Refuse(Refusal::SettingsKey),
+            Decision::Refuse(Refusal::SettingsArgs),
         ),
     ] {
         let env = mode_env(AuthMode::Env, check, &[]);

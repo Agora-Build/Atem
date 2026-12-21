@@ -4612,8 +4612,9 @@ for Astation's confirmation):
   `host_launch` (naming it or defaulting to it), a local route's or a host
   sender's launch on message, a delegated sender's launch. A Codex profile
   listing it doesn't load; a profile whose `args` pass `--settings` takes
-  no `credentials` launch (`forbidden`, "auth mode `credentials` is not
-  available: the profile's args pass `--settings`"), as `oauth`. The
+  no `credentials` launch (refused `settings_args`, answered `failed` at
+  once with "auth mode `credentials` is not available: the profile's args
+  pass `--settings`", agent-auth.md §2), as `oauth`. The
   settings check also refuses a settings file setting `ANTHROPIC_BASE_URL`
   (it is one of the provider key names): it would take the agent past its
   proxy.

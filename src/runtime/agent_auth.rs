@@ -94,9 +94,10 @@ impl std::fmt::Display for Unapproved {
 
 impl std::error::Error for Unapproved {}
 
-/// `host_launch`'s `forbidden` detail for an `oauth` launch of a profile
-/// whose `args` pass `--settings`: a settings file the agent reads that no
-/// settings check sees, which can set a key or `apiKeyHelper`.
+/// The `detail` of an `oauth` launch of a profile whose `args` pass
+/// `--settings`, refused `settings_args` (`host_launch` answers it
+/// `failed` at once, its report `refused`): a settings file the agent reads
+/// that no settings check sees, which can set a key or `apiKeyHelper`.
 pub const OAUTH_SETTINGS_ARG: &str =
     "auth mode `oauth` is not available: the profile's args pass `--settings`";
 
@@ -105,9 +106,9 @@ pub const OAUTH_SETTINGS_ARG: &str =
 pub const CREDENTIALS_SETTINGS_ARG: &str =
     "auth mode `credentials` is not available: the profile's args pass `--settings`";
 
-/// `host_launch`'s `forbidden` detail for a mode whose `args` pass
-/// `--settings` ([`Profile::passes_settings`]): `oauth` and `credentials`
-/// take none (§2); `None` for any other mode.
+/// The `detail` of a launch in a mode whose `args` pass `--settings`
+/// ([`Profile::passes_settings`]), refused `settings_args`: `oauth` and
+/// `credentials` take none (§2); `None` for any other mode.
 pub fn settings_arg_refusal(mode: AuthMode) -> Option<&'static str> {
     match mode {
         AuthMode::Oauth => Some(OAUTH_SETTINGS_ARG),
@@ -131,7 +132,7 @@ pub enum ModeCheck {
     SignIn,
     /// `oauth` or `credentials` for a profile whose `args` pass
     /// `--settings` ([`Profile::passes_settings`]): refused
-    /// (`settings_key`).
+    /// (`settings_args`).
     SettingsArg,
     /// `credentials` (Claude Code): the settings check (§2), then the
     /// account's credential resolved before the spawn
@@ -702,7 +703,7 @@ pub fn decide(
         ModeCheck::None | ModeCheck::NotChecked => Decision::Spawn(AuthCheck::NotChecked),
         ModeCheck::Key => Decision::Spawn(AuthCheck::Key),
         ModeCheck::NoKey => Decision::Refuse(Refusal::NoKey),
-        ModeCheck::SettingsArg => Decision::Refuse(Refusal::SettingsKey),
+        ModeCheck::SettingsArg => Decision::Refuse(Refusal::SettingsArgs),
         // The settings check as `oauth`'s (a key or a base URL in a
         // settings file would take the agent past its proxy); the
         // credential itself is resolved by the caller

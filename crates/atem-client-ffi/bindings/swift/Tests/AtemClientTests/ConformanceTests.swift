@@ -3527,7 +3527,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 90)
+            try eq(answers.count, 91)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3712,18 +3712,22 @@ final class ConformanceTests: XCTestCase {
             try eq(listed > 0, true, "a result listing the session")
         }
 
-        // Every workspaces, browse and workspace_deleted result of the
-        // vectors (results; host.workspaces) through hostWorkResultAnswers,
-        // as the answer to its request (workspace_list,
-        // workspace_browse_subdirectory and workspace_delete, whose id, host,
-        // directory and workspace every result of that kind names): it
-        // answers exactly when it is valid.
+        // Every workspaces, browse, workspace_deleted, launch and
+        // launch_report result of the vectors (results; host.workspaces,
+        // host.agent_options) through hostWorkResultAnswers, as the answer to
+        // its request (workspace_list, workspace_browse_subdirectory,
+        // workspace_delete, recover_launch and launch_report, whose id, host,
+        // directory, workspace and launch every result of that kind names):
+        // it answers exactly when it is valid. A launch's refusal is a
+        // string: settings_args (a profile's args passing --settings) apart
+        // from settings_key (a key found in settings).
         check("host work: workspace results read as the core reads them (host.workspaces)") {
             for (kind, name, count) in [
                 ("workspaces", "workspace_list", 73),
                 ("browse", "workspace_browse_subdirectory", 44),
                 ("workspace_deleted", "workspace_delete", 6),
                 ("launch", "recover_launch", 22),
+                ("launch_report", "launch_report", 76),
             ] {
                 guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
                     throw Failure(description: "\(name) missing")
@@ -3737,6 +3741,12 @@ final class ConformanceTests: XCTestCase {
                     try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(o(r["result"]))), r["valid"] as! Bool, s(r["name"]))
                 }
             }
+            let refused = a(requests["results"]).map(o)
+                .filter { ($0["valid"] as! Bool) && s(o(o($0["result"])["result"])["kind"]) == "launch_report" }
+                .map { o(o(o($0["result"])["result"])["report"]) }
+                .filter { ($0["refusal"] as? String) == "settings_args" }
+                .map { [s(o($0["auth"])["mode"]), s(o($0["auth"])["check"])] }
+            try eq(refused, [["oauth", "refused"], ["credentials", "refused"]], "settings_args")
         }
 
         // host_routes' workspace form (include_workspace: true; Astation's

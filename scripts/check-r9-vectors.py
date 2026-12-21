@@ -9606,8 +9606,8 @@ AGENT_OPTIONS_KINDS = {"agent_options", "launch_report"}
 AUTH_MODES = {"env", "oauth", "none", "credentials"}
 AUTH_CHECKS = {"pending", "key", "signed_in", "signing_in", "not_checked", "refused"}
 LAUNCH_REFUSALS = {
-    "no_key", "settings_key", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected", "sign_in_canceled",
-    "cred_locked", "cred_no_grant", "cred_integrity", "cred_unavailable",
+    "no_key", "settings_key", "settings_args", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected",
+    "sign_in_canceled", "cred_locked", "cred_no_grant", "cred_integrity", "cred_unavailable",
 }
 SIGN_IN_DOMAINS = {"claude": {"claude.ai", "console.anthropic.com", "platform.claude.com"}, "codex": {"auth.openai.com"}}
 SIGN_IN_KINDS = {"claudeai", "console", "sso"}
@@ -9837,6 +9837,13 @@ def check_host_work_agent_options(file, data, report):
         reports = [c for c in results if c["result"]["result"]["kind"] == "launch_report"]
         modes = lambda c: c["result"]["result"]["report"].get("auth", {}) if isinstance(c["result"]["result"].get("report"), dict) else {}
         case.check(any(c["valid"] and modes(c) == {"mode": "none", "check": "not_checked"} for c in reports), "a none report not checked read")
+        # A profile's args passing --settings has its own refusal in both
+        # modes that refuse it, apart from a key found in settings.
+        for mode in ("oauth", "credentials"):
+            case.check(
+                any(c["valid"] and modes(c) == {"mode": mode, "check": "refused"} and c["result"]["result"]["report"].get("refusal") == "settings_args" for c in reports),
+                f"a {mode} report refused settings_args read",
+            )
         case.check(any(not c["valid"] and modes(c).get("mode") == "default" for c in reports), "a mode default refused")
         for state in sorted(SIGN_IN_STATES):
             case.check(
