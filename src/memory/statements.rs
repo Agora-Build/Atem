@@ -1,15 +1,16 @@
-//! Statements Astation signs with its Secure Enclave P-256 key, and the
-//! unlock request this device signs (Ed25519, its unlock-auth key; the
-//! custodians' `atem-unlock-grant-v2` is the shared core's). atem trusts a
-//! mode, key or device only when it arrives inside one of these. See
-//! designs/e2e-encryption.md "Signed statements".
+//! Statements Astation signs with its Secure Enclave P-256 key (the device
+//! certificate), and the unlock request this device signs (Ed25519, its
+//! unlock-auth key; the custodians' `atem-unlock-grant-v2` is the shared
+//! core's). The account's state and its key grants are K rotation v2's,
+//! signed by a manager and judged at the device list
+//! (`atem_client::account_key`). See designs/e2e-encryption.md "Signed
+//! statements".
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::memory::crypto::EncryptionMode;
 #[cfg(test)]
 use crate::memory::encoding::u64_field;
 use crate::memory::encoding::{dec, enc, read_u64};
@@ -66,44 +67,6 @@ fn expect(fields: &[Vec<u8>], label: &str, count: usize) -> Result<()> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountState {
-    pub account: String,
-    pub sign_gen: u64,
-    pub mode: EncryptionMode,
-    pub kid: Option<String>,
-    pub epoch: u64,
-}
-
-impl AccountState {
-    pub const LABEL: &'static str = "atem-account-state-v1";
-
-    /// Astation's side of the encoding: atem only parses, so tests alone encode.
-    #[cfg(test)]
-    pub fn encode(&self) -> Vec<u8> {
-        enc(&[
-            Self::LABEL.as_bytes(),
-            self.account.as_bytes(),
-            &u64_field(self.sign_gen),
-            self.mode.as_str().as_bytes(),
-            self.kid.as_deref().unwrap_or("").as_bytes(),
-            &u64_field(self.epoch),
-        ])
-    }
-
-    pub fn parse(fields: &[Vec<u8>]) -> Result<Self> {
-        expect(fields, Self::LABEL, 6)?;
-        let kid = text(&fields[4])?;
-        Ok(Self {
-            account: text(&fields[1])?,
-            sign_gen: read_u64(&fields[2])?,
-            mode: EncryptionMode::parse(&text(&fields[3])?)?,
-            kid: (!kid.is_empty()).then_some(kid),
-            epoch: read_u64(&fields[5])?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceVerified {
     pub account: String,
     pub sign_gen: u64,
@@ -149,68 +112,6 @@ impl DeviceVerified {
             transcript: key32(&fields[7])?,
             epoch: read_u64(&fields[8])?,
         })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantStatement {
-    pub account: String,
-    pub sign_gen: u64,
-    /// `K` in this step; `index` and `scope` arrive with credentials.
-    pub kind: String,
-    pub device_id: String,
-    pub device_pub: [u8; 32],
-    pub kid: String,
-    /// Empty except for scope grants.
-    pub scope_hmac: String,
-    /// `sealed_hash(encapped_key, ciphertext)` of the HPKE output.
-    pub sealed_hash: [u8; 32],
-}
-
-impl GrantStatement {
-    pub const LABEL: &'static str = "atem-grant-v1";
-
-    /// Astation's side of the encoding: atem only parses, so tests alone encode.
-    #[cfg(test)]
-    pub fn encode(&self) -> Vec<u8> {
-        enc(&[
-            Self::LABEL.as_bytes(),
-            self.account.as_bytes(),
-            &u64_field(self.sign_gen),
-            self.kind.as_bytes(),
-            self.device_id.as_bytes(),
-            &self.device_pub,
-            self.kid.as_bytes(),
-            self.scope_hmac.as_bytes(),
-            &self.sealed_hash,
-        ])
-    }
-
-    pub fn parse(fields: &[Vec<u8>]) -> Result<Self> {
-        expect(fields, Self::LABEL, 9)?;
-        Ok(Self {
-            account: text(&fields[1])?,
-            sign_gen: read_u64(&fields[2])?,
-            kind: text(&fields[3])?,
-            device_id: text(&fields[4])?,
-            device_pub: key32(&fields[5])?,
-            kid: text(&fields[6])?,
-            scope_hmac: text(&fields[7])?,
-            sealed_hash: key32(&fields[8])?,
-        })
-    }
-
-    /// HPKE `info`: everything the seal is for, without the hash of its own output.
-    pub fn info(&self) -> Vec<u8> {
-        enc(&[
-            b"atem-grant-info-v1",
-            self.account.as_bytes(),
-            self.kind.as_bytes(),
-            self.device_id.as_bytes(),
-            &self.device_pub,
-            self.kid.as_bytes(),
-            self.scope_hmac.as_bytes(),
-        ])
     }
 }
 
@@ -325,22 +226,25 @@ impl FakeAstation {
 mod tests {
     use super::*;
 
-    fn state(epoch: u64) -> AccountState {
-        AccountState {
+    fn state(epoch: u64) -> DeviceVerified {
+        DeviceVerified {
             account: "acct".into(),
             sign_gen: 1,
-            mode: EncryptionMode::On,
-            kid: Some("0123abcd".into()),
+            device_id: "dev".into(),
+            device_pub: [1; 32],
+            device_sign_pub: [2; 32],
+            unlock_auth_pub: [3; 32],
+            transcript: [4; 32],
             epoch,
         }
     }
 
     #[test]
-    fn signed_account_state_verifies_and_parses() {
+    fn a_signed_certificate_verifies_and_parses() {
         let astation = FakeAstation::new();
         let signed = astation.sign(&state(3).encode());
         let fields = verify_astation(&astation.sign_pub(), &signed).unwrap();
-        assert_eq!(AccountState::parse(&fields).unwrap(), state(3));
+        assert_eq!(DeviceVerified::parse(&fields).unwrap(), state(3));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 
 use super::protocol::{AnswerValue, AskKind, OpKind, OpOptions, PrintLevel, RuntimeMsg};
 use crate::memory::cred_agent::{CredAgentApi, LOCKED, blocking, default_agent};
-use crate::memory::unlock::{AstationLink, shown};
+use crate::memory::unlock::shown;
 use crate::pair_verify::{CodeAnswer, VerifyFailure};
 use crate::pairing_wire::{PAIRING_V, valid_astation_id};
 use crate::paths::CredPaths;
@@ -1229,7 +1229,7 @@ async fn cred_unlock_custody<U: OpUi>(
         move |view: AstationClient| {
             (view.connected_astation_id() == Some(paired.as_str())
                 && view.capture().is_some_and(|c| c.state == state))
-            .then_some(OwnedUiLink { client: view, ui })
+            .then_some(view)
         }
     };
     let waiting = async move {
@@ -1292,7 +1292,6 @@ async fn cred_unlock_custody<U: OpUi>(
     // on connect.
     if let Some(LinkSlot::Up(link)) = path.map(|p| p.slot) {
         let _ = link
-            .client
             .report_credential_projects_with(None, env.agent()?)
             .await;
     }
@@ -1307,27 +1306,6 @@ async fn print_key_line<U: OpUi>(ui: &U, agent: &Arc<dyn CredAgentApi>) {
         && let Some(line) = key_line(&report.status)
     {
         ui.print(PrintLevel::Info, &line);
-    }
-}
-
-/// An `AstationLink` that owns its link handle, its output to the CLI: the
-/// link `atem cred unlock` gets while its unlock runs.
-pub(crate) struct OwnedUiLink<'a, U: OpUi> {
-    pub client: AstationClient,
-    pub ui: &'a U,
-}
-
-impl<U: OpUi> AstationLink for OwnedUiLink<'_, U> {
-    async fn send(&mut self, message: AstationMessage) -> Result<()> {
-        self.client.send_message(message).await
-    }
-
-    async fn recv(&mut self) -> Option<AstationMessage> {
-        self.client.recv_message_async().await
-    }
-
-    fn print(&mut self, level: PrintLevel, text: &str) {
-        self.ui.print(level, text);
     }
 }
 

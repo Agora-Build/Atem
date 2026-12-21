@@ -924,29 +924,13 @@ impl AstationClient {
         (hostname, atem_id)
     }
 
-    /// Encryption messages and reports use `agent` (not this user's).
+    /// Reports use `agent` (not this user's).
     pub(crate) fn with_agent(
         mut self,
         agent: std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>,
     ) -> Self {
         self.agent = Some(agent);
         self
-    }
-
-    /// The cred agent of this client (started on demand when it's the user's).
-    fn cred_agent(&self) -> std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi> {
-        match &self.agent {
-            Some(agent) => agent.clone(),
-            None => crate::memory::cred_agent::default_agent(),
-        }
-    }
-
-    /// The running cred agent of this client, never started.
-    fn running_cred_agent(&self) -> Option<std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>> {
-        match &self.agent {
-            Some(agent) => Some(agent.clone()),
-            None => crate::memory::cred_agent::running_agent().map(std::sync::Arc::from),
-        }
     }
 
     /// Pairing lines go to `notice` instead of stdout.
@@ -4188,7 +4172,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_flush_delivers_before_an_ephemeral_client_disconnects() {
+    async fn a_flushed_message_is_delivered_before_an_ephemeral_client_disconnects() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let received = tokio::spawn(async move {
@@ -4200,18 +4184,15 @@ mod tests {
         });
         let mut client = AstationClient::new();
         client.connect_raw(&format!("ws://{address}")).await.unwrap();
-        client.send_message_flushed(AstationMessage::EncryptionMigrationComplete {
-            mode: "on".into(), kid: "0123abcd".into(),
-            completion: crate::memory::statements::SignedWire { statement: "c3RhdGVtZW50".into(), signature: "c2lnbmF0dXJl".into() },
-        }).await.unwrap();
+        client.send_message_flushed(AstationMessage::VerifyAbort { reason: "flushed".into() }).await.unwrap();
         drop(client);
         let frame = tokio::time::timeout(WAIT, received).await.unwrap().unwrap();
-        assert_eq!(frame["type"], "encryptionMigrationComplete");
-        assert_eq!(frame["data"]["completion"]["statement"], "c3RhdGVtZW50");
+        assert_eq!(frame["type"], "verifyAbort");
+        assert_eq!(frame["data"]["reason"], "flushed");
     }
 
     #[tokio::test]
-    async fn migration_flush_fails_when_the_writer_has_already_closed() {
+    async fn a_flushed_send_fails_when_the_writer_has_already_closed() {
         let mut client = AstationClient::new();
         let (sender, receiver) = mpsc::unbounded_channel();
         client.sender = Some(sender);
@@ -4219,183 +4200,24 @@ mod tests {
         assert!(client.send_message_flushed(AstationMessage::ProjectListRequest).await.is_err());
     }
 
-    #[tokio::test]
-    async fn encryption_messages_before_the_astation_identity_are_held_then_applied() {
-        let _profile = crate::test_profile::temp();
-        // A pairing-code relay connection: no Astation identity yet.
-        let mut pairing = AstationClient::new();
-        let unsigned = AstationMessage::EncryptionMode { account_state: None };
-        let status = pairing.handle_encryption_message(&unsigned).await.unwrap().unwrap();
-        assert!(status.contains("Holding"), "{status}");
-        assert!(pairing.apply_held_encryption().await.is_empty(), "still no identity");
-        // Other traffic is never held.
-        pairing.hold_encryption(AstationMessage::Heartbeat { timestamp: "1".into() });
-
-        // The authenticated connection takes them over and applies them,
-        // through the same signature checks (unsigned here: ignored).
-        let profile = tempfile::tempdir().unwrap();
-        let capture = crate::pairing::tests::bound_profile(profile.path(), "astation-1");
-        let paths = capture.sources().paths.cred.clone();
-        let mut authenticated = AstationClient::new()
-            .with_profile(capture.sources().clone())
-            .with_agent(std::sync::Arc::new(crate::memory::cred_agent::test_agent(&paths)));
-        authenticated.connected_astation_id = Some("astation-1".into());
-        authenticated.set_capture_for_test(capture.clone());
-        let held = pairing.take_held_encryption();
-        for message in held.clone() {
-            authenticated.hold_encryption(message);
-        }
-        assert_eq!(
-            authenticated.apply_held_encryption().await,
-            vec!["Ignored an unsigned encryption mode from the relay".to_string()]
-        );
-        assert!(authenticated.apply_held_encryption().await.is_empty());
-
-        // After `atem unpair`, nothing reaches the keys or the trust state.
-        crate::pairing::unpair(capture.sources()).unwrap();
-        for message in held {
-            authenticated.hold_encryption(message);
-        }
-        assert_eq!(
-            authenticated.apply_held_encryption().await,
-            vec![format!("Ignored an encryption message: {}", crate::pairing::CHANGED)]
-        );
-        // Without a pairing binding yet (`atem pair` waiting for its
-        // credentials), they are held, not applied.
-        let mut unbound = AstationClient::new();
-        unbound.connected_astation_id = Some("astation-1".into());
-        let status = unbound
-            .handle_encryption_message(&AstationMessage::KeyGrant { grant: None })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(status, HOLDING_ENCRYPTION);
-        assert!(unbound.apply_held_encryption().await.is_empty());
-        assert_eq!(unbound.take_held_encryption().len(), 1);
-    }
-
-    /// A client of the verified, unlocked `device` (its profile bound to the
-    /// pairing), as the runtime's link is after `atem pair`.
-    fn client_of(
-        device: &crate::memory::fake_astation::UnlockedDevice,
-        dir: &std::path::Path,
-    ) -> AstationClient {
-        let capture = crate::pairing::tests::bound_profile(dir, crate::memory::fake_astation::ASTATION_ID);
-        let mut client = AstationClient::new()
-            .with_profile(capture.sources().clone())
-            .with_agent(device.agent.clone());
-        client.connected_astation_id = Some(crate::memory::fake_astation::ASTATION_ID.into());
-        client.set_capture_for_test(capture);
-        client
-    }
-
-    /// Astation's signed `encryptionMode`.
-    fn signed_mode(
-        device: &crate::memory::fake_astation::UnlockedDevice,
-        mode: crate::memory::crypto::EncryptionMode,
-        kid: Option<&str>,
-        epoch: u64,
-    ) -> AstationMessage {
-        let state = crate::memory::statements::AccountState {
-            account: crate::memory::fake_astation::ACCOUNT.into(),
-            sign_gen: 1,
-            mode,
-            kid: kid.map(str::to_string),
-            epoch,
-        };
-        AstationMessage::EncryptionMode {
-            account_state: Some(device.server.astation.sign(&state.encode())),
-        }
-    }
-
-    /// "Account encryption state updated" only says something when a signed
-    /// state changed this device's mode or key id: a newer epoch of what it
-    /// already does is handled with no line (an empty status, never `None`,
-    /// which means "not an encryption message").
-    #[tokio::test]
-    async fn a_signed_state_is_reported_only_when_the_mode_or_key_id_changed() {
-        use crate::memory::crypto::EncryptionMode::{Off, On};
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let mut device = crate::memory::fake_astation::UnlockedDevice::new(dir.path());
-        // Epoch 2: on with a key held.
-        device.set_key(On, "0123abcd", [7; 32]);
-        let mut client = client_of(&device, dir.path());
-
-        // The same mode and key id at a newer epoch: nothing to say.
-        let same = signed_mode(&device, On, Some("0123abcd"), 3);
-        assert_eq!(client.handle_encryption_message(&same).await.unwrap(), Some(String::new()));
-        // The same message again is a repeat the state already holds.
-        assert_eq!(
-            client.handle_encryption_message(&same).await.unwrap(),
-            Some("Account encryption state unchanged".to_string())
-        );
-        // Held and applied later: no status lines either.
-        client.hold_encryption(signed_mode(&device, On, Some("0123abcd"), 4));
-        assert!(client.apply_held_encryption().await.is_empty());
-
-        // The mode changed: reported, held and applied later as well.
-        client.hold_encryption(signed_mode(&device, Off, None, 5));
-        assert_eq!(client.apply_held_encryption().await, [ENCRYPTION_STATE_UPDATED.to_string()]);
-        // Off at a newer epoch: nothing changed.
-        let off = signed_mode(&device, Off, None, 6);
-        assert_eq!(client.handle_encryption_message(&off).await.unwrap(), Some(String::new()));
-    }
-
-    /// A first signed `off` for a device with no state says nothing: it
-    /// already behaves that way.
-    #[tokio::test]
-    async fn a_first_signed_off_state_is_not_reported() {
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let device = crate::memory::fake_astation::UnlockedDevice::new(dir.path());
-        let mut client = client_of(&device, dir.path());
-        let off = signed_mode(&device, crate::memory::crypto::EncryptionMode::Off, None, 5);
-        assert_eq!(client.handle_encryption_message(&off).await.unwrap(), Some(String::new()));
-    }
-
-    /// Another profile's migration holding the lock must not make this
-    /// profile's link skip (the process-wide lock did: parallel tests failed
-    /// on each other).
-    #[tokio::test]
-    async fn another_profiles_migration_does_not_hold_this_profiles_link() {
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let device = crate::memory::fake_astation::UnlockedDevice::new(dir.path());
-        let mut client = client_of(&device, dir.path());
-        let other = tempfile::tempdir().unwrap();
-        let _elsewhere = migration_lock(&crate::paths::ProfilePaths::in_dir(other.path()).cred).lock_owned().await;
-        let off = signed_mode(&device, crate::memory::crypto::EncryptionMode::Off, None, 5);
-        assert_eq!(client.handle_encryption_message(&off).await.unwrap(), Some(String::new()));
-    }
-
-    /// A key grant is reported only when it brings a key id the device didn't
-    /// hold.
-    #[tokio::test]
-    async fn a_key_grant_is_reported_only_when_it_brings_a_new_key_id() {
-        use crate::memory::crypto::EncryptionMode::On;
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let mut device = crate::memory::fake_astation::UnlockedDevice::new(dir.path());
-        // On, naming a key this device doesn't hold yet.
-        device.state(On, Some("0123abcd"));
-        let mut client = client_of(&device, dir.path());
-        let grant = || AstationMessage::KeyGrant { grant: Some(device.grant("0123abcd", [7; 32])) };
-        assert_eq!(
-            client.handle_encryption_message(&grant()).await.unwrap(),
-            Some(ENCRYPTION_STATE_UPDATED.to_string())
-        );
-        // The same key again: held already.
-        assert_eq!(client.handle_encryption_message(&grant()).await.unwrap(), Some(String::new()));
-    }
-
+    /// K rotation v2: the link's `K` messages are retired, no
+    /// compatibility. An incoming one is read by no type (the generic
+    /// decoder refuses it) and is no removed op (no answer); the reader
+    /// names it (`retired_key_op`) to drop it with one line.
     #[test]
-    fn only_the_newest_held_encryption_messages_are_kept() {
-        let mut client = AstationClient::new();
-        for _ in 0..MAX_HELD_ENCRYPTION + 3 {
-            client.hold_encryption(AstationMessage::KeyGrant { grant: None });
+    fn the_links_k_messages_are_retired() {
+        for (wire, kind) in [
+            (r#"{"type":"encryptionMode","data":{"account_state":{"statement":"AA==","signature":"AA=="}}}"#, "encryptionMode"),
+            (r#"{"type":"keyGrant","data":{"grant":{"signed":{"statement":"AA==","signature":"AA=="},"encapped_key":"AA==","ciphertext":"AA=="}}}"#, "keyGrant"),
+            (r#"{"type":"keyRequest","data":{"public_key":"AA=="}}"#, "keyRequest"),
+            (r#"{"type":"encryptionMigrationComplete","data":{"mode":"on","kid":"0123abcd","completion":{"statement":"AA==","signature":"AA=="}}}"#, "encryptionMigrationComplete"),
+        ] {
+            assert!(serde_json::from_str::<AstationMessage>(wire).is_err(), "{wire}");
+            assert_eq!(removed_op_detail(wire), None, "{wire}");
+            assert_eq!(retired_key_op(wire), Some(kind));
+            assert!(!is_relay_message_with(wire, true, true));
         }
-        assert_eq!(client.take_held_encryption().len(), MAX_HELD_ENCRYPTION);
+        assert_eq!(retired_key_op(r#"{"type":"unlockGrant","data":{}}"#), None);
     }
 
     fn isolated_client(atem_id: &str) -> (tempfile::TempDir, AstationClient) {
@@ -5619,13 +5441,6 @@ mod tests {
             Some(crate::app::hosted::REMOVED_OP)
         );
         assert_eq!(removed_op_detail(r#"{"type":"heartbeat","data":{}}"#), None);
-    }
-
-    #[test]
-    fn unsigned_encryption_mode_from_old_astation_still_parses() {
-        let json = r#"{"type":"encryptionMode","data":{"mode":"off","data_account":"a","astation_id":"b"}}"#;
-        let parsed: AstationMessage = serde_json::from_str(json).unwrap();
-        assert!(matches!(parsed, AstationMessage::EncryptionMode { account_state: None }));
     }
 
     #[test]

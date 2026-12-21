@@ -500,6 +500,57 @@ pub(crate) fn signed_grant(
     }
 }
 
+/// A v2 state `fake` signs as the list's genesis manager ([`CUSTODIAN`]) of
+/// account [`ACCOUNT`], as its wire JSON, built with no builder's checks
+/// (the host judges it at its committed list: one whose kid isn't listed
+/// there is kept pending).
+pub(crate) fn state_by(
+    fake: &FakeAstation,
+    mode: atem_client::account_key::KeyMode,
+    kid: &str,
+) -> serde_json::Value {
+    let state = atem_client::account_key::AccountStateV2 {
+        account: ACCOUNT.into(),
+        signer: CUSTODIAN.into(),
+        mode,
+        kid: kid.into(),
+    };
+    serde_json::to_value(fake.sign(&state.encode())).unwrap()
+}
+
+/// A v2 grant of `key` under `kid` to this host ([`DEVICE_ID`],
+/// `device_pub`) `fake` signs as [`CUSTODIAN`], as its wire JSON, built with
+/// no builder's checks.
+pub(crate) fn grant_by(
+    fake: &FakeAstation,
+    device_pub: [u8; 32],
+    kid: &str,
+    key: [u8; 32],
+) -> serde_json::Value {
+    use atem_client::account_key::{KGrantV2, KGrantWire, k_grant_info};
+    let info = k_grant_info(ACCOUNT, DEVICE_ID, &device_pub, kid);
+    let (encapped_key, ciphertext) = hpke_seal(&device_pub, &info, &key).unwrap();
+    let sealed = KGrantWire {
+        statement: Vec::new(),
+        signature: Vec::new(),
+        encapped_key: encapped_key.clone(),
+        ciphertext: ciphertext.clone(),
+    };
+    let grant = KGrantV2 {
+        account: ACCOUNT.into(),
+        signer: CUSTODIAN.into(),
+        device_id: DEVICE_ID.into(),
+        device_pub,
+        kid: kid.into(),
+        sealed_hash: sealed.sealed_hash(),
+    };
+    serde_json::json!({
+        "grant": serde_json::to_value(fake.sign(&grant.encode())).unwrap(),
+        "encapped_key": STANDARD.encode(encapped_key),
+        "ciphertext": STANDARD.encode(ciphertext),
+    })
+}
+
 /// What `atem cred unlock` does with `agent`, against `server`'s custodian
 /// (unlock custody): a request for the newest sealed file's kid, the
 /// custodian's grant, the agent's finish. Gives the kid released.

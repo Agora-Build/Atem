@@ -16,7 +16,6 @@ use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::storage_key::SealedDeviceKeys;
 use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
-use crate::runtime::protocol::PrintLevel;
 use crate::websocket_client::{AstationClient, AstationMessage};
 
 /// Touch ID may take a while: the owner may have to walk to a custodian.
@@ -26,13 +25,6 @@ pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) trait AstationLink {
     async fn send(&mut self, message: AstationMessage) -> Result<()>;
     async fn recv(&mut self) -> Option<AstationMessage>;
-    /// Shows a line to the user (the runtime sends it to the CLI that asked).
-    fn print(&mut self, level: PrintLevel, text: &str) {
-        match level {
-            PrintLevel::Info => println!("{text}"),
-            PrintLevel::Warn | PrintLevel::Error => eprintln!("{text}"),
-        }
-    }
 }
 
 impl AstationLink for AstationClient {
@@ -212,195 +204,11 @@ pub(crate) async fn unlock_command(src: &crate::profile::Sources) -> Result<()> 
 mod tests {
     use super::*;
     use crate::memory::cred_agent::{RESET, test_agent};
-    use crate::memory::crypto::EncryptionMode;
-    use crate::memory::device_keys::DeviceKeys;
-    use crate::memory::fake_astation::{
-        ACCOUNT, ASTATION_ID, DEVICE_ID, FakeKeyServer, sealed_device, set_state, unlock_with,
-    };
-    use crate::memory::grant::seal_k_grant;
-    use std::collections::VecDeque;
-
-    /// A link that answers `keyRequest` with `key_grant` and applies the
-    /// encryption messages it reads to `paths` and `agent`.
-    struct KeyLink {
-        inbox: VecDeque<AstationMessage>,
-        key_grant: Option<AstationMessage>,
-        key_requests: usize,
-        paths: CredPaths,
-        agent: Arc<dyn CredAgentApi>,
-        printed: Vec<String>,
-    }
-
-    impl KeyLink {
-        fn new(paths: &CredPaths, agent: &Arc<dyn CredAgentApi>) -> Self {
-            Self {
-                inbox: VecDeque::new(),
-                key_grant: None,
-                key_requests: 0,
-                paths: paths.clone(),
-                agent: agent.clone(),
-                printed: Vec::new(),
-            }
-        }
-    }
-
-    impl AstationLink for KeyLink {
-        async fn send(&mut self, message: AstationMessage) -> Result<()> {
-            if let AstationMessage::KeyRequest { .. } = message {
-                self.key_requests += 1;
-                if let Some(grant) = self.key_grant.take() {
-                    self.inbox.push_back(grant);
-                }
-            }
-            Ok(())
-        }
-
-        async fn recv(&mut self) -> Option<AstationMessage> {
-            self.inbox.pop_front()
-        }
-
-        async fn apply_encryption(&mut self, message: &AstationMessage) -> Result<Option<String>> {
-            use crate::memory::verification::{apply_account_state, apply_grant};
-            let applied = match message {
-                AstationMessage::EncryptionMode { account_state } => {
-                    apply_account_state(&self.paths, ASTATION_ID, account_state.as_ref())?
-                }
-                AstationMessage::KeyGrant { grant } => apply_grant(
-                    &self.paths,
-                    self.agent.as_ref(),
-                    ASTATION_ID,
-                    grant.as_ref(),
-                )?,
-                _ => return Ok(None),
-            };
-            Ok(Some(format!("{applied:?}")))
-        }
-
-        fn print(&mut self, _: PrintLevel, text: &str) {
-            self.printed.push(text.into());
-        }
-    }
-
-    /// A link whose encryption handling answers with `status`.
-    struct Answering {
-        status: &'static str,
-        printed: Vec<String>,
-    }
-
-    impl AstationLink for Answering {
-        async fn send(&mut self, _: AstationMessage) -> Result<()> {
-            Ok(())
-        }
-        async fn recv(&mut self) -> Option<AstationMessage> {
-            None
-        }
-        async fn apply_encryption(&mut self, _: &AstationMessage) -> Result<Option<String>> {
-            Ok(Some(self.status.into()))
-        }
-        fn print(&mut self, _: PrintLevel, text: &str) {
-            self.printed.push(text.into());
-        }
-    }
-
-    /// An encryption message handled with nothing to say (the state it
-    /// brought is what the device already does) shows no line, not a blank one.
-    #[tokio::test]
-    async fn an_encryption_message_with_nothing_to_say_prints_nothing() {
-        let message = AstationMessage::EncryptionMode {
-            account_state: None,
-        };
-        let mut quiet = Answering {
-            status: "",
-            printed: Vec::new(),
-        };
-        apply_encryption_message(&mut quiet, &message).await;
-        assert!(quiet.printed.is_empty(), "{:?}", quiet.printed);
-        let mut news = Answering {
-            status: "Account encryption state updated",
-            printed: Vec::new(),
-        };
-        apply_encryption_message(&mut news, &message).await;
-        assert_eq!(news.printed, ["Account encryption state updated"]);
-    }
-
-    const K_KID: &str = "0123abcd";
-
-    /// `keyGrant` of `K` (kid `K_KID`) for this device.
-    fn k_grant(server: &FakeKeyServer, keys: &DeviceKeys) -> AstationMessage {
-        AstationMessage::KeyGrant {
-            grant: Some(seal_k_grant(
-                &server.astation,
-                ACCOUNT,
-                DEVICE_ID,
-                keys.device_pub(),
-                K_KID,
-                [42; 32],
-            )),
-        }
-    }
+    use crate::memory::fake_astation::sealed_device;
+    use std::sync::Arc;
 
     fn agent(paths: &CredPaths) -> Arc<dyn CredAgentApi> {
         Arc::new(test_agent(paths))
-    }
-
-    #[test]
-    fn a_migration_is_pending_only_while_enabling_or_disabling() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        for (mode, pending) in [
-            (EncryptionMode::Off, false),
-            (EncryptionMode::Enabling, true),
-            (EncryptionMode::On, false),
-            (EncryptionMode::Disabling, true),
-        ] {
-            let kid = mode.requires_key().then_some(K_KID);
-            set_state(&paths, &server.astation, mode, kid, 10 + mode as u64);
-            let trust = TrustStore::load_from(&paths.trust).unwrap();
-            assert_eq!(
-                migration_pending(&trust, ASTATION_ID).unwrap(),
-                pending,
-                "{mode:?}"
-            );
-        }
-    }
-
-    /// After an unlock, a `K` the newest signed state needs and the agent
-    /// doesn't hold is asked for (`keyRequest`) and installed; none is
-    /// asked when no signed state needs one.
-    #[tokio::test]
-    async fn a_key_still_needed_after_the_unlock_is_requested_and_installed() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock_with(agent.as_ref(), &server, &paths).unwrap();
-        set_state(&paths, &server.astation, EncryptionMode::On, Some(K_KID), 2);
-        let mut link = KeyLink::new(&paths, &agent);
-        link.key_grant = Some(k_grant(&server, &keys));
-        request_missing_key(&mut link, &agent, &paths, ASTATION_ID)
-            .await
-            .unwrap();
-        assert_eq!(link.key_requests, 1);
-        assert_eq!(agent.held_kid(ASTATION_ID).unwrap().as_deref(), Some(K_KID));
-        // Held now: nothing more is asked.
-        request_missing_key(&mut link, &agent, &paths, ASTATION_ID)
-            .await
-            .unwrap();
-        assert_eq!(link.key_requests, 1);
-    }
-
-    #[tokio::test]
-    async fn an_unlock_without_a_state_needing_k_asks_for_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, server, _) = sealed_device(dir.path(), "0a1b2c3d");
-        let agent = agent(&paths);
-        unlock_with(agent.as_ref(), &server, &paths).unwrap();
-        set_state(&paths, &server.astation, EncryptionMode::Off, None, 58);
-        let mut link = KeyLink::new(&paths, &agent);
-        request_missing_key(&mut link, &agent, &paths, ASTATION_ID)
-            .await
-            .unwrap();
-        assert_eq!(link.key_requests, 0);
-        assert!(link.printed.is_empty(), "{:?}", link.printed);
     }
 
     /// Pairing again is the reset: every pairing draws fresh device keys

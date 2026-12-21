@@ -832,8 +832,8 @@ fn retire_fault(paths: &CredPaths, done: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+    use crate::memory::statements::FakeAstation;
 
     fn astation() -> AstationKeys {
         AstationKeys {
@@ -932,291 +932,6 @@ mod tests {
         let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).unwrap();
         assert!(rest(key.to_encoded_point(true).as_bytes()).is_err());
     }
-
-    use crate::memory::cred_agent::{CredAgent, holds_k, test_agent};
-    use crate::memory::crypto::EncryptionMode;
-    use crate::memory::grant::seal_k_grant;
-    use crate::memory::statements::{AccountState, DeviceVerified, FakeAstation};
-    use crate::memory::trust::TrustStore;
-
-    const ASTATION_ID: &str = "astation-1";
-
-    fn signed_state(
-        fake: &FakeAstation,
-        mode: EncryptionMode,
-        epoch: u64,
-    ) -> crate::memory::statements::SignedWire {
-        fake.sign(
-            &AccountState {
-                account: "acct".into(),
-                sign_gen: 1,
-                mode,
-                kid: Some("0123abcd".into()),
-                epoch,
-            }
-            .encode(),
-        )
-    }
-
-    /// Runs the atem side of verification against a fake Astation and returns
-    /// the paths, the (unlocked) cred agent, the fake, and the device public key.
-    fn verify(
-        dir: &std::path::Path,
-        mode: EncryptionMode,
-    ) -> (
-        CredPaths,
-        std::sync::Mutex<CredAgent>,
-        FakeAstation,
-        [u8; 32],
-    ) {
-        let paths = CredPaths::in_dir(dir);
-        let agent = test_agent(&paths);
-        let fake = FakeAstation::new();
-        let handshake = Handshake::start(DeviceKeys::generate());
-        let astation = AstationKeys {
-            sign_pub: fake.sign_pub(),
-            enc_pub: [5; 32],
-            recovery_sign_pub: [6; 32],
-            nonce_s: [7; 32],
-            genesis_hash: [3; 32],
-        };
-        let code = handshake.safety_code(&astation);
-        let transcript = handshake.transcript(&astation);
-        let mut trust = TrustStore::default();
-        trust.set_pending(
-            ASTATION_ID,
-            "dev-1",
-            handshake.keys(),
-            &astation,
-            &code,
-            &transcript,
-        );
-        trust.save_to(&paths.trust).unwrap();
-        let reveal = handshake.reveal();
-        let certificate = DeviceVerified {
-            account: "acct".into(),
-            sign_gen: 1,
-            device_id: "dev-1".into(),
-            device_pub: reveal.device_pub,
-            device_sign_pub: reveal.device_sign_pub,
-            unlock_auth_pub: reveal.unlock_auth_pub,
-            transcript,
-            epoch: 1,
-        };
-        let grants = if mode.requires_key() {
-            vec![seal_k_grant(
-                &fake,
-                "acct",
-                "dev-1",
-                reveal.device_pub,
-                "0123abcd",
-                [42; 32],
-            )]
-        } else {
-            vec![]
-        };
-        complete_verification(
-            &paths,
-            &agent,
-            ASTATION_ID,
-            handshake.into_keys(),
-            &fake.sign(&certificate.encode()),
-            &signed_state(&fake, mode, 1),
-            &grants,
-        )
-        .unwrap();
-        (paths, agent, fake, reveal.device_pub)
-    }
-
-    #[test]
-    fn the_mode_comes_from_the_signed_state_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _, fake, _) = verify(dir.path(), EncryptionMode::On);
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap(),
-            AccountMode {
-                mode: EncryptionMode::On,
-                data_account: "acct".into(),
-                kid: Some("0123abcd".into()),
-            }
-        );
-        apply_account_state(
-            &paths,
-            ASTATION_ID,
-            Some(&signed_state(&fake, EncryptionMode::Disabling, 2)),
-        )
-        .unwrap();
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::Disabling
-        );
-        // Unverified: off, whatever any file says.
-        assert_eq!(
-            account_mode(&paths.trust, "astation-2").unwrap(),
-            AccountMode {
-                mode: EncryptionMode::Off,
-                data_account: "astation-2".into(),
-                kid: None,
-            }
-        );
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert_eq!(trust.verified_entries().count(), 1);
-    }
-
-    #[test]
-    fn a_verified_device_without_a_signed_state_has_no_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _, _, _) = verify(dir.path(), EncryptionMode::Off);
-        let raw = std::fs::read_to_string(&paths.trust)
-            .unwrap()
-            .replace("\"account_state\": {", "\"account_state_was\": {");
-        crate::paths::write_test_file(&paths.trust, raw);
-        let error = format!("{:#}", account_mode(&paths.trust, ASTATION_ID).unwrap_err());
-        assert!(
-            error.contains("waiting for Astation's signed encryption state"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn verification_installs_signed_state_and_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, agent, _, _) = verify(dir.path(), EncryptionMode::On);
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::On
-        );
-        assert!(holds_k(&agent, ASTATION_ID));
-        assert!(
-            paths.device_keys.exists(),
-            "fresh keys stay in plain until the first custody rotation completes"
-        );
-        assert!(paths.device_keys_sealed.exists() && paths.unlock_auth_key.exists());
-        assert!(agent.status().unwrap().unlocked);
-    }
-
-    #[test]
-    fn unsigned_or_forged_mode_changes_are_ignored() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, agent, _, _) = verify(dir.path(), EncryptionMode::On);
-        assert!(matches!(
-            apply_account_state(&paths, ASTATION_ID, None).unwrap(),
-            Applied::Ignored(_)
-        ));
-        let forged = signed_state(&FakeAstation::new(), EncryptionMode::Off, 9);
-        assert!(apply_account_state(&paths, ASTATION_ID, Some(&forged)).is_err());
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::On,
-            "the mode must survive"
-        );
-        assert!(holds_k(&agent, ASTATION_ID), "K must survive");
-    }
-
-    #[test]
-    fn signed_newer_state_is_applied() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _, fake, _) = verify(dir.path(), EncryptionMode::On);
-        let disabling = signed_state(&fake, EncryptionMode::Disabling, 2);
-        assert!(matches!(
-            apply_account_state(&paths, ASTATION_ID, Some(&disabling)).unwrap(),
-            Applied::ModeChanged(_)
-        ));
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::Disabling
-        );
-    }
-
-    #[test]
-    fn signed_state_with_invalid_kid_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _, fake, _) = verify(dir.path(), EncryptionMode::On);
-        let bad = fake.sign(
-            &AccountState {
-                account: "acct".into(),
-                sign_gen: 1,
-                mode: EncryptionMode::Disabling,
-                kid: Some("XYZ".into()),
-                epoch: 2,
-            }
-            .encode(),
-        );
-        assert!(apply_account_state(&paths, ASTATION_ID, Some(&bad)).is_err());
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::On
-        );
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert_eq!(trust.verified(ASTATION_ID).unwrap().account_epoch, 1);
-    }
-
-    #[test]
-    fn signed_state_needing_a_key_without_kid_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _, fake, _) = verify(dir.path(), EncryptionMode::On);
-        let no_kid = fake.sign(
-            &AccountState {
-                account: "acct".into(),
-                sign_gen: 1,
-                mode: EncryptionMode::Disabling,
-                kid: None,
-                epoch: 2,
-            }
-            .encode(),
-        );
-        assert!(apply_account_state(&paths, ASTATION_ID, Some(&no_kid)).is_err());
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert_eq!(trust.verified(ASTATION_ID).unwrap().account_epoch, 1);
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::On
-        );
-    }
-
-    #[test]
-    fn unverified_devices_ignore_everything() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = CredPaths::in_dir(dir.path());
-        let fake = FakeAstation::new();
-        assert!(matches!(
-            apply_account_state(
-                &paths,
-                ASTATION_ID,
-                Some(&signed_state(&fake, EncryptionMode::Off, 1))
-            )
-            .unwrap(),
-            Applied::Ignored(_)
-        ));
-        let grant = seal_k_grant(&fake, "acct", "dev-1", [9; 32], "0123abcd", [42; 32]);
-        let agent = test_agent(&paths);
-        assert!(matches!(
-            apply_grant(&paths, &agent, ASTATION_ID, Some(&grant)).unwrap(),
-            Applied::Ignored(_)
-        ));
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::Off
-        );
-    }
-
-    #[test]
-    fn verified_device_without_a_state_refuses_to_build_a_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, _, _, _) = verify(dir.path(), EncryptionMode::Off);
-        // Simulate a verified entry that never received a state: an Option
-        // field missing from the JSON deserializes as None.
-        let raw = std::fs::read_to_string(&paths.trust)
-            .unwrap()
-            .replace("\"account_state\": {", "\"account_state_was\": {");
-        crate::paths::write_test_file(&paths.trust, raw);
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert!(trust.verified(ASTATION_ID).unwrap().account_state.is_none());
-        let error = account_mode(&paths.trust, ASTATION_ID)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("signed encryption state"), "{error}");
-    }
 }
 
 #[cfg(test)]
@@ -1224,26 +939,74 @@ mod ceremony_tests {
     use super::*;
     use crate::memory::cred_agent::{error_of, holds_k, test_agent};
     use crate::memory::crypto::EncryptionMode;
-    use crate::memory::grant::seal_k_grant;
+    use crate::memory::fake_astation::{custodian_list, grant_by, key_mode, state_by};
     use crate::memory::statements::{DeviceVerified, FakeAstation};
+    use atem_client::account_key::KeyNeed;
+    use serde_json::Value;
 
     const ASTATION_ID: &str = "astation-1";
 
+    /// K rotation v2: the state a `deviceVerified` carries for an account
+    /// that has a key (`enabling` or `on` of `kid`), signed by `fake` as
+    /// the list's genesis manager; none for an account with no key (`off`,
+    /// no kid). The epoch is v1's, kept so tests read as before.
     fn state(
         fake: &FakeAstation,
         mode: EncryptionMode,
         kid: Option<&str>,
-        epoch: u64,
-    ) -> SignedWire {
-        fake.sign(
-            &AccountState {
-                account: "acct".into(),
-                sign_gen: 1,
-                mode,
-                kid: kid.map(str::to_string),
-                epoch,
-            }
-            .encode(),
+        _epoch: u64,
+    ) -> Option<Value> {
+        let kid = kid.filter(|_| matches!(mode, EncryptionMode::Enabling | EncryptionMode::On))?;
+        Some(state_by(fake, key_mode(mode), kid))
+    }
+
+    /// K rotation v2: a grant `fake` signs for this host's `device_pub`
+    /// (the account and host are the fixtures').
+    fn seal_k_grant(
+        fake: &FakeAstation,
+        _account: &str,
+        _device_id: &str,
+        device_pub: [u8; 32],
+        kid: &str,
+        key: [u8; 32],
+    ) -> Value {
+        grant_by(fake, device_pub, kid, key)
+    }
+
+    /// The device list committed in `paths`' profile (the pin before
+    /// `complete_verification` leaves it): `fake`'s list
+    /// (`custodian_list`) unless one is committed already.
+    fn pinned(paths: &CredPaths, fake: &FakeAstation) -> Membership {
+        let pairing = crate::memory::custody::pairing_of(paths);
+        match crate::session_protocol::membership::committed_head(&pairing) {
+            Ok((list, _)) => list,
+            Err(_) => custodian_list(paths, fake).log,
+        }
+    }
+
+    /// `super::complete_verification` against the device list committed in
+    /// `paths` (`pinned`, made by `start_with`).
+    fn complete_verification(
+        paths: &CredPaths,
+        agent: &dyn CredAgentApi,
+        astation_id: &str,
+        keys: DeviceKeys,
+        device_verified: &SignedWire,
+        account_state: &Option<Value>,
+        grants: &[Value],
+    ) -> Result<VerificationOutcome> {
+        let pairing = crate::memory::custody::pairing_of(paths);
+        let (list, _) = crate::session_protocol::membership::committed_head(&pairing)
+            .expect("start_with commits a list");
+        super::complete_verification(
+            paths,
+            agent,
+            astation_id,
+            keys,
+            &list,
+            device_verified,
+            account_state.as_ref(),
+            grants,
         )
     }
 
@@ -1268,6 +1031,7 @@ mod ceremony_tests {
         nonce_s: u8,
         epoch: u64,
     ) -> (Handshake, DeviceVerified) {
+        pinned(paths, fake);
         let handshake = Handshake::start(keys);
         let astation = AstationKeys {
             sign_pub: fake.sign_pub(),
@@ -1302,35 +1066,31 @@ mod ceremony_tests {
         (handshake, certificate)
     }
 
+    /// A certificate of an earlier ceremony replayed into a new one is
+    /// refused (its transcript is the earlier ceremony's): the verification
+    /// and what it applied stay (K rotation v2: no epoch floor any more).
     #[test]
-    fn replayed_old_certificate_cannot_roll_a_verified_device_back() {
+    fn a_replayed_certificate_of_an_earlier_ceremony_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
         let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
         let old_certificate = fake.sign(&certificate.encode());
-        let old_off = state(&fake, EncryptionMode::Off, None, 1);
+        crate::memory::fake_astation::make_current(&paths, &fake, "0123abcd");
+        let on = state(&fake, EncryptionMode::On, Some("0123abcd"), 2);
+        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "0123abcd", [42; 32]);
         complete_verification(
             &paths,
             &agent,
             ASTATION_ID,
             handshake.into_keys(),
             &old_certificate,
-            &old_off,
-            &[],
+            &on,
+            &[grant],
         )
         .unwrap();
-        // Later Astation turns encryption on and grants K.
-        let device_pub = certificate.device_pub;
-        let on = state(&fake, EncryptionMode::On, Some("0123abcd"), 2);
-        apply_account_state(&paths, ASTATION_ID, Some(&on)).unwrap();
-        let grant = seal_k_grant(&fake, "acct", "dev-1", device_pub, "0123abcd", [42; 32]);
-        apply_grant(&paths, &agent, ASTATION_ID, Some(&grant)).unwrap();
-
-        // Re-verification (with fresh keys, as every one); the relay
-        // withholds the new certificate and replays the recorded old one
-        // with the old state.
+        assert!(holds_k(&agent, ASTATION_ID));
         let (handshake, _) = start(&paths, &fake, DeviceKeys::generate(), 8, 3);
         let result = complete_verification(
             &paths,
@@ -1338,34 +1098,30 @@ mod ceremony_tests {
             ASTATION_ID,
             handshake.into_keys(),
             &old_certificate,
-            &old_off,
+            &None,
             &[],
         );
-        assert!(result.is_err(), "a replayed certificate must be rejected");
-
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::On
-        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("different verification attempt"), "{error}");
+        assert_eq!(counting_mode(&paths, "acct"), Some(KeyMode::On));
         assert!(holds_k(&agent, ASTATION_ID), "K must survive");
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert_eq!(trust.verified(ASTATION_ID).unwrap().account_epoch, 2);
     }
 
     /// A re-verification draws fresh keys (unlock custody, the custody
-    /// plan's rows 12 and 13): the mode is kept, and the `K` the old keys
-    /// held is granted again (the agent holds the new keys only).
+    /// plan's rows 12 and 13): the applied state is kept (the key book is
+    /// the account's), and the `K` the old keys held is granted again (the
+    /// agent holds the new keys only): the host needs a grant.
     #[test]
-    fn a_re_verification_keeps_the_mode_and_asks_k_again() {
+    fn a_re_verification_keeps_the_state_and_needs_k_again() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
         let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
-        let device_pub = certificate.device_pub;
+        crate::memory::fake_astation::make_current(&paths, &fake, "0123abcd");
         let on = state(&fake, EncryptionMode::On, Some("0123abcd"), 2);
-        let grant = seal_k_grant(&fake, "acct", "dev-1", device_pub, "0123abcd", [42; 32]);
-        complete_verification(
+        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "0123abcd", [42; 32]);
+        let outcome = complete_verification(
             &paths,
             &agent,
             ASTATION_ID,
@@ -1376,37 +1132,29 @@ mod ceremony_tests {
         )
         .unwrap();
         assert!(holds_k(&agent, ASTATION_ID));
-
-        // Astation signs the new certificate at epoch 3 and re-signs the
-        // current state at 4; it sends no grant this time.
+        assert_eq!(outcome.key.unwrap().need, None);
+        // The next ceremony carries the same state and no grant.
         let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 8, 3);
-        let on_again = state(&fake, EncryptionMode::On, Some("0123abcd"), 4);
         let outcome = complete_verification(
             &paths,
             &agent,
             ASTATION_ID,
             handshake.into_keys(),
             &fake.sign(&certificate.encode()),
-            &on_again,
+            &on,
             &[],
         )
         .unwrap();
-
-        assert_eq!(
-            account_mode(&paths.trust, ASTATION_ID).unwrap().mode,
-            EncryptionMode::On
-        );
+        assert_eq!(counting_mode(&paths, "acct"), Some(KeyMode::On));
         assert!(
             !holds_k(&agent, ASTATION_ID),
             "the old keys' K went with them"
         );
-        assert!(outcome.key_needed, "K is granted again");
+        assert_eq!(outcome.key.unwrap().need, Some(KeyNeed::Grant), "K is granted again");
         assert_eq!(
             agent.public_keys().unwrap(),
             (certificate.device_pub, certificate.device_sign_pub)
         );
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        assert_eq!(trust.verified(ASTATION_ID).unwrap().account_epoch, 4);
     }
 
     /// What a first verification attempt may have left on disk.
@@ -1435,7 +1183,7 @@ mod ceremony_tests {
     fn first_verification(
         dir: &Path,
         cert_epoch: u64,
-        make: impl FnOnce(&FakeAstation, [u8; 32]) -> (SignedWire, Vec<GrantWire>),
+        make: impl FnOnce(&FakeAstation, [u8; 32]) -> (Option<Value>, Vec<Value>),
     ) -> (CredPaths, Result<VerificationOutcome>) {
         first_verification_with(dir, cert_epoch, |_| {}, make)
     }
@@ -1445,7 +1193,7 @@ mod ceremony_tests {
         dir: &Path,
         cert_epoch: u64,
         setup: impl FnOnce(&CredPaths),
-        make: impl FnOnce(&FakeAstation, [u8; 32]) -> (SignedWire, Vec<GrantWire>),
+        make: impl FnOnce(&FakeAstation, [u8; 32]) -> (Option<Value>, Vec<Value>),
     ) -> (CredPaths, Result<VerificationOutcome>) {
         let paths = CredPaths::in_dir(dir);
         let agent = test_agent(&paths);
@@ -1471,82 +1219,40 @@ mod ceremony_tests {
         (paths, result)
     }
 
+    /// K rotation v2: an item the host refuses (a grant for another
+    /// device, a malformed state) is a warning, never a failed verification
+    /// (a pairing during the account's recovery may carry items that count
+    /// only once it takes effect); a pending one (its kid not listed yet) is
+    /// kept. The verification is saved either way.
     #[test]
-    fn account_state_may_follow_the_certificate_epoch() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, result) = first_verification(dir.path(), 5, |fake, _| {
-            (state(fake, EncryptionMode::Off, None, 6), vec![])
-        });
-        result.unwrap();
-        let trust = TrustStore::load_from(&paths.trust).unwrap();
-        let entry = trust.verified(ASTATION_ID).unwrap();
-        assert_eq!((entry.epoch_floor, entry.account_epoch), (5, 6));
-    }
-
-    #[test]
-    fn account_state_older_than_the_certificate_leaves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, result) = first_verification(dir.path(), 5, |fake, _| {
-            (state(fake, EncryptionMode::Off, None, 4), vec![])
-        });
-        assert!(result.is_err());
-        assert_nothing_written(&paths);
-    }
-
-    #[test]
-    fn invalid_kid_leaves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, result) = first_verification(dir.path(), 1, |fake, _| {
-            (state(fake, EncryptionMode::On, Some("XYZ"), 2), vec![])
-        });
-        assert!(result.is_err());
-        assert_nothing_written(&paths);
-    }
-
-    #[test]
-    fn key_mode_without_kid_leaves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, result) = first_verification(dir.path(), 1, |fake, _| {
-            (state(fake, EncryptionMode::On, None, 2), vec![])
-        });
-        assert!(result.is_err());
-        assert_nothing_written(&paths);
-    }
-
-    #[test]
-    fn bad_grant_leaves_nothing() {
+    fn a_refused_item_is_a_warning_and_a_pending_one_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let (paths, result) = first_verification(dir.path(), 1, |fake, _| {
             let other_device = DeviceKeys::generate().device_pub();
             (
-                state(fake, EncryptionMode::On, Some("0123abcd"), 2),
-                vec![seal_k_grant(
-                    fake,
-                    "acct",
-                    "dev-1",
-                    other_device,
-                    "0123abcd",
-                    [42; 32],
-                )],
+                Some(serde_json::json!({"statement": "AA==", "signature": "AA=="})),
+                vec![seal_k_grant(fake, "acct", "dev-1", other_device, "0123abcd", [42; 32])],
             )
         });
-        assert!(result.is_err());
-        assert_nothing_written(&paths);
-    }
-
-    #[test]
-    fn grant_for_another_kid_leaves_nothing() {
+        let outcome = result.unwrap();
+        let warning = outcome.warning.unwrap();
+        assert!(warning.contains("the account state from Astation was refused (malformed"), "{warning}");
+        assert!(warning.contains("a key grant from Astation was refused (mismatch"), "{warning}");
+        let trust = TrustStore::load_from(&paths.trust).unwrap();
+        assert!(trust.verified(ASTATION_ID).is_some(), "verified");
+        // A grant and a state of a kid the pinned list doesn't list: kept.
         let dir = tempfile::tempdir().unwrap();
-        let (paths, result) = first_verification(dir.path(), 1, |fake, device_pub| {
+        let (_, result) = first_verification(dir.path(), 1, |fake, device_pub| {
             (
-                state(fake, EncryptionMode::On, Some("0123abcd"), 2),
-                vec![seal_k_grant(
-                    fake, "acct", "dev-1", device_pub, "89abcdef", [42; 32],
-                )],
+                state(fake, EncryptionMode::On, Some("89abcdef"), 2),
+                vec![seal_k_grant(fake, "acct", "dev-1", device_pub, "89abcdef", [42; 32])],
             )
         });
-        assert!(result.is_err());
-        assert_nothing_written(&paths);
+        let outcome = result.unwrap();
+        assert_eq!(outcome.warning, None);
+        let key = outcome.key.unwrap();
+        assert_eq!(key.pending, 2);
+        assert_eq!(key.current_kid, None, "no key yet");
     }
 
     #[test]
@@ -1579,37 +1285,50 @@ mod ceremony_tests {
         );
     }
 
+    /// The outcome says what the host still needs (K rotation v2): a grant
+    /// when the current kid's `K` isn't held, nothing once it is, nothing
+    /// for an account with no key yet.
     #[test]
-    fn outcome_says_when_k_is_still_needed() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_, result) = first_verification(dir.path(), 1, |fake, _| {
-            (state(fake, EncryptionMode::On, Some("0123abcd"), 2), vec![])
-        });
-        assert!(result.unwrap().key_needed);
-
-        let dir = tempfile::tempdir().unwrap();
-        let (_, result) = first_verification(dir.path(), 1, |fake, device_pub| {
-            (
-                state(fake, EncryptionMode::On, Some("0123abcd"), 2),
-                vec![seal_k_grant(
-                    fake, "acct", "dev-1", device_pub, "0123abcd", [42; 32],
-                )],
+    fn the_outcome_says_what_the_host_still_needs() {
+        let need = |make: &dyn Fn(&FakeAstation, [u8; 32], &CredPaths) -> (Option<Value>, Vec<Value>)| {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = CredPaths::in_dir(dir.path());
+            let agent = test_agent(&paths);
+            let fake = FakeAstation::new();
+            let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
+            let (account_state, grants) = make(&fake, certificate.device_pub, &paths);
+            complete_verification(
+                &paths,
+                &agent,
+                ASTATION_ID,
+                handshake.into_keys(),
+                &fake.sign(&certificate.encode()),
+                &account_state,
+                &grants,
             )
-        });
-        assert!(!result.unwrap().key_needed);
-
-        let dir = tempfile::tempdir().unwrap();
-        let (paths, result) = first_verification(dir.path(), 1, |fake, _| {
-            (state(fake, EncryptionMode::Off, None, 2), vec![])
-        });
-        assert!(!result.unwrap().key_needed);
-        let empty = tempfile::tempdir().unwrap();
-        let locked = test_agent(&CredPaths::in_dir(empty.path()));
-        assert!(
-            !key_needed(&paths, &locked, ASTATION_ID).unwrap(),
-            "off needs no K"
+            .unwrap()
+            .key
+            .unwrap()
+            .need
+        };
+        assert_eq!(
+            need(&|fake, _, paths| {
+                crate::memory::fake_astation::make_current(paths, fake, "0123abcd");
+                (state(fake, EncryptionMode::On, Some("0123abcd"), 2), vec![])
+            }),
+            Some(KeyNeed::Grant)
         );
-        assert!(!key_needed(&paths, &locked, "never-verified").unwrap());
+        assert_eq!(
+            need(&|fake, device_pub, paths| {
+                crate::memory::fake_astation::make_current(paths, fake, "0123abcd");
+                (
+                    state(fake, EncryptionMode::On, Some("0123abcd"), 2),
+                    vec![seal_k_grant(fake, "acct", "dev-1", device_pub, "0123abcd", [42; 32])],
+                )
+            }),
+            None
+        );
+        assert_eq!(need(&|_, _, _| (None, vec![])), None, "no key yet");
     }
 
     /// A first verification of fresh keys with `fake` (certificate epoch 1,
@@ -1960,7 +1679,7 @@ mod ceremony_tests {
         let trust = TrustStore::load_from(&paths.trust).unwrap();
         assert_eq!(trust.home(), Some(ASTATION_ID));
         assert!(trust.revoked().is_none());
-        let pins: Vec<AstationTrust> = trust.verified_entries().cloned().collect();
+        let pins: Vec<crate::memory::trust::AstationTrust> = trust.verified_entries().cloned().collect();
         assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].device_pub, STANDARD.encode(certificate.device_pub));
         let accounts = crate::memory::account_keys::AccountKeys::default();
@@ -2619,63 +2338,10 @@ mod ceremony_tests {
         );
     }
 
-    #[test]
-    fn grants_wait_while_the_agent_is_locked() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = CredPaths::in_dir(dir.path());
-        let agent = test_agent(&paths);
-        let fake = FakeAstation::new();
-        let (certificate, _) =
-            verified_device(&paths, &agent, &fake, EncryptionMode::On, Some("0123abcd"));
-        first_rotation_done(&paths);
-        let grant = seal_k_grant(
-            &fake,
-            "acct",
-            "dev-1",
-            certificate.device_pub,
-            "0123abcd",
-            [42; 32],
-        );
-        let locked = test_agent(&paths);
-        assert!(matches!(
-            apply_grant(&paths, &locked, ASTATION_ID, Some(&grant)).unwrap(),
-            Applied::Locked
-        ));
-        assert!(key_needed(&paths, &locked, ASTATION_ID).unwrap());
-        assert!(matches!(
-            apply_grant(&paths, &agent, ASTATION_ID, Some(&grant)).unwrap(),
-            Applied::KeyInstalled(_)
-        ));
-        assert!(!key_needed(&paths, &agent, ASTATION_ID).unwrap());
-        assert!(holds_k(&agent, ASTATION_ID));
-    }
-
-    /// Answers `Status` from one agent and everything else from another
-    /// (e.g. a lock between the two calls).
-    struct Scripted {
-        status: std::sync::Mutex<crate::memory::cred_agent::CredAgent>,
-        rest: std::sync::Mutex<crate::memory::cred_agent::CredAgent>,
-    }
-
-    impl CredAgentApi for Scripted {
-        fn call(
-            &self,
-            request: crate::memory::cred_agent::Request,
-        ) -> Result<crate::memory::cred_agent::Reply> {
-            use crate::memory::cred_agent::Request;
-            match request {
-                Request::Status => self.status.call(request),
-                _ => self.rest.call(request),
-            }
-        }
-    }
-
-    /// Forwards to `agent`, failing `InstallGrant` and/or `HeldKid` with a
-    /// non-lock error (a socket or protocol failure).
+    /// Forwards to `agent`, failing `KeyPut` with a non-lock error (a socket
+    /// or protocol failure).
     struct FailingAfterWrite {
         agent: std::sync::Mutex<crate::memory::cred_agent::CredAgent>,
-        fail_install: bool,
-        fail_held_kid: bool,
     }
 
     impl CredAgentApi for FailingAfterWrite {
@@ -2685,25 +2351,21 @@ mod ceremony_tests {
         ) -> Result<crate::memory::cred_agent::Reply> {
             use crate::memory::cred_agent::Request;
             match request {
-                Request::InstallGrant { .. } if self.fail_install => {
-                    bail!("the cred agent closed the connection")
-                }
-                Request::HeldKid { .. } if self.fail_held_kid => {
-                    bail!("the cred agent sent an unreadable reply")
-                }
+                Request::KeyPut { .. } => bail!("the cred agent closed the connection"),
                 _ => self.agent.call(request),
             }
         }
     }
 
-    /// A first verification (state on, kid 0123abcd, its grant) through
-    /// `agent`.
+    /// A first verification (state on, kid 0123abcd current, its grant)
+    /// through `agent`.
     fn verify_on_with_grant(
         paths: &CredPaths,
         agent: &dyn CredAgentApi,
     ) -> Result<VerificationOutcome> {
         let fake = FakeAstation::new();
         let (handshake, certificate) = start(paths, &fake, DeviceKeys::generate(), 7, 1);
+        crate::memory::fake_astation::make_current(paths, &fake, "0123abcd");
         let grant = seal_k_grant(
             &fake,
             "acct",
@@ -2723,22 +2385,23 @@ mod ceremony_tests {
         )
     }
 
+    /// The verification is saved before the items go to the agent: a
+    /// failure there is a warning (a manager sends them again when the host
+    /// asks), never a failed verification.
     #[test]
-    fn a_failed_install_after_a_saved_verification_is_a_warning() {
+    fn a_failed_key_put_after_a_saved_verification_is_a_warning() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
         let agent = FailingAfterWrite {
             agent: test_agent(&paths),
-            fail_install: true,
-            fail_held_kid: false,
         };
         let outcome = verify_on_with_grant(&paths, &agent).expect("the verification is saved");
         let warning = outcome.warning.expect("a warning");
         assert!(
-            warning.contains("couldn't be stored in the cred agent"),
+            warning.contains("couldn't be handed to the cred agent"),
             "{warning}"
         );
-        assert!(outcome.key_needed, "K is asked for again");
+        assert_eq!(outcome.key, None);
         assert!(
             TrustStore::load_from(&paths.trust)
                 .unwrap()
@@ -2748,25 +2411,20 @@ mod ceremony_tests {
         assert!(!holds_k(&agent.agent, ASTATION_ID));
     }
 
+    /// The items go to the agent once the pins and the list are saved: the
+    /// state applies and the grant installs, with the fresh keys.
     #[test]
-    fn an_agent_error_after_a_saved_verification_means_k_is_needed() {
+    fn a_verification_hands_its_items_to_the_agent() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
-        let agent = FailingAfterWrite {
-            agent: test_agent(&paths),
-            fail_install: false,
-            fail_held_kid: true,
-        };
-        let outcome = verify_on_with_grant(&paths, &agent).expect("the verification is saved");
-        assert!(outcome.key_needed, "an unknown answer counts as K missing");
-        let warning = outcome.warning.expect("a warning");
-        assert!(warning.contains("unreadable reply"), "{warning}");
-        assert!(
-            TrustStore::load_from(&paths.trust)
-                .unwrap()
-                .verified(ASTATION_ID)
-                .is_some()
-        );
+        let agent = test_agent(&paths);
+        let outcome = verify_on_with_grant(&paths, &agent).unwrap();
+        assert_eq!(outcome.warning, None);
+        let key = outcome.key.unwrap();
+        assert_eq!(key.held, ["0123abcd"]);
+        assert_eq!(key.need, None);
+        assert!(holds_k(&agent, ASTATION_ID));
+        assert_eq!(counting_mode(&paths, "acct"), Some(KeyMode::On));
     }
 
     #[test]
@@ -2829,39 +2487,6 @@ mod ceremony_tests {
         }
         keys.save_to(&paths.device_keys).unwrap();
         assert!(has_device_keys(&paths));
-    }
-
-    #[test]
-    fn a_lock_between_status_and_open_is_reported_as_locked() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = CredPaths::in_dir(dir.path());
-        let unlocked = test_agent(&paths);
-        let fake = FakeAstation::new();
-        let (certificate, outcome) = verified_device(
-            &paths,
-            &unlocked,
-            &fake,
-            EncryptionMode::On,
-            Some("0123abcd"),
-        );
-        first_rotation_done(&paths);
-        let _ = outcome;
-        let grant = seal_k_grant(
-            &fake,
-            "acct",
-            "dev-1",
-            certificate.device_pub,
-            "0123abcd",
-            [42; 32],
-        );
-        let raced = Scripted {
-            status: unlocked,
-            rest: test_agent(&paths),
-        };
-        assert!(matches!(
-            apply_grant(&paths, &raced, ASTATION_ID, Some(&grant)).unwrap(),
-            Applied::Locked
-        ));
     }
 
     /// Forwards to `agent`. Right after the keys are loaded, a concurrent

@@ -30,16 +30,6 @@ pub enum EncryptionMode {
 }
 
 impl EncryptionMode {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "off" => Ok(Self::Off),
-            "enabling" => Ok(Self::Enabling),
-            "on" => Ok(Self::On),
-            "disabling" => Ok(Self::Disabling),
-            _ => bail!("unknown encryption mode {value:?}"),
-        }
-    }
-
     /// The statement spelling; atem only parses modes, so tests alone encode.
     #[cfg(test)]
     pub fn as_str(self) -> &'static str {
@@ -49,10 +39,6 @@ impl EncryptionMode {
             Self::On => "on",
             Self::Disabling => "disabling",
         }
-    }
-
-    pub fn requires_key(self) -> bool {
-        self != Self::Off
     }
 }
 
