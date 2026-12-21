@@ -189,7 +189,14 @@ impl AccountStateV2 {
             mode,
             kid: kid(fields[4])?,
         };
-        debug_assert_eq!(state.encode(), statement);
+        // The statement is its own signing input: what verifies is exactly
+        // the bytes received (one encoding per value, checked here, never
+        // only in debug builds).
+        if state.encode() != statement {
+            return Err(KeyRefusal::malformed(
+                "the statement isn't in its one encoding",
+            ));
+        }
         Ok(state)
     }
 }
@@ -256,7 +263,14 @@ impl KGrantV2 {
             kid: kid(fields[5])?,
             sealed_hash: Hash32(bytes32(fields[6], "sealed_hash isn't 32 bytes")?),
         };
-        debug_assert_eq!(grant.encode(), statement);
+        // The statement is its own signing input: what verifies is exactly
+        // the bytes received (one encoding per value, checked here, never
+        // only in debug builds).
+        if grant.encode() != statement {
+            return Err(KeyRefusal::malformed(
+                "the statement isn't in its one encoding",
+            ));
+        }
         Ok(grant)
     }
 }

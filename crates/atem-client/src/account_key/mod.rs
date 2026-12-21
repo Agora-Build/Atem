@@ -33,8 +33,8 @@ pub mod statements;
 pub mod verify;
 
 pub use book::{
-    AppliedState, GrantStep, Installed, KeyBook, KeyNeed, KeyStatus, MAX_PENDING, Outcome,
-    PENDING_TTL_MS, PendingItem, PendingKind, Rejudged,
+    AppliedState, GrantStep, Installed, KeyBook, KeyNeed, KeyStatus, MAX_DROPPED, MAX_PENDING,
+    MAX_RETIRED, Outcome, PENDING_TTL_MS, PendingItem, PendingKind, Rejudged,
 };
 pub use report::{
     MigrationReport, migration_proof, migration_proof_input, migration_report,
@@ -51,8 +51,8 @@ pub use statements::{
     k_grant_info, state_hash,
 };
 pub use verify::{
-    CheckedKGrant, HostKeyIdentity, check_k_grant, check_state, current_kid, listed_kids,
-    signer_key,
+    CheckedKGrant, HostKeyIdentity, OpenedKey, check_k_grant, check_state, current_kid,
+    listed_kids, signer_key,
 };
 
 /// What the host makes of one item (e2e-encryption.md "K rotation v2
@@ -147,6 +147,23 @@ impl KeyCode {
             self,
             KeyCode::SignerUnknown | KeyCode::KidNotListed | KeyCode::Locked
         )
+    }
+
+    /// Why a pending item waits, as a `key_put_result` `detail` says it
+    /// (service text; none for a code that isn't pending).
+    pub const fn pending_reason(self) -> Option<&'static str> {
+        match self {
+            KeyCode::SignerUnknown => Some(
+                "the signer isn't in the host's committed device list yet: kept, judged again as the list moves",
+            ),
+            KeyCode::KidNotListed => Some(
+                "the kid isn't in the host's newest k_backup yet: kept, judged again as the list moves",
+            ),
+            KeyCode::Locked => {
+                Some("the host's cred agent is locked: kept, judged again at its unlock")
+            }
+            _ => None,
+        }
     }
 }
 

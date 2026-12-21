@@ -198,6 +198,23 @@ pub fn check_k_grant(
     })
 }
 
+/// A `K` opened from a grant: its 32 bytes in a buffer wiped when dropped,
+/// whose `Debug` never prints them (a `{:?}` in a log can't leak the key).
+pub struct OpenedKey(Zeroizing<[u8; 32]>);
+
+impl OpenedKey {
+    /// The key's bytes, for the cred agent's install.
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OpenedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenedKey(..)")
+    }
+}
+
 /// A grant that passed steps 1 to 5: what the cred agent opens with the
 /// device key (its `info`, `encapped_key` and `ciphertext`, an empty AAD),
 /// then hands to [`finish_open`](Self::finish_open).
@@ -252,8 +269,8 @@ impl CheckedKGrant {
     /// Step 7 on what the open with the device key gave: `None` when the
     /// seal didn't open, else the plaintext, which must be exactly 32
     /// bytes; either failure is `open_failed`. The key comes back in a
-    /// wiped buffer.
-    pub fn finish_open(&self, opened: Option<&[u8]>) -> KeyResult<Zeroizing<[u8; 32]>> {
+    /// wiped buffer that never prints ([`OpenedKey`]).
+    pub fn finish_open(&self, opened: Option<&[u8]>) -> KeyResult<OpenedKey> {
         let plaintext = opened.ok_or_else(|| {
             KeyRefusal::new(
                 KeyCode::OpenFailed,
@@ -268,13 +285,13 @@ impl CheckedKGrant {
         }
         let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(plaintext);
-        Ok(key)
+        Ok(OpenedKey(key))
     }
 
     /// Steps 7 with a raw X25519 device secret (the cred agent's own open):
     /// the seal opened with [`crate::hpke::open_with_secret`], then
     /// [`finish_open`](Self::finish_open).
-    pub fn open_with_secret(&self, device_secret: &[u8; 32]) -> KeyResult<Zeroizing<[u8; 32]>> {
+    pub fn open_with_secret(&self, device_secret: &[u8; 32]) -> KeyResult<OpenedKey> {
         let opened = crate::hpke::open_with_secret(
             device_secret,
             &self.encapped_key,

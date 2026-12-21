@@ -429,6 +429,26 @@ pub struct KeyNeedKey {
 }
 
 impl KeyNeedKey {
+    /// The notification's collapse id (APNs collapse id, FCM tag) for every
+    /// episode of this host's need: `key-` and the first 32 hex digits of
+    /// `SHA-256(enc(["key_needed", account_id, genesis_hash, host_id,
+    /// u64(host_trust_gen)]))`, never the `need_id`. A host has one need at
+    /// a time (its current kid; the kid is sealed, so a relay can't key on
+    /// it), so an unanswered need's episodes replace each other's
+    /// notification instead of stacking one every 15 minutes (Atem's
+    /// reading, for Astation's agreement: the hint is meant to be silent,
+    /// how it is presented is Astation's).
+    pub fn collapse_id(&self) -> String {
+        let hash = Hash32::of_enc(&[
+            KEY_KIND.as_bytes(),
+            self.account_id.as_bytes(),
+            self.genesis_hash.as_bytes(),
+            self.host_id.as_bytes(),
+            &u64_field(self.host_trust_gen),
+        ]);
+        format!("key-{}", &hash.to_hex()[..32])
+    }
+
     /// The episode `need_id` of host `host_id` (at `host_trust_gen`) of the
     /// account `log` names.
     pub fn new(log: &Membership, host_id: &str, host_trust_gen: u64, need_id: &str) -> Self {
@@ -3735,6 +3755,15 @@ struct UnlockRelayState {
     replaced: bool,
 }
 
+/// One `key_needed` episode's push state at the relay: an unlock's, and the
+/// latest `expires_at` of its hints (the episode is forgotten 300 s after
+/// it, when every hint of it is stale).
+#[derive(Debug, Clone, Default)]
+struct KeyRelayState {
+    need: UnlockRelayState,
+    expires_at: u64,
+}
+
 /// One task's push state for one device at the relay: its latest hint on the
 /// schedule of an open hint ([`stages`], [`send_now`]) from that hint's
 /// signed `created_at`, guarded by its `expires_at`. A later hint of the task
@@ -3766,9 +3795,10 @@ pub struct RelayLedger {
     /// The `task_status` hints, by task and device (collapse id:
     /// `hint_id`).
     tasks: BTreeMap<(TaskHintKey, String), TaskRelayState>,
-    /// The `key_needed` hints' needs (collapse id: `need_id`), on an
-    /// unlock's schedule.
-    key_needs: BTreeMap<KeyNeedKey, UnlockRelayState>,
+    /// The `key_needed` hints' needs (collapse id: the host's, stable
+    /// across episodes, [`KeyNeedKey::collapse_id`]), on an unlock's
+    /// schedule, each forgotten 300 s after its latest `expires_at`.
+    key_needs: BTreeMap<KeyNeedKey, KeyRelayState>,
     /// Seens with no open yet, by identity, with their arrival order.
     pending: BTreeMap<Identity, (u64, Seen)>,
     applied_seens: BTreeSet<Identity>,
@@ -3992,7 +4022,9 @@ impl RelayLedger {
             Ok(Accepted::Accepted) => Verdict::Accepted,
         };
         if verdict == Verdict::Accepted {
-            let need = self.key_needs.entry(key).or_default();
+            let entry = self.key_needs.entry(key).or_default();
+            entry.expires_at = entry.expires_at.max(expires_at);
+            let need = &mut entry.need;
             match state {
                 KeyHintState::Open { device_id, .. } => {
                     need.recipients
@@ -4104,6 +4136,10 @@ impl RelayLedger {
     fn expire(&mut self, now: u64) {
         self.pending
             .retain(|_, (_, s)| now < s.created_at + PENDING_SEEN_MS);
+        // A need's episodes come back to back while it lasts: each is
+        // forgotten once all its hints are stale.
+        self.key_needs
+            .retain(|_, k| now < k.expires_at.saturating_add(CLIENT_SKEW_MS));
     }
 
     /// The pushes due at `now`, each sent once (recorded in the store, so a
@@ -4196,7 +4232,8 @@ impl RelayLedger {
                 }
             }
         }
-        for (key, u) in &mut self.key_needs {
+        for (key, k) in &mut self.key_needs {
+            let u = &mut k.need;
             if u.resolved {
                 if !u.replaced {
                     u.replaced = true;
@@ -4205,7 +4242,7 @@ impl RelayLedger {
                             device_id: d.clone(),
                             kind: "replace",
                             due_at: now,
-                            collapse_id: key.need_id.clone(),
+                            collapse_id: key.collapse_id(),
                         });
                     }
                 }
@@ -4222,7 +4259,7 @@ impl RelayLedger {
                             device_id: d.clone(),
                             kind: stage.kind(),
                             due_at: due.max(*accepted_at),
-                            collapse_id: key.need_id.clone(),
+                            collapse_id: key.collapse_id(),
                         });
                     }
                 }
@@ -4280,6 +4317,7 @@ impl RelayLedger {
         let key_needs = self
             .key_needs
             .values()
+            .map(|k| &k.need)
             .filter(|u| !u.resolved)
             .flat_map(|u| {
                 u.recipients

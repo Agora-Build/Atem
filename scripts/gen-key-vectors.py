@@ -7,8 +7,8 @@ fields by a current P-256 manager's `auth_key`, no `sign_gen`, no epoch),
 the grant's HPKE seal to a host's device key under `atem-grant-info-v2`,
 the host's judgement of each item at its committed head, the book of what
 counts (the current kid is `kids[0]` of the newest `k_backup`; pending
-items, at most 8 for 24 h; `on` over `enabling`; what the host may seal and
-open), the `host.keys` ops' messages (`key_get`, `key_info`, `key_put`,
+items, at most 8 for 24 h; `on` over `enabling`; the kids an applied `on`
+retires for good; what the host may seal and open), the `host.keys` ops' messages (`key_get`, `key_info`, `key_put`,
 `key_put_result`) and the host's migration report. This script writes them
 down a second time, from that text, with Python's standard library and the
 `cryptography` package only (as scripts/check-r9-vectors.py,
@@ -27,16 +27,18 @@ of this repository:
 - HKDF-SHA256 with no salt and HMAC-SHA256 for the migration proof.
 
 Before it writes anything it reproduces known answers other code computed:
-the r9 test keys (r9-vectors-keys.json), log L's entry hashes and dev-mac's
-RFC 6979 signatures (r9-vectors-membership-log.json), a push hint's seal
-(r9-vectors-push-hint.json) and the migration proof's HKDF step (v1's,
-`AccountKeys::migration_proof`). So its primitives are the ones the shared
-core uses, and a mismatch is a format question, not a primitive one.
+the r9 test keys (r9-vectors-keys.json, host-b's host key among them), log
+L's entry hashes and dev-mac's RFC 6979 signatures
+(r9-vectors-membership-log.json), and a push hint's seal and Ed25519
+signature (r9-vectors-push-hint.json). So its primitives are the ones the
+shared core uses, and a mismatch is a format question, not a primitive one.
+(The migration proof's HKDF and HMAC are `cryptography`'s own; no other
+code's known answer for them is reproduced here.)
 
 Every expectation is derived, not hand-typed: a device-list replay written
-here (signatures, hash links, roles, hosts, k_backups, a recovery_add pending
-on the judge's clock and its veto) gives each head's current kid, listed
-kids and custodians; the judgement, the book and the ops' readers are
+here (signatures, hash links, roles, hosts added and removed, three
+k_backups, a recovery_add pending on the judge's clock and its veto) gives
+each head's current kid, listed kids and custodians; the judgement, the book and the ops' readers are
 written here from the design's text, in its order. The script refuses unless
 each outcome is the one its case was built for.
 
@@ -366,6 +368,7 @@ ACCOUNT = "acct-test-1"
 HOST = "host-a"
 KID1 = "b982533d"
 KID2 = "7a3c9e10"
+KID3 = "5d1f0c24"
 T0 = 1793264000000
 JUDGE_NOW = 1793264500000
 DAY_MS = 86_400_000
@@ -389,16 +392,17 @@ def keys():
         entry["auth_pub"] = (p256_public if entry["auth_alg"] == "p256" else ed_public)(entry["auth_secret"])
         if "enc_secret" in entry:
             entry["enc_pub"] = x_public(entry["enc_secret"])
-    k["host-a"] = {"host_secret": test_secret("host-a host_channel_key")}
-    k["host-a"]["host_pub"] = ed_public(k["host-a"]["host_secret"])
+    for host in ("host-a", "host-b"):
+        k[host] = {"host_secret": test_secret(f"{host} host_channel_key")}
+        k[host]["host_pub"] = ed_public(k[host]["host_secret"])
     k["recovery"] = {"sign_seed": bytes.fromhex(published["recovery"]["sign_seed_hex"])}
     k["recovery"]["sign_pub"] = ed_public(k["recovery"]["sign_seed"])
     return k
 
 
 KEYS = keys()
-K = {KID1: test_secret("K-gen-2"), KID2: test_secret("K-gen-3")}
-K_LABELS = {KID1: "K-gen-2", KID2: "K-gen-3"}
+K = {KID1: test_secret("K-gen-2"), KID2: test_secret("K-gen-3"), KID3: test_secret("K-gen-4")}
+K_LABELS = {KID1: "K-gen-2", KID2: "K-gen-3", KID3: "K-gen-4"}
 DEVICE_SECRET = test_secret("host-a device")
 DEVICE_PUB = x_public(DEVICE_SECRET)
 OTHER_K = test_secret("K-other")  # other bytes under KID2: a conflict
@@ -414,6 +418,7 @@ def self_check():
         assert KEYS[name]["enc_pub"].hex() == published[name]["enc"]["pub_hex"], f"{name} enc"
     assert KEYS["svc-discord"]["auth_pub"].hex() == published["svc-discord"]["auth"]["pub_hex"]
     assert KEYS["host-a"]["host_pub"].hex() == published["host-a"]["host_key"]["pub_hex"]
+    assert KEYS["host-b"]["host_pub"].hex() == published["host-b"]["host_key"]["pub_hex"]
     assert KEYS["recovery"]["sign_pub"].hex() == published["recovery"]["sign_pub_hex"]
     assert K[KID2].hex() == published["K-gen-3"]["secret_hex"] and published["K-gen-3"]["kid"] == KID2
 
@@ -501,7 +506,7 @@ def sign_entry(body, signer):
 
 
 def chain():
-    """Log L (E1-E6), then this file's own entries K7-K14."""
+    """Log L (E1-E6), then this file's own entries K7-K17."""
     log = load("r9-vectors-membership-log.json")
     entries = []
     for item in log["log"]:
@@ -525,6 +530,12 @@ def chain():
          lambda prev: {"action": "recovery_add", "member": member_json("dev-newmac", ["control", "manage", "view"])}),
         ("K14", "dev-mac vetoes K13: dev-newmac cancelled", "dev-mac",
          lambda prev: {"action": "recovery_veto", "target": prev}),
+        ("K15", "host-b added (generation 1)", "dev-mac",
+         lambda prev: {"action": "add_host", "host": {"host_id": "host-b", "host_key": key_json("ed25519", KEYS["host-b"]["host_pub"]), "host_trust_gen": 1}}),
+        ("K16", "host-b removed: a removed host, never a signer of K statements", "dev-mac",
+         lambda prev: {"action": "remove_host", "host_id": "host-b"}),
+        ("K17", "a second rotation: k_backup kids [KID3, KID2, KID1], KID3 current; KID1, retired by an applied on KID2, never opens again (R-9)", "dev-mac",
+         lambda prev: k_backup_action(3, [KID3, KID2, KID1], recovery_pub)),
     ]
     prev = entries[-1]["entry_hash"]
     seq = len(entries)
@@ -750,11 +761,14 @@ def statements():
     s17 = state_record("S17", "host-a, a host, named as the signer: on KID1", "host-a", "on", KID1, signature=b"\x01" * 64)
     s18 = state_record("S18", "the recovery key named as the signer: on KID1", "recovery", "on", KID1, signature=b"\x01" * 64)
     s19 = state_record("S19", "mode off (R-1): malformed", "dev-mac", "off", KID2)
+    s20 = state_record("S20", "host-b (added at 15, removed at 16) named as the signer: on KID2", "host-b", "on", KID2, signature=b"\x01" * 64)
+    s21 = state_record("S21", "dev-mac: enabling KID3", "dev-mac", "enabling", KID3)
+    s22 = state_record("S22", "dev-mac: on KID3", "dev-mac", "on", KID3)
     pending = [
         state_record(f"P{i}", f"dev-mac: on {i + 1:08x}, unlisted (the bound of 8 pending items)", "dev-mac", "on", f"{i + 1:08x}")
         for i in range(9)
     ]
-    return [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19] + pending
+    return [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22] + pending
 
 
 def grants():
@@ -774,11 +788,18 @@ def grants():
     g12 = grant_record("G12", "dev-desk, an Ed25519 manager, grants KID2", "dev-desk", KID2)
     g13 = grant_record("G13", "dev-nobody (a signature of zeros) grants KID2", "dev-nobody", KID2)
     g2_sig = bytes.fromhex(g2["signature_hex"])
-    g14 = grant_record("G14", "G2's statement with its signature's high S", "dev-mac", KID2, signature=high_s(g2_sig))
-    assert g14["statement_hex"] != g2["statement_hex"]  # another seal: another statement
+    # G2 exactly (its statement and seal), its signature's S replaced by
+    # n - S: the same signature in its high-S form.
+    g14 = copy.deepcopy(g2)
+    g14.update(name="G14", note="G2's statement and seal with its signature's high S")
+    g14["signature_hex"] = high_s(g2_sig).hex()
+    g14["wire"]["grant"]["signature"] = std_b64(high_s(g2_sig))
     v1 = enc(["atem-grant-v1", ACCOUNT, (1).to_bytes(8, "big"), "K", HOST, DEVICE_PUB, KID2, b"", b"\x00" * 32])
     g15 = grant_record("G15", "a v1 grant's statement: malformed", "dev-mac", KID2, statement=v1)
-    return [g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15]
+    g16 = grant_record("G16", "dev-mac grants KID3's K to host-a", "dev-mac", KID3)
+    v1_info = enc(["atem-grant-info-v1", ACCOUNT, "K", HOST, DEVICE_PUB, KID2, b""])
+    g17 = grant_record("G17", "KID2's K sealed to host-a's device key under v1's info (atem-grant-info-v1), the v2 statement naming that seal: the seal doesn't open under v2's info (R-2)", "dev-mac", KID2, info=v1_info)
+    return [g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16, g17]
 
 
 # ------------------------------------------------------------ the judgement
@@ -897,6 +918,9 @@ def state_wire(rec):
 # ------------------------------------------------------------ the book
 
 
+MAX_DROPPED = 64
+
+
 class Book:
     """The host's book, written here from "Pending items" and "What counts
     on the host", with the cred agent's held keys beside it."""
@@ -906,8 +930,13 @@ class Book:
         self.applied = []  # (name, fields, state_hash)
         self.pending = []  # dicts: kind, name, rec, code, kept_at
         self.migration = None  # (kid, state_hash, report name)
+        self.retired = set()  # kids an applied `on` retired: never open again
         self.dropped = []
         self.held = {}  # kid -> K (the agent's)
+
+    def note_dropped(self, name):
+        self.dropped.append(name)
+        del self.dropped[:-MAX_DROPPED]
 
     def expire(self, now):
         kept = []
@@ -915,7 +944,7 @@ class Book:
             if now < p["kept_at"] + DAY_MS:
                 kept.append(p)
             else:
-                self.dropped.append(p["name"])
+                self.note_dropped(p["name"])
         self.pending = kept
 
     def strongest(self, kid):
@@ -939,13 +968,19 @@ class Book:
             return None
         return self.migration
 
-    def apply(self, rec, fields):
+    def apply(self, lst, rec, fields):
+        """Step 6 at the head `lst`: only the listed kids' states are kept;
+        an `on` retires, for good, every kid listed after its own."""
+        self.applied = [a for a in self.applied if a[1]["kid"] in lst.kids]
+        self.pending = [p for p in self.pending if not (p["kind"] == "state" and p["rec"] == rec)]
         best = self.strongest(fields["kid"])
         if best is not None and MODES.index(best) >= MODES.index(fields["mode"]):
             return ("duplicate", None)
-        self.pending = [p for p in self.pending if not (p["kind"] == "state" and p["rec"] == rec)]
-        if fields["mode"] == "on" and self.migration is not None and self.migration[0] == fields["kid"]:
-            self.migration = None
+        if fields["mode"] == "on":
+            if self.migration is not None and self.migration[0] == fields["kid"]:
+                self.migration = None
+            at = lst.kids.index(fields["kid"])
+            self.retired |= set(lst.kids[at + 1:])
         self.applied.append((rec["name"], fields, rec["state_hash"]))
         return ("applied", None)
 
@@ -956,7 +991,7 @@ class Book:
                 return ("pending", code)
         self.pending.append({"kind": kind, "name": rec["name"], "rec": rec, "code": code, "kept_at": now})
         while len(self.pending) > 8:
-            self.dropped.append(self.pending.pop(0)["name"])
+            self.note_dropped(self.pending.pop(0)["name"])
         return ("pending", code)
 
     def offer_state(self, lst, rec, now):
@@ -970,7 +1005,7 @@ class Book:
             if r.code in PENDING_CODES:
                 return self.keep("state", rec, r.code, now)
             return ("refused", r.code)
-        return self.apply(rec, fields)
+        return self.apply(lst, rec, fields)
 
     def judge_grant(self, lst, rec, locked):
         if lst.account != self.account:
@@ -995,11 +1030,19 @@ class Book:
             return ("applied", None)
         return ("duplicate", None) if held == key else ("refused", "key_conflict")
 
+    def settle(self, rec, outcome):
+        """A grant's install settled (durably): an identical grant kept
+        pending goes."""
+        if outcome[0] != "pending":
+            self.pending = [p for p in self.pending if not (p["kind"] == "grant" and p["rec"] == rec)]
+
     def offer_grant(self, lst, rec, locked, now):
         self.expire(now)
         step, value = self.judge_grant(lst, rec, locked)
         if step == "open":
-            return self.install(value)
+            outcome = self.install(value)
+            self.settle(rec, outcome)
+            return outcome
         if value[0] == "pending":
             return self.keep("grant", rec, value[1], now)
         return value
@@ -1025,12 +1068,16 @@ class Book:
                     else:
                         out["states"].append([p["name"], "refused", r.code])
                     continue
-                outcome, code = self.apply(p["rec"], fields)
+                outcome, code = self.apply(lst, p["rec"], fields)
                 out["states"].append([p["name"], outcome, code])
             else:
                 step, value = self.judge_grant(lst, p["rec"], locked)
                 if step == "open":
+                    # Kept pending until its install settles it; here the
+                    # install is at once, and always settles.
+                    self.pending.append(p)
                     outcome, code = self.install(value)
+                    self.settle(p["rec"], (outcome, code))
                     out["grants"].append([p["name"], outcome, code])
                 elif value[0] == "pending":
                     self.pending.append(dict(p, code=value[1]))
@@ -1050,9 +1097,10 @@ class Book:
         self.migration = (report["kid"], report["state_hash"], report["name"])
         return "kept"
 
-    def status(self, lst, locked):
+    def status(self, lst, locked, now):
         listed = list(lst.kids)
         current = listed[0] if listed else None
+        retired = [k for k in listed if k in self.retired]
         c = self.counting(lst)
         state = c[1]["mode"] if c else None
         if locked:
@@ -1060,7 +1108,7 @@ class Book:
         else:
             held = [k for k in listed if k in self.held]
             lacking = current if current is not None and current not in self.held else None
-        if locked or lst.frozen or current is None:
+        if locked or lst.frozen or current is None or current in retired:
             need = None
         elif lacking is not None:
             need = "grant"
@@ -1070,19 +1118,20 @@ class Book:
             need = "on"
         else:
             need = None
-        may_seal = (not locked) and state is not None and current is not None and current in held
-        may_open = {k: (not locked) and k in held and (k == current or state != "on") for k in listed}
+        may_seal = (not locked) and state is not None and current is not None and current in held and current not in retired
+        may_open = {k: (not locked) and k in held and k not in retired and (k == current or state != "on") for k in listed}
         return {
             "status": {
                 "head": lst.head(),
                 "current_kid": current,
                 "listed": listed,
+                "retired": retired,
                 "state": state,
                 "locked": locked,
                 "held": held,
                 "lacking": lacking,
                 "need": need,
-                "pending": len(self.pending),
+                "pending": sum(1 for p in self.pending if now < p["kept_at"] + DAY_MS),
             },
             "may_seal": may_seal,
             "may_open": may_open,
@@ -1117,8 +1166,12 @@ def report(name, kid, state_hash_hex, account=ACCOUNT, device_id=HOST):
     }
 
 
-def verify_report(k, account, device_id, r):
-    expected = migration_proof(k, proof_input(account, device_id, r["kid"], bytes.fromhex(r["state_hash"])))
+def verify_report(k, account, device_id, kid, state_hash_hex, r):
+    """A custodian's check: the report answers the `enabling` it expects
+    (`kid`, `state_hash`), and its proof is the one `k` gives."""
+    if r["kid"] != kid or r["state_hash"] != state_hash_hex:
+        return False
+    expected = migration_proof(k, proof_input(account, device_id, kid, bytes.fromhex(state_hash_hex)))
     return hmac.compare_digest(expected.hex(), r["key_proof"])
 
 
@@ -1222,7 +1275,7 @@ def item_ok(v):
     wire_codes = ("malformed", "signer_unknown", "signer_not_p256", "signer_not_manager", "bad_signature",
                   "mismatch", "kid_not_listed", "not_current_kid", "locked", "open_failed", "key_conflict")
     if outcome in ("applied", "duplicate"):
-        ok = code is None
+        ok = "code" not in v  # absent, never null
     elif outcome == "pending":
         ok = code in PENDING_CODES
     elif outcome == "refused":
@@ -1378,7 +1431,7 @@ def setter(path, value):
 
 # ------------------------------------------------------------ the vectors
 
-HEADS = [7, 8, 9, 10, 11, 12, 13, 14, "frozen-11"]
+HEADS = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, "frozen-11"]
 
 
 def judge(lst, rec, kind):
@@ -1421,7 +1474,7 @@ def book_steps(lists, by_name, reports, steps):
         elif op == "keep_migration":
             expect = {"result": book.keep_migration(lst, reports[step["report"]])}
         elif op == "status":
-            expect = book.status(lst, locked)
+            expect = book.status(lst, locked, now)
         else:
             raise AssertionError(op)
         step["expect"] = expect
@@ -1441,11 +1494,13 @@ def build():
     lists["frozen-11"] = frozen
 
     heads = []
-    for seq in range(6, 15):
+    for seq in range(6, 18):
         lst = states[seq]
         heads.append({"seq": seq, "hash": lst.hash, "current_kid": lst.current_kid(), "listed": lst.kids, "custodians": lst.custodians()})
     assert states[11].custodians() == ["dev-laptop", "dev-mac"]
     assert states[13].standing("dev-newmac") == "pending" and states[14].standing("dev-newmac") == "cancelled"
+    assert "host-b" in states[15].hosts and "host-b" in states[16].removed_hosts
+    assert states[17].kids == [KID3, KID2, KID1]
 
     stmts = statements()
     grs = grants()
@@ -1486,6 +1541,13 @@ def build():
         ("G11", 11): ("refused", "mismatch", None), ("G12", 11): ("refused", "signer_not_p256", None),
         ("G13", 11): ("pending", "signer_unknown", None), ("G14", 11): ("refused", "bad_signature", None),
         ("G15", 11): ("refused", "malformed", None),
+        ("S20", 14): ("pending", "signer_unknown", None), ("S20", 15): ("refused", "signer_not_manager", None),
+        ("S20", 16): ("refused", "signer_not_manager", None),
+        ("S21", 16): ("pending", "kid_not_listed", None), ("S21", 17): ("ok", None, None),
+        ("S5", 17): ("refused", "not_current_kid", None),
+        ("G1", 17): ("ok", None, KID1),
+        ("G16", 16): ("pending", "kid_not_listed", None), ("G16", 17): ("ok", None, KID3),
+        ("G17", 11): ("ok", None, "open_failed"),
     }
     for key, want in expect.items():
         assert verdict[key] == want, f"{key}: {verdict[key]} != {want}"
@@ -1495,16 +1557,21 @@ def build():
     r2 = report("R2", KID1, by_name["S1"]["state_hash"])
     reports = {"R1": r1, "R2": r2}
     report_checks = []
-    for name, kid, account, device_id, want in [
-        ("R1", KID2, ACCOUNT, HOST, True),
-        ("R1", KID1, ACCOUNT, HOST, False),
-        ("R1", KID2, ACCOUNT, "host-b", False),
-        ("R1", KID2, "acct-test-2", HOST, False),
-        ("R2", KID1, ACCOUNT, HOST, True),
+    s1_hash, s4_hash = by_name["S1"]["state_hash"], s4["state_hash"]
+    for name, k_kid, account, device_id, kid, state_hash_hex, want in [
+        ("R1", KID2, ACCOUNT, HOST, KID2, s4_hash, True),
+        ("R1", KID1, ACCOUNT, HOST, KID2, s4_hash, False),
+        ("R1", KID2, ACCOUNT, "host-b", KID2, s4_hash, False),
+        ("R1", KID2, "acct-test-2", HOST, KID2, s4_hash, False),
+        ("R1", KID2, ACCOUNT, HOST, KID2, s1_hash, False),
+        ("R1", KID2, ACCOUNT, HOST, KID1, s4_hash, False),
+        ("R2", KID1, ACCOUNT, HOST, KID1, s1_hash, True),
+        ("R2", KID1, ACCOUNT, HOST, KID2, s4_hash, False),
     ]:
-        got = verify_report(K[kid], account, device_id, reports[name])
+        got = verify_report(K[k_kid], account, device_id, kid, state_hash_hex, reports[name])
         assert got == want
-        report_checks.append({"report": name, "k_kid": kid, "account": account, "device_id": device_id, "verified": got})
+        report_checks.append({"report": name, "k_kid": k_kid, "account": account, "device_id": device_id,
+                              "kid": kid, "state_hash": state_hash_hex, "verified": got})
 
     books = []
     for name, note, steps in [
@@ -1561,6 +1628,7 @@ def build():
             *[{"op": "offer_state", "head": 11, "item": f"P{i}", "now": JUDGE_NOW + i} for i in range(9)],
             {"op": "take_dropped", "head": 11},
             {"op": "status", "head": 11},
+            {"op": "status", "head": 11, "now": JUDGE_NOW + 1 + DAY_MS},
             {"op": "list_moved", "head": 11, "now": JUDGE_NOW + 1 + DAY_MS},
             {"op": "list_moved", "head": 11, "now": JUDGE_NOW + 9 + DAY_MS},
             {"op": "status", "head": 11, "now": JUDGE_NOW + 9 + DAY_MS},
@@ -1579,6 +1647,40 @@ def build():
             {"op": "offer_grant", "head": "frozen-11", "item": "G2"},
             {"op": "status", "head": "frozen-11"},
         ]),
+        ("retired", "R-9: an applied on retires every kid listed after its own, for good: KID1 stays refused through the next rotation, KID2 opens until on KID3", [
+            {"op": "offer_grant", "head": 8, "item": "G1"},
+            {"op": "offer_state", "head": 8, "item": "S2"},
+            {"op": "list_moved", "head": 11},
+            {"op": "offer_grant", "head": 11, "item": "G2"},
+            {"op": "offer_state", "head": 11, "item": "S4"},
+            {"op": "status", "head": 11},
+            {"op": "offer_state", "head": 11, "item": "S5"},
+            {"op": "status", "head": 11},
+            {"op": "list_moved", "head": 17},
+            {"op": "status", "head": 17},
+            {"op": "offer_grant", "head": 17, "item": "G16"},
+            {"op": "offer_state", "head": 17, "item": "S21"},
+            {"op": "status", "head": 17},
+            {"op": "offer_state", "head": 17, "item": "S22"},
+            {"op": "status", "head": 17},
+            {"op": "offer_grant", "head": 17, "item": "G1"},
+            {"op": "status", "head": 17},
+        ]),
+        ("removed-signer", "a pending item whose signer is removed by the time it is judged again: refused at the new head, never applied on its old judgement", [
+            {"op": "offer_state", "head": 9, "item": "S6"},
+            {"op": "offer_grant", "head": 9, "item": "G3"},
+            {"op": "status", "head": 9},
+            {"op": "list_moved", "head": 12},
+            {"op": "status", "head": 12},
+        ]),
+        ("settled", "a pending grant offered again and opened: settled, no pending copy left", [
+            {"op": "offer_grant", "head": 10, "item": "G2"},
+            {"op": "status", "head": 10},
+            {"op": "offer_grant", "head": 11, "item": "G2"},
+            {"op": "status", "head": 11},
+            {"op": "list_moved", "head": 11},
+            {"op": "offer_grant", "head": 11, "item": "G17"},
+        ]),
     ]:
         out, _ = book_steps(lists, by_name, reports, steps)
         books.append({"name": name, "note": note, "steps": out})
@@ -1592,12 +1694,32 @@ def build():
     assert pending[4]["expect"]["states"] == [["S6", "applied", None]]
     assert pending[9]["expect"]["status"]["state"] == "enabling"
     assert books[4]["steps"][9]["expect"] == {"dropped": ["P0"]}
+    assert books[4]["steps"][11]["expect"]["status"]["pending"] == 7, "an expired item isn't counted"
     assert books[5]["steps"][8]["expect"]["status"]["need"] is None
+    retired = books[6]["steps"]
+    assert retired[5]["expect"]["may_open"] == {KID2: True, KID1: True}
+    assert retired[7]["expect"]["may_open"] == {KID2: True, KID1: False}
+    assert retired[7]["expect"]["status"]["retired"] == [KID1]
+    assert retired[9]["expect"]["status"]["need"] == "grant"
+    assert retired[9]["expect"]["may_open"] == {KID3: False, KID2: True, KID1: False}, "KID1 never opens again"
+    assert retired[12]["expect"]["may_open"] == {KID3: True, KID2: True, KID1: False}
+    assert retired[14]["expect"]["may_open"] == {KID3: True, KID2: False, KID1: False}
+    assert retired[14]["expect"]["status"]["retired"] == [KID2, KID1]
+    assert retired[15]["expect"] == {"outcome": "duplicate", "code": None}
+    assert retired[16]["expect"]["may_open"][KID1] is False
+    removed = books[7]["steps"]
+    assert removed[3]["expect"]["states"] == [["S6", "refused", "signer_not_manager"]]
+    assert removed[3]["expect"]["grants"] == [["G3", "refused", "signer_not_manager"]]
+    settled = books[8]["steps"]
+    assert settled[1]["expect"]["status"]["pending"] == 1 and settled[2]["expect"] == {"outcome": "applied", "code": None}
+    assert settled[3]["expect"]["status"]["pending"] == 0
+    assert settled[4]["expect"] == {"states": [], "grants": [], "dropped": []}
+    assert settled[5]["expect"] == {"outcome": "refused", "code": "open_failed"}
 
     # The ops.
     def status_of(steps, head, locked=False):
         _, book = book_steps(lists, by_name, reports, steps)
-        return book, book.status(lists[head], locked)
+        return book, book.status(lists[head], locked, JUDGE_NOW)
 
     _, no_key = status_of([], 7)
     _, lacking = status_of([{"op": "offer_grant", "head": 8, "item": "G1"}, {"op": "offer_state", "head": 8, "item": "S2"}], 11)
@@ -1619,6 +1741,8 @@ def build():
     ]
     on_info = infos[3][1]
     lack_info = infos[1][1]
+    no_key_info = infos[0][1]
+    locked_info = infos[4][1]
     d = ("data",)
 
     key_get_msg = session({"v": 1, "op": "key_get", "id": ID})
@@ -1663,7 +1787,18 @@ def build():
             ("no_current_kid_but_a_held_one", edited(on_info, setter(d + ("current_kid",), None))),
             ("lacking_another_kid", edited(lack_info, setter(d + ("lacking",), KID1))),
             ("v_2", edited(on_info, setter(d + ("v",), 2))),
-        ]),
+            ("need_while_locked", edited(locked_info, setter(d + ("need",), "grant"))),
+            ("lacking_while_locked", edited(locked_info, setter(d + ("lacking",), KID2))),
+            ("a_migration_without_a_state", edited(edited(on_info, setter(d + ("state",), None)), setter(d + ("need",), None))),
+            ("a_migration_of_another_kid", edited(on_info, setter(d + ("migration", "kid"), KID1))),
+            ("a_state_without_a_current_kid", edited(no_key_info, setter(d + ("state",), {"kid": KID2, "mode": "enabling"}))),
+            ("a_need_without_a_current_kid", edited(no_key_info, setter(d + ("need",), "grant"))),
+            ("lacking_without_a_current_kid", edited(no_key_info, setter(d + ("lacking",), KID2))),
+            ("a_migration_without_a_current_kid", edited(no_key_info, setter(d + ("migration",), migration))),
+            ("pending_negative", edited(on_info, setter(d + ("pending",), -1))),
+            ("pending_a_string", edited(on_info, setter(d + ("pending",), "1"))),
+            ("pending_a_bool", edited(on_info, setter(d + ("pending",), True))),
+        ], [("pending_a_float", compact(on_info).replace('"pending":0', '"pending":0.5'))]),
         "key_put": ops_cases("key_put", key_put_ok, [
             ("state_and_grants", put_both),
             ("grants_only", session({"v": 1, "op": "key_put", "id": ID, "grants": [g2w]})),
@@ -1705,6 +1840,10 @@ def build():
             ("a_re_of_v5", edited(result_both, setter(d + ("re",), V5))),
             ("nine_grants", edited(result_both, setter(d + ("grants",), [{"outcome": "applied"}] * 9))),
             ("no_item", session({"v": 1, "op": "key_put_result", "id": RE, "re": ID, "grants": []})),
+            ("applied_with_a_null_code", edited(result_both, setter(d + ("grants", 1), {"outcome": "applied", "code": None}))),
+            ("duplicate_with_a_null_detail", edited(result_both, setter(d + ("grants", 1), {"outcome": "duplicate", "detail": None}))),
+            ("pending_with_a_null_code", edited(result_both, setter(d + ("grants", 0), {"outcome": "pending", "code": None}))),
+            ("a_null_detail", edited(result_both, setter(d + ("grants", 0), {"outcome": "pending", "code": "locked", "detail": None}))),
         ]),
         "answers": [
             {"put": "state_and_grants", "result": compact(result_both), "answers": True},
@@ -1739,7 +1878,7 @@ def build():
             "judge_now": JUDGE_NOW,
             "keys_note": "r9 test keys: secret = SHA-256(enc([\"atem-r9-test-key\", label])) for '<device> auth', '<device> enc', 'host-a host_channel_key' and 'host-a device'; svc-discord's and the recovery key's as r9-vectors-keys.json publishes them",
             "keys": inputs_keys,
-            "k": {kid: {"label": K_LABELS[kid], "secret": K[kid].hex()} for kid in (KID1, KID2)},
+            "k": {kid: {"label": K_LABELS[kid], "secret": K[kid].hex()} for kid in (KID1, KID2, KID3)},
             "other_k": {"label": "K-other", "secret": OTHER_K.hex()},
             "host": {"account_id": ACCOUNT, "device_id": HOST, "device_secret": DEVICE_SECRET.hex(), "device_pub": DEVICE_PUB.hex()},
             "ikm_note": "a grant's ikmE = SHA-256(enc([\"atem-key-test-ikm\", name]))",

@@ -23,12 +23,17 @@
 //!   never a stuck host), and each is kept at most 24 h on the host's wall
 //!   clock ([`PENDING_TTL_MS`]).
 //!
+//! **Retired kids** (Atem's reading R-9, amended after review): when an `on`
+//! for kid X applies, every kid the newest `k_backup` lists after X then is
+//! retired, durably and for good: it never opens again (and never seals),
+//! whatever kid is current later. So a key a removed device holds stays
+//! refused through the next rotation, as v1's ring dropped it at `on`.
+//!
 //! **Seal and keyed hash** only under the current kid, only while its `K`
-//! is held and a state counts ([`KeyStatus::may_seal`]). **Open** (Atem's
-//! reading R-9) under the current kid with its `K` held, and under another
-//! listed kid with its `K` held unless the counting state is `on`: after
-//! `on`, a field under an older kid is refused, since a removed device holds
-//! that key and could forge rows under it ([`KeyStatus::may_open`]).
+//! is held, a state counts and the kid isn't retired
+//! ([`KeyStatus::may_seal`]). **Open** under a listed kid with its `K`
+//! held that isn't retired: the current kid, or another listed kid until
+//! the counting state is `on` ([`KeyStatus::may_open`]).
 use std::collections::{BTreeSet, VecDeque};
 
 use serde_json::{Value, json};
@@ -47,6 +52,13 @@ pub const PENDING_TTL_MS: u64 = 86_400_000;
 /// At most this many applied states are kept: one `enabling` and one `on`
 /// for each kid a `k_backup` may list (8).
 pub const MAX_APPLIED: usize = 16;
+/// At most this many retired kids are kept; past it, the retired kids the
+/// newest `k_backup` no longer lists go first (their `K` is wiped and an
+/// unlisted kid never opens).
+pub const MAX_RETIRED: usize = 256;
+/// At most this many dropped items wait for [`KeyBook::take_dropped`] (the
+/// oldest forgotten first: they are only logged).
+pub const MAX_DROPPED: usize = 64;
 
 /// What the host made of one item: `applied`, `duplicate`, `pending` (kept,
 /// with its code) or `refused` (with its code and why).
@@ -186,7 +198,9 @@ pub enum GrantStep {
 
 /// What [`KeyBook::list_moved`] did with the pending items: each state and
 /// grant judged finally (by statement hash), the grants to open now, and
-/// the items dropped at the end of their 24 h.
+/// the items dropped at the end of their 24 h. A grant to open stays
+/// pending until the caller settles it ([`KeyBook::settle_grant`]) once its
+/// install is durable or refused: an install that fails loses nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rejudged {
     pub states: Vec<(Hash32, Outcome)>,
@@ -233,6 +247,9 @@ pub struct KeyStatus {
     pub current_kid: Option<String>,
     /// Every kid the newest `k_backup` lists, current first.
     pub listed: Vec<String>,
+    /// The listed kids an applied `on` retired, in the `k_backup`'s order:
+    /// they never open (or seal) again.
+    pub retired: Vec<String>,
     /// The counting state's mode (for the current kid).
     pub state: Option<KeyMode>,
     /// The cred agent is locked: nothing held, nothing lacking, no need.
@@ -247,34 +264,44 @@ pub struct KeyStatus {
 }
 
 impl KeyStatus {
+    fn has(kids: &[String], kid: &str) -> bool {
+        kids.iter().any(|k| k == kid)
+    }
+
     /// Whether the host seals (and hashes) under the current kid now: its
-    /// `K` held and a state counting. Otherwise sealed writes queue.
+    /// `K` held, a state counting and the kid not retired. Otherwise sealed
+    /// writes queue.
     pub fn may_seal(&self) -> bool {
         !self.locked
             && self.state.is_some()
             && self
                 .current_kid
-                .as_ref()
-                .is_some_and(|kid| self.held.contains(kid))
+                .as_deref()
+                .is_some_and(|kid| Self::has(&self.held, kid) && !Self::has(&self.retired, kid))
     }
 
-    /// Whether a field under `kid` opens: its `K` held, and either the
-    /// current kid or, until the counting state is `on`, another listed
-    /// kid.
+    /// Whether a field under `kid` opens: a listed kid whose `K` is held
+    /// and that no applied `on` retired, and either the current kid or,
+    /// until the counting state is `on`, another listed kid.
     pub fn may_open(&self, kid: &str) -> bool {
-        if self.locked || !self.held.iter().any(|k| k == kid) {
+        if self.locked
+            || !Self::has(&self.listed, kid)
+            || !Self::has(&self.held, kid)
+            || Self::has(&self.retired, kid)
+        {
             return false;
         }
         self.current_kid.as_deref() == Some(kid) || self.state != Some(KeyMode::On)
     }
 
-    /// The `{"head", "current_kid", "listed", "state", "locked", "held",
-    /// "lacking", "need", "pending"}` the cred agent answers with.
+    /// The `{"head", "current_kid", "listed", "retired", "state", "locked",
+    /// "held", "lacking", "need", "pending"}` the cred agent answers with.
     pub fn to_json(&self) -> Value {
         json!({
             "head": self.head.to_json(),
             "current_kid": self.current_kid,
             "listed": self.listed,
+            "retired": self.retired,
             "state": self.state.map(KeyMode::as_str),
             "locked": self.locked,
             "held": self.held,
@@ -284,10 +311,15 @@ impl KeyStatus {
         })
     }
 
-    /// Exactly those fields, strictly.
+    /// Exactly those fields, strictly, and consistent with each other (a
+    /// damaged answer never makes a kid open): every kid 8 lowercase hex,
+    /// `listed` at most 8 and each once, `current_kid` its first, `held`
+    /// and `retired` in its order; a state only with a current kid; locked:
+    /// nothing held or lacking, no need; else `lacking` exactly the current
+    /// kid when it isn't held; the need as [`KeyBook::status`] gives it.
     pub fn from_json(value: &Value) -> Option<KeyStatus> {
         let o = value.as_object()?;
-        if o.len() != 9 {
+        if o.len() != 10 {
             return None;
         }
         let kid = |v: &Value| {
@@ -300,17 +332,22 @@ impl KeyStatus {
             v => kid(v).map(Some),
         };
         let kids = |k: &str| {
-            o.get(k)?
+            let kids = o
+                .get(k)?
                 .as_array()
                 .filter(|a| a.len() <= 8)?
                 .iter()
-                .map(|v| v.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()
+                .map(kid)
+                .collect::<Option<Vec<_>>>()?;
+            (1..kids.len())
+                .all(|i| !kids[..i].contains(&kids[i]))
+                .then_some(kids)
         };
         let status = KeyStatus {
             head: Head::from_json(o.get("head")?)?,
             current_kid: nullable_kid("current_kid")?,
             listed: kids("listed")?,
+            retired: kids("retired")?,
             state: match o.get("state")? {
                 Value::Null => None,
                 v => Some(KeyMode::of_str(v.as_str()?)?),
@@ -327,7 +364,45 @@ impl KeyStatus {
                 .as_u64()
                 .filter(|n| *n as usize <= MAX_PENDING)? as usize,
         };
-        Some(status)
+        status.consistent().then_some(status)
+    }
+
+    /// The rules [`KeyStatus::from_json`] checks.
+    fn consistent(&self) -> bool {
+        // `held` and `retired`: listed kids, in the listed order.
+        let in_order = |kids: &[String]| {
+            let mut at = 0;
+            kids.iter()
+                .all(|k| match self.listed[at..].iter().position(|l| l == k) {
+                    Some(i) => {
+                        at += i + 1;
+                        true
+                    }
+                    None => false,
+                })
+        };
+        if self.current_kid.as_ref() != self.listed.first()
+            || !in_order(&self.held)
+            || !in_order(&self.retired)
+        {
+            return false;
+        }
+        let Some(current) = &self.current_kid else {
+            return self.state.is_none() && self.lacking.is_none() && self.need.is_none();
+        };
+        if self.locked {
+            return self.held.is_empty() && self.lacking.is_none() && self.need.is_none();
+        }
+        let held = Self::has(&self.held, current);
+        if held == self.lacking.is_some() || self.lacking.as_ref().is_some_and(|l| l != current) {
+            return false;
+        }
+        match self.need {
+            None => true,
+            Some(KeyNeed::Grant) => !held,
+            Some(KeyNeed::State) => held && self.state.is_none(),
+            Some(KeyNeed::On) => held && self.state == Some(KeyMode::Enabling),
+        }
     }
 }
 
@@ -339,7 +414,8 @@ pub struct KeyBook {
     applied: Vec<AppliedState>,
     pending: VecDeque<PendingItem>,
     migration: Option<MigrationReport>,
-    dropped: Vec<Hash32>,
+    retired: BTreeSet<String>,
+    dropped: VecDeque<Hash32>,
 }
 
 impl KeyBook {
@@ -350,7 +426,8 @@ impl KeyBook {
             applied: Vec::new(),
             pending: VecDeque::new(),
             migration: None,
-            dropped: Vec::new(),
+            retired: BTreeSet::new(),
+            dropped: VecDeque::new(),
         }
     }
 
@@ -368,10 +445,23 @@ impl KeyBook {
         self.pending.iter()
     }
 
+    /// The kids an applied `on` retired (never opened again).
+    pub fn retired(&self) -> &BTreeSet<String> {
+        &self.retired
+    }
+
     /// The items dropped since the last call, by statement hash: a ninth
-    /// item drops the oldest, and an item's 24 h end. The host logs them.
+    /// item drops the oldest, and an item's 24 h end. The host logs them;
+    /// at most [`MAX_DROPPED`] wait, the oldest forgotten first.
     pub fn take_dropped(&mut self) -> Vec<Hash32> {
-        std::mem::take(&mut self.dropped)
+        std::mem::take(&mut self.dropped).into()
+    }
+
+    fn note_dropped(&mut self, id: Hash32) {
+        self.dropped.push_back(id);
+        while self.dropped.len() > MAX_DROPPED {
+            self.dropped.pop_front();
+        }
     }
 
     fn other_account(&self, list: &Membership) -> Option<Outcome> {
@@ -437,22 +527,46 @@ impl KeyBook {
         Ok(())
     }
 
-    /// Step 6: a state for this kid with this mode or a stronger one already
-    /// applied is `duplicate` (whoever signed it); else it is applied (an
-    /// identical copy kept pending goes).
-    fn apply(&mut self, signed: &SignedStatement, state: AccountStateV2) -> Outcome {
+    /// Step 6 at `list`'s head: a state for this kid with this mode or a
+    /// stronger one already applied is `duplicate` (whoever signed it); else
+    /// it is applied (an identical copy kept pending goes). Only the listed
+    /// kids' applied states are kept (at most [`MAX_APPLIED`]). An `on`
+    /// retires every kid listed after its own, for good (R-9).
+    fn apply(
+        &mut self,
+        list: &Membership,
+        signed: &SignedStatement,
+        state: AccountStateV2,
+    ) -> Outcome {
+        let listed = listed_kids(list);
+        self.applied.retain(|a| listed.contains(&a.state.kid));
+        self.pending
+            .retain(|p| !matches!(&p.item, PendingKind::State(s) if s == signed));
         if self
             .strongest(&state.kid)
             .is_some_and(|a| a.state.mode >= state.mode)
         {
             return Outcome::Duplicate;
         }
-        self.pending
-            .retain(|p| !matches!(&p.item, PendingKind::State(s) if s == signed));
-        if state.mode == KeyMode::On && self.migration.as_ref().is_some_and(|m| m.kid == state.kid)
-        {
-            // `on` answered the report.
-            self.migration = None;
+        if state.mode == KeyMode::On {
+            if self.migration.as_ref().is_some_and(|m| m.kid == state.kid) {
+                // `on` answered the report.
+                self.migration = None;
+            }
+            if let Some(at) = listed.iter().position(|k| *k == state.kid) {
+                self.retired.extend(listed[at + 1..].iter().cloned());
+            }
+            if self.retired.len() > MAX_RETIRED {
+                // The unlisted go first: their keys are wiped, and an
+                // unlisted kid never opens.
+                self.retired.retain(|k| listed.contains(k));
+            }
+        }
+        if self.applied.len() >= MAX_APPLIED {
+            return Outcome::Refused(KeyRefusal::new(
+                KeyCode::Malformed,
+                "the book holds as many applied states as its kids allow",
+            ));
         }
         self.applied.push(AppliedState {
             signed: signed.clone(),
@@ -477,22 +591,25 @@ impl KeyBook {
         });
         while self.pending.len() > MAX_PENDING {
             if let Some(oldest) = self.pending.pop_front() {
-                self.dropped.push(oldest.id());
+                self.note_dropped(oldest.id());
             }
         }
         Outcome::Pending(code)
     }
 
+    fn live(item: &PendingItem, now_ms: u64) -> bool {
+        now_ms < item.kept_at.saturating_add(PENDING_TTL_MS)
+    }
+
     /// Drops the pending items kept more than 24 h before `now_ms`.
     fn expire(&mut self, now_ms: u64) {
-        let dropped = &mut self.dropped;
-        self.pending.retain(|p| {
-            let live = now_ms < p.kept_at.saturating_add(PENDING_TTL_MS);
-            if !live {
-                dropped.push(p.id());
-            }
-            live
-        });
+        let (live, expired): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| Self::live(p, now_ms));
+        self.pending = live;
+        for p in expired {
+            self.note_dropped(p.id());
+        }
     }
 
     /// A state offered (`key_put`'s, or `deviceVerified`'s) at `list`'s
@@ -508,7 +625,7 @@ impl KeyBook {
             return refused;
         }
         match check_state(list, signed) {
-            Ok(state) => self.apply(signed, state),
+            Ok(state) => self.apply(list, signed, state),
             Err(refusal) if refusal.is_pending() => {
                 self.keep(PendingKind::State(signed.clone()), refusal.code, now_ms)
             }
@@ -547,7 +664,21 @@ impl KeyBook {
         self.keep(PendingKind::Grant(wire.clone()), code, now_ms)
     }
 
-    /// [`KeyBook::judge_grant`], keeping a pending grant.
+    /// The install of a grant handed to open (by [`KeyBook::offer_grant`]
+    /// or [`KeyBook::list_moved`]) settled with `outcome` (applied,
+    /// duplicate or refused, the install durable or refused): an identical
+    /// grant kept pending goes. Call it only once the install is durable;
+    /// until then the pending copy stays, so a failed install loses
+    /// nothing.
+    pub fn settle_grant(&mut self, wire: &KGrantWire, outcome: &Outcome) {
+        if !matches!(outcome, Outcome::Pending(_)) {
+            self.pending
+                .retain(|p| !matches!(&p.item, PendingKind::Grant(g) if g == wire));
+        }
+    }
+
+    /// [`KeyBook::judge_grant`], keeping a pending grant. A grant to open
+    /// is settled with [`KeyBook::settle_grant`] once its install is.
     pub fn offer_grant(
         &mut self,
         list: &Membership,
@@ -591,7 +722,7 @@ impl KeyBook {
             match &item.item {
                 PendingKind::State(signed) => match check_state(list, signed) {
                     Ok(state) => {
-                        let outcome = self.apply(signed, state);
+                        let outcome = self.apply(list, signed, state);
                         out.states.push((id, outcome));
                     }
                     Err(refusal) if refusal.is_pending() => self.pending.push_back(PendingItem {
@@ -601,7 +732,11 @@ impl KeyBook {
                     Err(refusal) => out.states.push((id, Outcome::Refused(refusal))),
                 },
                 PendingKind::Grant(wire) => match self.judge_grant(list, host, wire, locked) {
-                    GrantStep::Open(checked) => out.grants_to_open.push(*checked),
+                    GrantStep::Open(checked) => {
+                        // Pending until its install settles it.
+                        out.grants_to_open.push(*checked);
+                        self.pending.push_back(item);
+                    }
                     GrantStep::Done(Outcome::Pending(code)) => {
                         self.pending.push_back(PendingItem { code, ..item })
                     }
@@ -614,12 +749,26 @@ impl KeyBook {
     }
 
     /// What counts at `list`'s head (the host's committed head), with the
-    /// kids whose `K` the cred agent holds (`held`) and whether it is
-    /// `locked`. No need is asked while locked (the unlock comes first), on
-    /// a frozen list, or before the account's first `k_backup`.
-    pub fn status(&self, list: &Membership, held: &BTreeSet<String>, locked: bool) -> KeyStatus {
+    /// kids whose `K` the cred agent holds (`held`), whether it is `locked`
+    /// and the host's wall clock (`pending` counts only the items within
+    /// their 24 h). No need is asked while locked (the unlock comes first),
+    /// on a frozen list, before the account's first `k_backup`, or when the
+    /// current kid is a retired one (nothing a manager signs makes it
+    /// count).
+    pub fn status(
+        &self,
+        list: &Membership,
+        held: &BTreeSet<String>,
+        locked: bool,
+        now_ms: u64,
+    ) -> KeyStatus {
         let listed = listed_kids(list).to_vec();
         let current_kid = listed.first().cloned();
+        let retired: Vec<String> = listed
+            .iter()
+            .filter(|k| self.retired.contains(*k))
+            .cloned()
+            .collect();
         let state = self.counting_state(list).map(|a| a.state.mode);
         let (held_kids, lacking) = if locked {
             (Vec::new(), None)
@@ -633,7 +782,12 @@ impl KeyBook {
                 current_kid.clone().filter(|kid| !held.contains(kid)),
             )
         };
-        let need = if locked || list.frozen().is_some() || current_kid.is_none() {
+        let need = if locked
+            || list.frozen().is_some()
+            || current_kid
+                .as_ref()
+                .is_none_or(|kid| self.retired.contains(kid))
+        {
             None
         } else if lacking.is_some() {
             Some(KeyNeed::Grant)
@@ -648,23 +802,29 @@ impl KeyBook {
             head: list.head(),
             current_kid,
             listed,
+            retired,
             state,
             locked,
             held: held_kids,
             lacking,
             need,
-            pending: self.pending.len(),
+            pending: self
+                .pending
+                .iter()
+                .filter(|p| Self::live(p, now_ms))
+                .count(),
         }
     }
 
     /// `{"v": 1, "account", "applied": [{statement, signature}…],
     /// "pending": [{"kind": "state" | "grant", "item", "code", "kept_at"}…],
-    /// "migration": null | {kid, state_hash, key_proof}}`: what the cred
-    /// agent keeps in `cred/state.json`.
+    /// "migration": null | {kid, state_hash, key_proof}, "retired": [kid…]}`:
+    /// what the cred agent keeps in `cred/state.json`.
     pub fn to_json(&self) -> Value {
         json!({
             "v": 1,
             "account": self.account,
+            "retired": self.retired,
             "applied": self.applied.iter().map(|a| a.signed.to_json()).collect::<Vec<_>>(),
             "pending": self.pending.iter().map(|p| json!({
                 "kind": p.item.kind(),
@@ -678,16 +838,33 @@ impl KeyBook {
 
     /// Exactly that, strictly: every applied state read back (its own
     /// account, one per kid and mode, at most 16), every pending item's
-    /// wire, a pending code and a time within 2^53−1 (at most 8). A book
-    /// that doesn't read is refused whole (the agent stops `K` only, Atem's
-    /// reading for PR B).
+    /// wire, a pending code and a time within 2^53−1 (at most 8), the
+    /// retired kids sorted, each once (at most 256). A book that doesn't
+    /// read is refused whole (the agent stops `K` only, Atem's reading for
+    /// PR B).
     pub fn from_json(value: &Value) -> Option<KeyBook> {
         let o = value.as_object()?;
-        if o.len() != 5 || o.get("v")?.as_u64()? != 1 {
+        if o.len() != 6 || o.get("v")?.as_u64()? != 1 {
             return None;
         }
         let account = o.get("account")?.as_str().filter(|a| !a.is_empty())?;
         let mut book = KeyBook::new(account);
+        let retired = o
+            .get("retired")?
+            .as_array()
+            .filter(|r| r.len() <= MAX_RETIRED)?;
+        let retired = retired
+            .iter()
+            .map(|k| {
+                k.as_str()
+                    .filter(|k| crate::credentials::statements::kid_ok(k))
+                    .map(str::to_owned)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if retired.windows(2).any(|w| w[0] >= w[1]) {
+            return None;
+        }
+        book.retired = retired.into_iter().collect();
         let applied = o
             .get("applied")?
             .as_array()

@@ -155,9 +155,9 @@ impl StandInKeys {
         atem_client::hpke::public_of(&self.device_secret).unwrap()
     }
 
-    pub fn status(&self, list: &Membership) -> atem_client::account_key::KeyStatus {
+    pub fn status(&self, list: &Membership, now_ms: u64) -> atem_client::account_key::KeyStatus {
         let held = self.held.keys().cloned().collect();
-        self.book.status(list, &held, self.locked)
+        self.book.status(list, &held, self.locked, now_ms)
     }
 }
 
@@ -1203,7 +1203,7 @@ impl HostConn {
                             &id,
                             &host_id,
                             &agent.device_pub(),
-                            &agent.status(&log),
+                            &agent.status(&log, now),
                             agent.book.migration(&log),
                         )
                         .unwrap();
@@ -1227,22 +1227,28 @@ impl HostConn {
                             match agent.book.offer_grant(&log, &host, wire, agent.locked, now) {
                                 GrantStep::Done(outcome) => outcome,
                                 GrantStep::Open(checked) => {
-                                    match checked.open_with_secret(&agent.device_secret) {
+                                    let outcome = match checked
+                                        .open_with_secret(&agent.device_secret)
+                                    {
                                         Err(refusal) => Outcome::Refused(refusal),
                                         Ok(key) => {
+                                            let key = *key.bytes();
                                             let installed = match agent.held.get(checked.kid()) {
                                                 None => {
                                                     agent
                                                         .held
-                                                        .insert(checked.kid().to_owned(), *key);
+                                                        .insert(checked.kid().to_owned(), key);
                                                     Installed::New
                                                 }
-                                                Some(held) if *held == *key => Installed::Same,
+                                                Some(held) if *held == key => Installed::Same,
                                                 Some(_) => Installed::Conflict,
                                             };
                                             Outcome::of_installed(installed)
                                         }
-                                    }
+                                    };
+                                    // The install is durable here: settled.
+                                    agent.book.settle_grant(wire, &outcome);
+                                    outcome
                                 }
                             };
                         grants.push(ItemResult::of(&outcome));

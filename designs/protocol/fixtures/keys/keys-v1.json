@@ -58,6 +58,10 @@
         "host_secret": "33f12d10a63332a050fc9a070b69b9b3b05f9a78f9a5c9bf9dcd8484691eaa50",
         "host_pub": "99af375c3ab19ba105daa464ec83786bd545bf94d7f3044f01d954658ce2358e"
       },
+      "host-b": {
+        "host_secret": "ca45c5a83e71b650829cfbb61f4676189112045e50c50d2ff1896248d34a81f5",
+        "host_pub": "2c1c77d3cf24cfe374c81c29767ce4304b583a457a911f0f0cae34da8f3106c2"
+      },
       "recovery": {
         "sign_seed": "2454f41411a6cd67aff0ba0833f1b7bec16dfe3830d97cc0600feb3505f5b616",
         "sign_pub": "98767c988ff0cf727ae9917811e9c4ed63b7fb48608d4c32688db79f2ed94360"
@@ -71,6 +75,10 @@
       "7a3c9e10": {
         "label": "K-gen-3",
         "secret": "44f6bf2c49660d8025954e67cd0921095e9f17f6f754f0860127d0cdc3a8c3ae"
+      },
+      "5d1f0c24": {
+        "label": "K-gen-4",
+        "secret": "bd84f61bb457df43328392061c9853bddf60d589b41eedafa6f326548de085e1"
       }
     },
     "other_k": {
@@ -534,6 +542,88 @@
       },
       "jcs": "{\"account_id\":\"acct-test-1\",\"action\":\"recovery_veto\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"prev_hash\":\"50006d4a697380c01b8ec1111fd70f498c885b7e7c80f75ba1cf6b938886ccfc\",\"seq\":14,\"signed_at\":1793264014000,\"signer\":\"dev-mac\",\"target\":\"50006d4a697380c01b8ec1111fd70f498c885b7e7c80f75ba1cf6b938886ccfc\",\"type\":\"atem-membership-entry\",\"v\":1}",
       "entry_hash": "995d7dffd60561888f5b0783ad3ac3f3a6f19a4fdc3b4b6bd9bd074a8ba8cd05"
+    },
+    {
+      "label": "K15",
+      "note": "host-b added (generation 1)",
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "995d7dffd60561888f5b0783ad3ac3f3a6f19a4fdc3b4b6bd9bd074a8ba8cd05",
+          "seq": 15,
+          "signed_at": 1793264015000,
+          "signer": "dev-mac",
+          "type": "atem-membership-entry",
+          "v": 1,
+          "action": "add_host",
+          "host": {
+            "host_id": "host-b",
+            "host_key": {
+              "alg": "ed25519",
+              "pub": "LBx3088kz-N0yBwpdnzkMEtYOkV6kR8PDK402o8xBsI"
+            },
+            "host_trust_gen": 1
+          }
+        },
+        "sig": "7wcK7_FvqJ4k1C3jW5tXG0hH7UZVJ0jYTlZqzHztIrcmQfb-yL-4nCJPY1Y38Q8QpMismCiNRHijfEh1KXjhBQ"
+      },
+      "jcs": "{\"account_id\":\"acct-test-1\",\"action\":\"add_host\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"host\":{\"host_id\":\"host-b\",\"host_key\":{\"alg\":\"ed25519\",\"pub\":\"LBx3088kz-N0yBwpdnzkMEtYOkV6kR8PDK402o8xBsI\"},\"host_trust_gen\":1},\"prev_hash\":\"995d7dffd60561888f5b0783ad3ac3f3a6f19a4fdc3b4b6bd9bd074a8ba8cd05\",\"seq\":15,\"signed_at\":1793264015000,\"signer\":\"dev-mac\",\"type\":\"atem-membership-entry\",\"v\":1}",
+      "entry_hash": "e4031577d32ff1d44f01846e27594961dc205606152dd073ddf326796650ca99"
+    },
+    {
+      "label": "K16",
+      "note": "host-b removed: a removed host, never a signer of K statements",
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "e4031577d32ff1d44f01846e27594961dc205606152dd073ddf326796650ca99",
+          "seq": 16,
+          "signed_at": 1793264016000,
+          "signer": "dev-mac",
+          "type": "atem-membership-entry",
+          "v": 1,
+          "action": "remove_host",
+          "host_id": "host-b"
+        },
+        "sig": "uPGHUzzKZNEzvri9ldb98Q4J23OJEIMegeceLOf6_BBJqeut32NWWozbe7sSZ74aOSRgnbtqL5tyU8nYHNMvzg"
+      },
+      "jcs": "{\"account_id\":\"acct-test-1\",\"action\":\"remove_host\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"host_id\":\"host-b\",\"prev_hash\":\"e4031577d32ff1d44f01846e27594961dc205606152dd073ddf326796650ca99\",\"seq\":16,\"signed_at\":1793264016000,\"signer\":\"dev-mac\",\"type\":\"atem-membership-entry\",\"v\":1}",
+      "entry_hash": "cf42fdd7c1a5f3198ce720372d26df6ab542588909434d6e03465cfb97cbdbce"
+    },
+    {
+      "label": "K17",
+      "note": "a second rotation: k_backup kids [KID3, KID2, KID1], KID3 current; KID1, retired by an applied on KID2, never opens again (R-9)",
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "prev_hash": "cf42fdd7c1a5f3198ce720372d26df6ab542588909434d6e03465cfb97cbdbce",
+          "seq": 17,
+          "signed_at": 1793264017000,
+          "signer": "dev-mac",
+          "type": "atem-membership-entry",
+          "v": 1,
+          "action": "k_backup",
+          "k_backup": {
+            "backup_hash": "b13e989e99e7f57a0a61444c3aab9185d7747dc563d19c4cdd984de316734aae",
+            "blob_version": 3,
+            "kids": [
+              "5d1f0c24",
+              "7a3c9e10",
+              "b982533d"
+            ],
+            "recovery_key": {
+              "alg": "ed25519",
+              "pub": "mHZ8mI_wz3J66ZF4EenE7WO3-0hgjUwyaI23ny7ZQ2A"
+            }
+          }
+        },
+        "sig": "XF504FEi37d0VH5bZH-zvKUO7D3KhTQHASsc-FnlGnBQ4yVQ00N14KplXOgcLFlXIfrfqLQRQL9W5yP2kS7OWA"
+      },
+      "jcs": "{\"account_id\":\"acct-test-1\",\"action\":\"k_backup\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"k_backup\":{\"backup_hash\":\"b13e989e99e7f57a0a61444c3aab9185d7747dc563d19c4cdd984de316734aae\",\"blob_version\":3,\"kids\":[\"5d1f0c24\",\"7a3c9e10\",\"b982533d\"],\"recovery_key\":{\"alg\":\"ed25519\",\"pub\":\"mHZ8mI_wz3J66ZF4EenE7WO3-0hgjUwyaI23ny7ZQ2A\"}},\"prev_hash\":\"cf42fdd7c1a5f3198ce720372d26df6ab542588909434d6e03465cfb97cbdbce\",\"seq\":17,\"signed_at\":1793264017000,\"signer\":\"dev-mac\",\"type\":\"atem-membership-entry\",\"v\":1}",
+      "entry_hash": "251603f4b51c463d12db46c9358a43d2898790355b78e7384f0d9275282d681f"
     }
   ],
   "frozen": {
@@ -657,6 +747,43 @@
       "hash": "995d7dffd60561888f5b0783ad3ac3f3a6f19a4fdc3b4b6bd9bd074a8ba8cd05",
       "current_kid": "7a3c9e10",
       "listed": [
+        "7a3c9e10",
+        "b982533d"
+      ],
+      "custodians": [
+        "dev-mac"
+      ]
+    },
+    {
+      "seq": 15,
+      "hash": "e4031577d32ff1d44f01846e27594961dc205606152dd073ddf326796650ca99",
+      "current_kid": "7a3c9e10",
+      "listed": [
+        "7a3c9e10",
+        "b982533d"
+      ],
+      "custodians": [
+        "dev-mac"
+      ]
+    },
+    {
+      "seq": 16,
+      "hash": "cf42fdd7c1a5f3198ce720372d26df6ab542588909434d6e03465cfb97cbdbce",
+      "current_kid": "7a3c9e10",
+      "listed": [
+        "7a3c9e10",
+        "b982533d"
+      ],
+      "custodians": [
+        "dev-mac"
+      ]
+    },
+    {
+      "seq": 17,
+      "hash": "251603f4b51c463d12db46c9358a43d2898790355b78e7384f0d9275282d681f",
+      "current_kid": "5d1f0c24",
+      "listed": [
+        "5d1f0c24",
         "7a3c9e10",
         "b982533d"
       ],
@@ -892,6 +1019,42 @@
       "wire": {
         "statement": "AAAAFWF0ZW0tYWNjb3VudC1zdGF0ZS12MgAAAAthY2N0LXRlc3QtMQAAAAdkZXYtbWFjAAAAA29mZgAAAAg3YTNjOWUxMA==",
         "signature": "n5i/fTllEwthddAuKwlwXCaHV5Oo8igY68qftkLsqzQt9WM33gZYWlX0E30jDjHrJB+zAfO1mWKcCGCrQ1yoxA=="
+      }
+    },
+    {
+      "name": "S20",
+      "note": "host-b (added at 15, removed at 16) named as the signer: on KID2",
+      "signer": "host-b",
+      "statement_hex": "000000156174656d2d6163636f756e742d73746174652d76320000000b616363742d746573742d3100000006686f73742d62000000026f6e000000083761336339653130",
+      "signature_hex": "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+      "state_hash": "f34186816fa96474286976d0d868fd931401b67ee040e2c90832f6cf26df5782",
+      "wire": {
+        "statement": "AAAAFWF0ZW0tYWNjb3VudC1zdGF0ZS12MgAAAAthY2N0LXRlc3QtMQAAAAZob3N0LWIAAAACb24AAAAIN2EzYzllMTA=",
+        "signature": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=="
+      }
+    },
+    {
+      "name": "S21",
+      "note": "dev-mac: enabling KID3",
+      "signer": "dev-mac",
+      "statement_hex": "000000156174656d2d6163636f756e742d73746174652d76320000000b616363742d746573742d31000000076465762d6d616300000008656e61626c696e67000000083564316630633234",
+      "signature_hex": "87040616a1325ca29042d1a01cb68de7a2a101d86da98d989d7bbf45011b5a1c02a7ed63e540a9c4fdd86a75f4207cec98df863697d8381242accecaa58ed836",
+      "state_hash": "b2c22124b0b83ee86e7b381357b6aec64f3f4dc2105d458d747209995ebe962d",
+      "wire": {
+        "statement": "AAAAFWF0ZW0tYWNjb3VudC1zdGF0ZS12MgAAAAthY2N0LXRlc3QtMQAAAAdkZXYtbWFjAAAACGVuYWJsaW5nAAAACDVkMWYwYzI0",
+        "signature": "hwQGFqEyXKKQQtGgHLaN56KhAdhtqY2YnXu/RQEbWhwCp+1j5UCpxP3YanX0IHzsmN+GNpfYOBJCrM7KpY7YNg=="
+      }
+    },
+    {
+      "name": "S22",
+      "note": "dev-mac: on KID3",
+      "signer": "dev-mac",
+      "statement_hex": "000000156174656d2d6163636f756e742d73746174652d76320000000b616363742d746573742d31000000076465762d6d6163000000026f6e000000083564316630633234",
+      "signature_hex": "8375eaabf7dd081f17b1ea7b9bed82be65a2b47bbd03290cdf700f5ff52b462373f71ca700e14fd76ab7cc7783d4fc939055619dcc2767d4f76eb7ba0e643668",
+      "state_hash": "6d8b69a5b97ed3ec121b906a9c8b0701ceb96a5b12bf203737a6a9c9ad4cbd65",
+      "wire": {
+        "statement": "AAAAFWF0ZW0tYWNjb3VudC1zdGF0ZS12MgAAAAthY2N0LXRlc3QtMQAAAAdkZXYtbWFjAAAAAm9uAAAACDVkMWYwYzI0",
+        "signature": "g3Xqq/fdCB8Xsep7m+2CvmWitHu9AykM33APX/UrRiNz9xynAOFP12q3zHeD1PyTkFVhncwnZ9T3bre6DmQ2aA=="
       }
     },
     {
@@ -1292,24 +1455,24 @@
     },
     {
       "name": "G14",
-      "note": "G2's statement with its signature's high S",
+      "note": "G2's statement and seal with its signature's high S",
       "signer": "dev-mac",
       "kid": "7a3c9e10",
-      "ikm_label": "G14",
-      "ikmE_hex": "442bc13cebb746d33c20dc938305c87cd4d759ef196bf195eb83d464c0c3b438",
+      "ikm_label": "G2",
+      "ikmE_hex": "2c06e81206b29be72c6349174cf97c1894215b2725e9f214110fb38f14186ca8",
       "info_hex": "000000126174656d2d6772616e742d696e666f2d76320000000b616363742d746573742d3100000006686f73742d6100000020e18406e4e42c85e993210ffe3484ed111fac37bfa8c1fceb00eb207014863d3b000000083761336339653130",
-      "statement_hex": "0000000d6174656d2d6772616e742d76320000000b616363742d746573742d31000000076465762d6d616300000006686f73742d6100000020e18406e4e42c85e993210ffe3484ed111fac37bfa8c1fceb00eb207014863d3b00000008376133633965313000000020f6d5a5cb17100dae9830322873a80c5357af19faa7e8bebea884776fbc325050",
+      "statement_hex": "0000000d6174656d2d6772616e742d76320000000b616363742d746573742d31000000076465762d6d616300000006686f73742d6100000020e18406e4e42c85e993210ffe3484ed111fac37bfa8c1fceb00eb207014863d3b00000008376133633965313000000020a265ead1ad5d977281a078055bafd531229f19cc734389e10682d6c70db2f8fe",
       "signature_hex": "23fbc0994a860a41bab2049315b1a47a07158d6c8392adefdd28c6af42976f1598225853b7495e43fb4a5fe7ca5857e8dbcfb51423ced59646b4ad909ab039ca",
-      "encapped_key_hex": "2c84d868e3ac877f112766746a25e8061d694a99b6085eb2e0447cdceeb35a62",
-      "ciphertext_hex": "08df8db8a7fb1bf4f94735c3530424a9830dac0682460d71529308f9ef9a5a0d85c54cfbb48b478a2b3c4abba93834e4",
-      "sealed_hash": "f6d5a5cb17100dae9830322873a80c5357af19faa7e8bebea884776fbc325050",
+      "encapped_key_hex": "c5ae8696b0842ae75e80467c8c15f4f4460ee6e47d4b2a41c47da298d1bf335c",
+      "ciphertext_hex": "2ce13de8c28267bcbfb8bf0577f476963fb3388b4769328d83f28ff9f020ba9c49ca15f02b66840a70b3d4a45cab0b20",
+      "sealed_hash": "a265ead1ad5d977281a078055bafd531229f19cc734389e10682d6c70db2f8fe",
       "wire": {
         "grant": {
-          "statement": "AAAADWF0ZW0tZ3JhbnQtdjIAAAALYWNjdC10ZXN0LTEAAAAHZGV2LW1hYwAAAAZob3N0LWEAAAAg4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTsAAAAIN2EzYzllMTAAAAAg9tWlyxcQDa6YMDIoc6gMU1evGfqn6L6+qIR3b7wyUFA=",
+          "statement": "AAAADWF0ZW0tZ3JhbnQtdjIAAAALYWNjdC10ZXN0LTEAAAAHZGV2LW1hYwAAAAZob3N0LWEAAAAg4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTsAAAAIN2EzYzllMTAAAAAgomXq0a1dl3KBoHgFW6/VMSKfGcxzQ4nhBoLWxw2y+P4=",
           "signature": "I/vAmUqGCkG6sgSTFbGkegcVjWyDkq3v3SjGr0KXbxWYIlhTt0leQ/tKX+fKWFfo28+1FCPO1ZZGtK2QmrA5yg=="
         },
-        "encapped_key": "LITYaOOsh38RJ2Z0aiXoBh1pSpm2CF6y4ER83O6zWmI=",
-        "ciphertext": "CN+NuKf7G/T5RzXDUwQkqYMNrAaCRg1xUpMI+e+aWg2FxUz7tItHiis8SrupODTk"
+        "encapped_key": "xa6GlrCEKudegEZ8jBX09EYO5uR9SypBxH2imNG/M1w=",
+        "ciphertext": "LOE96MKCZ7y/uL8Fd/R2lj+zOItHaTKNg/KP+fAgupxJyhXwK2aECnCz1KRcqwsg"
       }
     },
     {
@@ -1332,6 +1495,50 @@
         },
         "encapped_key": "FxjXL7gN6In9+1ZFqY/D5tCKUUGiFrSVW+n2pGzh4yk=",
         "ciphertext": "Z6o0+RTYAEB13n02B662WQEbXe3UI16pKCTbftQJVZQDQrp0Isl34rAQsIIG6WRO"
+      }
+    },
+    {
+      "name": "G16",
+      "note": "dev-mac grants KID3's K to host-a",
+      "signer": "dev-mac",
+      "kid": "5d1f0c24",
+      "ikm_label": "G16",
+      "ikmE_hex": "9f7bfbd00183cab10483d7dfbe60e5d2b9af2124f43ace4ffcff3f274c349a68",
+      "info_hex": "000000126174656d2d6772616e742d696e666f2d76320000000b616363742d746573742d3100000006686f73742d6100000020e18406e4e42c85e993210ffe3484ed111fac37bfa8c1fceb00eb207014863d3b000000083564316630633234",
+      "statement_hex": "0000000d6174656d2d6772616e742d76320000000b616363742d746573742d31000000076465762d6d616300000006686f73742d6100000020e18406e4e42c85e993210ffe3484ed111fac37bfa8c1fceb00eb207014863d3b00000008356431663063323400000020be0c44f4c6caa222661d662d164acd184af987751082ca2e34260df46cd5b7eb",
+      "signature_hex": "1421744e9f028d3dc2caf84a93d681c15a9fae7ffb6c80cd1097bbaf2713ddfb01584d0fab7680862c01d80dc49b96be7dd5b4e1139b6e38940166558c0e43fd",
+      "encapped_key_hex": "8f55900e8e7781b1cd5523afc01964f5257262412a29e676eee004776c220a52",
+      "ciphertext_hex": "24b41bfcfeba7cb996ebede47de245a29f74d45bb2936f3c2308d468b388e76717c84bd780a067d2bc8f47f748d3a358",
+      "sealed_hash": "be0c44f4c6caa222661d662d164acd184af987751082ca2e34260df46cd5b7eb",
+      "wire": {
+        "grant": {
+          "statement": "AAAADWF0ZW0tZ3JhbnQtdjIAAAALYWNjdC10ZXN0LTEAAAAHZGV2LW1hYwAAAAZob3N0LWEAAAAg4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTsAAAAINWQxZjBjMjQAAAAgvgxE9MbKoiJmHWYtFkrNGEr5h3UQgsouNCYN9GzVt+s=",
+          "signature": "FCF0Tp8CjT3CyvhKk9aBwVqfrn/7bIDNEJe7rycT3fsBWE0Pq3aAhiwB2A3Em5a+fdW04RObbjiUAWZVjA5D/Q=="
+        },
+        "encapped_key": "j1WQDo53gbHNVSOvwBlk9SVyYkEqKeZ27uAEd2wiClI=",
+        "ciphertext": "JLQb/P66fLmW6+3kfeJFop901Fuyk288IwjUaLOI52cXyEvXgKBn0ryPR/dI06NY"
+      }
+    },
+    {
+      "name": "G17",
+      "note": "KID2's K sealed to host-a's device key under v1's info (atem-grant-info-v1), the v2 statement naming that seal: the seal doesn't open under v2's info (R-2)",
+      "signer": "dev-mac",
+      "kid": "7a3c9e10",
+      "ikm_label": "G17",
+      "ikmE_hex": "d7882cc50ccec1ab9f153e7655b7b3a7b99d86af855433528a45ac4a60ceff41",
+      "info_hex": "000000126174656d2d6772616e742d696e666f2d76310000000b616363742d746573742d31000000014b00000006686f73742d6100000020e18406e4e42c85e993210ffe3484ed111fac37bfa8c1fceb00eb207014863d3b00000008376133633965313000000000",
+      "statement_hex": "0000000d6174656d2d6772616e742d76320000000b616363742d746573742d31000000076465762d6d616300000006686f73742d6100000020e18406e4e42c85e993210ffe3484ed111fac37bfa8c1fceb00eb207014863d3b00000008376133633965313000000020c0dc3b3f8baf5b842ae71591e655baca76aacae999c15fa04bf45c934577ed59",
+      "signature_hex": "4bfd9d88eb25d1c8823178c50b9d089cf12ba827d56604db5dfc667b189c96704af85d685a884723cbf471fe67f206b111ba85b6ae2084b6dec2de58099a2f79",
+      "encapped_key_hex": "1e4a63e897e512b2181db692cf584b75f3d0478a2ddb9ba61a0c77ff7bff7973",
+      "ciphertext_hex": "3bb96e4a9489d7be9266aaeb3c49b10e4998e9f3b633ae94a02bee957dcd834210df1c96092c7433dd42c84afeba7f9b",
+      "sealed_hash": "c0dc3b3f8baf5b842ae71591e655baca76aacae999c15fa04bf45c934577ed59",
+      "wire": {
+        "grant": {
+          "statement": "AAAADWF0ZW0tZ3JhbnQtdjIAAAALYWNjdC10ZXN0LTEAAAAHZGV2LW1hYwAAAAZob3N0LWEAAAAg4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTsAAAAIN2EzYzllMTAAAAAgwNw7P4uvW4Qq5xWR5lW6ynaqyumZwV+gS/Rck0V37Vk=",
+          "signature": "S/2diOsl0ciCMXjFC50InPErqCfVZgTbXfxmexiclnBK+F1oWohHI8v0cf5n8gaxEbqFtq4ghLbewt5YCZoveQ=="
+        },
+        "encapped_key": "Hkpj6JflErIYHbaSz1hLdfPQR4ot25umGgx3/3v/eXM=",
+        "ciphertext": "O7luSpSJ176SZqrrPEmxDkmY6fO2M66UoCvulX3Ng0IQ3xyWCSx0M91CyEr+un+b"
       }
     }
   ],
@@ -1470,6 +1677,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 7,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 7,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 7,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 7,
@@ -1573,6 +1801,20 @@
       "head": 7,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 7,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 7,
+      "outcome": "pending",
+      "code": "kid_not_listed"
     },
     {
       "item": "S1",
@@ -1708,6 +1950,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 8,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 8,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 8,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 8,
@@ -1813,6 +2076,20 @@
       "head": 8,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 8,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 8,
+      "outcome": "pending",
+      "code": "kid_not_listed"
     },
     {
       "item": "S1",
@@ -1948,6 +2225,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 9,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 9,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 9,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 9,
@@ -2052,6 +2350,20 @@
       "head": 9,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 9,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 9,
+      "outcome": "pending",
+      "code": "kid_not_listed"
     },
     {
       "item": "S1",
@@ -2187,6 +2499,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 10,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 10,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 10,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 10,
@@ -2291,6 +2624,20 @@
       "head": 10,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 10,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 10,
+      "outcome": "pending",
+      "code": "kid_not_listed"
     },
     {
       "item": "S1",
@@ -2426,6 +2773,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 11,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 11,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 11,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 11,
@@ -2535,6 +2903,21 @@
       "head": 11,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 11,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 11,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
     },
     {
       "item": "S1",
@@ -2670,6 +3053,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 12,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 12,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 12,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 12,
@@ -2778,6 +3182,21 @@
       "head": 12,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 12,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 12,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
     },
     {
       "item": "S1",
@@ -2913,6 +3332,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 13,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 13,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 13,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 13,
@@ -3021,6 +3461,21 @@
       "head": 13,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 13,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 13,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
     },
     {
       "item": "S1",
@@ -3156,6 +3611,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": 14,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 14,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 14,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": 14,
@@ -3264,6 +3740,859 @@
       "head": 14,
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 14,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 14,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "S1",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S2",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S3",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S4",
+      "kind": "state",
+      "head": 15,
+      "outcome": "ok",
+      "code": null
+    },
+    {
+      "item": "S5",
+      "kind": "state",
+      "head": 15,
+      "outcome": "ok",
+      "code": null
+    },
+    {
+      "item": "S6",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S7",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_p256"
+    },
+    {
+      "item": "S8",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S9",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "S10",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "S11",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "S12",
+      "kind": "state",
+      "head": 15,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S13",
+      "kind": "state",
+      "head": 15,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S14",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "S15",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S16",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S17",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S18",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S19",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "S20",
+      "kind": "state",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 15,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 15,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G1",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "ok",
+      "code": null,
+      "opened": "b982533d"
+    },
+    {
+      "item": "G2",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "ok",
+      "code": null,
+      "opened": "7a3c9e10"
+    },
+    {
+      "item": "G3",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "G4",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G5",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G6",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G7",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "G8",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "G9",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "ok",
+      "code": null,
+      "opened": "7a3c9e10"
+    },
+    {
+      "item": "G10",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "G11",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G12",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "signer_not_p256"
+    },
+    {
+      "item": "G13",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "G14",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "G15",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 15,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "S1",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S2",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S3",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S4",
+      "kind": "state",
+      "head": 16,
+      "outcome": "ok",
+      "code": null
+    },
+    {
+      "item": "S5",
+      "kind": "state",
+      "head": 16,
+      "outcome": "ok",
+      "code": null
+    },
+    {
+      "item": "S6",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S7",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_p256"
+    },
+    {
+      "item": "S8",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S9",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "S10",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "S11",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "S12",
+      "kind": "state",
+      "head": 16,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S13",
+      "kind": "state",
+      "head": 16,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S14",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "S15",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S16",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S17",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S18",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S19",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "S20",
+      "kind": "state",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 16,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 16,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G1",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "ok",
+      "code": null,
+      "opened": "b982533d"
+    },
+    {
+      "item": "G2",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "ok",
+      "code": null,
+      "opened": "7a3c9e10"
+    },
+    {
+      "item": "G3",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "G4",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G5",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G6",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G7",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "G8",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "G9",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "ok",
+      "code": null,
+      "opened": "7a3c9e10"
+    },
+    {
+      "item": "G10",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "G11",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G12",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "signer_not_p256"
+    },
+    {
+      "item": "G13",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "G14",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "G15",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 16,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "S1",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S2",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S3",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S4",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S5",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "not_current_kid"
+    },
+    {
+      "item": "S6",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S7",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_p256"
+    },
+    {
+      "item": "S8",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S9",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "S10",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "S11",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "S12",
+      "kind": "state",
+      "head": 17,
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S13",
+      "kind": "state",
+      "head": 17,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S14",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "S15",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S16",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S17",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S18",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S19",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "S20",
+      "kind": "state",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": 17,
+      "outcome": "ok",
+      "code": null
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": 17,
+      "outcome": "ok",
+      "code": null
+    },
+    {
+      "item": "G1",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "ok",
+      "code": null,
+      "opened": "b982533d"
+    },
+    {
+      "item": "G2",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "ok",
+      "code": null,
+      "opened": "7a3c9e10"
+    },
+    {
+      "item": "G3",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "G4",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G5",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G6",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G7",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "G8",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
+    },
+    {
+      "item": "G9",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "ok",
+      "code": null,
+      "opened": "7a3c9e10"
+    },
+    {
+      "item": "G10",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_manager"
+    },
+    {
+      "item": "G11",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "mismatch"
+    },
+    {
+      "item": "G12",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "signer_not_p256"
+    },
+    {
+      "item": "G13",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "G14",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "bad_signature"
+    },
+    {
+      "item": "G15",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "refused",
+      "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "ok",
+      "code": null,
+      "opened": "5d1f0c24"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": 17,
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
     },
     {
       "item": "S1",
@@ -3399,6 +4728,27 @@
       "code": "malformed"
     },
     {
+      "item": "S20",
+      "kind": "state",
+      "head": "frozen-11",
+      "outcome": "pending",
+      "code": "signer_unknown"
+    },
+    {
+      "item": "S21",
+      "kind": "state",
+      "head": "frozen-11",
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "S22",
+      "kind": "state",
+      "head": "frozen-11",
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
       "item": "G1",
       "kind": "grant",
       "head": "frozen-11",
@@ -3508,6 +4858,21 @@
       "head": "frozen-11",
       "outcome": "refused",
       "code": "malformed"
+    },
+    {
+      "item": "G16",
+      "kind": "grant",
+      "head": "frozen-11",
+      "outcome": "pending",
+      "code": "kid_not_listed"
+    },
+    {
+      "item": "G17",
+      "kind": "grant",
+      "head": "frozen-11",
+      "outcome": "ok",
+      "code": null,
+      "opened": "open_failed"
     }
   ],
   "books": [
@@ -3530,6 +4895,7 @@
               "listed": [
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [],
@@ -3569,6 +4935,7 @@
               "listed": [
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [
@@ -3610,6 +4977,7 @@
               "listed": [
                 "b982533d"
               ],
+              "retired": [],
               "state": "enabling",
               "locked": false,
               "held": [
@@ -3684,6 +5052,7 @@
               "listed": [
                 "b982533d"
               ],
+              "retired": [],
               "state": "on",
               "locked": false,
               "held": [
@@ -3754,6 +5123,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [
@@ -3797,6 +5167,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [
@@ -3841,6 +5212,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": "enabling",
               "locked": false,
               "held": [
@@ -3894,6 +5266,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": "enabling",
               "locked": false,
               "held": [
@@ -3936,6 +5309,9 @@
               "current_kid": "7a3c9e10",
               "listed": [
                 "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [
                 "b982533d"
               ],
               "state": "on",
@@ -4020,6 +5396,7 @@
               "listed": [
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [],
@@ -4066,6 +5443,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": "enabling",
               "locked": false,
               "held": [],
@@ -4135,6 +5513,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": "enabling",
               "locked": false,
               "held": [
@@ -4206,6 +5585,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": true,
               "held": [],
@@ -4264,6 +5644,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [
@@ -4412,12 +5793,44 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [],
               "lacking": "7a3c9e10",
               "need": "grant",
               "pending": 8
+            },
+            "may_seal": false,
+            "may_open": {
+              "7a3c9e10": false,
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "status",
+          "head": 11,
+          "now": 1793350900001,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 11,
+                "hash": "572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64"
+              },
+              "current_kid": "7a3c9e10",
+              "listed": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [],
+              "state": null,
+              "locked": false,
+              "held": [],
+              "lacking": "7a3c9e10",
+              "need": "grant",
+              "pending": 7
             },
             "may_seal": false,
             "may_open": {
@@ -4474,6 +5887,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [],
@@ -4587,6 +6001,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [],
@@ -4617,6 +6032,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": null,
               "locked": false,
               "held": [],
@@ -4669,6 +6085,7 @@
                 "7a3c9e10",
                 "b982533d"
               ],
+              "retired": [],
               "state": "enabling",
               "locked": false,
               "held": [
@@ -4683,6 +6100,583 @@
               "7a3c9e10": true,
               "b982533d": false
             }
+          }
+        }
+      ]
+    },
+    {
+      "name": "retired",
+      "note": "R-9: an applied on retires every kid listed after its own, for good: KID1 stays refused through the next rotation, KID2 opens until on KID3",
+      "steps": [
+        {
+          "op": "offer_grant",
+          "head": 8,
+          "item": "G1",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "offer_state",
+          "head": 8,
+          "item": "S2",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "list_moved",
+          "head": 11,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "states": [],
+            "grants": [],
+            "dropped": []
+          }
+        },
+        {
+          "op": "offer_grant",
+          "head": 11,
+          "item": "G2",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "offer_state",
+          "head": 11,
+          "item": "S4",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "status",
+          "head": 11,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 11,
+                "hash": "572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64"
+              },
+              "current_kid": "7a3c9e10",
+              "listed": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [],
+              "state": "enabling",
+              "locked": false,
+              "held": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "lacking": null,
+              "need": null,
+              "pending": 0
+            },
+            "may_seal": true,
+            "may_open": {
+              "7a3c9e10": true,
+              "b982533d": true
+            }
+          }
+        },
+        {
+          "op": "offer_state",
+          "head": 11,
+          "item": "S5",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "status",
+          "head": 11,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 11,
+                "hash": "572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64"
+              },
+              "current_kid": "7a3c9e10",
+              "listed": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [
+                "b982533d"
+              ],
+              "state": "on",
+              "locked": false,
+              "held": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "lacking": null,
+              "need": null,
+              "pending": 0
+            },
+            "may_seal": true,
+            "may_open": {
+              "7a3c9e10": true,
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "list_moved",
+          "head": 17,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "states": [],
+            "grants": [],
+            "dropped": []
+          }
+        },
+        {
+          "op": "status",
+          "head": 17,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 17,
+                "hash": "251603f4b51c463d12db46c9358a43d2898790355b78e7384f0d9275282d681f"
+              },
+              "current_kid": "5d1f0c24",
+              "listed": [
+                "5d1f0c24",
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [
+                "b982533d"
+              ],
+              "state": null,
+              "locked": false,
+              "held": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "lacking": "5d1f0c24",
+              "need": "grant",
+              "pending": 0
+            },
+            "may_seal": false,
+            "may_open": {
+              "5d1f0c24": false,
+              "7a3c9e10": true,
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "offer_grant",
+          "head": 17,
+          "item": "G16",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "offer_state",
+          "head": 17,
+          "item": "S21",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "status",
+          "head": 17,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 17,
+                "hash": "251603f4b51c463d12db46c9358a43d2898790355b78e7384f0d9275282d681f"
+              },
+              "current_kid": "5d1f0c24",
+              "listed": [
+                "5d1f0c24",
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [
+                "b982533d"
+              ],
+              "state": "enabling",
+              "locked": false,
+              "held": [
+                "5d1f0c24",
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "lacking": null,
+              "need": null,
+              "pending": 0
+            },
+            "may_seal": true,
+            "may_open": {
+              "5d1f0c24": true,
+              "7a3c9e10": true,
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "offer_state",
+          "head": 17,
+          "item": "S22",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "status",
+          "head": 17,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 17,
+                "hash": "251603f4b51c463d12db46c9358a43d2898790355b78e7384f0d9275282d681f"
+              },
+              "current_kid": "5d1f0c24",
+              "listed": [
+                "5d1f0c24",
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "state": "on",
+              "locked": false,
+              "held": [
+                "5d1f0c24",
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "lacking": null,
+              "need": null,
+              "pending": 0
+            },
+            "may_seal": true,
+            "may_open": {
+              "5d1f0c24": true,
+              "7a3c9e10": false,
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "offer_grant",
+          "head": 17,
+          "item": "G1",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "duplicate",
+            "code": null
+          }
+        },
+        {
+          "op": "status",
+          "head": 17,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 17,
+                "hash": "251603f4b51c463d12db46c9358a43d2898790355b78e7384f0d9275282d681f"
+              },
+              "current_kid": "5d1f0c24",
+              "listed": [
+                "5d1f0c24",
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "state": "on",
+              "locked": false,
+              "held": [
+                "5d1f0c24",
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "lacking": null,
+              "need": null,
+              "pending": 0
+            },
+            "may_seal": true,
+            "may_open": {
+              "5d1f0c24": true,
+              "7a3c9e10": false,
+              "b982533d": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "removed-signer",
+      "note": "a pending item whose signer is removed by the time it is judged again: refused at the new head, never applied on its old judgement",
+      "steps": [
+        {
+          "op": "offer_state",
+          "head": 9,
+          "item": "S6",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "pending",
+            "code": "signer_unknown"
+          }
+        },
+        {
+          "op": "offer_grant",
+          "head": 9,
+          "item": "G3",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "pending",
+            "code": "signer_unknown"
+          }
+        },
+        {
+          "op": "status",
+          "head": 9,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 9,
+                "hash": "9c7c8509c2e31546bb4953bd5609617d775a7f678e3df82ed5a7d870ff7170d7"
+              },
+              "current_kid": "b982533d",
+              "listed": [
+                "b982533d"
+              ],
+              "retired": [],
+              "state": null,
+              "locked": false,
+              "held": [],
+              "lacking": "b982533d",
+              "need": "grant",
+              "pending": 2
+            },
+            "may_seal": false,
+            "may_open": {
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "list_moved",
+          "head": 12,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "states": [
+              [
+                "S6",
+                "refused",
+                "signer_not_manager"
+              ]
+            ],
+            "grants": [
+              [
+                "G3",
+                "refused",
+                "signer_not_manager"
+              ]
+            ],
+            "dropped": []
+          }
+        },
+        {
+          "op": "status",
+          "head": 12,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 12,
+                "hash": "76b3b9151197d805dd2f757afac949c66c322c7b9a64aeff8ddcd1052dc40b8a"
+              },
+              "current_kid": "7a3c9e10",
+              "listed": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [],
+              "state": null,
+              "locked": false,
+              "held": [],
+              "lacking": "7a3c9e10",
+              "need": "grant",
+              "pending": 0
+            },
+            "may_seal": false,
+            "may_open": {
+              "7a3c9e10": false,
+              "b982533d": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "settled",
+      "note": "a pending grant offered again and opened: settled, no pending copy left",
+      "steps": [
+        {
+          "op": "offer_grant",
+          "head": 10,
+          "item": "G2",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "pending",
+            "code": "kid_not_listed"
+          }
+        },
+        {
+          "op": "status",
+          "head": 10,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 10,
+                "hash": "195469be753542606632686a9d121fa06cd7a6f63449f591427de94eeb731e36"
+              },
+              "current_kid": "b982533d",
+              "listed": [
+                "b982533d"
+              ],
+              "retired": [],
+              "state": null,
+              "locked": false,
+              "held": [],
+              "lacking": "b982533d",
+              "need": "grant",
+              "pending": 1
+            },
+            "may_seal": false,
+            "may_open": {
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "offer_grant",
+          "head": 11,
+          "item": "G2",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "applied",
+            "code": null
+          }
+        },
+        {
+          "op": "status",
+          "head": 11,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 11,
+                "hash": "572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64"
+              },
+              "current_kid": "7a3c9e10",
+              "listed": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [],
+              "state": null,
+              "locked": false,
+              "held": [
+                "7a3c9e10"
+              ],
+              "lacking": null,
+              "need": "state",
+              "pending": 0
+            },
+            "may_seal": false,
+            "may_open": {
+              "7a3c9e10": true,
+              "b982533d": false
+            }
+          }
+        },
+        {
+          "op": "list_moved",
+          "head": 11,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "states": [],
+            "grants": [],
+            "dropped": []
+          }
+        },
+        {
+          "op": "offer_grant",
+          "head": 11,
+          "item": "G17",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "outcome": "refused",
+            "code": "open_failed"
           }
         }
       ]
@@ -4877,6 +6871,66 @@
         "name": "v_2",
         "text": "{\"type\":\"session\",\"data\":{\"v\":2,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
         "valid": false
+      },
+      {
+        "name": "need_while_locked",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":true,\"held\":[],\"lacking\":null,\"state\":null,\"need\":\"grant\",\"pending\":0,\"migration\":null}}",
+        "valid": false
+      },
+      {
+        "name": "lacking_while_locked",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":true,\"held\":[],\"lacking\":\"7a3c9e10\",\"state\":null,\"need\":null,\"pending\":0,\"migration\":null}}",
+        "valid": false
+      },
+      {
+        "name": "a_migration_without_a_state",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":null,\"need\":null,\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
+      },
+      {
+        "name": "a_migration_of_another_kid",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":0,\"migration\":{\"kid\":\"b982533d\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
+      },
+      {
+        "name": "a_state_without_a_current_kid",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":7,\"hash\":\"57ee172191b2be3d09fc135a80470ab2a698e88877e6bd20d532b17319af9cad\"},\"current_kid\":null,\"locked\":false,\"held\":[],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":null,\"pending\":0,\"migration\":null}}",
+        "valid": false
+      },
+      {
+        "name": "a_need_without_a_current_kid",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":7,\"hash\":\"57ee172191b2be3d09fc135a80470ab2a698e88877e6bd20d532b17319af9cad\"},\"current_kid\":null,\"locked\":false,\"held\":[],\"lacking\":null,\"state\":null,\"need\":\"grant\",\"pending\":0,\"migration\":null}}",
+        "valid": false
+      },
+      {
+        "name": "lacking_without_a_current_kid",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":7,\"hash\":\"57ee172191b2be3d09fc135a80470ab2a698e88877e6bd20d532b17319af9cad\"},\"current_kid\":null,\"locked\":false,\"held\":[],\"lacking\":\"7a3c9e10\",\"state\":null,\"need\":null,\"pending\":0,\"migration\":null}}",
+        "valid": false
+      },
+      {
+        "name": "a_migration_without_a_current_kid",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":7,\"hash\":\"57ee172191b2be3d09fc135a80470ab2a698e88877e6bd20d532b17319af9cad\"},\"current_kid\":null,\"locked\":false,\"held\":[],\"lacking\":null,\"state\":null,\"need\":null,\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
+      },
+      {
+        "name": "pending_negative",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":-1,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
+      },
+      {
+        "name": "pending_a_string",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":\"1\",\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
+      },
+      {
+        "name": "pending_a_bool",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":true,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
+      },
+      {
+        "name": "pending_a_float",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":0.5,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
       }
     ],
     "key_put": [
@@ -5051,6 +7105,26 @@
         "name": "no_item",
         "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_put_result\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"grants\":[]}}",
         "valid": false
+      },
+      {
+        "name": "applied_with_a_null_code",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_put_result\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"state\":{\"outcome\":\"applied\"},\"grants\":[{\"outcome\":\"pending\",\"code\":\"locked\"},{\"outcome\":\"applied\",\"code\":null}]}}",
+        "valid": false
+      },
+      {
+        "name": "duplicate_with_a_null_detail",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_put_result\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"state\":{\"outcome\":\"applied\"},\"grants\":[{\"outcome\":\"pending\",\"code\":\"locked\"},{\"outcome\":\"duplicate\",\"detail\":null}]}}",
+        "valid": false
+      },
+      {
+        "name": "pending_with_a_null_code",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_put_result\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"state\":{\"outcome\":\"applied\"},\"grants\":[{\"outcome\":\"pending\",\"code\":null},{\"outcome\":\"applied\"}]}}",
+        "valid": false
+      },
+      {
+        "name": "a_null_detail",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_put_result\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"state\":{\"outcome\":\"applied\"},\"grants\":[{\"outcome\":\"pending\",\"code\":\"locked\",\"detail\":null},{\"outcome\":\"applied\"}]}}",
+        "valid": false
       }
     ],
     "answers": [
@@ -5125,6 +7199,8 @@
         "k_kid": "7a3c9e10",
         "account": "acct-test-1",
         "device_id": "host-a",
+        "kid": "7a3c9e10",
+        "state_hash": "605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92",
         "verified": true
       },
       {
@@ -5132,6 +7208,8 @@
         "k_kid": "b982533d",
         "account": "acct-test-1",
         "device_id": "host-a",
+        "kid": "7a3c9e10",
+        "state_hash": "605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92",
         "verified": false
       },
       {
@@ -5139,6 +7217,8 @@
         "k_kid": "7a3c9e10",
         "account": "acct-test-1",
         "device_id": "host-b",
+        "kid": "7a3c9e10",
+        "state_hash": "605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92",
         "verified": false
       },
       {
@@ -5146,6 +7226,26 @@
         "k_kid": "7a3c9e10",
         "account": "acct-test-2",
         "device_id": "host-a",
+        "kid": "7a3c9e10",
+        "state_hash": "605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92",
+        "verified": false
+      },
+      {
+        "report": "R1",
+        "k_kid": "7a3c9e10",
+        "account": "acct-test-1",
+        "device_id": "host-a",
+        "kid": "7a3c9e10",
+        "state_hash": "2a3d6c461c009f961516494cf95b236fcf0320346081f1730e438feaefbd4b50",
+        "verified": false
+      },
+      {
+        "report": "R1",
+        "k_kid": "7a3c9e10",
+        "account": "acct-test-1",
+        "device_id": "host-a",
+        "kid": "b982533d",
+        "state_hash": "605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92",
         "verified": false
       },
       {
@@ -5153,7 +7253,18 @@
         "k_kid": "b982533d",
         "account": "acct-test-1",
         "device_id": "host-a",
+        "kid": "b982533d",
+        "state_hash": "2a3d6c461c009f961516494cf95b236fcf0320346081f1730e438feaefbd4b50",
         "verified": true
+      },
+      {
+        "report": "R2",
+        "k_kid": "b982533d",
+        "account": "acct-test-1",
+        "device_id": "host-a",
+        "kid": "7a3c9e10",
+        "state_hash": "605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92",
+        "verified": false
       }
     ]
   }

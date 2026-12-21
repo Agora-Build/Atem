@@ -209,7 +209,7 @@ fn status_at_11(chain: &KeysChain, kids: &[&str], counting: Option<KeyMode>) -> 
             );
         }
     }
-    book.status(chain.at(11), &held(kids), false)
+    book.status(chain.at(11), &held(kids), false, JUDGE_NOW)
 }
 
 #[test]
@@ -259,14 +259,14 @@ fn key_info_is_read_exactly() {
     assert_eq!(data["migration"], report.to_json());
     assert_eq!(KeyInfo::from_data(&data), Ok(info.clone()));
     // No key yet.
-    let none = KeyBook::new(ACCOUNT).status(chain.at(7), &held(&[]), false);
+    let none = KeyBook::new(ACCOUNT).status(chain.at(7), &held(&[]), false, JUDGE_NOW);
     let info_none = KeyInfo::of_status(RE, HOST, &host_device_pub(), &none, None).unwrap();
     assert_eq!(
         KeyInfo::from_data(&info_none.to_json()["data"]),
         Ok(info_none)
     );
     // Locked.
-    let locked = KeyBook::new(ACCOUNT).status(chain.at(11), &held(&[KID2]), true);
+    let locked = KeyBook::new(ACCOUNT).status(chain.at(11), &held(&[KID2]), true, JUDGE_NOW);
     let info_locked = KeyInfo::of_status(RE, HOST, &host_device_pub(), &locked, None).unwrap();
     assert!(info_locked.locked);
     assert_eq!(
@@ -411,8 +411,21 @@ fn item_results_follow_the_outcome() {
     let pending = ItemResult::of(&Outcome::Pending(KeyCode::KidNotListed));
     assert_eq!(
         pending.to_json(),
-        json!({"outcome": "pending", "code": "kid_not_listed"})
+        json!({"outcome": "pending", "code": "kid_not_listed",
+               "detail": "the kid isn't in the host's newest k_backup yet: kept, judged again as the list moves"})
     );
+    // Each pending code says why it waits, in service text.
+    for code in [
+        KeyCode::SignerUnknown,
+        KeyCode::KidNotListed,
+        KeyCode::Locked,
+    ] {
+        let detail = ItemResult::of(&Outcome::Pending(code)).detail.unwrap();
+        assert!(
+            atem_client::host_route::service_text_ok(&detail),
+            "{detail}"
+        );
+    }
     let refused = ItemResult::of(&Outcome::Refused(KeyRefusal::new(
         KeyCode::BadSignature,
         "the signature doesn't verify",
@@ -624,7 +637,7 @@ fn key_info_serves_the_books_migration_report() {
         &state_hash(&enabling.statement),
     );
     book.keep_migration(list, report.clone()).unwrap();
-    let status = book.status(list, &held(&[KID2]), false);
+    let status = book.status(list, &held(&[KID2]), false, JUDGE_NOW);
     assert_eq!(status.need, Some(KeyNeed::On));
     let info =
         KeyInfo::of_status(RE, HOST, &host_device_pub(), &status, book.migration(list)).unwrap();
@@ -1282,7 +1295,8 @@ fn the_key_book() {
 
 /// The relay's ledger: acknowledged by identity; scheduled from each hint's
 /// signed `created_at`; the resolved hint replaces what went, collapsing on
-/// the `need_id`.
+/// the host's collapse id (stable across its episodes, never the
+/// `need_id`), and an episode is forgotten once its hints are stale.
 #[test]
 fn the_key_relay_ledger() {
     let chain = KeysChain::build();
@@ -1321,8 +1335,25 @@ fn the_key_relay_ledger() {
             .iter()
             .map(|p| (p.device_id.as_str(), p.kind, p.collapse_id.as_str()))
             .collect::<Vec<_>>(),
-        [("dev-mac", "desktop_os", NEED_ID)]
+        [(
+            "dev-mac",
+            "desktop_os",
+            need_key(log, NEED_ID).collapse_id().as_str()
+        )]
     );
+    // Every episode of this host's need collapses on one id; another
+    // host's doesn't.
+    let collapse = need_key(log, NEED_ID).collapse_id();
+    assert_eq!(need_key(log, NEXT_ID).collapse_id(), collapse);
+    assert_ne!(
+        KeyNeedKey::new(log, "host-b", 1, NEED_ID).collapse_id(),
+        collapse
+    );
+    assert_ne!(
+        KeyNeedKey::new(log, "host-a", 2, NEED_ID).collapse_id(),
+        collapse
+    );
+    assert!(collapse.starts_with("key-") && collapse.len() == 36);
     assert_eq!(ledger.next_wake(NOW + 1_000, &device), Some(NOW + 60_000));
     assert_eq!(
         ledger.due(NOW + 60_000, &device).len(),
@@ -1360,6 +1391,33 @@ fn the_key_relay_ledger() {
         ledger.receive_hint(&hints[0], log, NOW + 90_000).0,
         Verdict::IgnoredAfterResolved
     );
+    // The next episode, unanswered: its stages push under the same id, and
+    // it is forgotten once its hints are stale.
+    let next_at = NOW + WINDOW;
+    let next = push::key_hints(
+        &chain.book.provider,
+        &host_key(),
+        log,
+        &need_key(log, NEXT_ID),
+        next_at,
+        &key_plain(),
+    )
+    .unwrap();
+    for h in &next {
+        assert_eq!(
+            ledger.receive_hint(h, log, next_at + 1_000).0,
+            Verdict::Accepted
+        );
+    }
+    let pushes = ledger.due(next_at + 1_000, &device);
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].collapse_id, collapse);
+    assert_eq!(
+        ledger.next_wake(next_at + 1_000, &device),
+        Some(next_at + 60_000)
+    );
+    assert!(ledger.due(next_at + WINDOW + 300_000, &device).is_empty());
+    assert_eq!(ledger.next_wake(next_at + WINDOW + 300_000, &device), None);
 }
 
 /// The outbox: resent every 10 s and at each reconnect until acknowledged;

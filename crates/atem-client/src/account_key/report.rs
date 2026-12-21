@@ -107,15 +107,24 @@ pub fn migration_report(
     }
 }
 
-/// A custodian's check of a host's report with the kid's `K` (constant
-/// time): the proof is the one `K` gives for this account and host.
+/// A custodian's check of a host's report with `K` of `kid` (constant
+/// time): the report answers exactly the `enabling` the custodian expects
+/// (its `kid` and the statement hashing to `state_hash`, from `key_info.state`
+/// or the custodian's own record of what it signed), and its proof is the
+/// one that `K` gives for this account and host. Sign `on` only after it
+/// holds.
 pub fn verify_migration_report(
     k: &[u8; 32],
     account: &str,
     device_id: &str,
+    kid: &str,
+    state_hash: &Hash32,
     report: &MigrationReport,
 ) -> bool {
-    let expected = migration_report(k, account, device_id, &report.kid, &report.state_hash);
+    if report.kid != kid || report.state_hash != *state_hash {
+        return false;
+    }
+    let expected = migration_report(k, account, device_id, kid, state_hash);
     ct_eq(&expected.key_proof, &report.key_proof)
 }
 
@@ -144,48 +153,86 @@ mod tests {
             "ae0fd95526aabf0f314645e134794fd489e8a1bfa9ecc133657f4f51aca713d2"
         );
         let report = migration_report(&k, "acct-test-1", "host-a", "7a3c9e10", &state_hash);
-        assert!(verify_migration_report(
+        let check = |k: &[u8; 32], account: &str, device: &str, kid: &str, hash: &Hash32, r| {
+            verify_migration_report(k, account, device, kid, hash, r)
+        };
+        assert!(check(
             &k,
             "acct-test-1",
             "host-a",
+            "7a3c9e10",
+            &state_hash,
             &report
         ));
-        assert!(!verify_migration_report(
+        // Another K, host, account.
+        assert!(!check(
             &[0x12; 32],
             "acct-test-1",
             "host-a",
+            "7a3c9e10",
+            &state_hash,
             &report
         ));
-        assert!(!verify_migration_report(
+        assert!(!check(
             &k,
             "acct-test-1",
             "host-b",
+            "7a3c9e10",
+            &state_hash,
             &report
         ));
-        assert!(!verify_migration_report(
+        assert!(!check(
             &k,
             "acct-other",
             "host-a",
+            "7a3c9e10",
+            &state_hash,
             &report
         ));
-        let other_state = MigrationReport {
-            state_hash: Hash32([1; 32]),
-            ..report.clone()
-        };
-        assert!(!verify_migration_report(
+        // A report of another state or kid than the custodian expects, even
+        // with a proof that K gives for what it names.
+        let other_hash = Hash32([1; 32]);
+        let of_other_state = migration_report(&k, "acct-test-1", "host-a", "7a3c9e10", &other_hash);
+        assert!(!check(
             &k,
             "acct-test-1",
             "host-a",
+            "7a3c9e10",
+            &state_hash,
+            &of_other_state
+        ));
+        let of_other_kid = migration_report(&k, "acct-test-1", "host-a", "b982533d", &state_hash);
+        assert!(!check(
+            &k,
+            "acct-test-1",
+            "host-a",
+            "7a3c9e10",
+            &state_hash,
+            &of_other_kid
+        ));
+        // The fields changed under the same proof.
+        let other_state = MigrationReport {
+            state_hash: other_hash,
+            ..report.clone()
+        };
+        assert!(!check(
+            &k,
+            "acct-test-1",
+            "host-a",
+            "7a3c9e10",
+            &other_hash,
             &other_state
         ));
         let other_kid = MigrationReport {
             kid: "b982533d".into(),
             ..report.clone()
         };
-        assert!(!verify_migration_report(
+        assert!(!check(
             &k,
             "acct-test-1",
             "host-a",
+            "b982533d",
+            &state_hash,
             &other_kid
         ));
     }

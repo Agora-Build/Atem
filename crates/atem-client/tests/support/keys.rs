@@ -11,7 +11,12 @@
 //! - K12: `remove` dev-laptop;
 //! - K13: `recovery_add` dev-newmac (by the genesis kit): pending on the
 //!   judge's clock;
-//! - K14: `recovery_veto` of K13 by dev-mac: dev-newmac cancelled.
+//! - K14: `recovery_veto` of K13 by dev-mac: dev-newmac cancelled;
+//! - K15: `add_host` host-b (generation 1, its published `host_key`);
+//! - K16: `remove_host` host-b: a removed host;
+//! - K17: `k_backup` `[KID3, KID2, KID1]` (blob 3): a second rotation, KID3
+//!   current, KID1 still listed (an `on KID2` applied before it retired
+//!   KID1 for good: R-9).
 //!
 //! Every entry but K13 is signed by dev-mac with RFC 6979, at `T0 + seq ×
 //! 1000`. The host is host-a (E2, generation 1); its device key is the test
@@ -20,8 +25,8 @@ use atem_client::encoding::{Hash32, enc};
 use atem_client::hpke;
 use atem_client::keys::Alg;
 use atem_client::membership::{
-    Action, HostNow, KBackupRecord, Member, MemberKind, Membership, RECOVERY_SIGNER, Role,
-    RolesChange,
+    Action, HostNow, HostRecord, KBackupRecord, Member, MemberKind, Membership, RECOVERY_SIGNER,
+    Role, RolesChange,
 };
 use atem_client::{KeyId, PublicKey, SignedObject};
 
@@ -31,9 +36,10 @@ use super::{ACCOUNT, Book, Clock, Vectors, genesis_hash};
 pub const T0: u64 = 1_793_264_000_000;
 /// The judge's clock: after every entry, within K13's 24 h wait.
 pub const JUDGE_NOW: u64 = 1_793_264_500_000;
-/// The first key's kid, and the rotated key's.
+/// The first key's kid, the rotated key's, and the second rotation's.
 pub const KID1: &str = "b982533d";
 pub const KID2: &str = "7a3c9e10";
+pub const KID3: &str = "5d1f0c24";
 pub const HOST: &str = "host-a";
 
 /// The r9 test keys: `SHA-256(enc(["atem-r9-test-key", label]))`.
@@ -41,11 +47,13 @@ pub fn test_secret(label: &str) -> [u8; 32] {
     Hash32::of(&enc(&[b"atem-r9-test-key", label.as_bytes()])).0
 }
 
-/// KID1's `K` (`K-gen-2`) and KID2's (`K-gen-3`, r9-vectors-keys).
+/// KID1's `K` (`K-gen-2`), KID2's (`K-gen-3`, r9-vectors-keys) and KID3's
+/// (`K-gen-4`).
 pub fn k_of(kid: &str) -> [u8; 32] {
     match kid {
         KID1 => test_secret("K-gen-2"),
         KID2 => test_secret("K-gen-3"),
+        KID3 => test_secret("K-gen-4"),
         _ => panic!("no test K for {kid}"),
     }
 }
@@ -186,6 +194,23 @@ impl KeysChain {
                     target: l.head().hash,
                 }),
             ),
+            (
+                "dev-mac",
+                Box::new(|_| Action::AddHost {
+                    host: HostRecord {
+                        host_id: "host-b".into(),
+                        host_trust_gen: 1,
+                        host_key: book.public("host-b/host_key"),
+                    },
+                }),
+            ),
+            (
+                "dev-mac",
+                Box::new(|_| Action::RemoveHost {
+                    host_id: "host-b".into(),
+                }),
+            ),
+            ("dev-mac", Box::new(|l| k_backup(l, 3, &[KID3, KID2, KID1]))),
         ];
         for (signer, action) in steps {
             let seq = list.head().seq + 1;

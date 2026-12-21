@@ -3033,11 +3033,12 @@ mod key_ops {
                 .iter()
                 .all(|g| g.outcome == ItemOutcome::Duplicate)
         );
-        // A state for an older kid: refused, with its code.
-        let old = signed_state(&chain, KeyMode::On, KID2);
-        let mut stale = old.clone();
-        stale.signature[5] ^= 1;
-        let (_, frame) = attached.send_key_put(Some(&stale), &[], now()).unwrap();
+        // The current kid's `on` with one signature bit flipped: refused
+        // `bad_signature`, with its code.
+        let on = signed_state(&chain, KeyMode::On, KID2);
+        let mut flipped = on.clone();
+        flipped.signature[5] ^= 1;
+        let (_, frame) = attached.send_key_put(Some(&flipped), &[], now()).unwrap();
         let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
             result_of(e).is_some()
         });

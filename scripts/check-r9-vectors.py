@@ -104,8 +104,11 @@ here, and the r9 welcome's optional `display_name` read by that rule
 rotation v2 (#234)"): r9-vectors-push-hint's `key_needed` entries, every
 verdict derived here as for the unlock hints, and keys/keys-v1.json's
 `host.keys` messages read by readers written here (not the generator's),
-its statements' signatures, its grants' seals opened with the host's
-device key and its migration reports' proofs.
+and each statement and grant checked against what its own fields and the
+file's keys say (its signature, by its named signer or why not; a grant's
+seal opened with the host's device key, or why not), its migration
+reports' proofs and checks. Its judgements and books are the generator's
+model; the core's runners match them.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -3331,7 +3334,8 @@ def key_op_ok(op, text):
             if not isinstance(v, dict) or "outcome" not in v or not set(v) <= {"outcome", "code", "detail"}:
                 return False
             o, c = v["outcome"], v.get("code")
-            code_ok = (o in ("applied", "duplicate") and c is None) or (o == "pending" and c in KEY_PENDING) or (
+            # applied and duplicate carry no code at all (never `null`).
+            code_ok = (o in ("applied", "duplicate") and "code" not in v) or (o == "pending" and c in KEY_PENDING) or (
                 o == "refused" and c in KEY_CODES and c not in KEY_PENDING)
             return code_ok and ("detail" not in v or service_text_ok(v["detail"]))
 
@@ -3382,12 +3386,58 @@ def key_op_ok(op, text):
     raise ValueError(op)
 
 
+def _key_dec(data):
+    """`enc`'s fields back, or None when the bytes aren't exactly them."""
+    out, at = [], 0
+    while at < len(data):
+        if at + 4 > len(data):
+            return None
+        n = int.from_bytes(data[at:at + 4], "big")
+        at += 4
+        if at + n > len(data):
+            return None
+        out.append(data[at:at + n])
+        at += n
+    return out
+
+
+def _key_signature(case, keys, signer, signature, message):
+    """A statement's or grant's signature, derived from the file's keys:
+    by its named signer's key (P-256 with low S, or Ed25519 for an Ed25519
+    manager's), else explained: a high S whose low-S twin is the signer's,
+    another file key's signature, or a placeholder no file key made.
+    Returns whether it is the named signer's."""
+    k = keys.get(signer)
+    if k is not None and "auth_alg" in k and verify(k["auth_alg"], unhex(k["auth_pub"]), signature, message):
+        case.check(True, f"signed by {signer}'s auth_key")
+        return True
+    if k is not None and k.get("auth_alg") == "p256" and len(signature) == 64:
+        r, s_ = int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
+        if s_ > P256_N // 2 and verify("p256", unhex(k["auth_pub"]), signature[:32] + (P256_N - s_).to_bytes(32, "big"), message):
+            case.check(True, f"a high S of {signer}'s signature: refused")
+            return False
+    others = [n for n, o in keys.items() if n != signer and "auth_alg" in o and verify(o["auth_alg"], unhex(o["auth_pub"]), signature, message)]
+    if others:
+        case.check(len(others) == 1, f"signed by {others[0]}'s key, not {signer}'s: refused")
+        return False
+    case.check(signature in (b"\x00" * 64, b"\x01" * 64), f"a placeholder signature for {signer} (no file key made it)")
+    return False
+
+
 def check_key_ops(file, data, report, context):
     """keys/keys-v1.json: each op case read by its reader here; each
-    statement's signature by its signer's key (P-256, or Ed25519 for an
-    Ed25519 manager's), each grant's seal opened with host-a's device key
-    (32 bytes for the honest ones), each migration report's proof."""
+    statement and grant, its expectation derived from its own fields and
+    the file's keys: its label and fields, its signature (by its named
+    signer, or why not), and for a grant its seal: opened with host-a's
+    device key under the info its fields give (32 bytes: one of the file's
+    keys), or why not (sealed to another file key, under another info, or
+    changed after signing); each migration report's proof and each check."""
     keys = data["inputs"]["keys"]
+    account = data["inputs"]["account_id"]
+    host_pub = unhex(data["inputs"]["host"]["device_pub"])
+    device = unhex(data["inputs"]["host"]["device_secret"])
+    file_k = {v["secret"]: kid for kid, v in data["inputs"]["k"].items()}
+    file_k[data["inputs"]["other_k"]["secret"]] = "K-other"
     for op in ("key_get", "key_info", "key_put", "key_put_result"):
         cases = data["key_ops"][op]
         for c in cases:
@@ -3396,39 +3446,81 @@ def check_key_ops(file, data, report, context):
         with report.case(file, f"key_ops {op}: coverage") as case:
             case.equal({c["valid"] for c in cases}, {True, False}, "read and refused forms")
     signed = 0
-    for r in data["statements"] + data["grants"]:
+    for r in data["statements"]:
         statement, signature = unhex(r["statement_hex"]), unhex(r["signature_hex"])
-        k = keys.get(r["signer"])
-        if k is None or "auth_alg" not in k or not statement.startswith(len(b"atem-account-state-v2").to_bytes(4, "big")):
-            continue
         with report.case(file, f"statement {r['name']}") as case:
-            ok = verify(k["auth_alg"], unhex(k["auth_pub"]), signature, statement)
-            case.equal(sha256(statement).hex(), r.get("state_hash", sha256(statement).hex()), "state_hash = SHA-256(statement)")
-            if r["name"] in ("S9", "S14"):
-                case.check(not ok, "refused by the signer's key (a high S, another key)")
-            else:
-                case.check(ok, f"signed by {r['signer']}'s auth_key")
+            f = _key_dec(statement)
+            case.equal(sha256(statement).hex(), r["state_hash"], "state_hash = SHA-256(statement)")
+            if f is None or not f or f[0] != b"atem-account-state-v2":
+                case.check(f is not None and f and f[0] != b"atem-account-state-v2", "another label: malformed")
+                continue
+            if len(f) == 5:
+                mode, kid = f[3].decode("utf-8", "replace"), f[4].decode("utf-8", "replace")
+                valid = mode in ("enabling", "on") and _kid(kid) and f[1] != b""
+                case.check(True, "five fields" + ("" if valid else f" (mode {mode!r}, kid {kid!r}: malformed)"))
+                case.equal(f[2].decode(), r["signer"], "the signer it names")
+            if _key_signature(case, keys, r["signer"], signature, statement):
                 signed += 1
-    device = unhex(data["inputs"]["host"]["device_secret"])
+            case.check(len(case.done) >= 2, "something checked")
+    device_secrets = {n: unhex(o["enc_secret"]) for n, o in keys.items() if "enc_secret" in o}
+    opened_count = 0
     for r in data["grants"]:
+        statement, signature = unhex(r["statement_hex"]), unhex(r["signature_hex"])
+        enc_key, ct, info_hex = unhex(r["encapped_key_hex"]), unhex(r["ciphertext_hex"]), r["info_hex"]
         with report.case(file, f"grant {r['name']}") as case:
+            case.equal(sha256(enc([enc_key, ct])).hex(), r["sealed_hash"], "sealed_hash = SHA-256(enc([enc, ct]))")
+            f = _key_dec(statement)
+            if f is None or not f or f[0] != b"atem-grant-v2" or len(f) != 7:
+                case.check(f is not None and f and f[0] != b"atem-grant-v2", "another label: malformed")
+                continue
+            g_account, g_signer, g_device = (x.decode() for x in f[1:4])
+            g_pub, g_kid, g_sh = f[4], f[5].decode(), f[6]
+            case.equal(g_signer, r["signer"], "the signer it names")
+            if g_account != account:
+                case.check(True, f"names another account ({g_account}): mismatch")
+            if g_device != "host-a":
+                case.check(True, f"names another device ({g_device}): mismatch")
+            if g_pub != host_pub:
+                case.check(True, "names another device key: mismatch")
+            if g_sh != sha256(enc([enc_key, ct])):
+                case.check(True, "its sealed_hash isn't the seal's (changed after signing): mismatch")
+            if _key_signature(case, keys, r["signer"], signature, statement):
+                signed += 1
+            info = enc(["atem-grant-info-v2", g_account, g_device, g_pub, g_kid])
             try:
-                plain = hpke_open(device, unhex(r["encapped_key_hex"]), unhex(r["ciphertext_hex"]), unhex(r["info_hex"]))
+                plain = hpke_open(device, enc_key, ct, info)
             except Exception:
                 plain = None
-            if r["name"] in ("G1", "G2", "G3", "G10"):
-                kid = r["kid"]
-                case.equal(plain.hex() if plain else None, data["inputs"]["k"][kid]["secret"], f"opens to {kid}'s K")
-                info = enc(["atem-grant-info-v2", data["inputs"]["account_id"], "host-a", unhex(data["inputs"]["host"]["device_pub"]), kid])
-                case.equal(info.hex(), r["info_hex"], "info = enc([atem-grant-info-v2, account, device_id, device_pub, kid])")
-                fields = enc([b"atem-grant-v2", data["inputs"]["account_id"], r["signer"], "host-a", unhex(data["inputs"]["host"]["device_pub"]), kid,
-                              sha256(enc([unhex(r["encapped_key_hex"]), unhex(r["ciphertext_hex"])]))])
-                case.equal(fields.hex(), r["statement_hex"], "the statement's seven fields")
-                case.check(verify("p256", unhex(keys[r["signer"]]["auth_pub"]), unhex(r["signature_hex"]), fields), "signed by its manager")
-            elif r["name"] in ("G7", "G8"):
-                case.check(plain is None or len(plain) != 32, "no 32-byte key opens")
-    with report.case(file, "statements: coverage") as case:
-        case.check(signed >= 15, f"{signed} signatures checked")
+            if plain is not None:
+                opened_count += 1
+                if len(plain) == 32:
+                    case.check(plain.hex() in file_k, f"opens with host-a's device key to {file_k.get(plain.hex(), 'an unknown key')}")
+                    if file_k.get(plain.hex()) not in (g_kid, "K-other"):
+                        case.fail(f"opens to another kid's K than {g_kid}")
+                else:
+                    case.check(True, f"opens to {len(plain)} bytes, not a key: open_failed")
+                continue
+            # Why it doesn't open, derived: another info, another key, or
+            # the seal changed.
+            why = []
+            if info.hex() != info_hex:
+                try:
+                    hpke_open(device, enc_key, ct, unhex(info_hex))
+                    why.append("sealed under another info (" + _key_dec(unhex(info_hex))[0].decode() + ")")
+                except Exception:
+                    pass
+            for n, sec in device_secrets.items():
+                try:
+                    hpke_open(sec, enc_key, ct, unhex(info_hex))
+                    why.append(f"sealed to {n}'s enc_key")
+                except Exception:
+                    pass
+            if g_sh != sha256(enc([enc_key, ct])):
+                why.append("the seal changed after signing")
+            case.check(len(why) == 1, "doesn't open with host-a's device key: " + (", ".join(why) or "no reason found"))
+    with report.case(file, "statements and grants: coverage") as case:
+        case.check(signed >= 20, f"{signed} signatures checked")
+        case.check(opened_count >= 8, f"{opened_count} seals opened")
     for r in data["migration_reports"]["reports"]:
         with report.case(file, f"migration report {r['name']}") as case:
             data_ = enc(["atem-migration-complete-v2", r["account"], r["device_id"], r["kid"], unhex(r["state_hash"]), u64(7), u64(0)])
@@ -3436,6 +3528,16 @@ def check_key_ops(file, data, report, context):
             k = unhex(data["inputs"]["k"][r["kid"]]["secret"])
             derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"atem-migration-proof-v1").derive(k)
             case.equal(hmac.new(derived, data_, hashlib.sha256).hexdigest(), r["key_proof"], "HMAC(HKDF(K), proof_input)")
+    reports = {r["name"]: r for r in data["migration_reports"]["reports"]}
+    for i, c in enumerate(data["migration_reports"]["checks"]):
+        with report.case(file, f"migration report check {i} ({c['report']})") as case:
+            r = reports[c["report"]]
+            k = unhex(data["inputs"]["k"][c["k_kid"]]["secret"])
+            derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"atem-migration-proof-v1").derive(k)
+            proof = hmac.new(derived, enc(["atem-migration-complete-v2", c["account"], c["device_id"], c["kid"], unhex(c["state_hash"]),
+                                           u64(7), u64(0)]), hashlib.sha256).hexdigest()
+            verified = r["kid"] == c["kid"] and r["state_hash"] == c["state_hash"] and hmac.compare_digest(proof, r["key_proof"])
+            case.equal(verified, c["verified"], "the report answers the expected enabling and K proves it")
 
 
 # R9.2's table of actions, in its order: the eleven of version 1 (v0.8.2 to

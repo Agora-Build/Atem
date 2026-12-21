@@ -535,7 +535,8 @@ pub struct ItemResult {
 
 impl ItemResult {
     /// The result of a host's [`Outcome`]: a refusal's reason as its
-    /// `detail` when it is service text, none otherwise.
+    /// `detail` when it is service text, a pending item's why
+    /// ([`KeyCode::pending_reason`]), none otherwise.
     pub fn of(outcome: &Outcome) -> ItemResult {
         match outcome {
             Outcome::Applied => ItemResult {
@@ -551,7 +552,7 @@ impl ItemResult {
             Outcome::Pending(code) => ItemResult {
                 outcome: ItemOutcome::Pending,
                 code: Some(*code),
-                detail: None,
+                detail: code.pending_reason().map(str::to_owned),
             },
             Outcome::Refused(refusal) => ItemResult {
                 outcome: ItemOutcome::Refused,
