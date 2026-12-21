@@ -1271,6 +1271,14 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         .lock()
         .unwrap()
         .set_racy_window(Duration::ZERO);
+    // The planned injection gate's check (`counting_mode`): no agent, no
+    // cache, the committed list verified at each call.
+    let gate = bench(100, || {
+        std::hint::black_box(crate::memory::verification::counting_mode(
+            &device.paths,
+            ACCOUNT,
+        ));
+    });
     let tiny = bench(300, || {
         std::hint::black_box(
             device
@@ -1304,6 +1312,10 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
     println!(
         "- EncryptionContext::for_astation_with (1× state.json read+parse, one KeyStatus): {:.1} µs",
         us(context)
+    );
+    println!(
+        "- verification::counting_mode (the planned injection gate's check: cred/state.json and the committed list read and verified, no cache): {:.1} µs",
+        us(gate)
     );
     println!(
         "- cred/state.json size: {} bytes",

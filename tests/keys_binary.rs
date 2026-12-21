@@ -311,7 +311,12 @@ fn a_host_lacking_the_key_asks_and_a_custodians_grant_installs_it() {
     assert!(info.held.is_empty() && !info.locked);
     let on = state(&rig, KEEPER, KeyMode::On, KID);
     let granted = grant(&rig, KEEPER, &info, KID, &KEY);
-    let result = key_put(&mut router, &mut keeper, Some(&on), &[granted.clone()]);
+    let result = key_put(
+        &mut router,
+        &mut keeper,
+        Some(&on),
+        std::slice::from_ref(&granted),
+    );
     assert_eq!(
         outcomes(&result),
         (Some(ItemOutcome::Applied), vec![ItemOutcome::Applied])
@@ -334,7 +339,7 @@ fn a_host_lacking_the_key_asks_and_a_custodians_grant_installs_it() {
     // A rotation: the new kid current, the old one listed after it.
     let entry = rig.log.k_backup(&[NEW_KID, KID]);
     rig.carry(vec![entry]);
-    let (rotation, plain) = hints.open_for(&mut router, &rig, MAC, &[&need_id]);
+    let (_, plain) = hints.open_for(&mut router, &rig, MAC, &[&need_id]);
     assert_eq!(
         plain,
         KeyPlain {

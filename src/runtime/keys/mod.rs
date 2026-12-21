@@ -81,14 +81,14 @@ impl Migrator for NoMigrator {
     }
 }
 
+/// Where a running pass's answer comes.
+type PassAnswer = mpsc::Receiver<Result<Option<MigrationReport>, String>>;
+
 /// The migration's state on the runtime.
 pub struct Migration {
     migrator: Arc<dyn Migrator>,
     /// The kid a pass runs under, and its answer when it comes.
-    running: Option<(
-        String,
-        mpsc::Receiver<Result<Option<MigrationReport>, String>>,
-    )>,
+    running: Option<(String, PassAnswer)>,
     /// The last pass that ended: its kid, when (host wall ms), whether it
     /// kept a report.
     last: Option<(String, u64, bool)>,

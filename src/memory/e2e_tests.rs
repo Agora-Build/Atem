@@ -1092,7 +1092,7 @@ async fn a_pushed_memory_reads_back_by_its_seq() {
         } else {
             &plain
         };
-        let (client, _) = clients(&base, &device);
+        let (client, _) = clients(&base, device);
         let memory = Memory { id: format!("mem_{}", if encrypted { "12345678" } else { "f00dbabe" }),
             content: format!("Exact  bytes with a newline\n{encrypted}"), scope: Scope::Global,
             content_hash: content_hash(&format!("Exact  bytes with a newline\n{encrypted}")), ..Default::default() };

@@ -34,7 +34,9 @@ use crate::paths::CredPaths;
 
 /// Every request carries `"v": PROTOCOL_VERSION`; the agent answers any
 /// other version with an error, so an old agent and a newer CLI fail clearly.
-/// v2 (build step 2b): `K` stays in the agent (`InstallGrant`, `Crypt`).
+/// v2 (build step 2b): `K` stays in the agent (`Crypt`; K rotation v2's
+/// `KeyStatus`, `KeyReconcile`, `KeyPut` and `MigrationReport` came with no
+/// bump, as unlock custody's ops did).
 pub const PROTOCOL_VERSION: u64 = 2;
 
 pub const LOCKED: &str = "this device's keys are locked; run `atem cred unlock`";

@@ -560,14 +560,14 @@ fn floor(device: &UnlockedDevice) -> Vec<String> {
 
 /// A keyed hash under `kid` (as a project scope asks it).
 fn hash_under(device: &UnlockedDevice, kid: &str) -> anyhow::Result<String> {
-    Ok(device
+    device
         .agent
         .crypt(
             ASTATION_ID,
             vec![CryptOp::keyed_hash_under(b"github.com/a/b", kid)],
         )?
         .remove(0)
-        .into_text()?)
+        .into_text()
 }
 
 /// An `on` that retires A, applied while the agent is unlocked: A's `K` is

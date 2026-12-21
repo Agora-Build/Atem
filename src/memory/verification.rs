@@ -1301,28 +1301,28 @@ mod ceremony_tests {
     /// for an account with no key yet.
     #[test]
     fn the_outcome_says_what_the_host_still_needs() {
-        let need =
-            |make: &dyn Fn(&FakeAstation, [u8; 32], &CredPaths) -> (Option<Value>, Vec<Value>)| {
-                let dir = tempfile::tempdir().unwrap();
-                let paths = CredPaths::in_dir(dir.path());
-                let agent = test_agent(&paths);
-                let fake = FakeAstation::new();
-                let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
-                let (account_state, grants) = make(&fake, certificate.device_pub, &paths);
-                complete_verification(
-                    &paths,
-                    &agent,
-                    ASTATION_ID,
-                    handshake.into_keys(),
-                    &fake.sign(&certificate.encode()),
-                    &account_state,
-                    &grants,
-                )
-                .unwrap()
-                .key
-                .unwrap()
-                .need
-            };
+        type Items = (Option<Value>, Vec<Value>);
+        let need = |make: &dyn Fn(&FakeAstation, [u8; 32], &CredPaths) -> Items| {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = CredPaths::in_dir(dir.path());
+            let agent = test_agent(&paths);
+            let fake = FakeAstation::new();
+            let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
+            let (account_state, grants) = make(&fake, certificate.device_pub, &paths);
+            complete_verification(
+                &paths,
+                &agent,
+                ASTATION_ID,
+                handshake.into_keys(),
+                &fake.sign(&certificate.encode()),
+                &account_state,
+                &grants,
+            )
+            .unwrap()
+            .key
+            .unwrap()
+            .need
+        };
         assert_eq!(
             need(&|fake, _, paths| {
                 crate::memory::fake_astation::make_current(paths, fake, "0123abcd");
