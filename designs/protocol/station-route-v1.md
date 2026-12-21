@@ -21,7 +21,7 @@ The saved session token is a secret that Atem and native's protected session sto
 
 Only station-route v1 is supported. Atem does not translate older messages and does not fall back to an older protocol. A `stationRoute` message of at most 4096 bytes with a missing or different `v` makes Atem drop the Astation link with `station-route v1 is required; upgrade Atem and Astation to the current shared protocol`. It logs that line and retries after 30 seconds. Application build numbers need not match; the protocol version must.
 
-Atem (the host) sends `request` and `accepted`. Astation's native app sends `offer` and `changed`. Atem ignores any other op it receives.
+Atem (the host) sends `request` and `accepted`. Astation's native app sends `offer` and `changed`. Atem ignores any other op it receives. A v1 message that doesn't read (a removed or unknown field, a bad shape) is ignored too, the link kept, with one runtime.log line per reason an hour, so builds that disagree on v1's fields (the removed `policy_revision`, `relay_only` and `direct_blocked`, whose removal changed both MAC inputs under v1) can be told apart.
 
 ### Request
 
@@ -123,7 +123,7 @@ It then writes `pairing/station_route.json` atomically and fsyncs it, before it 
 - `atem unpair` deletes the selection.
 - A selection saved under another context (a new binding, trust generation or session id) is ignored. It cannot redirect the replacement.
 - A damaged file, or one that no longer verifies under the saved session token, fails closed: no connect, no fallback.
-- A file an older build saved (`{offer, direct_blocked}`, its offer with `relay_only` and its request with `policy_revision`) is recognized only to be dropped, with one runtime.log line: the configured Station is used until Astation's next offer. A host whose selected Station is neither its configured one nor the default needs `astation_relay_url` set to meet Astation again.
+- A file an older build saved (exactly `{offer, direct_blocked}`, its offer `{request, relay_url, relay_only, proof}` and its request with `policy_revision`) is no selection, its proof never checked: the configured Station is used until Astation's next offer. The runtime removes it at its start, under the pairing lock, with one runtime.log line; any other reader (a CLI) neither removes nor reports it. A host whose selected Station is neither its configured one nor the default needs `astation_relay_url` set to meet Astation again.
 - An expired legacy session cannot make new offers or give authorization. A retained selection still routes R9 host proofs.
 
 A selection moves only the relay link. A local link reaches no Station: it stays when an offer is saved (a paired host connects only through the relay anyway, its local link dropped once no Astation operation runs on it, and its reconnect uses the saved selection). The host policy's routing restriction is removed with the policy (session-v1 §R9.8a; the owner's decision of 2026-12-20): a request carries no `policy_revision`, an offer no `relay_only` and an acknowledgment no `direct_blocked`; a message that carries one is refused as any message with an unknown field.
