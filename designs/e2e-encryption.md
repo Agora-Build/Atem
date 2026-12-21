@@ -3217,6 +3217,15 @@ reading).
   agent is locked), never plain text, never under an older kid. A current
   kid that is a retired one (a manager listed it first again) never counts
   and asks nothing.
+- **Plain text from the relay** **[R-18]** (review 1 of PR B, C1): read
+  (and sealed by a migration) only under the `enabling` of the account's
+  first key: the newest `k_backup` lists one kid, every `k_backup` the
+  list holds named only it, and no kid was ever retired (the legacy rows
+  of an account that was off). In any later `enabling` (a rotation) a
+  plain row is the relay's: a pull refuses it, so it never reaches the
+  agents' files, and the migration holds it (never sealed, left out of the
+  read-back, one log line), so a planted row can neither be laundered
+  under the new kid nor stall the rotation.
 - **Open** **[R-9]**: under a listed kid whose `K` is held and that isn't
   retired: the current kid, or another listed kid until the counting state
   is `on` (after `on`, a field under an older kid is refused: a removed
@@ -3705,7 +3714,9 @@ verified devices over the link) is retired.
 ### Migration completion lifecycle
 
 **K rotation v2 (built, #234):** step 2 below is the host's part, run by
-the runtime (its keys pass) under the counting `enabling` state; steps 3
+the runtime (its keys pass) under the counting `enabling` state (in a
+rotation it holds rows the relay served in plain text, never sealing
+them: [R-18], "What counts on the host"); steps 3
 and 4's signed completion, `encryptionMigrationComplete`, is replaced by
 the unsigned migration report the cred agent keeps and `key_info.migration`
 serves ("The migration report"), which a manager checks before it signs

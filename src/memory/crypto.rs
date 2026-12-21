@@ -478,6 +478,11 @@ pub struct EncryptionContext {
     /// This device is verified with the Astation (what counts comes from
     /// the cred agent's key book); an unverified one is `off`.
     verified: bool,
+    /// Plain text from the relay is a legacy row to migrate: only under the
+    /// `enabling` of the account's first key (`KeyReport::plain_readable`,
+    /// C1). Under `on`, or any later `enabling` (a rotation), a plain row is
+    /// refused and a migration never seals it.
+    plain_readable: bool,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -503,6 +508,24 @@ fn one<T>(items: Vec<T>) -> Result<T> {
     items.into_iter().next().ok_or_else(|| anyhow!("encryption returned nothing"))
 }
 
+/// A protected field the relay sent in plain text: not empty and without
+/// its sealed prefix (`e1.`, `h1.`).
+fn plain_field(value: &str, prefix: &str) -> bool {
+    !value.is_empty() && !value.starts_with(prefix)
+}
+
+/// A memory row with a protected field in plain text (its content or
+/// project).
+pub fn plain_memory(memory: &Memory) -> bool {
+    plain_field(&memory.content, "e1.") || plain_field(&memory.project, "h1.")
+}
+
+/// A skill row with a protected field in plain text (its project or a file
+/// path).
+pub fn plain_skill(skill: &Skill) -> bool {
+    plain_field(&skill.project, "h1.") || skill.files.keys().any(|path| plain_field(path, "e1."))
+}
+
 impl EncryptionContext {
     pub fn for_astation(astation_id: &str) -> Result<Self> {
         Self::for_astation_with(
@@ -526,9 +549,12 @@ impl EncryptionContext {
                 agent: None,
                 names_path: paths.project_names.clone(),
                 verified: false,
+                plain_readable: false,
             });
         };
-        let status = agent.key_status()?.status;
+        let report = agent.key_status()?;
+        let plain_readable = report.plain_readable && report.status.state == Some(KeyMode::Enabling);
+        let status = report.status;
         let (mode, kid) = match status.state {
             Some(KeyMode::On) => (EncryptionMode::On, status.current_kid.clone()),
             Some(KeyMode::Enabling) => (EncryptionMode::Enabling, status.current_kid.clone()),
@@ -543,7 +569,35 @@ impl EncryptionContext {
             agent: Some(agent),
             names_path: paths.project_names.clone(),
             verified: true,
+            plain_readable,
         })
+    }
+
+    /// Whether a plain row from the relay is a legacy one to migrate (the
+    /// first key's `enabling`, C1); else it is refused, and held out of a
+    /// migration.
+    #[cfg(test)]
+    pub fn plain_readable(&self) -> bool {
+        self.plain_readable
+    }
+
+    /// Whether this context holds `memory` out of a migration: a plain
+    /// protected field while plain text isn't readable (C1).
+    pub fn holds_memory(&self, memory: &Memory) -> bool {
+        self.should_encrypt() && !self.plain_readable && plain_memory(memory)
+    }
+
+    /// [`EncryptionContext::holds_memory`] for a skill row.
+    pub fn holds_skill(&self, skill: &Skill) -> bool {
+        self.should_encrypt() && !self.plain_readable && plain_skill(skill)
+    }
+
+    /// [`EncryptionContext::holds_memory`] for a vault (its summary and
+    /// every entry version).
+    pub fn holds_vault(&self, summary: &str, contents: &[&str]) -> bool {
+        self.should_encrypt()
+            && !self.plain_readable
+            && std::iter::once(summary).chain(contents.iter().copied()).any(|value| plain_field(value, "e1."))
     }
 
     /// Runs `work` on a blocking thread when it may reach the cred agent
@@ -749,10 +803,13 @@ impl EncryptionContext {
     /// instructions into the managed blocks agents read. Checked before any
     /// agent call.
     pub fn require_sealed(&self, value: &str, prefix: &str, what: &str) -> Result<()> {
-        if self.mode == EncryptionMode::On && !value.is_empty() && !value.starts_with(prefix) {
+        if !self.should_encrypt() || self.plain_readable || !plain_field(value, prefix) {
+            return Ok(());
+        }
+        if self.mode == EncryptionMode::On {
             bail!("relay sent plain-text {what} while encryption is on; refusing it");
         }
-        Ok(())
+        bail!("relay sent plain-text {what} during a key rotation; refusing it");
     }
 
     #[cfg(test)]

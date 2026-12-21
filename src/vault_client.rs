@@ -316,6 +316,10 @@ impl VaultClient {
         let check = |item: VaultListItem, entries: Vec<VaultEntry>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
+                // A vault a rotation's migration held (C1) isn't read back.
+                if holds(context, &item, &entries) {
+                    return Ok(());
+                }
                 crate::memory::migration::verify_field(&item.summary, "e1", context.mode, &kid)?;
                 for entry in &entries {
                     crate::memory::migration::verify_field(&entry.content, "e1", context.mode, &kid)?;
@@ -352,6 +356,17 @@ impl VaultClient {
         for item in list {
             let entries = self.history(&item.vault_id).await?;
             snapshot.push((item, entries));
+        }
+        // C1: in a rotation, a vault with a field in plain text holds the
+        // relay's text: held whole, never sealed, so a planted entry can't
+        // be laundered under the new kid.
+        let before = snapshot.len();
+        snapshot.retain(|(item, entries)| !holds(&encryption, item, entries));
+        if snapshot.len() < before {
+            eprintln!(
+                "atem: the key rotation's migration held {} vault(s) the relay served with plain text (never sealed)",
+                before - snapshot.len()
+            );
         }
 
         // Each vault is opened and sealed again while the one before it is
@@ -436,6 +451,13 @@ fn open_entries(encryption: &EncryptionContext, vault_id: &str, mut entries: Vec
         }
     }
     Ok(entries)
+}
+
+/// Whether a rotation's migration holds this vault (C1): a field in plain
+/// text while plain text isn't readable.
+fn holds(encryption: &EncryptionContext, item: &VaultListItem, entries: &[VaultEntry]) -> bool {
+    let contents: Vec<&str> = entries.iter().map(|entry| entry.content.as_str()).collect();
+    encryption.holds_vault(&item.summary, &contents)
 }
 
 /// One vault's summary and every entry version, re-sealed under the current

@@ -35,6 +35,7 @@ fn report(state: Option<KeyMode>, held: bool, migration: bool) -> KeyReport {
         }),
         device_id: "dev-1".into(),
         device_pub: [5; 32],
+        plain_readable: false,
     }
 }
 

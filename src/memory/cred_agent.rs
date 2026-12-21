@@ -364,6 +364,9 @@ pub struct KeyReportWire {
     pub migration: Option<serde_json::Value>,
     pub device_id: String,
     pub device_pub: String,
+    /// [`KeyReport::plain_readable`] (absent: `false`, failing closed).
+    #[serde(default)]
+    pub plain_readable: bool,
 }
 
 /// `key_put`'s answer on the agent's socket: each item's `ItemResult`, the
@@ -387,6 +390,13 @@ pub struct KeyReport {
     /// grant names.
     pub device_id: String,
     pub device_pub: [u8; 32],
+    /// The counting state is the `enabling` of the account's first key (C1,
+    /// review 1 of PR B): every `k_backup` the committed list holds names
+    /// the current kid alone and no kid was ever retired (the book's and the
+    /// floor's). Only then is a plain row from the relay a legacy one a
+    /// first migration seals; in any later `enabling` (a rotation) it is the
+    /// relay's, refused and never sealed.
+    pub plain_readable: bool,
 }
 
 impl KeyReport {
@@ -396,6 +406,7 @@ impl KeyReport {
             migration: self.migration.as_ref().map(MigrationReport::to_json),
             device_id: self.device_id.clone(),
             device_pub: STANDARD.encode(self.device_pub),
+            plain_readable: self.plain_readable,
         }
     }
 
@@ -410,6 +421,7 @@ impl KeyReport {
                 .transpose()?,
             device_id: wire.device_id.clone(),
             device_pub: *decode32(&wire.device_pub, "device key")?,
+            plain_readable: wire.plain_readable,
         })
     }
 }
@@ -665,6 +677,32 @@ impl KeyNow {
         }
         retired
     }
+}
+
+/// Whether `status`'s current kid is the account's first key (C1): the
+/// newest `k_backup` lists it alone, every `k_backup` the committed list
+/// holds named it alone, and no kid was ever retired (the book's, the
+/// floor's; a floor that doesn't read counts as one).
+fn first_key(now: &KeyNow, status: &KeyStatus) -> bool {
+    let Some(current) = status.current_kid.as_deref() else {
+        return false;
+    };
+    let list = now.list();
+    if status.listed != [current] || !now.book.retired().is_empty() {
+        return false;
+    }
+    match now.floor.as_ref() {
+        Ok(floor) if floor.get(list.account_id()).is_none_or(|kids| kids.is_empty()) => {}
+        _ => return false,
+    }
+    (1..=list.head().seq).all(|seq| {
+        list.entry(seq).is_none_or(|entry| match &entry.action {
+            atem_client::membership::entry::Action::KBackup(record) => {
+                record.kids.iter().all(|kid| kid == current)
+            }
+            _ => true,
+        })
+    })
 }
 
 /// This host in the committed list's account: the verified entry of that
@@ -1229,11 +1267,14 @@ impl CredAgent {
     }
 
     fn report_of(&self, now: &KeyNow) -> KeyReport {
+        let status = self.status_of(now);
+        let plain_readable = status.state == Some(KeyMode::Enabling) && first_key(now, &status);
         KeyReport {
-            status: self.status_of(now),
+            status,
             migration: now.book.migration(now.list()).cloned(),
             device_id: now.host.device_id.clone(),
             device_pub: now.host.device_pub,
+            plain_readable,
         }
     }
 

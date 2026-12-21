@@ -741,6 +741,8 @@ impl KnowledgeClient {
         self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
+                // Rows a rotation's migration held (C1) aren't read back.
+                let page: Vec<Memory> = page.into_iter().filter(|row| !context.holds_memory(row)).collect();
                 for row in &page {
                     for (value, prefix) in [(&row.content, "e1"), (&row.project, "h1"), (&row.content_hash, "h1")] {
                         crate::memory::migration::verify_field(value, prefix, context.mode, &kid)?;
@@ -753,6 +755,7 @@ impl KnowledgeClient {
         self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
+                let page: Vec<Skill> = page.into_iter().filter(|row| !context.holds_skill(row)).collect();
                 for row in &page {
                     for value in [&row.project, &row.content_hash] {
                         crate::memory::migration::verify_field(value, "h1", context.mode, &kid)?;
@@ -830,6 +833,18 @@ impl KnowledgeClient {
             let count = page.len();
             skills.extend(page);
             if count < PULL_LIMIT as usize { break; }
+        }
+        // C1: in a rotation, a plain row is the relay's: held, never sealed
+        // (and left out of the read-back), so a planted row can neither be
+        // laundered under the new kid nor stall the rotation.
+        let held_memories = memories.iter().filter(|row| encryption.holds_memory(row)).count();
+        let held_skills = skills.iter().filter(|row| encryption.holds_skill(row)).count();
+        if held_memories + held_skills > 0 {
+            eprintln!(
+                "atem: the key rotation's migration held {held_memories} memory and {held_skills} skill rows the relay served in plain text (never sealed, never applied)"
+            );
+            memories.retain(|row| !encryption.holds_memory(row));
+            skills.retain(|row| !encryption.holds_skill(row));
         }
 
         let enabling = encryption.mode == EncryptionMode::Enabling;
