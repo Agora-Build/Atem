@@ -16,7 +16,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
+
+static long long now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+/* The closer waits this long after the barrier (0..MAX_DELAY_NS, varied),
+ * so its free lands at every point of the opener's open. */
+#define MAX_DELAY_NS 40000
 
 static int machine_ptys(void) {
     FILE *nr = fopen("/proc/sys/kernel/pty/nr", "r");
@@ -70,10 +81,14 @@ static void barrier(int *k) {
 static void *swapper(void *arg) {
     int me = (int)(long)arg;
     int k = 0;
+    unsigned seed = 12345u + (unsigned)me;
     for (int r = 0; r < rounds; r++) {
         barrier(&k);
         int closer = r % 2;
         if (closer == me) {
+            long long until = now_ns() + rand_r(&seed) % MAX_DELAY_NS;
+            while (now_ns() < until) {
+            }
             if (held[me] >= 0) {
                 close(held[me]);
                 held[me] = -1;
