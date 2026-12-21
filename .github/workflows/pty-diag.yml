@@ -41,8 +41,10 @@ jobs:
       - name: Try macOS's PTY slot race
         shell: bash
         run: |
-          python3 -I scripts/pty-race.py 300 160
-          python3 -I scripts/pty-race.py 300 160
+          cc -O2 -Wall -pthread -o "$RUNNER_TEMP/pty-race" scripts/pty-race.c
+          start=$(date '+%Y-%m-%d %H:%M:%S')
+          "$RUNNER_TEMP/pty-race" 3000 400
+          log show --start "$start" --predicate 'eventMessage CONTAINS "ptmx_get_ioctl"' --style compact | tail -20 || true
       - name: Run the unit tests with PTY sampling
         shell: bash
         run: |
