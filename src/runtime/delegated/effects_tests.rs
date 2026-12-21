@@ -550,7 +550,7 @@ fn refusal(
 /// The engine's frames and closes for `handle` since the last call.
 fn flushed(rig: &mut LocalRig, handle: &str) -> (Vec<Vec<u8>>, Vec<Option<String>>) {
     let mut out = Vec::new();
-    rig.bridge.r9.flush(&mut |text, _| {
+    rig.bridge.r9.flush(&mut |text| {
         out.push(text);
         true
     });

@@ -9,9 +9,12 @@ use crate::{paths::PairingPaths, profile::Sources};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
     pub offer: Offer,
-    /// Only an R9 manager's durable allow-direct set clears this bit.
-    pub direct_blocked: bool,
 }
+
+/// The runtime.log line when a selection an older build saved is dropped.
+pub(crate) const OLDER_SELECTION_DROPPED: &str = "the selected Station an older build saved \
+     (with the removed relay-only fields) was dropped; the configured Station is used \
+     until Astation's next offer";
 
 impl Selection {
     pub fn revision(&self) -> u64 {
@@ -71,9 +74,42 @@ fn read(paths: &PairingPaths) -> Result<Option<Selection>> {
     if bytes.len() > 8192 {
         bail!("selected Station file too large");
     }
-    serde_json::from_slice(&bytes)
-        .context("selected Station file unreadable")
-        .map(Some)
+    match serde_json::from_slice(&bytes) {
+        Ok(selection) => Ok(Some(selection)),
+        // An older build's selection (the host policy's `direct_blocked`
+        // beside its offer, which also carried `relay_only`): recognized
+        // only to be dropped, never read, so its proof is never checked.
+        // Every other file that doesn't read still fails closed.
+        Err(_) if older_shape(&bytes) => {
+            drop_older(path, &bytes);
+            Ok(None)
+        }
+        Err(e) => Err(e).context("selected Station file unreadable"),
+    }
+}
+
+/// Whether `bytes` are the selection an older build saved: exactly
+/// `{offer, direct_blocked}`, `direct_blocked` a boolean.
+fn older_shape(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|o| {
+            o.len() == 2 && o.contains_key("offer") && o["direct_blocked"].is_boolean()
+        })
+}
+
+/// Removes the older build's selection read as `bytes`, unless the file
+/// changed since (a new selection saved meanwhile stays).
+fn drop_older(path: &std::path::Path, bytes: &[u8]) {
+    let current = crate::session_protocol::membership::store::read_private(path);
+    if !matches!(current, Ok(Some(ref now)) if now.as_slice() == bytes) {
+        return;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => eprintln!("atem: {OLDER_SELECTION_DROPPED}"),
+        Err(e) => eprintln!("atem: {OLDER_SELECTION_DROPPED}, but it couldn't be removed: {e}"),
+    }
 }
 
 pub(crate) fn load(src: &Sources, context: &Context, token: &str) -> Result<Option<Selection>> {
@@ -97,74 +133,24 @@ pub(crate) fn save(paths: &PairingPaths, selection: &Selection) -> Result<()> {
     crate::memory::crypto::write_private(&paths.station_route, &serde_json::to_vec(selection)?)
 }
 
-/// Both the automatic link and its reconnect use this. A saved selection
-/// takes priority over config; an unavailable selected Station never falls
-/// back to the compiled default.
-pub(crate) fn destination(src: &Sources, atem_id: &str) -> Result<(String, bool)> {
+/// Both the automatic link and its reconnect use this: the relay origin.
+/// A saved selection takes priority over config; an unavailable selected
+/// Station never falls back to the compiled default.
+pub(crate) fn destination(src: &Sources, atem_id: &str) -> Result<String> {
     if std::fs::symlink_metadata(&src.paths.pairing.station_route)
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
-        return Ok((src.config.astation_relay_url().into(), false));
+        return Ok(src.config.astation_relay_url().into());
     }
     let (context, token) = identity(src, atem_id)?;
     match load(src, &context, &token)? {
-        Some(s) => Ok((s.offer.relay_url, s.direct_blocked)),
-        None => Ok((src.config.astation_relay_url().into(), false)),
+        Some(s) => Ok(s.offer.relay_url),
+        None => Ok(src.config.astation_relay_url().into()),
     }
 }
 
-pub(crate) fn policy_revision(paths: &PairingPaths) -> Result<u64> {
-    let Some((account, _, genesis)) = crate::session_protocol::membership::peek_pin_genesis(paths)
-    else {
-        if paths.host_policy.exists() || paths.host_policy_pending.exists() {
-            bail!("host policy unreadable");
-        }
-        return Ok(0);
-    };
-    crate::session_protocol::r9::host_policy::current(paths, &account, &genesis)
-        .map(|p| p.doc.revision)
-        .map_err(|e| anyhow!(e))
-}
-
-/// Called only inside the R9 manager admission path after a durable
-/// allow-direct set, including an explicit unchanged `false`.
-pub(crate) fn allow_direct(
-    paths: &PairingPaths,
-    account: &str,
-    genesis: &str,
-    policy_revision: u64,
-) -> Result<bool> {
-    let Some(mut selection) = read(paths)? else {
-        return Ok(false);
-    };
-    if policy_revision <= selection.offer.request.policy_revision {
-        return Ok(false);
-    }
-    if selection
-        .offer
-        .request
-        .context
-        .account_id
-        .as_deref()
-        .is_some_and(|a| a != account)
-        || selection
-            .offer
-            .request
-            .context
-            .genesis_hash
-            .as_deref()
-            .is_some_and(|g| g != genesis)
-    {
-        return Ok(false);
-    }
-    if selection.direct_blocked {
-        selection.direct_blocked = false;
-        save(paths, &selection)?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
+/// Saves an offer that answers the pending `request`: `true` when the
+/// selected relay changed.
 pub(crate) fn apply(
     src: &Sources,
     context: &Context,
@@ -172,10 +158,7 @@ pub(crate) fn apply(
     request: &Request,
     offer: &Offer,
 ) -> Result<bool> {
-    if offer.request != *request
-        || request.context != *context
-        || request.policy_revision != policy_revision(&src.paths.pairing)?
-    {
+    if offer.request != *request || request.context != *context {
         bail!("stale Station selection");
     }
     offer.verify(token.as_bytes()).map_err(|e| anyhow!(e))?;
@@ -185,15 +168,13 @@ pub(crate) fn apply(
     {
         bail!("Station selection conflict");
     }
-    let blocked = offer.relay_only || previous.as_ref().is_some_and(|s| s.direct_blocked);
     let changed = previous
         .as_ref()
-        .is_none_or(|p| p.offer.relay_url != offer.relay_url || p.direct_blocked != blocked);
+        .is_none_or(|p| p.offer.relay_url != offer.relay_url);
     save(
         &src.paths.pairing,
         &Selection {
             offer: offer.clone(),
-            direct_blocked: blocked,
         },
     )?;
     Ok(changed)
@@ -227,7 +208,6 @@ mod tests {
             id: uuid::Uuid::new_v4().to_string(),
             context: context.clone(),
             route_revision: 0,
-            policy_revision: 0,
         };
         (dir, scope, src, context, request)
     }
@@ -244,14 +224,24 @@ mod tests {
         {
             request.route_revision = revision as u64;
             request.id = uuid::Uuid::new_v4().to_string();
-            let offer = Offer::sign(request.clone(), url, true, TOKEN.as_bytes()).unwrap();
+            let offer = Offer::sign(request.clone(), url, TOKEN.as_bytes()).unwrap();
             assert!(apply(&src, &context, TOKEN, &request, &offer).unwrap());
-            assert_eq!(destination(&src, ATEM).unwrap(), (url.into(), true));
+            assert_eq!(destination(&src, ATEM).unwrap(), url);
             assert_eq!(
                 load(&src, &context, TOKEN).unwrap().unwrap().revision(),
                 revision as u64 + 1
             );
         }
+        // The same relay again: saved, not a change.
+        request.route_revision = 2;
+        request.id = uuid::Uuid::new_v4().to_string();
+        let offer = Offer::sign(
+            request.clone(),
+            "https://custom.example:8443",
+            TOKEN.as_bytes(),
+        )
+        .unwrap();
+        assert!(!apply(&src, &context, TOKEN, &request, &offer).unwrap());
         let bytes = std::fs::read(src.paths.pairing.dir().join("station_route.json")).unwrap();
         assert!(!String::from_utf8(bytes).unwrap().contains(TOKEN));
     }
@@ -262,17 +252,10 @@ mod tests {
         let offer = Offer::sign(
             request.clone(),
             "https://station-dev.agora.build",
-            true,
             TOKEN.as_bytes(),
         )
         .unwrap();
-        let forged = Offer::sign(
-            request.clone(),
-            "https://forged.example",
-            true,
-            b"wrong-key",
-        )
-        .unwrap();
+        let forged = Offer::sign(request.clone(), "https://forged.example", b"wrong-key").unwrap();
         assert!(apply(&src, &context, TOKEN, &request, &forged).is_err());
         apply(&src, &context, TOKEN, &request, &offer).unwrap();
         assert!(
@@ -292,40 +275,9 @@ mod tests {
         assert!(load(&src, &changed, TOKEN).unwrap().is_none());
         assert!(load(&src, &context, "new-session-token").is_err());
         assert_eq!(
-            destination(&src, ATEM).unwrap().0,
+            destination(&src, ATEM).unwrap(),
             "https://station-dev.agora.build"
         );
-    }
-
-    #[test]
-    fn an_offer_cannot_relax_direct_block_only_an_r9_manager_can() {
-        let (_dir, _scope, src, context, mut request) = setup();
-        let offer = Offer::sign(
-            request.clone(),
-            "https://station-dev.agora.build",
-            true,
-            TOKEN.as_bytes(),
-        )
-        .unwrap();
-        apply(&src, &context, TOKEN, &request, &offer).unwrap();
-        request.route_revision = 1;
-        request.id = uuid::Uuid::new_v4().to_string();
-        let offer = Offer::sign(
-            request.clone(),
-            "https://custom.example",
-            false,
-            TOKEN.as_bytes(),
-        )
-        .unwrap();
-        apply(&src, &context, TOKEN, &request, &offer).unwrap();
-        assert!(destination(&src, ATEM).unwrap().1);
-        assert!(!allow_direct(&src.paths.pairing, "account-test", &"12".repeat(32), 0).unwrap());
-        assert!(
-            destination(&src, ATEM).unwrap().1,
-            "older decisions cannot undo a newer route restriction"
-        );
-        allow_direct(&src.paths.pairing, "account-test", &"12".repeat(32), 1).unwrap();
-        assert!(!destination(&src, ATEM).unwrap().1);
     }
 
     #[test]
@@ -339,12 +291,88 @@ mod tests {
         let offer = Offer::sign(
             request.clone(),
             "https://station-dev.agora.build",
-            true,
             TOKEN.as_bytes(),
         )
         .unwrap();
         assert!(apply(&src, &context, TOKEN, &request, &offer).is_err());
         assert!(!path.exists());
+    }
+
+    /// A selection in this build's shape that no longer verifies (its
+    /// proof altered, or another field added) fails closed: no
+    /// destination, the file kept. Only an older build's shape is dropped.
+    #[test]
+    fn a_damaged_selection_of_this_shape_still_fails_closed() {
+        let (_dir, _scope, src, context, request) = setup();
+        let offer = Offer::sign(
+            request.clone(),
+            "https://station-dev.agora.build",
+            TOKEN.as_bytes(),
+        )
+        .unwrap();
+        apply(&src, &context, TOKEN, &request, &offer).unwrap();
+        let path = src.paths.pairing.dir().join("station_route.json");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut forged = saved.clone();
+        forged["offer"]["proof"] = serde_json::json!("A".repeat(43));
+        let mut extra = saved.clone();
+        extra["offer"]["relay_only"] = serde_json::json!(true);
+        for damaged in [forged, extra] {
+            let bytes = serde_json::to_vec(&damaged).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(destination(&src, ATEM).is_err(), "{damaged}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "kept");
+        }
+    }
+
+    /// An older build's selection (`{offer, direct_blocked}`, its offer
+    /// with `relay_only` and its request with `policy_revision`) is dropped
+    /// at its first read: the configured Station, the file gone, until
+    /// Astation's next offer.
+    #[test]
+    fn an_older_builds_selection_is_dropped() {
+        let (_dir, _scope, src, context, request) = setup();
+        let path = src.paths.pairing.dir().join("station_route.json");
+        let mut old_request = serde_json::to_value(&request).unwrap();
+        old_request["policy_revision"] = serde_json::json!(0);
+        let older = serde_json::json!({
+            "offer": {
+                "request": old_request,
+                "relay_url": "https://station-dev.agora.build",
+                "relay_only": true,
+                "proof": "A".repeat(43),
+            },
+            "direct_blocked": true,
+        });
+        std::fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+        assert_eq!(
+            destination(&src, ATEM).unwrap(),
+            src.config.astation_relay_url()
+        );
+        assert!(!path.exists(), "dropped");
+        // Astation's next offer selects again.
+        let offer = Offer::sign(
+            request.clone(),
+            "https://station-dev.agora.build",
+            TOKEN.as_bytes(),
+        )
+        .unwrap();
+        assert!(apply(&src, &context, TOKEN, &request, &offer).unwrap());
+        assert_eq!(
+            destination(&src, ATEM).unwrap(),
+            "https://station-dev.agora.build"
+        );
+        // Not the older shape: `direct_blocked` that isn't a boolean, or a
+        // third field, still fails closed.
+        for damaged in [
+            serde_json::json!({"offer": {}, "direct_blocked": "yes"}),
+            serde_json::json!({"offer": {}, "direct_blocked": true, "extra": 1}),
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+            assert!(destination(&src, ATEM).is_err(), "{damaged}");
+            assert!(path.exists());
+        }
     }
 
     #[test]
@@ -353,7 +381,6 @@ mod tests {
         let offer = Offer::sign(
             request.clone(),
             "https://station-dev.agora.build",
-            true,
             TOKEN.as_bytes(),
         )
         .unwrap();
@@ -364,7 +391,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             destination(&src, ATEM).unwrap(),
-            ("https://station-dev.agora.build".into(), true)
+            "https://station-dev.agora.build"
         );
     }
 }

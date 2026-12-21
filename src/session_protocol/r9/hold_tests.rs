@@ -65,7 +65,7 @@ fn errors_then_close(
 ) -> (Vec<(String, Option<String>)>, Option<String>) {
     let mono = rig.now.host.mono_ms;
     let mut out = Vec::new();
-    rig.engine.flush(&mut |text, _| {
+    rig.engine.flush(&mut |text| {
         out.push(text);
         true
     });

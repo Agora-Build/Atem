@@ -198,14 +198,14 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     // pinned list (unlock custody, #234), the host is paired and connects
     // only through the relay (the owner's decision of 2026-12-20), this
     // first connect too; a local link is for `atem pair` alone, which
-    // holds it as its operation's from the install. The broker sets it
-    // again at every pass, from the list as it opened
-    // (`HostBridge::custody_list`): only this first connect reads the pin
-    // file alone.
-    let pinned = profile
-        .as_ref()
-        .is_some_and(|p| crate::session_protocol::membership::peek_pin(&p.paths.pairing).is_some());
-    app.paired_host = crate::app::paired_host_for(app.host_features, pinned);
+    // holds it as its operation's from the install. Device-list files that
+    // don't open count too (fail closed). The broker sets it again at every
+    // pass, from the list as it opened (`HostBridge::custody_list`, or its
+    // open's error): only this first connect reads the files alone.
+    let device_list = profile.as_ref().is_some_and(|p| {
+        crate::session_protocol::membership::has_device_list_files(&p.paths.pairing)
+    });
+    app.paired_host = crate::app::paired_host_for(app.host_features, device_list);
     app.spawn_astation_connect();
     let options = server::Options {
         idle: idle_timeout(),

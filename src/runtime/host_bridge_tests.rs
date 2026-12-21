@@ -447,11 +447,6 @@ impl Peer {
 fn inner(event: Event) -> Option<Value> {
     match event {
         Event::Session(msg) => Some(to_value(&Envelope::Session(msg))),
-        // §R9.8a: the client core takes `host_policy_result` itself.
-        Event::HostPolicy { result, .. } => Some(json!({
-            "type": "host_policy_result", "outcome": result.outcome.as_str(),
-            "relay_only": result.policy.relay_only, "request_id": result.request_id,
-        })),
         Event::Family(f) => Some(to_value(&Envelope::Family(f))),
         Event::Error(e) | Event::Fenced(e) => Some(e.to_json()),
         _ => None,

@@ -102,15 +102,13 @@ const EVIDENCE_PERSIST_MS: u64 = 60_000;
 const CHECKPOINT_MS: u64 = 60_000;
 /// r9 files that exist only with a device list (§R9.3): one of them
 /// without `membership.json` is a damaged or half-removed list.
-const LEFTOVERS: [DlFile; 9] = [
+const LEFTOVERS: [DlFile; 7] = [
     DlFile::Carriage,
     DlFile::Intent,
     DlFile::Freeze,
     DlFile::Fault,
     DlFile::FaultMirror,
     DlFile::HostChannelKey,
-    DlFile::HostPolicy,
-    DlFile::HostPolicyPending,
     DlFile::Applied,
 ];
 /// Files removed with a device list (`atem unpair`, its leftovers' removal;
@@ -3070,6 +3068,11 @@ pub fn forget_leftovers(pairing: &PairingPaths) -> Result<(), String> {
     }
     // Not a leftover (a stale one is dropped when a list opens): best effort.
     let _ = store.remove(DlFile::Deferred);
+    // An older build's host policy (session-v1 §R9.8a, removed): read by
+    // nothing now, so only tidied away, best effort.
+    for name in ["host_policy.json", "host_policy.pending"] {
+        let _ = std::fs::remove_file(pairing.dir().join(name));
+    }
     Ok(())
 }
 

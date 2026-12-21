@@ -452,7 +452,7 @@ fn envelope_in(rig: &mut LocalRig, text: &str) {
 /// nothing on its own here: there is no socket).
 fn frames_for(rig: &mut LocalRig, handle: &str) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    rig.bridge.r9.flush(&mut |text, _| {
+    rig.bridge.r9.flush(&mut |text| {
         out.push(text);
         true
     });

@@ -12,22 +12,11 @@ pub(super) struct Routing {
     pending: Option<(Request, Instant)>,
     next: Option<Instant>,
     sent: Option<Instant>,
-    switch: Option<Switch>,
+    /// A switch to the selected Station: the link generation it applies
+    /// to (the link drops once the acceptance was written, at most 5 s).
+    switch: Option<u64>,
     switch_receipt: Option<crate::websocket_client::DeliveryReceipt>,
     switch_due: Option<Instant>,
-}
-
-enum Switch {
-    Station { generation: u64, block_direct: bool },
-    Direct { generation: u64 },
-}
-
-impl Switch {
-    fn generation(&self) -> u64 {
-        match self {
-            Self::Station { generation, .. } | Self::Direct { generation } => *generation,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -67,24 +56,28 @@ mod tests {
         (app, dir, scope)
     }
 
+    /// [`connected`], on a relay link to another Station than the one
+    /// [`offer`] selects.
+    async fn connected_relay() -> (App, tempfile::TempDir, crate::test_profile::Scope) {
+        let (mut app, dir, scope) = connected().await;
+        app.astation_client.set_via_for_test(LinkVia::Relay {
+            label: "test relay".into(),
+        });
+        (app, dir, scope)
+    }
+
     fn offer(app: &App) -> String {
         let request = app.station_routing.pending.as_ref().unwrap().0.clone();
         Message::Offer {
             v: 1,
-            offer: Offer::sign(
-                request,
-                "https://station-dev.agora.build",
-                true,
-                b"test-token",
-            )
-            .unwrap(),
+            offer: Offer::sign(request, "https://station-dev.agora.build", b"test-token").unwrap(),
         }
         .to_json()
     }
 
     #[tokio::test]
     async fn station_route_nonce_is_single_use_expiring_and_bound_to_its_link() {
-        let (mut app, dir, _scope) = connected().await;
+        let (mut app, dir, _scope) = connected_relay().await;
         let text = offer(&app);
         let pending = app.station_routing.pending.clone();
         app.station_routing.pending.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(1);
@@ -97,7 +90,7 @@ mod tests {
         app.astation_link_gen -= 1;
         app.receive_station_route(&text);
         assert!(dir.path().join("pairing/station_route.json").exists());
-        assert!(app.station_direct_blocked());
+        assert_eq!(app.station_routing.switch, Some(app.astation_link_gen));
         let saved = std::fs::read(dir.path().join("pairing/station_route.json")).unwrap();
         app.receive_station_route(&text);
         assert_eq!(
@@ -131,7 +124,7 @@ mod tests {
 
     #[tokio::test]
     async fn station_route_migration_survives_reauthentication_and_waits_for_an_operation() {
-        let (mut app, _dir, _scope) = connected().await;
+        let (mut app, _dir, _scope) = connected_relay().await;
         let operation = app.open_op_route(false).unwrap();
         app.receive_station_route(&offer(&app));
         app.check_station_switch();
@@ -141,8 +134,9 @@ mod tests {
         );
         app.astation_link_gen += 1;
         app.poll_station_route();
-        assert!(
-            app.station_direct_blocked(),
+        assert_eq!(
+            app.station_routing.switch,
+            Some(app.astation_link_gen),
             "the durable selection survives the old nonce/generation"
         );
         drop(operation);
@@ -161,14 +155,15 @@ mod tests {
         assert!(app.connected_retry_at() <= Instant::now());
     }
 
+    /// A local link (pairing's) reaches no Station: a selection is saved
+    /// and acknowledged, and the link stays.
     #[tokio::test]
-    async fn allow_direct_before_a_station_handoff_keeps_the_relay() {
-        let (mut app, _dir, _scope) = connected().await;
-        app.astation_client.set_via_for_test(LinkVia::Relay {
-            label: "test relay".into(),
-        });
-        app.host_policy_changed(false);
+    async fn a_local_link_saves_a_selection_and_stays() {
+        let (mut app, dir, _scope) = connected().await;
+        app.receive_station_route(&offer(&app));
+        assert!(dir.path().join("pairing/station_route.json").exists());
         assert!(app.station_routing.switch.is_none());
+        app.check_station_switch();
         assert!(app.astation_connected);
     }
 
@@ -230,13 +225,12 @@ impl App {
                     route_revision: previous
                         .as_ref()
                         .map_or(0, crate::station_route::Selection::revision),
-                    policy_revision: crate::station_route::policy_revision(&src.paths.pairing)?,
                 };
                 Ok((request, previous))
             });
         if let Ok((request, previous)) = request {
             if let Some(selection) = previous {
-                self.plan_station_switch(&selection.offer.relay_url, selection.direct_blocked);
+                self.plan_station_switch(&selection.offer.relay_url);
             }
             let message = Message::Request {
                 v: 1,
@@ -290,17 +284,15 @@ impl App {
             .astation_client
             .with_station_route(|src, context, token| {
                 crate::station_route::apply(src, context, token, request, &offer)?;
-                let blocked = crate::station_route::load(src, context, token)?
-                    .is_some_and(|s| s.direct_blocked);
-                let accepted = Accepted::sign(offer.clone(), blocked, token.as_bytes())
+                let accepted = Accepted::sign(offer.clone(), token.as_bytes())
                     .map_err(|e| anyhow::anyhow!(e))?;
-                Ok((blocked, Message::Accepted { v: 1, accepted }.to_json()))
+                Ok(Message::Accepted { v: 1, accepted }.to_json())
             });
-        if let Ok((block_direct, acceptance)) = result {
+        if let Ok(acceptance) = result {
             // Spend a valid challenge even for an unchanged selection.
             self.station_routing.pending = None;
             self.station_routing.next = Some(Instant::now() + REFRESH);
-            self.plan_station_switch(&offer.relay_url, block_direct);
+            self.plan_station_switch(&offer.relay_url);
             if let Ok(receipt) = self.astation_client.try_send_wire_receipt(acceptance)
                 && self.station_routing.switch.is_some()
             {
@@ -310,26 +302,20 @@ impl App {
         }
     }
 
-    fn plan_station_switch(&mut self, relay: &str, block_direct: bool) {
+    /// A relay link to another Station than the selected one switches to
+    /// it. A local link never does: it reaches no Station (a paired host's
+    /// local link is dropped by relay only, and its reconnect uses the
+    /// selection).
+    fn plan_station_switch(&mut self, relay: &str) {
         let is_local = self.astation_client.via() == Some(&crate::websocket_client::LinkVia::Local);
         let same_relay = self.astation_client.relay_origin() == Some(relay);
-        if !same_relay && (!is_local || block_direct || !super::relay_only::local_allowed()) {
-            self.station_routing.switch = Some(Switch::Station {
-                generation: self.astation_link_gen,
-                block_direct,
-            });
-        } else if block_direct
-            || !matches!(self.station_routing.switch, Some(Switch::Direct { .. }))
-        {
-            self.station_routing.switch = None;
-        }
+        self.station_routing.switch = (!same_relay && !is_local).then_some(self.astation_link_gen);
     }
 
     pub(super) fn check_station_switch(&mut self) {
-        let Some(switch) = &self.station_routing.switch else {
+        let Some(generation) = self.station_routing.switch else {
             return;
         };
-        let generation = switch.generation();
         if generation != self.astation_link_gen || !self.astation_connected {
             self.station_routing.switch = None;
             return;
@@ -343,8 +329,7 @@ impl App {
         {
             return;
         }
-        if matches!(switch, Switch::Direct { .. }) || self.station_routing.switch_receipt.is_some()
-        {
+        if self.station_routing.switch_receipt.is_some() {
             let deadline = *self
                 .station_routing
                 .switch_due
@@ -363,63 +348,7 @@ impl App {
                 return;
             }
         }
-        let reason = match self.station_routing.switch.take().unwrap() {
-            Switch::Station { .. } => "Astation selected another Station; reconnecting",
-            Switch::Direct { .. } => "Astation allowed direct routing; reconnecting",
-        };
-        self.drop_astation_link(reason.into());
-    }
-
-    pub(crate) fn station_direct_blocked(&self) -> bool {
-        self.station_routing.switch.as_ref().is_some_and(|switch|
-            matches!(switch, Switch::Station { generation, block_direct: true } if *generation == self.astation_link_gen)
-            && self.astation_client.via() == Some(&crate::websocket_client::LinkVia::Local))
-    }
-
-    fn cancel_station_direct_switch(&mut self) {
-        if self.station_direct_blocked() {
-            self.station_routing.switch = None;
-        }
-        self.station_routing.pending = None;
-    }
-
-    pub(super) fn station_policy_changed(&mut self, relay_only: bool) {
-        self.cancel_station_direct_switch();
-        if relay_only {
-            if matches!(self.station_routing.switch, Some(Switch::Direct { .. })) {
-                self.station_routing.switch = None;
-            }
-        } else if self.astation_connected
-            && matches!(
-                self.astation_client.via(),
-                Some(crate::websocket_client::LinkVia::Relay { .. })
-            )
-            && !self.paired_host
-            && super::relay_only::local_allowed()
-            && self
-                .astation_client
-                .with_station_route(|src, context, token| {
-                    // Existing relay clients keep their socket unless a
-                    // selected-Station handoff needs to return to direct.
-                    Ok(crate::station_route::load(src, context, token)?
-                        .is_some_and(|selection| !selection.direct_blocked))
-                })
-                .unwrap_or(false)
-        {
-            self.station_routing.switch = Some(Switch::Direct {
-                generation: self.astation_link_gen,
-            });
-            self.station_routing.switch_receipt = None;
-            self.station_routing.switch_due = None;
-        }
-    }
-
-    pub(super) fn station_policy_receipt(
-        &mut self,
-        receipt: crate::websocket_client::DeliveryReceipt,
-    ) {
-        if matches!(self.station_routing.switch, Some(Switch::Direct { .. })) {
-            self.station_routing.switch_receipt = Some(receipt);
-        }
+        self.station_routing.switch = None;
+        self.drop_astation_link("Astation selected another Station; reconnecting".into());
     }
 }

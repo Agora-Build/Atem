@@ -379,8 +379,7 @@ impl AtemConfig {
         }
         match crate::records::PairingRecord::load(&paths.pairing) {
             Ok(Some(record)) => {
-                let relay_only = if crate::session_protocol::r9::host_policy::local_allowed(&paths.pairing) { "" } else { "  [relay only]" };
-                lines.push(format!("Paired:   {}{}", record.astation_id, relay_only));
+                lines.push(format!("Paired:   {}", record.astation_id));
                 let trust = crate::memory::trust::TrustStore::load_from(&paths.cred.trust)
                     .unwrap_or_default();
                 lines.push(format!("          {}", trust.verification_line(&record.astation_id)));
