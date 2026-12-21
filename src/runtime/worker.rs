@@ -774,8 +774,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         }
     };
     // A workspace's directory as its launch resolved it (by identity), or
-    // nothing starts: never the agent somewhere else (`portable-pty` would
-    // start it in `$HOME` for a directory that's gone).
+    // nothing starts: never the agent somewhere else (`portable-pty` started
+    // it in `$HOME` for a directory that's gone; `pty_open` refuses one).
     let launched = workspace_dir_unchanged(&spec)
         .and_then(|()| {
             agent_command(

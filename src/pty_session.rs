@@ -1,11 +1,10 @@
 //! Shared byte-oriented PTY transport. Terminal data and lifecycle events never mix.
+use crate::pty_open::{self, Master};
 use anyhow::{Result, anyhow, bail};
-use portable_pty::{
-    Child, CommandBuilder, ExitStatus, MasterPty, PtySize, SlavePty, native_pty_system,
-};
+use portable_pty::{Child, ExitStatus};
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -400,7 +399,7 @@ impl TestInputReader {
 }
 
 struct Process {
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    master: Mutex<Master>,
     child: Arc<Mutex<Agent>>,
     /// Set by a stop before its hangup: every reap of the agent then kills
     /// what is left of its process group first ([`Agent::reap`]).
@@ -497,7 +496,7 @@ pub(crate) fn child_state(pid: u32, block: bool) -> ChildState {
 }
 
 /// `signal` to the process group of `pid`, a PTY child that leads its own
-/// session (`setsid`, as `portable-pty` spawns it). The caller keeps `pid`
+/// session (`setsid`, as `pty_open` spawns it). The caller keeps `pid`
 /// unreaped ([`child_state`]), so the group's id can't have been reused.
 pub(crate) fn signal_group(pid: u32, signal: libc::c_int) {
     // SAFETY: plain syscall.
@@ -572,11 +571,9 @@ impl Process {
     /// stopped waits in the kernel until it is read: a stop never leaves it
     /// there.
     fn restart_output(&self) {
-        if let Ok(master) = self.master.lock()
-            && let Some(fd) = master.as_raw_fd()
-        {
-            // SAFETY: `fd` is the master, open while `master` is borrowed.
-            unsafe { libc::tcflow(fd, libc::TCOON) };
+        if let Ok(master) = self.master.lock() {
+            // SAFETY: the master's descriptor, open while `master` is borrowed.
+            unsafe { libc::tcflow(master.as_raw_fd(), libc::TCOON) };
         }
     }
 }
@@ -602,12 +599,7 @@ impl PtyHandle {
         if !(2..=200).contains(&rows) || !(2..=400).contains(&cols) {
             bail!("Terminal size must be 2..200 rows and 2..400 columns");
         }
-        self.0.master.lock().unwrap().resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
+        self.0.master.lock().unwrap().resize(rows, cols)
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -624,7 +616,7 @@ impl PtyHandle {
     /// The slave's path (tests).
     #[cfg(test)]
     fn tty_name(&self) -> Option<PathBuf> {
-        self.0.master.lock().ok()?.tty_name()
+        Some(self.0.master.lock().ok()?.tty_name().to_owned())
     }
 }
 
@@ -716,7 +708,7 @@ pub fn spawn_spec(spec: SpawnSpec) -> Result<PtySession> {
 /// when it exits, as they do on Linux and at a stop.
 struct SlaveHold {
     /// The parent's slave descriptor (close-on-exec).
-    _slave: Box<dyn SlavePty + Send>,
+    _slave: std::fs::File,
     /// Readable once the child exited ([`watch_exit`]).
     exited: std::io::PipeReader,
 }
@@ -855,18 +847,14 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
     if !(2..=200).contains(&rows) || !(2..=400).contains(&cols) {
         bail!("Terminal size must be 2..200 rows and 2..400 columns");
     }
-    let pair = native_pty_system().openpty(PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    })?;
     if !cwd.is_dir() {
         bail!("{} is not a directory", cwd.display());
     }
-    let mut command = CommandBuilder::new(binary);
+    // Close-on-exec from the start: no process spawned meanwhile by another
+    // thread keeps the PTY ([`pty_open`]).
+    let pair = pty_open::open(rows, cols).map_err(|error| anyhow!("failed to openpty: {error}"))?;
+    let mut command = pty_open::Command::new(binary, cwd);
     command.args(args);
-    command.cwd(cwd);
     if let Some(env) = env {
         command.env_clear();
         for (name, value) in env {
@@ -880,19 +868,13 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
     command.env("FORCE_COLOR", "1");
     // The reader's own master descriptor (read and polled), the exit pipe
     // and the writer: made before the child, so no failure leaves it behind.
-    let master_fd = pair
-        .master
-        .as_raw_fd()
-        .ok_or_else(|| anyhow!("the PTY master has no descriptor"))?;
-    // SAFETY: `master_fd` is the master's, open while `pair.master` lives.
-    let mut reader =
-        std::fs::File::from(unsafe { BorrowedFd::borrow_raw(master_fd) }.try_clone_to_owned()?);
+    let mut reader = pair.master.try_clone()?;
     let (exited, exit_signal) = std::io::pipe()?;
     let reading = exited.try_clone()?;
     let master_hold = MasterHold::new(reader.try_clone()?);
-    let mut writer = pair.master.take_writer()?;
+    let mut writer = pair.master.writer()?;
     let child = Arc::new(Mutex::new(Agent {
-        child: pair.slave.spawn_command(command)?,
+        child: pty_open::spawn(&pair.slave, command)?,
         reaped: false,
     }));
     let pid = child.lock().unwrap().process_id();
@@ -1481,15 +1463,10 @@ mod tests {
         let mut below = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while std::time::Instant::now() < deadline {
-            let Ok(pair) = native_pty_system().openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            }) else {
+            let Ok(pair) = pty_open::open(24, 80) else {
                 break;
             };
-            let name = pair.master.tty_name().unwrap();
+            let name = pair.master.tty_name().to_owned();
             assert_ne!(
                 name, tty,
                 "the PTY index was reused before the child's exit was seen"

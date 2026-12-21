@@ -759,7 +759,7 @@ fn dropping_a_sign_in_kills_the_login() {
 }
 
 /// The login leads a session and process group of its own with the
-/// terminal as its controlling TTY (`portable-pty` starts it so, as it does
+/// terminal as its controlling TTY (`pty_open` starts it so, as it does
 /// an agent's): `/dev/tty` opens, and a group kill reaches everything it
 /// started.
 #[test]
@@ -817,7 +817,7 @@ printf 'https://auth.openai.com/codex/device\n   WXYZ-9876\n'
         .filter_map(|line| line.split_once('=').map(|(name, _)| name))
         .collect();
     let given: BTreeSet<&str> = env.0.iter().map(|(name, _)| name.as_str()).collect();
-    // What a shell sets itself, and `SHELL`, which `portable-pty` gives
+    // What a shell sets itself, and `SHELL`, which `pty_open` gives
     // every terminal it starts (an agent's too).
     let shell = ["PWD", "OLDPWD", "SHLVL", "_", "SHELL"];
     for name in &names {

@@ -16,7 +16,12 @@ pub mod r9log;
 pub mod sender;
 pub mod station;
 
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+/// The crate's PTYs, close-on-exec from their opening: a harness PTY never
+/// reaches an `atem` another test spawns meanwhile.
+#[path = "../../src/pty_open.rs"]
+mod pty_open;
+
+use portable_pty::Child;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -214,15 +219,8 @@ impl Sandbox {
 
     /// `atem <args>` in a 40x120 PTY started in `cwd`, with `extra` env.
     pub fn spawn(&self, args: &[&str], cwd: &Path, extra: &[(&str, &str)]) -> Frontend {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 40,
-                cols: 120,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut command = CommandBuilder::new(atem_bin());
+        let pair = pty_open::open(40, 120).unwrap();
+        let mut command = pty_open::Command::new(atem_bin(), cwd);
         command.args(args);
         command.env_clear();
         for (name, value) in self.env() {
@@ -231,12 +229,11 @@ impl Sandbox {
         for (name, value) in extra {
             command.env(name, value);
         }
-        command.cwd(cwd);
-        let child = pair.slave.spawn_command(command).unwrap();
+        let child = pty_open::spawn(&pair.slave, command).unwrap();
         drop(pair.slave);
         let screen = Arc::new(Mutex::new(vt100::Parser::new(40, 120, 0)));
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut reader = pair.master.try_clone().unwrap();
         let (reader_screen, reader_bytes) = (screen.clone(), bytes.clone());
         let output = std::thread::spawn(move || {
             let mut buf = [0; 4096];
@@ -249,7 +246,7 @@ impl Sandbox {
                 reader_bytes.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        let writer = pair.master.take_writer().unwrap();
+        let writer = Box::new(pair.master.writer().unwrap());
         Frontend {
             child,
             master: pair.master,
@@ -358,7 +355,7 @@ impl Drop for Sandbox {
 /// `atem` running in a PTY: its screen as an outer terminal shows it.
 pub struct Frontend {
     pub child: Box<dyn Child + Send + Sync>,
-    pub master: Box<dyn MasterPty + Send>,
+    pub master: pty_open::Master,
     pub writer: Box<dyn Write + Send>,
     pub screen: Arc<Mutex<vt100::Parser>>,
     pub bytes: Arc<Mutex<Vec<u8>>>,
@@ -395,14 +392,7 @@ impl Frontend {
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.screen.lock().unwrap().set_size(rows, cols);
-        self.master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
+        self.master.resize(rows, cols).unwrap();
     }
 
     /// Waits for atem to exit; whether it succeeded.

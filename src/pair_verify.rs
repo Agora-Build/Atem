@@ -865,21 +865,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_terminal_discards_keys_typed_before_the_prompt() {
-        use portable_pty::{PtySize, native_pty_system};
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let pair = native_pty_system()
-            .openpty(PtySize::default())
-            .expect("openpty");
-        let path = pair.master.tty_name().expect("tty name");
-        let mut tty = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(&path)
-            .expect("open the pty");
-        let mut keys = pair.master.take_writer().unwrap();
-        let mut screen = pair.master.try_clone_reader().unwrap();
+        let pair = crate::pty_open::open(24, 80).expect("openpty");
+        let mut tty = pair.slave;
+        let mut keys = pair.master.try_clone().unwrap();
+        let mut screen = pair.master.try_clone().unwrap();
 
         keys.write_all(b"y\n").unwrap();
         keys.flush().unwrap();

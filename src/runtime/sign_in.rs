@@ -14,14 +14,15 @@
 //! the link nor a user code. The login's process group is killed at the end,
 //! at expiry and on drop (the bridge drops a sign-in nobody waits on).
 //!
-//! The terminal is `portable-pty`'s, as an agent session's is
-//! (`pty_session`): the login leads a session of its own with the terminal
-//! as its controlling TTY, default signal dispositions and no descriptor of
-//! this process but the terminal. Its exit and its process group go through
-//! `pty_session`'s helpers ([`child_state`], [`signal_group`]). What stays
-//! here is the master's I/O: non-blocking, so a write has a deadline and the
-//! reader looks at its stop flag, never a thread held by a login that stops
-//! reading or a descendant that keeps the terminal open.
+//! The terminal is opened and the login started as an agent session's are
+//! (`pty_open`, close-on-exec from the start): the login leads a session of
+//! its own with the terminal as its controlling TTY, default signal
+//! dispositions and no descriptor of this process but the terminal. Its
+//! exit and its process group go through `pty_session`'s helpers
+//! ([`child_state`], [`signal_group`]). What stays here is the master's I/O:
+//! non-blocking, so a write has a deadline and the reader looks at its stop
+//! flag, never a thread held by a login that stops reading or a descendant
+//! that keeps the terminal open.
 
 use crate::pty_session::{ChildState, child_state, signal_group};
 use crate::runtime::protocol::LaunchEnv;
@@ -29,11 +30,10 @@ use anyhow::{Context, Result, anyhow, bail};
 /// Claude's login choices: the core's one type.
 pub use atem_client::session::agent_options::SignInKind;
 use atem_client::session::agent_options::{self as ao, Refusal};
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -239,7 +239,7 @@ pub struct SignIn {
     /// The master, non-blocking (a clone of `pty`'s descriptor).
     master: File,
     /// Keeps the terminal's master open while the sign-in lives.
-    _pty: Box<dyn portable_pty::MasterPty + Send>,
+    _pty: crate::pty_open::Master,
     shared: Arc<Shared>,
     /// The output's `seq` at the last scan.
     scanned: u64,
@@ -272,7 +272,7 @@ impl SignIn {
 
     /// Runs `bin auth login --<kind>` (Claude, which needs `kind`) or `bin
     /// login --device-auth` (Codex, `kind` ignored) in `cwd` with `env` (a
-    /// bare `bin` is found on `env`'s `PATH`; `portable-pty` adds `SHELL`, as
+    /// bare `bin` is found on `env`'s `PATH`; `pty_open` adds `SHELL`, as
     /// it does for an agent's own terminal). The timeouts run on the
     /// monotonic clock from now.
     pub fn start_with(
@@ -296,33 +296,21 @@ impl SignIn {
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display());
         }
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: ROWS,
-                cols: config.cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .context("opening the sign-in terminal")?;
-        let fd = pair
-            .master
-            .as_raw_fd()
-            .ok_or_else(|| anyhow!("the sign-in terminal has no descriptor"))?;
-        // SAFETY: `fd` is the master's, open while `pair.master` lives; the
-        // copy is close-on-exec.
-        let master = File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
+        let pair =
+            crate::pty_open::open(ROWS, config.cols).context("opening the sign-in terminal")?;
+        // A copy of the master (close-on-exec, as every descriptor of the
+        // pair is from its opening: none reaches a process another thread
+        // spawns meanwhile).
+        let master = pair.master.try_clone()?;
         non_blocking(&master).context("opening the sign-in terminal")?;
         let reader = master.try_clone()?;
-        let mut command = CommandBuilder::new(bin);
+        let mut command = crate::pty_open::Command::new(bin, cwd);
         command.args(&args);
-        command.cwd(cwd);
         command.env_clear();
         for (name, value) in &env.0 {
             command.env(name, value);
         }
-        let child = pair
-            .slave
-            .spawn_command(command)
+        let child = crate::pty_open::spawn(&pair.slave, command)
             .with_context(|| format!("starting {bin} to sign in"))?;
         // The child's copy only: its exit ends the master's output.
         drop(pair.slave);
@@ -635,7 +623,7 @@ fn read_output(mut master: File, shared: &Shared) {
 }
 
 /// The master non-blocking: its writes have a deadline, its reader polls.
-/// (`portable-pty` opens it blocking; std has no `fcntl`.)
+/// (`pty_open` opens it blocking; std has no `fcntl`.)
 fn non_blocking(master: &File) -> io::Result<()> {
     let fd = master.as_raw_fd();
     // SAFETY: `fd` is open, owned by `master`.

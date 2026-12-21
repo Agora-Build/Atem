@@ -6,6 +6,7 @@ mod sso_auth;
 mod claude_client;
 mod cli;
 mod codex_client;
+mod pty_open;
 mod pty_session;
 mod session;
 mod terminal_share;
