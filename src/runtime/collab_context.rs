@@ -76,19 +76,16 @@ pub const VAULT_NEEDS_E2E: &str = "vault context needs end-to-end encryption on"
 /// applies to agent output would change its text.
 pub const VAULT_CREDENTIAL: &str = "vault context contains a credential value; remove it";
 
-/// Refuses vault context unless the newest signed encryption state of
-/// `account` (the host's verified account) in the profile at `dir` is `on`:
-/// only then are its entries sealed end to end, so the relay can't author
-/// them (an entry in the clear is refused when it is read). Anything else,
-/// an unreadable state included, refuses.
+/// Refuses vault context unless the state that counts for `account` (the
+/// host's verified account) in the profile at `dir` is `on` (K rotation v2:
+/// the key book's counting state of the current kid at the committed device
+/// list): only then are its entries sealed end to end, so the relay can't
+/// author them (an entry in the clear is refused when it is read). Anything
+/// else, an unreadable list or book included, refuses.
 pub fn require_vault_encryption(dir: &Path, account: &str) -> Result<()> {
-    let trust =
-        crate::memory::trust::TrustStore::load_from(&crate::paths::CredPaths::in_dir(dir).trust);
-    let on = trust
-        .and_then(|trust| crate::memory::verification::newest_states(&trust))
-        .ok()
-        .and_then(|mut states| states.remove(account).flatten())
-        .is_some_and(|state| state.mode == crate::memory::crypto::EncryptionMode::On);
+    let on =
+        crate::memory::verification::counting_mode(&crate::paths::CredPaths::in_dir(dir), account)
+            == Some(atem_client::account_key::KeyMode::On);
     if !on {
         bail!(VAULT_NEEDS_E2E);
     }

@@ -379,7 +379,7 @@ impl VaultClient {
         let mut prepared_ahead = false;
         loop {
             if prepared_ahead {
-                encryption.blocking(|encryption| encryption.confirm_unlocked()).await?;
+                encryption.blocking(|encryption| encryption.confirm_current()).await?;
             }
             let Some(next) = snapshot.next() else {
                 post(vault_id, body).await?;

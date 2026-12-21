@@ -600,15 +600,21 @@ impl KnowledgeClient {
     }
 
     /// Before ops sealed by an earlier request are sent: the cred agent is
-    /// still unlocked (a status on the shared connection), so a lock stops a
-    /// push within one POST, as when each chunk was sealed just before its
-    /// POST. Nothing to confirm while the account isn't encrypting.
-    pub async fn confirm_unlocked(&self) -> Result<(), ApiError> {
+    /// still unlocked (what counts, read again: one `KeyStatus` on the
+    /// shared connection), so a lock stops a push within one POST, as when
+    /// each chunk was sealed just before its POST; and the state they were
+    /// sealed under (`sealed_under`'s mode and kid) still counts (K rotation
+    /// v2): `false` when the current kid or its state moved since, and they
+    /// are sealed again, never sent under an older kid. Nothing to confirm
+    /// while the account isn't encrypting.
+    pub async fn confirm_sealed(&self, sealed_under: &SealState) -> Result<bool, ApiError> {
         let encryption = self.encryption()?;
         if !encryption.should_encrypt() {
-            return Ok(());
+            return Ok(true);
         }
-        encryption.blocking(|encryption| encryption.confirm_unlocked()).await.map_err(ApiError::from)
+        encryption
+            .confirm_sealed_under(sealed_under.mode, sealed_under.kid.as_deref())
+            .map_err(ApiError::from)
     }
 
     /// POSTs ops in their wire form (`seal_ops`) as one batch.
@@ -876,7 +882,7 @@ impl KnowledgeClient {
                 return Err(ApiError::Encryption("a migration batch lost rows".into()));
             }
             if !prepared_now {
-                encryption.blocking(|encryption| encryption.confirm_unlocked()).await?;
+                encryption.blocking(|encryption| encryption.confirm_current()).await?;
             }
             let ops: Vec<Value> = ready.drain(..end - sent).collect();
             // Prepare the next group while this POST is in flight, once what is

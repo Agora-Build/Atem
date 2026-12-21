@@ -1,8 +1,9 @@
 //! End-to-end encryption for relay-backed memory, skills, and vaults.
 //! Local knowledge.db remains plaintext; transforms happen only at HTTP edges.
 //! `K` lives only in the cred agent: `EncryptionContext` reads
-//! the mode from the signed account state and asks the agent to seal, open
-//! and hash. Also: private atomic file writes for every key file.
+//! the mode and kid from what counts on the host (K rotation v2: the
+//! agent's `KeyStatus` at its committed device list) and asks the agent to
+//! seal, open and hash. Also: private atomic file writes for every key file.
 
 use anyhow::{anyhow, bail, Context, Result};
 use rand::rngs::OsRng;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::memory::account_keys::{CryptOp, CryptOut};
+use atem_client::account_key::KeyMode;
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::model::{content_hash, is_unresolved_project, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
 use crate::memory::project_names::ProjectNames;
@@ -478,14 +480,22 @@ fn hashed_project(project: &str) -> bool {
 
 /// One Astation's encryption mode, and a handle on the cred agent, which
 /// holds `K` and does every seal, open and keyed hash: this process never
-/// sees `K`. Mode and kid come from the latest signed account state; off
-/// (and unverified) contexts never touch the agent. Methods that reach the
+/// sees `K`. Mode and kid come from what counts on the host (K rotation v2,
+/// the agent's `KeyStatus`: the counting state of the current kid, `kids[0]`
+/// of the newest `k_backup` at the committed head); with no state counting
+/// (no key yet, a key this host lacks, no state signed for it) the mode is
+/// `on` with no kid: nothing goes out or is read in plain text, and every
+/// seal is refused by the agent (`NO_KEY_YET`, `MISSING_KEY`,
+/// `WAITING_FOR_STATE`), so sealed writes queue. An unverified device's
+/// context is `off` and never touches the agent. Methods that reach the
 /// agent block on its socket: from async code run them inside `blocking`.
 #[derive(Clone)]
 pub struct EncryptionContext {
     pub mode: EncryptionMode,
     pub data_account: String,
     pub kid: Option<String>,
+    /// The agent was locked when this context read what counts.
+    locked: bool,
     astation_id: String,
     /// `None` while encryption is off.
     agent: Option<Arc<dyn CredAgentApi>>,
@@ -526,17 +536,36 @@ impl EncryptionContext {
     }
 
     pub(crate) fn for_astation_with(astation_id: &str, paths: &CredPaths, agent: Arc<dyn CredAgentApi>) -> Result<Self> {
-        let state = crate::memory::verification::account_mode(&paths.trust, astation_id)?;
-        let remember_off_projects = crate::memory::trust::TrustStore::load_from(&paths.trust)?
-            .verified(astation_id).is_some_and(|entry| entry.data_account == state.data_account);
+        let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
+        let Some(entry) = trust.verified(astation_id) else {
+            // Unverified: `off`, never the agent (its keys aren't this
+            // Astation's account's).
+            return Ok(Self {
+                mode: EncryptionMode::Off,
+                data_account: astation_id.into(),
+                kid: None,
+                locked: false,
+                astation_id: astation_id.into(),
+                agent: None,
+                names_path: paths.project_names.clone(),
+                remember_off_projects: false,
+            });
+        };
+        let status = agent.key_status()?.status;
+        let (mode, kid) = match status.state {
+            Some(KeyMode::On) => (EncryptionMode::On, status.current_kid.clone()),
+            Some(KeyMode::Enabling) => (EncryptionMode::Enabling, status.current_kid.clone()),
+            None => (EncryptionMode::On, None),
+        };
         Ok(Self {
-            mode: state.mode,
-            data_account: state.data_account,
-            kid: state.kid,
+            mode,
+            data_account: entry.data_account.clone(),
+            kid,
+            locked: status.locked,
             astation_id: astation_id.into(),
-            agent: state.mode.requires_key().then_some(agent),
+            agent: Some(agent),
             names_path: paths.project_names.clone(),
-            remember_off_projects,
+            remember_off_projects: true,
         })
     }
 
@@ -579,12 +608,34 @@ impl EncryptionContext {
         Ok(results)
     }
 
-    /// Fails as a locked agent's `Crypt` does while the cred agent is locked;
-    /// nothing to confirm without an agent (encryption off).
-    pub fn confirm_unlocked(&self) -> Result<()> {
-        let Some(agent) = &self.agent else { return Ok(()) };
-        if !agent.status()?.unlocked {
+    /// Whether what this context read still lets fields sealed under
+    /// `mode` and `kid` go out: fails as a locked agent's `Crypt` does while
+    /// the cred agent is locked; `false` when the current kid or its state
+    /// moved since (K rotation v2: they are sealed again, never sent under
+    /// an older kid). Nothing to confirm without an agent (encryption off).
+    pub fn confirm_sealed_under(&self, mode: EncryptionMode, kid: Option<&str>) -> Result<bool> {
+        if self.agent.is_none() {
+            return Ok(true);
+        }
+        if self.locked {
             bail!(crate::memory::cred_agent::LOCKED);
+        }
+        Ok(self.mode == mode && self.kid.as_deref() == kid && kid.is_some())
+    }
+
+    /// A live check against the cred agent (one `KeyStatus`) for a pass
+    /// that holds this context throughout (a migration): it is still
+    /// unlocked, and the current kid is still this context's, else the
+    /// pass stops (K rotation v2: a migration under a replaced kid reports
+    /// nothing). Nothing to confirm without an agent (encryption off).
+    pub fn confirm_current(&self) -> Result<()> {
+        let Some(agent) = &self.agent else { return Ok(()) };
+        let status = agent.key_status()?.status;
+        if status.locked {
+            bail!(crate::memory::cred_agent::LOCKED);
+        }
+        if status.current_kid != self.kid {
+            bail!(KEY_CHANGED);
         }
         Ok(())
     }
@@ -1126,6 +1177,11 @@ fn content_failure(error: &anyhow::Error) -> Option<&'static str> {
         .copied()
 }
 
+/// A pass held one context while the account's current kid moved (a
+/// manager rotated `K`): it stops, and the next pass seals under the new
+/// kid (K rotation v2).
+pub const KEY_CHANGED: &str = "the account's current key changed during this pass; it stops (the next sync seals under the new key)";
+
 /// A field under a key id this device doesn't hold (a device lagging a key
 /// rotation, `FIELD_UNAVAILABLE_KID`): the way to get the key.
 pub(crate) const KEY_NOT_HELD: &str = "a skill is sealed under a key id this device doesn't hold; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the current key from Astation, then sync again (if every device reports this, the row is under a key no device keeps)";
@@ -1142,20 +1198,22 @@ fn skill_record(skill: &Skill) -> String {
     format!("{}:{}:{}", skill.scope.as_str(), skill.name, skill.version)
 }
 
-/// Migrates `astation_id`'s relay data (memory, skills, vault) to the
-/// signed state's mode for the profile `src`, with `agent`; the target mode
-/// once read back, `None` when no migration is pending.
+/// Migrates `astation_id`'s relay data (memory, skills, vault) under the
+/// counting `enabling` state (K rotation v2: every protected field moved
+/// under its kid, then read back) for the profile `src`, with `agent`; the
+/// target mode once read back, `None` when no `enabling` state counts. A
+/// kid that moves during the pass stops it (`KEY_CHANGED`). Callers run it
+/// through `migration::migrate_and_report`.
 pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
 ) -> Result<Option<&'static str>> {
     let encryption = EncryptionContext::for_astation_with(astation_id, &src.paths.cred, agent.clone())?;
-    let target = match encryption.mode {
-        EncryptionMode::Enabling => "on",
-        EncryptionMode::Disabling => "off",
-        _ => return Ok(None),
-    };
+    if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
+        return Ok(None);
+    }
+    let target = "on";
     let paired = crate::auth::pairing_session_in(src)
         .map_err(|_| anyhow!(crate::auth::pairing_gate_message("Encryption migration")))?;
     if paired.astation_id != astation_id {
