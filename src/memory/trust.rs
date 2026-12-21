@@ -1,6 +1,8 @@
 //! What this device trusts about each Astation: the keys it pinned during
-//! verification, the epoch floor, and the latest signed account state.
-//! Pending entries are never trusted. Stored in `cred/state.json` (0600).
+//! verification. Pending entries are never trusted. Stored in
+//! `cred/state.json` (0600), beside unlock custody's state and K rotation
+//! v2's key book (the account's state is no longer an Astation's: a
+//! manager signs it, judged at the committed device list).
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -8,14 +10,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::memory::device_keys::PublicKeys;
-use crate::memory::statements::{AccountState, DeviceVerified, SignedWire, verify_astation};
+use crate::memory::statements::{DeviceVerified, SignedWire, verify_astation};
 use crate::memory::verification::AstationKeys;
-
-/// Why a signed account state older than this device's verification is
-/// refused. Messages held during `atem pair` are usually older than the
-/// state the verification delivered, so pair skips them quietly.
-pub const STATE_OLDER_THAN_VERIFICATION: &str =
-    "account state is older than this device's verification";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AstationTrust {
@@ -34,9 +30,6 @@ pub struct AstationTrust {
     /// that produced this entry; the certificate must carry the same value.
     #[serde(default)]
     pub transcript: String,
-    pub epoch_floor: u64,
-    pub account_state: Option<SignedWire>,
-    pub account_epoch: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -348,9 +341,6 @@ impl TrustStore {
                 unlock_auth_pub: STANDARD.encode(keys.unlock_auth_pub()),
                 safety_code: code.into(),
                 transcript: STANDARD.encode(transcript),
-                epoch_floor: 0,
-                account_state: None,
-                account_epoch: 0,
             },
         );
     }
@@ -360,27 +350,10 @@ impl TrustStore {
     }
 
     /// Promotes the pending entry once Astation's signed certificate names
-    /// exactly the keys this device revealed, in this ceremony.
-    ///
-    /// Re-verifying an Astation this device already trusts never moves it
-    /// backwards: a certificate older than the applied account state is
-    /// rejected, the epoch floor only rises, and the stored signed state is
-    /// kept until a newer one arrives.
+    /// exactly the keys this device revealed, in this ceremony. Its
+    /// `sign_gen` is kept; its `epoch` is read and ignored (K rotation v2: no
+    /// epoch floor, the account's state is ordered by the device list).
     pub fn confirm(&mut self, astation_id: &str, signed: &SignedWire) -> Result<DeviceVerified> {
-        self.confirm_since(astation_id, signed, u64::MAX)
-    }
-
-    /// `confirm`, for a certificate already checked against a store whose
-    /// applied account state had epoch `checked_epoch`: a state applied
-    /// since then (signed, and accepted under the store's lock) is newer
-    /// than this ceremony, not a sign of a replayed certificate, so the
-    /// certificate is compared with at most `checked_epoch`.
-    pub fn confirm_since(
-        &mut self,
-        astation_id: &str,
-        signed: &SignedWire,
-        checked_epoch: u64,
-    ) -> Result<DeviceVerified> {
         let entry = self
             .pending
             .get(astation_id)
@@ -399,39 +372,9 @@ impl TrustStore {
         {
             bail!("Astation's device certificate is for a different verification attempt");
         }
-        // The earlier verification with this Astation, when its epochs are
-        // comparable with the new certificate's (same account and signer).
-        let previous = self.astations.get(astation_id).filter(|previous| {
-            previous.data_account == certificate.account
-                && previous.sign_gen == certificate.sign_gen
-                && previous.astation_sign_pub == entry.astation_sign_pub
-        });
-        if let Some(previous) = previous
-            && certificate.epoch < previous.account_epoch.min(checked_epoch)
-        {
-            bail!(
-                "Astation's device certificate is older than the state this device already applied"
-            );
-        }
-        let kept = previous.map(|previous| {
-            (
-                previous
-                    .epoch_floor
-                    .max(previous.account_epoch)
-                    .max(certificate.epoch),
-                previous.account_state.clone(),
-                previous.account_epoch,
-            )
-        });
         let mut entry = self.pending.remove(astation_id).expect("checked above");
         entry.data_account = certificate.account.clone();
         entry.sign_gen = certificate.sign_gen;
-        entry.epoch_floor = certificate.epoch;
-        if let Some((floor, state, epoch)) = kept {
-            entry.epoch_floor = floor;
-            entry.account_state = state;
-            entry.account_epoch = epoch;
-        }
         self.astations.insert(astation_id.into(), entry);
         // Verified again by the Astation that revoked it: no longer revoked.
         if self
@@ -442,50 +385,6 @@ impl TrustStore {
             self.revoked = None;
         }
         Ok(certificate)
-    }
-
-    /// Accepts a newer signed account state. Returns `None` for a repeat of the
-    /// current one, and an error for anything unsigned, stale or mismatched.
-    pub fn accept_account_state(
-        &mut self,
-        astation_id: &str,
-        signed: &SignedWire,
-    ) -> Result<Option<AccountState>> {
-        let entry = self
-            .astations
-            .get_mut(astation_id)
-            .ok_or_else(|| anyhow!("this device isn't verified with this Astation"))?;
-        let sign_pub = STANDARD.decode(&entry.astation_sign_pub)?;
-        let state = AccountState::parse(&verify_astation(&sign_pub, signed)?)?;
-        if state.account != entry.data_account {
-            bail!("account state is for a different account");
-        }
-        if state.sign_gen != entry.sign_gen {
-            bail!("account state is signed by a different signing-key generation");
-        }
-        if state.epoch < entry.epoch_floor {
-            bail!(STATE_OLDER_THAN_VERIFICATION);
-        }
-        if entry.account_state.is_some() {
-            if state.epoch < entry.account_epoch {
-                bail!("account state is older than the one already applied");
-            }
-            if state.epoch == entry.account_epoch {
-                // Same statement bytes, possibly a fresh signature (CryptoKit
-                // signatures are randomized): a repeat, so keep the stored one.
-                let stored = entry
-                    .account_state
-                    .as_ref()
-                    .map(|stored| stored.statement.as_str());
-                if stored == Some(signed.statement.as_str()) {
-                    return Ok(None);
-                }
-                bail!("two different account states share epoch {}", state.epoch);
-            }
-        }
-        entry.account_state = Some(signed.clone());
-        entry.account_epoch = state.epoch;
-        Ok(Some(state))
     }
 
     pub fn verification_line(&self, astation_id: &str) -> String {

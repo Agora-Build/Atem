@@ -179,6 +179,20 @@ pub fn verify_pairing_log(
         other => format!("the device list can't be pinned ({})", other.as_str()),
     })?;
     ends_at_this_ceremony(&m, inputs)?;
+    // K rotation v2 (Atem's reading R-15): the key the certificate is
+    // verified with (`verifyKeys.sign_pub`, the same key as the manager's
+    // `auth_key` on Mac, iPhone and Android) is a custodian's `auth_key` at
+    // the head pinned (a recovery's, once it takes effect, for a list held
+    // behind it), tying the certificate to the list.
+    if !atem_client::custody::custodians(&m)
+        .iter()
+        .any(|custodian| custodian.auth_key == astation)
+    {
+        return Err(
+            "Astation's signing key isn't a manager's key (a custodian's auth_key) in the device list"
+                .into(),
+        );
+    }
     Ok(log)
 }
 

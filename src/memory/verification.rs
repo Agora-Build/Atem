@@ -8,14 +8,15 @@ use std::path::Path;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-use crate::memory::cred_agent::{CredAgentApi, LOCKED};
-use crate::memory::crypto::EncryptionMode;
+use atem_client::account_key::{KeyBook, KeyMode, KeyStatus};
+use atem_client::membership::Membership;
+
+use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
-use crate::memory::encoding::{base32_prefix, dec, enc};
-use crate::memory::grant::{GrantWire, open_grant};
-use crate::memory::statements::{AccountState, SignedWire};
+use crate::memory::encoding::{base32_prefix, enc};
+use crate::memory::statements::SignedWire;
 use crate::memory::storage_key::{SealedDeviceKeys, new_storage_key, new_storage_kid};
-use crate::memory::trust::{AstationTrust, TrustStore};
+use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,210 +208,28 @@ impl Handshake {
     }
 }
 
-#[derive(Debug)]
-pub enum Applied {
-    Ignored(&'static str),
-    Unchanged,
-    ModeChanged(AccountState),
-    /// A repeated signed pending state resumes a failed or interrupted migration.
-    MigrationPending(AccountState),
-    KeyInstalled(String),
-    /// A key grant arrived while the cred agent is locked. After
-    /// `atem cred unlock`, atem asks for the key again.
-    Locked,
-}
-
-/// Applies a signed account state from a verified Astation. Unsigned states,
-/// and any state for a device that isn't verified, are ignored.
-pub fn apply_account_state(
-    paths: &CredPaths,
-    astation_id: &str,
-    signed: Option<&SignedWire>,
-) -> Result<Applied> {
-    let Some(signed) = signed else {
-        return Ok(Applied::Ignored(
-            "an unsigned encryption mode from the relay",
-        ));
-    };
-    let _trust_lock = TrustStore::lock(&paths.trust)?;
-    let mut trust = TrustStore::load_from(&paths.trust)?;
-    if trust.verified(astation_id).is_none() {
-        return Ok(Applied::Ignored(
-            "an encryption mode for a device that isn't verified",
-        ));
+/// What counts on this host for `account`, read from its files without the
+/// cred agent (K rotation v2): the counting state's mode at the committed
+/// device list (the key book's applied states, `on` over `enabling`, for
+/// `kids[0]` of the newest `k_backup`). `None` when none counts, the list
+/// is another account's, or the list or the key book doesn't read (callers
+/// that need `on` fail closed).
+pub fn counting_mode(paths: &CredPaths, account: &str) -> Option<KeyMode> {
+    let pairing = crate::memory::custody::pairing_of(paths);
+    let (list, _) = crate::session_protocol::membership::committed_head(&pairing).ok()?;
+    if list.account_id() != account {
+        return None;
     }
-    let Some(state) = trust.accept_account_state(astation_id, signed)? else {
-        if let Some(state) = stored_state(trust.verified(astation_id).unwrap())?
-            && matches!(
-                state.mode,
-                EncryptionMode::Enabling | EncryptionMode::Disabling
-            )
-        {
-            return Ok(Applied::MigrationPending(state));
-        }
-        return Ok(Applied::Unchanged);
-    };
-    // Checked before anything is saved: a bad kid leaves the trust store
-    // untouched. The signed state is the only record of mode and kid.
-    check_state(&state)?;
-    trust.save_to(&paths.trust)?;
-    Ok(Applied::ModeChanged(state))
-}
-
-/// A signed state atem can apply: a well-formed kid, and one whenever the
-/// mode needs `K`.
-fn check_state(state: &AccountState) -> Result<()> {
-    if let Some(kid) = state.kid.as_deref()
-        && !crate::memory::crypto::valid_kid(kid)
-    {
-        bail!("signed account state has an invalid key id");
-    }
-    if state.mode.requires_key() && state.kid.is_none() {
-        bail!("signed account state needs an encryption key but names no key id");
-    }
-    Ok(())
-}
-
-/// The account state stored for a verified Astation (already checked against
-/// its signature when it was accepted).
-pub(crate) fn stored_state(entry: &AstationTrust) -> Result<Option<AccountState>> {
-    entry
-        .account_state
-        .as_ref()
-        .map(|signed| {
-            let bytes = STANDARD
-                .decode(&signed.statement)
-                .context("stored signed state is not base64")?;
-            AccountState::parse(&dec(&bytes)?)
-        })
-        .transpose()
-}
-
-/// Every account's newest signed state (`newest_states`).
-pub(crate) type NewestStates = std::collections::BTreeMap<String, Option<AccountState>>;
-
-/// The newest signed state of every account a verified Astation names: the
-/// highest epoch when two name one account (on equal epochs, the state of
-/// the smallest Astation id), `None` while none of them has a signed state.
-/// The one rule for which `K` an account needs, shared by the cred agent
-/// (which keys it keeps and uses) and `key_needed` (which it asks for);
-/// `effective_state` reads it for one Astation.
-pub(crate) fn newest_states(trust: &TrustStore) -> Result<NewestStates> {
-    let mut newest = std::collections::BTreeMap::new();
-    for entry in trust.verified_entries() {
-        let state = stored_state(entry)?;
-        let slot: &mut Option<AccountState> =
-            newest.entry(entry.data_account.clone()).or_insert(None);
-        // Entries come in Astation id order: strictly newer replaces, so the
-        // smallest id keeps an equal epoch.
-        if let Some(state) = state
-            && slot
-                .as_ref()
-                .is_none_or(|current| state.epoch > current.epoch)
-        {
-            *slot = Some(state);
-        }
-    }
-    Ok(newest)
-}
-
-/// The state that governs `astation_id`'s account: `None` when this device
-/// isn't verified with it, else its account and the newest signed state of
-/// that account across every verified Astation naming it (`newest_states`),
-/// `None` while none has sent one. Every caller that reads a mode or kid
-/// (the agent's install and `Crypt`, `account_mode`, `key_needed`) uses this
-/// one rule, so a stale Astation's older state can't demote a newer `K`.
-pub(crate) fn effective_state(
-    trust: &TrustStore,
-    astation_id: &str,
-) -> Result<Option<(String, Option<AccountState>)>> {
-    if trust.verified(astation_id).is_none() {
-        return Ok(None);
-    }
-    Ok(effective_state_with(
-        trust,
-        &newest_states(trust)?,
-        astation_id,
-    ))
-}
-
-/// `effective_state` over `newest`, the `newest_states` of `trust` (the
-/// cred agent keeps them while cred/state.json is unchanged).
-pub(crate) fn effective_state_with(
-    trust: &TrustStore,
-    newest: &NewestStates,
-    astation_id: &str,
-) -> Option<(String, Option<AccountState>)> {
-    let entry = trust.verified(astation_id)?;
-    let state = newest.get(&entry.data_account).cloned().flatten();
-    Some((entry.data_account.clone(), state))
-}
-
-/// What the latest signed account state says for this device and
-/// `astation_id` (the newest across the verified Astations naming its
-/// account, `effective_state`): the one source of the encryption mode and
-/// kid. `data_account` is the Astation id when it isn't verified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountMode {
-    pub mode: EncryptionMode,
-    pub data_account: String,
-    pub kid: Option<String>,
-}
-
-/// Unverified devices are `off`: they never obey stored state, which may
-/// come from the old unauthenticated path. A verified device without a
-/// signed state yet must not guess: that is an error.
-pub fn account_mode(trust_path: &Path, astation_id: &str) -> Result<AccountMode> {
-    let trust = TrustStore::load_from(trust_path)?;
-    let Some((data_account, state)) = effective_state(&trust, astation_id)? else {
-        return Ok(AccountMode {
-            mode: EncryptionMode::Off,
-            data_account: astation_id.into(),
-            kid: None,
-        });
-    };
-    let state = state.ok_or_else(|| {
-        anyhow!("waiting for Astation's signed encryption state; reconnect to Astation")
-    })?;
-    Ok(AccountMode {
-        mode: state.mode,
-        data_account,
-        kid: state.kid,
-    })
-}
-
-/// Installs a signed `K` grant for this verified device. The cred agent opens
-/// it and keeps `K` sealed; nothing returns `K` to this process.
-pub fn apply_grant(
-    paths: &CredPaths,
-    agent: &dyn CredAgentApi,
-    astation_id: &str,
-    grant: Option<&GrantWire>,
-) -> Result<Applied> {
-    let Some(grant) = grant else {
-        return Ok(Applied::Ignored("an unsigned key grant from the relay"));
-    };
-    let trust = TrustStore::load_from(&paths.trust)?;
-    if trust.verified(astation_id).is_none() {
-        return Ok(Applied::Ignored(
-            "a key grant for a device that isn't verified",
-        ));
-    }
-    if !agent.status()?.unlocked {
-        return Ok(Applied::Locked);
-    }
-    match agent.install_grant(astation_id, grant) {
-        Ok(kid) => Ok(Applied::KeyInstalled(kid)),
-        // Locked between the two calls.
-        Err(error) if format!("{error:#}").contains(LOCKED) => Ok(Applied::Locked),
-        Err(error) => Err(error),
-    }
+    let trust = TrustStore::load_from(&paths.trust).ok()?;
+    let book = KeyBook::from_json(trust.keys()?)?;
+    book.counting_state(&list).map(|applied| applied.state.mode)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationOutcome {
-    /// The signed mode needs `K` and this device doesn't hold it yet.
-    pub key_needed: bool,
+    /// What counts on this host once the certificate's items were put to
+    /// the cred agent (K rotation v2; none when the agent couldn't say).
+    pub key: Option<KeyStatus>,
     /// Something the user must act on although verification succeeded.
     pub warning: Option<String>,
     /// The key files the fresh keys replaced, set aside at the pin, as the
@@ -421,63 +240,53 @@ pub struct VerificationOutcome {
 /// Finishes verification once the user confirmed the code on this device and
 /// Astation sent its signed certificate.
 ///
-/// Everything is checked in memory first: the certificate, the signed state
-/// and every grant (opened here with the fresh keys, `K` dropped at once).
-/// The keys are fresh (every verification draws them since unlock custody's
-/// cutover, the custody plan's rows 12 and 13: the ruling of 2026-12-17)
-/// and replace whatever key files this device has: they are sealed under a
-/// new storage key, the agent drops the keys it holds and takes the new
-/// ones before anything is written (if it can't, nothing is saved), the old
-/// files are set aside as `<name>.retired-<stamp>` in the same write as the
-/// new ones and the pins (renamed back if any of it fails, so a
-/// verification that fails keeps them), every verification of the retired
-/// keys is forgotten, this Astation becomes the home, and the custody state
-/// is started (`custody::start_state`: this device's keys are custody's
-/// from its first rotation on). The plain `device_keys` is kept until that
-/// rotation completes (ruling O15). No storage key goes to any Astation:
-/// the runtime's first custody rotation seals it to the custodians. Then
-/// the cred agent installs the grants; a failure there is a warning (`K` is
-/// asked for again).
+/// The certificate is checked in memory first, and must name `list`'s
+/// account (the device list it pins). The keys are fresh (every
+/// verification draws them since unlock custody's cutover, the custody
+/// plan's rows 12 and 13: the ruling of 2026-12-17) and replace whatever key
+/// files this device has: they are sealed under a new storage key, the
+/// agent drops the keys it holds and takes the new ones before anything is
+/// written (if it can't, nothing is saved), the old files are set aside as
+/// `<name>.retired-<stamp>` in the same write as the new ones and the pins
+/// (renamed back if any of it fails, so a verification that fails keeps
+/// them), every verification of the retired keys is forgotten, this
+/// Astation becomes the home, and the custody state is started
+/// (`custody::start_state`: this device's keys are custody's from its first
+/// rotation on). The plain `device_keys` is kept until that rotation
+/// completes (ruling O15). No storage key goes to any Astation: the
+/// runtime's first custody rotation seals it to the custodians. Then the
+/// cred agent takes the v2 key items `deviceVerified` carries (K rotation
+/// v2: an optional `atem-account-state-v2` and `atem-grant-v2`s, each as its
+/// wire JSON), judged as `key_put`'s are at the list just pinned, once the
+/// pins and that list are saved (`KeyPut`; a pending one kept). One refused,
+/// or the agent failing, is a warning, never a failed verification (a
+/// pairing during the account's recovery may carry items its recovering
+/// manager signed, which count only once the recovery takes effect): the
+/// host asks the managers again (`key_needed`).
+#[allow(clippy::too_many_arguments)]
 pub fn complete_verification(
     paths: &CredPaths,
     agent: &dyn CredAgentApi,
     astation_id: &str,
     keys: DeviceKeys,
+    list: &Membership,
     device_verified: &SignedWire,
-    account_state: &SignedWire,
-    grants: &[GrantWire],
+    account_state: Option<&serde_json::Value>,
+    grants: &[serde_json::Value],
 ) -> Result<VerificationOutcome> {
     let mut staged = TrustStore::load_from(&paths.trust)?;
-    // The account state epoch the certificate is checked against here.
-    let checked_epoch = staged
-        .verified(astation_id)
-        .map_or(0, |previous| previous.account_epoch);
     staged.confirm(astation_id, device_verified)?;
-    let changed = staged.accept_account_state(astation_id, account_state)?;
     let entry = staged
         .verified(astation_id)
         .expect("confirmed above")
         .clone();
-    let state = match changed {
-        Some(state) => state,
-        None => stored_state(&entry)?.ok_or_else(|| anyhow!("no signed account state"))?,
-    };
-    check_state(&state)?;
-    // Every grant is checked before anything is written: the fresh keys are
-    // in this process, so their grants are opened here and `K` dropped at
-    // once. The agent installs `K` below, once the pins it checks against
-    // are saved.
-    let granted_kids = grants
-        .iter()
-        .map(|grant| open_grant(&entry, &keys, grant).map(|opened| opened.kid))
-        .collect::<Result<Vec<_>>>()?;
-    if granted_kids
-        .iter()
-        .any(|kid| Some(kid.as_str()) != state.kid.as_deref())
-    {
-        bail!("a key grant names a different key id than the signed account state");
+    if entry.data_account != list.account_id() {
+        bail!(
+            "Astation's certificate names another account ({}) than the device list it pins ({})",
+            entry.data_account,
+            list.account_id()
+        );
     }
-
     let storage_key = new_storage_key();
     // Never a kid custody's records name: an older generation's record
     // would read the new file as its own (plan row 12, I2); nor one a
@@ -498,8 +307,7 @@ pub fn complete_verification(
     agent.load_unlocked(&entry.device_id, &keys, &storage_kid, &storage_key)?;
     // The key files the fresh keys set aside: (where, aside).
     let mut retired: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    // Returns the kid whose grants the agent installs afterwards.
-    let mut write = || -> Result<Option<String>> {
+    let mut write = || -> Result<()> {
         // This device's key files are set aside first (renamed back below
         // if anything after fails).
         retire_key_files(paths, &mut retired)?;
@@ -513,8 +321,7 @@ pub fn complete_verification(
         crash_point(paths, "after_new_files");
         // The staged changes again, on the store as it is now, under its
         // lock (never held across an agent call): another process's changes
-        // since `staged` was loaded aren't lost, and a newer signed state it
-        // applied meanwhile is kept, never rolled back.
+        // since `staged` was loaded aren't lost.
         let _trust_lock = TrustStore::lock(&paths.trust)?;
         let mut current = TrustStore::load_from(&paths.trust)?;
         // The retired keys' verifications go (already, before the pin:
@@ -531,16 +338,7 @@ pub fn complete_verification(
             .map(|entry| entry.data_account.clone())
             .collect();
         named_elsewhere.extend(current.retired_accounts().iter().cloned());
-        current.confirm_since(astation_id, device_verified, checked_epoch)?;
-        let newer = current
-            .verified(astation_id)
-            .filter(|entry| entry.account_state.is_some() && entry.account_epoch > state.epoch)
-            .map(stored_state)
-            .transpose()?
-            .flatten();
-        if newer.is_none() {
-            current.accept_account_state(astation_id, account_state)?;
-        }
+        current.confirm(astation_id, device_verified)?;
         if current.home_is_set() && current.recorded_home() != Some(astation_id) {
             bail!("another run made a different Astation this device's home");
         }
@@ -554,80 +352,94 @@ pub fn complete_verification(
             // are dropped, not trusted, unless another verified Astation
             // names that account. Lock order: cred/state.json's lock (held)
             // before project_names.lock.
-            if !named_elsewhere.contains(&state.account) {
+            if !named_elsewhere.contains(&entry.data_account) {
                 crate::memory::project_names::forget_account_at(
                     &paths.project_names,
-                    &state.account,
+                    &entry.data_account,
                 )?;
             }
         }
         current.clear_retired_accounts();
         current.save_to(&paths.trust)?;
-        // Grants are for this verification's state's kid: installed unless
-        // the newer state moved to another key (its own grant brings that).
-        Ok(newer.map_or(state.kid.clone(), |newer| newer.kid))
+        Ok(())
     };
-    let install_kid = match write() {
-        Ok(kid) => kid,
-        Err(error) => {
-            // Undo the fresh keys entirely: no sealed file without its
-            // verification, and no agent holding keys that aren't on disk.
-            // Only files this call wrote go: a concurrent pairing run's stay.
-            // With the files gone the agent accepts the lock.
-            if SealedDeviceKeys::load_from(&paths.device_keys_sealed)
-                .is_ok_and(|file| file.is_some_and(|file| file.storage_kid == sealed.storage_kid))
-            {
-                let _ = remove_if_exists(&paths.device_keys_sealed);
-            }
-            if UnlockAuthKey::load_from(&paths.unlock_auth_key)
-                .is_ok_and(|file| file.is_some_and(|file| file.public() == unlock_auth.public()))
-            {
-                let _ = remove_if_exists(&paths.unlock_auth_key);
-            }
-            if DeviceKeys::load_from(&paths.device_keys).is_ok_and(|file| {
-                file.is_some_and(|file| file.device_sign_pub() == keys.device_sign_pub())
-            }) {
-                let _ = remove_if_exists(&paths.device_keys);
-            }
-            if agent
-                .public_keys()
-                .is_ok_and(|held| held == (keys.device_pub(), keys.device_sign_pub()))
-            {
-                let _ = agent.lock_keys();
-            }
-            // The files the fresh keys set aside are this device's again
-            // (the new ones went above).
-            restore_retired(&retired);
-            return Err(error);
+    if let Err(error) = write() {
+        // Undo the fresh keys entirely: no sealed file without its
+        // verification, and no agent holding keys that aren't on disk.
+        // Only files this call wrote go: a concurrent pairing run's stay.
+        // With the files gone the agent accepts the lock.
+        if SealedDeviceKeys::load_from(&paths.device_keys_sealed)
+            .is_ok_and(|file| file.is_some_and(|file| file.storage_kid == sealed.storage_kid))
+        {
+            let _ = remove_if_exists(&paths.device_keys_sealed);
         }
-    };
+        if UnlockAuthKey::load_from(&paths.unlock_auth_key)
+            .is_ok_and(|file| file.is_some_and(|file| file.public() == unlock_auth.public()))
+        {
+            let _ = remove_if_exists(&paths.unlock_auth_key);
+        }
+        if DeviceKeys::load_from(&paths.device_keys).is_ok_and(|file| {
+            file.is_some_and(|file| file.device_sign_pub() == keys.device_sign_pub())
+        }) {
+            let _ = remove_if_exists(&paths.device_keys);
+        }
+        if agent
+            .public_keys()
+            .is_ok_and(|held| held == (keys.device_pub(), keys.device_sign_pub()))
+        {
+            let _ = agent.lock_keys();
+        }
+        // The files the fresh keys set aside are this device's again
+        // (the new ones went above).
+        restore_retired(&retired);
+        return Err(error);
+    }
     let mut warnings = Vec::new();
     // Pinned: a retired plain `device_keys` is deleted, overwritten first
     // (the coordinator's ruling M3): it holds the old keys in plain; so is
     // one an earlier run left (a crash before its wipe: the re-review's
     // M8). The retired sealed files stay aside.
     let retired_line = retirement_line(paths, &retired, &mut warnings);
-    // The verification is saved: a K that can't be stored now is asked for
-    // again (key_needed below), never a reason to fail.
-    for (grant, kid) in grants.iter().zip(&granted_kids) {
-        if Some(kid) != install_kid.as_ref() {
-            continue;
-        }
-        if let Err(error) = agent.install_grant(astation_id, grant) {
+    // The verification is saved: items the agent can't take now come again
+    // from a manager (the host asks, `key_needed`), never a reason to fail.
+    let key = if account_state.is_none() && grants.is_empty() {
+        agent.key_status().map(|report| report.status)
+    } else {
+        agent
+            .key_put_json(account_state.cloned(), grants.to_vec())
+            .map(|done| {
+                let items = done
+                    .state
+                    .iter()
+                    .map(|r| ("the account state", r))
+                    .chain(done.grants.iter().map(|r| ("a key grant", r)));
+                for (what, result) in items {
+                    if result.outcome == atem_client::session::keys::ItemOutcome::Refused {
+                        warnings.push(format!(
+                            "{what} from Astation was refused ({}{}); a manager sends it again when this host asks",
+                            result.code.map_or("refused", |c| c.as_str()),
+                            result
+                                .detail
+                                .as_deref()
+                                .map(|d| format!(": {}", crate::memory::unlock::shown(d)))
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
+                done.report.status
+            })
+    };
+    let key = match key {
+        Ok(status) => Some(status),
+        Err(error) => {
             warnings.push(format!(
-                "the encryption key couldn't be stored in the cred agent ({error:#}); atem asks Astation for it again"
+                "the account key items couldn't be handed to the cred agent ({error:#}); a manager sends them again when this host asks"
             ));
+            None
         }
-    }
-    // Saved: an agent that can't answer means K is asked for, never an error.
-    let key_needed = key_needed(paths, agent, astation_id).unwrap_or_else(|error| {
-        warnings.push(format!(
-            "couldn't check whether the cred agent holds the encryption key ({error:#}); atem asks Astation for it"
-        ));
-        true
-    });
+    };
     Ok(VerificationOutcome {
-        key_needed,
+        key,
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
         retired: retired_line,
     })
@@ -638,27 +450,6 @@ fn remove_if_exists(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
-    }
-}
-
-/// Whether this device is verified with `astation_id`, the newest signed
-/// state of its account (from any verified Astation naming it, as the key
-/// agent decides which keys to keep) needs `K`, and the cred agent doesn't
-/// hold that `K` (a locked agent counts as not holding it): then it should
-/// send `keyRequest`. Blocking: from async code call it inside
-/// `cred_agent::blocking`.
-pub fn key_needed(paths: &CredPaths, agent: &dyn CredAgentApi, astation_id: &str) -> Result<bool> {
-    let trust = TrustStore::load_from(&paths.trust)?;
-    let Some((_, Some(state))) = effective_state(&trust, astation_id)? else {
-        return Ok(false);
-    };
-    if !state.mode.requires_key() {
-        return Ok(false);
-    }
-    match agent.held_kid(astation_id) {
-        Ok(held) => Ok(held != state.kid),
-        Err(error) if format!("{error:#}").contains(LOCKED) => Ok(true),
-        Err(error) => Err(error),
     }
 }
 
