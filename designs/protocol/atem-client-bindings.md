@@ -696,8 +696,8 @@ and `alert_id`) each fail `malformed` for the other kind; `book.offer`,
 An `outcome_unknown` hint has no resolved hint and no seen.
 
 **The `task_status` hint** (designs/offline-tasks.md §4.4, feature
-`host.task_hints`; session-v1 R9.9; behind the host's debug hook for now,
-so no host sends it yet): one entry point still, `verify_push_hint`, which
+`host.task_hints`; session-v1 R9.9; sent by every host listing it,
+wherever `host.delegated` is): one entry point still, `verify_push_hint`, which
 tells it by its `kind` (any other `kind` stays the alert verifier's
 `malformed`). `hint.state()` is `TaskStatus{device_id, enc_kid,
 sealed_hash}` (the recipient is the task's sender); `hint.task()` is a

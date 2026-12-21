@@ -4,13 +4,20 @@
 // service a feed covers), the relay played by the test. Included beside the
 // alerts' tests, whose relay helpers it shares.
 
-/// `host.delegated` and `host.task_hints` on, as the hook turns them on (and
-/// on the r9 side with hosting on: the welcome lists `host.task_hints`).
+/// `host.delegated` on, as an opt-in (or the hook) turns it on, and on the
+/// r9 side with hosting on: the welcome lists `host.task_hints`, which has
+/// no switch of its own (in every build).
 fn task_hints_on(rig: &mut LocalRig) {
-    rig.bridge.features = HostFeatures::parse("host.delegated,host.task_hints").unwrap();
+    rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
     rig.bridge.r9.set_delegated_features(true, false);
-    rig.bridge.r9.set_task_hints_feature(true);
     rig.bridge.r9.enable_host_work(true);
+    assert!(
+        rig.bridge
+            .r9
+            .advertised_features()
+            .iter()
+            .any(|f| f == atem_client::session::host_work::TASK_HINTS_FEATURE)
+    );
 }
 
 /// The `task_status` hints among `messages`, verified as a client does
@@ -165,35 +172,6 @@ fn a_cancelled_task_is_hinted_cancelled() {
             .unwrap()
             .clone();
         assert!(second[0].created_at() > ours.created_at());
-    });
-}
-
-/// `host.task_hints` off (`host.delegated` alone, as release builds run):
-/// a native's task still gets its `hint_id`, but nothing is hinted, at its
-/// admission or at its settling, and nothing waits for the relay.
-#[test]
-fn no_task_hint_without_host_task_hints() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        rig.bridge.r9.set_delegated_features(true, false);
-        rig.bridge.r9.enable_host_work(true);
-        relay_up(&mut rig);
-        assert!(
-            !rig.bridge
-                .r9
-                .advertised_features()
-                .iter()
-                .any(|f| f == atem_client::session::host_work::TASK_HINTS_FEATURE)
-        );
-        let task = phone_task(&mut rig, &s.phone, "NO_HINT", start + HOUR);
-        assert!(hint_id_of(&rig, &task).is_some());
-        run(&mut rig, &task, "NO_HINT").await;
-        passes(&mut rig, 2);
-        assert!(relay_out(&mut rig).is_empty());
-        assert_eq!(hints_pending(&rig), 0);
     });
 }
 

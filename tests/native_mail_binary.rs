@@ -898,8 +898,9 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
     assert_eq!(ends(&rig, tid), [Some("started".to_string())]);
 }
 
-/// The task hint (designs/offline-tasks.md §4.4, §8 row 9; the debug
-/// hook's `host.task_hints`): a task put through the native mailbox while
+/// The task hint (designs/offline-tasks.md §4.4, §8 row 9;
+/// `host.task_hints`, with `host.delegated`): a task put through the
+/// native mailbox while
 /// the host runs gets its `hint_id` at admission, and the phone, its
 /// sender, alone gets a sealed `task_status` hint at its admission and one
 /// at its settling (`completed`), under the same `hint_id`, the second
@@ -912,7 +913,7 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
 fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
     use atem_client::push::{TASK_KIND, TaskHint, Verifier};
     use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
-    let rig = Rig::start(Some("host.delegated,host.task_hints"));
+    let rig = Rig::start(Some("host.delegated"));
     rig.online();
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);

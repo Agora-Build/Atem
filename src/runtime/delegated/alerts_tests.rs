@@ -634,6 +634,46 @@ fn alert_hints_in(log: &TestLog, messages: &[Value]) -> Vec<atem_client::push::A
         .collect()
 }
 
+/// What the r9 side would send the relay now, but the `task_status` hints
+/// (the phone's tasks' own, designs/offline-tasks.md §4.4, which every
+/// host with `host.delegated` sends): those are acknowledged, as the relay
+/// would, and left out (a message holding only them with them), so the
+/// alerts' hints are what is left.
+fn alert_out(rig: &mut LocalRig, log: &TestLog) -> Vec<Value> {
+    let mut acks = Vec::new();
+    let mut out = Vec::new();
+    for mut m in relay_out(rig) {
+        if m["op"] == "push_hint" {
+            let hints = m["hints"].as_array().unwrap().clone();
+            let (tasks, others): (Vec<Value>, Vec<Value>) = hints
+                .into_iter()
+                .partition(|h| h["body"]["kind"] == atem_client::push::TASK_KIND);
+            for h in tasks {
+                let object = atem_client::SignedObject::parse(h.to_string().as_bytes()).unwrap();
+                let hint = atem_client::push::TaskHint::verify(
+                    &object,
+                    &log.log,
+                    host_now().wall_ms,
+                    atem_client::push::Verifier::Client,
+                )
+                .unwrap();
+                acks.push(hint.identity());
+            }
+            if others.is_empty() {
+                continue;
+            }
+            m["hints"] = Value::Array(others);
+        }
+        out.push(m);
+    }
+    if !acks.is_empty() {
+        rig.bridge
+            .r9
+            .relay_message(&atem_client::push::push_ack(&acks).to_string());
+    }
+    out
+}
+
 /// Unacknowledged hints and seens waiting for the relay.
 fn hints_pending(rig: &LocalRig) -> usize {
     rig.bridge.r9.push_status(host_now().wall_ms).pending
@@ -664,7 +704,10 @@ fn outcome_unknown_raises_one_hint_per_native_control_member() {
         let task = phone_task(&mut rig, &s.phone, "HINT_EXITED", start + HOUR);
         rig.until(|r| input(r).contains("HINT_EXITED")).await;
         passes(&mut rig, 1);
-        assert!(relay_out(&mut rig).is_empty(), "nothing while it runs");
+        assert!(
+            alert_out(&mut rig, &s.log).is_empty(),
+            "nothing while it runs"
+        );
         std::fs::write(rig.fake.join("exit"), "").unwrap();
         rig.until(|r| settled(r, &task).0 == WorkState::OutcomeUnknown)
             .await;
@@ -672,7 +715,7 @@ fn outcome_unknown_raises_one_hint_per_native_control_member() {
         let (alerts, _) = page_for(&mut rig, &s.phone, None);
         assert_eq!(alerts.len(), 1, "{alerts:?}");
         let alert = alerts[0].clone();
-        let out = relay_out(&mut rig);
+        let out = alert_out(&mut rig, &s.log);
         assert_eq!(out.len(), 1, "{out:?}");
         let text = out[0].to_string();
         for clear in [
@@ -713,7 +756,7 @@ fn outcome_unknown_raises_one_hint_per_native_control_member() {
         store.save_work(&stored_record(&rig, &task)).unwrap();
         passes(&mut rig, 3);
         let sent: Vec<Value> = out[0]["hints"].as_array().unwrap().clone();
-        for m in relay_out(&mut rig) {
+        for m in alert_out(&mut rig, &s.log) {
             for h in m["hints"].as_array().unwrap() {
                 assert!(sent.contains(h), "a new hint: {h}");
             }
@@ -724,7 +767,7 @@ fn outcome_unknown_raises_one_hint_per_native_control_member() {
         let template = stored_record(&rig, &task);
         let bot_task = unknown_outcomes(&rig, &template, BOT, 1).remove(0);
         passes(&mut rig, 1);
-        let out = relay_out(&mut rig);
+        let out = alert_out(&mut rig, &s.log);
         let hints: Vec<_> = alert_hints_in(&s.log, &out)
             .into_iter()
             .filter(|h| h.key().alert_id != alert.alert_id)
@@ -741,6 +784,8 @@ fn outcome_unknown_raises_one_hint_per_native_control_member() {
         let (req, reply) = resolve_by(&mut rig, &s.mac, &task, &failure("resolved by the owner"));
         assert_eq!(resolved_status(&req, reply).state, WorkState::Failed);
         passes(&mut rig, 1);
+        // Its settling's own task hint to the phone, acknowledged.
+        alert_out(&mut rig, &s.log);
         assert_eq!(hints_pending(&rig), 2);
         assert!(
             rig.bridge
@@ -772,7 +817,7 @@ fn no_hint_without_host_alerts() {
         let tasks = phone_unknowns(&mut rig, &s, 2, start + HOUR);
         passes(&mut rig, 2);
         assert_eq!(alert_rows(&rig).len(), 2, "the alerts are kept");
-        assert!(relay_out(&mut rig).is_empty());
+        assert!(alert_out(&mut rig, &s.log).is_empty());
         assert_eq!(hints_pending(&rig), 0);
         // Handed to the engine itself: `host.alerts` is off there too.
         let store = rig.bridge.work.store.as_ref().unwrap();

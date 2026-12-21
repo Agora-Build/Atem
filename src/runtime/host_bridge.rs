@@ -1046,7 +1046,6 @@ impl HostBridge {
                 r9.set_delegated_features(features.delegated, features.alerts);
                 r9.set_senders_feature(features.senders);
                 r9.set_native_mail_feature(features.native_mail);
-                r9.set_task_hints_feature(features.task_hints);
                 r9.set_station_feature(features.controls);
                 // With the control feeds on (`host.delegated`, or an
                 // opted-out host that keeps a control state), no service

@@ -63,8 +63,8 @@ to `host.delegated` or `host.senders`.
 `host.native_mail` (a phone's sealed tasks and stops through the host's
 native mailbox, §11.5 "Native envelopes"; with `host.delegated`) and
 `host.task_hints` (a native task's `task_status` push hint to its sender,
-§11.5 "The task hint"; behind the debug hook only) belong to delegated
-work (§11). The host also lists the native manager read
+§11.5 "The task hint"; with `host.delegated`, in every build) belong to
+delegated work (§11). The host also lists the native manager read
 `host.senders.status` independently of hosting (§11.5).
 Clients check the feature before sending. When hosting turns off under an open
 channel, or 64 host-work requests already wait for the host's next pass, a
@@ -1839,7 +1839,7 @@ designs/offline-tasks.md §4.4):
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"; served with `host.native_mail` too); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 | `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. Only the welcome needs hosting on: the start decides the feature, so the announcement and the key run whenever the start turned it on, paused included, as `host.senders`'s do. **Built (§8 rows 4 to 8):** the welcome, the announcement and the key; the native mailbox read on the receiving host (§11.5, "The native mailbox on the receiving host"), its admission ("Admission of natives' objects") and natives' gate ("Natives' gate"; §11.6's `waiting for the Station's mailbox`); the binary tests (`tests/native_mail_binary.rs`) |
-| `host.task_hints` | No op of its own: the push hint of kind `task_status` (session-v1 R9.9; designs/offline-tasks.md §4.4): a delegated native task's sender device gets one at the task's admission and one at each settling, its task, state and detail sealed to it (§11.5, "The task hint"). Listed beside `host.delegated` with hosting on, only in a debug build whose hook names it (`host.delegated,host.task_hints`), as `host.alerts` is; no release build lists it until Atem and Astation turn it on together, once the relay's verifier and the apps take the hint (a later change). **Built (offline-tasks.md §8 row 9)**, behind that hook |
+| `host.task_hints` | No op of its own: the push hint of kind `task_status` (session-v1 R9.9; designs/offline-tasks.md §4.4): a delegated native task's sender device gets one at the task's admission and one at each settling, its task, state and detail sealed to it (§11.5, "The task hint"). Listed wherever `host.delegated` is, with hosting on, in every build (an opted-in host, or a debug build's hook; it has no switch of its own). **Built (offline-tasks.md §8 row 9)**, turned on 2026-12-21 once Astation's Station and apps took the hint (#120 7899896242) |
 
 In an ordinary build, `[host_senders].enabled = true` activates
 `host.senders` and `host.delegated` at startup, and `[delegated].enabled =
@@ -1951,12 +1951,12 @@ or by a new identity's store replacing one that kept a control state: a
 store without one never gets them otherwise.
 `runtime.log` names at each start what runs and why. What this section
 marks as built behind the debug-only hook (or "the hook"), written before
-#227, is what an opted-in host runs in every build (the **On** mode); only
-`host.alerts` (§11.3 and its push hints), `host.task_hints` (§11.5, "The
-task hint") and the test hooks' crash points and holds stay debug-only. In
-debug builds the test hook can also enable delegated features: an `atem
-runtime` started with
-`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.task_hints]` in
+#227, is what an opted-in host runs in every build (the **On** mode), and
+`host.task_hints` (§11.5, "The task hint") with it; only `host.alerts`
+(§11.3 and its push hints) and the test hooks' crash points and holds stay
+debug-only. In debug builds the test hook can also enable delegated
+features: an `atem runtime` started with
+`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in
 its own environment (no client passes `ATEM_TEST_*` to a runtime it starts)
 lists them in its `welcome` and serves their ops. The hook also accepts
 `host.senders` with `host.delegated`. Its `host.delegated` brings
@@ -8175,14 +8175,15 @@ theirs:
   left. A request naming an older `host` is `stale_target`, before any
   other check.
 
-#### The task hint (offline-tasks.md §4.4; built behind the debug hook, §8 row 9)
+#### The task hint (offline-tasks.md §4.4; built, §8 row 9; on wherever `host.delegated` is)
 
 What comes back to a phone while it is offline (offline-tasks.md §4.1:
 the channel read, `work_query` and `reply_query`, stays the authority; the
 hint only points to it): a sealed `task_status` push hint (session-v1 R9.9,
 "`task_status` hint", for its body, seal, verification and delivery),
-behind `host.task_hints`, which only a debug build's hook turns on for now
-(§11's table).
+behind `host.task_hints`, which every build lists wherever `host.delegated`
+is, with hosting on (§11's table; turned on 2026-12-21, once Astation's
+Station and apps took the hint, #120 7899896242).
 
 **Built** (`atem_client::push`: `task_hint`, `TaskHint`'s verifier and
 opener, `TaskPlain`, `task_hint_detail`, `task_hint_recipient`,
@@ -8224,8 +8225,13 @@ it, `PushHint::task()`, `HintStateInfo::TaskStatus`,
   `created_at` then). At most 64 tasks tracked, apart from the approvals,
   the alerts and the unlocks; room is made from the oldest task whose
   hints are all acknowledged (its last `created_at` kept as a floor until
-  its window passes), never from one with a published hint still to
-  finish.
+  its window passes; at most 4,096 floors, the one whose window ends first
+  dropped), never from one with a published hint still to finish. A new
+  task's fact finding no room waits as one does while the link is down:
+  at most 1,024 tasks' latest facts, in the order each first waited,
+  signed as room frees (a tracked task's at once); past that the oldest
+  is dropped, that task unhinted. A fact whose device is no recipient
+  never waits, and one whose device stops being a recipient is dropped.
 
 **Atem's readings, for Astation's agreement** (offline-tasks.md §4.4
 leaves them open; each is in the shared core, its vectors and the host):
@@ -8252,9 +8258,11 @@ leaves them open; each is in the shared core, its vectors and the host):
    record) gets one hint, settled.
 4. **The sealed `detail`** is at most 256 bytes (an alert's reason's
    bound, a small push payload) with no control or format character,
-   empty allowed: the host turns a line feed, carriage return or tab into
-   one space, leaves the other such characters out of the task's detail
-   and cuts it back to a whole character within 256 bytes.
+   empty allowed: the host turns a line break (line feed, carriage
+   return, vertical tab, form feed, next line) or a tab into one space,
+   leaves the other such characters out of the task's detail, leaves
+   White_Space at its start out, cuts it back to a whole character within
+   256 bytes and leaves White_Space at its end out.
 5. **Only while the sender holds `control` at the head**: a sender
    demoted or removed gets no hint, and its unacknowledged ones aren't
    resent.

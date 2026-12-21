@@ -2228,7 +2228,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent behind the debug hook's `host.task_hints` only, R9.9) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, wherever `host.delegated` is, R9.9) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
@@ -3661,8 +3661,8 @@ committed head (`native_standing`). It is no channel principal: the host
 reads it from the mailbox, never over an `atem-ch1` channel. Its signing
 is rule 3's routine class below (agreed with Astation, #120 7689760742,
 item 3). The host sends the sender back a sealed `task_status` push hint
-at the task's admission and settling (R9.9), behind the debug hook's
-`host.task_hints` for now.
+at the task's admission and settling (R9.9, `host.task_hints`, listed
+wherever `host.delegated` is).
 
 Each principal has its own §H `control_gen`; `attachment_gen` and
 `controller_session` stay per attachment.
@@ -4856,9 +4856,10 @@ with a `state`:
 
 **`task_status` hint** (designs/offline-tasks.md §4.4, feature
 `host.task_hints`; **agreed in principle with Astation, #120 7689760742
-item 11**, on Astation's outcome-hint ingress; built in the shared core,
-`atem_client::push`, and on the host behind the debug hook only,
-offline-tasks.md §8 row 9; exported by the bindings through
+item 11**, on Astation's outcome-hint ingress, which Astation's Station
+and apps take, #120 7899896242; built in the shared core,
+`atem_client::push`, and on the host, listed wherever `host.delegated` is
+in every build, offline-tasks.md §8 row 9; exported by the bindings through
 `verify_push_hint`, `PushHint::task()` and `HintContent::TaskStatus`). A
 delegated native task's sender device learns, while it is offline, that
 its task was taken or settled. A fourth body of the same `type` and label,
@@ -4890,10 +4891,12 @@ an unlock's ids:
     its own;
   - its detail: at most 256 bytes with no control (Cc) or format (Cf)
     character, empty allowed (a queued task has none). The host turns a
-    line feed, carriage return or tab into one space, leaves the other
-    such characters out of the task's detail and cuts it back to a whole
-    character within 256 bytes (`task_hint_detail`); `work_query` reads it
-    whole. **Atem's reading, for Astation's agreement.**
+    line break (line feed, carriage return, vertical tab, form feed, next
+    line U+0085) or a tab into one space (a run of them one), leaves the
+    other such characters out of the task's detail, leaves White_Space at
+    its start out, cuts it back to a whole character within 256 bytes and
+    leaves White_Space at its end out (`task_hint_detail`); `work_query`
+    reads it whole. **Atem's reading, for Astation's agreement.**
 - **Who and when** (**Atem's readings of the agreed design, for
   Astation's agreement**):
   - One hint to the task's sender device only (`member:<device_id>`), at
@@ -4951,22 +4954,35 @@ an unlock's ids:
 - **The host** (offline-tasks.md §8 row 9; `r9/push.rs`'s
   `HostPush::task_status`, `delegated/task_hints.rs`, `delegated/hints.rs`;
   host-work-v1 §11.5, "The task hint"): signed and first sent only while
-  its welcome lists `host.task_hints` (hosting on, and the debug hook's
-  `host.delegated,host.task_hints`; no release build lists it until Atem
-  and Astation turn it on together, once the relay's verifier and the
-  apps take the hint), and never while push is suppressed; resent
-  whatever the welcome lists then. A task admitted or settled while it
-  isn't listed, while push is suppressed or before a broker restart never
-  gets that hint later. While Atem's link is down nothing is signed: each
-  task's latest fact waits and is signed when the link returns, its
-  `created_at` then, so an outage longer than the relay's 120 000 ms skew
-  bound never makes the relay refuse it. Kept apart from the approvals,
-  alerts and unlocks: at most 64 tasks tracked; room is made from the
-  oldest task whose hints are all acknowledged (its last `created_at`
-  kept as a floor), never from one with a published hint still to finish
-  (a new task finding none goes unhinted, a counted runtime.log line);
-  each forgotten `expires_at + 300 000` after its latest hint. The same
-  suppression and message bounds.
+  its welcome lists `host.task_hints` (hosting on and `host.delegated`, in
+  every build: an opted-in host, or a debug build's hook; turned on
+  2026-12-21 once Astation's Station and apps took the hint, #120
+  7899896242), and never while push is suppressed; resent whatever the
+  welcome lists then. A task admitted or settled while it isn't listed,
+  while push is suppressed or before a broker restart never gets that
+  hint later. While Atem's link is down nothing is signed: each task's
+  latest fact waits and is signed when the link returns, its `created_at`
+  then, so an outage longer than the relay's 120 000 ms skew bound never
+  makes the relay refuse it. Kept apart from the approvals, alerts and
+  unlocks. The bounds:
+  - at most 64 tasks tracked; room is made from the oldest task whose
+    hints are all acknowledged (its last `created_at` kept as a floor
+    until its window passes; at most 4,096 floors, the one whose window
+    ends first dropped), never from one with a published hint still to
+    finish; each forgotten `expires_at + 300 000` after its latest hint;
+  - a new task's fact finding no room waits, as every fact does while the
+    link is down: at most 1,024 tasks' latest facts (a newer fact of a
+    waiting task replaces its own in place), in the order each task first
+    waited; at the link's return and at each pass a tracked task's fact
+    is signed at once and the waiting new tasks' in that order while
+    there is room (a task acknowledged, or its window over). Past 1,024
+    the oldest waiting is dropped: that task gets no hint for it (a
+    counted runtime.log line; `work_query` still reads it);
+  - only a recipient's fact waits: one whose device is no native member
+    holding `control` at the head is dropped, when it comes and whenever
+    the head moves.
+
+  The same suppression and message bounds.
 
 **Verification** (relay and clients; `now` is the verifier's clock):
 signature by the newest `add_host` key of `host_id` in its verified log;
@@ -5495,11 +5511,11 @@ only in a debug build with the hook below. Items 1 to 7 are built (step 4
 of the design's order of work, complete on 2026-11-14 with the lifecycle
 of host-work-v1 §11.6 that uses them) and run by an opted-in runtime; in
 debug builds also by one started with the hook
-`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.task_hints]`,
+`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]`,
 which a debug build's runtime reads once, from its own environment, when
 it starts (no client passes `ATEM_TEST_*` to a runtime it starts). Only
-such a runtime lists `host.delegated` (and, with the hook, `host.alerts`
-and `host.task_hints`) in its `welcome`. Release builds compile the hook out; a runtime that isn't opted
+such a runtime lists `host.delegated` and, with it, `host.task_hints`
+(and, with the hook, `host.alerts`) in its `welcome`. Release builds compile the hook out; a runtime that isn't opted
 in has no `host-work` principal and admits nothing delegated (one in
 §11's controls-only mode keeps only the control feeds' enforcement for
 services and lets delegated tasks admitted earlier finish or expire).
@@ -5539,8 +5555,8 @@ without `rollback`, `work_complete`). Item 3's start check gains natives'
 gate's part, the native mailbox read to its head (host-work-v1 §11.5,
 "Natives' gate"; §11.6's `waiting for the Station's mailbox`).
 `host.native_mail` comes with `host.delegated` in the on mode (above). The
-task's `task_status` push hint to its sender (R9.9) comes with the debug
-hook's `host.task_hints` only for now.
+task's `task_status` push hint to its sender (R9.9) comes with
+`host.task_hints`, listed wherever `host.delegated` is.
 
 1. **The `host-work` principal.** Its name is `host-work`
    (`atem_client::session::wire::HOST_WORK_PRINCIPAL`), a bare word like

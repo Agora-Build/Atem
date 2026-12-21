@@ -2230,26 +2230,32 @@ pub struct TaskPlain {
 }
 
 /// The `detail` a host seals for a task whose detail is `detail`: a line
-/// feed, carriage return or tab becomes a space (a run of them, or one
-/// after a space, one space), every other control (Cc) and format (Cf)
-/// character is left out, then the text is cut back to a whole character
-/// within [`MAX_TASK_DETAIL_BYTES`] (Atem's reading, for Astation's
+/// break (line feed, carriage return, vertical tab, form feed or next line,
+/// U+0085) or a tab becomes a space (a run of them, or one after a space,
+/// one space), every other control (Cc) and format (Cf) character is left
+/// out, white space (White_Space) at the start is left out, then the text
+/// is cut back to a whole character within [`MAX_TASK_DETAIL_BYTES`] and
+/// white space at its end left out (Atem's reading, for Astation's
 /// agreement: the hint is a notification; `work_query` reads the detail
 /// whole).
 pub fn task_hint_detail(detail: &str) -> String {
     let mut out = String::new();
     for c in detail.chars() {
         let c = match c {
-            '\n' | '\r' | '\t' if out.ends_with(' ') => continue,
-            '\n' | '\r' | '\t' => ' ',
+            '\n' | '\r' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' if out.ends_with(' ') => continue,
+            '\n' | '\r' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' => ' ',
             c if c.is_control() || crate::session::framing::is_format(c) => continue,
             c => c,
         };
+        if out.is_empty() && c.is_whitespace() {
+            continue;
+        }
         if out.len() + c.len_utf8() > MAX_TASK_DETAIL_BYTES {
             break;
         }
         out.push(c);
     }
+    out.truncate(out.trim_end().len());
     out
 }
 

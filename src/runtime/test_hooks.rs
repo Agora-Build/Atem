@@ -135,17 +135,15 @@
 //!
 //! Delegated host work (step 4, Decision 10; nothing is advertised or on
 //! without it):
-//! - `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.senders][,host.task_hints][,-host.native_mail]`,
+//! - `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts][,host.senders][,-host.native_mail]`,
 //!   read once when the runtime starts (`host_features`): the features a
 //!   test or dev host runs. `host.delegated` brings `host.native_mail`, as
 //!   every opt-in does (designs/offline-tasks.md §3.1), and
 //!   `-host.native_mail` turns it off, for tests of the behaviour before
 //!   it, whichever opt-in turned `host.delegated` on (`host.native_mail`
 //!   itself may be named, saying the same again). `host.task_hints`
-//!   (designs/offline-tasks.md §4.4: a native task's `task_status` push
-//!   hints to its sender) is only here for now, as `host.alerts` is: Atem
-//!   and Astation turn it on together once the relay's verifier and the
-//!   apps take the hint. `host.alerts`, `host.senders`, `host.task_hints`
+//!   (designs/offline-tasks.md §4.4) is no hook name: it runs whenever
+//!   `host.delegated` does, in every build. `host.alerts`, `host.senders`
 //!   or either form of `host.native_mail` without `host.delegated` is
 //!   ignored, and an unknown name refuses the value,
 //!   both with a runtime.log line; a refused value turns nothing on.
@@ -236,9 +234,12 @@
 /// The delegated features this runtime runs (session-v1 R9.14,
 /// host-work-v1 §11.6), decided once at its start
 /// (`host_work::startup_features`): the private config's opt-ins, the debug
-/// hook, and what the host-work store keeps. `alerts`, `senders`,
-/// `native_mail` and `task_hints` require `delegated`, and `delegated`
-/// requires `controls`.
+/// hook, and what the host-work store keeps. `alerts`, `senders` and
+/// `native_mail` require `delegated`, and `delegated` requires `controls`.
+/// `host.task_hints` (designs/offline-tasks.md §4.4: a delegated native
+/// task's `task_status` push hint to its sender) has no switch of its own:
+/// it runs whenever `delegated` does, in every build (`R9Host` lists it
+/// with hosting on).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostFeatures {
     /// `host.delegated`, only on a host that opted in (`[delegated]`,
@@ -249,11 +250,6 @@ pub struct HostFeatures {
     pub delegated: bool,
     /// `host.alerts`: owner alerts (`alert_list`).
     pub alerts: bool,
-    /// `host.task_hints` (designs/offline-tasks.md §4.4): a delegated
-    /// native task's `task_status` push hint to its sender device, at its
-    /// admission and at each settling. Only the debug hook turns it on for
-    /// now (release builds never), as `host.alerts`.
-    pub task_hints: bool,
     /// `host.senders`: host senders (delegated host-work design Part II):
     /// the host's mailbox, sends to other hosts and their admission, and
     /// the host encryption key ([`HostFeatures::host_key`]).
@@ -290,12 +286,12 @@ impl HostFeatures {
     /// ignored; empty: none). `host.delegated` brings `host.native_mail`
     /// (designs/offline-tasks.md §3.1), which naming it says again and
     /// `-host.native_mail` turns off (both at once refuse the value).
-    /// `host.alerts`, `host.senders`, `host.task_hints` or either form of
-    /// `host.native_mail` without `host.delegated` is ignored; an unknown
-    /// name refuses the
+    /// `host.alerts`, `host.senders` or either form of `host.native_mail`
+    /// without `host.delegated` is ignored; an unknown name refuses the
     /// whole value (`host.unlock` among them: unlock custody runs in every
     /// build since the cutover, on a host with a pinned device list,
-    /// `HostBridge::custody_runs`).
+    /// `HostBridge::custody_runs`; and `host.task_hints`, which runs
+    /// whenever `host.delegated` does).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(value: &str) -> Result<Self, String> {
         Self::read(value).map(|(features, _)| features)
@@ -307,11 +303,9 @@ impl HostFeatures {
     fn read(value: &str) -> Result<(Self, Vec<&'static str>), String> {
         use atem_client::session::host_work::{
             ALERTS_FEATURE, DELEGATED_FEATURE, NATIVE_MAIL_FEATURE, SENDERS_FEATURE,
-            TASK_HINTS_FEATURE,
         };
         let value = value.trim();
         let (mut delegated, mut alerts, mut senders) = (false, false, false);
-        let mut task_hints = false;
         let (mut native_mail, mut no_native_mail) = (false, false);
         if !value.is_empty() {
             for name in value.split(',').map(str::trim) {
@@ -319,7 +313,6 @@ impl HostFeatures {
                     n if n == DELEGATED_FEATURE => delegated = true,
                     n if n == ALERTS_FEATURE => alerts = true,
                     n if n == SENDERS_FEATURE => senders = true,
-                    n if n == TASK_HINTS_FEATURE => task_hints = true,
                     n if n == NATIVE_MAIL_FEATURE => native_mail = true,
                     NO_NATIVE_MAIL => no_native_mail = true,
                     n => return Err(format!("unknown feature {n:?}")),
@@ -334,7 +327,6 @@ impl HostFeatures {
         let ignored = [
             (alerts, ALERTS_FEATURE),
             (senders, SENDERS_FEATURE),
-            (task_hints, TASK_HINTS_FEATURE),
             (native_mail, NATIVE_MAIL_FEATURE),
             (no_native_mail, NO_NATIVE_MAIL),
         ]
@@ -347,7 +339,6 @@ impl HostFeatures {
                 delegated,
                 alerts: alerts && delegated,
                 senders: senders && delegated,
-                task_hints: task_hints && delegated,
                 native_mail: delegated && !no_native_mail,
                 controls: delegated,
             },
@@ -833,10 +824,9 @@ mod imp {
                     }
                     if features.delegated {
                         eprintln!(
-                            "atem runtime: ATEM_TEST_HOST_FEATURES (debug build): host.delegated on{}{}{}{}",
+                            "atem runtime: ATEM_TEST_HOST_FEATURES (debug build): host.delegated on{}{}{}",
                             if features.alerts { ", host.alerts on" } else { "" },
                             if features.senders { ", host.senders on" } else { "" },
-                            if features.task_hints { ", host.task_hints on" } else { "" },
                             if features.native_mail { "" } else { ", host.native_mail off" }
                         );
                     }
@@ -1425,7 +1415,6 @@ mod tests {
             alerts,
             senders,
             native_mail: delegated,
-            task_hints: false,
             controls: delegated,
         }
     }
@@ -1551,33 +1540,22 @@ mod tests {
         assert!(!lone.mailboxes());
     }
 
-    /// `host.task_hints` (designs/offline-tasks.md §4.4): with
-    /// `host.delegated` only, as `host.alerts`; named alone it is ignored,
-    /// and said so.
+    /// `host.task_hints` (designs/offline-tasks.md §4.4) runs whenever
+    /// `host.delegated` does, in every build: it is no hook name, so naming
+    /// it refuses the value, as any unknown name does.
     #[test]
-    fn host_features_parse_task_hints() {
-        assert_eq!(
-            HostFeatures::parse("host.delegated,host.task_hints"),
-            Ok(HostFeatures {
-                task_hints: true,
-                ..on(true, false, false)
-            })
-        );
-        assert_eq!(
-            HostFeatures::parse(" host.task_hints , host.delegated,host.alerts "),
-            Ok(HostFeatures {
-                task_hints: true,
-                ..on(true, true, false)
-            })
-        );
-        assert_eq!(
-            HostFeatures::read("host.task_hints"),
-            Ok((on(false, false, false), vec!["host.task_hints"]))
-        );
+    fn host_task_hints_is_no_hook_name() {
+        for refused in [
+            "host.task_hints",
+            "host.delegated,host.task_hints",
+            " host.task_hints , host.delegated,host.alerts ",
+            "host.delegated,-host.task_hints",
+        ] {
+            assert!(HostFeatures::parse(refused).is_err(), "{refused}");
+        }
         assert_eq!(
             HostFeatures::parse("host.delegated"),
-            Ok(on(true, false, false)),
-            "off unless named"
+            Ok(on(true, false, false))
         );
     }
 

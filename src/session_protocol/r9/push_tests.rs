@@ -1682,17 +1682,16 @@ fn an_ended_alerts_only_queued_resend_leaves_nothing_to_send() {
 
 // ── `task_status` hints (designs/offline-tasks.md §4.4; host.task_hints) ──
 
-use super::push::{MAX_TASKS, TASK_HINT_LIFETIME_MS, TaskStatusFact};
+use super::push::{MAX_TASK_FLOORS, MAX_TASKS, TASK_HINT_LIFETIME_MS, TaskStatusFact};
 use atem_client::KeyProvider as _;
 use atem_client::push::{TaskHint, TaskHintKey, TaskPlain};
 use atem_client::session::host_work::WorkState;
 
-/// The rig with `host.delegated` and `host.task_hints` on and hosting on
-/// (the welcome lists `host.task_hints`).
+/// The rig with `host.delegated` on and hosting on (the welcome lists
+/// `host.task_hints`).
 fn task_rig() -> Rig {
     let mut rig = Rig::new();
     rig.engine.set_delegated_features(true, false);
-    rig.engine.set_task_hints_feature(true);
     rig.engine.enable_host_work(true);
     rig
 }
@@ -1824,7 +1823,7 @@ fn a_task_hint_goes_to_its_sender_alone_until_acknowledged() {
 }
 
 /// Signed and first sent only while the welcome lists `host.task_hints`
-/// (hosting on, the hook's features on), never while push is suppressed,
+/// (hosting on and `host.delegated`), never while push is suppressed,
 /// and only to a sender that is a native member holding `control` at the
 /// head (not a service, not a device demoted or removed); a hint already
 /// made is resent whatever the welcome lists then.
@@ -1834,7 +1833,6 @@ fn a_task_hint_needs_host_task_hints_and_a_recipient() {
     let mut rig = Rig::with(|log| {
         log.add_native("dev-viewer", &["view"]);
     });
-    rig.engine.set_delegated_features(true, false);
     rig.engine.enable_host_work(true);
     rig.link_up();
     assert!(
@@ -1844,8 +1842,8 @@ fn a_task_hint_needs_host_task_hints_and_a_recipient() {
             .any(|f| f == TASK_HINTS_FEATURE)
     );
     hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
-    assert!(rig.relay_out().is_empty(), "host.task_hints off");
-    rig.engine.set_task_hints_feature(true);
+    assert!(rig.relay_out().is_empty(), "host.delegated off");
+    rig.engine.set_delegated_features(true, false);
     assert!(
         rig.engine
             .advertised_features()
@@ -1870,11 +1868,11 @@ fn a_task_hint_needs_host_task_hints_and_a_recipient() {
     let out = rig.relay_out();
     assert_eq!(out.len(), 1);
     // Made: resent once the welcome no longer lists it.
-    rig.engine.set_task_hints_feature(false);
+    rig.engine.set_delegated_features(false, false);
     rig.advance(10_000);
     assert_eq!(rig.relay_out()[0]["hints"], out[0]["hints"]);
     // Its sender demoted below `control`: never sent again.
-    rig.engine.set_task_hints_feature(true);
+    rig.engine.set_delegated_features(true, false);
     rig.connect(
         "mac",
         atem_client::connect::Identity::native(MAC, r9log::auth(MAC)),
@@ -2131,9 +2129,111 @@ fn an_acknowledged_task_makes_room_and_keeps_its_floor() {
         .map(|h| h["body"]["created_at"].as_u64().unwrap())
         .collect();
     assert_eq!(created, [wall + 1]);
-    // Its window over, the floor goes with it.
+    // Tracked again: its hint is its floor now, none kept apart.
+    assert!(push.tracks_task(&key(0).hint_id));
+    assert_eq!(push.task_floor(&key(0).hint_id), None);
+    // Its window over, it is forgotten with no floor left.
     push.tick(None, wall + 1 + TASK_HINT_LIFETIME_MS + 300_000);
     assert!(!push.tracks_task(&key(0).hint_id));
+    assert_eq!(push.task_floor(&key(0).hint_id), None);
+}
+
+/// The review's N3: a task forgotten for room keeps its floor until its
+/// window ends (`expires_at + 300 s`), then it goes: a later hint of it,
+/// the host clock behind its old one, is no longer bumped past it.
+#[test]
+fn a_tasks_floor_expires_with_its_window() {
+    let rig = task_rig();
+    let wall = rig.now.host.wall_ms;
+    let m = rig.m.as_ref().unwrap();
+    let signer = || Signer {
+        log: m.membership(),
+        key: &rig.key,
+    };
+    let enc_key = rig.log.keys.public_key(&enc("dev-phone")).unwrap();
+    let key = |n: usize| {
+        TaskHintKey::new(
+            m.membership(),
+            super::tests::HOST,
+            1,
+            &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
+        )
+    };
+    let plain = |state| TaskPlain {
+        task_id: TASK_ID.into(),
+        state,
+        detail: String::new(),
+    };
+    let mut push = HostPush::default();
+    push.link_up(None, wall);
+    for n in 0..MAX_TASKS + 1 {
+        push.task_status(
+            key(n),
+            "dev-phone",
+            &enc_key,
+            plain(WorkState::Queued),
+            Some(signer()),
+            wall,
+        );
+        let acked = Identity::Task {
+            key: key(n),
+            created_at: wall,
+            device_id: "dev-phone".into(),
+        };
+        assert_eq!(push.ack(&ack(&[acked])), 1, "task {n}");
+    }
+    assert!(!push.tracks_task(&key(0).hint_id), "made room");
+    assert_eq!(push.task_floor(&key(0).hint_id), Some(wall));
+    let end = wall + TASK_HINT_LIFETIME_MS + 300_000;
+    push.tick(None, end - 1);
+    assert_eq!(push.task_floor(&key(0).hint_id), Some(wall), "kept");
+    push.tick(None, end);
+    assert_eq!(push.task_floor(&key(0).hint_id), None, "its window over");
+    assert_eq!(push.task_floors(), 0);
+    push.flush(&mut |_| true);
+    // Its settling, the host clock read behind its old hint: as read.
+    push.task_status(
+        key(0),
+        "dev-phone",
+        &enc_key,
+        plain(WorkState::Completed),
+        Some(signer()),
+        wall - 5,
+    );
+    let mut created = Vec::new();
+    push.flush(&mut |text| {
+        let m: Value = serde_json::from_str(&text).unwrap();
+        created.extend(
+            m["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["body"]["created_at"].as_u64().unwrap()),
+        );
+        true
+    });
+    assert_eq!(created, [wall - 5]);
+}
+
+/// The review's N3: at most `MAX_TASK_FLOORS` floors; past it the one whose
+/// window ends first is dropped, the floor just kept when it is that one.
+#[test]
+fn task_floors_are_bounded() {
+    let mut push = HostPush::default();
+    for n in 0..MAX_TASK_FLOORS as u64 {
+        push.keep_task_floor_for_test(&format!("t{n}"), 1_000 + n, 2_000 + n);
+    }
+    assert_eq!(push.task_floors(), MAX_TASK_FLOORS);
+    push.keep_task_floor_for_test("later", 9, 1_000_000);
+    assert_eq!(push.task_floors(), MAX_TASK_FLOORS);
+    assert_eq!(push.task_floor("t0"), None, "the window that ends first");
+    assert_eq!(push.task_floor("t1"), Some(1_001));
+    assert_eq!(push.task_floor("later"), Some(9));
+    // One whose window ends before every other's: dropped at once.
+    push.keep_task_floor_for_test("earliest", 5, 10);
+    assert_eq!(push.task_floor("earliest"), None);
+    assert_eq!(push.task_floor("t1"), Some(1_001));
+    assert_eq!(push.task_floors(), MAX_TASK_FLOORS);
 }
 
 /// The review's M7: with the link down, a task's fact is not signed; its
@@ -2178,4 +2278,176 @@ fn a_task_fact_while_the_link_is_down_is_signed_when_it_returns() {
         RelayVerdict::Accepted
     );
     assert_eq!(rig.engine.push.pending_tasks(), 0);
+}
+
+/// Task `n`'s fact: its own `hint_id` and task.
+fn nth_fact(n: usize, device: &str, state: WorkState) -> TaskStatusFact {
+    TaskStatusFact {
+        hint_id: format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
+        device_id: device.into(),
+        task_id: format!("7d1c2b3a-4f5e-4d6c-8b7a-{n:012x}"),
+        state,
+        detail: String::new(),
+    }
+}
+
+/// Every `task_status` hint the relay got since the last look, in order.
+fn task_hints_out(rig: &mut Rig) -> Vec<TaskHint> {
+    let out = rig.relay_out();
+    out.iter().flat_map(|m| task_hints(rig, m)).collect()
+}
+
+fn hint_ids(hints: &[TaskHint]) -> Vec<String> {
+    hints.iter().map(|h| h.key().hint_id.clone()).collect()
+}
+
+fn fact_ids(range: std::ops::Range<usize>) -> Vec<String> {
+    range
+        .map(|n| nth_fact(n, "dev-phone", WorkState::Queued).hint_id)
+        .collect()
+}
+
+/// The review's N2: with the link down, more tasks' facts wait than the
+/// table can hint (64 tracked at most): at the link's return the oldest 64
+/// are signed, in order, and the other 6 wait for room, none dropped; as
+/// the relay acknowledges tasks, the next are signed in turn, so every task
+/// is hinted.
+#[test]
+fn task_facts_past_the_table_wait_for_room() {
+    let mut rig = task_rig();
+    rig.link_up();
+    rig.link_down();
+    for n in 0..MAX_TASKS + 6 {
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+    }
+    assert_eq!(rig.engine.push.pending_tasks(), MAX_TASKS + 6);
+    rig.link_up();
+    let first = task_hints_out(&mut rig);
+    assert_eq!(hint_ids(&first), fact_ids(0..MAX_TASKS));
+    assert_eq!(rig.engine.push.pending_tasks(), 6);
+    assert_eq!(rig.engine.push.unhinted_tasks(), 0);
+    // No room: a pass signs nothing more.
+    rig.advance(1_000);
+    assert!(task_hints_out(&mut rig).is_empty());
+    assert_eq!(rig.engine.push.pending_tasks(), 6);
+    // Two tasks acknowledged: the next two, in order, at the next pass.
+    rig.relay_in(&ack(&[first[0].identity(), first[1].identity()]));
+    rig.advance(1_000);
+    let next = task_hints_out(&mut rig);
+    assert_eq!(hint_ids(&next), fact_ids(MAX_TASKS..MAX_TASKS + 2));
+    assert_eq!(rig.engine.push.pending_tasks(), 4);
+    // The rest acknowledged: the last four.
+    let rest: Vec<Identity> = first[2..]
+        .iter()
+        .chain(&next)
+        .map(TaskHint::identity)
+        .collect();
+    rig.relay_in(&ack(&rest));
+    rig.advance(1_000);
+    let last = task_hints_out(&mut rig);
+    assert_eq!(hint_ids(&last), fact_ids(MAX_TASKS + 2..MAX_TASKS + 6));
+    assert_eq!(rig.engine.push.pending_tasks(), 0);
+    assert_eq!(rig.engine.push.unhinted_tasks(), 0);
+}
+
+/// The review's N2, the link up: a new task's fact finding no room (64
+/// tasks' hints published, none acknowledged) waits too, in the order each
+/// task first waited, a newer fact of a waiting task replacing its own in
+/// place; a tracked task's later fact is signed at once, whatever waits.
+/// Room freed, the waiting tasks' latest facts go, in order.
+#[test]
+fn a_new_tasks_fact_waits_for_room_and_a_tracked_ones_goes_at_once() {
+    let mut rig = task_rig();
+    rig.link_up();
+    for n in 0..MAX_TASKS {
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+    }
+    let first = task_hints_out(&mut rig);
+    assert_eq!(first.len(), MAX_TASKS);
+    hint_task(
+        &mut rig,
+        &nth_fact(MAX_TASKS, "dev-phone", WorkState::Queued),
+    );
+    hint_task(
+        &mut rig,
+        &nth_fact(MAX_TASKS + 1, "dev-phone", WorkState::Queued),
+    );
+    assert!(task_hints_out(&mut rig).is_empty(), "no room");
+    assert_eq!(rig.engine.push.pending_tasks(), 2);
+    // A newer fact of the first waiting task: in its place.
+    hint_task(
+        &mut rig,
+        &nth_fact(MAX_TASKS, "dev-phone", WorkState::Completed),
+    );
+    assert_eq!(rig.engine.push.pending_tasks(), 2);
+    // A tracked task's settling: at once.
+    hint_task(&mut rig, &nth_fact(0, "dev-phone", WorkState::Completed));
+    let settled = task_hints_out(&mut rig);
+    assert_eq!(hint_ids(&settled), fact_ids(0..1));
+    assert_eq!(rig.engine.push.pending_tasks(), 2);
+    // Room for two: the waiting tasks' latest facts, in order.
+    rig.relay_in(&ack(&[first[1].identity(), first[2].identity()]));
+    rig.advance(1_000);
+    let next = task_hints_out(&mut rig);
+    assert_eq!(hint_ids(&next), fact_ids(MAX_TASKS..MAX_TASKS + 2));
+    let opened: Vec<WorkState> = next
+        .iter()
+        .map(|h| {
+            h.open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
+                .unwrap()
+                .state
+        })
+        .collect();
+    assert_eq!(opened, [WorkState::Completed, WorkState::Queued]);
+    assert_eq!(rig.engine.push.pending_tasks(), 0);
+    assert_eq!(rig.engine.push.unhinted_tasks(), 0);
+}
+
+/// The review's N2: only a recipient's fact waits. A fact for a device
+/// that is no native member holding `control` (a viewer, a service, an
+/// unknown device) never waits, the link down or no room; one whose device
+/// is demoted while it waits for room is dropped at the head's next sync,
+/// and never hinted once room frees.
+#[test]
+fn only_a_recipients_fact_waits() {
+    let mut rig = Rig::with(|log| {
+        log.add_native("dev-viewer", &["view"]);
+        log.add_native("dev-tablet", &["control", "view"]);
+    });
+    rig.engine.set_delegated_features(true, false);
+    rig.engine.enable_host_work(true);
+    rig.link_up();
+    rig.link_down();
+    for device in ["dev-viewer", "svc-bot", "dev-gone"] {
+        hint_task(&mut rig, &nth_fact(0, device, WorkState::Queued));
+    }
+    assert_eq!(rig.engine.push.pending_tasks(), 0, "the link down");
+    rig.link_up();
+    assert!(task_hints_out(&mut rig).is_empty());
+    for n in 0..MAX_TASKS {
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+    }
+    let first = task_hints_out(&mut rig);
+    assert_eq!(first.len(), MAX_TASKS);
+    for device in ["dev-viewer", "svc-bot", "dev-gone"] {
+        hint_task(&mut rig, &nth_fact(MAX_TASKS, device, WorkState::Queued));
+    }
+    assert_eq!(rig.engine.push.pending_tasks(), 0, "no room");
+    hint_task(
+        &mut rig,
+        &nth_fact(MAX_TASKS + 1, "dev-tablet", WorkState::Queued),
+    );
+    assert_eq!(rig.engine.push.pending_tasks(), 1);
+    // The tablet demoted below `control` while its fact waits: dropped.
+    rig.connect(
+        "mac",
+        atem_client::connect::Identity::native(MAC, r9log::auth(MAC)),
+    );
+    let demotion = rig.log.set_native_roles("dev-tablet", &["view"]);
+    carry(&mut rig, "mac", &demotion);
+    rig.advance(1_000);
+    assert_eq!(rig.engine.push.pending_tasks(), 0);
+    rig.relay_in(&ack(&[first[0].identity()]));
+    rig.advance(1_000);
+    assert!(task_hints_out(&mut rig).is_empty());
 }

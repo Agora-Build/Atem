@@ -215,8 +215,8 @@ admitted as delegated tasks under Part I's lifecycle. Built, offline-tasks.md §
 host's feature, its native mailbox read, the admission of what it opens and natives' gate, with
 `tests/native_mail_binary.rs` (rows 4 to 8; host-work-v1 §11.5, "Native envelopes" to "Admission of natives' objects");
 and the `task_status` push hint to a native task's sender at its admission and settling (row 9; session-v1 R9.9,
-host-work-v1 §11.5, "The task hint"), behind the debug hook's `host.task_hints` until Atem and Astation turn it on
-together. The Station's side, the phone's outbox and the native-mail capability's activation are Astation's
+host-work-v1 §11.5, "The task hint"), listed as `host.task_hints` wherever `host.delegated` is, in every build
+(2026-12-21, once Astation's Station and apps took it, #120 7899896242). The Station's side, the phone's outbox and the native-mail capability's activation are Astation's
 (offline-tasks.md §7.2).
 
 **Record of the agreed text.** This file is the proposal as agreed. Its text is

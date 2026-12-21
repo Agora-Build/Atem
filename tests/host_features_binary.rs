@@ -910,16 +910,18 @@ fn never_read(rig: &Rig) -> Option<bool> {
 /// The start's line names it; the host announces `host.native_mail` alone,
 /// once, after its verified proof (the exact bytes), and reads its
 /// Station's `heads`, which then carry its native mailbox: the feed read in
-/// full (a `control_sync`). Its welcome lists `host.delegated` and
-/// `host.native_mail` but not `host.senders`, and `host_senders_status`
-/// answers `disabled`. The host encryption key, made at its start (pinned
-/// before the key existed), goes to a manager asking for it (its `enc_sig`
-/// verified with the host's `host_key`), and `atem status` shows it as
-/// `Host key:`. Started again opted out, its store keeping nothing (the
-/// feed read in full, no task), it runs host work v1 (`off`): no
-/// `host.delegated` or `host.native_mail`, no announcement, no Station
-/// control call, the key's op not sent (the client core refuses it), no
-/// `Host key:` line, and the key file as it was.
+/// full (a `control_sync`). Its welcome lists `host.delegated`,
+/// `host.native_mail` and `host.task_hints` (a native task's push hints to
+/// its sender, designs/offline-tasks.md §4.4, in every build) but not
+/// `host.senders`, and `host_senders_status` answers `disabled`. The host
+/// encryption key, made at its start (pinned before the key existed), goes
+/// to a manager asking for it (its `enc_sig` verified with the host's
+/// `host_key`), and `atem status` shows it as `Host key:`. Started again
+/// opted out, its store keeping nothing (the feed read in full, no task),
+/// it runs host work v1 (`off`): no `host.delegated`, `host.native_mail` or
+/// `host.task_hints`, no announcement, no Station control call, the key's
+/// op not sent (the client core refuses it), no `Host key:` line, and the
+/// key file as it was.
 #[test]
 fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
     use atem_client::connect::{ConnectError, Event as ClientEvent, Identity};
@@ -992,6 +994,7 @@ fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
             (FEATURE, true),
             ("host.delegated", delegated),
             ("host.native_mail", delegated),
+            ("host.task_hints", delegated),
             ("host.senders", false),
         ] {
             assert_eq!(
