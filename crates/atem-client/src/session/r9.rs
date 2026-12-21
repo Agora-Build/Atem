@@ -27,14 +27,13 @@ use crate::session::wire::is_uuid_v4;
 /// The revision an r9 `hello` must carry and `welcome` echoes.
 pub const REVISION: u64 = 9;
 
-/// The features an r9 host advertises: the nine of r8 plus r9's six.
+/// The features an r9 host advertises: the nine of r8 plus r9's five.
 pub const R9_FEATURES: &[&str] = &[
     "membership.carry",
     "push.sealed",
     "approval.seen",
     "grant.revoke",
     "recovery.wait",
-    crate::session::host_policy::FEATURE,
 ];
 
 /// The `hello`'s bytes (`jcs`): what the client seals as `finish` and the
@@ -1235,9 +1234,7 @@ pub enum Incoming {
     Seen {
         re: String,
     },
-    HostPolicyResult(Box<crate::session::host_policy::HostPolicyResult>),
     HostWorkResult(Box<crate::session::host_work::Response>),
-    HostPolicyChanged(Box<crate::session::host_policy::HostPolicyChanged>),
     HostSendersStatus(crate::session::host_senders_status::Status),
     /// A `control_records_result` (H→C).
     ControlRecordsResult(ControlRecordsResult),
@@ -1285,14 +1282,8 @@ impl Incoming {
             "seen" => Incoming::Seen {
                 re: re().ok_or("re")?,
             },
-            "host_policy_result" => Incoming::HostPolicyResult(Box::new(
-                crate::session::host_policy::HostPolicyResult::from_data(data)?,
-            )),
             "host_work_result" => Incoming::HostWorkResult(Box::new(
                 crate::session::host_work::Response::from_data(data)?,
-            )),
-            "host_policy_changed" => Incoming::HostPolicyChanged(Box::new(
-                crate::session::host_policy::HostPolicyChanged::from_data(data)?,
             )),
             crate::session::host_senders_status::RESULT => Incoming::HostSendersStatus(
                 crate::session::host_senders_status::Status::from_message(&root)?,

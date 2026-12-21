@@ -17,7 +17,6 @@ fn invalid(detail: &str) -> AtemError {
 pub fn station_route_offer(
     request_json: String,
     relay_url: String,
-    relay_only: bool,
     session_token: String,
 ) -> Result<String> {
     let token = Zeroizing::new(session_token);
@@ -26,7 +25,7 @@ pub fn station_route_offer(
     else {
         return Err(invalid("expected a routing request"));
     };
-    let offer = Offer::sign(request, &relay_url, relay_only, token.as_bytes()).map_err(invalid)?;
+    let offer = Offer::sign(request, &relay_url, token.as_bytes()).map_err(invalid)?;
     Ok(Message::Offer { v: 1, offer }.to_json())
 }
 

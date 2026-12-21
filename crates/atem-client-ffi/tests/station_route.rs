@@ -7,7 +7,6 @@ fn native_binding_uses_the_same_station_route_vector() {
     let got = atem_client_ffi::station_route::station_route_offer(
         v["request"].to_string(),
         "https://station-dev.agora.build/".into(),
-        true,
         v["test_session_token"].as_str().unwrap().into(),
     )
     .unwrap();
@@ -19,7 +18,6 @@ fn native_binding_uses_the_same_station_route_vector() {
         atem_client_ffi::station_route::station_route_offer(
             v["offer"].to_string(),
             "https://station-dev.agora.build".into(),
-            true,
             "test-only".into(),
         )
         .is_err()
@@ -58,7 +56,7 @@ fn native_binding_verifies_acceptance_for_its_pending_offer_only() {
             .is_err()
     );
     let mut altered = v["accepted"].clone();
-    altered["data"]["accepted"]["direct_blocked"] = serde_json::json!(false);
+    altered["data"]["accepted"]["proof"] = serde_json::json!("A".repeat(43));
     assert!(
         station_route_verify_accepted(v["offer"].to_string(), altered.to_string(), token).is_err()
     );
