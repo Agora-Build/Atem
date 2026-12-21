@@ -5053,6 +5053,8 @@ principals = ["local"]
         let astation = crate::memory::statements::FakeAstation::new();
         let keys = crate::memory::device_keys::DeviceKeys::generate();
         pin(&paths, &astation, &keys, true);
+        // K rotation v2: what counts is judged at the committed device list.
+        crate::memory::fake_astation::custodian_list(&paths, &astation);
         set_state(
             &paths,
             &astation,

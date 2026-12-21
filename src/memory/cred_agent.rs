@@ -511,6 +511,9 @@ pub struct CredAgent {
     /// record and its mirror): `Membership::from_stored` verifies every
     /// entry, so only the first request after a commit pays it.
     list_cache: Option<ListCache>,
+    /// cred/retired_kids.json as last read (`floor_view`), kept while the
+    /// file is unchanged.
+    floor_cache: Option<FloorCache>,
     /// The committed head, and whether the agent was locked, at the key
     /// book's last reconcile (`key_now`): a moved head or an unlock
     /// reconciles again.
@@ -620,13 +623,24 @@ struct ListCache {
     view: std::sync::Arc<ListView>,
 }
 
+/// cred/retired_kids.json read (`memory::retired_kids`), or why it doesn't.
+type FloorView = std::result::Result<crate::memory::retired_kids::Retired, String>;
+
+/// A `FloorView` and the file version it was read from.
+struct FloorCache {
+    key: FileVersion,
+    view: std::sync::Arc<FloorView>,
+}
+
 /// What counts now (K rotation v2): cred/state.json, the committed list,
-/// this host's identity in it (what a grant must name), its key book.
+/// this host's identity in it (what a grant must name), its key book, and
+/// the retired kids kept outside it.
 struct KeyNow {
     trust: std::sync::Arc<TrustView>,
     list: std::sync::Arc<ListView>,
     host: HostKeyIdentity,
     book: std::sync::Arc<KeyBook>,
+    floor: std::sync::Arc<FloorView>,
 }
 
 impl KeyNow {
@@ -635,6 +649,19 @@ impl KeyNow {
             .as_ref()
             .as_ref()
             .expect("key_now checked the list reads")
+    }
+
+    /// The kids retired for good (A-M1): the book's and the floor's, the
+    /// floor's only while it reads (one that doesn't is rebuilt failing
+    /// closed by `key_now`; `status_of` treats it so meanwhile).
+    fn retired(&self) -> std::collections::BTreeSet<String> {
+        let mut retired = self.book.retired().clone();
+        if let Ok(floor) = self.floor.as_ref()
+            && let Some(kept) = floor.get(self.list().account_id())
+        {
+            retired.extend(kept.iter().cloned());
+        }
+        retired
     }
 }
 
@@ -700,6 +727,7 @@ impl CredAgent {
             &paths.unlock_auth_key,
             &paths.agent_socket,
             &paths.project_names,
+            &paths.retired_kids,
         ] {
             crate::memory::crypto::sweep_stale_temps(path);
         }
@@ -715,6 +743,7 @@ impl CredAgent {
             prune_failures_logged: 0,
             trust_cache: None,
             list_cache: None,
+            floor_cache: None,
             reconciled: None,
             #[cfg(test)]
             list_loads: 0,
@@ -881,6 +910,90 @@ impl CredAgent {
         view
     }
 
+    /// cred/retired_kids.json (`memory::retired_kids::load`), from the
+    /// cache while the file is the version it was read from and had settled
+    /// then (`RACY_WINDOW`).
+    fn floor_view(&mut self) -> std::sync::Arc<FloorView> {
+        let path = self.paths.retired_kids.clone();
+        let key = FileVersion::of(&path, self.racy_window());
+        if let (Some(key), Some(cache)) = (&key, &self.floor_cache)
+            && cache.key == *key
+        {
+            return cache.view.clone();
+        }
+        self.floor_cache = None;
+        let view = std::sync::Arc::new(crate::memory::retired_kids::load(&path));
+        if let Some(key) = key {
+            self.floor_cache = Some(FloorCache {
+                key,
+                view: view.clone(),
+            });
+        }
+        view
+    }
+
+    /// The retired kids kept outside the book (A-M1), before a book is
+    /// saved and whenever the book holds one the floor lacks: the floor
+    /// raised to `book`'s (written first, so no book is saved whose retired
+    /// kids a rollback of it could forget), a floor that doesn't read
+    /// rebuilt failing closed (every listed kid but the current one), then
+    /// the retired kids' `K` dropped from `accounts` (the unlocked agent's
+    /// copy: true when any was, and the caller persists it). Never lowers
+    /// anything.
+    fn retire(
+        &mut self,
+        list: &Membership,
+        book: &KeyBook,
+        accounts: Option<&mut AccountKeys>,
+    ) -> Result<bool> {
+        let account = list.account_id();
+        let floor = self.floor_view();
+        let behind = match floor.as_ref() {
+            Ok(kept) => {
+                !book.retired().is_empty()
+                    && kept
+                        .get(account)
+                        .is_none_or(|kept| !book.retired().is_subset(kept))
+            }
+            Err(_) => true,
+        };
+        if behind {
+            let listed = listed_kids(list).to_vec();
+            let fail_closed = listed.iter().skip(1).cloned().collect();
+            crate::memory::retired_kids::raise(
+                &self.paths,
+                account,
+                book.retired(),
+                &listed,
+                &fail_closed,
+            )?;
+            self.floor_cache = None;
+        }
+        let Some(accounts) = accounts else {
+            return Ok(false);
+        };
+        let mut retired = book.retired().clone();
+        if let Ok(kept) = self.floor_view().as_ref()
+            && let Some(kept) = kept.get(account)
+        {
+            retired.extend(kept.iter().cloned());
+        }
+        let gone: std::collections::BTreeSet<String> = accounts
+            .held(account)
+            .intersection(&retired)
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        accounts.forget(account, &gone);
+        eprintln!(
+            "cred agent: wiped the retired account key(s) {} (an applied `on` retired them for good)",
+            gone.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+        Ok(true)
+    }
+
     /// How often the committed list was read and verified so far.
     #[cfg(test)]
     pub(crate) fn list_loads(&self) -> usize {
@@ -914,11 +1027,13 @@ impl CredAgent {
             Ok(_) => std::sync::Arc::new(KeyBook::new(committed.account_id())),
         };
         let at = (committed.head(), self.unlocked.is_none());
+        let floor = self.floor_view();
         let mut now = KeyNow {
             trust,
             list,
             host,
             book,
+            floor,
         };
         if self.reconciled.as_ref() != Some(&at) {
             match self.reconcile_keys(&now) {
@@ -930,7 +1045,29 @@ impl CredAgent {
                 Err(error) => self.log_reconcile_error(&error),
             }
         }
+        // A-M1: the floor kept up with the book, and no retired kid's `K`
+        // held, whatever brought it back (an unlock of an older file, a
+        // floor or book written by another process). Cheap when nothing is
+        // to do; a failure is logged and tried at the next request, and
+        // `status_of` treats the floor's kids as retired meanwhile.
+        if let Err(error) = self.retire_held(&now) {
+            self.log_reconcile_error(&error);
+        }
+        now.floor = self.floor_view();
         Ok(now)
+    }
+
+    /// [`CredAgent::retire`] at `now`, the unlocked agent's keys persisted
+    /// when a retired kid's `K` went.
+    fn retire_held(&mut self, now: &KeyNow) -> Result<()> {
+        let list = now.list();
+        let mut accounts = self.unlocked.as_ref().map(|u| u.accounts.clone());
+        if self.retire(list, &now.book, accounts.as_mut())? {
+            let accounts = accounts.expect("wiped while unlocked");
+            self.persist(&accounts)?;
+            self.unlocked.as_mut().expect("unlocked").accounts = accounts;
+        }
+        Ok(())
     }
 
     /// A reconcile failure, logged once while the same error repeats.
@@ -1020,6 +1157,7 @@ impl CredAgent {
             }
             let listed = list.k_backup().map(|_| listed_kids(list));
             changed |= accounts.reconcile(&account, listed);
+            changed |= self.retire(list, &book, Some(&mut accounts))?;
             if changed {
                 // K is durable before its grant leaves the book (a failure
                 // here keeps it pending: nothing is lost).
@@ -1029,6 +1167,8 @@ impl CredAgent {
             for (wire, outcome) in &settled {
                 book.settle_grant(wire, outcome);
             }
+        } else {
+            self.retire(list, &book, None)?;
         }
         if book.to_json() != before {
             self.save_book(&book)?;
@@ -1046,15 +1186,44 @@ impl CredAgent {
         Ok(())
     }
 
-    /// What counts at `now`, with the kids this agent holds.
+    /// What counts at `now`, with the kids this agent holds. Retired too,
+    /// failing closed (A-M1): the floor's kids (every listed kid but the
+    /// current one while the floor doesn't read), and, while no state
+    /// counts (a book fresh, lost or rolled back to before any state), every
+    /// listed kid but the current one, until a manager's state counts
+    /// again; a current kid retired so needs nothing.
     fn status_of(&self, now: &KeyNow) -> KeyStatus {
+        let list = now.list();
         let held = self
             .unlocked
             .as_ref()
-            .map(|unlocked| unlocked.accounts.held(now.list().account_id()))
+            .map(|unlocked| unlocked.accounts.held(list.account_id()))
             .unwrap_or_default();
-        now.book
-            .status(now.list(), &held, self.unlocked.is_none(), wall_ms())
+        let mut status = now
+            .book
+            .status(list, &held, self.unlocked.is_none(), wall_ms());
+        let older = || status.listed.iter().skip(1).cloned();
+        let mut retired: std::collections::BTreeSet<String> = match now.floor.as_ref() {
+            Ok(_) => now.retired(),
+            Err(_) => older().chain(now.book.retired().iter().cloned()).collect(),
+        };
+        if now.book.counting_state(list).is_none() {
+            retired.extend(older());
+        }
+        status.retired = status
+            .listed
+            .iter()
+            .filter(|kid| retired.contains(*kid))
+            .cloned()
+            .collect();
+        if status
+            .current_kid
+            .as_ref()
+            .is_some_and(|kid| retired.contains(kid))
+        {
+            status.need = None;
+        }
+        status
     }
 
     fn report_of(&self, now: &KeyNow) -> KeyReport {
@@ -1135,8 +1304,11 @@ impl CredAgent {
                 item_name(&id)
             );
         }
-        if installed {
-            let accounts = accounts.expect("installed while unlocked");
+        // An `on` applied retires kids: kept outside the book first, their
+        // `K` wiped (A-M1).
+        let wiped = self.retire(list, &book, accounts.as_mut())?;
+        if installed || wiped {
+            let accounts = accounts.expect("installed or wiped while unlocked");
             // K is durable in the sealed file before anything says so.
             self.persist(&accounts)?;
             self.unlocked.as_mut().expect("unlocked").accounts = accounts;
@@ -1449,6 +1621,7 @@ impl CredAgent {
         self.custody_unlock.clear();
         self.trust_cache = None;
         self.list_cache = None;
+        self.floor_cache = None;
         self.reconciled = None;
         self.creds = CredKeyring::default();
     }
@@ -2306,7 +2479,10 @@ pub fn look_custody(paths: &CredPaths, timeout: std::time::Duration) -> Option<c
 /// The running agent's own `key_status` (`atem status`'s `Memory key:`
 /// when the runtime gives none), asked within `timeout` of an agent that
 /// already runs (never started); `None` when none answers it.
-pub fn look_keys(paths: &CredPaths, timeout: std::time::Duration) -> Option<Result<KeyReport, String>> {
+pub fn look_keys(
+    paths: &CredPaths,
+    timeout: std::time::Duration,
+) -> Option<Result<KeyReport, String>> {
     let client = crate::memory::agent_socket::CredAgentClient::for_paths(
         paths,
         std::env::var_os("XDG_RUNTIME_DIR"),

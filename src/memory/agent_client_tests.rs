@@ -315,13 +315,17 @@ async fn a_whole_sync_uses_one_agent_connection() {
         1,
         "one connection for the whole sync: {seen:?}"
     );
-    // One build check, then one unlocked check before each chunk sent as
-    // sealed ahead (chunks 2 and 3, the second group, sealed while chunk 1
-    // was in flight).
+    // One build check; then what counts read for each context and again
+    // before each chunk sent as sealed ahead (K rotation v2: a kid that
+    // moved meanwhile is sealed again).
     assert_eq!(
         Proxy::count(&seen, "status"),
-        1 + 2,
-        "one build check and two unlocked checks: {seen:?}"
+        1,
+        "one build check: {seen:?}"
+    );
+    assert!(
+        Proxy::count(&seen, "key_status") >= 2,
+        "the sealed-ahead chunks confirmed: {seen:?}"
     );
     assert_eq!(client.traffic().connections(), 1);
 }

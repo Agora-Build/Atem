@@ -49,7 +49,6 @@ struct Recorder {
     started: AtomicUsize,
     calls: Mutex<Vec<Call>>,
     requests: AtomicUsize,
-    statuses: AtomicUsize,
     hook: Hook,
 }
 
@@ -64,7 +63,6 @@ impl Recorder {
             started: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             requests: AtomicUsize::new(0),
-            statuses: AtomicUsize::new(0),
             hook,
         })
     }
@@ -82,19 +80,11 @@ impl Recorder {
     fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
-
-    /// The status requests (the unlocked check before a POST).
-    fn statuses(&self) -> usize {
-        self.statuses.load(Ordering::SeqCst)
-    }
 }
 
 impl CredAgentApi for Recorder {
     fn call(&self, request: Request) -> anyhow::Result<Reply> {
         self.requests.fetch_add(1, Ordering::SeqCst);
-        if matches!(request, Request::Status) {
-            self.statuses.fetch_add(1, Ordering::SeqCst);
-        }
         let Request::Crypt { ops, .. } = &request else {
             return self.inner.call(request);
         };
@@ -540,32 +530,31 @@ async fn an_op_changed_or_acked_after_it_was_sealed_is_sealed_again_or_dropped()
         seals.iter().map(|c| c.ops).collect::<Vec<_>>(),
         vec![50 * 2, 10 * 2, 2]
     );
-    // Sealing the changed op again, just before chunk 2's POST, showed the
-    // agent unlocked: no status check for the ops sealed ahead beside it.
-    assert_eq!(recorder.statuses(), 0);
     assert_eq!(s.pending_count().unwrap(), 0);
 }
 
-/// The account's mode turns on while chunk 1 is in flight, once chunk 2 (the
-/// next group) was left plain under off: chunk 2 goes out sealed, as it did
-/// when each chunk was sealed just before its POST. (The other way, a sync
-/// that started sealed never goes on in plain text: see
-/// `a_push_that_started_sealed_never_goes_on_in_plain_text`.)
+/// K rotation v2: the current kid moves (a manager's `k_backup` and its
+/// `enabling` state, its grant installed) while chunk 1 is in flight, once
+/// chunk 2 was sealed ahead under the old kid: chunk 2 is sealed again under
+/// the new kid, never sent under the old one.
 #[tokio::test]
-async fn a_mode_change_after_sealing_seals_again_under_the_new_mode() {
+async fn a_kid_change_after_sealing_seals_again_under_the_new_kid() {
+    const NEW_KID: &str = "89abcdef";
     let dir = tempfile::tempdir().unwrap();
-    let mut device = device(dir.path(), EncryptionMode::On);
-    device.state(EncryptionMode::Off, None);
+    let device = device(dir.path(), EncryptionMode::On);
     let recorder = Recorder::new(device.agent.clone());
     let device = Arc::new(Mutex::new(device));
     let relay = Arc::new(Mutex::new(KeepingRelay::default()));
     let keeping = keeping_relay(relay.clone());
-    let (switch, first) = (device.clone(), AtomicBool::new(true));
+    let (switch, sealed, first) = (device.clone(), recorder.clone(), AtomicBool::new(true));
     let (base, log) = stub_relay(Box::new(move |m, p, body| {
         if m == "POST" && first.swap(false, Ordering::SeqCst) {
-            // Chunk 2 was left plain without the agent, in the same poll
-            // that sent chunk 1, before this relay could run.
-            switch.lock().unwrap().state(EncryptionMode::On, Some(KID));
+            // Chunk 2's request (under the old kid) has come back first.
+            assert!(wait_for(Duration::from_secs(10), || sealed.calls().len() == 2));
+            switch
+                .lock()
+                .unwrap()
+                .set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
         }
         keeping(m, p, body)
     }))
@@ -583,38 +572,43 @@ async fn a_mode_change_after_sealing_seals_again_under_the_new_mode() {
     assert_eq!(out.pushed, 60, "{:?}", out.notes);
     let posts = posted_ops(&log);
     assert_eq!(posts.iter().map(Vec::len).collect::<Vec<_>>(), vec![50, 10]);
-    let sealed =
-        |op: &serde_json::Value| op["memory"]["content"].as_str().unwrap().starts_with("e1.");
-    assert!(posts[0].iter().all(|op| !sealed(op)));
-    assert!(posts[1].iter().all(sealed));
-    // No request until chunk 2 is sealed again under on.
+    let under = |op: &serde_json::Value, kid: &str| {
+        op["memory"]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("e1.{kid}."))
+    };
+    assert!(posts[0].iter().all(|op| under(op, KID)));
+    assert!(posts[1].iter().all(|op| under(op, NEW_KID)));
+    // Chunk 1, chunk 2 ahead under the old kid, chunk 2 again.
     let pushed: Vec<usize> = recorder.seals_and_opens().0.iter().map(|c| c.ops).collect();
-    assert_eq!(pushed, vec![30]);
+    assert_eq!(pushed.len(), 3, "{pushed:?}");
+    assert_eq!(s.pending_count().unwrap(), 0);
 }
 
-/// What takes a device out of encryption mid-sync: the signed state turns
-/// off, this device's verification is removed (an unpair), its Astation
-/// now names another data account (still encrypting), or its signed state
-/// is gone (which stopped a sync before too, as an error of its own).
+/// What takes a device out of sealing under the kid a sync started with
+/// (K rotation v2): a new current kid whose key it lacks, this device's
+/// verification removed (an unpair), its Astation now naming another data
+/// account, or its key book gone (no state counts).
 #[derive(Debug, Clone, Copy)]
 enum Downgrade {
-    Off,
+    KeyMoved,
     Unverified,
     OtherAccount,
-    NoSignedState,
+    NoKeyBook,
 }
 
 impl Downgrade {
     const ALL: [Downgrade; 4] = [
-        Downgrade::Off,
+        Downgrade::KeyMoved,
         Downgrade::Unverified,
         Downgrade::OtherAccount,
-        Downgrade::NoSignedState,
+        Downgrade::NoKeyBook,
     ];
 
     fn apply(self, device: &mut UnlockedDevice) {
         match self {
-            Downgrade::Off => device.state(EncryptionMode::Off, None),
+            Downgrade::KeyMoved => device.state(EncryptionMode::On, Some("89abcdef")),
             Downgrade::Unverified => crate::memory::trust::TrustStore::default()
                 .save_to(&device.paths.trust)
                 .unwrap(),
@@ -625,13 +619,11 @@ impl Downgrade {
                 trust["astations"][ASTATION_ID]["data_account"] = "acct-other".into();
                 std::fs::write(path, serde_json::to_vec(&trust).unwrap()).unwrap();
             }
-            Downgrade::NoSignedState => {
+            Downgrade::NoKeyBook => {
                 let path = &device.paths.trust;
                 let mut trust: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-                for entry in trust["astations"].as_object_mut().unwrap().values_mut() {
-                    entry["account_state"] = serde_json::Value::Null;
-                }
+                trust.as_object_mut().unwrap().remove("keys");
                 std::fs::write(path, serde_json::to_vec(&trust).unwrap()).unwrap();
             }
         }
@@ -640,10 +632,11 @@ impl Downgrade {
     /// The note the sync stops with.
     fn note(self) -> &'static str {
         match self {
-            Downgrade::Off | Downgrade::Unverified | Downgrade::OtherAccount => {
-                "this sync started end-to-end encrypted"
-            }
-            Downgrade::NoSignedState => "waiting for Astation's signed encryption state",
+            Downgrade::Unverified => "this sync started end-to-end encrypted",
+            Downgrade::OtherAccount => "isn't verified in the device list's account",
+            // Its key lacking or no state counting, or (a pull) the relay's
+            // plain rows refused first.
+            Downgrade::KeyMoved | Downgrade::NoKeyBook => "end-to-end encryption: ",
         }
     }
 }
@@ -1738,7 +1731,8 @@ async fn deletes_and_invalidations_alone_are_pushed_while_the_agent_is_locked() 
         vec![50, 10]
     );
     assert_eq!(s.pending_count().unwrap(), 0);
-    assert_eq!(recorder.requests(), 0);
+    // K rotation v2: what counts is asked (a `KeyStatus`), never a `Crypt`.
+    assert!(recorder.calls().is_empty());
 }
 
 /// A global skill's purge (erasing its files on the relay, e.g. a leaked
@@ -1787,7 +1781,8 @@ async fn a_global_skill_purge_is_pushed_while_the_agent_is_locked() {
     );
     assert_eq!(posts.len(), 1);
     assert_eq!(s.pending_count().unwrap(), 0);
-    assert_eq!(recorder.requests(), 0);
+    // K rotation v2: what counts is asked (a `KeyStatus`), never a `Crypt`.
+    assert!(recorder.calls().is_empty());
 }
 
 /// `atem cred lock` lands while chunk 1 is in flight, after the next group
@@ -1846,9 +1841,8 @@ async fn after_a_lock_free_ops_go_and_ops_sealed_ahead_stop() {
     assert_eq!(posts.iter().map(Vec::len).collect::<Vec<_>>(), vec![50, 50]);
     assert!(posts[1].iter().all(|op| op["op"] == "invalidate"));
     assert_eq!(s.pending().unwrap(), queued[100..].to_vec());
-    // Chunk 1, then chunks 2 and 3 in one request; the check before chunk 3
-    // only, then the pull's refused open.
-    assert_eq!(recorder.statuses(), 1);
+    // Chunk 1, then chunks 2 and 3 in one request (what counts read again
+    // before chunk 3 found the agent locked), then the pull's refused open.
     assert_eq!(
         recorder
             .calls()
@@ -1915,7 +1909,6 @@ async fn a_chunk_refused_as_too_large_sends_its_free_ops_after_a_lock() {
         vec![3, 1, 1]
     );
     assert_eq!(s.pending().unwrap(), queued[2..].to_vec());
-    assert_eq!(recorder.statuses(), 1);
 }
 
 // ─────────────── ruling 1: the order of commits ───────────────
@@ -2485,7 +2478,8 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
         let db = td.path().join("knowledge.db");
         let mut device = device(td.path(), EncryptionMode::On);
         if mode == EncryptionMode::Off {
-            device.state(EncryptionMode::Off, None);
+            // K rotation v2: plain only on an unverified profile.
+            device.plain();
         }
         let recorder = Recorder::new(device.agent.clone());
         let s = Store::open(&db).unwrap();
@@ -2567,7 +2561,6 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
             // agent unlocked.
             let seals: Vec<usize> = recorder.seals_and_opens().0.iter().map(|c| c.ops).collect();
             assert_eq!(seals, vec![100, 20, 3]);
-            assert_eq!(recorder.statuses(), 0);
         } else {
             assert_eq!(recorder.requests(), 0, "off never asks the agent");
         }
@@ -2777,12 +2770,12 @@ async fn an_uncertain_skill_push_goes_again_in_the_same_format() {
 }
 
 /// A migration rewrites a skill with an empty file as `e1-text` (the empty
-/// file `""`) while enabling, and back as `base64` while disabling: the
-/// stored row ends as it started, and both read-backs pass.
+/// file `""`) while enabling, and the read-back passes (K rotation v2 has no
+/// `disabling` back to `base64`).
 #[tokio::test]
-async fn a_migration_rewrites_an_empty_skill_file_as_e1_text_and_back_as_base64() {
+async fn a_migration_rewrites_an_empty_skill_file_as_e1_text() {
     let dir = tempfile::tempdir().unwrap();
-    let mut device = device(dir.path(), EncryptionMode::Enabling);
+    let device = device(dir.path(), EncryptionMode::Enabling);
     let relay = Arc::new(Mutex::new(KeepingRelay::default()));
     let skill = skill_with_an_empty_file("m2");
     relay.lock().unwrap().put_skill(skill.clone());
@@ -2811,31 +2804,6 @@ async fn a_migration_rewrites_an_empty_skill_file_as_e1_text_and_back_as_base64(
         .unwrap()
         .clone();
     assert!(sealed.files.values().any(Vec::is_empty));
-
-    device.state(EncryptionMode::Disabling, Some(KID));
-    client.migrate_encryption().await.unwrap();
-    let posts = posted_ops(&log);
-    let rewrite = &posts.last().unwrap()[0];
-    assert_eq!(rewrite["files_encoding"], "base64");
-    client.verify_encryption_migration().await.unwrap();
-    let plain = relay
-        .lock()
-        .unwrap()
-        .skills
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    assert_eq!(
-        Skill {
-            seq: skill.seq,
-            ..plain
-        },
-        Skill {
-            seq: skill.seq,
-            ..skill
-        }
-    );
     assert!(
         skill_requests(&log)
             .iter()
@@ -3807,106 +3775,13 @@ fn skill_with(name: &str, files: &[(&str, &str)]) -> Skill {
 }
 
 /// Refusals the op's own value causes are refused for good, acked with a
-/// note saying why, never kept for the next sync: under a signed `off`, a
-/// fact whose text starts with `e1.`, a skill with a file named `e1.md` or a
-/// file whose text starts with `e1.`; after a key rotation, a fact of a
-/// project this machine can't name, kept as the earlier key's hash. Every
-/// other op lands, and the sync is complete.
+/// note saying why, never kept for the next sync: after a key rotation, a
+/// fact of a project this machine can't name, kept as the earlier key's
+/// hash. Every other op lands, and the sync is complete. (K rotation v2: a
+/// verified host is never plain, so no plain value starting like a sealed
+/// one is ever refused under an `off` account.)
 #[tokio::test]
 async fn a_refusal_the_op_itself_causes_is_refused_for_good() {
-    // An account off: plain values that start like sealed ones.
-    let dir = tempfile::tempdir().unwrap();
-    let mut signed_off = device(dir.path(), EncryptionMode::On);
-    signed_off.state(EncryptionMode::Off, None);
-    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
-    let (base, log) = stub_relay(mode_checking(relay.clone(), "off", None)).await;
-    let s = Store::open_in_memory().unwrap();
-    queue(
-        &s,
-        [
-            valid("mem_e1", "e1.example.com is the staging host"),
-            valid("mem_plain", "staging listens on 8080"),
-        ],
-    );
-    for skill in [
-        skill_with("named", &[("e1.md", "# notes"), ("SKILL.md", "# named")]),
-        skill_with("texted", &[("SKILL.md", "e1.example.com runs it")]),
-        skill_with("plain", &[("SKILL.md", "# plain")]),
-    ] {
-        queue_skill(&s, skill, 0);
-    }
-    let (_home, ctx) = test_ctx();
-    std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
-    let out = run_sync(
-        &s,
-        Some(&client_with(&base, &signed_off, signed_off.agent.clone())),
-        &ctx,
-        &NO_HARVEST,
-    )
-    .await
-    .unwrap();
-    let off = "which the relay takes for an encrypted value while the account's encryption is off); not sent again";
-    assert_eq!(
-        out.notes,
-        vec![
-            "relay refused memory mem_e1 (\"e1.example.com is the staging host\"): memory does not match the account encryption mode (its text starts with `e1.`, which the relay takes for an encrypted value while the account's encryption is off); it stays on this machine only, never synced".to_string(),
-            format!(
-                "relay refused skill named v1: skill does not match the account encryption mode (a file's name starts with `e1.`, {off}"
-            ),
-            format!(
-                "relay refused skill texted v1: skill does not match the account encryption mode (a file's text starts with `e1.`, {off}"
-            ),
-        ]
-    );
-    assert!(!out.relay_error && out.pushed == 5, "{:?}", out.notes);
-    assert_eq!(s.pending_count().unwrap(), 0);
-    assert!(s.get_state(LAST_SYNC_AT).unwrap() > 0);
-    {
-        let r = relay.lock().unwrap();
-        assert!(r.rows.contains_key("mem_plain") && !r.rows.contains_key("mem_e1"));
-        assert_eq!(
-            r.skills
-                .values()
-                .map(|k| k.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["plain"]
-        );
-    }
-    // The refused fact is still here, local only, and still injected; the
-    // refused skills keep their local copies.
-    let kept = s.get_memory("mem_e1").unwrap().unwrap();
-    assert!(kept.is_valid() && kept.seq == 0);
-    assert_eq!(s.local_only_count().unwrap(), 1);
-    let block = std::fs::read_to_string(ctx.home.join(".claude/CLAUDE.md")).unwrap();
-    assert!(
-        block.contains("e1.example.com is the staging host")
-            && block.contains("staging listens on 8080"),
-        "{block}"
-    );
-    for name in ["named", "texted"] {
-        assert!(s.get_skill(Scope::Global, "", name).unwrap().is_some());
-    }
-    // Never sent again: the next sync posts nothing.
-    let posts = |log: &Log| {
-        log.lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, _, _)| m == "POST")
-            .count()
-    };
-    let before = posts(&log);
-    let out = run_sync(
-        &s,
-        Some(&client_with(&base, &signed_off, signed_off.agent.clone())),
-        &ctx,
-        &NO_HARVEST,
-    )
-    .await
-    .unwrap();
-    assert!(out.notes.is_empty() && !out.relay_error, "{:?}", out.notes);
-    assert_eq!(posts(&log), before);
-    assert!(s.get_memory("mem_e1").unwrap().unwrap().is_valid());
-
     // After a rotation: a fact under the earlier key's hash of a project
     // this machine can't name.
     let dir = tempfile::tempdir().unwrap();
@@ -3919,6 +3794,8 @@ async fn a_refusal_the_op_itself_causes_is_refused_for_good() {
     let mut unknown = valid("mem_unknown", "deploys go through the bastion");
     (unknown.scope, unknown.project) = (Scope::Project, stale);
     queue(&s, [unknown, fact(1, true), fact(2, false)]);
+    let (_home, ctx) = test_ctx();
+    std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
     let out = run_sync(
         &s,
         Some(&client_with(&base, &device, device.agent.clone())),
@@ -3979,13 +3856,16 @@ async fn an_op_sealed_under_a_key_the_station_moved_past_is_kept_and_lands_later
 }
 
 /// The state leaves encryption after the last pulled page was opened, before
-/// the resolve step: the resolve step stops too, so a skill of a project this
-/// machine can't name, pulled under the current key, is kept unresolved
-/// (resolving it under `off` would have taken its hash for stale and dropped
-/// it, with the cursor already past it).
+/// the resolve step (this device unverified): the
+/// resolve step stops too, so a skill of a project this machine can't name,
+/// pulled under the current key, is kept unresolved (resolving it without
+/// that key would have taken its hash for stale and dropped it, with the
+/// cursor already past it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_resolve_step_stops_after_a_downgrade_and_keeps_unknown_projects() {
-    for to in [Downgrade::Off, Downgrade::Unverified] {
+    // (A new current kid isn't one: the old kid's hashes go stale, and the
+    // rows come again under the new one after the migration.)
+    for to in [Downgrade::Unverified] {
         let dir = tempfile::tempdir().unwrap();
         let device = device(dir.path(), EncryptionMode::On);
         let hash = unnamed(&device);

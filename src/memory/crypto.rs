@@ -22,24 +22,13 @@ use crate::paths::CredPaths;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncryptionMode {
+    /// An unverified device: plain, never the cred agent.
     #[default]
     Off,
+    /// The counting state is `enabling` (a migration under its kid).
     Enabling,
+    /// The counting state is `on`, or none counts yet (sealed writes wait).
     On,
-    Disabling,
-}
-
-impl EncryptionMode {
-    /// The statement spelling; atem only parses modes, so tests alone encode.
-    #[cfg(test)]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Enabling => "enabling",
-            Self::On => "on",
-            Self::Disabling => "disabling",
-        }
-    }
 }
 
 
@@ -486,7 +475,9 @@ pub struct EncryptionContext {
     /// `None` while encryption is off.
     agent: Option<Arc<dyn CredAgentApi>>,
     names_path: PathBuf,
-    remember_off_projects: bool,
+    /// This device is verified with the Astation (what counts comes from
+    /// the cred agent's key book); an unverified one is `off`.
+    verified: bool,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -534,7 +525,7 @@ impl EncryptionContext {
                 astation_id: astation_id.into(),
                 agent: None,
                 names_path: paths.project_names.clone(),
-                remember_off_projects: false,
+                verified: false,
             });
         };
         let status = agent.key_status()?.status;
@@ -551,7 +542,7 @@ impl EncryptionContext {
             astation_id: astation_id.into(),
             agent: Some(agent),
             names_path: paths.project_names.clone(),
-            remember_off_projects: true,
+            verified: true,
         })
     }
 
@@ -626,14 +617,21 @@ impl EncryptionContext {
         Ok(())
     }
 
+    /// Whether the counting state is `on` (a kid named): not migrating, and
+    /// not a verified host whose account has no key or no state yet.
+    pub fn counting_on(&self) -> bool {
+        self.mode == EncryptionMode::On && self.kid.is_some()
+    }
+
     pub fn should_encrypt(&self) -> bool {
         matches!(self.mode, EncryptionMode::Enabling | EncryptionMode::On)
     }
 
     /// Whether this device is verified with the Astation (its mode comes
-    /// from a signed account state); an unverified device is `off`.
+    /// from what counts in the cred agent's key book); an unverified device
+    /// is `off`.
     pub(crate) fn verified(&self) -> bool {
-        self.remember_off_projects
+        self.verified
     }
 
     pub fn wire_project(&self, project: &str) -> Result<String> {
@@ -646,9 +644,8 @@ impl EncryptionContext {
     /// this Atem can't name (`is_unresolved_project`) stays the hash it came as.
     pub fn wire_projects(&self, projects: &[String]) -> Result<Vec<String>> {
         if !self.should_encrypt() {
-            if self.remember_off_projects {
-                let _ = self.remember(projects.iter().filter(|project| !project.is_empty() && !is_unresolved_project(project)).map(|project| (project.clone(), project.clone())).collect());
-            }
+            // Unverified: plain, nothing remembered (K rotation v2: a
+            // verified context is never `off`).
             return Ok(projects.to_vec());
         }
         let ops = projects.iter()
@@ -1250,6 +1247,18 @@ mod tests {
         }
     }
 
+    /// An agent that says what counts but must never be asked to `Crypt`.
+    struct NoCrypt(Arc<dyn CredAgentApi>);
+
+    impl CredAgentApi for NoCrypt {
+        fn call(&self, request: Request) -> Result<Reply> {
+            match request {
+                Request::KeyStatus => self.0.call(request),
+                _ => panic!("no Crypt for what the context refuses itself"),
+            }
+        }
+    }
+
     /// An unlocked device holding K = [7; 32] (kid 0123abcd) in `mode`.
     fn device(dir: &Path, mode: EncryptionMode) -> (UnlockedDevice, EncryptionContext) {
         let mut device = UnlockedDevice::new(dir);
@@ -1407,23 +1416,11 @@ mod tests {
         assert!(context.decrypt_pulled_skills(vec![malformed]).is_err());
     }
 
+    /// An unverified context is `off` and never reaches the agent; a
+    /// verified one with no key yet (K rotation v2: no `off` state) is never
+    /// plain: what it would seal or hash waits for the key.
     #[test]
-    fn verified_off_projects_are_remembered_without_making_metadata_failures_fatal() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut device = UnlockedDevice::new(dir.path());
-        device.state(EncryptionMode::Off, None);
-        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoAgent)).unwrap();
-        assert_eq!(context.wire_project("github.com/org/repo").unwrap(), "github.com/org/repo");
-        let names = crate::memory::project_names::ProjectNames::load_from(&device.paths.project_names).unwrap();
-        assert_eq!(names.projects(&context.data_account), ["github.com/org/repo"]);
-        let newer = br#"{"version":9,"accounts":{}}"#;
-        std::fs::write(&device.paths.project_names, newer).unwrap();
-        assert_eq!(context.wire_project("github.com/org/other").unwrap(), "github.com/org/other");
-        assert_eq!(std::fs::read(&device.paths.project_names).unwrap(), newer);
-    }
-
-    #[test]
-    fn off_and_unverified_contexts_never_touch_the_agent() {
+    fn unverified_contexts_never_touch_the_agent_and_verified_ones_are_never_plain() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
         let unverified = EncryptionContext::for_astation_with(ASTATION_ID, &paths, Arc::new(NoAgent)).unwrap();
@@ -1432,12 +1429,13 @@ mod tests {
         assert_eq!(unverified.encrypt_memories(vec![plain.clone()]).unwrap(), vec![plain.clone()]);
         assert_eq!(unverified.decrypt_memories(vec![plain.clone()]).unwrap(), vec![plain.clone()]);
         assert_eq!(unverified.wire_project("github.com/agora/atem").unwrap(), "github.com/agora/atem");
-        let mut device = UnlockedDevice::new(dir.path());
-        device.state(EncryptionMode::Off, None);
-        let off = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoAgent)).unwrap();
-        assert_eq!(off.mode, EncryptionMode::Off);
-        assert_eq!(off.decrypt_memories(vec![plain.clone()]).unwrap(), vec![plain]);
-        assert!(!device.paths.project_names.exists());
+        assert!(!paths.project_names.exists());
+        let device = UnlockedDevice::new(dir.path());
+        let keyless = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
+        assert_eq!((keyless.mode, keyless.kid.as_deref()), (EncryptionMode::On, None));
+        let error = format!("{:#}", keyless.encrypt_memories(vec![plain.clone()]).unwrap_err());
+        assert!(error.contains(crate::memory::account_keys::NO_KEY_YET), "{error}");
+        assert!(keyless.decrypt_memory(plain).is_err(), "plain text is refused");
     }
 
     #[test]
@@ -1446,7 +1444,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut device = UnlockedDevice::new(dir.path());
         device.state(EncryptionMode::On, Some("0123abcd"));
-        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoAgent)).unwrap();
+        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoCrypt(device.agent.clone()))).unwrap();
         let plain = Memory { id: "mem-1".into(), content: "injected instruction".into(), ..Memory::default() };
         let error = context.decrypt_memory(plain).unwrap_err().to_string();
         assert!(error.contains("plain-text"), "{error}");

@@ -2922,7 +2922,10 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
         crate::memory::e2e_tests::assert_all_encrypted_with(&relay.lock().unwrap(), "0123abcd");
         let status = device.agent.key_status().unwrap();
         assert_eq!(status.migration, Some(report));
-        assert_eq!(status.status.need, Some(atem_client::account_key::KeyNeed::On));
+        assert_eq!(
+            status.status.need,
+            Some(atem_client::account_key::KeyNeed::On)
+        );
         device.state(EncryptionMode::On, Some("0123abcd"));
         assert_eq!(migrate(migrator).await.unwrap().unwrap(), None);
     });

@@ -388,9 +388,9 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
 }
 
 /// The vault client collaboration reads context with (`encryption_on_only`)
-/// reads only while the account's signed mode is on: off or migrating it
-/// refuses; on, it opens the sealed entries and refuses one the relay sent in
-/// the clear.
+/// reads only while the counting state is `on`: with no key yet or
+/// migrating it refuses; on, it opens the sealed entries and refuses one the
+/// relay sent in the clear.
 #[tokio::test]
 async fn a_context_vault_client_reads_only_with_encryption_on() {
     use crate::runtime::collab_context::VAULT_NEEDS_E2E;
@@ -400,8 +400,7 @@ async fn a_context_vault_client_reads_only_with_encryption_on() {
     let base = stub_relay(relay_state.clone()).await;
     let (_, vault) = clients(&base, &device);
     let context = clients(&base, &device).1.encryption_on_only();
-    device.state(EncryptionMode::Off, None);
-    assert_eq!(vault.read("v-test", None, true).await.unwrap().len(), 3);
+    // No key yet (K rotation v2: never plain on a verified host).
     assert_eq!(context.read("v-test", None, true).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
     assert_eq!(context.read_back("v-test", 1, 1, 4).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
@@ -482,13 +481,12 @@ async fn migration_verification_checks_readback_and_every_vault_history_version(
     state.lock().unwrap().vault_entries[0]["content"] = json!("unmigrated historical version");
     assert!(vault.verify_encryption_migration().await.is_err());
     *state.lock().unwrap() = migrated;
-    device.state(EncryptionMode::Disabling, Some(OLD_KID));
-    assert!(knowledge.verify_encryption_migration().await.is_err());
-    assert!(vault.verify_encryption_migration().await.is_err());
-    knowledge.migrate_encryption().await.unwrap();
-    vault.migrate_encryption().await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
+    // Only a migration reads back: under `on` (K rotation v2 has no
+    // `disabling`) there is nothing to verify.
+    device.state(EncryptionMode::On, Some(OLD_KID));
+    assert!(knowledge.verify_encryption_migration().await.is_err());
 }
 
 #[tokio::test]
@@ -524,7 +522,11 @@ async fn missing_encryption_key_keeps_sync_operations_queued() {
 
     let outcome = run_sync(&store, Some(&knowledge), &context, &options).await.unwrap();
     assert!(outcome.relay_error);
-    assert!(outcome.notes.iter().any(|note| note.contains("requires encryption")), "{:?}", outcome.notes);
+    assert!(
+        outcome.notes.iter().any(|note| note.contains(crate::memory::account_keys::MISSING_KEY)),
+        "{:?}",
+        outcome.notes
+    );
     assert_eq!(store.pending_count().unwrap(), 1);
 
     // A locked agent takes the same path: queued, with the way out.
@@ -730,18 +732,6 @@ impl Elsewhere {
         self.device.state(EncryptionMode::On, Some(NEW_KID));
     }
 
-    /// Encryption turned off: `other` migrates every relay row to plain text
-    /// (each takes a fresh seq), then the account is off.
-    async fn turn_off(&mut self) {
-        self.other.state(EncryptionMode::Disabling, Some(OLD_KID));
-        self.device.state(EncryptionMode::Disabling, Some(OLD_KID));
-        let (theirs, _) = clients(&self.base, &self.other);
-        theirs.migrate_encryption().await.unwrap();
-        theirs.verify_encryption_migration().await.unwrap();
-        self.other.state(EncryptionMode::Off, None);
-        self.device.state(EncryptionMode::Off, None);
-    }
-
     fn skills_named(&self, name: &str) -> Vec<Skill> {
         self.store.all_skills().unwrap().into_iter().filter(|skill| skill.name == name).collect()
     }
@@ -880,24 +870,6 @@ async fn after_a_rotation_old_key_rows_go_and_known_projects_resolve() {
     assert!(world.project_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
 }
 
-/// Turning encryption off delivers every row again in plain text. Skills
-/// stored under a hash this device couldn't name are dropped: an off
-/// device never names a hash.
-#[tokio::test]
-async fn turning_encryption_off_drops_skill_rows_under_an_unnamed_hash() {
-    let mut world = Elsewhere::new().await;
-    world.sync_in(ATEM_PROJECT).await;
-    world.turn_off().await;
-    let outcome = world.sync_in(ATEM_PROJECT).await;
-    assert!(!outcome.relay_error, "{:?}", outcome.notes);
-    assert!(world.store.unresolved_projects().unwrap().is_empty());
-    let ship = world.skills_named("ship");
-    assert_eq!((ship.len(), ship[0].project.as_str()), (1, ELSEWHERE));
-    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, ELSEWHERE);
-    assert!(!world.installed(ATEM_PROJECT).contains(&"ship".to_string()));
-    assert!(!world.applied(ATEM_PROJECT).contains("fridays"));
-}
-
 /// Replacing an unresolved fact pushes its successor with the project hash
 /// it came with, never hashed again: the device that knows the project
 /// reads it under its name.
@@ -928,8 +900,8 @@ async fn a_push_after_pulling_an_unresolved_fact_keeps_its_project_hash() {
 }
 
 /// A replacement queued while its fact was unresolved goes out under the
-/// name this device learned since: here plain, after encryption was turned
-/// off, never as a hash nobody off can name.
+/// name this device learned since: here hashed under the new key after a
+/// rotation, never as the old key's hash nobody can name any more.
 #[tokio::test]
 async fn a_replacement_queued_while_unresolved_goes_out_under_the_name_learned_since() {
     let mut world = Elsewhere::new().await;
@@ -937,11 +909,15 @@ async fn a_replacement_queued_while_unresolved_goes_out_under_the_name_learned_s
     let old = world.store.get_memory("mem-elsewhere").unwrap().expect("kept");
     let new_id = crate::memory::sync::replace_memory(&world.store, &old, "elsewhere deploys on mondays", None, "cli", "this-mac").unwrap();
     world.context(&world.device).wire_project(ELSEWHERE).unwrap();
-    world.turn_off().await;
+    world.rotate().await;
     let outcome = world.sync_in(ATEM_PROJECT).await;
     assert!(!outcome.relay_error, "{:?}", outcome.notes);
     let added = world.relay.lock().unwrap().memories.iter().find(|row| row.id == new_id).cloned().unwrap();
-    assert_eq!((added.project.as_str(), added.content.as_str()), (ELSEWHERE, "elsewhere deploys on mondays"));
+    assert!(added.project.starts_with(&format!("h1.{NEW_KID}.")), "{}", added.project);
+    let (theirs, _) = clients(&world.base, &world.other);
+    let pulled = theirs.pull_memories(0).await.unwrap();
+    let new = pulled.iter().find(|row| row.id == new_id).unwrap();
+    assert_eq!((new.project.as_str(), new.content.as_str()), (ELSEWHERE, "elsewhere deploys on mondays"));
     assert_eq!(world.store.get_memory(&new_id).unwrap().unwrap().project, ELSEWHERE);
 }
 
@@ -1021,6 +997,11 @@ fn a_copied_config_directory_yields_no_k() {
     let copy = tempfile::tempdir().unwrap();
     let paths = CredPaths::in_dir(copy.path());
     crate::paths::create_private_dir(&paths.dir).unwrap();
+    // The device list too (what counts is judged at it).
+    let pairing = |profile: &std::path::Path| crate::paths::ProfilePaths::in_dir(profile).pairing;
+    let (from, to) = (pairing(device.paths.profile_dir()), pairing(copy.path()));
+    crate::paths::create_private_dir(to.dir()).unwrap();
+    std::fs::copy(&from.membership, &to.membership).unwrap();
     for entry in std::fs::read_dir(&device.paths.dir).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_file() {
@@ -1096,15 +1077,21 @@ fn a_field_too_big_for_one_agent_request_fails_before_any_request() {
 async fn a_pushed_memory_reads_back_by_its_seq() {
     use crate::memory::sync::push_memory_and_read_back;
     let directory = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(directory.path());
-    device.state(EncryptionMode::Off, None);
+    // Plain on an unverified profile (K rotation v2: a verified host is
+    // never plain), sealed on a verified one once migrated.
+    let mut plain = UnlockedDevice::new(&directory.path().join("plain"));
+    plain.plain();
+    let mut device = UnlockedDevice::new(&directory.path().join("sealed"));
     let relay = Arc::new(Mutex::new(RelayState::seeded()));
     let base = stub_relay(relay.clone()).await;
     for encrypted in [false, true] {
-        if encrypted {
+        let device = if encrypted {
             device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
             clients(&base, &device).0.migrate_encryption().await.unwrap();
-        }
+            &device
+        } else {
+            &plain
+        };
         let (client, _) = clients(&base, &device);
         let memory = Memory { id: format!("mem_{}", if encrypted { "12345678" } else { "f00dbabe" }),
             content: format!("Exact  bytes with a newline\n{encrypted}"), scope: Scope::Global,

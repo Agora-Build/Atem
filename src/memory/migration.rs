@@ -18,7 +18,6 @@ pub fn verify_field(value: &str, prefix: &str, mode: EncryptionMode, kid: &str) 
     if value.is_empty() { return Ok(()); }
     match mode {
         EncryptionMode::Enabling if value.starts_with(&format!("{prefix}.{kid}.")) => Ok(()),
-        EncryptionMode::Disabling if !value.starts_with("e1.") && !value.starts_with("h1.") => Ok(()),
         _ => bail!("encryption migration verification found an unmigrated field"),
     }
 }
@@ -89,15 +88,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migration_readback_rejects_plaintext_old_keys_and_incomplete_disabling() {
+    fn migration_readback_rejects_plaintext_and_old_keys() {
         for value in ["plain", "e1.89abcdef.ciphertext", "h1.0123abcd.hash"] {
             assert!(verify_field(value, "e1", EncryptionMode::Enabling, "0123abcd").is_err());
         }
         assert!(verify_field("e1.0123abcd.ciphertext", "e1", EncryptionMode::Enabling, "0123abcd").is_ok());
-        for value in ["e1.0123abcd.ciphertext", "h1.0123abcd.hash"] {
-            assert!(verify_field(value, "e1", EncryptionMode::Disabling, "0123abcd").is_err());
-        }
-        assert!(verify_field("plain", "e1", EncryptionMode::Disabling, "0123abcd").is_ok());
+        // Only a migration reads back (K rotation v2 has no `disabling`).
+        assert!(verify_field("e1.0123abcd.ciphertext", "e1", EncryptionMode::On, "0123abcd").is_err());
     }
 
     /// The agent keeps a report only for the counting `enabling` state with

@@ -707,31 +707,9 @@ fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
     if !state.verified() {
         return ModeRefusal::Unverified;
     }
-    let sealed_like = |text: &str| text.starts_with("e1.");
-    let files = || {
-        row["files"].as_object().into_iter().flatten().map(|(path, value)| {
-            let text = value.as_str()
-                .and_then(|text| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text).ok())
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default();
-            (path.clone(), text)
-        })
-    };
-    let why = if project.starts_with("h1.") {
-        Some("its project is kept as a key's hash, a project this machine can't name")
-    } else if sealed_like(field("content")) {
-        Some("its text starts with `e1.`")
-    } else if files().any(|(path, _)| sealed_like(&path)) {
-        Some("a file's name starts with `e1.`")
-    } else if files().any(|(_, text)| sealed_like(&text)) {
-        Some("a file's text starts with `e1.`")
-    } else {
-        None
-    };
-    match why {
-        Some(why) => ModeRefusal::Own(format!("{why}, which the relay takes for an encrypted value while the account's encryption is off")),
-        None => ModeRefusal::Changing,
-    }
+    // K rotation v2: a verified host always encrypts (no `off` state), so
+    // nothing it sends is plain text the relay could take for a sealed value.
+    ModeRefusal::Changing
 }
 
 /// The skills a batch's results coalesced past a concurrent edit: no later

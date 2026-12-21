@@ -508,7 +508,8 @@ fn an_older_kid_is_wiped_when_the_k_backup_drops_it() {
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
     let old = seal(&device, b"old");
-    device.set_key(EncryptionMode::On, B, [2; 32]);
+    // Migrating to B: A still listed, held and not retired.
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B, A]);
     let mut log = manager_log(&device.paths, &device.server.astation);
     log.k_backup(&[B]);
@@ -544,6 +545,153 @@ fn opens_under_an_older_kid_are_refused_after_on() {
     assert!(seal(&device, b"new").starts_with(&format!("e1.{B}.")));
     device.state(EncryptionMode::On, Some(B));
     assert!(format!("{:#}", open(&device, &old).err().unwrap()).contains("unavailable key id"));
+}
+
+// ───── retired kids stay retired (PR A's re-review A-M1) ─────
+
+/// The kids the floor outside the book keeps for `ACCOUNT`.
+fn floor(device: &UnlockedDevice) -> Vec<String> {
+    crate::memory::retired_kids::load(&device.paths.retired_kids)
+        .unwrap()
+        .get(ACCOUNT)
+        .map(|kids| kids.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A keyed hash under `kid` (as a project scope asks it).
+fn hash_under(device: &UnlockedDevice, kid: &str) -> anyhow::Result<String> {
+    Ok(device
+        .agent
+        .crypt(
+            ASTATION_ID,
+            vec![CryptOp::keyed_hash_under(b"github.com/a/b", kid)],
+        )?
+        .remove(0)
+        .into_text()?)
+}
+
+/// An `on` that retires A, applied while the agent is unlocked: A's `K` is
+/// wiped from the sealed file at once and A is kept in the floor outside the
+/// book. A key book rolled back to before the `on` (cred/state.json restored
+/// from an older copy: B only `enabling`, nothing retired) never opens A
+/// again: there is no `K` to open with, and the floor still retires it; a
+/// project scope's hash under A is refused (`no retained key`: its cached
+/// hashes go).
+#[test]
+fn a_book_rolled_back_to_before_an_on_never_reopens_the_retired_kid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
+    let old = seal(&device, b"old");
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
+    let before_on = std::fs::read(&device.paths.trust).unwrap();
+    hash_under(&device, A).unwrap();
+    device.state(EncryptionMode::On, Some(B));
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B], "A's K wiped");
+    assert_eq!(floor(&device), [A]);
+    std::fs::write(&device.paths.trust, &before_on).unwrap();
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(
+        report.status.state,
+        Some(KeyMode::Enabling),
+        "the book rolled back"
+    );
+    assert_eq!(report.status.retired, [A], "the floor still retires A");
+    assert_eq!(report.status.held, [B]);
+    assert!(!report.status.may_open(A));
+    assert!(format!("{:#}", open(&device, &old).unwrap_err()).contains("unavailable key id"));
+    assert!(
+        format!("{:#}", hash_under(&device, A).unwrap_err())
+            .contains(crate::memory::account_keys::NOT_RETAINED)
+    );
+    // Restarting changes nothing.
+    relock(&device);
+    assert!(open(&device, &old).is_err());
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B]);
+}
+
+/// The same `on` applied while the agent is locked: nothing can be wiped
+/// then, but A goes into the floor before the book is saved. A book rolled
+/// back to before it, then the unlock: the agent wipes A's `K` at its first
+/// request and never opens A.
+#[test]
+fn a_book_rolled_back_while_locked_never_reopens_the_retired_kid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
+    let old = seal(&device, b"old");
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
+    let before_on = std::fs::read(&device.paths.trust).unwrap();
+    device.agent.lock_keys().unwrap();
+    device.state(EncryptionMode::On, Some(B));
+    assert_eq!(floor(&device), [A], "kept before the book");
+    assert_eq!(
+        device.sealed_accounts().kids(ACCOUNT),
+        [B, A],
+        "locked: not wiped yet"
+    );
+    std::fs::write(&device.paths.trust, &before_on).unwrap();
+    unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
+    assert!(format!("{:#}", open(&device, &old).unwrap_err()).contains("unavailable key id"));
+    assert_eq!(
+        device.sealed_accounts().kids(ACCOUNT),
+        [B],
+        "wiped at the unlock"
+    );
+    assert_eq!(device.agent.key_status().unwrap().status.retired, [A]);
+}
+
+/// A book lost or replaced fresh (no state counts) opens only the current
+/// kid: every other listed kid is treated as retired until a manager's state
+/// counts again; an `enabling` one lets the migration read the older kid
+/// again (nothing retired it for good).
+#[test]
+fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
+    let old = seal(&device, b"old");
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
+    let new = seal(&device, b"new");
+    let mut store: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&device.paths.trust).unwrap()).unwrap();
+    store.as_object_mut().unwrap().remove("keys");
+    std::fs::write(&device.paths.trust, serde_json::to_vec(&store).unwrap()).unwrap();
+    let report = device.agent.key_status().unwrap();
+    assert_eq!(report.status.state, None);
+    assert_eq!(report.status.retired, [A]);
+    assert_eq!(report.status.need, Some(KeyNeed::State));
+    assert!(open(&device, &old).is_err());
+    assert_eq!(open(&device, &new).unwrap(), b"new");
+    assert_eq!(
+        device.sealed_accounts().kids(ACCOUNT),
+        [B, A],
+        "nothing wiped"
+    );
+    assert!(floor(&device).is_empty());
+    device.state(EncryptionMode::Enabling, Some(B));
+    assert_eq!(
+        open(&device, &old).unwrap(),
+        b"old",
+        "the migration reads A again"
+    );
+}
+
+/// A floor that doesn't read is never taken for empty: rebuilt at the next
+/// request failing closed (every listed kid but the current one retired, for
+/// good), even during a migration that still needs them.
+#[test]
+fn a_damaged_floor_is_rebuilt_failing_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
+    let old = seal(&device, b"old");
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
+    std::fs::write(&device.paths.retired_kids, b"{ damaged").unwrap();
+    assert!(open(&device, &old).is_err());
+    assert_eq!(floor(&device), [A], "rebuilt, readable");
+    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B], "A's K wiped");
+    assert_eq!(device.agent.key_status().unwrap().status.retired, [A]);
 }
 
 /// A damaged key book stops `K` (every key request and `Crypt`), nothing
@@ -602,7 +750,7 @@ fn a_failed_reconcile_is_logged_once_until_it_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    device.set_key(EncryptionMode::On, B, [2; 32]);
+    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     let logged = |device: &UnlockedDevice| device.agent.lock().unwrap().prune_failures_logged;
     let mut log = manager_log(&device.paths, &device.server.astation);
     log.k_backup(&[B]);

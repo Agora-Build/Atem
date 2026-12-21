@@ -267,7 +267,7 @@ impl VaultClient {
     pub async fn read(&self, vault_id: &str, since: Option<u64>, history: bool) -> Result<Vec<VaultEntry>> {
         let req = read_vault_request(&self.base, &self.client_id, vault_id, since, history);
         let encryption = self.encryption()?;
-        if self.encryption_on_only && encryption.mode != crate::memory::crypto::EncryptionMode::On {
+        if self.encryption_on_only && !encryption.counting_on() {
             return Err(anyhow!(crate::runtime::collab_context::VAULT_NEEDS_E2E));
         }
         let entries: Vec<VaultEntry> = self.send(req).await?.json().await?;
@@ -339,7 +339,7 @@ impl VaultClient {
     pub async fn migrate_encryption(&self) -> Result<()> {
         use crate::memory::crypto::EncryptionMode;
         let encryption = self.encryption()?;
-        if !matches!(encryption.mode, EncryptionMode::Enabling | EncryptionMode::Disabling) {
+        if encryption.mode != EncryptionMode::Enabling {
             return Ok(());
         }
 

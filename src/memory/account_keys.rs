@@ -153,6 +153,14 @@ impl AccountKeys {
         before != self.shape()
     }
 
+    /// Drops `account`'s keys under `kids` (retired for good, A-M1).
+    pub fn forget(&mut self, account: &str, kids: &BTreeSet<String>) {
+        if let Some(ring) = self.rings.get_mut(account) {
+            ring.retain(|key| !kids.contains(&key.kid));
+        }
+        self.rings.retain(|_, ring| !ring.is_empty());
+    }
+
     fn shape(&self) -> Vec<(String, Vec<String>)> {
         self.rings
             .iter()

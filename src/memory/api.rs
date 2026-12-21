@@ -806,7 +806,7 @@ impl KnowledgeClient {
     /// otherwise keep rediscovering our own migration writes.
     pub async fn migrate_encryption(&self) -> Result<(), ApiError> {
         let encryption = self.encryption()?;
-        if !matches!(encryption.mode, EncryptionMode::Enabling | EncryptionMode::Disabling) {
+        if encryption.mode != EncryptionMode::Enabling {
             return Ok(());
         }
 

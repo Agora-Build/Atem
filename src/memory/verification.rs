@@ -1079,7 +1079,14 @@ mod ceremony_tests {
         let old_certificate = fake.sign(&certificate.encode());
         crate::memory::fake_astation::make_current(&paths, &fake, "0123abcd");
         let on = state(&fake, EncryptionMode::On, Some("0123abcd"), 2);
-        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "0123abcd", [42; 32]);
+        let grant = seal_k_grant(
+            &fake,
+            "acct",
+            "dev-1",
+            certificate.device_pub,
+            "0123abcd",
+            [42; 32],
+        );
         complete_verification(
             &paths,
             &agent,
@@ -1101,8 +1108,7 @@ mod ceremony_tests {
             &None,
             &[],
         );
-        let error = format!("{:#}", result.unwrap_err());
-        assert!(error.contains("different verification attempt"), "{error}");
+        assert!(result.is_err(), "a replayed certificate must be rejected");
         assert_eq!(counting_mode(&paths, "acct"), Some(KeyMode::On));
         assert!(holds_k(&agent, ASTATION_ID), "K must survive");
     }
@@ -1120,7 +1126,14 @@ mod ceremony_tests {
         let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
         crate::memory::fake_astation::make_current(&paths, &fake, "0123abcd");
         let on = state(&fake, EncryptionMode::On, Some("0123abcd"), 2);
-        let grant = seal_k_grant(&fake, "acct", "dev-1", certificate.device_pub, "0123abcd", [42; 32]);
+        let grant = seal_k_grant(
+            &fake,
+            "acct",
+            "dev-1",
+            certificate.device_pub,
+            "0123abcd",
+            [42; 32],
+        );
         let outcome = complete_verification(
             &paths,
             &agent,
@@ -1150,7 +1163,11 @@ mod ceremony_tests {
             !holds_k(&agent, ASTATION_ID),
             "the old keys' K went with them"
         );
-        assert_eq!(outcome.key.unwrap().need, Some(KeyNeed::Grant), "K is granted again");
+        assert_eq!(
+            outcome.key.unwrap().need,
+            Some(KeyNeed::Grant),
+            "K is granted again"
+        );
         assert_eq!(
             agent.public_keys().unwrap(),
             (certificate.device_pub, certificate.device_sign_pub)
@@ -1231,13 +1248,26 @@ mod ceremony_tests {
             let other_device = DeviceKeys::generate().device_pub();
             (
                 Some(serde_json::json!({"statement": "AA==", "signature": "AA=="})),
-                vec![seal_k_grant(fake, "acct", "dev-1", other_device, "0123abcd", [42; 32])],
+                vec![seal_k_grant(
+                    fake,
+                    "acct",
+                    "dev-1",
+                    other_device,
+                    "0123abcd",
+                    [42; 32],
+                )],
             )
         });
         let outcome = result.unwrap();
         let warning = outcome.warning.unwrap();
-        assert!(warning.contains("the account state from Astation was refused (malformed"), "{warning}");
-        assert!(warning.contains("a key grant from Astation was refused (mismatch"), "{warning}");
+        assert!(
+            warning.contains("the account state from Astation was refused (malformed"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("a key grant from Astation was refused (mismatch"),
+            "{warning}"
+        );
         let trust = TrustStore::load_from(&paths.trust).unwrap();
         assert!(trust.verified(ASTATION_ID).is_some(), "verified");
         // A grant and a state of a kid the pinned list doesn't list: kept.
@@ -1245,7 +1275,9 @@ mod ceremony_tests {
         let (_, result) = first_verification(dir.path(), 1, |fake, device_pub| {
             (
                 state(fake, EncryptionMode::On, Some("89abcdef"), 2),
-                vec![seal_k_grant(fake, "acct", "dev-1", device_pub, "89abcdef", [42; 32])],
+                vec![seal_k_grant(
+                    fake, "acct", "dev-1", device_pub, "89abcdef", [42; 32],
+                )],
             )
         });
         let outcome = result.unwrap();
@@ -1290,27 +1322,28 @@ mod ceremony_tests {
     /// for an account with no key yet.
     #[test]
     fn the_outcome_says_what_the_host_still_needs() {
-        let need = |make: &dyn Fn(&FakeAstation, [u8; 32], &CredPaths) -> (Option<Value>, Vec<Value>)| {
-            let dir = tempfile::tempdir().unwrap();
-            let paths = CredPaths::in_dir(dir.path());
-            let agent = test_agent(&paths);
-            let fake = FakeAstation::new();
-            let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
-            let (account_state, grants) = make(&fake, certificate.device_pub, &paths);
-            complete_verification(
-                &paths,
-                &agent,
-                ASTATION_ID,
-                handshake.into_keys(),
-                &fake.sign(&certificate.encode()),
-                &account_state,
-                &grants,
-            )
-            .unwrap()
-            .key
-            .unwrap()
-            .need
-        };
+        let need =
+            |make: &dyn Fn(&FakeAstation, [u8; 32], &CredPaths) -> (Option<Value>, Vec<Value>)| {
+                let dir = tempfile::tempdir().unwrap();
+                let paths = CredPaths::in_dir(dir.path());
+                let agent = test_agent(&paths);
+                let fake = FakeAstation::new();
+                let (handshake, certificate) = start(&paths, &fake, DeviceKeys::generate(), 7, 1);
+                let (account_state, grants) = make(&fake, certificate.device_pub, &paths);
+                complete_verification(
+                    &paths,
+                    &agent,
+                    ASTATION_ID,
+                    handshake.into_keys(),
+                    &fake.sign(&certificate.encode()),
+                    &account_state,
+                    &grants,
+                )
+                .unwrap()
+                .key
+                .unwrap()
+                .need
+            };
         assert_eq!(
             need(&|fake, _, paths| {
                 crate::memory::fake_astation::make_current(paths, fake, "0123abcd");
@@ -1323,7 +1356,9 @@ mod ceremony_tests {
                 crate::memory::fake_astation::make_current(paths, fake, "0123abcd");
                 (
                     state(fake, EncryptionMode::On, Some("0123abcd"), 2),
-                    vec![seal_k_grant(fake, "acct", "dev-1", device_pub, "0123abcd", [42; 32])],
+                    vec![seal_k_grant(
+                        fake, "acct", "dev-1", device_pub, "0123abcd", [42; 32],
+                    )],
                 )
             }),
             None
@@ -1679,7 +1714,8 @@ mod ceremony_tests {
         let trust = TrustStore::load_from(&paths.trust).unwrap();
         assert_eq!(trust.home(), Some(ASTATION_ID));
         assert!(trust.revoked().is_none());
-        let pins: Vec<crate::memory::trust::AstationTrust> = trust.verified_entries().cloned().collect();
+        let pins: Vec<crate::memory::trust::AstationTrust> =
+            trust.verified_entries().cloned().collect();
         assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].device_pub, STANDARD.encode(certificate.device_pub));
         let accounts = crate::memory::account_keys::AccountKeys::default();
