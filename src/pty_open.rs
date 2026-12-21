@@ -256,7 +256,7 @@ pub fn spawn(slave: &File, command: Command) -> Result<Box<dyn portable_pty::Chi
         bail!("{} is not a directory", cwd.display());
     }
     if !env.contains_key(OsStr::new("SHELL")) {
-        env.insert("SHELL".into(), login_shell().into());
+        env.insert("SHELL".into(), login_shell());
     }
     let resolved = search_path(&program, &cwd, env.get(OsStr::new("PATH")))?;
     let mut cmd = std::process::Command::new(resolved);
@@ -500,15 +500,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pair = open(24, 80).unwrap();
         let tty = pair.master.tty_name().to_owned();
-        // Something of this process's that isn't close-on-exec.
-        // SAFETY: plain `dup` of an open descriptor, closed below.
-        let stray = unsafe { libc::dup(pair.slave.as_raw_fd()) };
-        assert!(stray > 2 && !cloexec(stray));
+        // Something of this process's that isn't close-on-exec (harmless if
+        // a process another test spawns meanwhile takes it too).
+        let stray = File::open("/dev/null").unwrap();
+        // SAFETY: plain `fcntl` on our own open descriptor.
+        assert_eq!(
+            unsafe { libc::fcntl(stray.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+        assert!(!cloexec(stray.as_raw_fd()));
         let mut command = Command::new("sh", dir.path());
         command.args(["-c", "echo up; exec sleep 30"]);
         let mut child = spawn(&pair.slave, command).unwrap();
-        // SAFETY: ours, from the `dup` above.
-        unsafe { libc::close(stray) };
+        drop(stray);
         let mut reader = pair.master.try_clone().unwrap();
         let mut seen = Vec::new();
         let mut buf = [0; 256];

@@ -14,14 +14,15 @@
 //! the link nor a user code. The login's process group is killed at the end,
 //! at expiry and on drop (the bridge drops a sign-in nobody waits on).
 //!
-//! The terminal is opened and the login started as an agent session's
-//! are (`pty_open`, close-on-exec from the start): the login leads a session of its own with the terminal
-//! as its controlling TTY, default signal dispositions and no descriptor of
-//! this process but the terminal. Its exit and its process group go through
-//! `pty_session`'s helpers ([`child_state`], [`signal_group`]). What stays
-//! here is the master's I/O: non-blocking, so a write has a deadline and the
-//! reader looks at its stop flag, never a thread held by a login that stops
-//! reading or a descendant that keeps the terminal open.
+//! The terminal is opened and the login started as an agent session's are
+//! (`pty_open`, close-on-exec from the start): the login leads a session of
+//! its own with the terminal as its controlling TTY, default signal
+//! dispositions and no descriptor of this process but the terminal. Its
+//! exit and its process group go through `pty_session`'s helpers
+//! ([`child_state`], [`signal_group`]). What stays here is the master's I/O:
+//! non-blocking, so a write has a deadline and the reader looks at its stop
+//! flag, never a thread held by a login that stops reading or a descendant
+//! that keeps the terminal open.
 
 use crate::pty_session::{ChildState, child_state, signal_group};
 use crate::runtime::protocol::LaunchEnv;
