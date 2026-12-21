@@ -19,7 +19,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 
-use atem_client::session::keys::{BUSY_AGENT, KeyInfo, KeyPutResult, KeysError};
+use atem_client::session::keys::{
+    BUSY_AGENT, BUSY_CALLS, KeyInfo, KeyPutResult, KeysError, MAX_KEY_CALLS,
+};
 
 use crate::memory::cred_agent::KeyReport;
 use crate::runtime::custody::jobs::AgentSource;
@@ -52,6 +54,10 @@ pub struct Carrier {
     source: Arc<dyn AgentSource>,
     queue: VecDeque<Job>,
     running: bool,
+    /// The running job is a custodian's call.
+    running_call: bool,
+    /// Answers given at once (a call over the bound), for the next poll.
+    ready: Vec<Done>,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
 }
@@ -63,13 +69,34 @@ impl Carrier {
             source,
             queue: VecDeque::new(),
             running: false,
+            running_call: false,
+            ready: Vec::new(),
             tx,
             rx,
         }
     }
 
-    /// A custodian's op, queued for the agent.
+    /// A custodian's op, queued for the agent; past `MAX_KEY_CALLS`
+    /// waiting (queued or with the agent), answered at once `busy`, `too
+    /// many key calls` (session-v1 R9.16; review 2 of PR B, I1), as the
+    /// unlock carrier bounds its jobs.
     pub fn call(&mut self, call: KeysCall) {
+        let waiting = self
+            .queue
+            .iter()
+            .filter(|job| matches!(job, Job::Call(_)))
+            .count()
+            + usize::from(self.running_call);
+        if waiting >= MAX_KEY_CALLS {
+            let reply = Reply {
+                attachment: call.attachment.clone(),
+                bytes: KeysError::Busy(BUSY_CALLS)
+                    .to_error(Some(re_of(&call)))
+                    .to_bytes(),
+            };
+            self.ready.push(Done::Answered(reply, None));
+            return;
+        }
         self.queue.push_back(Job::Call(call));
         self.start_next();
     }
@@ -87,17 +114,22 @@ impl Carrier {
         self.start_next();
     }
 
-    /// Whether nothing is queued or with the agent.
+    /// Whether nothing is queued, with the agent or answered and not yet
+    /// polled.
     pub fn idle(&self) -> bool {
-        self.queue.is_empty() && !self.running
+        self.queue.is_empty() && !self.running && self.ready.is_empty()
     }
 
-    /// The jobs that finished since the last poll; the next one started.
+    /// The jobs that finished since the last poll (and the calls answered
+    /// at once); the next one started.
     pub fn poll(&mut self) -> Vec<Done> {
-        let done: Vec<Done> = self.rx.try_iter().collect();
-        if !done.is_empty() {
+        let finished: Vec<Done> = self.rx.try_iter().collect();
+        if !finished.is_empty() {
             self.running = false;
+            self.running_call = false;
         }
+        let mut done = std::mem::take(&mut self.ready);
+        done.extend(finished);
         self.start_next();
         done
     }
@@ -110,6 +142,7 @@ impl Carrier {
             return;
         };
         self.running = true;
+        self.running_call = matches!(job, Job::Call(_));
         let (source, tx) = (self.source.clone(), self.tx.clone());
         #[cfg(test)]
         let carried = crate::test_profile::carry();

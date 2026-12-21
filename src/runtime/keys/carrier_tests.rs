@@ -180,3 +180,46 @@ fn refreshes_coalesce() {
     assert!(carrier.poll().is_empty(), "one refresh");
     assert!(carrier.idle());
 }
+
+/// An agent that answers nothing until released (then fails each call).
+struct Held(std::sync::atomic::AtomicBool);
+
+impl crate::memory::cred_agent::CredAgentApi for Held {
+    fn call(
+        &self,
+        _request: crate::memory::cred_agent::Request,
+    ) -> anyhow::Result<crate::memory::cred_agent::Reply> {
+        while !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        anyhow::bail!("released")
+    }
+}
+
+/// At most 16 calls wait (queued or with the agent): the 17th is answered
+/// at once `busy`, `too many key calls`, and once they are answered calls
+/// are taken again (review 2 of PR B, I1).
+#[test]
+fn key_calls_waiting_for_the_agent_are_bounded() {
+    let held = Arc::new(Held(std::sync::atomic::AtomicBool::new(false)));
+    let agent: Arc<dyn crate::memory::cred_agent::CredAgentApi> = held.clone();
+    let mut carrier = Carrier::new(Arc::new(Given(agent, None)));
+    for n in 0..17 {
+        carrier.call(get(&format!("11111111-2222-4333-8444-{n:012}")));
+    }
+    let done = carrier.poll();
+    assert_eq!(done.len(), 1, "only the 17th, at once");
+    let Done::Answered(reply, None) = &done[0] else {
+        panic!("{done:?}")
+    };
+    let error: Value = serde_json::from_slice(&reply.bytes).unwrap();
+    assert_eq!(error["data"]["code"], "busy", "{error}");
+    assert_eq!(error["data"]["detail"], BUSY_CALLS);
+    assert_eq!(error["data"]["re"], "11111111-2222-4333-8444-000000000016");
+    held.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answered = wait(&mut carrier, 16);
+    assert_eq!(answered.len(), 16);
+    assert!(carrier.idle());
+    carrier.call(get(RE));
+    assert_eq!(wait(&mut carrier, 1).len(), 1, "taken again");
+}
