@@ -46,6 +46,7 @@ impl HostBridge {
                                 ago_ms: now.saturating_sub(at),
                                 why,
                                 retry_in_ms: retry_in(at),
+                                held: migration.held(kid).map(|(_, held)| held),
                             })
                         })
                         .or_else(|| {

@@ -603,8 +603,18 @@ fn memory_key_line(
     if !bound || !crate::session_protocol::membership::has_device_list_files(&src.paths.pairing) {
         return None;
     }
+    let running = matches!(runtime, Look::Running { .. });
     Some(Line::new(match (agent, agent_keys) {
-        (_, Some(Ok(report))) => crate::runtime::keys::status_line(&report.status, None, None),
+        (_, Some(Ok(report))) => {
+            let line = crate::runtime::keys::status_line(&report.status, None, None);
+            // A runtime runs but said no key line: never "start it"
+            // (re-review 2 of PR B, N-4).
+            if running {
+                crate::runtime::keys::runtime_silent(line)
+            } else {
+                line
+            }
+        }
         (Some(Ok(_)), Some(Err(error))) => format!("unknown ({error})"),
         _ => crate::runtime::keys::STATUS_NO_AGENT.to_string(),
     }))

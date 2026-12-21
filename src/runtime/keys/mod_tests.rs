@@ -220,12 +220,27 @@ fn a_pass_that_held_plain_rows_keeps_no_report_and_is_run_again_only_on_a_change
             "{KID} (migrating to it; 1 item the relay served in plain text is held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine); 1 vault waits whole for a plain summary, so 3 sealed entries stay under the old key until then: a manager signing on without this host's report would lose them; checked again in 1 min)"
         )
     );
-    // A failure keeps what was held beside it.
+    // A failure keeps what was held beside it, and the status says both.
     *scripted.answer.lock().unwrap() = Err("the relay is down".into());
     migration.start(Due::Pass(KID.into()), &ready);
     assert!(!wait(&mut migration, now + 2));
     assert!(migration.failure(KID).is_some());
     assert_eq!(migration.held(KID).map(|(_, held)| held), Some(held));
+    let line = status_line(
+        &ready.status,
+        Some(2),
+        Some(PassNote::Failed(PassFailure {
+            ago_ms: 0,
+            why: "the relay is down",
+            retry_in_ms: MIGRATION_RETRY_MS,
+            held: Some(held),
+        })),
+    );
+    assert!(
+        line.contains("the last pass failed 0 min ago: the relay is down")
+            && line.contains("the pass before it: 6 items the relay served in plain text are held"),
+        "{line}"
+    );
     // A report ends both.
     *scripted.answer.lock().unwrap() = Ok(Some(Migrated::Reported(MigrationReport {
         kid: KID.into(),
@@ -318,6 +333,12 @@ fn each_memory_key_line() {
         status_line(&locked, None, None),
         format!("{KID} (locked: run `atem cred unlock`)")
     );
+    // A runtime that runs but reports no key line (re-review 2 of PR B,
+    // N-4): never "start it".
+    assert_eq!(
+        runtime_silent(line(Some(KeyMode::Enabling), true, false, None)),
+        format!("{KID} (a migration to it is due: {RUNTIME_SILENT})")
+    );
     // A retired current kid (review 2 of PR B, M7).
     let mut retired = report(Some(KeyMode::On), true, false).status;
     retired.retired = vec![KID.into()];
@@ -334,7 +355,8 @@ fn each_memory_key_line() {
             Some(PassNote::Failed(PassFailure {
                 ago_ms: 3 * 60_000,
                 why: "the relay refused the session",
-                retry_in_ms: 7 * 60_000
+                retry_in_ms: 7 * 60_000,
+                held: None,
             }))
         ),
         format!(

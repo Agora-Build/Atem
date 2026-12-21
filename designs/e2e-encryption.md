@@ -57,13 +57,13 @@ of a disk image, through a custodian the Station kept stale, with the
 owner's approval. The bound's mechanism is agreed with Astation.
 **Agreed with Astation (Atem #234; Atem 7891606941, Astation 7891927757;
 owner decisions 2026-12-20); built in the shared core and its bindings,
-the host's side not yet:** K rotation v2. Any current manager signs `K`'s
+and on the host (#234 PR B):** K rotation v2. Any current manager signs `K`'s
 account state and grants (`atem-account-state-v2`, `atem-grant-v2`), the
 order comes from the device list's newest `k_backup`, and a host that
 lacks a key, a state or `on` asks the managers with a sealed `key_needed`
 hint and takes what they sign over its r9 channel (`host.keys`); v1's
-statements and link messages go with no compatibility path once the host's
-side lands ("K rotation v2 (#234)", vectors
+statements and link messages went with no compatibility path when the
+host's side landed ("K rotation v2 (#234)", vectors
 `protocol/fixtures/keys/keys-v1.json`).
 **Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
 vault notes stops being optional (see "Encryption becomes the only mode"), with
@@ -3855,34 +3855,15 @@ signed final state is useful delivery assurance, not an authorization rule.
    written to the relay as plain text anyway, and disabling goes away once
    encryption is the only mode. The read-back checks each page while the
    next one is fetched, and the first failure ends the pass.
-3. **Authenticate before dispatch.** K rotation v2 replaces this step
-   ("K rotation v2 (#234)", "The migration report"; built in the shared
-   core, the host's side not yet): the host keeps an unsigned report
-   (`kid`, `state_hash` of the applied `enabling` statement, `key_proof`
-   over `atem-migration-complete-v2`'s input with the stores 7 and nothing
-   remaining, under the same HKDF step) and serves it in `key_info` over
-   its channel, which authenticates it; a custodian holding `K` checks it
-   and signs `on`. No link message and no device signature. Until the
-   host's side lands, v1's step holds:
-   `encryptionMigrationComplete` carries
-   `completion: SignedWire`, an Ed25519 `atem-migration-complete-v1` signed
-   by the device's pinned device-signing key. Its fields are length-prefixed
-   in the table's order; integers are u64 big-endian. `stores` must equal
-   7 (memory=1, skills including history=2, vault including history=4), and
-   `remaining` must equal zero. `state_epoch` names a signed pending state
-   the device actually received. `key_proof` is HMAC-SHA256 over the encoded
-   first nine fields (including the label), under HKDF-SHA256(`K`, empty
-   salt, info `atem-migration-proof-v1`, 32 bytes). It proves possession of
-   the approved account key without exporting `K` from the cred agent.
-   Astation captures the authenticated transport's device identity,
-   connection generation and data account at receipt, validates the report
-   against its own pins and journal, and persists it before asynchronous
-   work. The outer mode/kid must agree with the signed fields. Unsigned
-   legacy completions fail closed; relay envelope identities and counts
-   cannot substitute for the signature or key proof.
-   The report's state epoch must also be at least the reporting device's
-   current verification epoch; re-verifying identical keys cannot authorize
-   a report signed under an earlier verification.
+3. **Authenticate before dispatch.** K rotation v2 replaced this step
+   ("K rotation v2 (#234)", "The migration report"; built, #234 PR B): the
+   host keeps an unsigned report (`kid`, `state_hash` of the applied
+   `enabling` statement, `key_proof` over `atem-migration-complete-v2`'s
+   input with the stores 7 and nothing remaining, under the same HKDF step)
+   and serves it in `key_info` over its channel, which authenticates it; a
+   custodian holding `K` checks it and signs `on`. No link message and no
+   device signature: v1's `encryptionMigrationComplete` and its
+   `atem-migration-complete-v1` are retired with no compatibility.
 4. **Finish without the connection.** The queued work uses that immutable
    account/device context and the durable report, never `connectedClients`
    or a replacement WebSocket. Before committing, under the identity lock,

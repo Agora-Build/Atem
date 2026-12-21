@@ -4595,7 +4595,7 @@ and key). The relay replies and the notices are checked by
 | `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64 (R9.15) |
 | `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
 | `unlock_result` | H→C | `re`, `unlock_id`, `outcome`: `accepted`, `recorded`, `refused` or `ended` (R9.15) |
-| `key_get` | C→H | `id` → `key_info{re}` (feature `host.keys`; a custodian at the host's committed head; R9.16; built in the shared core, not yet served by a host) |
+| `key_get` | C→H | `id` → `key_info{re}` (feature `host.keys`; a custodian at the host's committed head; R9.16; built in the shared core and served by a host with a pinned list) |
 | `key_info` | H→C | `re`, `device_id`, `device_pub` (32 bytes, standard base64), `head{seq, hash}`, `current_kid`, `locked`, `held`, `lacking`, `state` (`{kid, mode}` or `null`), `need` (`grant`, `state`, `on` or `null`), `pending` (0 to 8), `migration` (`{kid, state_hash, key_proof}` or `null`), `held_plain` (0 to 2^53−1; nonzero only under `enabling` with no `migration`), `held_vaults` (0 to 2^53−1; nonzero only beside a nonzero `held_plain`) (R9.16) |
 | `key_put` | C→H | `id`, `state?` (an `atem-account-state-v2` wire), `grants` (0 to 8 `atem-grant-v2` wires), at least one item → `key_put_result{re}` (feature `host.keys`; a custodian; R9.16) |
 | `key_put_result` | H→C | `re`, `state?`, `grants`: one `{outcome, code?, detail?}` per item, the grants in the request's order, `outcome` `applied`, `duplicate`, `pending` or `refused` (R9.16) |
@@ -6470,7 +6470,9 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   vaults that wait whole for a plain summary (the relay's rewrite can't
   leave a summary out): their sealed entries stay under the older key, so
   a manager signing `on` without this host's report would lose them, 0 to
-  2^53−1. Exactly these fields, and consistent (the host's builder and
+  2^53−1; both are said while the cred agent is locked too (the counting
+  state still reads; nothing is migrated or held anew until an unlock).
+  Exactly these fields, and consistent (the host's builder and
   the client's reader alike, **Atem's reading**): with no current kid
   nothing held, lacking, counting, needed or reported; locked: nothing
   held or lacking and no need; `lacking` only the current kid, and

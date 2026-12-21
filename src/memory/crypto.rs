@@ -1504,7 +1504,9 @@ pub async fn migrate_account_in(
         .verify_encryption_migration()
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    vault.verify_encryption_migration().await?;
+    vault
+        .verify_encryption_migration_as(Some(&vaults.waiting))
+        .await?;
     let after = live_context(astation_id, src, &agent).await?;
     if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
         bail!(KEY_CHANGED);

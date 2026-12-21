@@ -317,16 +317,31 @@ impl VaultClient {
     /// Reads every vault's history back and checks its migrated fields,
     /// each vault checked while the next one's history is fetched.
     pub async fn verify_encryption_migration(&self) -> Result<()> {
+        self.verify_encryption_migration_as(None).await
+    }
+
+    /// [`VaultClient::verify_encryption_migration`] skipping exactly the
+    /// vaults the pass left `waiting` (re-review 2 of PR B, N-2): a plain
+    /// summary anywhere else fails it, so a summary the relay plants again
+    /// after the pass emptied it leaves no entry unchecked. `None` skips
+    /// every vault whose summary is plain (a read-back of its own).
+    pub async fn verify_encryption_migration_as(&self, waiting: Option<&[String]>) -> Result<()> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| anyhow!("migration key is missing"))?;
         let list: Vec<VaultListItem> = self.send(list_vaults_request(&self.base, &self.client_id)).await?.json().await?;
+        let waiting: Option<Vec<String>> = waiting.map(<[String]>::to_vec);
         let check = |item: VaultListItem, entries: Vec<VaultEntry>| {
             let kid = kid.clone();
+            let waiting = waiting.clone();
             encryption.blocking(move |context| {
                 // What a rotation's migration held (C1) isn't read back: a
                 // vault whose summary waits (`migrate_encryption`), and
                 // each plain entry.
-                if context.holds_vault_field(&item.summary) {
+                let waits = match &waiting {
+                    Some(waiting) => waiting.contains(&item.vault_id),
+                    None => context.holds_vault_field(&item.summary),
+                };
+                if waits {
                     return Ok(());
                 }
                 let entries: Vec<VaultEntry> = entries

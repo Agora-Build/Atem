@@ -1270,3 +1270,42 @@ async fn a_store_that_reads_another_history_than_the_pass_fails_it() {
         .unwrap();
     assert_eq!(held.memories, 1);
 }
+
+/// The pass's read-back skips exactly the vaults it left waiting (re-review
+/// 2 of PR B, N-2): on evidence a planted summary went empty, so a summary
+/// the relay plants again before the read-back fails it, its entries never
+/// left unchecked.
+#[tokio::test]
+async fn a_summary_planted_again_before_the_read_back_fails_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(directory.path());
+    device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
+    let state = Arc::new(Mutex::new(RelayState::seeded()));
+    let base = stub_relay(state.clone()).await;
+    let (knowledge, vault) = clients(&base, &device);
+    knowledge.migrate_encryption().await.unwrap();
+    vault.migrate_encryption().await.unwrap();
+    device.state(EncryptionMode::On, Some(OLD_KID));
+    device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    state.lock().unwrap().vault_summary = "planted".into();
+    let pass = vault.migrate_encryption().await.unwrap();
+    assert!(pass.waiting.is_empty(), "on evidence nothing waits");
+    assert_eq!(
+        state.lock().unwrap().vault_summary,
+        "",
+        "the planted summary went empty"
+    );
+    vault
+        .verify_encryption_migration_as(Some(&pass.waiting))
+        .await
+        .unwrap();
+    state.lock().unwrap().vault_summary = "planted again".into();
+    let error = format!(
+        "{:#}",
+        vault
+            .verify_encryption_migration_as(Some(&pass.waiting))
+            .await
+            .unwrap_err()
+    );
+    assert!(error.contains("unmigrated field"), "{error}");
+}

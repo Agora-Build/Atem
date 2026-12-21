@@ -488,6 +488,9 @@ pub struct PassFailure<'a> {
     pub ago_ms: u64,
     pub why: &'a str,
     pub retry_in_ms: u64,
+    /// What an earlier pass held for the owner, kept beside the failure
+    /// (re-review 2 of PR B, N-1: still said).
+    pub held: Option<HeldPlain>,
 }
 
 /// How the runtime's last migration pass under the current kid ended
@@ -507,7 +510,7 @@ pub enum PassNote<'a> {
 /// items, and the vaults that wait whole with their sealed entries, which
 /// signing `on` without this host's report would lose (re-review 2 of PR B,
 /// M-3).
-fn held_text(held: &HeldPlain, retry_in_ms: u64) -> String {
+fn held_text(held: &HeldPlain, retry_in_ms: Option<u64>) -> String {
     let rows = held.total();
     let mut text = format!(
         "{rows} item{} the relay served in plain text {} held, never sealed or applied to agents: this host has no sign the account was encrypted before, so they may be its legacy rows, and it keeps no migration report meanwhile; the owner decides in Astation (#130's quarantine)",
@@ -526,10 +529,12 @@ fn held_text(held: &HeldPlain, retry_in_ms: u64) -> String {
             if held.waiting_sealed == 1 { "it" } else { "them" },
         ));
     }
-    text.push_str(&format!(
-        "; checked again in {} min",
-        retry_in_ms.div_ceil(60_000)
-    ));
+    if let Some(retry_in_ms) = retry_in_ms {
+        text.push_str(&format!(
+            "; checked again in {} min",
+            retry_in_ms.div_ceil(60_000)
+        ));
+    }
     text
 }
 
@@ -538,6 +543,19 @@ fn held_text(held: &HeldPlain, retry_in_ms: u64) -> String {
 /// PR B, M-2).
 pub const NO_RUNTIME: &str =
     "the runtime migrates and asks the managers; start it with `atem runtime start`";
+
+/// [`NO_RUNTIME`]'s place when a runtime runs but its status carries no
+/// key line (its device list doesn't open, a build before K rotation v2,
+/// a look that timed out: re-review 2 of PR B, N-4).
+pub const RUNTIME_SILENT: &str =
+    "the runtime runs but doesn't report the key (see Device list, or run `atem runtime restart`)";
+
+/// The passive `Memory key:` line (`status_line` with no runtime) for a
+/// host whose runtime runs but reports no key: [`RUNTIME_SILENT`] in
+/// [`NO_RUNTIME`]'s place.
+pub fn runtime_silent(line: String) -> String {
+    line.replace(NO_RUNTIME, RUNTIME_SILENT)
+}
 
 /// `atem status`'s `Memory key:` value (K rotation v2): the account's
 /// current key on this host and what it waits for, from what the cred agent
@@ -588,13 +606,20 @@ pub fn status_line(
                     format!("{kid} (a migration to it is due: {NO_RUNTIME})")
                 }
                 (Some(KeyMode::Enabling), Some(PassNote::Failed(failure))) => format!(
-                    "{kid} (migrating to it; the last pass failed {} min ago: {}; tried again in {} min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)",
+                    "{kid} (migrating to it; the last pass failed {} min ago: {}; tried again in {} min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair{})",
                     failure.ago_ms / 60_000,
                     crate::memory::unlock::shown(failure.why),
-                    failure.retry_in_ms.div_ceil(60_000)
+                    failure.retry_in_ms.div_ceil(60_000),
+                    failure
+                        .held
+                        .map(|held| format!("; the pass before it: {}", held_text(&held, None)))
+                        .unwrap_or_default()
                 ),
                 (Some(KeyMode::Enabling), Some(PassNote::Held { held, retry_in_ms })) => {
-                    format!("{kid} (migrating to it; {})", held_text(&held, retry_in_ms))
+                    format!(
+                        "{kid} (migrating to it; {})",
+                        held_text(&held, Some(retry_in_ms))
+                    )
                 }
                 (Some(KeyMode::Enabling), None) => format!("{kid} (migrating to it)"),
                 (None, _) => format!("{kid} (no state yet)"),
