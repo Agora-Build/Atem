@@ -239,13 +239,13 @@ impl AccountKeys {
                 CryptOp::KeyedHash { value, kid } => {
                     let key = match kid.as_deref() {
                         None => self.sealing(account, status)?,
-                        Some(kid) => status
-                            .held
-                            .iter()
-                            .any(|held| held == kid)
-                            .then(|| self.key(account, kid))
-                            .flatten()
-                            .ok_or_else(|| anyhow!("{NOT_RETAINED} {kid}"))?,
+                        // A held kid that isn't retired (review 1 of PR B,
+                        // M4: hashes under a retired kid end).
+                        Some(kid) => (status.held.iter().any(|held| held == kid)
+                            && !status.retired.iter().any(|retired| retired == kid))
+                        .then(|| self.key(account, kid))
+                        .flatten()
+                        .ok_or_else(|| anyhow!("{NOT_RETAINED} {kid}"))?,
                     };
                     Ok(CryptOut::Hashed(keyed_hash(key, &value)))
                 }

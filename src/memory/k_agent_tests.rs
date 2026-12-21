@@ -639,6 +639,10 @@ fn a_book_rolled_back_while_locked_never_reopens_the_retired_kid() {
         "wiped at the unlock"
     );
     assert_eq!(device.agent.key_status().unwrap().status.retired, [A]);
+    assert!(
+        format!("{:#}", hash_under(&device, A).unwrap_err())
+            .contains(crate::memory::account_keys::NOT_RETAINED)
+    );
 }
 
 /// A book lost or replaced fresh (no state counts) opens only the current
@@ -667,6 +671,10 @@ fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
         device.sealed_accounts().kids(ACCOUNT),
         [B, A],
         "nothing wiped"
+    );
+    assert!(
+        hash_under(&device, A).is_err(),
+        "no hash under a kid treated as retired (M4)"
     );
     assert!(floor(&device).is_empty());
     device.state(EncryptionMode::Enabling, Some(B));
@@ -705,9 +713,16 @@ fn an_unread_floor_fails_closed_without_rebuilding_or_wiping() {
     let old = seal(&device, b"old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     std::fs::create_dir(&device.paths.retired_kids).unwrap();
-    assert!(open(&device, &old).is_err(), "refused while it doesn't read");
+    assert!(
+        open(&device, &old).is_err(),
+        "refused while it doesn't read"
+    );
     assert_eq!(device.agent.key_status().unwrap().status.retired, [A]);
-    assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B, A], "nothing wiped");
+    assert_eq!(
+        device.sealed_accounts().kids(ACCOUNT),
+        [B, A],
+        "nothing wiped"
+    );
     assert!(device.paths.retired_kids.is_dir(), "never rebuilt");
     std::fs::remove_dir(&device.paths.retired_kids).unwrap();
     assert_eq!(open(&device, &old).unwrap(), b"old");
