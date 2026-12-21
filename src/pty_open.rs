@@ -699,17 +699,28 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let (mut children, mut inherited) = (0, Vec::new());
         while std::time::Instant::now() < deadline {
-            // A plain spawn, with no sweep of its own.
-            let out = std::process::Command::new("/bin/sh")
-                .args(["-c", "ls -l /proc/$$/fd"])
-                .stdin(Stdio::null())
+            // A plain spawn, with no sweep of its own, that waits for its
+            // stdin to close: its descriptors are read from /proc meanwhile
+            // (after its exec: std's spawn returns once it ran).
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "read _"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .output()
+                .spawn()
                 .unwrap();
             children += 1;
-            let listing = String::from_utf8_lossy(&out.stdout).into_owned();
-            if listing.contains("/dev/ptmx") || listing.contains("/dev/pts/") {
-                inherited.push(listing);
+            let held: Vec<PathBuf> = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+                .unwrap()
+                .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                .filter(|target| {
+                    target == Path::new("/dev/ptmx") || target.starts_with("/dev/pts/")
+                })
+                .collect();
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            if !held.is_empty() {
+                inherited.push(held);
             }
         }
         stop.store(true, Ordering::SeqCst);
@@ -720,7 +731,7 @@ mod tests {
         );
         assert!(
             inherited.is_empty(),
-            "{} of {children} children inherited a PTY, e.g.:\n{}",
+            "{} of {children} children inherited a PTY, e.g. {:?}",
             inherited.len(),
             inherited[0]
         );
