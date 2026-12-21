@@ -27,10 +27,15 @@
 //! words. A code is either kept **pending** (the host's list may be behind,
 //! or its cred agent is locked: [`KeyCode::is_pending`]) or **refused**.
 pub mod statements;
+pub mod verify;
 
 pub use statements::{
     AccountStateV2, KGrantV2, KGrantWire, KeyMode, MAX_STATEMENT_BYTES, SignedStatement,
     k_grant_info, state_hash,
+};
+pub use verify::{
+    CheckedKGrant, HostKeyIdentity, check_k_grant, check_state, current_kid, listed_kids,
+    signer_key,
 };
 
 /// What the host makes of one item (e2e-encryption.md "K rotation v2
