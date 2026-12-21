@@ -1505,10 +1505,6 @@ pub fn host_work_request_valid(message_json: String) -> bool {
     crate::host_work::host_work_request_valid(message_json)
 }
 
-/// Whether a `host_work_result`'s `data` reads strictly (no duplicate key)
-/// and answers a whole host-work request: the connection's reader and
-/// request correlation, not its channel binding (`attachment_gen`,
-/// `channel_id`).
 /// What a client does after the host refused its hello with `errorJson`
 /// (a refused connection's `errorJson`): its `next`, `{type, …}`; a `busy`
 /// naming a recovery is `{type: "host_waits_for_recovery", entryHash,
@@ -1520,6 +1516,10 @@ pub fn refused_next_step(error_json: String) -> JsResult<JsValue> {
     ok(crate::connection::refused_next_step(error_json))
 }
 
+/// Whether a `host_work_result`'s `data` reads strictly (no duplicate key)
+/// and answers a whole host-work request: the connection's reader and
+/// request correlation, not its channel binding (`attachment_gen`,
+/// `channel_id`).
 #[wasm_bindgen(js_name = hostWorkResultAnswers)]
 pub fn host_work_result_answers(request_json: String, result_json: String) -> bool {
     crate::host_work::host_work_result_answers(request_json, result_json)

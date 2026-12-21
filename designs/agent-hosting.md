@@ -108,7 +108,7 @@ who may give it work.
 | `revision` | 1 to 2^53 − 1 (what every client reads); raise it when the profile's approvals or launch settings change |
 | `label` | 1–128 bytes, no control character (C0, DEL or C1); the label clients show (`host_profiles`, `host_routes`) |
 | `provider` | `claude` or `codex` |
-| `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL) |
+| `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL); a Claude profile's may not pass `--settings` (the file doesn't load), nor `CLAUDE_CLI_ARGS` in its environment (`atem runtime check`; a launch is refused `settings_args`) |
 | `principals` | Who may launch with it, and list and browse workspaces (below); ≤ 64 |
 | `env_names` | Variable names the agent may receive (≤ 128) |
 | `env_file` | Optional absolute path to a private JSON object of names to string values, or a dotenv file when its name ends in `.env` |

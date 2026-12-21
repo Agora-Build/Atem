@@ -1028,7 +1028,7 @@ impl HostPush {
         {
             self.unhinted_tasks += 1;
             log(&format!(
-                "task hint {}: no hint ({MAX_PENDING_TASKS} tasks wait for the link)",
+                "task hint {}: no hint ({MAX_PENDING_TASKS} tasks wait for the link or for room)",
                 dropped.hint_id
             ));
         }
@@ -1051,6 +1051,20 @@ impl HostPush {
             Some(at) => self.task_pending.remove(at),
             None if self.task_room() => self.task_pending.pop_front(),
             None => None,
+        }
+    }
+
+    /// Drops every waiting fact (hosting went off or paused, or the welcome
+    /// stopped listing `host.task_hints`): a fact is never signed later,
+    /// out of date, once the task's settling went unhinted. Counted as
+    /// unhinted.
+    pub fn drop_pending_tasks(&mut self) {
+        for fact in std::mem::take(&mut self.task_pending) {
+            self.unhinted_tasks += 1;
+            log(&format!(
+                "task hint {}: no hint (hosting is off or task hints are not listed)",
+                fact.hint_id
+            ));
         }
     }
 

@@ -3950,9 +3950,17 @@ fn after_restart(dir: &Path, config: &Config) -> (String, String) {
 pub fn validate(dir: &Path) -> Result<Config> {
     let config = Config::load(dir)?;
     for profile in &config.profiles {
-        profile
+        let env = profile
             .env()
             .with_context(|| format!("checking profile `{}`", profile.id))?;
+        // Every launch of a Claude profile whose `CLAUDE_CLI_ARGS` pass
+        // `--settings` is refused `settings_args`: say so here, with the
+        // launch's own text (not in `env`, where a launch's refusal is its
+        // own code).
+        if profile.provider == "claude" && super::agent_auth::claude_args_pass_settings(&env, &[]) {
+            return Err(anyhow!(super::agent_auth::SETTINGS_ARGS_DETAIL))
+                .with_context(|| format!("checking profile `{}`", profile.id));
+        }
     }
     Ok(config)
 }

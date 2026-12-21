@@ -1676,3 +1676,34 @@ fn stale_private_directories_are_cleared() {
     assert!(root.join("run-file").exists() && root.join("other").exists());
     clear_private_dirs(&dir.path().join("missing"));
 }
+
+/// `atem runtime check` (`host_work::validate`) flags `--settings` in a
+/// Claude profile's `CLAUDE_CLI_ARGS`, with the launch's own text and never
+/// the value; a Codex profile's, and a Claude profile without it, pass.
+#[test]
+fn runtime_check_flags_settings_in_cli_args() {
+    let check = |provider: &str, var: &str, value: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = dir.path().join("vars.json");
+        private(&vars, &format!(r#"{{"{var}": "{value}"}}"#));
+        let extra = format!(
+            "env_names = [\"{var}\"]\nenv_file = {:?}",
+            vars.to_str().unwrap()
+        );
+        private(&dir.path().join("runtime.toml"), &config(provider, &extra));
+        crate::runtime::host_work::validate(dir.path())
+            .err()
+            .map(|e| format!("{e:#}"))
+    };
+    let error = check(
+        "claude",
+        "CLAUDE_CLI_ARGS",
+        "--verbose --settings /secret/x.json",
+    )
+    .expect("refused");
+    assert!(error.contains("checking profile `agent`"), "{error}");
+    assert!(error.contains(SETTINGS_ARGS_DETAIL), "{error}");
+    assert!(!error.contains("/secret"), "{error}");
+    assert!(check("claude", "CLAUDE_CLI_ARGS", "--verbose").is_none());
+    assert!(check("codex", "CODEX_CLI_ARGS", "--settings x").is_none());
+}

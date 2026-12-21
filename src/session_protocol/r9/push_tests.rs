@@ -2307,6 +2307,28 @@ fn fact_ids(range: std::ops::Range<usize>) -> Vec<String> {
         .collect()
 }
 
+/// Review M1: facts waiting for room are dropped when hosting goes off,
+/// never signed later, out of date, when it comes back.
+#[test]
+fn waiting_task_facts_do_not_outlive_hosting() {
+    let mut rig = task_rig();
+    rig.link_up();
+    for n in 0..MAX_TASKS + 3 {
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+    }
+    assert_eq!(rig.engine.push.pending_tasks(), 3);
+    assert_eq!(task_hints_out(&mut rig).len(), MAX_TASKS);
+    rig.engine.enable_host_work(false);
+    assert_eq!(rig.engine.push.pending_tasks(), 0);
+    assert_eq!(rig.engine.push.unhinted_tasks(), 3);
+    rig.advance(1_000);
+    rig.engine.enable_host_work(true);
+    rig.advance(1_000);
+    let out = task_hints_out(&mut rig);
+    assert!(out.is_empty(), "no waiting fact signed later");
+    assert_eq!(rig.engine.push.pending_tasks(), 0);
+}
+
 /// The review's N2: with the link down, more tasks' facts wait than the
 /// table can hint (64 tracked at most): at the link's return the oldest 64
 /// are signed, in order, and the other 6 wait for room, none dropped; as
