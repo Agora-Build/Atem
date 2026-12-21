@@ -609,14 +609,31 @@ mod tests {
             seen.extend_from_slice(&buf[..n]);
         }
         let pid = child.process_id().unwrap();
-        let mut fds: Vec<(String, PathBuf)> = std::fs::read_dir(format!("/proc/{pid}/fd"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|fd| {
-                let target = std::fs::read_link(fd.path()).unwrap();
-                (fd.file_name().to_string_lossy().into_owned(), target)
-            })
-            .collect();
+        // "up" comes before the shell's exec, and `sleep` itself may open
+        // and close files as it starts: read the list until it holds only
+        // 0 to 2, or 10 s passed (an inherited descriptor never leaves, so
+        // the test still sees it). An entry that closes as it is read is
+        // skipped.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let read = || -> Vec<(String, PathBuf)> {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|fd| {
+                    let target = std::fs::read_link(fd.path()).ok()?;
+                    Some((fd.file_name().to_string_lossy().into_owned(), target))
+                })
+                .collect()
+        };
+        let mut fds = read();
+        while (fds.len() != 3
+            || std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map_or(true, |comm| comm.trim() != "sleep"))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            fds = read();
+        }
         fds.sort();
         let _ = child.kill();
         let _ = child.wait();
