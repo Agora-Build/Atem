@@ -4907,7 +4907,10 @@ an unlock's ids:
   - its detail: at most 256 bytes with no control (Cc) or format (Cf)
     character, empty allowed (a queued task has none). The host turns a
     line break (line feed, carriage return, vertical tab, form feed, next
-    line U+0085) or a tab into one space (a run of them one), leaves the
+    line U+0085, line separator U+2028, paragraph separator U+2029: the
+    last two neither Cc nor Cf, but line breaks where an app renders the
+    detail; Astation's suggestion, #120 7919839636) or a tab into one
+    space (a run of them one), leaves the
     other such characters out of the task's detail, leaves White_Space at
     its start out, cuts it back to a whole character within 256 bytes and
     leaves White_Space at its end out (`task_hint_detail`); `work_query`

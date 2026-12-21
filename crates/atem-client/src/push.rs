@@ -2371,8 +2371,10 @@ pub struct TaskPlain {
 }
 
 /// The `detail` a host seals for a task whose detail is `detail`: a line
-/// break (line feed, carriage return, vertical tab, form feed or next line,
-/// U+0085) or a tab becomes a space (a run of them, or one after a space,
+/// break (line feed, carriage return, vertical tab, form feed, next line
+/// U+0085, line separator U+2028 or paragraph separator U+2029: neither
+/// control nor format characters, which SwiftUI and Flutter render as line
+/// breaks; Astation's suggestion, #120 7919839636) or a tab becomes a space (a run of them, or one after a space,
 /// one space), every other control (Cc) and format (Cf) character is left
 /// out, white space (White_Space) at the start is left out, then the text
 /// is cut back to a whole character within [`MAX_TASK_DETAIL_BYTES`] and
@@ -2383,8 +2385,12 @@ pub fn task_hint_detail(detail: &str) -> String {
     let mut out = String::new();
     for c in detail.chars() {
         let c = match c {
-            '\n' | '\r' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' if out.ends_with(' ') => continue,
-            '\n' | '\r' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' => ' ',
+            '\n' | '\r' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+                if out.ends_with(' ') =>
+            {
+                continue;
+            }
+            '\n' | '\r' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
             c if c.is_control() || crate::session::framing::is_format(c) => continue,
             c => c,
         };

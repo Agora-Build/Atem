@@ -290,6 +290,11 @@ fn the_sealed_plaintext() {
     // cut too.
     assert_eq!(push::task_hint_detail("a\u{b}b\u{c}c\u{85}d"), "a b c d");
     assert_eq!(push::task_hint_detail("a\u{85}\u{b}\r\nb"), "a b");
+    // U+2028 and U+2029 too: neither Cc nor Cf, yet line breaks where
+    // Astation renders the detail (#120 7919839636).
+    assert_eq!(push::task_hint_detail("a\u{2028}b\u{2029}c"), "a b c");
+    assert_eq!(push::task_hint_detail("a\u{2029}\u{2028}\nb"), "a b");
+    assert_eq!(push::task_hint_detail("\u{2028}x\u{2029}"), "x");
     assert_eq!(
         push::task_hint_detail("\nfailed: no key\n"),
         "failed: no key"
@@ -304,10 +309,19 @@ fn the_sealed_plaintext() {
     assert_eq!(push::task_hint_detail(&at_a_space), "x".repeat(255));
     let at_a_break = format!("\n{}\nzz", "x".repeat(255));
     assert_eq!(push::task_hint_detail(&at_a_break), "x".repeat(255));
-    for detail in ["\n\nx\n", "a\u{85}", "\u{c}b", "x  ", "\u{a0}"] {
+    for detail in [
+        "\n\nx\n",
+        "a\u{85}",
+        "\u{c}b",
+        "x  ",
+        "\u{a0}",
+        "a\u{2028}",
+        "\u{2029}b",
+    ] {
         let cut = push::task_hint_detail(detail);
         assert_eq!(cut.trim(), cut, "{detail:?}");
         assert!(!cut.chars().any(char::is_control), "{detail:?}");
+        assert!(!cut.contains(['\u{2028}', '\u{2029}']), "{detail:?}");
     }
     // A window the verifiers would refuse is never signed.
     let window = |created_at: u64, expires_at: u64| {
