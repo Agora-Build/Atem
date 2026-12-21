@@ -668,10 +668,10 @@ pub const KEY_KID: &str = "0a1b2c3d";
 /// (no state counts). Vault context needs `on`. Call it while no runtime
 /// commits the list.
 pub fn write_encryption_mode(config: &Path, log: &mut super::r9log::TestLog, mode: &str) {
+    use super::r9log::{MAC, auth};
     use atem_client::account_key::{
         KeyBook, KeyMode, KeySigned, Outcome, current_kid, key_state_request, sign_key_statement,
     };
-    use super::r9log::{MAC, auth};
     let path = super::profile::CredPaths::in_dir(config).trust;
     let mut trust: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     match mode {
