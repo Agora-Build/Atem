@@ -65,9 +65,9 @@ pub enum AuthMode {
     /// Atem doesn't handle sign-in: the CLI runs as the host has it set up
     /// (a profile without `auth`).
     None,
-    /// The account's Anthropic credential from Atem Credentials, through a
-    /// per-session key proxy on the host (Claude Code only; e2e-encryption.md
-    /// "The `credentials` launch mode").
+    /// The account's provider key from Atem Credentials (Claude Code's
+    /// Anthropic key, Codex's OpenAI key), through a per-session key proxy
+    /// on the host (e2e-encryption.md "The `credentials` launch mode").
     Credentials,
 }
 
@@ -153,7 +153,9 @@ pub enum Refusal {
     NoKey,
     /// `oauth` or `credentials`: a key, a key helper or (`credentials`) a
     /// base URL in a settings file the settings check reads, or (`oauth`)
-    /// a status check finding a key the host set up.
+    /// a status check finding a key the host set up; Codex's
+    /// `credentials`: an admin configuration file (`/etc/codex/`) that
+    /// forces a model provider or a base URL.
     SettingsKey,
     /// Any mode, Claude Code: its arguments (the ones the agent's
     /// environment puts first, `CLAUDE_CLI_ARGS`; a profile's own `args`
@@ -161,6 +163,13 @@ pub enum Refusal {
     /// `--settings=…`), which would replace Atem's own (its chat and
     /// approval hooks) or be ignored (designs/agent-auth.md §1).
     SettingsArgs,
+    /// `credentials`, Codex: its arguments (the profile's, or the ones the
+    /// agent's environment puts first, `CODEX_CLI_ARGS`) would take it past
+    /// the key proxy or change its configuration: `-c`/`--config`,
+    /// `-p`/`--profile`, `--oss`, `--local-provider`, `--remote`,
+    /// `--remote-auth-token-env`, `--enable`, `--disable`, or a subcommand
+    /// other than the interactive TUI (designs/agent-auth.md §2).
+    CodexArgs,
     SignInFailed,
     SignInExpired,
     SignInLinkRejected,
@@ -187,6 +196,7 @@ impl Refusal {
             Refusal::NoKey => "no_key",
             Refusal::SettingsKey => "settings_key",
             Refusal::SettingsArgs => "settings_args",
+            Refusal::CodexArgs => "codex_args",
             Refusal::SignInFailed => "sign_in_failed",
             Refusal::SignInExpired => "sign_in_expired",
             Refusal::SignInLinkRejected => "sign_in_link_rejected",
@@ -199,10 +209,11 @@ impl Refusal {
     }
 
     /// Every refusal, in the order the contract lists them.
-    pub const ALL: [Refusal; 11] = [
+    pub const ALL: [Refusal; 12] = [
         Refusal::NoKey,
         Refusal::SettingsKey,
         Refusal::SettingsArgs,
+        Refusal::CodexArgs,
         Refusal::SignInFailed,
         Refusal::SignInExpired,
         Refusal::SignInLinkRejected,
@@ -549,6 +560,7 @@ mod tests {
         for (refusal, name) in [
             (Refusal::SettingsKey, "settings_key"),
             (Refusal::SettingsArgs, "settings_args"),
+            (Refusal::CodexArgs, "codex_args"),
             (Refusal::CredLocked, "cred_locked"),
             (Refusal::CredNoGrant, "cred_no_grant"),
             (Refusal::CredIntegrity, "cred_integrity"),

@@ -532,7 +532,9 @@ fn every_routes_result_reads_as_the_vectors_say() {
 /// names): it answers exactly when it is valid, so every form, positive and
 /// negative, is read by the bindings as the core reads it. A launch's
 /// refusal is a string: `settings_args` (the agent's `CLAUDE_CLI_ARGS`
-/// passing `--settings`) apart from `settings_key` (a key found in settings).
+/// passing `--settings`) apart from `settings_key` (a key found in
+/// settings), and `codex_args` (Codex's arguments that would take a
+/// `credentials` launch past the key proxy).
 #[test]
 fn every_workspace_result_reads_as_the_vectors_say() {
     use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
@@ -553,8 +555,9 @@ fn every_workspace_result_reads_as_the_vectors_say() {
         // A launch's status: a detail only on a failed launch (Stage 2).
         ("launch", "recover_launch", 22),
         // A launch's report (designs/agent-auth.md §3): its refusal a
-        // string the core reads, `settings_args` among them.
-        ("launch_report", "launch_report", 78),
+        // string the core reads, `settings_args` and `codex_args` among
+        // them.
+        ("launch_report", "launch_report", 79),
     ] {
         let request = named(request);
         assert!(host_work_request_valid(request.to_string()), "{kind}");

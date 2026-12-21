@@ -10098,13 +10098,14 @@ def check_host_work_workspaces(file, data, report):
 
 # Agent sign-in modes and models (`host.agent_options`, designs/agent-auth.md
 # §3, §4; the `credentials` mode, e2e-encryption.md "The `credentials` launch
-# mode": its check `key`, four refusals of its own beside `no_key`).
+# mode": its check `key`, four refusals of its own beside `no_key`, and
+# `codex_args` for Codex's arguments that would take it past the key proxy).
 AGENT_OPTIONS_OPS = {"host_agent_options", "host_launch_report", "host_launch_sign_in"}
 AGENT_OPTIONS_KINDS = {"agent_options", "launch_report"}
 AUTH_MODES = {"env", "oauth", "none", "credentials"}
 AUTH_CHECKS = {"pending", "key", "signed_in", "signing_in", "not_checked", "refused"}
 LAUNCH_REFUSALS = {
-    "no_key", "settings_key", "settings_args", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected",
+    "no_key", "settings_key", "settings_args", "codex_args", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected",
     "sign_in_canceled", "cred_locked", "cred_no_grant", "cred_integrity", "cred_unavailable",
 }
 SIGN_IN_DOMAINS = {"claude": {"claude.ai", "console.anthropic.com", "platform.claude.com"}, "codex": {"auth.openai.com"}}
@@ -10342,6 +10343,22 @@ def check_host_work_agent_options(file, data, report):
                 any(c["valid"] and modes(c) == {"mode": mode, "check": "refused"} and c["result"]["result"]["report"].get("refusal") == "settings_args" for c in reports),
                 f"a {mode} report refused settings_args read",
             )
+        # Codex's arguments that would take it past the key proxy: the
+        # `credentials` mode's own refusal.
+        case.check(
+            any(c["valid"] and modes(c) == {"mode": "credentials", "check": "refused"} and c["result"]["result"]["report"].get("refusal") == "codex_args" for c in reports),
+            "a credentials report refused codex_args read",
+        )
+        # A Codex profile approving `credentials` (its OpenAI key through the
+        # key proxy) is listed as any other.
+        case.check(
+            any(
+                c["valid"] and any(o.get("profile_id", "").startswith("codex") and "credentials" in o.get("auth", []) for o in c["result"]["result"]["options"])
+                for c in results
+                if c["result"]["result"]["kind"] == "agent_options"
+            ),
+            "a codex profile with credentials listed",
+        )
         case.check(any(not c["valid"] and modes(c).get("mode") == "default" for c in reports), "a mode default refused")
         for state in sorted(SIGN_IN_STATES):
             case.check(

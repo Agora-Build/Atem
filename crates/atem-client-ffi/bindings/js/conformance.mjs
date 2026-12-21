@@ -2702,14 +2702,15 @@ check("host work: routes results read as the core reads them (host_routes)", () 
 // launch every result of that kind names): it answers exactly when it is
 // valid. A launch's refusal is a string: settings_args (the agent's
 // arguments passing --settings, in every mode) apart from settings_key (a
-// key found in settings).
+// key found in settings), and codex_args (Codex's arguments that would take
+// a credentials launch past the key proxy).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
     ["workspaces", "workspace_list", 73],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
-    ["launch_report", "launch_report", 78],
+    ["launch_report", "launch_report", 79],
   ]) {
     const request = requests.cases.find((c) => c.name === name).message;
     eq(m.hostWorkRequestValid(str(request)), true, name);

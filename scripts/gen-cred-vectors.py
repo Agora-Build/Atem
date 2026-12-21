@@ -33,7 +33,7 @@ class the case was built for; a read model gives each whole read's outcome
 (the floor, the directory's pins, the manifest, the row); a floor model
 gives each step of a floor's sequence; and the rules of "The `credentials`
 launch mode" and "Reading" give the resolution cases (`resolve_anthropic`,
-`cred_get`). `remote_label` and `project_key_of_remote` are written again
+`resolve_openai`, `cred_get`). `remote_label` and `project_key_of_remote` are written again
 from `atem_client::project`.
 
 Usage:
@@ -892,6 +892,43 @@ def resolve_anthropic(case):
     return {"refused": "no_key", "detail": "none"}
 
 
+OPENAI_KEY, OPENAI_URL = "openai_api_key", "openai_base_url"
+DEFAULT_OPENAI_UPSTREAM = "https://api.openai.com"
+
+
+def resolve_openai(case):
+    """Codex's `credentials` launch: the same rule with OpenAI's names, one
+    key kind (`OPENAI_API_KEY`, sent as `Authorization: Bearer`): the
+    first granted scope that holds the key or OPENAI_BASE_URL is the one
+    unit everything comes from; an Anthropic key there counts for nothing."""
+    if not case.get("index_grant", True):
+        return {"refused": "cred_no_grant", "detail": "no_index_grant"}
+    for name, scope in scopes_in_order(case):
+        state = _reachable(scope)
+        if state is None:
+            continue
+        if state != "ok":
+            return {"refused": state[1], "scope": name}
+        names = _names(scope)
+        if OPENAI_KEY not in names and OPENAI_URL not in names:
+            continue
+        if not scope.get("rows_served", True):
+            return {"refused": "cred_unavailable", "scope": name}
+        if OPENAI_KEY not in names:
+            return {"refused": "no_key", "scope": name, "detail": "base_url_only"}
+        if not key_ok(names[OPENAI_KEY]):
+            return {"refused": "no_key", "scope": name, "detail": "key_invalid"}
+        if OPENAI_URL in names and not base_url_ok(names[OPENAI_URL]):
+            return {"refused": "no_key", "scope": name, "detail": "base_url_invalid"}
+        return {
+            "scope": name,
+            "key": OPENAI_KEY.upper(),
+            "header": "authorization: Bearer",
+            "upstream": names.get(OPENAI_URL, DEFAULT_OPENAI_UPSTREAM),
+        }
+    return {"refused": "no_key", "detail": "none"}
+
+
 def cred_get(case):
     """`atem cred get <name>` (no --project/--global): exit code and scope."""
     if not case.get("index_grant", True):
@@ -1216,6 +1253,7 @@ def build():
         "reads": reads,
         "floor": floor,
         "resolve_anthropic": build_resolve_cases(),
+        "resolve_openai": build_openai_cases(),
         "cred_get": build_get_cases(),
     }
 
@@ -1616,6 +1654,46 @@ def build_resolve_cases():
     ]
     for c in cases:
         c["expect"] = resolve_anthropic(c)
+    return cases
+
+
+OKEY_P = {"OPENAI_API_KEY": "sk-openai-test-dialf"}
+OKEY_G = {"OPENAI_API_KEY": "sk-openai-test-global"}
+OURL = "https://gateway.example.com/openai"
+
+
+def build_openai_cases():
+    P = PROJECT_KEY
+    none = S(in_directory=False)
+    cases = [
+        scenario("project key and base URL", P, S(entries={**OKEY_P, "OPENAI_BASE_URL": OURL}), S(entries=OKEY_G)),
+        scenario("a project base URL without a key: no_key, never the global key", P,
+                 S(entries={"OPENAI_BASE_URL": OURL}), S(entries=OKEY_G)),
+        scenario("an Anthropic key alone is passed over: the global OpenAI key", P, S(entries=KEY_P),
+                 S(entries=OKEY_G)),
+        scenario("global key with its own base URL", P, none,
+                 S(entries={**OKEY_G, "OPENAI_BASE_URL": OURL})),
+        scenario("an Anthropic and an OpenAI key in one scope", P, S(entries={**KEY_P, **OKEY_P}),
+                 S(entries=OKEY_G)),
+        scenario("project scope not granted: no fallback", P, S(grant="none", entries=OKEY_P), S(entries=OKEY_G)),
+        scenario("project manifest not served", P, S(entries=OKEY_P, manifest_served=False), S(entries=OKEY_G)),
+        scenario("project row not served", P, S(entries=OKEY_P, rows_served=False), S(entries=OKEY_G)),
+        scenario("a local: key has no project scope", "local:scratch", S(entries=OKEY_P), S(entries=OKEY_G)),
+        scenario("a key with a space", P, S(entries={"OPENAI_API_KEY": "sk-openai test"}), S(entries=OKEY_G)),
+        scenario("a key of 4,097 bytes", P, S(entries={"OPENAI_API_KEY": "k" * 4097}), S(entries=OKEY_G)),
+        scenario("a base URL over http", P,
+                 S(entries={**OKEY_P, "OPENAI_BASE_URL": "http://127.0.0.1:8080"}), S(entries=OKEY_G)),
+        scenario("a base URL with an IPv4 literal", P,
+                 S(entries={**OKEY_P, "OPENAI_BASE_URL": "https://10.0.0.1/v1"}), S(entries=OKEY_G)),
+        scenario("a base URL with user info", P,
+                 S(entries={**OKEY_P, "OPENAI_BASE_URL": "https://u:p@gateway.example.com"}), S(entries=OKEY_G)),
+        scenario("Anthropic keys only: no_key", P, S(entries=KEY_P), S(entries=KEY_G)),
+        scenario("no index grant", P, S(entries=OKEY_P), S(entries=OKEY_G), index_grant=False),
+        scenario("names match case-insensitively", P,
+                 S(entries={"openai_api_key": "sk-openai-test-dialf", "OpenAI_Base_URL": OURL}), S()),
+    ]
+    for c in cases:
+        c["expect"] = resolve_openai(c)
     return cases
 
 
