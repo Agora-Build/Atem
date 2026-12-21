@@ -2517,13 +2517,23 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // Paired (a list pinned, device-list files that don't open, or the
-        // control feeds on): relay only, so a local link up now is dropped
-        // (the owner's decision of 2026-12-20); the next connect reads it.
-        app.set_paired_host(crate::app::paired_host_for(
-            self.features,
-            self.custody_list() || self.membership_error.is_some(),
-        ));
+        // Paired (a list pinned, device-list files that don't open while a
+        // pairing record exists, or the control feeds on): relay only, so a
+        // local link up now is dropped (the owner's decision of
+        // 2026-12-20); the next connect reads it. With no profile, the
+        // default profile's files (`App::link_pairing`).
+        let device_list = match &self.pairing {
+            Some(pairing) => {
+                self.custody_list()
+                    || (self.membership_error.is_some()
+                        && membership::store::present(&pairing.record))
+            }
+            None => app
+                .link_pairing
+                .as_ref()
+                .is_some_and(crate::app::device_list_files_pair),
+        };
+        app.set_paired_host(crate::app::paired_host_for(self.features, device_list));
         // §11.4 "An identity change" (with the control feeds on, or unlock
         // custody's plumbing: the Station link is there only then): the
         // host's identity moved while its link

@@ -1,5 +1,11 @@
 //! Runs the real `atem runtime` binary on a temp HOME and runtime dir.
 #![cfg(unix)]
+// Only the profile fixtures (a sealed pairing record), not the whole
+// sandbox, whose own tests run in the binaries that use it.
+#[path = "support/profile.rs"]
+#[allow(dead_code)]
+mod profile;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -289,14 +295,16 @@ fn accepted(listener: &std::net::TcpListener, secs: u64) -> bool {
 
 /// An unreadable pairing record is not "no pairing": the runtime never
 /// tries the local Astation endpoint, logs why, and a restarted runtime
-/// does the same. Device-list files that don't open keep it off the local
-/// endpoint too: the host counts as paired (fail closed; a paired host is
-/// relay only, the owner's decision of 2026-12-20). Without either it does
-/// try it (first pairing).
+/// does the same. Device-list files that don't open beside a readable
+/// record keep it off the local endpoint too, across a restart: the host
+/// counts as paired (fail closed; a paired host is relay only, the owner's
+/// decision of 2026-12-20). Without a record it does try it (first
+/// pairing), with such files too: the local link is for pairing.
 #[test]
 fn an_unreadable_pairing_record_never_tries_the_local_astation() {
-    for case in ["damaged", "list_unreadable", "none"] {
+    for case in ["damaged", "list_unreadable", "list_without_record", "none"] {
         let damaged = case == "damaged";
+        let local = matches!(case, "none" | "list_without_record");
         let dir = tempfile::Builder::new()
             .prefix("atem-rb")
             .tempdir_in("/tmp")
@@ -313,6 +321,9 @@ fn an_unreadable_pairing_record_never_tries_the_local_astation() {
             std::fs::write(pairing.join("pairing.enc"), b"not a sealed record").unwrap();
         }
         if case == "list_unreadable" {
+            profile::write_pairing(&config, "astation-1", 1);
+        }
+        if matches!(case, "list_unreadable" | "list_without_record") {
             std::fs::write(pairing.join("membership.json"), b"not a device list").unwrap();
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -337,22 +348,23 @@ fn an_unreadable_pairing_record_never_tries_the_local_astation() {
                 within(10, || hello(&socket).is_some()),
                 "the runtime didn't start listening"
             );
-            let tried = accepted(&listener, if case == "none" { 10 } else { 3 });
-            assert_eq!(tried, case == "none", "{case}, restart {restart}");
+            let tried = accepted(&listener, if local { 10 } else { 3 });
+            assert_eq!(tried, local, "{case}, restart {restart}");
             assert!(
                 child.0.try_wait().unwrap().is_none(),
                 "the runtime keeps running"
             );
             unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) };
             assert!(within(10, || child.0.try_wait().unwrap().is_some()));
+            if case == "list_unreadable" {
+                assert_eq!(
+                    std::fs::read(pairing.join("membership.json")).unwrap(),
+                    b"not a device list",
+                    "left as it was"
+                );
+                continue;
+            }
             if !damaged {
-                if case == "list_unreadable" {
-                    assert_eq!(
-                        std::fs::read(pairing.join("membership.json")).unwrap(),
-                        b"not a device list",
-                        "left as it was"
-                    );
-                }
                 break;
             }
             let output = std::fs::read_to_string(&log).unwrap();

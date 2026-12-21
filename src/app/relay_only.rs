@@ -1,5 +1,6 @@
 //! Relay only: a paired host (`App::paired_host`: a device list pinned,
-//! device-list files that don't open, or the control feeds on) reaches
+//! device-list files that don't open while a pairing record exists, or the
+//! control feeds on) reaches
 //! Astation only through its relay identity room, never the local
 //! `astation_ws` (the owner's decision of 2026-12-20: Astation dropped its
 //! local Station proxy, #234 7879564098). The connect loop
@@ -58,16 +59,6 @@ impl App {
         self.paired_host = on;
         if on {
             self.drop_local_link_if_relay_only();
-        }
-    }
-
-    /// Astation authenticated the link again (`app/reauth.rs`), its link
-    /// generation moving on from `from`: a drop waiting for that link
-    /// (scheduled before or during the re-authentication) is the same
-    /// link's still.
-    pub(super) fn carry_relay_only_drop(&mut self, from: u64) {
-        if self.relay_only_drop == Some(from) {
-            self.relay_only_drop = Some(self.astation_link_gen);
         }
     }
 

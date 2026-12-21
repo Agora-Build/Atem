@@ -63,9 +63,10 @@ pub enum MenuAction {
 /// Whether this runtime's host is paired as the link rules read it
 /// ([`App::paired_host`]): a host with a device list (`device_list`: one
 /// pinned, whose route proof, custody's puts and Station calls go over the
-/// relay, or device-list files that exist but don't open, which fail
-/// closed: a host that was paired never takes the local link because its
-/// list can't be read), or one that reads its Station's control feed
+/// relay, or device-list files that exist but don't open while a pairing
+/// record exists, which fail closed: a host that was paired never takes the
+/// local link because its list can't be read; see
+/// [`device_list_files_pair`]), or one that reads its Station's control feed
 /// (`HostFeatures::controls`: opted in, or opted out with a control state
 /// kept). Such a host connects only through the relay (the owner's decision
 /// of 2026-12-20: Astation dropped its local Station proxy, #234
@@ -75,6 +76,17 @@ pub fn paired_host_for(
     device_list: bool,
 ) -> bool {
     features.controls || device_list
+}
+
+/// Whether this profile's device-list files pair the host for the link
+/// rules before its list opens (the runtime's start), or where it can't
+/// open one (no profile: config.toml doesn't load): any device-list file
+/// while a pairing record exists. With no record they don't: the local link
+/// is for pairing (`atem pair`, whose ceremony replaces them, as a pin
+/// does), and nothing is paired to protect.
+pub fn device_list_files_pair(pairing: &crate::paths::PairingPaths) -> bool {
+    crate::session_protocol::membership::store::present(&pairing.record)
+        && crate::session_protocol::membership::has_device_list_files(pairing)
 }
 
 pub struct App {
@@ -130,13 +142,20 @@ pub struct App {
     pub host_mode: Option<crate::runtime::host_work::HostMode>,
     /// Inside `atem runtime`, the host is paired as the link rules read it
     /// (see [`paired_host_for`]: a device list pinned, device-list files
-    /// that don't open, or the control feeds on): it connects only through
+    /// that don't open while a pairing record exists, or the control feeds
+    /// on): it connects only through
     /// the relay (the owner's decision of 2026-12-20: Astation dropped its
     /// local Station proxy): the connect loop skips the local step and a
     /// local link up then is dropped (`app/relay_only.rs`). Read when a connect
     /// starts; the broker sets it again at every pass, as a list is pinned
     /// or unpinned (`HostBridge::tick`, `App::set_paired_host`).
     pub paired_host: bool,
+    /// Inside `atem runtime` with no profile (config.toml doesn't load):
+    /// the default profile's pairing files
+    /// (`ProfilePaths::default_paths`), which the broker reads for
+    /// `paired_host` (`device_list_files_pair`), so a broken config.toml
+    /// never opens a paired host's local link.
+    pub link_pairing: Option<crate::paths::PairingPaths>,
     /// The host became able to answer the relay's challenge (a device list
     /// pinned, a held one reconciled) while its relay link may have answered
     /// none: the link reconnects once to prove its route (§R9.7b), when no
@@ -195,6 +214,8 @@ pub struct App {
     /// (`app/relay_only.rs`).
     pub relay_only_drop: Option<u64>,
     station_routing: station_route::Routing,
+    /// The runtime.log lines for stationRoute messages that don't read.
+    station_route_log: station_route::ParseLog,
     /// The unreadable pairing record error last logged by the connect loop
     /// (logged again only when it changes).
     pub pairing_unreadable: Option<String>,
@@ -240,6 +261,7 @@ impl App {
             host_features: Default::default(),
             host_mode: None,
             paired_host: false,
+            link_pairing: None,
             route_reconnect: None,
             identity_reconnect: None,
             verify_hold: None,
@@ -258,6 +280,7 @@ impl App {
             astation_connect_error: None,
             relay_only_drop: None,
             station_routing: station_route::Routing::default(),
+            station_route_log: station_route::ParseLog::default(),
             pairing_unreadable: None,
             service_suspension: None,
             suspension_drop: None,

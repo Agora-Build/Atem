@@ -192,11 +192,7 @@ impl App {
         let upgraded = std::mem::take(&mut self.astation_routed);
         self.astation_connected = true;
         self.astation_connected_at = Some(Instant::now());
-        let previous = self.astation_link_gen;
         self.astation_link_gen += 1;
-        // A paired host's drop of this local link (scheduled before or
-        // during the re-authentication) still applies to it.
-        self.carry_relay_only_drop(previous);
         if upgraded {
             self.astation_connect_error = None;
             eprintln!("atem runtime: r9: Astation authenticated the routed relay link");

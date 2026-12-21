@@ -370,7 +370,12 @@ pub fn load(src: &Sources) -> Result<TrustState> {
 /// The lock every pairing change and every bound apply holds
 /// (`trust_gen.lock`).
 fn lock(src: &Sources) -> Result<TrustLock> {
-    TrustStore::lock(&src.paths.pairing.trust_gen)
+    lock_paths(&src.paths.pairing)
+}
+
+/// [`lock`] by the pairing files alone (no profile needed).
+pub(crate) fn lock_paths(paths: &crate::paths::PairingPaths) -> Result<TrustLock> {
+    TrustStore::lock(&paths.trust_gen)
 }
 
 /// The state at the start of asynchronous work (under the lock). A file

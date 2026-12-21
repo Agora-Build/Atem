@@ -6,6 +6,36 @@ use atem_client::station_route::{Accepted, Message, Request};
 
 const REFRESH: Duration = Duration::from_secs(30);
 
+/// How often one reason a stationRoute message doesn't read is logged.
+const PARSE_LOG_EVERY: Duration = Duration::from_secs(3600);
+
+/// The runtime.log lines for stationRoute messages that don't read (each
+/// is ignored, as before): one per reason an hour, so skew between Atem's
+/// and Astation's builds (a field one side still sends) can be diagnosed.
+/// The reasons are the shared reader's own, a short fixed set.
+#[derive(Default)]
+pub(super) struct ParseLog(std::collections::HashMap<&'static str, Instant>);
+
+impl ParseLog {
+    /// Writes the line for `reason` unless it was written within the hour;
+    /// `true` when it was written now.
+    fn log(&mut self, reason: &'static str, now: Instant) -> bool {
+        if self
+            .0
+            .get(reason)
+            .is_some_and(|at| now.duration_since(*at) < PARSE_LOG_EVERY)
+        {
+            return false;
+        }
+        self.0.insert(reason, now);
+        eprintln!(
+            "atem runtime: ignored a stationRoute message that doesn't read ({reason}); \
+             Atem and Astation may run different builds"
+        );
+        true
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Routing {
     link_gen: u64,
@@ -155,6 +185,34 @@ mod tests {
         assert!(app.connected_retry_at() <= Instant::now());
     }
 
+    /// An offer an older Astation build sends (with the removed host
+    /// policy's `relay_only`) doesn't read: ignored, nothing saved, the
+    /// challenge still pending and the link kept, and logged once an hour
+    /// per reason.
+    #[tokio::test]
+    async fn an_offer_that_does_not_read_is_ignored_and_logged_hourly() {
+        let (mut app, dir, _scope) = connected_relay().await;
+        let mut old: serde_json::Value = serde_json::from_str(&offer(&app)).unwrap();
+        old["data"]["offer"]["relay_only"] = true.into();
+        let text = old.to_string();
+        app.receive_station_route(&text);
+        assert!(!dir.path().join("pairing/station_route.json").exists());
+        assert!(app.station_routing.pending.is_some(), "not spent");
+        assert!(app.astation_connected);
+        let reason = Message::parse(text.as_bytes()).unwrap_err();
+        let now = Instant::now();
+        assert!(!app.station_route_log.log(reason, now), "logged already");
+        assert!(app.station_route_log.log("another reason", now));
+        assert!(
+            app.station_route_log
+                .log(reason, now + PARSE_LOG_EVERY + Duration::from_secs(1)),
+            "again after the hour"
+        );
+        // The offer this build reads still applies.
+        app.receive_station_route(&offer(&app));
+        assert!(dir.path().join("pairing/station_route.json").exists());
+    }
+
     /// A local link (pairing's) reaches no Station: a selection is saved
     /// and acknowledged, and the link stays.
     #[tokio::test]
@@ -260,7 +318,10 @@ impl App {
                 self.astation_reconnect_at = Some(Instant::now() + REFRESH);
                 return;
             }
-            Err(_) => return,
+            Err(reason) => {
+                self.station_route_log.log(reason, Instant::now());
+                return;
+            }
         };
         if matches!(message, Message::Changed { .. }) {
             let due = self
