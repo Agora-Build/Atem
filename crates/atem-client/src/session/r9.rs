@@ -1246,6 +1246,11 @@ pub enum Incoming {
     UnlockPending(Box<crate::session::unlock::UnlockPending>),
     /// An `unlock_result` (H→C), the answer to `unlock_answer`.
     UnlockResult(crate::session::unlock::UnlockResult),
+    /// A `key_info` (H→C), the answer to `key_get` (K delivery, feature
+    /// `host.keys`).
+    KeyInfo(Box<crate::session::keys::KeyInfo>),
+    /// A `key_put_result` (H→C), the answer to `key_put`.
+    KeyPutResult(crate::session::keys::KeyPutResult),
     /// Any other message (r8's session ops, terminal-v1, chat-v1).
     Other,
 }
@@ -1297,6 +1302,12 @@ impl Incoming {
             )),
             "unlock_result" => {
                 Incoming::UnlockResult(crate::session::unlock::UnlockResult::from_data(data)?)
+            }
+            "key_info" => {
+                Incoming::KeyInfo(Box::new(crate::session::keys::KeyInfo::from_data(data)?))
+            }
+            "key_put_result" => {
+                Incoming::KeyPutResult(crate::session::keys::KeyPutResult::from_data(data)?)
             }
             _ => Incoming::Other,
         })

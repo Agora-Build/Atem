@@ -150,6 +150,12 @@ pub enum Need {
     /// with a P-256 `auth_key`), as for `host_enc_key_get`. A service or a
     /// browser never is.
     Unlock,
+    /// `key_get` and `key_put` (K delivery's carrier, e2e-encryption.md "K
+    /// rotation v2 (#234)", feature `host.keys`): a `native` member; the host
+    /// also checks that it is a custodian at its committed head when it
+    /// handles the request ([`crate::session::keys::may_keys`]), as for the
+    /// unlock ops. A service or a browser never is.
+    Keys,
 }
 
 impl Need {
@@ -186,6 +192,7 @@ impl Need {
             ("session", "alert_list") => Need::Alerts,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
             ("session", "unlock_get" | "unlock_answer") => Need::Unlock,
+            ("session", "key_get" | "key_put") => Need::Keys,
             // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md
             // §4): listing and browsing them, and choosing or creating one
             // with `host_launch`, need what launching needs; deleting one
@@ -810,7 +817,11 @@ impl Authority {
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
             (
                 _,
-                Need::ControlRecords | Need::HostEncKey | Need::HostSendersStatus | Need::Unlock,
+                Need::ControlRecords
+                | Need::HostEncKey
+                | Need::HostSendersStatus
+                | Need::Unlock
+                | Need::Keys,
             ) => self.client_kind == ClientKind::Native,
             (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
             (None, Need::Seen) => control,

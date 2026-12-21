@@ -456,6 +456,7 @@ impl AwaitWelcome {
             host_enc_key: HashSet::new(),
             host_enc_key_new: HashMap::new(),
             unlock: HashMap::new(),
+            keys: HashMap::new(),
             host_senders_status: None,
             channel: self.channel,
             authorization_deadline: now_ms + lifetime,
@@ -576,6 +577,14 @@ enum UnlockAsked {
     Answer(Box<crate::session::unlock::UnlockAnswer>),
 }
 
+/// A K delivery op awaiting its answer (`key_get` its `key_info`,
+/// `key_put` its `key_put_result`), as sent.
+#[derive(Debug, Clone)]
+enum KeysAsked {
+    Get(crate::session::keys::KeyGet),
+    Put(Box<crate::session::keys::KeyPut>),
+}
+
 /// A welcomed attachment: the channel, the `welcome`, and r8's machines.
 pub struct Attached {
     host_work: HashMap<String, crate::session::host_work::Request>,
@@ -590,6 +599,8 @@ pub struct Attached {
     /// `unlock_get` and `unlock_answer` requests awaiting their answers, by
     /// `id`.
     unlock: HashMap<String, UnlockAsked>,
+    /// `key_get` and `key_put` requests awaiting their answers, by `id`.
+    keys: HashMap<String, KeysAsked>,
     host_senders_status: Option<String>,
     channel: Channel,
     welcome: Welcome,
@@ -750,6 +761,11 @@ impl Attached {
         if message["type"] == "session" && data["op"] == "unlock_answer" {
             return self.send_unlock_message(message, None, now_ms);
         }
+        if message["type"] == "session"
+            && matches!(data["op"].as_str(), Some("key_get" | "key_put"))
+        {
+            return self.send_keys_message(message, now_ms);
+        }
         if message["type"] == "session" && data["op"] == "control_records" {
             return self.send_control_records_message(message, now_ms);
         }
@@ -850,6 +866,7 @@ impl Attached {
             || self.host_enc_key.contains(id)
             || self.host_enc_key_new.contains_key(id)
             || self.unlock.contains_key(id)
+            || self.keys.contains_key(id)
     }
 
     /// `list`: the registry snapshot (and subscribes to changes).
@@ -1362,6 +1379,69 @@ impl Attached {
         Ok(frame)
     }
 
+    /// `key_get`: a custodian asks what the host holds and needs
+    /// ([`crate::session::keys::key_get`]; e2e-encryption.md "K rotation v2
+    /// (#234)"), told by its `key_needed` hint. Only to a host that
+    /// advertised `host.keys` ("host feature not available" otherwise:
+    /// nothing is sealed). The answer, a `key_info` echoing this request's
+    /// `id` and naming the welcome's `atem_device_id` (one naming another
+    /// device is a malformed host message), arrives as a `session`
+    /// [`Event::Family`] message (read it with
+    /// [`crate::session::keys::KeyInfo::from_data`]).
+    pub fn send_key_get(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
+        let id = new_id();
+        let frame = self.send_keys_message(&crate::session::keys::key_get(&id), now_ms)?;
+        Ok((id, frame))
+    }
+
+    /// `key_put`: a custodian's state and grants for the host
+    /// ([`crate::session::keys::key_put`]), at least one item, at most 8
+    /// grants. Only to a host that advertised `host.keys`. The answer, a
+    /// `key_put_result` echoing this request's `id` with one result per item,
+    /// arrives as a `session` [`Event::Family`] message (read it with
+    /// [`crate::session::keys::KeyPutResult::from_data`]). After a lost
+    /// result, send the same items again (a fresh `id`): the host judges
+    /// them again and answers `duplicate` for what applied.
+    pub fn send_key_put(
+        &mut self,
+        state: Option<&crate::account_key::SignedStatement>,
+        grants: &[crate::account_key::KGrantWire],
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let id = new_id();
+        let frame =
+            self.send_keys_message(&crate::session::keys::key_put(&id, state, grants), now_ms)?;
+        Ok((id, frame))
+    }
+
+    /// A `key_get` or `key_put` message, however it was built: read as the
+    /// host reads it, sent only to a host that advertised `host.keys` and
+    /// tracked until its answer comes ([`Attached::on_frame`] takes no
+    /// answer nobody asked for). At most 64 wait at once.
+    fn send_keys_message(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
+        use crate::session::keys::{KeyGet, KeyPut, keys_allowed};
+        if !keys_allowed(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        let plain = message.to_string();
+        let (id, asked) = if message["data"]["op"] == "key_get" {
+            let get = KeyGet::decode(plain.as_bytes()).map_err(ConnectError::Request)?;
+            (get.id.clone(), KeysAsked::Get(get))
+        } else {
+            let put = KeyPut::decode(plain.as_bytes()).map_err(ConnectError::Request)?;
+            (put.id.clone(), KeysAsked::Put(Box::new(put)))
+        };
+        if self.id_pending(&id) {
+            return Err(ConnectError::Request("duplicate key request id"));
+        }
+        if self.keys.len() >= 64 {
+            return Err(ConnectError::Request("too many key requests"));
+        }
+        let frame = self.seal(message, now_ms)?;
+        self.keys.insert(id, asked);
+        Ok(frame)
+    }
+
     /// Opens one record and runs it through the machines. A failed record
     /// closes the channel (`ConnectError::Channel`).
     pub fn on_frame(&mut self, frame: &[u8], now_ms: u64) -> Result<Vec<Event>, ConnectError> {
@@ -1490,6 +1570,42 @@ impl Attached {
                     request: None,
                 })]);
             }
+            Incoming::KeyInfo(info) => {
+                let bound = matches!(
+                    self.keys.get(&info.re),
+                    Some(KeysAsked::Get(get)) if info.answers(get)
+                );
+                if !bound {
+                    return Err(ConnectError::Malformed("unbound key answer"));
+                }
+                self.keys.remove(&info.re);
+                // The host's own device: a grant is sealed to what it names.
+                if info.device_id != self.welcome.atem_device_id {
+                    return Err(ConnectError::Malformed("a key_info of another device"));
+                }
+                return Ok(vec![Event::Family(FamilyMessage {
+                    family: "session".into(),
+                    data: Some(info.to_json()["data"].clone()),
+                    binding: None,
+                    request: None,
+                })]);
+            }
+            Incoming::KeyPutResult(result) => {
+                let bound = matches!(
+                    self.keys.get(&result.re),
+                    Some(KeysAsked::Put(put)) if result.answers(put)
+                );
+                if !bound {
+                    return Err(ConnectError::Malformed("unbound key answer"));
+                }
+                self.keys.remove(&result.re);
+                return Ok(vec![Event::Family(FamilyMessage {
+                    family: "session".into(),
+                    data: Some(result.to_json()["data"].clone()),
+                    binding: None,
+                    request: None,
+                })]);
+            }
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {
                     self.host_work.remove(re);
@@ -1497,6 +1613,7 @@ impl Attached {
                     self.host_enc_key.remove(re);
                     self.host_enc_key_new.remove(re);
                     self.unlock.remove(re);
+                    self.keys.remove(re);
                     if self.host_senders_status.as_ref() == Some(re) {
                         self.host_senders_status = None;
                     }
