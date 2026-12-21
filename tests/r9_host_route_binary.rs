@@ -15,7 +15,9 @@
 //! - an `ok` that isn't for this link's proof (before the challenge,
 //!   another host, a head the host doesn't hold, a late one on a retried
 //!   link) is ignored and never holds the link;
-//! - `host_route_refused` closes it and the runtime retries;
+//! - `host_route_refused` closes it and the runtime retries (`unknown_host`
+//!   in a row more slowly, and `atem status` says the Station doesn't hold
+//!   the host);
 //! - a held host answers no challenge;
 //! - with Astation in the room challenging first (`Reply::AstationFirst`),
 //!   an `ok` that arrives during the authentication (before or after
@@ -822,6 +824,35 @@ fn a_refused_route_is_closed_and_retried() {
     assert!(rig.event(Duration::from_secs(12)).is_none(), "held");
     let log = rig.runtime_log();
     assert!(log.contains("host_route refused: unknown_host"), "{log}");
+}
+
+/// Astation's note (#120 7908054663 item 2): a relay that keeps refusing
+/// this host's route `unknown_host` (the Station's list no longer holds
+/// it; the host's own list hasn't caught up): `atem status` says so, and
+/// the retries slow, 30 s, then 60 s.
+#[test]
+fn a_relay_that_doesnt_know_the_host_is_shown_and_retried_slower() {
+    const SAYS: &str = "the Station says this host isn't on the device list (removed?); re-pair: atem unpair, then atem pair";
+    let rig = Rig::start(false, |_, _| Reply::Refused("unknown_host"));
+    rig.proof(1, Duration::from_secs(20));
+    rig.closed(1, Duration::from_secs(5));
+    within("the status to say so", || rig.status().contains(SAYS));
+    rig.proof(2, RETRY + Duration::from_secs(15));
+    rig.closed(2, Duration::from_secs(5));
+    let refused = Instant::now();
+    assert!(
+        rig.event(Duration::from_secs(50)).is_none(),
+        "the second refusal's retry waits 60 s\n{}",
+        rig.runtime_log()
+    );
+    rig.proof(3, Duration::from_secs(25));
+    assert!(refused.elapsed() >= Duration::from_secs(58));
+    let log = rig.runtime_log();
+    assert!(
+        log.contains(&format!("relay: {SAYS}; next try in 60 s")),
+        "{log}"
+    );
+    assert!(rig.status().contains(SAYS));
 }
 
 /// (b): an `ok` before the challenge holds nothing: the link is dropped at

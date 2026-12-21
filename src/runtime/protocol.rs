@@ -458,6 +458,11 @@ pub struct RuntimeStatus {
     /// design III.5, `app/suspension.rs`), until it is lifted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspended: Option<String>,
+    /// The relay's latest answer to this host's route proof was
+    /// `unknown_host`, and no link came up since (`app/retry.rs`): `atem
+    /// status` says the Station doesn't hold this host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown_host: bool,
     /// A device list is pinned and usable (`HostBridge::list_pinned`): the
     /// only way remote sessions are served, over r9 channels.
     #[serde(default)]

@@ -2,6 +2,7 @@ pub mod hosted;
 pub mod op_route;
 mod reauth;
 mod relay_only;
+pub(crate) mod retry;
 mod station_route;
 pub mod suspension;
 #[cfg(test)]
@@ -200,6 +201,9 @@ pub struct App {
     /// Uses `Instant` (monotonic clock — pauses during system sleep on both Linux and macOS),
     /// so retries only fire when the device is actively awake. No battery drain while sleeping.
     pub astation_reconnect_at: Option<Instant>,
+    /// The failed connects since the last link came up, for the retry's
+    /// pace (`app/retry.rs`).
+    pub(crate) connect_retry: retry::ConnectRetry,
     /// Deadline of a re-authentication proof sent over the open socket that
     /// Astation has not accepted yet (see `app/reauth.rs`).
     pub astation_reauth: Option<Instant>,
@@ -275,6 +279,7 @@ impl App {
             agent_panel_selected: 0,
             astation_connect_rx: None,
             astation_reconnect_at: None,
+            connect_retry: retry::ConnectRetry::default(),
             astation_reauth: None,
             op_route: None,
             astation_connect_error: None,
@@ -609,6 +614,8 @@ impl App {
 
             // Local unavailable or not allowed: the paired Astation's
             // identity room on the relay (no pairing, no relay connection).
+            // The relay's own answer, typed: a suspension, or a refusal
+            // that paces the retries (`app/retry.rs`).
             let mut suspended = None;
             if let Some(relay_code) = room {
                 let mut relay_client = crate::websocket_client::AstationClient::new()
@@ -632,10 +639,13 @@ impl App {
                     {
                         suspended = Some(error);
                     }
+                    Err(error) if retry::Failure::of(&error) != retry::Failure::Other => {
+                        suspended = Some(error);
+                    }
                     Err(error) => note(error),
                 }
             }
-            // The suspension first, carrying the local link's session
+            // The relay's answer first, carrying the local link's session
             // advice, if any, for a pairing or unlock waiting for the link
             // (review L10).
             if let Some(error) = suspended {
@@ -681,6 +691,7 @@ impl App {
                     self.astation_client = client;
                     self.astation_routed = true;
                     self.astation_routed_at = Some(Instant::now());
+                    self.connect_retry.linked();
                     self.astation_link_gen += 1;
                     self.r9_channel_gen += 1;
                     self.astation_connect_error = None;
@@ -714,6 +725,7 @@ impl App {
                     self.astation_client = client;
                     self.astation_connected = true;
                     self.astation_connected_at = Some(Instant::now());
+                    self.connect_retry.linked();
                     self.astation_link_gen += 1;
                     self.r9_channel_gen += 1;
                     self.astation_connect_error = None;
@@ -737,12 +749,15 @@ impl App {
                     self.astation_connect_error = error
                         .downcast_ref::<crate::runtime::ops::SessionAdvice>()
                         .map(|advice| advice.0.clone());
-                    // Connection failed — schedule background retry every 30s.
-                    // Instant is monotonic and pauses during system sleep, so the timer
-                    // only counts awake time — no battery drain while the device sleeps.
+                    // Connection failed — schedule a background retry, every
+                    // 30 s, slower while the relay refuses this host's route
+                    // `unknown_host` (`app/retry.rs`). Instant is monotonic and
+                    // pauses during system sleep, so the timer only counts
+                    // awake time — no battery drain while the device sleeps.
                     self.astation_connect_rx = None;
-                    self.astation_reconnect_at =
-                        Some(Instant::now() + std::time::Duration::from_secs(30));
+                    let failure = retry::Failure::of(&error);
+                    let wait = self.connect_retry.failed(failure);
+                    self.astation_reconnect_at = Some(Instant::now() + wait);
                     let unreadable = self
                         .astation_connect_error
                         .clone()
@@ -763,6 +778,14 @@ impl App {
                         // retry, set above.
                         self.pairing_unreadable = None;
                         self.suspended_at_connect(suspended);
+                    } else if failure == retry::Failure::UnknownHost {
+                        self.pairing_unreadable = None;
+                        let text = crate::session_protocol::membership::HOST_UNKNOWN_TO_STATION;
+                        eprintln!(
+                            "atem runtime: relay: {text}; next try in {} s",
+                            wait.as_secs()
+                        );
+                        self.status_message = Some(format!("Astation: {text}"));
                     } else {
                         self.pairing_unreadable = None;
                         self.status_message = Some(
@@ -776,8 +799,8 @@ impl App {
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     // Task dropped without sending — treat as failure, schedule retry
                     self.astation_connect_rx = None;
-                    self.astation_reconnect_at =
-                        Some(Instant::now() + std::time::Duration::from_secs(30));
+                    let wait = self.connect_retry.failed(retry::Failure::Other);
+                    self.astation_reconnect_at = Some(Instant::now() + wait);
                 }
             }
         }
@@ -841,6 +864,12 @@ impl App {
                 AstationMessage::RelayTooLarge(bytes) => self.relay_dropped(bytes),
                 AstationMessage::HostRouteRefused(code) => {
                     self.drop_astation_link(format!("The relay refused this host's route ({code}); reconnecting"));
+                    // `unknown_host` paces the reconnect (`app/retry.rs`).
+                    let failure = retry::Failure::of_code(&code);
+                    let wait = self.connect_retry.failed(failure);
+                    if failure == retry::Failure::UnknownHost {
+                        self.astation_reconnect_at = Some(Instant::now() + wait);
+                    }
                 }
                 _ => {}
             }

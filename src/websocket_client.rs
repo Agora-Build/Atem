@@ -713,6 +713,11 @@ pub struct AstationClient {
     /// does, so one recorded there is never read and goes with its client
     /// (each connect has a fresh one).
     connect_suspension: Option<String>,
+    /// The relay's `host_route_refused` code read while a relay identity
+    /// link's connect waited for Astation (`route_wait`): a connect that
+    /// then fails fails with it ([`RouteRefusedError`]), so the App paces
+    /// its retries (`app/retry.rs`).
+    connect_refusal: Option<String>,
     /// The names the runtime announces (`HostFeatures::announced`, as its
     /// start decided them: `host.senders` with the `[host_senders]` opt-in
     /// or the debug hook, `host.native_mail` with `host.delegated`,
@@ -752,6 +757,25 @@ impl std::fmt::Display for ServiceSuspendedError {
 }
 
 impl std::error::Error for ServiceSuspendedError {}
+
+/// The relay refused this host's route proof (`host_route_refused`, the
+/// verifier's code) on a relay identity link's connect: the connect fails
+/// with it. `unknown_host` (the Station's device list doesn't hold this
+/// host: removed, this host's own list not caught up) slows the App's
+/// retries and is shown by `atem status` (`app/retry.rs`; Astation's note,
+/// #120 7908054663 item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRefusedError {
+    pub code: String,
+}
+
+impl std::fmt::Display for RouteRefusedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the relay refused this host's route ({})", self.code)
+    }
+}
+
+impl std::error::Error for RouteRefusedError {}
 
 /// The relay's verdict while the connect path waits for Astation (§R9.7b).
 #[derive(Default)]
@@ -868,6 +892,7 @@ impl AstationClient {
             route_wait: None,
             routed_auth: None,
             connect_suspension: None,
+            connect_refusal: None,
             announce: Vec::new(),
             mailbox_bound: false,
             station_messages: false,
@@ -1756,7 +1781,7 @@ impl AstationClient {
                 Ok(())
             }
             AstationMessage::HostRouteRefused(code) => {
-                Err(anyhow!("the relay refused this host's route ({code})"))
+                Err(anyhow::Error::new(RouteRefusedError { code }))
             }
             auth_required => {
                 self.route_wait = Some(RouteWait {
@@ -1819,6 +1844,9 @@ impl AstationClient {
             }),
         )
         .await;
+        if let Ok(Some(AstationMessage::HostRouteRefused(code))) = &verdict {
+            self.connect_refusal = Some(code.clone());
+        }
         matches!(verdict, Ok(Some(AstationMessage::HostRouted)))
     }
 
@@ -2340,8 +2368,9 @@ impl AstationClient {
                         }
                         continue;
                     }
-                    AstationMessage::HostRouteRefused(_) => {
+                    AstationMessage::HostRouteRefused(ref code) => {
                         wait.verdict = Some(false);
+                        self.connect_refusal = Some(code.clone());
                         continue;
                     }
                     // The connect is doomed (III.5): no more waiting for
@@ -2707,6 +2736,7 @@ impl AstationClient {
         let ws_url = relay_ws_url(&ws_scheme, identity_code, &atem_id);
         self.route_link = Some((identity_code.to_string(), atem_id.clone()));
         self.routed = None;
+        self.connect_refusal = None;
         self.connect_raw(&ws_url).await?;
 
         // Send hello to announce ourselves and trigger Astation to send credentials
@@ -2734,12 +2764,19 @@ impl AstationClient {
         // the link was being authenticated fails the connect, typed, with
         // its text (even if Astation accepted the link meanwhile: the
         // Station closes it).
-        let result = match self.connect_suspension.take() {
-            Some(text) => Err(anyhow::Error::new(ServiceSuspendedError {
+        // Else the relay refused the route while Astation authenticated the
+        // link, and the connect failed: with the refusal, unless the saved
+        // session was the problem (its advice is the user's next step).
+        let refusal = self.connect_refusal.take();
+        let result = match (self.connect_suspension.take(), refusal, result) {
+            (Some(text), _, _) => Err(anyhow::Error::new(ServiceSuspendedError {
                 text,
                 origin: atem_client::station_route::normalize_relay(relay_url).ok(),
             })),
-            None => result,
+            (None, Some(code), Err(error)) if error.downcast_ref::<SessionError>().is_none() => {
+                Err(anyhow::Error::new(RouteRefusedError { code }))
+            }
+            (None, _, result) => result,
         };
         if result.is_err() {
             self.abort_transport();
