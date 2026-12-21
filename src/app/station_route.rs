@@ -155,7 +155,7 @@ mod tests {
     #[tokio::test]
     async fn station_route_migration_survives_reauthentication_and_waits_for_an_operation() {
         let (mut app, _dir, _scope) = connected_relay().await;
-        let operation = app.open_op_route(false).unwrap();
+        let operation = app.open_op_route().unwrap();
         app.receive_station_route(&offer(&app));
         app.check_station_switch();
         assert!(

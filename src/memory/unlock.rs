@@ -1,21 +1,20 @@
 //! The CLI side of `atem cred …` and what unlock custody's unlock shares
 //! (e2e-encryption.md "Unlock custody (#234)": the unlock itself is
-//! `custody_unlock.rs`'s): the Astation link's encryption messages, a
-//! missing `K` asked for after an unlock, the key files' problems, `atem
-//! cred lock`. v1's unlock through the home Astation and its storage-key
+//! `custody_unlock.rs`'s): the Astation link it runs on, the key files'
+//! problems, `atem cred lock`. The link's `K` messages (`encryptionMode`,
+//! `keyGrant`, `keyRequest`) are retired with K rotation v2: a manager
+//! delivers `K` over the host's channel (`host.keys`). v1's unlock through the home Astation and its storage-key
 //! escrow (`storageKey*`) are retired at unlock custody's cutover (owner
 //! decision 2026-12-16). The storage key never passes through here in plain
 //! form. Every agent call runs on a blocking thread (`cred_agent::blocking`):
 //! the client's socket I/O must not stall the runtime.
 use anyhow::{Result, anyhow, bail};
-use std::sync::Arc;
 use std::time::Duration;
 
-use crate::memory::cred_agent::{CredAgentApi, LOCKED, RESET, blocking, running_agent};
+use crate::memory::cred_agent::{CredAgentApi, RESET, blocking, running_agent};
 use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::storage_key::SealedDeviceKeys;
 use crate::memory::trust::TrustStore;
-use crate::memory::verification::key_needed;
 use crate::paths::CredPaths;
 use crate::runtime::protocol::PrintLevel;
 use crate::websocket_client::{AstationClient, AstationMessage};
@@ -27,9 +26,6 @@ pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) trait AstationLink {
     async fn send(&mut self, message: AstationMessage) -> Result<()>;
     async fn recv(&mut self) -> Option<AstationMessage>;
-    /// Applies a signed `encryptionMode` or `keyGrant` (checked against the
-    /// pinned keys) and returns its status line; `None` for other traffic.
-    async fn apply_encryption(&mut self, message: &AstationMessage) -> Result<Option<String>>;
     /// Shows a line to the user (the runtime sends it to the CLI that asked).
     fn print(&mut self, level: PrintLevel, text: &str) {
         match level {
@@ -46,10 +42,6 @@ impl AstationLink for AstationClient {
 
     async fn recv(&mut self) -> Option<AstationMessage> {
         self.recv_message_async().await
-    }
-
-    async fn apply_encryption(&mut self, message: &AstationMessage) -> Result<Option<String>> {
-        self.handle_encryption_message(message).await
     }
 }
 
@@ -88,65 +80,6 @@ pub(crate) fn shown(text: &str) -> String {
         .take(200)
         .collect()
 }
-
-/// Applies an encryption message (`encryptionMode`, `keyGrant`) and prints
-/// what it did. Astation sends them right after connect, so they arrive while
-/// atem waits for something else; dropped, the device would keep a stale
-/// mode. A grant that arrives while the keys are locked is ignored and asked
-/// for again once they are unlocked (`request_missing_key`).
-pub(crate) async fn apply_encryption_message<L: AstationLink>(link: &mut L, message: &AstationMessage) {
-    match link.apply_encryption(message).await {
-        // "…locked; run `atem cred unlock`" is noise here: this is the
-        // unlock, and it asks for a missing key once the keys are unlocked.
-        Ok(Some(status)) if status.contains(LOCKED) => {}
-        // Handled, nothing new to say (a repeat of what the device already does).
-        Ok(Some(status)) if status.is_empty() => {}
-        Ok(Some(status)) => link.print(PrintLevel::Info, &shown(&status)),
-        Ok(None) => {}
-        Err(error) => link.print(
-            PrintLevel::Warn,
-            &format!(
-                "⚠️  Ignored an encryption message: {}",
-                shown(&format!("{error:#}"))
-            ),
-        ),
-    }
-}
-
-/// The next message `wanted` accepts within `wait`, applying encryption
-/// messages on the way and skipping other unrelated traffic and replies
-/// `wanted` rejects (stale or forged ones).
-async fn next_reply<L: AstationLink>(
-    link: &mut L,
-    wait: Duration,
-    waiting_for: &str,
-    mut wanted: impl FnMut(&AstationMessage) -> bool,
-) -> Result<AstationMessage> {
-    let next = async {
-        loop {
-            match link.recv().await {
-                Some(message) if wanted(&message) => return Ok(message),
-                Some(message) => apply_encryption_message(link, &message).await,
-                None => bail!("Astation's connection closed before it answered"),
-            }
-        }
-    };
-    tokio::time::timeout(wait, next)
-        .await
-        .map_err(|_| anyhow!(NoAnswer(waiting_for.to_string())))?
-}
-
-/// Astation sent nothing `next_reply` accepts before the wait ran out.
-#[derive(Debug)]
-pub struct NoAnswer(pub String);
-
-impl std::fmt::Display for NoAnswer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "timed out waiting for Astation {}", self.0)
-    }
-}
-
-impl std::error::Error for NoAnswer {}
 
 /// What is wrong with this device's key files, when it has a verified home
 /// Astation and they can't be unlocked as they are (the fix is the reset).
@@ -273,71 +206,6 @@ pub(crate) async fn unlock_command(src: &crate::profile::Sources) -> Result<()> 
         Default::default(),
     )
     .await
-}
-
-/// The newest signed state for `home`'s account is `enabling` or
-/// `disabling`: this device's part of the migration may not be reported yet.
-pub(crate) fn migration_pending(trust: &TrustStore, home: &str) -> Result<bool> {
-    Ok(matches!(
-        crate::memory::verification::effective_state(trust, home)?,
-        Some((_, Some(state)))
-            if matches!(state.mode, crate::memory::crypto::EncryptionMode::Enabling | crate::memory::crypto::EncryptionMode::Disabling)
-    ))
-}
-
-/// How long to wait for `K` after a `keyRequest`.
-const KEY_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// After an unlock: when the newest signed state needs `K` and the agent
-/// doesn't hold it (a grant that arrived while the keys were locked was
-/// ignored, or the state itself only arrived during the unlock), asks the
-/// home Astation for it with the device key it pinned and installs the
-/// grant. Nothing is asked when no signed state needs `K`.
-pub(crate) async fn request_missing_key<L: AstationLink>(
-    link: &mut L,
-    agent: &Arc<dyn CredAgentApi>,
-    paths: &CredPaths,
-    home: &str,
-) -> Result<()> {
-    let public_key = {
-        let (agent, paths, home) = (agent.clone(), paths.clone(), home.to_string());
-        blocking(move || {
-            if !key_needed(&paths, agent.as_ref(), &home)? {
-                return Ok(None);
-            }
-            let trust = TrustStore::load_from(&paths.trust)?;
-            Ok(Some(
-                trust
-                    .verified(&home)
-                    .ok_or_else(|| anyhow!("this device isn't verified with its home Astation"))?
-                    .device_pub
-                    .clone(),
-            ))
-        })
-        .await?
-    };
-    let Some(public_key) = public_key else {
-        return Ok(());
-    };
-    link.send(AstationMessage::KeyRequest { public_key })
-        .await?;
-    link.print(PrintLevel::Info, "Encryption key requested from Astation…");
-    let grant = next_reply(link, KEY_TIMEOUT, "to send the encryption key", |message| {
-        matches!(message, AstationMessage::KeyGrant { .. })
-    })
-    .await;
-    match grant {
-        Ok(grant) => apply_encryption_message(link, &grant).await,
-        Err(error) if error.downcast_ref::<NoAnswer>().is_some() => link.print(
-            PrintLevel::Warn,
-            "⚠️  Astation didn't send the key yet; it arrives on a later connection.",
-        ),
-        Err(error) => link.print(
-            PrintLevel::Warn,
-            &format!("⚠️  {}", shown(&format!("{error:#}"))),
-        ),
-    }
-    Ok(())
 }
 
 #[cfg(test)]

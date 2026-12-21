@@ -202,6 +202,29 @@ pub(crate) fn removed_op_detail(text: &str) -> Option<&'static str> {
         .then_some(crate::app::hosted::REMOVED_OP)
 }
 
+/// The link's `K` messages of build step 2b, retired with K rotation v2 (no
+/// compatibility: a manager delivers `K` over the host's own channel,
+/// `host.keys`, e2e-encryption.md "K rotation v2 (#234)"): an incoming one
+/// is dropped unread, the first of each kind on a socket with one line (the
+/// runtime's link: runtime.log).
+pub(crate) const RETIRED_KEY_OPS: &[&str] = &[
+    "encryptionMode",
+    "keyGrant",
+    "keyRequest",
+    "encryptionMigrationComplete",
+];
+
+/// The retired `K` message `text` is, if it is one (its `type`).
+pub(crate) fn retired_key_op(text: &str) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Peek {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+    let kind = serde_json::from_str::<Peek>(text).ok()?.kind?;
+    RETIRED_KEY_OPS.iter().copied().find(|op| *op == kind)
+}
+
 /// The link's WebSocket limits: no message (or frame) larger than the
 /// §R9.7a envelope bound plus a margin is ever buffered; a larger one
 /// ends the link (tungstenite's default would be 64 MiB).
@@ -456,26 +479,6 @@ pub enum AstationMessage {
     #[serde(skip)]
     PairingInvalid { reason: String },
 
-    /// Astation → Atem: the account's encryption mode, as a signed
-    /// `atem-account-state-v1` statement. Messages without one are ignored.
-    #[serde(rename = "encryptionMode")]
-    EncryptionMode {
-        #[serde(default)]
-        account_state: Option<crate::memory::statements::SignedWire>,
-    },
-
-    /// Atem → Astation: a verified device asks for `K`; `public_key` is its
-    /// base64 X25519 device key, which Astation checks against its pin.
-    #[serde(rename = "keyRequest")]
-    KeyRequest { public_key: String },
-
-    /// Astation → Atem: `K` sealed to this device with a signed grant.
-    #[serde(rename = "keyGrant")]
-    KeyGrant {
-        #[serde(default)]
-        grant: Option<crate::memory::grant::GrantWire>,
-    },
-
     /// Atem → Astation: start device verification with a commitment to keys
     /// atem hasn't revealed yet. All values base64.
     #[serde(rename = "verifyCommit")]
@@ -523,14 +526,19 @@ pub enum AstationMessage {
         host_enc_key: crate::pair_verify::RevealHostEncKey,
     },
 
-    /// Astation → Atem: after Touch ID, the signed device certificate, the
-    /// signed account state, and signed grants (`K` when it exists).
+    /// Astation → Atem: after Touch ID, the signed device certificate and,
+    /// K rotation v2 (e2e-encryption.md "K rotation v2 (#234)",
+    /// "`deviceVerified`"), a manager's `atem-account-state-v2` (absent for
+    /// an account with no `k_backup` yet) and its `atem-grant-v2`s, each as
+    /// its wire JSON, read strictly by the shared core when the cred agent
+    /// judges them (`key_put`'s items; a malformed one `refused`).
     #[serde(rename = "deviceVerified")]
     DeviceVerified {
         device_verified: crate::memory::statements::SignedWire,
-        account_state: crate::memory::statements::SignedWire,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_state: Option<serde_json::Value>,
         #[serde(default)]
-        grants: Vec<crate::memory::grant::GrantWire>,
+        grants: Vec<serde_json::Value>,
         /// r9: `{"entries": [...]}`, the device list from its genesis to
         /// the `add_host` naming this host (§R9.2 "Pairing").
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,9 +589,6 @@ pub enum AstationMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unlock_id: Option<serde_json::Value>,
     },
-
-    #[serde(rename = "encryptionMigrationComplete")]
-    EncryptionMigrationComplete { mode: String, kid: String, completion: crate::memory::statements::SignedWire },
 
 }
 
@@ -636,10 +641,6 @@ pub struct AstationClient {
     /// The newest challenge answered on this socket, as (astation_id,
     /// challenge): a repeat of it is spent and is not answered again.
     answered_challenge: Option<(String, String)>,
-    /// Encryption messages held until they can be applied: ones that arrived
-    /// before Astation said who it is (a pairing-code relay connection never
-    /// authenticates), or during device verification.
-    held_encryption: Vec<AstationMessage>,
     /// The profile whose pairing errors advise on (`with_profile`); `None`
     /// is this user's profile.
     profile: Option<crate::profile::Sources>,
@@ -658,9 +659,6 @@ pub struct AstationClient {
     /// The cred agent encryption messages and reports use (`with_agent`);
     /// `None` is this user's agent.
     agent: Option<std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>>,
-    /// A handle for one runtime operation (`op_view`): it waits for a
-    /// migration the link is finishing instead of skipping its own.
-    is_op_view: bool,
     /// How this client reached Astation, once connected (`atem status`).
     via: Option<LinkVia>,
     relay_origin: Option<String>,
@@ -801,20 +799,6 @@ pub(crate) fn relay_label(relay_url: &str, atem_id: &str) -> String {
     }
 }
 
-/// One encryption migration at a time per profile: the runtime's link and
-/// an operation on it may both be asked to finish one. Keyed by the
-/// profile's cred directory (`CredPaths::dir`), so profiles that share a
-/// process (one temp profile per test) never wait on or skip for each other.
-/// A runtime serves one profile, so the map holds one entry there and is
-/// never pruned.
-pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-    static LOCKS: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(cred.dir.clone()).or_default().clone()
-}
-
 /// Why a connection couldn't authenticate with the saved session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionProblem {
@@ -849,16 +833,6 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
-/// Shown when a signed account state or key grant changed this device's
-/// encryption mode or key id and needed no migration.
-pub const ENCRYPTION_STATE_UPDATED: &str = "Account encryption state updated";
-
-/// Status of an encryption message held for later; internal, not shown.
-pub const HOLDING_ENCRYPTION: &str = "Holding an encryption message until Astation's identity is known";
-
-/// At most this many held encryption messages are kept (the newest).
-const MAX_HELD_ENCRYPTION: usize = 16;
-
 impl AstationClient {
     pub fn new() -> Self {
         Self {
@@ -876,13 +850,11 @@ impl AstationClient {
             socket_id: 0,
             connected_astation_id: None,
             answered_challenge: None,
-            held_encryption: Vec::new(),
             profile: None,
             capture: None,
             pairing_notice: None,
             pairing_attempt: None,
             agent: None,
-            is_op_view: false,
             via: None,
             relay_origin: None,
             host_route: None,
@@ -1023,7 +995,6 @@ impl AstationClient {
         view.profile = self.profile.clone();
         view.capture = self.capture.clone();
         view.agent = self.agent.clone();
-        view.is_op_view = true;
         (view, tx)
     }
 
@@ -1495,6 +1466,8 @@ impl AstationClient {
         let station_messages = self.station_messages;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
+        // The retired `K` messages logged on this socket (one line each).
+        let mut retired_seen: std::collections::BTreeSet<&'static str> = Default::default();
         // The peer's close code, once the reader read its close frame.
         let close_code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
         self.peer_close = Some(close_code.clone());
@@ -1577,6 +1550,14 @@ impl AstationClient {
                             }
                             None if removed_op_detail(&text).is_some() => {
                                 removed_op_detail(&text).map(|detail| AstationMessage::RemovedOp { detail: detail.into() })
+                            }
+                            None if retired_key_op(&text).is_some() => {
+                                if let Some(kind) = retired_key_op(&text)
+                                    && retired_seen.insert(kind)
+                                {
+                                    eprintln!("atem: dropped a retired {kind} from Astation (K rotation v2: a manager delivers the account key over this host's channel, host.keys)");
+                                }
+                                None
                             }
                             // §R9.7b: answered here (one proof at a time: the
                             // first before Astation authenticated the link, a
@@ -2571,236 +2552,15 @@ impl AstationClient {
         self.send_message_flushed(AstationMessage::CredentialProjectListResponse { report }).await
     }
 
-    /// Persist encryption mode/key messages before application code handles
-    /// ordinary Astation traffic. Returns a user-facing status when handled:
-    /// `None` is "not an encryption message", the empty string is "handled,
-    /// nothing to say" (callers show no line for it).
-    pub async fn handle_encryption_message(
-        &mut self,
-        message: &AstationMessage,
-    ) -> Result<Option<String>> {
-        use crate::memory::cred_agent::{blocking, LOCKED};
-        use crate::memory::verification::{apply_account_state, apply_grant, key_needed, Applied};
-
-        if matches!(message, AstationMessage::CredentialProjectListRequest) {
-            let _ = self.report_credential_projects().await;
-            return Ok(Some(String::new()));
+    /// Astation's `credentialProjectListRequest`: answered with this
+    /// device's report (best effort; a locked or unverified device sends
+    /// nothing). `false` for any other message.
+    pub async fn answer_project_list_request(&self, message: &AstationMessage) -> bool {
+        if !matches!(message, AstationMessage::CredentialProjectListRequest) {
+            return false;
         }
-
-        if !matches!(message, AstationMessage::EncryptionMode { .. } | AstationMessage::KeyGrant { .. }) {
-            return Ok(None);
-        }
-        let Some(astation_id) = self.connected_astation_id.clone() else {
-            // Applied once a connection knows the Astation (`apply_held_encryption`);
-            // signatures are still checked against the pinned keys then.
-            self.hold_encryption(message.clone());
-            return Ok(Some(HOLDING_ENCRYPTION.into()));
-        };
-        // Applied only under the pairing this connection authenticated with
-        // (never one removed or replaced since), under its lock. Before the
-        // pairing has a binding (`atem pair` waiting for credentials), held
-        // until it has one.
-        let Some(capture) = self.capture.clone().filter(|c| c.state.binding.is_some()) else {
-            self.hold_encryption(message.clone());
-            return Ok(Some(HOLDING_ENCRYPTION.into()));
-        };
-        let paths = self.profile_sources()?.paths.cred;
-        let agent = self.cred_agent();
-        // What the device does before this message, to say only what changed:
-        // its mode and key id for a state, the key id it holds for a grant.
-        let mode_before = matches!(message, AstationMessage::EncryptionMode { .. })
-            .then(|| Self::signed_mode_and_kid(&paths, &astation_id));
-        let held_before = match message {
-            AstationMessage::KeyGrant { .. } => {
-                let (agent, astation_id) = (agent.clone(), astation_id.clone());
-                blocking(move || Ok(agent.held_kid(&astation_id).ok().flatten())).await?
-            }
-            _ => None,
-        };
-        let applied = match message {
-            AstationMessage::EncryptionMode { account_state } => {
-                capture.apply(|| apply_account_state(&paths, &astation_id, account_state.as_ref()))?
-            }
-            AstationMessage::KeyGrant { grant } => {
-                // Grants are opened only inside the cred agent (blocking socket I/O).
-                let (paths, astation_id, grant) = (paths.clone(), astation_id.clone(), grant.clone());
-                let (capture, agent) = (capture.clone(), agent.clone());
-                blocking(move || capture.apply(|| apply_grant(&paths, agent.as_ref(), &astation_id, grant.as_ref()))).await?
-            }
-            _ => unreachable!("filtered above"),
-        };
-        let request_key = || async {
-            // A grant can't be opened while the keys are locked: ask after `atem cred unlock`.
-            let status = agent.clone();
-            if !blocking(move || status.status().map(|status| status.unlocked)).await? {
-                return Ok(Some(format!("Encryption key needed, but {LOCKED}")));
-            }
-            // Astation answers only for the device key it pinned, so ask with exactly that one.
-            let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
-            let public_key = trust
-                .verified(&astation_id)
-                .ok_or_else(|| anyhow!("this device isn't verified with this Astation"))?
-                .device_pub
-                .clone();
-            self.send_message(AstationMessage::KeyRequest { public_key }).await?;
-            Ok::<_, anyhow::Error>(Some("Encryption key requested from Astation".to_string()))
-        };
-        // Asks the agent whether K for the signed kid is held (blocking socket I/O).
-        let needs_key = || {
-            let (paths, astation_id, agent) = (paths.clone(), astation_id.clone(), agent.clone());
-            blocking(move || key_needed(&paths, agent.as_ref(), &astation_id))
-        };
-        match applied {
-            Applied::Ignored(reason) => Ok(Some(format!("Ignored {reason}"))),
-            Applied::Locked => Ok(Some(format!("Ignored a key grant: {LOCKED}"))),
-            Applied::Unchanged => {
-                // A repeat of the stored state still asks for K if it is missing
-                // (e.g. a keyRequest or grant was lost earlier).
-                if needs_key().await? {
-                    return request_key().await;
-                }
-                Ok(Some("Account encryption state unchanged".into()))
-            }
-            Applied::ModeChanged(state) | Applied::MigrationPending(state) => {
-                if !state.mode.requires_key() {
-                    // A running, unlocked agent drops the account's keys now; a
-                    // locked one does at its next unlock.
-                    let astation = astation_id.clone();
-                    let running = self.running_cred_agent();
-                    blocking(move || {
-                        if let Some(agent) = running {
-                            let _ = agent.held_kid(&astation);
-                        }
-                        Ok(())
-                    })
-                    .await?;
-                }
-                if needs_key().await? {
-                    return request_key().await;
-                }
-                let changed = mode_before
-                    .is_some_and(|before| Self::signed_mode_and_kid(&paths, &astation_id) != before);
-                let migrated = self.finish_encryption_migration(&astation_id, state.kid).await?;
-                Ok(Some(migrated.unwrap_or_else(|| Self::state_status(changed))))
-            }
-            Applied::KeyInstalled(kid) => {
-                let changed = held_before.as_deref() != Some(kid.as_str());
-                let migrated = self.finish_encryption_migration(&astation_id, Some(kid)).await?;
-                Ok(Some(migrated.unwrap_or_else(|| Self::state_status(changed))))
-            }
-        }
-    }
-
-    /// The mode and key id of the newest signed account state governing
-    /// `astation_id` (`effective_state`); the defaults (`off`, no key) before
-    /// a verified device has one, as `account_mode` treats an unverified one.
-    /// Unreadable trust state reads as the defaults too: it only decides
-    /// whether a status line is shown.
-    fn signed_mode_and_kid(
-        paths: &crate::paths::CredPaths,
-        astation_id: &str,
-    ) -> (crate::memory::crypto::EncryptionMode, Option<String>) {
-        crate::memory::trust::TrustStore::load_from(&paths.trust)
-            .ok()
-            .and_then(|trust| crate::memory::verification::effective_state(&trust, astation_id).ok().flatten())
-            .and_then(|(_, state)| state)
-            .map(|state| (state.mode, state.kid))
-            .unwrap_or_default()
-    }
-
-    /// What a state that needed no migration says: the line only when this
-    /// device's mode or key id changed, else nothing (an empty status).
-    fn state_status(changed: bool) -> String {
-        if changed { ENCRYPTION_STATE_UPDATED.into() } else { String::new() }
-    }
-
-    /// The migration's signed completion goes out only under the captured
-    /// pairing.
-    fn check_capture(&self) -> Result<()> {
-        self.capture.as_ref().ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?.check()
-    }
-
-    /// Keeps an encryption message to apply later (`apply_held_encryption`).
-    /// Anything else is not held.
-    pub fn hold_encryption(&mut self, message: AstationMessage) {
-        if !matches!(message, AstationMessage::EncryptionMode { .. } | AstationMessage::KeyGrant { .. }) {
-            return;
-        }
-        if self.held_encryption.len() >= MAX_HELD_ENCRYPTION {
-            self.held_encryption.remove(0);
-        }
-        self.held_encryption.push(message);
-    }
-
-    /// Takes the held encryption messages (`atem pair` replaces its
-    /// pairing-code connection with an authenticated one, which holds them
-    /// again with `hold_encryption`).
-    pub fn take_held_encryption(&mut self) -> Vec<AstationMessage> {
-        std::mem::take(&mut self.held_encryption)
-    }
-
-    /// Applies the held encryption messages, in arrival order, once this
-    /// client knows its Astation; returns their status lines. Without an
-    /// Astation id they stay held.
-    pub async fn apply_held_encryption(&mut self) -> Vec<String> {
-        let bound = self.capture.as_ref().is_some_and(|c| c.state.binding.is_some());
-        if self.connected_astation_id.is_none() || !bound {
-            return Vec::new();
-        }
-        let mut statuses = Vec::new();
-        for message in std::mem::take(&mut self.held_encryption) {
-            match self.handle_encryption_message(&message).await {
-                Ok(Some(status)) if status.is_empty() => {}
-                Ok(Some(status)) => statuses.push(status),
-                Ok(None) => {}
-                // Older than the state the verification just delivered: stale, not news.
-                Err(error) if format!("{error:#}").contains(crate::memory::trust::STATE_OLDER_THAN_VERIFICATION) => {}
-                Err(error) => statuses.push(format!("Ignored an encryption message: {error:#}")),
-            }
-        }
-        statuses
-    }
-
-    /// Finishes this device's part of a pending migration of
-    /// `astation_id`'s account under the newest signed state (`atem cred
-    /// unlock` on an already unlocked device).
-    pub(crate) async fn finish_pending_migration(&self, astation_id: &str) -> Result<Option<String>> {
-        let trust = crate::memory::trust::TrustStore::load_from(&self.profile_sources()?.paths.cred.trust)?;
-        let kid = crate::memory::verification::effective_state(&trust, astation_id)?
-            .and_then(|(_, state)| state).and_then(|state| state.kid);
-        self.finish_encryption_migration(astation_id, kid).await
-    }
-
-    /// Runs this device's part of a migration and reports it, one at a
-    /// time: the runtime's link skips one an operation is running (that
-    /// operation reports it); an operation waits for the link's. `None`: no
-    /// migration was pending, so there was nothing to run or report.
-    async fn finish_encryption_migration(&self, astation_id: &str, kid: Option<String>) -> Result<Option<String>> {
-        self.check_capture()?;
-        let src = self.profile_sources()?;
-        let lock = migration_lock(&src.paths.cred);
-        let _one = if self.is_op_view {
-            lock.lock_owned().await
-        } else {
-            match lock.try_lock_owned() {
-                Ok(guard) => guard,
-                Err(_) => return Ok(Some("An encryption migration is already running".into())),
-            }
-        };
-        let agent = self.cred_agent();
-        let trust = crate::memory::trust::TrustStore::load_from(&src.paths.cred.trust)?;
-        let epoch = crate::memory::verification::effective_state(&trust, astation_id)?
-            .and_then(|(_, state)| state).map(|state| state.epoch);
-        if let Some(target) = crate::memory::crypto::migrate_account_in(astation_id, &src, agent.clone()).await? {
-            let kid = kid.ok_or_else(|| anyhow!("encryption migration has no key id"))?;
-            let (account, proof_kid) = (astation_id.to_string(), kid.clone());
-            let epoch = epoch.ok_or_else(|| anyhow!("the signed migration state is missing"))?;
-            let completion = crate::memory::cred_agent::blocking(move ||
-                agent.migration_completion(&account, epoch, target, &proof_kid)).await?;
-            self.send_message_flushed(AstationMessage::EncryptionMigrationComplete { mode: target.to_string(), kid, completion }).await?;
-            return Ok(Some(format!("Encryption migration complete; requesting {target}")));
-        }
-        Ok(None)
+        let _ = self.report_credential_projects().await;
+        true
     }
 
     /// Non-blocking: returns a message if one is already queued, None otherwise.

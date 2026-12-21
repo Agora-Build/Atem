@@ -28,9 +28,6 @@ pub struct OpRoute {
     /// The link the operation runs on; another link's messages never reach it.
     pub link_gen: u64,
     pub tx: mpsc::Sender<AstationMessage>,
-    /// `encryptionMode`/`keyGrant` go to the operation (verification holds
-    /// them until it pinned Astation's keys; unlock applies them itself).
-    pub encryption: bool,
 }
 
 /// Replies only an operation waits for: never applied by the general handler.
@@ -58,12 +55,7 @@ impl App {
     /// replies (`None` back: taken or dropped); else gives it back for the
     /// general handler.
     pub(crate) fn route_to_op(&mut self, message: AstationMessage) -> Option<AstationMessage> {
-        let only = operation_only(&message);
-        let encryption = matches!(
-            message,
-            AstationMessage::EncryptionMode { .. } | AstationMessage::KeyGrant { .. }
-        );
-        if !(only || encryption) {
+        if !operation_only(&message) {
             return Some(message);
         }
         let route = self
@@ -71,7 +63,7 @@ impl App {
             .as_ref()
             .filter(|route| route.link_gen == self.astation_link_gen && !route.tx.is_closed());
         match route {
-            Some(route) if only || (encryption && route.encryption) => {
+            Some(route) => {
                 let what = kind(&message);
                 let certificate = matches!(message, AstationMessage::DeviceVerified { .. });
                 if route.tx.try_send(message).is_err() {
@@ -92,20 +84,19 @@ impl App {
                 }
                 None
             }
-            _ if only => {
+            None => {
                 eprintln!(
                     "atem: dropped a {} from Astation: no pairing or unlock is in progress",
                     kind(&message)
                 );
                 None
             }
-            _ => Some(message),
         }
     }
 
     /// A handle on the authenticated link for one operation, its replies
     /// routed to it from now on; `None` while the link is down.
-    pub(crate) fn open_op_route(&mut self, encryption: bool) -> Option<AstationClient> {
+    pub(crate) fn open_op_route(&mut self) -> Option<AstationClient> {
         if !self.astation_connected || self.relay_only_drop_pending() {
             return None;
         }
@@ -113,7 +104,6 @@ impl App {
         self.op_route = Some(OpRoute {
             link_gen: self.astation_link_gen,
             tx,
-            encryption,
         });
         Some(view)
     }
