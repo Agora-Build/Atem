@@ -123,7 +123,12 @@ fn jwt(claims: Value) -> String {
 }
 
 /// Codex's `config.toml` for a test home: no update check, no analytics,
-/// the ChatGPT backend on a closed loopback port, `workspace` trusted.
+/// the ChatGPT backend and the OpenAI API base on closed loopback ports,
+/// metrics off, `workspace` trusted. Not redirectable, so only switched off:
+/// the update check's hosts (`api.github.com`, `formulae.brew.sh`, gated by
+/// `check_for_update_on_startup`) and the metrics host (`ab.chatgpt.com`).
+/// Token refresh (`auth.openai.com`) isn't expected: the dummy `auth.json`
+/// is far from expiry.
 fn codex_config(workspace: &Path) -> String {
     let mut trusted = toml::Table::new();
     trusted.insert("trust_level".into(), "trusted".into());
@@ -137,7 +142,19 @@ fn codex_config(workspace: &Path) -> String {
         "chatgpt_base_url".into(),
         "http://127.0.0.1:9/backend-api/".into(),
     );
+    // The built-in OpenAI provider's base (its model catalog, voice and
+    // decisions calls use it, not Atem's custom provider): a closed port.
+    config.insert("openai_base_url".into(), "http://127.0.0.1:9/v1".into());
     config.insert("analytics".into(), analytics.into());
+    // Metrics: the Statsig OTLP exporter (`https://ab.chatgpt.com/otlp/v1/metrics`)
+    // is a fixed default, so it is switched off (`analytics.enabled = false`
+    // above does it too; research.md "Other connections Codex makes"), as are
+    // the other exporters, rather than redirected.
+    let mut otel = toml::Table::new();
+    otel.insert("metrics_exporter".into(), "none".into());
+    otel.insert("exporter".into(), "none".into());
+    otel.insert("trace_exporter".into(), "none".into());
+    config.insert("otel".into(), otel.into());
     config.insert("projects".into(), projects.into());
     toml::to_string(&config).unwrap()
 }

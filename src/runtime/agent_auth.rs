@@ -558,6 +558,15 @@ pub fn codex_admin_forces_route(managed: &[PathBuf]) -> bool {
 /// of `NO_PROXY`.
 const PROXY_NAMES: &[&str] = &["NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
 
+/// `line` without a leading `export` word followed by any whitespace (as
+/// dotenvy reads it); `export` alone, or glued to a name, is no prefix.
+fn export_stripped(line: &str) -> &str {
+    match line.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => line,
+    }
+}
+
 /// Whether Codex's own `.env` (`$CODEX_HOME/.env`, else `$HOME/.codex/.env`
 /// of the agent's environment `env`), which Codex loads over its
 /// environment before it starts (every name but those starting `CODEX_`),
@@ -566,7 +575,7 @@ const PROXY_NAMES: &[&str] = &["NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PRO
 /// through. A Codex `credentials` launch is refused `settings_key` then. A
 /// missing file is passed over; one that is there and can't be read (not
 /// a regular file, over 1 MiB, unreadable) counts as naming one. Names are
-/// read as dotenv's (`[export ]NAME=…`, comments and blank lines skipped);
+/// read as dotenv's (`[export<whitespace>]NAME=…`, comments and blank lines skipped);
 /// no value is kept.
 pub fn codex_env_file_routes(env: &LaunchEnv) -> bool {
     let home = match var(env, "CODEX_HOME") {
@@ -586,7 +595,7 @@ pub fn codex_env_file_routes(env: &LaunchEnv) -> bool {
     };
     String::from_utf8_lossy(&bytes).lines().any(|line| {
         let line = line.trim_start();
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let line = export_stripped(line);
         line.split_once('=').is_some_and(|(name, _)| {
             PROXY_NAMES
                 .iter()

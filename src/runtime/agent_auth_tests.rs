@@ -1992,6 +1992,10 @@ fn codex_s_env_file_naming_a_proxy_refuses_credentials() {
         ("export HTTPS_PROXY=http://proxy:3128\n", true),
         ("# a comment\n  http_proxy = http://proxy:3128\n", true),
         ("ALL_PROXY=socks5://proxy\n", true),
+        ("export\tNO_PROXY=corp.example\n", true),
+        ("export    https_proxy=http://proxy:3128\n", true),
+        ("  export \t ALL_PROXY=socks5://proxy\n", true),
+        ("export=1\nexportNO_PROXY=x\nexport\n", false),
         (
             "OPENAI_API_KEY=sk-user\nCODEX_ATEM_PROXY_TOKEN=other\n",
             false,
