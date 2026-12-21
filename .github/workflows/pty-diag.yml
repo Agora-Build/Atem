@@ -38,6 +38,11 @@ jobs:
           sed -n 's/.*Executable unittests src\/main.rs (\(.*\))$/\1/p' build.log | head -1 > bin.txt
           test -s bin.txt
           cat bin.txt
+      - name: Try macOS's PTY slot race
+        shell: bash
+        run: |
+          python3 -I scripts/pty-race.py 300 160
+          python3 -I scripts/pty-race.py 300 160
       - name: Run the unit tests with PTY sampling
         shell: bash
         run: |
