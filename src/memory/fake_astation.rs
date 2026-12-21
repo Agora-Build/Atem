@@ -604,8 +604,7 @@ pub(crate) fn key_mode(mode: EncryptionMode) -> atem_client::account_key::KeyMod
 
 /// Makes `kid` the current kid (a `k_backup`) and applies `astation`'s
 /// (the custodian's) v2 state of it with `mode` to the host's key book in
-/// `paths.trust`, as the cred agent's `KeyPut` does (`KeyBook::offer_state`
-/// at the committed head). `_epoch` is v1's, kept so callers read as before.
+/// `paths.trust` (`write_book_state`: book only, no agent). `_epoch` is v1's, kept so callers read as before.
 pub(crate) fn set_state(
     paths: &CredPaths,
     astation: &FakeAstation,
@@ -615,12 +614,19 @@ pub(crate) fn set_state(
 ) {
     let kid = kid.expect("a v2 state names its kid");
     let signed = signed_state(paths, astation, key_mode(mode), kid);
-    apply_state(paths, &signed);
+    write_book_state(paths, &signed);
 }
 
 /// Applies `signed` to the host's key book in `paths.trust` at the committed
-/// head, as the cred agent's `KeyPut` does; it must apply (or repeat).
-pub(crate) fn apply_state(paths: &CredPaths, signed: &atem_client::account_key::SignedStatement) {
+/// head; it must apply (or repeat). **Book only** (review 1 of PR B, M6):
+/// it writes the book directly, bypassing the cred agent, so an `on` it
+/// applies retires kids the floor (`cred/retired_kids.json`) doesn't hold
+/// yet (the agent raises the floor at its next request) and wipes no `K`;
+/// tests of that order put the state through the agent (`UnlockedDevice::state`).
+pub(crate) fn write_book_state(
+    paths: &CredPaths,
+    signed: &atem_client::account_key::SignedStatement,
+) {
     use atem_client::account_key::{KeyBook, Outcome};
     let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
     let (list, _) = crate::session_protocol::membership::committed_head(&pairing)

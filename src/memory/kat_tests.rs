@@ -298,3 +298,162 @@ fn the_seeded_unlock_seal_is_fixed_and_opens_with_e() {
     let key = hpke_open(&E_SECRET, &encapped, &ciphertext, &unhex(UNLOCK_INFO)).unwrap();
     assert_eq!(key.as_slice(), STORAGE_KEY);
 }
+
+// ───── K rotation v2's vectors through the host's own path (review 1 of PR B, M6) ─────
+
+fn hexof(bytes: impl AsRef<[u8]>) -> String {
+    bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `keys/keys-v1.json` (the shared core's vectors), loaded with the list
+/// at `head` committed in a profile whose verified device is the vectors'
+/// host-a (its device key from the file), the agent unlocked from it.
+struct VectorHost {
+    v: serde_json::Value,
+    _dir: tempfile::TempDir,
+    agent: std::sync::Mutex<crate::memory::cred_agent::CredAgent>,
+}
+
+impl VectorHost {
+    fn at(head: usize) -> VectorHost {
+        use atem_client::canonical::StrictValue;
+        use atem_client::encoding::Hash32;
+        use atem_client::membership::{Entry, HostNow, Membership};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/designs/protocol/fixtures/keys/keys-v1.json"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let inputs = &v["inputs"];
+        let entries: Vec<Entry> = v["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let bytes = serde_json::to_vec(&item["entry"]).unwrap();
+                Entry::from_strict(&StrictValue::parse(&bytes, 1 << 20).unwrap()).unwrap()
+            })
+            .collect();
+        let now = HostNow {
+            wall_ms: inputs["judge_now"].as_u64().unwrap(),
+            mono_ms: 1,
+            boot_id: "vectors".into(),
+        };
+        let account = inputs["account_id"].as_str().unwrap();
+        let genesis = Hash32::from_hex(inputs["genesis_hash"].as_str().unwrap()).unwrap();
+        let list = Membership::verify_chain(account, &genesis, &entries[..head], &now)
+            .unwrap()
+            .membership;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CredPaths::in_dir(dir.path());
+        crate::paths::create_private_dir(&paths.dir).unwrap();
+        let host = &inputs["host"];
+        let secret: [u8; 32] = unhex(host["device_secret"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+        let keys = DeviceKeys::from_secrets(secret, [0x22; 32], [0x33; 32]);
+        assert_eq!(
+            hexof(keys.device_pub()),
+            host["device_pub"].as_str().unwrap()
+        );
+        keys.save_to(&paths.device_keys).unwrap();
+        let astation = crate::memory::statements::FakeAstation::new();
+        crate::memory::fake_astation::pin_device(
+            &paths,
+            crate::memory::fake_astation::ASTATION_ID,
+            &astation,
+            &keys,
+            false,
+            account,
+            host["device_id"].as_str().unwrap(),
+        );
+        crate::memory::fake_astation::commit_list(
+            &paths,
+            &list,
+            host["device_id"].as_str().unwrap(),
+        );
+        let agent =
+            std::sync::Mutex::new(crate::memory::cred_agent::CredAgent::new(paths).unwrap());
+        VectorHost {
+            v,
+            _dir: dir,
+            agent,
+        }
+    }
+
+    fn item(&self, kind: &str, name: &str) -> serde_json::Value {
+        self.v[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))["wire"]
+            .clone()
+    }
+
+    /// The vectors' `K` of `kid`.
+    fn k(&self, kid: &str) -> [u8; 32] {
+        unhex(self.v["inputs"]["k"][kid]["secret"].as_str().unwrap())
+            .try_into()
+            .unwrap()
+    }
+}
+
+/// The vectors' items through the cred agent's `KeyPut` (open with the
+/// host's device key, install, settle), as the shared core's runner judges
+/// them: at head 8, dev-mac's `on` of b982533d and its grant apply and the
+/// installed `K` is the vectors' (its keyed hash); a state a demoted signer
+/// signed is refused at head 9; at head 11 a seal that holds no key is
+/// refused `open_failed` and nothing is installed for it.
+#[test]
+fn the_key_vectors_through_the_agents_key_put() {
+    use crate::memory::cred_agent::CredAgentApi;
+    use atem_client::session::keys::ItemOutcome;
+    use hmac::{Hmac, Mac};
+    let host = VectorHost::at(8);
+    let agent = &host.agent;
+    let done = agent
+        .key_put_json(
+            Some(host.item("statements", "S2")),
+            vec![host.item("grants", "G1")],
+        )
+        .unwrap();
+    assert_eq!(done.state.unwrap().outcome, ItemOutcome::Applied);
+    assert_eq!(done.grants[0].outcome, ItemOutcome::Applied);
+    assert_eq!(done.report.status.held, ["b982533d"]);
+    let hashed = agent
+        .crypt(
+            crate::memory::fake_astation::ASTATION_ID,
+            vec![crate::memory::account_keys::CryptOp::keyed_hash(
+                b"github.com/a/b",
+            )],
+        )
+        .unwrap()
+        .remove(0)
+        .into_text()
+        .unwrap();
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&host.k("b982533d")).unwrap();
+    mac.update(b"github.com/a/b");
+    assert_eq!(
+        hashed,
+        format!("h1.b982533d.{}", hexof(mac.finalize().into_bytes()))
+    );
+    // dev-phone, demoted at 9: its state refused there.
+    let host = VectorHost::at(9);
+    let agent = &host.agent;
+    let done = agent
+        .key_put_json(Some(host.item("statements", "S3")), vec![])
+        .unwrap();
+    let state = done.state.unwrap();
+    assert_eq!(state.outcome, ItemOutcome::Refused);
+    assert_eq!(state.code.unwrap().as_str(), "signer_not_manager");
+    // A seal that holds 31 bytes, signed and listed: refused, nothing held.
+    let host = VectorHost::at(11);
+    let agent = &host.agent;
+    let done = agent
+        .key_put_json(None, vec![host.item("grants", "G7")])
+        .unwrap();
+    assert_eq!(done.grants[0].outcome, ItemOutcome::Refused);
+    assert_eq!(done.grants[0].code.unwrap().as_str(), "open_failed");
+    assert!(done.report.status.held.is_empty());
+}
