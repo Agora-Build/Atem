@@ -5,8 +5,9 @@
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json) and the unlock custody vectors
-// (fixtures/custody/custody-v1.json) run through the WASM binding
+// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/custody/custody-v1.json) and the K rotation v2 vectors
+// (fixtures/keys/keys-v1.json) run through the WASM binding
 // under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
@@ -3469,6 +3470,176 @@ check("unlock ops: every message read or refused, and the resend digests", () =>
   }
   eq(m.unlockAllowed(["host.unlock"]), true);
   eq(m.unlockAllowed([]), false);
+});
+
+
+// --------------------------------------------------------- K rotation v2
+// K rotation v2 (#234) over designs/protocol/fixtures/keys/keys-v1.json and
+// r9-vectors-push-hint's key part: the same checks as Kotlin and Swift.
+const kv = JSON.parse(readFileSync(join(fixturesDir, "keys", "keys-v1.json"), "utf8"));
+const kvChain = kv.chain.map((c) => str(c.entry));
+const kvLogs = {};
+for (let h = 6; h <= kvChain.length; h++) {
+  kvLogs[h] = m.MembershipLog.verify(kv.inputs.account_id, kv.inputs.genesis_hash, kvChain.slice(0, h),
+    { wallMs: kv.inputs.judge_now, monoMs: 1000, bootId: "boot-1" });
+}
+const kvStore = new m.SoftwareKeyStore();
+for (const [name, k] of Object.entries(kv.inputs.keys)) {
+  if (k.auth_alg === "p256") kvStore.insertP256(name, unhex(k.auth_secret));
+}
+const kvRecord = (name) => [...kv.statements, ...kv.grants].find((r) => r.name === name);
+const kvHost = { deviceId: kv.inputs.host.device_id, devicePub: unhex(kv.inputs.host.device_pub) };
+const kvK = (kid) => unhex(kv.inputs.k[kid].secret);
+const KID1 = "b982533d";
+const KID2 = "7a3c9e10";
+const kcanon = (v) => m.canonicalJson(typeof v === "string" ? v : str(v));
+check("keys: the order at each head", () => {
+  for (const h of kv.heads) {
+    eq(m.keyCurrentKid(kvLogs[h.seq]) ?? null, h.current_kid, `head ${h.seq}`);
+    eq(m.keyListedKids(kvLogs[h.seq]), h.listed, `head ${h.seq}`);
+  }
+});
+check("keys: a manager's states are the vectors (purpose KeyState, a fresh confirmation)", () => {
+  for (const [name, head, signer, mode, kid] of [
+    ["S1", 8, "dev-mac", "enabling", KID1], ["S2", 8, "dev-mac", "on", KID1], ["S4", 11, "dev-mac", "enabling", KID2],
+    ["S5", 11, "dev-mac", "on", KID2], ["S6", 11, "dev-laptop", "enabling", KID2],
+  ]) {
+    const request = m.keyStateRequest(kvLogs[head], signer, mode, kid);
+    const sr = request.signingRequest(signer);
+    eq(sr.purpose, "key_state", name);
+    eq(sr.freshConfirmation, true, name);
+    eq(sr.label, "atem-account-state-v2");
+    eq(hex(sr.input), hex(request.statementBytes()));
+    const signed = m.signKeyStatement(kvStore, signer, request);
+    eq(signed.type, "state");
+    const r = kvRecord(name);
+    eq(hex(signed.state.statement), r.statement_hex, name);
+    eq(hex(signed.state.signature), r.signature_hex, name);
+    eq(m.keyStateToJson(signed.state), kcanon(r.wire), name);
+    eq(m.keyStateParse(signed.state.statement).signer, signer);
+  }
+});
+check("keys: a manager's grants (purpose KeyGrant, routine) name this host and kid; with the vectors' ephemeral, the vectors' bytes", () => {
+  const request = m.keyGrantRequest(kvLogs[11], "dev-mac", kvHost, KID2, kvK(KID2));
+  const sr = request.signingRequest("dev-mac");
+  eq(sr.purpose, "key_grant");
+  eq(sr.freshConfirmation, false);
+  const grant = m.signKeyStatement(kvStore, "dev-mac", request).grant;
+  const fields = m.keyGrantParse(grant.statement);
+  eq(fields.deviceId, "host-a");
+  eq(fields.kid, KID2);
+  eq(hex(m.keyGrantFromJson(m.keyGrantToJson(grant)).statement), hex(grant.statement));
+  for (const [name, head, signer, kid] of [["G1", 8, "dev-mac", KID1], ["G2", 11, "dev-mac", KID2], ["G3", 11, "dev-laptop", KID2]]) {
+    const r = kvRecord(name);
+    const again = m.keyGrantRequestWithIkm(kvLogs[head], signer, kvHost, kid, kvK(kid), unhex(r.ikmE_hex));
+    const g = m.signKeyStatement(kvStore, signer, again).grant;
+    eq(m.keyGrantToJson(g), kcanon(r.wire), name);
+    eq(hex(m.keyGrantInfo("acct-test-1", "host-a", kvHost.devicePub, kid)), r.info_hex, name);
+  }
+});
+check("keys: the builders refuse before signing as a host would", () => {
+  const at11 = kvLogs[11];
+  throwsCode(() => m.keyStateRequest(at11, "dev-mac", "on", KID1), "not_current_kid");
+  throwsCode(() => m.keyStateRequest(at11, "dev-mac", "on", "00000000"), "kid_not_listed");
+  throwsCode(() => m.keyStateRequest(at11, "dev-phone", "on", KID2), "signer_not_manager");
+  throwsCode(() => m.keyStateRequest(at11, "dev-desk", "on", KID2), "signer_not_p256");
+  throwsCode(() => m.keyStateRequest(at11, "dev-nobody", "on", KID2), "signer_unknown");
+  throwsCode(() => m.keyGrantRequest(at11, "dev-mac", { ...kvHost, deviceId: "host-b" }, KID2, kvK(KID2)), "mismatch");
+});
+check("keys: every state judged at every head", () => {
+  let judged = 0;
+  for (const j of kv.judgements) {
+    if (j.kind !== "state" || typeof j.head !== "number") continue;
+    const r = kvRecord(j.item);
+    let got = null;
+    try {
+      m.keyCheckState(kvLogs[j.head], unhex(r.statement_hex), unhex(r.signature_hex));
+    } catch (e) {
+      eq(e.kind, "keys");
+      got = e.code;
+    }
+    eq(got, j.code, `${j.item} at ${j.head}`);
+    judged++;
+  }
+  eq(judged > 100, true);
+});
+check("keys: the host.keys messages read or refused", () => {
+  for (const c of kv.key_ops.key_info) {
+    let ok = true;
+    try { m.keyInfoRead(c.text); } catch (e) { ok = false; }
+    eq(ok, c.valid, `key_info ${c.name}`);
+  }
+  for (const c of kv.key_ops.key_put_result) {
+    let ok = true;
+    try { m.keyPutResultRead(c.text); } catch (e) { ok = false; }
+    eq(ok, c.valid, `key_put_result ${c.name}`);
+  }
+  const id = "aaaaaaaa-0000-4000-8000-0000000000f1";
+  eq(m.keyGetMessage(id), kcanon(kv.key_ops.key_get[0].text));
+  const r4 = kvRecord("S4");
+  const state = { statement: unhex(r4.statement_hex), signature: unhex(r4.signature_hex) };
+  const g2 = m.keyGrantFromJson(str(kvRecord("G2").wire));
+  const g1 = m.keyGrantFromJson(str(kvRecord("G1").wire));
+  eq(m.keyPutMessage(id, state, [g2, g1]), kcanon(kv.key_ops.key_put.find((c) => c.name === "state_and_grants").text));
+  throwsCode(() => m.keyPutMessage(id, undefined, []), "malformed");
+  eq(m.keysAllowed(["host.keys"]), true);
+  eq(m.keysAllowed(["host.unlock"]), false);
+  const on = m.keyInfoRead(kv.key_ops.key_info.find((c) => c.name === "on_needed").text);
+  eq(on.need, "on");
+  eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, on.migration), true);
+  eq(m.keyVerifyMigrationReport(kvK(KID1), "acct-test-1", "host-a", KID2, r4.state_hash, on.migration), false);
+  eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, kvRecord("S1").state_hash, on.migration), false);
+});
+check("keys: the migration reports", () => {
+  for (const r of kv.migration_reports.reports) {
+    eq(m.keyMigrationReport(kvK(r.kid), r.account, r.device_id, r.kid, r.state_hash).keyProof, r.key_proof, r.name);
+  }
+  for (const c of kv.migration_reports.checks) {
+    const r = kv.migration_reports.reports.find((x) => x.name === c.report);
+    eq(m.keyVerifyMigrationReport(kvK(c.k_kid), c.account, c.device_id, c.kid, c.state_hash,
+      { kid: r.kid, stateHash: r.state_hash, keyProof: r.key_proof }), c.verified);
+  }
+});
+check("key_needed hints: verify, open, acks, refusals and the other kinds", () => {
+  const hints = push.key_needed;
+  const nowK = push.verifier_now;
+  const store = new m.SoftwareKeyStore();
+  for (const device of ["dev-mac", "dev-phone"]) store.insertX25519(`${device}/enc`, unhex(push.recipient_secrets[device]));
+  hints.forEach((h, i) => {
+    const hint = m.verifyKeyHint(str(h), logL(), nowK, "client");
+    m.verifyKeyHint(str(h), logL(), nowK, "relay");
+    hint.checkSealed();
+    eq(hint.ackJson(), kcanon(push.key_needed_acks[i]));
+    const state = hint.state();
+    if (state.type === "open") {
+      const plain = hint.open(store, `${state.deviceId}/enc`, state.deviceId);
+      eq(`{"kid":"${plain.kid}","need":"${plain.need}"}`, push.key_needed_details[i].plain_jcs);
+      const other = state.deviceId === "dev-mac" ? "dev-phone" : "dev-mac";
+      throwsCode(() => hint.open(store, `${other}/enc`, other), "malformed");
+    }
+    throwsCode(() => m.verifyPushHint(str(h), logL(), nowK, "client"), "malformed");
+    throwsCode(() => m.verifyUnlockHint(str(h), logL(), nowK, "client"), "malformed");
+  });
+  for (const c of push.key_needed_invalid) {
+    for (const field of ["client", "relay"]) {
+      const book = new m.PushHintBook();
+      for (const i of c.book) book.offerKey(m.verifyKeyHint(str(hints[i]), logL(), c.now, field));
+      let got;
+      try {
+        book.offerKey(m.verifyKeyHint(str(c.hint), logL(), c.now, field));
+        got = "accepted";
+      } catch (e) {
+        got = e.code;
+      }
+      eq(got, c[field], `${c.name} (${field})`);
+    }
+  }
+  const book = new m.PushHintBook();
+  const open = m.verifyKeyHint(str(hints[0]), logL(), nowK, "client");
+  eq(book.offerKey(open), "accepted");
+  eq(book.offerKey(m.verifyKeyHint(str(hints[3]), logL(), nowK, "client")), "accepted");
+  eq(book.isKeyResolved(open.need()), true);
+  eq(book.offerKey(m.verifyKeyHint(str(hints[1]), logL(), nowK, "client")), "ignored_after_resolved");
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

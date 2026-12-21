@@ -16,6 +16,7 @@ use atem_client::{KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 use serde_json::Value;
 
 pub mod host;
+pub mod keys;
 
 pub const ACCOUNT: &str = "acct-test-1";
 

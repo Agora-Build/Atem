@@ -122,6 +122,43 @@ pub struct HostCore {
     pub unlock_pending_override: Option<fn(&mut atem_client::session::unlock::UnlockPending)>,
     /// A misbehaving host for client tests: rewrites its `unlock_result`.
     pub unlock_result_override: Option<fn(&mut atem_client::session::unlock::UnlockResult)>,
+    /// K delivery's ops (`host.keys`): whether this host serves them (a test
+    /// lists the feature in the welcome too), and its stand-in cred agent
+    /// (none: `busy`).
+    pub keys_listed: bool,
+    pub key_agent: Option<StandInKeys>,
+    /// A misbehaving host for client tests: rewrites its `key_info`.
+    pub key_info_override: Option<fn(&mut atem_client::session::keys::KeyInfo)>,
+}
+
+/// The stand-in host's cred agent for K delivery: its book, the keys it
+/// holds by kid, its device key, and whether it is locked.
+#[derive(Debug, Clone)]
+pub struct StandInKeys {
+    pub book: atem_client::account_key::KeyBook,
+    pub held: BTreeMap<String, [u8; 32]>,
+    pub device_secret: [u8; 32],
+    pub locked: bool,
+}
+
+impl StandInKeys {
+    pub fn new(account: &str, device_secret: [u8; 32]) -> Self {
+        StandInKeys {
+            book: atem_client::account_key::KeyBook::new(account),
+            held: BTreeMap::new(),
+            device_secret,
+            locked: false,
+        }
+    }
+
+    pub fn device_pub(&self) -> [u8; 32] {
+        atem_client::hpke::public_of(&self.device_secret).unwrap()
+    }
+
+    pub fn status(&self, list: &Membership, now_ms: u64) -> atem_client::account_key::KeyStatus {
+        let held = self.held.keys().cloned().collect();
+        self.book.status(list, &held, self.locked, now_ms)
+    }
 }
 
 /// An unlock the stand-in host asks its custodians about: the request's
@@ -185,6 +222,9 @@ impl HostCore {
             unlock_memo: Default::default(),
             unlock_pending_override: None,
             unlock_result_override: None,
+            keys_listed: false,
+            key_agent: None,
+            key_info_override: None,
         }
     }
 
@@ -1121,6 +1161,99 @@ impl HostConn {
                     if let Some(rewrite) = core.unlock_result_override {
                         rewrite(&mut result);
                     }
+                    return vec![result.to_json().to_string().into_bytes()];
+                }
+                Some(op @ ("key_get" | "key_put")) => {
+                    // A stand-in for the real host's carrier (PR B's): the
+                    // refusals in the core's order, `key_info` from its book,
+                    // and each item judged by the book, a grant opened with
+                    // its device key (state before grants, no memo).
+                    use atem_client::account_key::{
+                        GrantStep, HostKeyIdentity, Installed, Outcome,
+                    };
+                    use atem_client::session::keys::{
+                        BUSY_AGENT, ItemResult, KeyGet, KeyInfo, KeyPut, KeyPutResult, KeysError,
+                        may_keys,
+                    };
+                    let refuse = |e: KeysError| vec![e.to_error(Some(&id)).to_bytes()];
+                    if !core.keys_listed {
+                        return refuse(KeysError::Unsupported);
+                    }
+                    let decoded = if op == "key_get" {
+                        KeyGet::decode(plain).map(|_| None)
+                    } else {
+                        KeyPut::decode(plain).map(Some)
+                    };
+                    let put = match decoded {
+                        Ok(put) => put,
+                        Err(why) => return refuse(KeysError::InvalidRequest(why)),
+                    };
+                    if !may_keys(&core.log, &authority.principal) {
+                        return refuse(KeysError::Forbidden);
+                    }
+                    let log = core.log.clone();
+                    let host_id = core.host_id.clone();
+                    let now = core.now.wall_ms;
+                    let override_info = core.key_info_override;
+                    let Some(agent) = core.key_agent.as_mut() else {
+                        return refuse(KeysError::Busy(BUSY_AGENT));
+                    };
+                    let Some(put) = put else {
+                        let mut info = KeyInfo::of_status(
+                            &id,
+                            &host_id,
+                            &agent.device_pub(),
+                            &agent.status(&log, now),
+                            agent.book.migration(&log),
+                        )
+                        .unwrap();
+                        if let Some(rewrite) = override_info {
+                            rewrite(&mut info);
+                        }
+                        return vec![info.to_json().to_string().into_bytes()];
+                    };
+                    let host = HostKeyIdentity {
+                        account_id: log.account_id().to_owned(),
+                        device_id: host_id,
+                        device_pub: agent.device_pub(),
+                    };
+                    let state = put
+                        .state
+                        .as_ref()
+                        .map(|s| ItemResult::of(&agent.book.offer_state(&log, s, now)));
+                    let mut grants = Vec::new();
+                    for wire in &put.grants {
+                        let outcome =
+                            match agent.book.offer_grant(&log, &host, wire, agent.locked, now) {
+                                GrantStep::Done(outcome) => outcome,
+                                GrantStep::Open(checked) => {
+                                    let outcome = match checked
+                                        .open_with_secret(&agent.device_secret)
+                                    {
+                                        Err(refusal) => Outcome::Refused(refusal),
+                                        Ok(key) => {
+                                            let key = *key.bytes();
+                                            let installed = match agent.held.get(checked.kid()) {
+                                                None => {
+                                                    agent
+                                                        .held
+                                                        .insert(checked.kid().to_owned(), key);
+                                                    Installed::New
+                                                }
+                                                Some(held) if *held == key => Installed::Same,
+                                                Some(_) => Installed::Conflict,
+                                            };
+                                            Outcome::of_installed(installed)
+                                        }
+                                    };
+                                    // The install is durable here: settled.
+                                    agent.book.settle_grant(wire, &outcome);
+                                    outcome
+                                }
+                            };
+                        grants.push(ItemResult::of(&outcome));
+                    }
+                    let result = KeyPutResult::new(&put.id, state, grants).unwrap();
                     return vec![result.to_json().to_string().into_bytes()];
                 }
                 Some("approval_seen") => {

@@ -2,7 +2,9 @@
 //! whose `sign` waits (as an owner-auth prompt does) until another thread
 //! has read the same objects must complete. Covers the channel signature
 //! (`ClientConnection::on_accept`), a browser grant, an entry, a K-backup
-//! entry, a manager's credential statement and a phone's native mail. Before the fix, the grant and the handshake held the log's lock
+//! entry, a manager's credential statement, a manager's K statements
+//! (`sign_key_statement`), a custodian's open of a `key_needed` hint
+//! (`KeyHint.open`) and a phone's native mail. Before the fix, the grant and the handshake held the log's lock
 //! through the prompt and a UI thread reading the log blocked. The same
 //! native handshake also checks `WelcomeInfo.verifier` and
 //! `send_host_enc_key_new`.
@@ -59,6 +61,20 @@ struct Prompting {
 }
 
 impl Prompting {
+    /// Runs the probe on another thread and waits for it (5 s at most).
+    fn wait_for_probe(&self) -> Result<(), ProviderError> {
+        if let Some(probe) = self.probe.lock().unwrap().clone() {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                probe();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| failed("the other thread blocked on a binding lock"))?;
+        }
+        Ok(())
+    }
+
     fn new() -> Arc<Self> {
         Arc::new(Prompting {
             book: Book::load(),
@@ -89,15 +105,7 @@ impl AppKeyProvider for Prompting {
     }
 
     fn sign(&self, request: SignRequest) -> Result<Vec<u8>, ProviderError> {
-        if let Some(probe) = self.probe.lock().unwrap().clone() {
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                probe();
-                let _ = tx.send(());
-            });
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|_| failed("the other thread blocked on a binding lock"))?;
-        }
+        self.wait_for_probe()?;
         self.prompts.lock().unwrap().push(request.clone());
         let fields = atem_client::encoding::dec(&request.input).map_err(failed)?;
         let label = [
@@ -109,6 +117,8 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::StationBinding,
             atem_client::SignLabel::ScopeDirectory,
             atem_client::SignLabel::NativeEnvelope,
+            atem_client::SignLabel::AccountStateV2,
+            atem_client::SignLabel::GrantV2,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
@@ -126,15 +136,21 @@ impl AppKeyProvider for Prompting {
         Err(ProviderError::UnknownKey)
     }
 
+    /// The book's open, after the probe (a custodian's open of a hint).
     fn hpke_open(
         &self,
-        _: String,
-        _: Vec<u8>,
-        _: Vec<u8>,
-        _: Vec<u8>,
-        _: Vec<u8>,
+        key_id: String,
+        enc: Vec<u8>,
+        ct: Vec<u8>,
+        info: Vec<u8>,
+        aad: Vec<u8>,
     ) -> Result<Vec<u8>, ProviderError> {
-        Err(ProviderError::UnknownKey)
+        self.wait_for_probe()?;
+        self.book
+            .provider
+            .hpke_open(&KeyId::new(key_id), &enc, &ct, &info, &aad)
+            .map(|plain| plain.to_vec())
+            .map_err(|_| ProviderError::UnknownKey)
     }
 }
 
@@ -552,6 +568,116 @@ fn a_credential_statement_holds_no_lock() {
     assert!(prompts[0].fresh_confirmation);
 }
 
+/// A manager's K statements (`sign_key_statement`): a request holds no log;
+/// a state's fresh confirmation and a grant's routine signature run while
+/// another thread reads the same log.
+#[test]
+fn a_key_statement_holds_no_lock() {
+    use atem_client_ffi::account_key::{
+        KeyHost, KeyModeKind, KeySigned, key_check_state, key_current_kid, key_grant_request,
+        key_listed_kids, key_state_request, sign_key_statement,
+    };
+    let keys: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/keys/keys-v1.json"
+    ))
+    .unwrap();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+    let log = MembershipLog::verify(
+        text(&keys["inputs"]["account_id"]),
+        text(&keys["inputs"]["genesis_hash"]),
+        keys["chain"].as_array().unwrap()[..11]
+            .iter()
+            .map(|e| e["entry"].to_string())
+            .collect(),
+        HostClock {
+            wall_ms: keys["inputs"]["judge_now"].as_u64().unwrap(),
+            mono_ms: 1_000,
+            boot_id: "boot-1".into(),
+        },
+    )
+    .unwrap();
+    let kid2 = key_current_kid(log.clone()).unwrap();
+    let provider = Prompting::new();
+    let l = log.clone();
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = key_current_kid(l.clone());
+        let _ = key_listed_kids(l.clone());
+    }));
+    let request = key_state_request(
+        log.clone(),
+        "dev-mac".into(),
+        KeyModeKind::Enabling,
+        kid2.clone(),
+    )
+    .unwrap();
+    let KeySigned::State { state } =
+        sign_key_statement(provider.clone(), "dev-mac/auth".into(), request).unwrap()
+    else {
+        panic!("a state")
+    };
+    key_check_state(log.clone(), state.statement, state.signature).unwrap();
+    let unhex = |t: &str| {
+        (0..t.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+            .collect::<Vec<u8>>()
+    };
+    let host = KeyHost {
+        device_id: "host-a".into(),
+        device_pub: unhex(keys["inputs"]["host"]["device_pub"].as_str().unwrap()),
+    };
+    let k2 = unhex(keys["inputs"]["k"][&kid2]["secret"].as_str().unwrap());
+    let request = key_grant_request(log, "dev-mac".into(), host, kid2, k2).unwrap();
+    let KeySigned::Grant { .. } =
+        sign_key_statement(provider.clone(), "dev-mac/auth".into(), request).unwrap()
+    else {
+        panic!("a grant")
+    };
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[0].fresh_confirmation,
+        "a state: a fresh confirmation"
+    );
+    assert!(!prompts[1].fresh_confirmation, "a grant: routine");
+}
+
+/// A custodian's open of a `key_needed` hint (`KeyHint.open`): the hint
+/// holds no lock while the provider opens it; another thread reads the log
+/// and offers the same hint to a book meanwhile.
+#[test]
+fn a_key_hint_opens_with_no_lock() {
+    use atem_client_ffi::account_key::KeyNeedKind;
+    use atem_client_ffi::push::{PushHintBook, verify_key_hint};
+    use atem_client_ffi::types::PushVerifier;
+    let push: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/r9-vectors-push-hint.json"
+    ))
+    .unwrap();
+    let now = push["verifier_now"].as_u64().unwrap();
+    let log = log_l();
+    let hint = verify_key_hint(
+        push["key_needed"][0].to_string(),
+        log.clone(),
+        now,
+        PushVerifier::Client,
+    )
+    .unwrap();
+    let book = PushHintBook::new();
+    let provider = Prompting::new();
+    let (l, b, h) = (log.clone(), book.clone(), hint.clone());
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = b.offer_key(h.clone());
+    }));
+    let plain = hint
+        .open(provider.clone(), "dev-mac/enc".into(), "dev-mac".into())
+        .unwrap();
+    assert_eq!(plain.need, KeyNeedKind::Grant);
+    assert!(!book.is_key_resolved(hint.need()).unwrap());
+}
+
 #[test]
 fn a_browser_grant_and_entries_hold_no_lock() {
     let book = Book::load();
@@ -877,4 +1003,129 @@ fn send_unlock_ops_through_the_binding() {
     let refused = conn.on_frame(reply, 1_000).unwrap_err();
     assert_eq!(refused.code(), "malformed");
     assert_eq!(refused.to_string(), "malformed: not the hinted request");
+}
+
+/// `ClientConnection::send_key_get` and `send_key_put` (K rotation v2,
+/// `host.keys`) through the binding, over the test host's stand-in
+/// carrier at log L (no `k_backup` yet: no key): refused without the
+/// feature, nothing sealed; the host's `key_info` read with `key_info_read`
+/// (no current kid); a state put and judged pending (`kid_not_listed`, no
+/// `k_backup` lists it), read with `key_put_result_read`; a put the host's
+/// reader would refuse refused before sealing; a `key_info` naming another
+/// device refused by `on_frame` (`malformed`).
+#[test]
+fn send_key_ops_through_the_binding() {
+    use atem_client::session::keys::KEYS_FEATURE;
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::account_key::{
+        KeyItemOutcome, KeySignedState, key_info_read, key_put_result_read,
+    };
+    use atem_client_ffi::types::ClientEvent;
+    use support::host::StandInKeys;
+    use support::keys::host_device_secret;
+    let attach = |listed: bool, rewrite: Option<fn(&mut atem_client::session::keys::KeyInfo)>| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| w.features.push(KEYS_FEATURE.into()));
+            core.keys_listed = true;
+            core.key_agent = Some(StandInKeys::new(ACCOUNT, host_device_secret()));
+            core.key_info_override = rewrite;
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    // A state by dev-mac (a custodian at log L) for a kid nothing lists.
+    let keys: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../designs/protocol/fixtures/keys/keys-v1.json"
+    ))
+    .unwrap();
+    let s4 = keys["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "S4")
+        .unwrap();
+    let hex = |v: &serde_json::Value| -> Vec<u8> {
+        let t = v.as_str().unwrap();
+        (0..t.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let state = KeySignedState {
+        statement: hex(&s4["statement_hex"]),
+        signature: hex(&s4["signature_hex"]),
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+
+    let (_, _, conn) = attach(false, None);
+    assert_eq!(
+        request_refused(conn.send_key_get(1_000).unwrap_err()),
+        "host feature not available"
+    );
+    assert_eq!(
+        request_refused(
+            conn.send_key_put(Some(state.clone()), vec![], 1_000)
+                .unwrap_err()
+        ),
+        "host feature not available"
+    );
+
+    let (mut core, mut host, conn) = attach(true, None);
+    let mut exchange = |frame: Vec<u8>| {
+        let reply = host.on_frame(&mut core, &frame).frames.remove(0);
+        conn.on_frame(reply, 1_000)
+    };
+    let family = |events: Vec<ClientEvent>, want: &str| {
+        let [ClientEvent::Family { family, op, json }] = events.as_slice() else {
+            panic!("one family event: {events:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        json.clone()
+    };
+    let out = conn.send_key_get(1_000).unwrap();
+    let info = key_info_read(family(exchange(out.frame).unwrap(), "key_info")).unwrap();
+    assert_eq!(info.re, out.id);
+    assert_eq!(info.device_id, "host-a");
+    assert_eq!(info.current_kid, None, "no k_backup at log L: no key yet");
+    assert_eq!(info.need, None);
+    let out = conn
+        .send_key_put(Some(state.clone()), vec![], 1_000)
+        .unwrap();
+    let result =
+        key_put_result_read(family(exchange(out.frame).unwrap(), "key_put_result")).unwrap();
+    assert_eq!(result.re, out.id);
+    let item = result.state.unwrap();
+    assert_eq!(
+        (item.outcome, item.code.as_deref()),
+        (KeyItemOutcome::Pending, Some("kid_not_listed"))
+    );
+    assert_eq!(
+        conn.send_key_put(None, vec![], 1_000).unwrap_err().code(),
+        "request"
+    );
+    assert!(!conn.is_closed());
+
+    // A key_info of another device: never handed to the app.
+    let (mut core, mut host, conn) = attach(true, Some(|i| i.device_id = "host-b".into()));
+    let out = conn.send_key_get(1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.code(), "malformed");
+    assert_eq!(
+        refused.to_string(),
+        "malformed: a key_info of another device"
+    );
 }

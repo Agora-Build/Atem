@@ -71,6 +71,13 @@
 //!   every time, finished at the list and clock after the prompt), the
 //!   host's check of a grant, and the `host.unlock` ops' messages; the
 //!   `unlock_requested` hint is [`push`]'s;
+//! - [`account_key`]: K rotation v2 (e2e-encryption.md "K rotation v2
+//!   (#234)"): the current kid at a log's head, a manager's state and grant
+//!   (`KeyStatementRequest`, purpose `KeyState`, a fresh confirmation, or
+//!   `KeyGrant`, routine; `K` never returned) and its synchronous signer, a
+//!   state judged against the log, the migration report's check, and the
+//!   `host.keys` ops' messages (`ClientConnection::send_key_get` and
+//!   `send_key_put` send them); the `key_needed` hint is [`push`]'s;
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
@@ -97,6 +104,7 @@ uniffi::setup_scaffolding!();
 #[macro_use]
 mod macros;
 
+pub mod account_key;
 pub mod connection;
 pub mod control;
 pub mod credentials;

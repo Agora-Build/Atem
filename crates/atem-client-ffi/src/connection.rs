@@ -941,6 +941,39 @@ impl ClientConnection {
         self.request(|a| a.send_unlock_answer(&unlock_id, &body, now_ms))
     }
 
+    /// `key_get` (feature `host.keys`; K rotation v2, #234): a custodian
+    /// told by a `key_needed` hint asks what the host holds and needs.
+    /// Refused (`Request` "host feature not available", nothing sealed) to a
+    /// host that doesn't list `host.keys`. The answer, a `key_info` echoing
+    /// this request's `id`, arrives as a `session` `Family` event
+    /// (`key_info_read`; one naming another device than the welcome's fails
+    /// `on_frame` `malformed` and closes the channel: never seal to it).
+    /// Refusals arrive as `ClientEvent::Error` with `re` this `id`.
+    pub fn send_key_get(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_key_get(now_ms))
+    }
+
+    /// `key_put` (feature `host.keys`): a custodian's state and grants for
+    /// the host (at least one item, at most 8 grants; `KeyStatementRequest`
+    /// builds and signs them), read as the host reads it before it is
+    /// sealed. The answer, a `key_put_result` echoing this request's `id`
+    /// with a result per item, arrives as a `session` `Family` event
+    /// (`key_put_result_read`). After a lost result send the same items
+    /// again: the host judges them again (`duplicate` for what applied).
+    pub fn send_key_put(
+        &self,
+        state: Option<crate::account_key::KeySignedState>,
+        grants: Vec<crate::account_key::KeyGrantWire>,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let state = state.as_ref().map(crate::account_key::signed_state_of);
+        let grants: Vec<_> = grants
+            .iter()
+            .map(crate::account_key::grant_wire_of)
+            .collect();
+        self.request(|a| a.send_key_put(state.as_ref(), &grants, now_ms))
+    }
+
     /// `membership{entries}`: entries carried on the open channel (a new
     /// entry, a veto); the host answers `membership_head`.
     pub fn send_membership(&self, entries: Vec<String>, now_ms: u64) -> Result<Outgoing> {

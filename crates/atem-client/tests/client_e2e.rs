@@ -2869,6 +2869,276 @@ mod unlock_ops {
 /// on the client: host-work requests of `host.delegated`, sent only to a
 /// host that advertised it, read as the host reads them, and tracked until
 /// the host answers.
+mod key_ops {
+    use super::*;
+    use atem_client::account_key::{KGrantWire, KeyMode, KeyNeed, KeySigned, SignedStatement};
+    use atem_client::account_key::{key_grant_request, key_state_request, sign_key_statement};
+    use atem_client::session::keys::{
+        ItemOutcome, KEYS_FEATURE, KeyInfo, KeyPutResult, key_get, key_put,
+    };
+    use support::host::StandInKeys;
+    use support::keys::{HOST, KID1, KID2, KeysChain, host_device_secret, k_of};
+
+    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000fb";
+
+    /// The host serves `host.keys` at the keys chain's head 11 (`KID2`
+    /// current, dev-phone demoted), its cred agent holding no key yet.
+    fn serve_keys(world: &World, chain: &KeysChain) {
+        let mut core = world.core.lock().unwrap();
+        core.welcome_override = Some(|w| w.features.push(KEYS_FEATURE.into()));
+        core.keys_listed = true;
+        core.log = chain.at(11).clone();
+        core.key_agent = Some(StandInKeys::new(ACCOUNT, host_device_secret()));
+    }
+
+    fn info_of(events: &[Event]) -> Option<KeyInfo> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f
+                .data
+                .as_ref()
+                .filter(|d| d["op"] == "key_info")
+                .map(|d| KeyInfo::from_data(d).expect("a key_info")),
+            _ => None,
+        })
+    }
+
+    fn result_of(events: &[Event]) -> Option<KeyPutResult> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f
+                .data
+                .as_ref()
+                .filter(|d| d["op"] == "key_put_result")
+                .map(|d| KeyPutResult::from_data(d).expect("a key_put_result")),
+            _ => None,
+        })
+    }
+
+    fn signed_state(chain: &KeysChain, mode: KeyMode, kid: &str) -> SignedStatement {
+        let request = key_state_request(chain.at(11), "dev-mac", mode, kid).unwrap();
+        match sign_key_statement(&chain.book.provider, &KeyId::new("dev-mac/auth"), &request)
+            .unwrap()
+        {
+            KeySigned::State(s) => s,
+            _ => unreachable!(),
+        }
+    }
+
+    fn signed_grant(chain: &KeysChain, info: &KeyInfo, kid: &str) -> KGrantWire {
+        let request = key_grant_request(
+            chain.at(11),
+            "dev-mac",
+            &info.host(ACCOUNT),
+            kid,
+            &k_of(kid),
+        )
+        .unwrap();
+        match sign_key_statement(&chain.book.provider, &KeyId::new("dev-mac/auth"), &request)
+            .unwrap()
+        {
+            KeySigned::Grant(g) => g,
+            _ => unreachable!(),
+        }
+    }
+
+    /// A host that doesn't advertise `host.keys` is never sent the ops, by
+    /// the methods or by the generic `send`: nothing is sealed. Sent anyway
+    /// (an unchecked seal), the host refuses them `unsupported_version`.
+    #[test]
+    fn client_refuses_without_feature() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let none = Some(ConnectError::Request("host feature not available"));
+        assert_eq!(attached.send_key_get(now()).err(), none);
+        let state = SignedStatement {
+            statement: vec![1; 10],
+            signature: vec![2; 64],
+        };
+        assert_eq!(attached.send_key_put(Some(&state), &[], now()).err(), none);
+        assert_eq!(attached.send(&key_get(MINE), now()).err(), none);
+        assert_eq!(
+            attached
+                .send(&key_put(MINE, Some(&state), &[]), now())
+                .err(),
+            none
+        );
+        let frame = attached.seal_unchecked(&key_get(MINE), now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("unsupported_version"));
+    }
+
+    /// A custodian asks what the host holds and needs, puts a state and a
+    /// grant for the current kid, and the host's needs are met; a resend
+    /// after a lost result is judged again: `duplicate`.
+    #[test]
+    fn a_custodian_gets_and_puts() {
+        let chain = KeysChain::build();
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve_keys(&world, &chain);
+        let mac = Device::native(&world, "dev-mac", chain.at(11).clone());
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (id, frame) = attached.send_key_get(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            info_of(e).is_some()
+        });
+        let info = info_of(&events).unwrap();
+        assert_eq!(info.re, id);
+        assert_eq!(info.device_id, HOST);
+        assert_eq!(info.current_kid.as_deref(), Some(KID2));
+        assert_eq!(info.lacking.as_deref(), Some(KID2));
+        assert_eq!(info.need, Some(KeyNeed::Grant));
+        assert_eq!(info.head, chain.at(11).head());
+
+        let state = signed_state(&chain, KeyMode::Enabling, KID2);
+        let grants = [
+            signed_grant(&chain, &info, KID2),
+            signed_grant(&chain, &info, KID1),
+        ];
+        let (id, frame) = attached.send_key_put(Some(&state), &grants, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            result_of(e).is_some()
+        });
+        let result = result_of(&events).unwrap();
+        assert_eq!(result.re, id);
+        assert_eq!(result.state.unwrap().outcome, ItemOutcome::Applied);
+        let outcomes: Vec<_> = result.grants.iter().map(|g| g.outcome).collect();
+        assert_eq!(outcomes, [ItemOutcome::Applied, ItemOutcome::Applied]);
+
+        let (_, frame) = attached.send_key_get(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            info_of(e).is_some()
+        });
+        let info = info_of(&events).unwrap();
+        assert_eq!(info.held, [KID2, KID1]);
+        assert_eq!(info.lacking, None);
+        assert_eq!(info.need, None);
+        assert_eq!(info.state.unwrap().mode, KeyMode::Enabling);
+
+        // The same items again (a lost result): duplicates.
+        let (_, frame) = attached.send_key_put(Some(&state), &grants, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            result_of(e).is_some()
+        });
+        let result = result_of(&events).unwrap();
+        assert_eq!(result.state.unwrap().outcome, ItemOutcome::Duplicate);
+        assert!(
+            result
+                .grants
+                .iter()
+                .all(|g| g.outcome == ItemOutcome::Duplicate)
+        );
+        // The current kid's `on` with one signature bit flipped: refused
+        // `bad_signature`, with its code.
+        let on = signed_state(&chain, KeyMode::On, KID2);
+        let mut flipped = on.clone();
+        flipped.signature[5] ^= 1;
+        let (_, frame) = attached.send_key_put(Some(&flipped), &[], now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            result_of(e).is_some()
+        });
+        let item = result_of(&events).unwrap().state.unwrap();
+        assert_eq!(item.outcome, ItemOutcome::Refused);
+        assert_eq!(item.code.map(|c| c.as_str()), Some("bad_signature"));
+    }
+
+    /// Only a custodian at the host's head: a service is refused by the
+    /// channel's check, a demoted native by the host's; a cred agent that
+    /// isn't there is `busy`.
+    #[test]
+    fn only_a_custodian_is_answered() {
+        let chain = KeysChain::build();
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve_keys(&world, &chain);
+        let bot = Device::service(&world, "svc-discord", chain.at(11).clone());
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_key_get(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
+        let phone = Device::native(&world, "dev-phone", chain.at(11).clone());
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_key_get(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
+        world.core.lock().unwrap().key_agent = None;
+        let mac = Device::native(&world, "dev-mac", chain.at(11).clone());
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_key_get(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("busy"));
+    }
+
+    /// A `key_info` that names another device than the welcome's is a
+    /// malformed host message: a grant is never sealed to it.
+    #[test]
+    fn a_key_info_of_another_device_is_refused() {
+        let chain = KeysChain::build();
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve_keys(&world, &chain);
+        world.core.lock().unwrap().key_info_override = Some(|i| i.device_id = "host-b".into());
+        let mac = Device::native(&world, "dev-mac", chain.at(11).clone());
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_key_get(now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().unwrap();
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("a key_info of another device"))
+        );
+    }
+
+    /// The generic `send` is checked like the methods: a hand-built request
+    /// goes and its answer is taken; its id is busy until then; a message
+    /// the host would refuse is never sealed.
+    #[test]
+    fn hand_built_requests_are_read_as_the_host_reads_them() {
+        let chain = KeysChain::build();
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve_keys(&world, &chain);
+        let mac = Device::native(&world, "dev-mac", chain.at(11).clone());
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let frame = attached.send(&key_get(MINE), now()).unwrap();
+        assert_eq!(
+            attached.send(&key_get(MINE), now()).err(),
+            Some(ConnectError::Request("duplicate key request id"))
+        );
+        assert_eq!(
+            attached
+                .send(
+                    &key_put("aaaaaaaa-0000-4000-8000-0000000000fc", None, &[]),
+                    now()
+                )
+                .err(),
+            Some(ConnectError::Request("no item"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            info_of(e).is_some()
+        });
+        assert_eq!(info_of(&events).unwrap().re, MINE);
+        // Answered: the id is free again.
+        assert!(attached.send(&key_get(MINE), now()).is_ok());
+    }
+}
+
 mod delegated_work_ops {
     use super::*;
     use atem_client::session::host_work::DELEGATED_FEATURE;

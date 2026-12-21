@@ -154,6 +154,21 @@ publishes nothing until a host-signed head confirms the list is current
 once, without it after the same wait and veto). Atem has no command for
 it, and it is not a trust reset. Exact rules: atem-session r9, §R9.5.
 
+**The order of `K`** (K rotation v2, agreed with Astation on #234; owner
+decisions 2026-12-20; built in the shared core, the host's side not yet;
+e2e-encryption.md "K rotation v2 (#234)"). The device list's newest
+`k_backup` orders the account's keys: its `kids[0]` is the current kid,
+the one a host seals under, and the others are the older keys hosts keep
+and still open until `on` for the current kid, never again after it (an
+applied `on` retires them on that host for good, through later rotations). No `k_backup` means no
+key yet: a host seals nothing and queues its writes. Rotating `K` (a
+manager's removal of a device rotates it automatically) is a new
+`k_backup` listing the new kid first, then a manager's signed state and
+grants, which each host judges at its own committed head, not a signing
+key Astation pins. The Recovery Kit restores exactly the kids the newest
+`k_backup` lists, so a manager drops a kid only after `on` for its
+successor.
+
 **Pairing a new host during the recovery** (owner decision 2026-12-20,
 #234 item 2, option B; it replaces 2026-12-12's "pairing reads through an
 applied recovery"). When every manager was lost, the kit-restored manager

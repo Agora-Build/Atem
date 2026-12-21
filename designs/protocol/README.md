@@ -152,6 +152,12 @@ custody frames' vectors (`custody_put`, `custody_put_result`) are
 `unlock_requested` hints, their refusals and acks, and the `host.unlock`
 ops, session-v1 R9.9 and R9.15) are `r9-vectors-push-hint.json`'s
 `unlock_*`, run by `tests/unlock_carrier.rs`.
+`keys/keys-v1.json` holds the K rotation v2 vectors (e2e-encryption.md,
+"K rotation v2 (#234)"), written by `scripts/gen-key-vectors.py`:
+atem-client's `tests/account_key.rs` runs its chain, statements, grants,
+judgements, books and migration reports, and `tests/key_carrier.rs` its
+`host.keys` messages (session-v1 R9.16); the `key_needed` hints (R9.9)
+are `r9-vectors-push-hint.json`'s `key_*`, run by `tests/key_carrier.rs`.
 Atem and Astation share the fixtures, so a
 change needs both sides. When code and a fixture disagree, the fixture
 wins, unless it contradicts the contract text: then stop and report.

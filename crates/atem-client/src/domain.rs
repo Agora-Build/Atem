@@ -95,6 +95,16 @@ pub enum SignLabel {
     /// fields, P-256 by its device-list `auth_key`, with a fresh
     /// confirmation every time. It replaces `atem-unlock-grant-v1`.
     UnlockGrantV2,
+    /// `atem-account-state-v2` (`account_key`; e2e-encryption.md "K
+    /// rotation v2 (#234)"): a current manager's signed state of one
+    /// account key `K` (`enabling` or `on` for one kid), over fields, P-256
+    /// by its device-list `auth_key`. It replaces `atem-account-state-v1`,
+    /// which Astation's pinned key signed.
+    AccountStateV2,
+    /// `atem-grant-v2` (`account_key`): a current manager's grant of one
+    /// account key `K` to one host, sealed to its device key, over fields,
+    /// P-256 by its device-list `auth_key`. It replaces `atem-grant-v1`.
+    GrantV2,
 }
 
 impl SignLabel {
@@ -123,6 +133,8 @@ impl SignLabel {
             SignLabel::Custody => "atem-custody-v1",
             SignLabel::UnlockRequest => "atem-unlock-request-v1",
             SignLabel::UnlockGrantV2 => "atem-unlock-grant-v2",
+            SignLabel::AccountStateV2 => "atem-account-state-v2",
+            SignLabel::GrantV2 => "atem-grant-v2",
         }
     }
 
@@ -271,6 +283,18 @@ pub const ASTATION_CUSTODY_READ: &str = "astation-custody-read-v1";
 /// `e_pub` (`custody::unlock::unlock_info`; step 2a's, unchanged): `enc([this,
 /// account, device_id, storage_kid, SHA-256(request statement bytes)])`.
 pub const UNLOCK_INFO: &str = "atem-unlock-info-v1";
+/// K rotation v2 (`account_key`; e2e-encryption.md "K rotation v2
+/// (#234)"): the HPKE `info` label of a `K` sealed to a host's device key,
+/// `enc([this, account, device_id, device_pub, kid])`. Its own v2 label, so
+/// no v1 seal opens under a v2 statement.
+pub const GRANT_INFO_V2: &str = "atem-grant-info-v2";
+/// A host's migration report (`account_key::report`): the first field of
+/// `proof_input = enc([this, account, device_id, kid, state_hash, u64(7),
+/// u64(0)])`.
+pub const MIGRATION_COMPLETE_V2: &str = "atem-migration-complete-v2";
+/// The report's proof key: `HKDF-SHA256(K, salt = empty, info = this,
+/// 32)`, the HKDF step v1's proof used (kept: only the input moved).
+pub const MIGRATION_PROOF: &str = "atem-migration-proof-v1";
 
 #[cfg(test)]
 mod tests {
@@ -278,7 +302,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 23] = [
+    const LABELS: [SignLabel; 25] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -302,6 +326,8 @@ mod tests {
         SignLabel::Custody,
         SignLabel::UnlockRequest,
         SignLabel::UnlockGrantV2,
+        SignLabel::AccountStateV2,
+        SignLabel::GrantV2,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -329,6 +355,8 @@ mod tests {
             SignLabel::Custody => 20,
             SignLabel::UnlockRequest => 21,
             SignLabel::UnlockGrantV2 => 22,
+            SignLabel::AccountStateV2 => 23,
+            SignLabel::GrantV2 => 24,
         }
     }
 
@@ -524,6 +552,25 @@ mod tests {
         );
     }
 
+    /// K rotation v2's statements (e2e-encryption.md "K rotation v2
+    /// (#234)"): a manager's state and grant, signed over fields with no
+    /// body type, the grant's seal `info` and the migration report's two
+    /// domains, distinct from every other domain string
+    /// (`every_domain_string_is_distinct`, which also keeps v1's retired
+    /// labels from ever being reused).
+    #[test]
+    fn the_key_statements_have_their_own_labels() {
+        assert_eq!(SignLabel::AccountStateV2.as_str(), "atem-account-state-v2");
+        assert_eq!(SignLabel::GrantV2.as_str(), "atem-grant-v2");
+        for label in [SignLabel::AccountStateV2, SignLabel::GrantV2] {
+            assert_eq!(SignLabel::of_body_type(label.as_str()), None);
+            assert_eq!(label.body_version(), 1);
+        }
+        assert_eq!(GRANT_INFO_V2, "atem-grant-info-v2");
+        assert_eq!(MIGRATION_COMPLETE_V2, "atem-migration-complete-v2");
+        assert_eq!(MIGRATION_PROOF, "atem-migration-proof-v1");
+    }
+
     #[test]
     fn every_domain_string_is_distinct() {
         let signing = LABELS.map(SignLabel::as_str);
@@ -564,6 +611,9 @@ mod tests {
             CUSTODY_KEY_CHECK,
             ASTATION_CUSTODY_READ,
             UNLOCK_INFO,
+            GRANT_INFO_V2,
+            MIGRATION_COMPLETE_V2,
+            MIGRATION_PROOF,
             // The signer report's retired v1 label: never reused.
             "atem-signer-report-v1",
             // The labels unlock custody retires (e2e-encryption.md "The
@@ -574,6 +624,12 @@ mod tests {
             "atem-storage-confirm-v1",
             "atem-storage-abandon-v1",
             "atem-storage-key-info-v1",
+            // The labels K rotation v2 retires (e2e-encryption.md "K
+            // rotation v2 (#234)"): never reused.
+            "atem-account-state-v1",
+            "atem-grant-v1",
+            "atem-grant-info-v1",
+            "atem-migration-complete-v1",
         ];
         let mut all: Vec<&str> = signing.iter().chain(others.iter()).copied().collect();
         let n = all.len();

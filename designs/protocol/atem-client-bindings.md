@@ -1400,6 +1400,122 @@ Station's answers (`custody::read_answer`) and its run (`UnlockRun`)
 aren't exported:
 the core's tests run `host_answers` and `unlock_runs`.
 
+### K rotation v2 (#234)
+
+Built (`atem_client_ffi::account_key`, `push`'s key hint and
+`ClientConnection`'s key ops over the core's `atem_client::account_key`,
+`session::keys` and `push`; e2e-encryption.md "K rotation v2 (#234)",
+session-v1 R9.9 and R9.16; agreed with Astation on #234, Atem 7891606941
+and Astation 7891927757, the readings marked there for Astation's
+confirmation). What a manager (the Mac and the phones: any native manager
+in effect with a P-256 `auth_key`, a custodian) signs to hand the account
+key `K` to a host, the hint that asks for it and the ops it travels by;
+the host's side isn't built yet (no welcome lists `host.keys` until it
+is). **`K` never leaves the app through the bindings**: a grant's seal
+is made inside the core by `key_grant_request`, from the 32 bytes the app
+passes (wiped once used). Kids are 8 lowercase hex, hashes 64, statements
+and seals bytes. Every refusal is `Keys{code, detail}` (§4). In JS the
+enums are strings (`"enabling"`, `"on"`; `"grant"`, `"state"`, `"on"`;
+`"applied"`, `"duplicate"`, `"pending"`, `"refused"`).
+
+**The order and signing:**
+
+| call | what it does |
+|---|---|
+| `key_current_kid(log)`, `key_listed_kids(log)` | `kids[0]` of the newest `k_backup` at the log's head (none: no key yet), and every kid it lists, current first (a grant counts for any of them) |
+| `key_state_request(log, signer, mode, kid)` | an `atem-account-state-v2` (`KeyModeKind` `Enabling` or `On`) of the current kid by `signer` (the app's own device-list `device_id`) at the log's head, as an immutable `KeyStatementRequest`; refused before any signature as a host would refuse it at that head: a frozen log (`signer_not_manager`), the signer's class (`signer_unknown`, `signer_not_p256`, `signer_not_manager`), a kid not 8 lowercase hex (`malformed`), unlisted (`kid_not_listed`) or not current (`not_current_kid`) |
+| `key_grant_request(log, signer, host, kid, key)` | an `atem-grant-v2` of a listed kid's `K` (`key`, 32 bytes, never returned) to `host` (`KeyHost{device_id, device_pub}`, from the host's `key_info` over its channel: `key_info_host(info)`), sealed with a fresh ephemeral; refused before any signature: a frozen log, the signer's class, a host of another account or not current in the log (`mismatch`), a kid the newest `k_backup` doesn't list (`kid_not_listed`). `key_grant_request_with_ikm` (feature `test-vectors` only) reproduces the vectors |
+| `request.statement()` / `statement_bytes()` / `signer()` / `signing_request(key_id)` | the held statement's fields for the confirmation (`KeyStatementInfo`: `State{fields: KeyStateFields{account, signer, mode, kid}}` or `Grant{fields: KeyGrantFields{account, signer, device_id, device_pub, kid, sealed_hash}}`), its exact bytes, the signer, and the `SignRequest` (purpose `KeyState` or `KeyGrant`, §3; `label` `atem-account-state-v2` or `atem-grant-v2`, `input` the statement itself, no `body_json`) |
+| `request.finish(signature)` | the item a host takes (`KeySigned`: `State{state: KeySignedState{statement, signature}}` or `Grant{grant: KeyGrantWire{statement, signature, encapped_key, ciphertext}}`), the signature (64-byte `r‖s`, either S) normalized to low S once it verifies under the signer's key over the held statement (`bad_signature` otherwise) |
+| `sign_key_statement(provider, key_id, request)` (Swift, Kotlin; JS `signKeyStatement(store, keyId, request)` with a `SoftwareKeyStore`, tests and tools) | the provider asked, then `finish`: `signing_failed` when the provider declines (the owner cancelled) or fails, `bad_signature` when `key_id` isn't the signer's key in the log |
+
+**Reading and checking:** `key_state_parse(statement)` and
+`key_grant_parse(statement)` (strict: `malformed` otherwise);
+`key_check_state(log, statement, signature)` (a state judged as a host would, steps 1 to
+5: its fields, or the code; `signer_unknown` and `kid_not_listed` are what
+a host keeps pending); `key_grant_info(account, device_id, device_pub,
+kid)` (the seal's HPKE `info`); the wires `key_state_to_json`,
+`key_grant_to_json` and `key_grant_from_json` (standard base64, read
+strictly); `key_verify_migration_report(key, account, device_id, kid,
+state_hash, report)`:
+a custodian holding the kid's `K` checks a host's `key_info.migration`
+(`KeyMigrationReport{kid, state_hash, key_proof}`, constant time) before
+it signs `on`, against the `enabling` it expects (`kid` and `state_hash`,
+64 lowercase hex: from `key_info.state` and the statement it signed or
+read; a report of another kid or state is `false` whatever its proof).
+`key_migration_report` computes one: host role and vectors only (features
+`host`, `test-vectors`), never in an app package.
+
+**The `host.keys` ops** (session-v1 R9.16): `keys_allowed(features)`;
+`ClientConnection::send_key_get(now)` (WASM `sendKeyGet`) and
+`send_key_put(state?, grants, now)` (WASM `sendKeyPut`; at least one item
+(none: `Request` "no item", nothing sealed, where `key_put_message` gives
+`Keys{malformed}`),
+at most 8 grants, read as the host reads it before it is sealed), both
+refused (`Request` "host feature not available", nothing sealed) without
+`host.keys`. Their answers arrive as `session` `Family` events:
+`key_info_read(message_json)` → `KeyInfoMessage{id, re, device_id,
+device_pub, head, current_kid, locked, held, lacking, state:
+KeyCountingState{kid, mode}?, need: KeyNeedKind?, pending, migration?}`
+(its fields consistent with each other; JSON that isn't strict
+`Invalid{not_strict_json}`, a refused shape `Keys{malformed}`, the rule of
+every reader here and of custody's; a `key_info` naming another device
+than the welcome's fails `on_frame` `malformed` and closes the channel:
+never seal to it), and `key_put_result_read` → `KeyPutResultInfo{id, re,
+state?, grants}`, one `KeyItemResult{outcome, code?, detail?}` per item,
+the grants in the put's order (`KeyItemOutcome` `Applied`, `Duplicate`,
+`Pending`: kept and judged again when the host's list moves or at its
+unlock, `Refused`). Refusals arrive as `ClientEvent::Error`: `forbidden`
+(not a custodian at the host's head), `invalid_request`,
+`unsupported_version`, `busy` (the cred agent unavailable, too many key
+calls). After a lost result send the same items again: the host judges
+them again (`duplicate` for what applied); read `key_info` again rather
+than expecting it in the result. `key_get_message` and `key_put_message`
+build the messages themselves.
+
+**The `key_needed` hint** (session-v1 R9.9's fifth kind):
+`verify_key_hint(hint_json, log, now, verifier)` → `KeyHint` (`need()`:
+`KeyNeedRef{account_id, genesis_hash, host_id, host_trust_gen, need_id}`;
+`state()`: `Open{device_id, enc_kid, sealed_hash}` or `Resolved{reason:
+Applied | Ended, resolved_at}`; `created_at()`, `expires_at()`,
+`ack_json()`, `json()`, `check_sealed()`; `open(provider, enc_key_id,
+device_id)` → `KeyPlainInfo{kid, need}`, refused `malformed` for another
+device or `enc_key`, or a resolved hint). The other kinds' verifiers refuse
+it `malformed`, and `verify_key_hint` theirs. `PushHintBook::offer_key(hint)`
+keeps it (a resolved hint dominates its episode's opens in either order:
+`IgnoredAfterResolved`; `duplicate`, `bad_sealed`) and
+`is_key_resolved(need)` closes a prompt; its ack goes through
+`push_ack_message`/`parse_push_ack` unchanged (`device_id` on an open
+only). Answer an open hint by opening a channel to the host, `key_get`,
+then what `need` asks: `grant` a grant of `lacking`, `state` an
+`enabling` (or `on`) of `current_kid`, `on` a checked migration report's
+`on`. The host's builders (`sign_key_hint`, `sign_key_resolved_hint`,
+`sign_key_hint_with_ikm`) are feature `host`, never in an app build.
+
+Adding `SigningPurpose.KeyState` and `KeyGrant`, the `SignLabelKind`s
+`AccountStateV2` and `GrantV2` and `AtemError.Keys` is a source change for
+an app that switches over them exhaustively.
+
+Tests: `keys/keys-v1.json` runs in the core's `tests/account_key.rs` and
+`tests/key_carrier.rs` and the FFI's `tests/account_key.rs` (the builders'
+statements, signatures and seals byte for byte, every judgement of a state
+and the readers, the ops' messages, the migration reports; the host
+builders and `ikm_e` with `host` and `test-vectors`), and eight checks in
+each conformance suite (the order at each head; a manager's states, the
+vectors' bytes; its grants, naming this host and kid, and with the
+vectors' ephemeral the vectors' bytes; the builders' refusals before signing;
+every state judged at every head; the `host.keys` messages read or
+refused; the migration reports; the `key_needed` hints);
+`r9-vectors-push-hint`'s `key_*` in the core's `tests/key_carrier.rs`, the
+FFI's `tests/account_key.rs` and the suites.
+`ClientConnection::send_key_get` and `send_key_put` run against the test
+host in the FFI's `tests/no_lock_during_signing.rs` (refused without
+`host.keys`, a `key_info` read, a put's results, a `key_info` naming
+another device refused and the channel closed), as do
+`sign_key_statement` (a state's fresh confirmation and a grant's routine
+signature while another thread reads the same log) and `KeyHint.open`
+(while another thread reads the log and offers the hint to a book).
+
 ### Control records (delegated host work)
 
 `build_control_record`, `control_record_signing_input`,
@@ -1694,9 +1810,12 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `StationBinding` | a native manager's Station binding proof (`atem-station-binding`, §2 "A manager's Station binding proof"): it decides which Agora.Build account's state controls whether a Station serves this account's hosts; the body is the Station's challenge, checked by the core (show the Station, the action, the R9 account, the Agora.Build account in `subject`, for a transfer the old owner too, and that line) | fresh, every time: never the 5-minute reuse |
   | `Credentials` | a manager's account Credentials statement (`atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, §2 "Account Credentials"), signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()` and what the app knows: the scope, the names, what changes; for a grant, the host and the scope); one confirmation may cover one write's statements | fresh, every time: never a cached approval |
   | `UnlockGrant` | a custodian's unlock grant (`atem-unlock-grant-v2`, §2 "Unlock custody (#234)"): one host's storage key released to one unlock request, signed over its fields by the custodian's P-256 `auth_key`; `body_json` always present (refuse an `UnlockGrant` request without it): the statement's fields, `confirmations` (`["fresh"]`, or `["fresh","stale_key"]`) and for a copy beyond W `stale_key{days, host, date}`. Ask each confirmation in order and sign only once each was given: the stale-key one is distinct, after the first, states the key's age in days, the host and the date (normative; the wording is the app's: "If <host> was used after <date>, deny and reset it"), never remembered, batched or reused | fresh, every time: never the 5-minute reuse, never in the background or a notification extension |
+  | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): show the kid and the mode from `KeyStatementRequest.statement()` | fresh, every time |
+  | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine (Atem's proposal, open on #234): it hands a key the account already shares to a host the device list holds current, so the Mac may sign it in the background; a phone signs it in the foreground |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
-  `NativeMail`, `HostSigning`, `ServiceControl` and `VerifierReport`. A control record's purpose comes from
+  `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport` and
+  `KeyGrant`. A control record's purpose comes from
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
@@ -1749,6 +1868,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Report{code, detail}` | a member's verifier report, its challenge or its build refused: `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `expired` (the verifier's order); the reporter's `origin_mismatch` and `signing_failed` (JS `kind: "report"`; a new variant: a source change for an exhaustive switch). A manager's signer report (§2 "A manager's signed signer report") adds `not_a_manager`, `recovery_mismatch`, `records_mismatch` and `processes_mismatch` (v2, its roster), in its own order. A manager's Station binding proof (§2 "A manager's Station binding proof") uses `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager`, `bad_signature`, `stale_log`, `fork`, `challenge_mismatch`, `expired` in its verifier's order, and its builder adds `origin_mismatch`, `signer_mismatch` and `binding_mismatch` |
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
 | `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
+| `Keys{code, detail}` | K rotation v2 refused (§2 "K rotation v2 (#234)"): a statement, grant, report or `host.keys` message read or judged (a reader given JSON that isn't strict answers `Invalid{not_strict_json}` first, as every reader of the bindings does; `Keys{malformed}` is a shape it refuses), in the host's order (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`, `locked`, `open_failed`, `key_conflict`; `signer_unknown`, `kid_not_listed` and `locked` are what a host keeps pending), a manager's builder refusing before any signature as a host would at the signer's head, and the signer's `signing_failed` (the provider declined or failed); `detail` the reason (JS `kind: "keys"`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -1908,7 +2028,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (196 checks in JS, 198 in Kotlin and in Swift: the same 196
+- **Conformance** (204 checks in JS, 206 in Kotlin and in Swift: the same 204
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -1932,7 +2052,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 196 and 198 above): `custody/custody-v1.json`'s
+  language, of the 204 and 206 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -1945,8 +2065,22 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s unlock hints (both verifiers, open, acks, the 34
   refusals with the book, sequences, other kinds) and ops (every message
   read or refused, the resend digests).
+- **K rotation v2** (`tests/account_key.rs` in the FFI,
+  `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
+  conformance checks per language, of the 204 and 206 above):
+  `keys/keys-v1.json`'s order at each head; a manager's states (purpose
+  `KeyState`, the vectors' bytes) and grants (purpose `KeyGrant`: a fresh
+  one names this host and kid, the vectors' ephemeral gives the vectors'
+  bytes; Kotlin signs a state with the JDK's provider
+  and checks it with `key_check_state`, Swift and JS sign through the Rust
+  software store, and each finishes with the vectors' signatures for the
+  bytes; no suite opens a fresh grant, the FFI's Rust tests do); the
+  builders' refusals before signing; every state judged at every head;
+  the `host.keys` messages read or refused; the migration reports; and
+  `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
+  the 31 refusals with the book, sequences, other kinds).
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  seven conformance checks per language, of the 170 and 172 above):
+  seven conformance checks per language, of the 204 and 206 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the rows' `c1.`
   texts, associated data and statements; the manifests, the directory and
