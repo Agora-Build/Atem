@@ -5063,11 +5063,21 @@ with a `state`:
   and its verifier refuses theirs.
 - Delivery and schedule are an unlock hint's: resent every 10 s and at
   each reconnect until acknowledged, the episode's resolved hint is
-  acknowledged, or `expires_at + 300 000`; notifications collapse on the
-  `need_id`; the resolved hint cancels what is left and replaces what went
-  (`RelayLedger`). No seen. How a hint is presented is Astation's (Atem
-  suggests silent: a background answer on the Mac, phones answering when
-  in the foreground; an open question on #234).
+  acknowledged, or `expires_at + 300 000`; the resolved hint cancels what
+  is left and replaces what went (`RelayLedger`, which forgets an episode
+  once its hints are stale). No seen.
+- **Collapse id** (**Atem's reading, for Astation's agreement**): one per
+  host for every episode of its need, never the `need_id`:
+  `key-` and the first 32 hex digits of `SHA-256(enc(["key_needed",
+  account_id, genesis_hash (hex), host_id, u64(host_trust_gen)]))`
+  (`KeyNeedKey::collapse_id`), which a relay derives from the body. The kid
+  is sealed, and a host has one need at a time, so an unanswered need's
+  back-to-back episodes replace each other's notification instead of
+  stacking one every 15 minutes. How a hint is presented is Astation's: it
+  is meant to be silent (Atem suggests a background answer on the Mac,
+  phones answering when in the foreground; an open question on #234); the
+  reference ledger's schedule (an unlock's: desktop at once, mobile at
+  60 s) is provisional until Astation answers.
 - **The host** (not yet built): signs an episode's first hints only while
   Atem's link carries relay messages, within 120 s of its `created_at`;
   the suppression and message bounds of the unlocks. The relay must accept
@@ -6478,7 +6488,10 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   (`malformed`, `signer_not_manager`, `signer_not_p256`, `bad_signature`,
   `mismatch`, `not_current_kid`, `open_failed`, `key_conflict`), in
   e2e-encryption.md "The host's judgement of one item"'s order; `detail` 1
-  to 256 bytes of service text (`host_route::service_text_ok`), optional.
+  to 256 bytes of service text (`host_route::service_text_ok`), optional
+  (a refusal's reason when it is service text; a pending item's fixed text
+  saying why it waits, `KeyCode::pending_reason`, Atem's reading). `code`
+  and `detail` are absent, never `null`, where they don't apply.
   The state is judged before the grants **[R-11]**. **No memo**
   **[R-12]**: unlike `unlock_answer`, every outcome is a function of the
   host's book, so a resend after a lost result is judged again and gets
@@ -6493,7 +6506,10 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   kid other than the current one for a state or unlisted for a grant, a
   host not current or of another account), seal `K` to the `device_pub`
   `key_info` gave with a fresh ephemeral, and normalize the signature to
-  low S under the signer's key.
+  low S under the signer's key. Before it signs `on`, a custodian holding
+  `K` checks the host's `key_info.migration` against the `enabling` it
+  expects (`verify_migration_report(K, account, device_id, kid,
+  state_hash, report)`).
 
 Vectors: `keys/keys-v1.json` (written by `scripts/gen-key-vectors.py`,
 Python `cryptography` only): a chain with two `k_backup`s, P-256 and

@@ -1431,19 +1431,26 @@ enums are strings (`"enabling"`, `"on"`; `"grant"`, `"state"`, `"on"`;
 
 **Reading and checking:** `key_state_parse(statement)` and
 `key_grant_parse(statement)` (strict: `malformed` otherwise);
-`key_check_state(log, state)` (a state judged as a host would, steps 1 to
+`key_check_state(log, statement, signature)` (a state judged as a host would, steps 1 to
 5: its fields, or the code; `signer_unknown` and `kid_not_listed` are what
 a host keeps pending); `key_grant_info(account, device_id, device_pub,
 kid)` (the seal's HPKE `info`); the wires `key_state_to_json`,
 `key_grant_to_json` and `key_grant_from_json` (standard base64, read
-strictly); `key_verify_migration_report(key, account, device_id, report)`:
+strictly); `key_verify_migration_report(key, account, device_id, kid,
+state_hash, report)`:
 a custodian holding the kid's `K` checks a host's `key_info.migration`
 (`KeyMigrationReport{kid, state_hash, key_proof}`, constant time) before
-it signs `on`. `key_migration_report` (host role and vectors) computes one.
+it signs `on`, against the `enabling` it expects (`kid` and `state_hash`,
+64 lowercase hex: from `key_info.state` and the statement it signed or
+read; a report of another kid or state is `false` whatever its proof).
+`key_migration_report` computes one: host role and vectors only (features
+`host`, `test-vectors`), never in an app package.
 
 **The `host.keys` ops** (session-v1 R9.16): `keys_allowed(features)`;
 `ClientConnection::send_key_get(now)` (WASM `sendKeyGet`) and
-`send_key_put(state?, grants, now)` (WASM `sendKeyPut`; at least one item,
+`send_key_put(state?, grants, now)` (WASM `sendKeyPut`; at least one item
+(none: `Request` "no item", nothing sealed, where `key_put_message` gives
+`Keys{malformed}`),
 at most 8 grants, read as the host reads it before it is sealed), both
 refused (`Request` "host feature not available", nothing sealed) without
 `host.keys`. Their answers arrive as `session` `Family` events:
@@ -1493,8 +1500,8 @@ statements, signatures and seals byte for byte, every judgement of a state
 and the readers, the ops' messages, the migration reports; the host
 builders and `ikm_e` with `host` and `test-vectors`), and eight checks in
 each conformance suite (the order at each head; a manager's states, the
-vectors' bytes; its grants, which open to `K`, and with the vectors'
-ephemeral the vectors' bytes; the builders' refusals before signing;
+vectors' bytes; its grants, naming this host and kid, and with the
+vectors' ephemeral the vectors' bytes; the builders' refusals before signing;
 every state judged at every head; the `host.keys` messages read or
 refused; the migration reports; the `key_needed` hints);
 `r9-vectors-push-hint`'s `key_*` in the core's `tests/key_carrier.rs`, the
@@ -1502,7 +1509,10 @@ FFI's `tests/account_key.rs` and the suites.
 `ClientConnection::send_key_get` and `send_key_put` run against the test
 host in the FFI's `tests/no_lock_during_signing.rs` (refused without
 `host.keys`, a `key_info` read, a put's results, a `key_info` naming
-another device refused and the channel closed).
+another device refused and the channel closed), as do
+`sign_key_statement` (a state's fresh confirmation and a grant's routine
+signature while another thread reads the same log) and `KeyHint.open`
+(while another thread reads the log and offers the hint to a book).
 
 ### Control records (delegated host work)
 
@@ -2058,15 +2068,17 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   conformance checks per language, of the 204 and 206 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, the vectors' bytes) and grants (purpose `KeyGrant`: a fresh
-  seal opens to `K` with the host's device key, the vectors' ephemeral
-  gives the vectors' bytes; the JDK's and CryptoKit's signatures checked
-  with `key_check_state`, finished with the vectors' for the bytes); the
+  one names this host and kid, the vectors' ephemeral gives the vectors'
+  bytes; Kotlin signs a state with the JDK's provider
+  and checks it with `key_check_state`, Swift and JS sign through the Rust
+  software store, and each finishes with the vectors' signatures for the
+  bytes; no suite opens a fresh grant, the FFI's Rust tests do); the
   builders' refusals before signing; every state judged at every head;
   the `host.keys` messages read or refused; the migration reports; and
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  seven conformance checks per language, of the 170 and 172 above):
+  seven conformance checks per language, of the 204 and 206 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the rows' `c1.`
   texts, associated data and statements; the manifests, the directory and

@@ -3131,16 +3131,27 @@ At most 8 per account (agreed), judged again when the list moves:
 - kept with their exact bytes in the key book; identical bytes already
   pending are `pending` again, with no second copy;
 - judged again at every move of the committed head, and the `locked` ones
-  at every unlock; a final judgement (applied or refused) removes them;
+  at every unlock; a final judgement (applied or refused) removes them, and
+  never applies an item on an old judgement: a pending item whose signer
+  was removed meanwhile is refused at the new head;
+- a grant that passes its judgement stays pending until its install is
+  durable or refused (`KeyBook::settle_grant`), so an install that fails
+  loses nothing, and an identical pending copy goes with it;
 - **[R-7]** a ninth drops the oldest (a runtime.log line): the hint loop is
   the reliability mechanism, so a dropped item costs a resend, never a
   stuck host;
-- **[R-8]** each is kept at most 24 h on the host's wall clock.
+- **[R-8]** each is kept at most 24 h on the host's wall clock (an item
+  past it is no longer counted in `key_info.pending`, even before it is
+  dropped).
+
+A pending item's `key_put_result` carries why it waits as its `detail`
+(one fixed service text per pending code, Atem's reading).
 
 "What was applied stays applied": an applied state keeps counting for its
 kid after its signer is removed or demoted, and an installed `K` stays.
 The book keeps one applied state per kid and mode (at most 16), dropped
-with its kid once the newest `k_backup` no longer lists it.
+with its kid once the newest `k_backup` no longer lists it (Atem's
+reading).
 
 ### What counts on the host
 
@@ -3148,16 +3159,27 @@ with its kid once the newest `k_backup` no longer lists it.
   head. None: **no key yet** (no state counts, sealed writes queue).
 - **The counting state**: the applied state naming the current kid, `on`
   over `enabling`. A new `k_backup` stops the old kid's state counting.
+- **Retired kids** **[R-9, amended after review]**: when an `on` for
+  kid X applies, every kid the newest `k_backup` lists after X then is
+  retired, durably (in the key book) and for good: it never opens again,
+  whatever kid is current later, even when a later `k_backup` still lists
+  it. So a key a removed device holds stays refused through the next
+  rotation. This is v1's rule per host: v1's key ring dropped the previous
+  keys once `on` counted for the current kid, so an older key was gone
+  before the next rotation began.
 - **Seal and keyed hash**: only under the current kid, only while its `K`
-  is held and a state counts (`KeyStatus::may_seal`). Otherwise sealed
-  writes queue (as while the cred agent is locked), never plain text,
-  never under an older kid.
-- **Open** **[R-9]**: under the current kid with its `K` held; under
-  another listed kid with its `K` held unless the counting state is `on`
-  (after `on`, a field under an older kid is refused: a removed device
-  holds that key and could forge rows under it; `KeyStatus::may_open`).
-  This keeps v1's rule (a previous key opens only while the mode isn't
-  `on`).
+  is held, a state counts and the kid isn't retired
+  (`KeyStatus::may_seal`). Otherwise sealed writes queue (as while the cred
+  agent is locked), never plain text, never under an older kid. A current
+  kid that is a retired one (a manager listed it first again) never counts
+  and asks nothing.
+- **Open** **[R-9]**: under a listed kid whose `K` is held and that isn't
+  retired: the current kid, or another listed kid until the counting state
+  is `on` (after `on`, a field under an older kid is refused: a removed
+  device holds that key and could forge rows under it;
+  `KeyStatus::may_open`). Example: `k1` rotated to `k2`, `on k2` applied
+  (`k1` retired), then `k3`: `k1` never opens again, `k2` opens until
+  `on k3`.
 - **Retention**: `K` is kept for every kid the newest `k_backup` lists
   (grants count for any listed kid); a key whose kid it no longer lists is
   wiped at the next reconcile. Keyed hashes under an older listed kid stay
@@ -3208,6 +3230,13 @@ promoted while a need is open gets its own hint at the next pass.
   `key_get`, then `key_put`. There is no Station grant store (owner,
   2026-12-20): a host offline during a rotation gets its grant after it
   comes back while a manager is online; its sealed writes queue meanwhile.
+- **Presentation** (Astation's to decide): the hint is meant to be
+  silent, a background answer on the Mac, phones answering when in the
+  foreground. Its notifications collapse on one id per host for every
+  episode (`KeyNeedKey::collapse_id`: `key-` and 32 hex digits of a hash
+  of the host's identity, never the `need_id`; the kid is sealed, and a
+  host has one need at a time), so an unanswered need's episodes replace
+  each other instead of stacking one every 15 minutes (Atem's reading).
 
 ### `deviceVerified`
 
@@ -3246,8 +3275,11 @@ key_proof   = HMAC-SHA256(HKDF-SHA256(K_kid, salt = "", info = "atem-migration-p
 `u64(7)` the stores (memory 1, skills with their history 2, vault with
 its history 4) and `u64(0)` the rows remaining. The channel authenticates
 the host, so there is no device signature; the proof shows possession of
-`K`. A custodian holding `K` checks it
-(`account_key::verify_migration_report`) and signs `on` for the kid. The
+`K`. A custodian holding `K` checks it against the `enabling` it expects
+(`account_key::verify_migration_report(K, account, device_id, kid,
+state_hash, report)`: the kid and the statement's hash from `key_info.state`
+and the statement the custodian signed or read; a report of another kid
+or state is refused whatever its proof) and signs `on` for the kid. The
 book keeps a report only for the counting `enabling` state (a pass under a
 replaced kid or state reports nothing), a later one replacing it, and `on`
 for its kid answers it.
@@ -3274,18 +3306,38 @@ older listed kid only until `on`; R-10 `key_info`'s extra fields; R-11 the
 state before the grants; R-12 no memo; R-13 the `state` and `on` needs;
 R-14 15-minute back-to-back episodes, resolved only when the need ends;
 R-15 the certificate tied to a custodian's `auth_key`; R-16 the migration
-report in `key_info`. Also Atem's, from building the shared core: a
-manager's builder signs nothing on a frozen list (`signer_not_manager`)
-and refuses before asking for a signature what a host would refuse at the
-signer's head; a client refuses a `key_info` naming another device than
-its welcome's `atem_device_id`, and one whose fields disagree (R9.16); the
-key hint's ack entries are an unlock's (8 keys open, 7 resolved).
+report in `key_info`. R-9 is amended after review: an applied `on`
+retires every kid listed after its own for good ("What counts on the
+host"), not only until the next rotation.
 
-Two questions only Astation answers: whether a grant answering a hint
+Also Atem's, from building the shared core:
+- a manager's builder signs nothing on a frozen list (`signer_not_manager`)
+  and refuses before asking for a signature what a host would refuse at
+  the signer's head;
+- a client refuses a `key_info` naming another device than its welcome's
+  `atem_device_id`, and one whose fields disagree (R9.16);
+- the book keeps one applied state per kid and mode (at most 16), dropped
+  with its kid once the newest `k_backup` no longer lists it;
+- a migration report is kept only for the counting `enabling` state, a
+  later one replaces it, and `on` for its kid ends it; a custodian checks
+  it against the kid and state it expects;
+- no need is hinted before the account's first `k_backup`, while locked,
+  on a frozen list, or when the current kid is a retired one;
+- `signing_failed` (the app's provider declined or failed) is the
+  builders' and bindings' own code, never on the wire;
+- `key_needed` is the fifth hint kind (`task_status` came fourth); its ack
+  entries are an unlock's (8 keys open, 7 resolved); its notifications
+  collapse on one id per host across episodes;
+- a pending item's result carries a fixed `detail` saying why it waits.
+
+Three questions only Astation answers: whether a grant answering a hint
 needs the owner's confirmation (Atem proposes `SigningPurpose::KeyGrant`
-routine, `KeyState` a fresh confirmation, as the bindings now say), and
-how a `key_needed` hint is presented (Atem suggests silent: a background
-answer on the Mac, phones answer when in the foreground). The rollout
+routine, `KeyState` a fresh confirmation, as the bindings now say); how a
+`key_needed` hint is presented (Atem suggests silent: a background answer
+on the Mac, phones answer when in the foreground; with the stable collapse
+id an unanswered need shows one notification, not one per episode); and
+whether `key_put_result` should also carry the updated `key_info` (Atem:
+no, call `key_get` again). The rollout
 needs Astation's v2 signer, its hint answering and the relay accepting the
 new hint kind first, and every encrypted account's `k_backup` checked: a
 host stops syncing (writes queue) until a manager signs v2 for `kids[0]`.
@@ -3559,9 +3611,10 @@ current kid at its committed head and hints the managers (`key_needed`,
 kid, re-encrypts what it holds and pushes it again, and once its read-back
 passes it serves its migration report and hints `need: "on"`; a manager
 checks the report and signs `on`. Until `on` a host still opens fields
-under an older listed kid; after it, it refuses them. A removed device can
+under an older listed kid; once `on` applies, those kids are retired on
+that host for good, through every later rotation. A removed device can
 still read anything it already downloaded, and can forge rows under an old
-kid it holds until `on` for its successor.
+kid it holds until `on` for its successor applies on a host, never after.
 
 Until the host's side lands, v1 holds: Astation signs a new
 `atem-account-state-v1` and grants it to the remaining verified devices,
