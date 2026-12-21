@@ -75,8 +75,8 @@ Unknown fields are ignorable everywhere; new fields are always optional.
    `chat.history_end`, `chat.history`, `chat.lookup`, `chat.coverage`,
    `receipt.result`, `approval.session_rules`, `approval.card_reason`,
    `chat.send_acquire`, `approval.lease_free`; r9's `membership.carry`,
-   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
-   `host.policy`; and host work's while hosting is on; use only what is
+   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`; and
+   host work's while hosting is on; use only what is
    listed), `account_id`, `atem_device_id`, `host_trust_gen`, `runtime_gen`,
    `controller_session`, `attachment_gen`, `principal`, `client_kind`
    (`native`, `service`, `browser`), `permissions` (`view`, `control`),
