@@ -92,8 +92,7 @@
 //! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
 //! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is, in
 //! every build): for a delegated native task the runtime hands over once
-//! its record is
-//! committed, at its admission and at each settling
+//! its record is committed, at its admission and at each settling
 //! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
 //! task's sender device alone (while it is a native member holding
 //! `control` at the head), the task, its state and its detail sealed to its
