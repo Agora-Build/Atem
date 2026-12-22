@@ -804,29 +804,42 @@ impl KnowledgeClient {
 
     /// Read every returned historical row back and authenticate its migrated
     /// fields, page by page, each page checked while the next one is fetched.
-    pub async fn verify_encryption_migration(&self) -> Result<(), ApiError> {
+    /// The rows a pass leaves (not under the kid, under a project this host
+    /// can't name: `left`) are counted, not checked: the count is the
+    /// report's `remaining`. A row under the kid whose project this host
+    /// can't name is checked like any other (its content opened, its project
+    /// kept as the hash).
+    pub async fn verify_encryption_migration(&self) -> Result<u64, ApiError> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| ApiError::Encryption("migration key is missing".into()))?;
         let encryption = &encryption;
-        self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
+        let memories = self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
                 // A row the relay served in plain text, or under a retired
                 // or unlisted kid, is never read (the migration skipped it).
                 let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(row)).collect();
+                let names = context.project_names()?;
+                let (page, left): (Vec<Memory>, Vec<Memory>) = page.into_iter().partition(|row| {
+                    crate::memory::crypto::memory_under_kid(row, &kid) || context.names_project(&names, &row.project)
+                });
                 for row in &page {
                     for (value, prefix) in [(&row.content, "e1"), (&row.project, "h1"), (&row.content_hash, "h1")] {
                         crate::memory::migration::verify_field(value, prefix, context.mode, &kid)?;
                     }
                 }
-                context.decrypt_memories(page)?;
-                Ok(())
+                context.decrypt_pulled_memories(page)?;
+                Ok(left.len() as u64)
             })
         }).await?;
-        self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
+        let skills = self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
                 let page: Vec<Skill> = page.into_iter().filter(|row| !context.skips_skill(row)).collect();
+                let names = context.project_names()?;
+                let (page, left): (Vec<Skill>, Vec<Skill>) = page.into_iter().partition(|row| {
+                    crate::memory::crypto::skill_under_kid(row, &kid) || context.names_project(&names, &row.project)
+                });
                 for row in &page {
                     for value in [&row.project, &row.content_hash] {
                         crate::memory::migration::verify_field(value, "h1", context.mode, &kid)?;
@@ -836,36 +849,39 @@ impl KnowledgeClient {
                         crate::memory::migration::verify_field(std::str::from_utf8(content)?, "e1", context.mode, &kid)?;
                     }
                 }
-                context.decrypt_skills(page)?;
-                Ok(())
+                context.decrypt_pulled_skills(page)?;
+                Ok(left.len() as u64)
             })
-        }).await
+        }).await?;
+        Ok(memories + skills)
     }
 
     /// Reads one kind back from the start, checking each page (`check`)
     /// while the next one is fetched (F2); a failed check or request stops
-    /// it, and a page that doesn't move the cursor is an error.
-    async fn read_back<R, F, FF, C, CF>(&self, fetch: F, seq: fn(&R) -> i64, check: C) -> Result<(), ApiError>
+    /// it, and a page that doesn't move the cursor is an error. The sum of
+    /// what the checks counted.
+    async fn read_back<R, F, FF, C, CF>(&self, fetch: F, seq: fn(&R) -> i64, check: C) -> Result<u64, ApiError>
     where
         F: Fn(i64) -> FF,
         FF: Future<Output = Result<Vec<R>, ApiError>>,
         C: Fn(Vec<R>) -> CF,
-        CF: Future<Output = anyhow::Result<()>>,
+        CF: Future<Output = anyhow::Result<u64>>,
     {
         let mut since = 0;
+        let mut counted = 0;
         let mut page = fetch(since).await?;
         loop {
             let count = page.len();
             let next = page.iter().map(seq).max().unwrap_or(since);
             if count < PULL_LIMIT as usize {
-                return Ok(check(page).await?);
+                return Ok(counted + check(page).await?);
             }
             if next <= since {
                 check(page).await?;
                 return Err(ApiError::Encryption("migration verification cursor did not advance".into()));
             }
             let (checked, fetched) = tokio::join!(check(page), fetch(next));
-            checked?;
+            counted += checked?;
             page = fetched?;
             since = next;
         }
@@ -873,11 +889,15 @@ impl KnowledgeClient {
 
     /// Snapshot every historical row before rewriting any of them. Rewrites
     /// allocate fresh sequence values, so interleaving pull and rewrite could
-    /// otherwise keep rediscovering our own migration writes.
-    pub async fn migrate_encryption(&self) -> Result<(), ApiError> {
+    /// otherwise keep rediscovering our own migration writes. A row under a
+    /// project this host can't name, even after learning (`learn_names`:
+    /// the project keys it knows hashed under the row's kid), is left as it
+    /// is, never rewritten or dropped: the rows left, counted (the
+    /// read-back counts them again for the report).
+    pub async fn migrate_encryption(&self) -> Result<u64, ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
-            return Ok(());
+            return Ok(0);
         }
 
         let mut memories = Vec::new();
@@ -922,6 +942,17 @@ impl KnowledgeClient {
             memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
             skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
         }
+        // The rows under a project this host can't name stay as they are.
+        let (memories, skills, left) = encryption.blocking(move |context| {
+            let projects = memories.iter().map(|row| row.project.as_str())
+                .chain(skills.iter().map(|row| row.project.as_str()));
+            let names = context.learn_names(projects, &[])?;
+            let (memories, left_memories): (Vec<Memory>, Vec<Memory>) =
+                memories.into_iter().partition(|row| context.names_project(&names, &row.project));
+            let (skills, left_skills): (Vec<Skill>, Vec<Skill>) =
+                skills.into_iter().partition(|row| context.names_project(&names, &row.project));
+            Ok((memories, skills, (left_memories.len() + left_skills.len()) as u64))
+        }).await?;
 
         let none = Cost::default();
         self.rewrite_all(&encryption, memories, Rewrite::Memory,
@@ -934,7 +965,8 @@ impl KnowledgeClient {
             },
             rewritten_skills,
         )
-        .await
+        .await?;
+        Ok(left)
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST, in order.

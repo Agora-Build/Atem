@@ -41,11 +41,13 @@ pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> Arc<tokio::sync:
 
 /// This host's migration under the counting `enabling` state of
 /// `astation_id`'s account (`crypto::migrate_account_in`: every row moved
-/// under its kid, then read back), one at a time per profile, then the
-/// agent's report of it, kept in its key book. `None` when no `enabling`
-/// state counts (nothing to migrate). A pass under a kid that moved stops
-/// (`crypto::KEY_CHANGED`), and the agent refuses a report for a state that
-/// no longer counts (`cred_agent::MIGRATION_STALE`): either is an error.
+/// under its kid, then read back, but for the rows under a project this
+/// host can't name, left and counted), one at a time per profile, then the
+/// agent's report of it (`remaining` the rows left), kept in its key book.
+/// `None` when no `enabling` state counts (nothing to migrate). A pass
+/// under a kid that moved stops (`crypto::KEY_CHANGED`), and the agent
+/// refuses a report for a state that no longer counts
+/// (`cred_agent::MIGRATION_STALE`): either is an error.
 pub async fn migrate_and_report(
     astation_id: &str,
     src: &crate::profile::Sources,
@@ -71,10 +73,12 @@ pub async fn migrate_and_report(
     let Some(kid) = kid else {
         return Ok(None);
     };
-    if !crate::memory::crypto::migrate_account_in(astation_id, src, agent.clone()).await? {
+    let Some(left) =
+        crate::memory::crypto::migrate_account_in(astation_id, src, agent.clone()).await?
+    else {
         return Ok(None);
-    }
-    let report = crate::memory::cred_agent::blocking(move || agent.migration_report(&kid))
+    };
+    let report = crate::memory::cred_agent::blocking(move || agent.migration_report(&kid, left))
         .await
         .map_err(|error| anyhow!("the migration report wasn't kept: {error:#}"))?;
     Ok(Some(report))
@@ -116,7 +120,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut device = UnlockedDevice::new(directory.path());
         device.set_key(EncryptionMode::Enabling, "0123abcd", [0x99; 32]);
-        let report = device.agent.migration_report("0123abcd").unwrap();
+        let report = device.agent.migration_report("0123abcd", 0).unwrap();
         let enabling = crate::memory::fake_astation::signed_state(
             &device.paths,
             &device.server.astation,
@@ -129,6 +133,7 @@ mod tests {
             DEVICE_ID,
             "0123abcd",
             &state_hash(&enabling.statement),
+            0,
         );
         assert_eq!(report.key_proof, expected.key_proof);
         assert_eq!(report.kid, "0123abcd");
@@ -136,7 +141,7 @@ mod tests {
         assert_eq!(status.migration, Some(report.clone()), "served in key_info");
         assert_eq!(status.status.need, Some(KeyNeed::On));
         assert_eq!(
-            code(device.agent.migration_report("89abcdef").unwrap_err()).as_deref(),
+            code(device.agent.migration_report("89abcdef", 0).unwrap_err()).as_deref(),
             Some(MIGRATION_STALE)
         );
         // `on` answers it: no report served, no need.
@@ -145,16 +150,16 @@ mod tests {
         assert_eq!(status.migration, None);
         assert_eq!(status.status.need, None);
         assert_eq!(
-            code(device.agent.migration_report("0123abcd").unwrap_err()).as_deref(),
+            code(device.agent.migration_report("0123abcd", 0).unwrap_err()).as_deref(),
             Some(MIGRATION_STALE)
         );
         // A replaced kid: the pass under the old one reports nothing.
         device.set_key(EncryptionMode::Enabling, "89abcdef", [0x77; 32]);
         assert_eq!(
-            code(device.agent.migration_report("0123abcd").unwrap_err()).as_deref(),
+            code(device.agent.migration_report("0123abcd", 0).unwrap_err()).as_deref(),
             Some(MIGRATION_STALE)
         );
         device.agent.lock_keys().unwrap();
-        assert!(device.agent.migration_report("89abcdef").is_err());
+        assert!(device.agent.migration_report("89abcdef", 0).is_err());
     }
 }

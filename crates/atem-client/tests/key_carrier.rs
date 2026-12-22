@@ -241,7 +241,7 @@ fn key_info_is_read_exactly() {
     // With the K, an enabling state and a migration report: `need: on`.
     let enabling = status_at_11(&chain, &[KID2, KID1], Some(KeyMode::Enabling));
     assert_eq!(enabling.need, None);
-    let report = migration_report(&k_of(KID2), ACCOUNT, HOST, KID2, &Hash32([5; 32]));
+    let report = migration_report(&k_of(KID2), ACCOUNT, HOST, KID2, &Hash32([5; 32]), 3);
     let with_on = KeyStatus {
         need: Some(KeyNeed::On),
         ..enabling.clone()
@@ -257,6 +257,7 @@ fn key_info_is_read_exactly() {
     let data = info.to_json()["data"].clone();
     assert_eq!(data["state"], json!({"kid": KID2, "mode": "enabling"}));
     assert_eq!(data["migration"], report.to_json());
+    assert_eq!(data["migration"]["remaining"], 3);
     assert_eq!(KeyInfo::from_data(&data), Ok(info.clone()));
     // No key yet.
     let none = KeyBook::new(ACCOUNT).status(chain.at(7), &held(&[]), false, JUDGE_NOW);
@@ -635,6 +636,7 @@ fn key_info_serves_the_books_migration_report() {
         HOST,
         KID2,
         &state_hash(&enabling.statement),
+        0,
     );
     book.keep_migration(list, report.clone()).unwrap();
     let status = book.status(list, &held(&[KID2]), false, JUDGE_NOW);

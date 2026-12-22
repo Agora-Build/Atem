@@ -2960,6 +2960,75 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
     });
 }
 
+/// The runtime's migrator on a host that never used the account's project
+/// (its project_names.json forgotten, as on a freshly paired host): the
+/// pass doesn't fail; it migrates the vault and leaves the fact and both
+/// skill versions under that project as they are, and the agent keeps a
+/// report that says so (`remaining`, which `key_info` serves). Once the
+/// host learns the name, the next pass migrates them and reports 0.
+#[test]
+fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
+    local(async {
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (device, relay) = migrating_device(&profile, false).await;
+        let (paths, agent) = (device.paths.clone(), device.agent.clone());
+        let carried = crate::test_profile::carry();
+        let context = tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            crate::memory::crypto::EncryptionContext::for_astation_live(ASTATION, &paths, agent)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        crate::memory::project_names::forget_account_at(
+            &device.paths.project_names,
+            &context.data_account,
+        )
+        .unwrap();
+        let before = relay.lock().unwrap().clone();
+        let report = run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report, not a failed pass");
+        assert_eq!(
+            (report.kid.as_str(), report.remaining),
+            (SECOND_KID, 3),
+            "one fact, two skill versions"
+        );
+        {
+            let relay = relay.lock().unwrap();
+            assert_eq!(
+                relay.memories[0].content, before.memories[0].content,
+                "left as it was"
+            );
+            assert_eq!(relay.skills[0].files, before.skills[0].files);
+            assert!(
+                relay
+                    .vault_summary
+                    .starts_with(&format!("e1.{SECOND_KID}.")),
+                "the vault migrates whole"
+            );
+        }
+        assert_eq!(device.agent.key_status().unwrap().migration, Some(report));
+        // The host learns the name (a sync in that checkout).
+        let carried = crate::test_profile::carry();
+        tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            context.wire_project("github.com/agora/atem").unwrap();
+        })
+        .await
+        .unwrap();
+        let report = run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
+        assert_eq!(report.remaining, 0);
+        crate::memory::e2e_tests::assert_all_encrypted_with(&relay.lock().unwrap(), SECOND_KID);
+        assert_eq!(device.agent.key_status().unwrap().migration, Some(report));
+    });
+}
+
 /// A migration leaves what is already under the counting kid as it is
 /// (re-review 2 of PR B, I-1 (a)), so a pass tried again rewrites nothing
 /// on the relay (no fresh `seq` for every host to pull).
@@ -3011,7 +3080,7 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
             .await
             .unwrap()
             .unwrap();
-            assert!(ran);
+            assert_eq!(ran, Some(0), "every row migrated");
             assert_eq!(
                 snapshot(&relay.lock().unwrap()),
                 moved,

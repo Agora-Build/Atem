@@ -31,7 +31,8 @@ use crate::runtime::custody::jobs::AgentSource;
 /// shows within this.
 pub const REFRESH_MS: u64 = 15_000;
 
-/// How long after a migration pass that failed the next one is tried.
+/// How long after a migration pass that failed, or left rows under
+/// projects this host can't name, the next one is tried.
 pub const MIGRATION_RETRY_MS: u64 = 10 * 60_000;
 
 /// What runs this host's migration under the counting `enabling` state
@@ -137,16 +138,18 @@ impl Migration {
 
     /// Whether a pass is due under `report` at `now`: the counting state
     /// is `enabling` for the current kid, its `K` held, no report served
-    /// yet, none running, and none under this kid ended in the last
-    /// [`MIGRATION_RETRY_MS`] (a pass that kept a report is never run again
-    /// for its kid while the report is served).
+    /// yet or one that left rows (under projects this host couldn't name:
+    /// a later pass names what the host learned since and migrates it),
+    /// none running, and none under this kid ended in the last
+    /// [`MIGRATION_RETRY_MS`] (a pass whose report left nothing is never run
+    /// again for its kid while the report is served).
     pub fn due(&self, report: &KeyReport, now: u64) -> Option<String> {
         let status = &report.status;
         let kid = status.current_kid.clone()?;
         let ready = status.state == Some(KeyMode::Enabling)
             && !status.locked
             && status.held.contains(&kid)
-            && report.migration.is_none()
+            && report.migration.as_ref().is_none_or(|m| m.remaining > 0)
             && self.running.is_none();
         let recent = self.last.as_ref().is_some_and(|(last, at, _)| {
             *last == kid && now < at.saturating_add(MIGRATION_RETRY_MS)
@@ -185,6 +188,15 @@ impl Migration {
         self.running = None;
         let failure = result.as_ref().err().cloned();
         let kept = match result {
+            Ok(Some(report)) if report.remaining > 0 => {
+                log(&format!(
+                    "the migration under {} is read back but for {}; its report is kept for the managers; tried again in {} minutes",
+                    report.kid,
+                    left_rows(report.remaining),
+                    MIGRATION_RETRY_MS / 60_000
+                ));
+                true
+            }
             Ok(Some(report)) => {
                 log(&format!(
                     "the migration under {} is read back; its report is kept for the managers",
@@ -295,16 +307,28 @@ pub fn runtime_silent(line: String) -> String {
     line.replace(NO_RUNTIME, RUNTIME_SILENT)
 }
 
+/// The rows a migration left, and why, in words: "N rows under projects
+/// this host has never used; a host that used them, or the project-name
+/// directory, finishes them".
+pub fn left_rows(remaining: u64) -> String {
+    format!(
+        "{remaining} row{} under projects this host has never used; a host that used them, or the project-name directory, finishes them",
+        if remaining == 1 { "" } else { "s" }
+    )
+}
+
 /// `atem status`'s `Memory key:` value (K rotation v2): the account's
 /// current key on this host and what it waits for, from what the cred agent
 /// says counts (`status`), with the custodians the runtime asked for it in
 /// the open episode (`asked`; `None` when no runtime says: then nothing
 /// migrates or asks, and the line says so, [`NO_RUNTIME`]), the
-/// migration's last failure (`failure`), and the items kept pending.
+/// migration's last failure (`failure`), the rows its served report left
+/// (`left`, its `remaining`), and the items kept pending.
 pub fn status_line(
     status: &atem_client::account_key::KeyStatus,
     asked: Option<usize>,
     failure: Option<PassFailure<'_>>,
+    left: u64,
 ) -> String {
     use atem_client::account_key::KeyNeed;
     let asking = |line: String| match asked {
@@ -330,6 +354,14 @@ pub fn status_line(
             Some(KeyNeed::State) => format!(
                 "waiting for a manager's signed state ({})",
                 asking(format!("key {kid}"))
+            ),
+            Some(KeyNeed::On) if left > 0 && asked.is_none() => format!(
+                "{kid} (migrated but for {}; waiting for a manager's on: {NO_RUNTIME})",
+                left_rows(left)
+            ),
+            Some(KeyNeed::On) if left > 0 => format!(
+                "{kid} (migrated but for {}; waiting for a manager's on)",
+                left_rows(left)
             ),
             Some(KeyNeed::On) if asked.is_none() => {
                 format!("{kid} (migrated; waiting for a manager's on: {NO_RUNTIME})")

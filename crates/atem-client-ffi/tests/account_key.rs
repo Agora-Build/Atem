@@ -570,6 +570,37 @@ fn the_key_ops() {
     assert!(!check(KID1, KID2, s(&s4["state_hash"]), report.clone()));
     assert!(!check(KID2, KID2, "00".repeat(32), report.clone()));
     assert!(!check(KID2, KID1, s(&s4["state_hash"]), report.clone()));
+    // `remaining` is bound by the proof, and past 2^53-1 refused.
+    let edited = KeyMigrationReport {
+        remaining: 1,
+        ..report.clone()
+    };
+    assert!(!check(KID2, KID2, s(&s4["state_hash"]), edited));
+    let over = KeyMigrationReport {
+        remaining: 1 << 53,
+        ..report.clone()
+    };
+    assert!(
+        key_verify_migration_report(
+            k(&f, KID2),
+            "acct-test-1".into(),
+            "host-a".into(),
+            KID2.into(),
+            s(&s4["state_hash"]),
+            over
+        )
+        .is_err()
+    );
+    // The one with rows left checks with its own count.
+    let left = f["key_ops"]["key_info"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "on_needed_with_rows_left")
+        .unwrap();
+    let left = key_info_read(s(&left["text"])).unwrap().migration.unwrap();
+    assert_eq!(left.remaining, 37);
+    assert!(check(KID2, KID2, s(&s4["state_hash"]), left));
     // A state hash that isn't 64 lowercase hex.
     assert!(
         key_verify_migration_report(
@@ -597,9 +628,11 @@ fn the_migration_reports_are_made() {
             s(&r["device_id"]),
             s(&r["kid"]),
             s(&r["state_hash"]),
+            r["remaining"].as_u64().unwrap(),
         )
         .unwrap();
         assert_eq!(made.key_proof, s(&r["key_proof"]));
+        assert_eq!(made.remaining, r["remaining"].as_u64().unwrap());
     }
 }
 
@@ -617,6 +650,7 @@ fn the_migration_reports_are_checked() {
         let report = KeyMigrationReport {
             kid: s(&r["kid"]),
             state_hash: s(&r["state_hash"]),
+            remaining: c["remaining"].as_u64().unwrap(),
             key_proof: s(&r["key_proof"]),
         };
         assert_eq!(

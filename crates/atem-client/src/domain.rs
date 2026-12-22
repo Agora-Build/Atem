@@ -290,8 +290,8 @@ pub const UNLOCK_INFO: &str = "atem-unlock-info-v1";
 pub const GRANT_INFO_V2: &str = "atem-grant-info-v2";
 /// A host's migration report (`account_key::report`): the first field of
 /// `proof_input = enc([this, account, device_id, kid, state_hash,
-/// u64(MIGRATION_STORES), u64(MIGRATION_REMAINING)])` (7 and 0,
-/// `account_key::report`).
+/// u64(MIGRATION_STORES), u64(remaining)])` (7, and the rows the pass
+/// left: `account_key::report`).
 pub const MIGRATION_COMPLETE_V2: &str = "atem-migration-complete-v2";
 /// The report's proof key: `HKDF-SHA256(K, salt = empty, info = this,
 /// 32)`, the HKDF step v1's proof used (kept: only the input moved).

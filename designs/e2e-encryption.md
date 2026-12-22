@@ -3372,30 +3372,68 @@ counting `enabling` state, the host keeps a report, serves it in
 `key_info.migration` and hints `need: "on"`:
 
 ```json
-"migration":{"kid":"7a3c9e10","state_hash":"<64 hex>","key_proof":"<64 hex>"}
+"migration":{"kid":"7a3c9e10","state_hash":"<64 hex>","remaining":0,"key_proof":"<64 hex>"}
 ```
 
 ```text
 proof_input = enc("atem-migration-complete-v2", account, device_id, kid, state_hash,
-                  u64(MIGRATION_STORES), u64(MIGRATION_REMAINING))
+                  u64(MIGRATION_STORES), u64(remaining))
 key_proof   = HMAC-SHA256(HKDF-SHA256(K_kid, salt = "", info = "atem-migration-proof-v1", 32), proof_input)
 ```
 
 `state_hash` is SHA-256 of the applied `enabling` statement's bytes;
 `MIGRATION_STORES` = 7, the stores the report covers as bits (memory 1,
-skills with their history 2, vault with its history 4), and
-`MIGRATION_REMAINING` = 0, the rows it says are left: both fixed in every
-report (`account_key::MIGRATION_STORES`, `MIGRATION_REMAINING`; v1's
-`stores` and `remaining`). The channel authenticates
-the host, so there is no device signature; the proof shows possession of
-`K`. A custodian holding `K` checks it against the `enabling` it expects
-(`account_key::verify_migration_report(K, account, device_id, kid,
-state_hash, report)`: the kid and the statement's hash from `key_info.state`
-and the statement the custodian signed or read; a report of another kid
-or state is refused whatever its proof) and signs `on` for the kid. The
-book keeps a report only for the counting `enabling` state (a pass under a
-replaced kid or state reports nothing), a later one replacing it, and `on`
-for its kid answers it.
+skills with their history 2, vault with its history 4), fixed in every
+report (`account_key::MIGRATION_STORES`; v1's `stores`); `remaining`
+the rows the pass left (v1's `remaining`, until this change always 0),
+an integer from 0 to 2^53−1 (`account_key::MAX_REMAINING`). The channel
+authenticates the host, so there is no device signature; the proof shows
+possession of `K`. A custodian holding `K` checks it against the
+`enabling` it expects (`account_key::verify_migration_report(K, account,
+device_id, kid, state_hash, report)`: the kid and the statement's hash
+from `key_info.state` and the statement the custodian signed or read; a
+report of another kid or state is refused whatever its proof; the proof
+covers the report's own `remaining`, which the custodian takes as given)
+and signs `on` for the kid. The book keeps a report only for the counting
+`enabling` state (a pass under a replaced kid or state reports nothing), a
+later one replacing it, and `on` for its kid answers it.
+
+#### Rows under projects the host can't name
+
+A memory row's or skill version's project is an `h1.` keyed hash, and a
+host can hash it under the new kid only if it can name the project
+(`project_names.json`). A host that never used a project (every freshly
+paired host, for the account's other projects) can't, so a pass that
+needed every name failed whole ("encrypted project name is unknown on
+this Atem", Astation's joint check, #234 7943754046), and since removing a
+host rotates `K`, a project only the removed host used could stop every
+rotation for good. So a pass migrates what it can name and reports the
+rest (built):
+
+- First it learns what it can: every project key `project_names.json`
+  records for the account, hashed under each kid an unnamed row's hash
+  names that the agent holds and hasn't retired
+  (`EncryptionContext::learn_names`), and recorded. So a host that used a
+  project under another key names its rows under the older one.
+- A memory row or skill version under a project it still can't name stays
+  as it is: never rewritten or dropped, and the pass doesn't fail. Vault
+  fields carry no project tag, so a vault migrates whole, as before.
+- The read-back counts the rows it finds so (not under the kid, under a
+  project it can't name) and checks every other row as before; a row
+  already under the kid whose project it can't name is checked, not
+  counted. The count is the report's `remaining`.
+- `atem status`'s `Memory key:` line and the runtime's log say how many
+  were left and why ("N rows under projects this host has never used; a
+  host that used them, or the project-name directory, finishes them"),
+  and `key_info.migration.remaining` carries the count.
+- A report with `remaining > 0` is still served and hints `need: "on"`: a
+  custodian takes `remaining` as given, and the Station refuses `on` with
+  409 `migration_incomplete` while a field under an older kid remains
+  (another host that can name them finishes them). The runtime runs a
+  later pass 10 minutes after one that left rows (`MIGRATION_RETRY_MS`):
+  it skips what is already under the current kid, as always, so it
+  migrates only what the host learned to name since, and its report
+  replaces the earlier one.
 
 ### Removed (no compatibility)
 
@@ -3739,7 +3777,9 @@ the host holds (threat model).
   since; skills under another key's hash, or under any hash while off, are
   dropped, since the migration delivers them again (designs/atem-memory.md
   "Projects not known here yet"). A malformed `h1.` value or a non-`h1.`
-  project while on still fails it, and migration still needs every name.
+  project while on still fails it. A migration leaves the rows of a project
+  it can't name and counts them ("Rows under projects the host can't
+  name").
 - **`content_hash`** is what the relay dedupes on. A plain SHA-256 of a
   short fact can be guessed; a keyed HMAC can't.
 - The local `knowledge.db` stays plain text (mode 0600), so search and
@@ -3840,8 +3880,9 @@ signed final state is useful delivery assurance, not an authorization rule.
 3. **Authenticate before dispatch.** K rotation v2 replaced this step
    ("K rotation v2 (#234)", "The migration report"; built, #234 PR B): the
    host keeps an unsigned report (`kid`, `state_hash` of the applied
-   `enabling` statement, `key_proof` over `atem-migration-complete-v2`'s
-   input with the stores 7 and nothing remaining, under the same HKDF step)
+   `enabling` statement, `remaining` the rows left under projects it can't
+   name, `key_proof` over `atem-migration-complete-v2`'s input with the
+   stores 7 and that `remaining`, under the same HKDF step)
    and serves it in `key_info` over its channel, which authenticates it; a
    custodian holding `K` checks it and signs `on`. No link message and no
    device signature: v1's `encryptionMigrationComplete` and its

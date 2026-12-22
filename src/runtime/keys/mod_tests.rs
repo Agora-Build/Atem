@@ -32,6 +32,7 @@ fn report(state: Option<KeyMode>, held: bool, migration: bool) -> KeyReport {
         migration: migration.then(|| MigrationReport {
             kid: KID.into(),
             state_hash: Hash32([1; 32]),
+            remaining: 0,
             key_proof: [2; 32],
         }),
         device_id: "dev-1".into(),
@@ -108,6 +109,7 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
     *scripted.answer.lock().unwrap() = Ok(Some(MigrationReport {
         kid: KID.into(),
         state_hash: Hash32([1; 32]),
+        remaining: 0,
         key_proof: [2; 32],
     }));
     migration.start(KID.into());
@@ -115,11 +117,46 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
     assert_eq!(*scripted.runs.lock().unwrap(), 2);
 }
 
+/// A report that left rows (under projects this host couldn't name) is
+/// served, and a later pass is due again [`MIGRATION_RETRY_MS`] after it,
+/// to migrate what the host learned since; one that left none isn't.
+#[test]
+fn a_report_that_left_rows_is_tried_again() {
+    let scripted = Arc::new(Scripted {
+        answer: Mutex::new(Ok(Some(MigrationReport {
+            kid: KID.into(),
+            state_hash: Hash32([1; 32]),
+            remaining: 4,
+            key_proof: [2; 32],
+        }))),
+        runs: Mutex::new(0),
+    });
+    let mut migration = Migration::new(scripted.clone());
+    let mut served = report(Some(KeyMode::Enabling), true, true);
+    served.migration.as_mut().unwrap().remaining = 4;
+    assert_eq!(
+        migration.due(&served, 0).as_deref(),
+        Some(KID),
+        "a fresh runtime"
+    );
+    migration.start(KID.into());
+    assert!(wait(&mut migration, 10), "kept");
+    assert_eq!(migration.failure(KID), None);
+    assert_eq!(migration.due(&served, 10 + MIGRATION_RETRY_MS - 1), None);
+    assert_eq!(
+        migration.due(&served, 10 + MIGRATION_RETRY_MS).as_deref(),
+        Some(KID)
+    );
+    // Nothing left: never again while served.
+    let finished = report(Some(KeyMode::Enabling), true, true);
+    assert_eq!(migration.due(&finished, 10 + 10 * MIGRATION_RETRY_MS), None);
+}
+
 /// `atem status`'s `Memory key:` value, each case from a fixed status.
 #[test]
 fn each_memory_key_line() {
     let line = |state, held, migration, asked| {
-        status_line(&report(state, held, migration).status, asked, None)
+        status_line(&report(state, held, migration).status, asked, None, 0)
     };
     assert_eq!(
         line(Some(KeyMode::On), true, false, None),
@@ -141,6 +178,20 @@ fn each_memory_key_line() {
     assert_eq!(
         line(Some(KeyMode::Enabling), true, true, None),
         format!("{KID} (migrated; waiting for a manager's on: {NO_RUNTIME})")
+    );
+    // A report that left rows says how many, and why.
+    let left = report(Some(KeyMode::Enabling), true, true).status;
+    assert_eq!(
+        status_line(&left, Some(1), None, 3),
+        format!(
+            "{KID} (migrated but for 3 rows under projects this host has never used; a host that used them, or the project-name directory, finishes them; waiting for a manager's on)"
+        )
+    );
+    assert_eq!(
+        status_line(&left, None, None, 1),
+        format!(
+            "{KID} (migrated but for 1 row under projects this host has never used; a host that used them, or the project-name directory, finishes them; waiting for a manager's on: {NO_RUNTIME})"
+        )
     );
     assert_eq!(
         line(None, false, false, Some(2)),
@@ -165,7 +216,7 @@ fn each_memory_key_line() {
     waiting.need = Some(KeyNeed::State);
     waiting.pending = 2;
     assert_eq!(
-        status_line(&waiting, Some(2), None),
+        status_line(&waiting, Some(2), None, 0),
         format!(
             "waiting for a manager's signed state (key {KID}; 2 managers asked), 2 items pending"
         )
@@ -177,7 +228,7 @@ fn each_memory_key_line() {
     none.need = None;
     none.pending = 1;
     assert_eq!(
-        status_line(&none, Some(0), None),
+        status_line(&none, Some(0), None, 0),
         "none yet (the account has no K backup; a manager creates the key), 1 item pending"
     );
     let mut locked = report(Some(KeyMode::On), false, false).status;
@@ -186,7 +237,7 @@ fn each_memory_key_line() {
     locked.lacking = None;
     locked.need = None;
     assert_eq!(
-        status_line(&locked, None, None),
+        status_line(&locked, None, None, 0),
         format!("{KID} (locked: run `atem cred unlock`)")
     );
     // A runtime that runs but reports no key line (re-review 2 of PR B,
@@ -199,7 +250,7 @@ fn each_memory_key_line() {
     let mut retired = report(Some(KeyMode::On), true, false).status;
     retired.retired = vec![KID.into()];
     assert_eq!(
-        status_line(&retired, Some(2), None),
+        status_line(&retired, Some(2), None, 0),
         format!("{KID} (retired here: sealed writes wait for a manager's new key)")
     );
     // A migration whose last pass failed (review 2 of PR B, I3).
@@ -212,7 +263,8 @@ fn each_memory_key_line() {
                 ago_ms: 3 * 60_000,
                 why: "the relay refused the session",
                 retry_in_ms: 7 * 60_000,
-            })
+            }),
+            0
         ),
         format!(
             "{KID} (migrating to it; the last pass failed 3 min ago: the relay refused the session; tried again in 7 min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)"
@@ -247,6 +299,7 @@ fn a_failed_pass_is_kept_until_one_reports() {
     *scripted.answer.lock().unwrap() = Ok(Some(MigrationReport {
         kid: KID.into(),
         state_hash: Hash32([1; 32]),
+        remaining: 0,
         key_proof: [2; 32],
     }));
     migration.start(KID.into());

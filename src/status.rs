@@ -606,7 +606,12 @@ fn memory_key_line(
     let running = matches!(runtime, Look::Running { .. });
     Some(Line::new(match (agent, agent_keys) {
         (_, Some(Ok(report))) => {
-            let line = crate::runtime::keys::status_line(&report.status, None, None);
+            let line = crate::runtime::keys::status_line(
+                &report.status,
+                None,
+                None,
+                report.migration.as_ref().map_or(0, |m| m.remaining),
+            );
             // A runtime runs but said no key line: never "start it"
             // (re-review 2 of PR B, N-4).
             if running {

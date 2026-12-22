@@ -4186,17 +4186,24 @@ fun main(args: Array<String>) {
         eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, s4Hash, on.migration!!), true)
         eq(keyVerifyMigrationReport(kvK(kid1), "acct-test-1", "host-a", kid2, s4Hash, on.migration!!), false)
         eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, kvRecord("S1")["state_hash"].s(), on.migration!!), false)
+        // `remaining` is bound by the proof: one with rows left checks with its own count only.
+        eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, s4Hash, on.migration!!.copy(remaining = 1uL)), false)
+        val left = keyInfoRead(kv["key_ops"]["key_info"].arr().first { it["name"] == "on_needed_with_rows_left" }["text"].s())
+        eq(left.migration!!.remaining, 37uL)
+        eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, s4Hash, left.migration!!), true)
         eq(keyInfoHost(on).deviceId, "host-a")
     }
     check("keys: the migration reports") {
         for (r in kv["migration_reports"]["reports"].arr()) {
-            val made = keyMigrationReport(kvK(r["kid"].s()), r["account"].s(), r["device_id"].s(), r["kid"].s(), r["state_hash"].s())
+            val made = keyMigrationReport(kvK(r["kid"].s()), r["account"].s(), r["device_id"].s(), r["kid"].s(), r["state_hash"].s(),
+                r["remaining"].l().toULong())
             eq(made.keyProof, r["key_proof"], r["name"].s())
+            eq(made.remaining, r["remaining"].l().toULong(), r["name"].s())
         }
         for (c in kv["migration_reports"]["checks"].arr()) {
             val r = kv["migration_reports"]["reports"].arr().first { it["name"] == c["report"] }
             eq(keyVerifyMigrationReport(kvK(c["k_kid"].s()), c["account"].s(), c["device_id"].s(), c["kid"].s(), c["state_hash"].s(),
-                KeyMigrationReport(r["kid"].s(), r["state_hash"].s(), r["key_proof"].s())), c["verified"])
+                KeyMigrationReport(r["kid"].s(), r["state_hash"].s(), c["remaining"].l().toULong(), r["key_proof"].s())), c["verified"])
         }
     }
     check("key_needed hints: verify, open, acks, refusals and the other kinds") {

@@ -3614,15 +3614,23 @@ check("keys: the host.keys messages read or refused", () => {
   eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, on.migration), true);
   eq(m.keyVerifyMigrationReport(kvK(KID1), "acct-test-1", "host-a", KID2, r4.state_hash, on.migration), false);
   eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, kvRecord("S1").state_hash, on.migration), false);
+  // `remaining` is bound by the proof: one with rows left checks with its own count only.
+  eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, { ...on.migration, remaining: 1 }), false);
+  throwsCode(() => m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, { ...on.migration, remaining: 0.5 }), "malformed");
+  const left = m.keyInfoRead(kv.key_ops.key_info.find((c) => c.name === "on_needed_with_rows_left").text);
+  eq(left.migration.remaining, 37);
+  eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, left.migration), true);
 });
 check("keys: the migration reports", () => {
   for (const r of kv.migration_reports.reports) {
-    eq(m.keyMigrationReport(kvK(r.kid), r.account, r.device_id, r.kid, r.state_hash).keyProof, r.key_proof, r.name);
+    const made = m.keyMigrationReport(kvK(r.kid), r.account, r.device_id, r.kid, r.state_hash, r.remaining);
+    eq(made.keyProof, r.key_proof, r.name);
+    eq(made.remaining, r.remaining, r.name);
   }
   for (const c of kv.migration_reports.checks) {
     const r = kv.migration_reports.reports.find((x) => x.name === c.report);
     eq(m.keyVerifyMigrationReport(kvK(c.k_kid), c.account, c.device_id, c.kid, c.state_hash,
-      { kid: r.kid, stateHash: r.state_hash, keyProof: r.key_proof }), c.verified);
+      { kid: r.kid, stateHash: r.state_hash, remaining: c.remaining, keyProof: r.key_proof }), c.verified);
   }
 });
 check("key_needed hints: verify, open, acks, refusals and the other kinds", () => {

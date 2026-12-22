@@ -818,7 +818,7 @@ impl KeyBook {
 
     /// `{"v": 1, "account", "applied": [{statement, signature}…],
     /// "pending": [{"kind": "state" | "grant", "item", "code", "kept_at"}…],
-    /// "migration": null | {kid, state_hash, key_proof}, "retired": [kid…]}`:
+    /// "migration": null | {kid, state_hash, remaining, key_proof}, "retired": [kid…]}`:
     /// what the cred agent keeps in `cred/state.json`.
     pub fn to_json(&self) -> Value {
         json!({

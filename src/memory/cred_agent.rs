@@ -162,10 +162,13 @@ pub enum Request {
         ops: Vec<CryptOp>,
     },
     /// This host's migration report under the counting `enabling` state of
-    /// `kid` (it replaces `atem-migration-complete-v1`): its proof of `K`,
-    /// kept in the key book and served in `key_info.migration`.
+    /// `kid` (it replaces `atem-migration-complete-v1`), saying the pass
+    /// left `remaining` rows (under projects the host can't name): its
+    /// proof of `K`, kept in the key book and served in
+    /// `key_info.migration`.
     MigrationReport {
         kid: String,
+        remaining: u64,
     },
     /// Account Credentials (e2e-encryption.md "Reading" step 3; #236
     /// question 6): `scope_hmac` of each scope and, in each, `name_hmac` of
@@ -1436,10 +1439,10 @@ impl CredAgent {
     }
 
     /// `MigrationReport`: this host's report under the counting `enabling`
-    /// state of `kid` (its `K` held), kept in the key book (served in
-    /// `key_info.migration` until `on` answers it, or the state stops
-    /// counting).
-    fn migration_report(&mut self, kid: &str) -> Result<Reply> {
+    /// state of `kid` (its `K` held), saying it left `remaining` rows, kept
+    /// in the key book (served in `key_info.migration` until `on` answers
+    /// it, a later pass replaces it, or the state stops counting).
+    fn migration_report(&mut self, kid: &str, remaining: u64) -> Result<Reply> {
         self.unlocked()?;
         let now = self.key_now()?;
         // Retired failing closed is no migration: a report waits until the
@@ -1471,6 +1474,7 @@ impl CredAgent {
             &now.host.device_id,
             kid,
             &counting.state_hash(),
+            remaining,
         );
         let mut book = (*now.book).clone();
         book.keep_migration(list, report.clone())
@@ -1587,7 +1591,7 @@ impl CredAgent {
                 Ok(Reply::KeyStatus(Box::new(self.report_of(&now).to_wire())))
             }
             Request::Crypt { astation_id, ops } => self.crypt(&astation_id, ops),
-            Request::MigrationReport { kid } => self.migration_report(&kid),
+            Request::MigrationReport { kid, remaining } => self.migration_report(&kid, remaining),
             Request::CredHmacs {
                 grant,
                 scopes,
@@ -2147,10 +2151,20 @@ pub trait CredAgentApi: Send + Sync {
     }
 
     /// K rotation v2: this host's migration report under the counting
-    /// `enabling` state of `kid`, kept in the key book.
-    fn migration_report(&self, kid: &str) -> Result<MigrationReport> {
-        match self.call(Request::MigrationReport { kid: kid.into() })? {
+    /// `enabling` state of `kid`, saying the pass left `remaining` rows,
+    /// kept in the key book. A report of another count (an agent of another
+    /// build) doesn't read.
+    fn migration_report(&self, kid: &str, remaining: u64) -> Result<MigrationReport> {
+        match self.call(Request::MigrationReport {
+            kid: kid.into(),
+            remaining,
+        })? {
             Reply::MigrationReport { report } => MigrationReport::from_json(&report)
+                .filter(|report| {
+                    report.kid == kid
+                        && report.remaining
+                            == remaining.min(atem_client::account_key::MAX_REMAINING)
+                })
                 .ok_or_else(|| anyhow!("the cred agent sent a migration report that doesn't read")),
             _ => unexpected(),
         }

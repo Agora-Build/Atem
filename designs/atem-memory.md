@@ -147,9 +147,12 @@ for its hash, so a pulled fact or skill of that project is **unresolved**:
 Only a well-formed hash is kept this way. Anything else still fails the page
 as before: a project that isn't `h1.` while encryption is on, or a malformed
 `h1.` value. A skill version whose files don't open is held (next section);
-a fact that doesn't open still fails its page. Migration (turning encryption
-on or off, rotation) and its read-back still need every project's name: a
-device that can't name one can't migrate the account.
+a fact that doesn't open still fails its page. A migration (a key rotation)
+migrates the rows whose project it can name and leaves the others as they
+are, counting them in its report's `remaining`; a host that can name them,
+or one that learns the names, finishes them
+([e2e-encryption.md](e2e-encryption.md), "Rows under projects the host
+can't name").
 
 ### Skill versions that don't open here (held)
 

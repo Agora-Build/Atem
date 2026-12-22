@@ -3141,6 +3141,7 @@ mod tests {
             Request::KeyStatus,
             Request::MigrationReport {
                 kid: "ab12cd34".into(),
+                remaining: 3,
             },
         ]
     }

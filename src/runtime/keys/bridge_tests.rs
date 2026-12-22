@@ -93,7 +93,7 @@ impl crate::runtime::keys::Migrator for Reporting {
             return Err("the relay refused the session".into());
         }
         self.agent
-            .migration_report(KID)
+            .migration_report(KID, 0)
             .map(Some)
             .map_err(|e| format!("{e:#}"))
     }

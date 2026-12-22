@@ -1386,7 +1386,7 @@ fn the_migration_report_asks_for_on() {
     let mut book = KeyBook::new(ACCOUNT);
     let k2 = k_of(KID2);
     let report_for = |state: &SignedStatement| {
-        migration_report(&k2, ACCOUNT, HOST, KID2, &state_hash(&state.statement))
+        migration_report(&k2, ACCOUNT, HOST, KID2, &state_hash(&state.statement), 0)
     };
     let enabling = state(&chain, "dev-mac", KeyMode::Enabling, KID2);
     // No state counts yet: nothing kept.
@@ -1399,7 +1399,7 @@ fn the_migration_report_asks_for_on() {
     book.offer_state(list, &enabling, NOW);
     let report = report_for(&enabling);
     // A report of a statement that never applied.
-    let other = migration_report(&k2, ACCOUNT, HOST, KID2, &Hash32([1; 32]));
+    let other = migration_report(&k2, ACCOUNT, HOST, KID2, &Hash32([1; 32]), 0);
     assert!(book.keep_migration(list, other).is_err());
     let stale = migration_report(
         &k_of(KID1),
@@ -1407,6 +1407,7 @@ fn the_migration_report_asks_for_on() {
         HOST,
         KID1,
         &state_hash(&enabling.statement),
+        0,
     );
     assert!(book.keep_migration(list, stale).is_err(), "another kid");
     book.keep_migration(list, report.clone()).unwrap();
@@ -1442,9 +1443,33 @@ fn the_migration_report_asks_for_on() {
         report.key_proof,
         migration_proof(
             &k2,
-            &migration_proof_input(ACCOUNT, HOST, KID2, &state_hash(&enabling.statement))
+            &migration_proof_input(ACCOUNT, HOST, KID2, &state_hash(&enabling.statement), 0)
         )
     );
+    // A later pass that left rows replaces it, its count kept and bound.
+    let left = migration_report(&k2, ACCOUNT, HOST, KID2, &hash, 12);
+    book.keep_migration(list, left.clone()).unwrap();
+    assert_eq!(book.migration(list), Some(&left));
+    assert_eq!(
+        KeyBook::from_json(&book.to_json()).unwrap().migration(list),
+        Some(&left)
+    );
+    assert!(verify_migration_report(
+        &k2, ACCOUNT, HOST, KID2, &hash, &left
+    ));
+    let fewer = MigrationReport {
+        remaining: 0,
+        ..left.clone()
+    };
+    assert!(!verify_migration_report(
+        &k2, ACCOUNT, HOST, KID2, &hash, &fewer
+    ));
+    assert_eq!(
+        book.status(list, &held(&[KID2, KID1]), false, NOW).need,
+        Some(KeyNeed::On),
+        "a custodian takes `remaining` as given"
+    );
+    book.keep_migration(list, report.clone()).unwrap();
     // The book keeps it across a restart.
     let reread = KeyBook::from_json(&book.to_json()).unwrap();
     assert_eq!(reread.migration(list), Some(&report));
@@ -1468,6 +1493,7 @@ fn the_migration_report_asks_for_on() {
         HOST,
         KID1,
         &state_hash(&enabling1.statement),
+        0,
     );
     book.keep_migration(chain.at(8), report1.clone()).unwrap();
     assert_eq!(book.migration(chain.at(10)), Some(&report1));
@@ -1799,7 +1825,8 @@ fn the_vector_books() {
         .iter()
         .map(|r| {
             MigrationReport::from_json(&serde_json::json!({
-                "kid": r["kid"], "state_hash": r["state_hash"], "key_proof": r["key_proof"],
+                "kid": r["kid"], "state_hash": r["state_hash"],
+                "remaining": r["remaining"], "key_proof": r["key_proof"],
             }))
             .unwrap()
         })
@@ -1943,21 +1970,26 @@ fn the_vector_migration_reports() {
         let state = Hash32::from_hex(r["state_hash"].as_str().unwrap()).unwrap();
         let account = r["account"].as_str().unwrap();
         let device = r["device_id"].as_str().unwrap();
-        let input = migration_proof_input(account, device, kid, &state);
+        let remaining = r["remaining"].as_u64().unwrap();
+        let input = migration_proof_input(account, device, kid, &state, remaining);
         assert_eq!(
             atem_client::encoding::hex(&input),
             r["proof_input_hex"].as_str().unwrap()
         );
-        let made = migration_report(&k(kid), account, device, kid, &state);
+        let made = migration_report(&k(kid), account, device, kid, &state, remaining);
         assert_eq!(
             atem_client::encoding::hex(&made.key_proof),
             r["key_proof"].as_str().unwrap()
         );
+        assert_eq!(made.to_json()["remaining"], r["remaining"]);
     }
     for c in kv.v["migration_reports"]["checks"].as_array().unwrap() {
         let r = reports.iter().find(|r| r["name"] == c["report"]).unwrap();
+        // The report as presented: `remaining` the check's (its own, or
+        // edited under the same proof).
         let report = MigrationReport::from_json(&serde_json::json!({
-            "kid": r["kid"], "state_hash": r["state_hash"], "key_proof": r["key_proof"],
+            "kid": r["kid"], "state_hash": r["state_hash"],
+            "remaining": c["remaining"], "key_proof": r["key_proof"],
         }))
         .unwrap();
         assert_eq!(

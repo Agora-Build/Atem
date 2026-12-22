@@ -51,6 +51,7 @@ impl HostBridge {
                     &report.status,
                     Some(self.keys.asked.len()),
                     failure,
+                    report.migration.as_ref().map_or(0, |m| m.remaining),
                 )
             }
             (None, None) => crate::runtime::keys::STATUS_NOT_READ.to_string(),

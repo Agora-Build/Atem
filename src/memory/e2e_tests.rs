@@ -482,8 +482,8 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
     vault.migrate_encryption().await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
-    let first = device.agent.migration_report(OLD_KID).unwrap();
-    let again = device.agent.migration_report(OLD_KID).unwrap();
+    let first = device.agent.migration_report(OLD_KID, 0).unwrap();
+    let again = device.agent.migration_report(OLD_KID, 0).unwrap();
     assert_eq!(first, again);
     let report = device.agent.key_status().unwrap();
     assert_eq!(report.migration, Some(first));
@@ -493,7 +493,7 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
     let report = device.agent.key_status().unwrap();
     assert_eq!(report.migration, None, "on answered it");
     assert_eq!(report.status.need, None);
-    assert!(device.agent.migration_report(OLD_KID).is_err());
+    assert!(device.agent.migration_report(OLD_KID, 0).is_err());
 }
 
 #[tokio::test]
@@ -672,7 +672,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
             seed.content
         );
     }
-    let report = device.agent.migration_report(NEW_KID).unwrap();
+    let report = device.agent.migration_report(NEW_KID, 0).unwrap();
     assert_eq!(report.kid, NEW_KID);
 }
 
@@ -991,6 +991,71 @@ async fn after_a_rotation_old_key_rows_go_and_known_projects_resolve() {
     assert!(world.store.unresolved_projects().unwrap().is_empty());
     assert_eq!(world.read(world.checkout(ELSEWHERE).root.join(".claude/skills/ship/SKILL.md")), "# ship elsewhere");
     assert!(world.project_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
+}
+
+/// A K rotation on a host that never used a project (Astation's joint
+/// check, #234 7943754046): its pass migrates every row it can name and
+/// leaves the rest as they are (never rewritten or dropped), and the pass
+/// doesn't fail; the read-back counts them, and the report says so
+/// (`remaining`). A row already under the new key whose project it can't
+/// name is checked, not counted. Once the host learns the name (a sync in
+/// that checkout hashes it under the new key), the next pass names the rows
+/// left under the old one, migrates them and reports 0.
+#[tokio::test]
+async fn a_migration_leaves_rows_of_projects_it_cant_name_and_reports_them() {
+    use atem_client::account_key::KeyNeed;
+    let mut world = Elsewhere::new().await;
+    world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let before = world.relay.lock().unwrap().clone();
+    let under = |value: &str, kid: &str| value.starts_with(&format!("e1.{kid}.")) || value.starts_with(&format!("h1.{kid}."));
+    assert_eq!(world.knowledge.migrate_encryption().await.unwrap(), 4, "the rows of ELSEWHERE are left");
+    // Another host writes a fact of a third project under the new key.
+    world.publish(fact("mem-third", Scope::Project, "github.com/agora/third", "a third project", 0));
+    let left = world.knowledge.verify_encryption_migration().await.unwrap();
+    assert_eq!(left, 4, "two facts and two skills of ELSEWHERE; the third project's fact is under the key");
+    {
+        let relay = world.relay.lock().unwrap();
+        for (id, kept) in [("mem-global", false), ("mem-atem", false), ("mem-elsewhere", true), ("mem-stray", true)] {
+            let now = relay.memories.iter().find(|row| row.id == id).unwrap();
+            let was = before.memories.iter().find(|row| row.id == id).unwrap();
+            if kept {
+                assert_eq!((&now.project, &now.content, &now.content_hash, now.seq), (&was.project, &was.content, &was.content_hash, was.seq), "{id} as it was");
+            } else {
+                assert!(under(&now.content, NEW_KID) && (now.project.is_empty() || under(&now.project, NEW_KID)), "{id} moved");
+            }
+        }
+        for (name, kept) in [("lint", false), ("ship", true), ("stray", true)] {
+            let now = relay.skills.iter().find(|row| row.name == name).unwrap();
+            let was = before.skills.iter().find(|row| row.name == name).unwrap();
+            if kept {
+                assert_eq!((&now.project, &now.files, now.seq), (&was.project, &was.files, was.seq), "{name} as it was");
+            } else {
+                assert!(now.files.keys().all(|path| under(path, NEW_KID)), "{name} moved");
+            }
+        }
+    }
+    let report = world.device.agent.migration_report(NEW_KID, left).unwrap();
+    assert_eq!(report.remaining, 4);
+    let served = world.device.agent.key_status().unwrap();
+    assert_eq!(served.migration, Some(report));
+    assert_eq!(served.status.need, Some(KeyNeed::On), "a custodian takes `remaining` as given");
+
+    // This host learns the name: a sync in that checkout hashes it under
+    // the new key; the next pass names the old key's rows too.
+    world.context(&world.device).wire_project(ELSEWHERE).unwrap();
+    assert_eq!(world.knowledge.migrate_encryption().await.unwrap(), 0);
+    assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), 0);
+    {
+        let relay = world.relay.lock().unwrap();
+        assert!(relay.memories.iter().all(|row| under(&row.content, NEW_KID)));
+        assert!(relay.skills.iter().all(|row| (row.project.is_empty() || under(&row.project, NEW_KID)) && row.files.keys().all(|path| under(path, NEW_KID))));
+    }
+    let report = world.device.agent.migration_report(NEW_KID, 0).unwrap();
+    assert_eq!(report.remaining, 0);
+    let pulled = world.knowledge.pull_memories(0).await.unwrap();
+    let elsewhere = pulled.iter().find(|row| row.id == "mem-elsewhere").unwrap();
+    assert_eq!((elsewhere.project.as_str(), elsewhere.content.as_str()), (ELSEWHERE, "elsewhere deploys on fridays"));
 }
 
 /// Replacing an unresolved fact pushes its successor with the project hash

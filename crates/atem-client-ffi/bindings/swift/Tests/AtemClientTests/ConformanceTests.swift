@@ -4906,17 +4906,26 @@ final class ConformanceTests: XCTestCase {
             try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: on.migration!), true)
             try eq(try keyVerifyMigrationReport(key: kvK(kid1), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: on.migration!), false)
             try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s(kvRecord("S1")["state_hash"]), report: on.migration!), false)
+            // `remaining` is bound by the proof: one with rows left checks with its own count only.
+            var edited = on.migration!
+            edited.remaining = 1
+            try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: edited), false)
+            let leftCase = a(keyOps["key_info"]).map(o).first { s($0["name"]) == "on_needed_with_rows_left" }!
+            let left = try keyInfoRead(messageJson: s(leftCase["text"]))
+            try eq(left.migration!.remaining, UInt64(37))
+            try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: left.migration!), true)
             try eq(keyInfoHost(info: on).deviceId, "host-a")
         }
         check("keys: the migration reports") {
             let reports = a(o(kv["migration_reports"])["reports"]).map(o)
             for r in reports {
-                let made = try keyMigrationReport(key: kvK(s(r["kid"])), account: s(r["account"]), deviceId: s(r["device_id"]), kid: s(r["kid"]), stateHash: s(r["state_hash"]))
+                let made = try keyMigrationReport(key: kvK(s(r["kid"])), account: s(r["account"]), deviceId: s(r["device_id"]), kid: s(r["kid"]), stateHash: s(r["state_hash"]), remaining: u(r["remaining"]))
                 try eq(made.keyProof, s(r["key_proof"]), s(r["name"]))
+                try eq(made.remaining, u(r["remaining"]), s(r["name"]))
             }
             for c in a(o(kv["migration_reports"])["checks"]).map(o) {
                 let r = reports.first { s($0["name"]) == s(c["report"]) }!
-                let report = KeyMigrationReport(kid: s(r["kid"]), stateHash: s(r["state_hash"]), keyProof: s(r["key_proof"]))
+                let report = KeyMigrationReport(kid: s(r["kid"]), stateHash: s(r["state_hash"]), remaining: u(c["remaining"]), keyProof: s(r["key_proof"]))
                 try eq(try keyVerifyMigrationReport(key: kvK(s(c["k_kid"])), account: s(c["account"]), deviceId: s(c["device_id"]), kid: s(c["kid"]), stateHash: s(c["state_hash"]), report: report), c["verified"] as! Bool)
             }
         }
