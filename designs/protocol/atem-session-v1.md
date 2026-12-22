@@ -2242,7 +2242,7 @@ What it does now:
 | (`atem-unlock-grant-v2`, an unlock custodian's grant; agreed for Atem #234, the same section; built in the shared core, `atem_client::custody::unlock`) | `atem-unlock-grant-v2` over fields, never a body: `enc([label, account, signer, device_id, storage_kid, request_hash, sealed_hash])` | a custodian: a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time (or, on a host with no list pinned, its home Astation, checked with the `astation_sign_pub` it pinned). A host signs none |
 | (`atem-unlock-request-v1`, a host's unlock request; e2e-encryption.md "Wire messages (build step 2a)", unchanged by Atem #234; its one definition in the shared core, `atem_client::custody::unlock`) | `atem-unlock-request-v1` over fields, never a body: `enc([label, account, device_id, boot_id, ticket, e_pub, nonce, u64(time), storage_kid])` | the host's unlock-auth key (Ed25519), which a custodian takes from the copy it holds (`unlock_auth_pub`) |
 | (`astation-custody-read-v1`, reserved for Atem #234, the same section; in the shared core as a reserved string only, `domain::ASTATION_CUSTODY_READ`, no signing label until Astation gives the challenge's format) | `astation-custody-read-v1` over the Station's short-lived read challenge (its format is Astation's) | an unlock custodian's `auth_key`, a routine signature with no owner confirmation, to read its custody copies |
-| (`atem-account-state-v2` and `atem-grant-v2`, K rotation v2's statements; agreed for Atem #234, e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::account_key`, not yet read by a host) | `atem-account-state-v2` over fields, never a body: `enc([label, account, signer, mode, kid])`; `atem-grant-v2`: `enc([label, account, signer, device_id, device_pub, kid, sealed_hash])` | a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer` (the custodian rule); a state with a fresh confirmation (`SigningPurpose::KeyState`), a grant routine (`KeyGrant`, Atem's proposal, open on #234). A host signs none; they replace `atem-account-state-v1` and `atem-grant-v1` once the host's side lands |
+| (`atem-account-state-v2` and `atem-grant-v2`, K rotation v2's statements; agreed for Atem #234, e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::account_key`, read by the host's cred agent) | `atem-account-state-v2` over fields, never a body: `enc([label, account, signer, mode, kid])`; `atem-grant-v2`: `enc([label, account, signer, device_id, device_pub, kid, sealed_hash])` | a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer` (the custodian rule); both routine signatures with no confirmation (`SigningPurpose::KeyState` and `KeyGrant`; owner decision 2026-12-20, agreed with Astation, #234 7927553143). A host signs none; they replace `atem-account-state-v1` and `atem-grant-v1`, which no host reads |
 
 Other domain strings (never signing inputs of another kind):
 `atem-membership-hash-v1`, `atem-browser-grant-hash-v1`,
@@ -6492,11 +6492,13 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   **[R-12]**: unlike `unlock_answer`, every outcome is a function of the
   host's book, so a resend after a lost result is judged again and gets
   `duplicate` for what applied. A client reads `key_info` again rather
-  than expecting it in the result (Atem's proposal, open on #234).
+  than expecting it in the result (agreed with Astation, #234
+  7927553143).
 - **A manager's side** (`account_key::key_state_request`,
   `key_grant_request`, `KeyStatementRequest::finish`,
-  `sign_key_statement`; the bindings' `SigningPurpose::KeyState`, a fresh
-  confirmation, and `KeyGrant`, routine: Atem's proposal, open on #234):
+  `sign_key_statement`; the bindings' `SigningPurpose::KeyState` and
+  `KeyGrant`, both routine with no confirmation: owner decision
+  2026-12-20, agreed with Astation, #234 7927553143):
   the builders refuse before asking for a signature what the host would
   refuse at the signer's own head (a frozen list, the signer's class, a
   kid other than the current one for a state or unlisted for a grant, a

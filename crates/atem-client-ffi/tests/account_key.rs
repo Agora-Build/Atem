@@ -2,8 +2,8 @@
 //! `atem_client_ffi::push`'s `key_needed` hint; e2e-encryption.md "K
 //! rotation v2 (#234)"), over `keys/keys-v1.json` and
 //! `r9-vectors-push-hint`'s `key_*` entries: a manager's
-//! `KeyStatementRequest` (purpose `KeyState`, a fresh confirmation, or
-//! `KeyGrant`, routine) and synchronous signer, its refusals before any
+//! `KeyStatementRequest` (purpose `KeyState` or `KeyGrant`, both routine:
+//! no confirmation) and synchronous signer, its refusals before any
 //! signature as `AtemError::Keys{code, detail}`, a state judged against a
 //! `MembershipLog` at each head, the `host.keys` messages built and read,
 //! the migration report, and every `key_needed` hint verified, opened and

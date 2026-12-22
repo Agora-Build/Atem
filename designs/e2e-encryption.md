@@ -102,13 +102,13 @@ already holds (see "Anti-rollback check on pulled rows"). The claims below that
 say otherwise describe the target; the rows that depend on step 3 or step 5 say
 so.
 
-**Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
-vault notes becomes the only mode: no plain-text option, no `off`
-([below](#encryption-becomes-the-only-mode-planned)). Until then, as a
-transition measure for accounts still off, Atem injects relay-synced Memory
-facts and skills into agents (the managed blocks and the skill directories)
-only while the signed mode is `on`; see "Injection into agents by mode" and
-[atem-memory.md](atem-memory.md#injection-into-agents-requires-encryption-on-planned).
+**Built on the host (K rotation v2, #234 PR B; owner, 2026-12-21):**
+encryption of memory, skills and vault notes is the only mode. A verified
+host never reads, applies or seals plain text from the relay, and a device
+that isn't verified syncs nothing ("This device isn't verified. Run `atem
+pair verify` first."); see "Injection into agents". Astation's and the
+relay's part (new accounts on, plain writes refused) stays planned
+([below](#encryption-becomes-the-only-mode-planned)).
 
 ## Non-goals
 
@@ -136,7 +136,7 @@ only while the signed mode is `on`; see "Injection into agents by mode" and
 | Relay operator or Cloudflare, actively malicious | partial (can deny service) | Built: key swaps fail the commit-then-reveal safety code; every key grant and mode change is signed; plain text is rejected while encryption is on, so the relay can't read content or inject plain text. **Not implemented:** signatures on memory and skill writes (step 3) and on credential rows and manifests (step 5), and the signed counters and directory floor that make older credential values fail (step 5). See the rows on replay and rollback. |
 | Relay hides an invalidation or a recent memory write | partial | A device that never saw the newer write can be shown the older one. This is withholding, not forgery, and it stays partial. Built: a local invalidation is kept when a pulled row lacks it, and a skill's lower version is skipped. **Not implemented:** refusing an older state of other memory fields and of deletions (see "Anti-rollback check on pulled rows"). |
 | Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, project hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record id and field only (`account_keys::field_aad`); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
-| Valid pairing session on an unverified device | protected | Astation seals keys only to verified device keys. **Not implemented:** other devices dropping writes without a certified device signature (step 3). Today an unverified device can't read, and its plain text is rejected while encryption is on. |
+| Valid pairing session on an unverified device | protected | Astation seals keys only to verified device keys. **Not implemented:** other devices dropping writes without a certified device signature (step 3). Today an unverified device can't read and syncs nothing (no push, no pull, no vault). |
 | Another non-root user on the box | protected | Files are 0600. The cred agent socket is 0600 and checks the caller's UID (`SO_PEERCRED`). |
 | Copied disk, VM snapshot or backup of a box | protected with Touch ID unlock; mostly protected with auto-unlock | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded by unlock custody, built (the cutover, plan row 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
 | Revoked device | partial | Its pairing session is killed and `K` is rotated by Astation (the index key and scope keys belong to credentials, step 5, not implemented). **Not implemented:** its writes being rejected by every device (signed writes and the revocation list, step 3). It keeps what it already read. Every value in its scopes is listed for rotation at the provider. |
@@ -464,8 +464,8 @@ once a manager's state counts at its committed list; a verified host whose
 account has no key yet, or no counting state, queues its sealed writes and
 never sends plain text (K rotation v2 has no `off` state), so a hostile
 relay can't make a device upload plain text by claiming the account is off.
-An unverified device sends plain text, which a relay of an encrypting
-account refuses for now.
+An unverified device syncs nothing ("This device isn't verified. Run `atem
+pair verify` first.").
 
 If a device key changes (reinstall, deleted files), Astation refuses grants
 until you verify again. Devices that received `K` under the earlier
@@ -920,8 +920,8 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   the agent's grant install (the grant's kid must be the newest state's
   kid, whichever Astation carried it) and `Crypt`, and for the CLI's
   `account_mode` and `key_needed`, so every caller agrees and a stale
-  Astation can't demote a newer `K`. Unverified devices are `off`; an
-  `off` (or unverified) context never contacts the agent. A locked agent, or
+  Astation can't demote a newer `K`. An unverified device gets no context
+  (it syncs nothing), so it never contacts the agent. A locked agent, or
   one without `K`, makes sync keep its changes queued and say
   `atem cred unlock` or that the account requires encryption. `keyRequest`
   logic (`key_needed`) uses the same rule as the agent (the expected kid is
@@ -3238,6 +3238,16 @@ reading).
   entry is left out of the relay's rewrite, a plain summary, which the
   rewrite always sets, goes empty), and the read-back leaves it out. It
   never blocks a pull or holds a migration's report.
+- **A row under a retired or unlisted kid** (owner decision 2026-12-21):
+  a row with a field sealed under a kid an applied `on` retired, or under
+  a kid the committed list's newest `k_backup` doesn't name, is dropped as
+  plain text is (skipped with a rate-limited log line, never stopping a
+  pull or a migration): after `on` it is no more trustworthy than plain
+  text, since a removed device may hold that key. A host whose list
+  lagged behind a rotation drops the new kid's rows too, so when its list
+  names a kid it didn't before, its pull cursors start over and what it
+  dropped is read again. A field under a listed, unretired kid whose `K`
+  the host lacks still stops the pull until a manager sends it.
 - **Open** **[R-9]**: under a listed kid whose `K` is held and that isn't
   retired: the current kid, or another listed kid until the counting state
   is `on` (after `on`, a field under an older kid is refused: a removed
@@ -3384,8 +3394,8 @@ runtime.log line, as the removed ops), and `atem-migration-complete-v1`.
 Their labels stay reserved in the shared core so no other statement takes
 them. Removed with the host's side (#234 PR B). With them went the
 `disabling` mode and a verified host's `off`: a verified host always
-seals (with no key or no counting state its sealed writes queue), and
-only an unverified device is plain. The v1 fields `epoch_floor`,
+seals (with no key or no counting state its sealed writes queue), and an
+unverified device syncs nothing. The v1 fields `epoch_floor`,
 `account_state` and `account_epoch` of `cred/state.json` are no longer
 read or written. **Downgrade** (review 1 of PR B, M5): every build before
 K rotation v2 requires `epoch_floor` and `account_epoch`, so once this build
@@ -3407,8 +3417,9 @@ state before the grants; R-12 no memo; R-13 the `state` and `on` needs;
 R-14 15-minute back-to-back episodes, resolved only when the need ends;
 R-15 the certificate tied to a custodian's `auth_key`; R-16 the migration
 report in `key_info`; R-17 a refused `deviceVerified` item a warning;
-R-18 plain text only under the first key's `enabling`; R-19 no `enabling`
-from `deviceVerified`. R-9
+R-18 plain text never accepted; R-19 no `enabling` from
+`deviceVerified`. Astation confirmed R-1 to R-16 (R-9 as amended below),
+R-18 and R-19 (#234 7927553143). R-9
 is amended after review: an applied `on` retires every kid listed after
 its own for good ("What counts on the host"), not only until the next
 rotation; on the host the retired kids are also kept outside the book and
@@ -3459,8 +3470,9 @@ Also Atem's, from building the shared core:
 - `signing_failed` (the app's provider declined or failed) is the
   builders' and bindings' own code, never on the wire;
 - `key_needed` is the fifth hint kind (`task_status` came fourth); its ack
-  entries are an unlock's (8 keys open, 7 resolved); its notifications
-  collapse on one id per host across episodes;
+  entries are an unlock's (8 keys open, 7 resolved); it is silent: no
+  notification, no provider push and no collapse id (Astation's answer
+  below);
 - a pending item's result carries a fixed `detail` saying why it waits.
 
 Astation's answers (#234 7927553143): a manager's state and its grant
@@ -3579,38 +3591,29 @@ again):
    relay deletes the ciphertext rows.
 3. When no ciphertext remains, Astation signs `off`, and atems delete `K`.
 
-### Injection into agents by mode
+### Injection into agents
 
-What each signed mode means for the memory and skill rows an atem pulls, and
-for what it writes into agents' files (the managed blocks in
-`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `<repo>/CLAUDE.local.md`, and the
-skill directories). The plain-text, upload and "injected today" columns are as
-built (`crypto.rs`: `should_encrypt`, `require_sealed`, `decrypt_memories`;
-`sync::apply_all`). The last two columns are planned.
+**One mode (K rotation v2, built, #234 PR B; owner, 2026-12-21).** What an
+atem writes into agents' files (the managed blocks in `~/.claude/CLAUDE.md`,
+`~/.codex/AGENTS.md`, `<repo>/CLAUDE.local.md`, and the skill directories;
+`sync::apply_all`) comes only from rows it opened under a key it holds, and
+from its own facts. Plain text is never applied:
 
-| Mode | Plain text from the relay | Uploads | Injected today | Injected, transition measure | After encryption is the only mode |
-|---|---|---|---|---|---|
-| `off` | accepted | plain | yes | no | removed |
-| `enabling` | accepted (rows are mixed while migrating) | encrypted | yes | no | kept as the migration state only |
-| `on` | refused (`e1.`/`h1.` required) | encrypted | yes | yes | the only steady mode |
-| `disabling` | accepted | plain | yes | no | removed |
+| Device | Plain text from the relay | A row under a retired kid, or a kid the committed list doesn't name | Uploads | Injected |
+|---|---|---|---|---|
+| verified | dropped unread, never applied or sealed; one rate-limited runtime.log line; a pull's cursor and a migration pass it ([R-18]) | dropped the same way ("What counts on the host") | sealed (queued while no state counts or the key is missing) | what it opened, and its own facts |
+| not verified | not pulled: it syncs nothing ("This device isn't verified. Run `atem pair verify` first.") | not pulled | none | its own facts |
 
-**Planned (owner decision 2026-11-08), not implemented:** the "transition measure" column. The gate is
-the mode in the newest signed account state across the account's verified
-Astations (`verification::account_mode`); a device that isn't verified, has no
-signed state yet, or can't read it counts as not `on`. In every other mode
-Memory and skills still sync and stay searchable and listable; nothing from the
-store is written into agents' files, and `atem status` and the managed block
-say why. The store has no origin per row, so the gate covers local facts too
-(see [atem-memory.md](atem-memory.md#injection-into-agents-requires-encryption-on-planned)).
-The cost stays stated: until an account is migrated to `on`, it loses all
-injection, its own facts included. That cost is why the gate is a transition
-measure and not the design: it ends when `off` is removed ("Encryption becomes
-the only mode"), and the last column replaces the table. Until signed writes
-and the anti-rollback check exist, `on` still leaves the relay able to replay
-or retarget ciphertext (threat model). Vault content is not injected: it
-reaches an agent only when the agent runs `atem vault read`, so the gate
-doesn't cover it; it is covered by encryption becoming the only mode.
+Rows an earlier build pulled, in plain text or not, are dropped from the
+local store once, at its first open by this build (the pulled rows and the
+pull cursors; the unsent changes stay), so everything is pulled again
+under these rules and nothing taken in plain text stays applied. v1's four
+signed modes and the transition gate planned on 2026-11-08 (inject only
+while `on`) are replaced by this. Vault content is not injected: it
+reaches an agent only when the agent runs `atem vault read`, which drops
+plain fields the same way. Until signed writes and the anti-rollback
+check exist, the relay can still replay or retarget ciphertext under a key
+the host holds (threat model).
 
 ### What gets encrypted
 
@@ -3764,9 +3767,10 @@ verified devices over the link) is retired.
 ### Migration completion lifecycle
 
 **K rotation v2 (built, #234):** step 2 below is the host's part, run by
-the runtime (its keys pass) under the counting `enabling` state (in a
-rotation it holds rows the relay served in plain text, never sealing
-them: [R-18], "What counts on the host"); steps 3
+the runtime (its keys pass) under the counting `enabling` state (it
+skips what the relay served in plain text or under a retired or unlisted
+kid, never sealing it or reading it back: [R-18], "What counts on the
+host"); steps 3
 and 4's signed completion, `encryptionMigrationComplete`, is replaced by
 the unsigned migration report the cred agent keeps and `key_info.migration`
 serves ("The migration report"), which a manager checks before it signs
@@ -3899,25 +3903,25 @@ verified host never reads plain text. There is no plaintext migration: a
 migration only moves rows from an older key to the current one, and the
 rows an account kept in plain text from before encryption are not read
 (skipped, never applied or sealed, [R-18]); step 2's forced migration of
-plain rows and its quarantine below are dropped for the host. What stays
-planned is Astation's and the relay's (new accounts on, plain writes
-refused) and an unverified device syncing nothing.
+plain rows and its quarantine below are dropped for the host. A device
+that isn't verified syncs nothing, and the rows an earlier build pulled
+are dropped from the local store once ("Injection into agents"). What
+stays planned is Astation's and the relay's (new accounts on, plain writes
+refused).
 
 **Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
 vault notes stops being optional. Tracked in Atem issue #130. It needs
 Astation's agreement: Astation owns the encryption switch, the relay and
 onboarding.
 
-**Today.** Encryption is an account option, off by default, switched in
-Astation. Atem handles four signed modes (table in "Injection into agents by
-mode"). With `off` the relay stores memory facts, skills and vault notes as
-plain text. Memory and skills reach every paired machine's agents as
-instructions (`sync::apply_all`), so a relay operator can alter what agents are
-told. The transition gate closes that by injecting nothing for accounts still
-off, which costs those accounts all injection, their own facts included,
-because the store cannot tell them from synced ones
-([atem-memory.md](atem-memory.md#injection-into-agents-requires-encryption-on-planned)).
-Making `on` the only mode removes the cost and the plain-text paths.
+**Before K rotation v2.** Encryption was an account option, off by
+default, switched in Astation, and Atem handled four signed modes (v1).
+With `off` the relay stored memory facts, skills and vault notes as plain
+text, and memory and skills reached every paired machine's agents as
+instructions (`sync::apply_all`), so a relay operator could alter what
+agents were told. On the host that is closed now: plain text is never
+applied, and an unverified device syncs nothing ("Injection into
+agents").
 
 **Planned sequence** (every step needs Astation):
 
@@ -4129,9 +4133,9 @@ checks).
 | Sync | encryption adds at most 30 ms per 1,000 facts pushed, pulled and applied (at most 10 ms per 1,000 pulled) on loopback, and at most 5% of the wall time against the real relay | Loopback (in-memory store): push and pull +22 ms per 1,000 facts (+86 ms at 5,000), pull +2.9 ms per 1,000 (+35.5 ms at 5,000) (final run, `perf_2b`). Against a relay that answers after 20 ms: push and pull +0.8% (1,000 facts) and +0.6% (5,000), pull +3.2% and +2.8%; after 5 ms: +2.7%, +3.8%, +2.7% and +4.1% (final runs, `perf_2c`: medians of 45 quiet-host pairs in three runs of 15; one run gave +6.2% for the 5,000-fact pull at 20 ms, the other two +1.5% and +0.3%) | met on loopback, and against the relay with latency over the 45 pairs; a 5,000-fact pull is near the line in a single run (see "Where a sync's added time goes"); the real relay is not measured |
 | Apply and injection | encryption adds 0 ms to apply; the planned injection gate at most 0.1 ms per apply | 0 ms; `account_mode` 6.4 µs. K rotation v2 (PR B): the gate's check is what counts; the agent's cached `KeyStatus` is 14 µs in process and 40 µs over the socket (39 µs in process within the racy window after a change, the list's files read and hashed and the verified list kept; 1.0 ms with nothing cached), while `verification::counting_mode`, which reads the files and verifies the committed list at each call, takes 0.95 to 1.04 ms (a 3-entry list) | met when the gate asks the agent; `counting_mode` (used today only for vault context) is over it |
 | Vault | write plus read-back adds at most 0.5 ms for entries up to 4 KiB, at most 3 ms at 64 KiB, at most 15 ms per MiB | +0.10 ms at 1 KiB; +0.46 ms at 64 KiB; +6.0 ms at 1 MiB (F1) | met |
-| Migration | a migration (K rotation v2: every row under an older kid re-sealed into the current one; there is no plaintext migration) including the read-back at least 10,000 records/s; at most 1 `Crypt` request per 64-record rewrite batch (the statuses before POSTs of rows prepared by an earlier request are counted apart: owner decision 2026-11-08, "allow lock checks", F2's measurements) | K rotation v2 (PR B, 2026-12-21, `perf_4`, a rotation through the production socket on a loaded host): 16,477 records/s for 2,010 records (122 ms) and 19,809 for 6,010 (303 ms). `Crypt` requests for 1,000 / 5,000 facts and 10 skills: rewrite 9 / 23, vault 4, read-back 9 / 29. Against a 20 ms relay the migration adds 2.7% / 0.5% (no budget row). Before K rotation v2 (off to on, final run, `perf_4`): about 21,900 records/s (6,010 records in 274 ms; 14,800 records/s for 2,010); `Crypt` requests rewrite 6 / 16 for 17 / 80 POSTs, vault 2, read-back 9 / 29, and 15 / 78 statuses before POSTs prepared ahead | met |
+| Migration | a migration (K rotation v2: every row under an older kid re-sealed into the current one; there is no plaintext migration) including the read-back at least 10,000 records/s; at most 1 `Crypt` request per 64-record rewrite batch (the statuses before POSTs of rows prepared by an earlier request are counted apart: owner decision 2026-11-08, "allow lock checks", F2's measurements) | K rotation v2 (PR B, 2026-12-21, `perf_4`, a rotation through the production socket on a loaded host): 16,477 records/s for 2,010 records (122 ms) and 19,809 for 6,010 (303 ms). `Crypt` requests for 1,000 / 5,000 facts and 10 skills: rewrite 9 / 23, vault 4, read-back 9 / 29, and 15 / 78 `KeyStatus` checks counted apart (the live checks before POSTs of rows prepared ahead; 37 / 134 agent calls in all). Against a 20 ms relay the migration adds 2.7% / 0.5% (no budget row). Before K rotation v2 (off to on, final run, `perf_4`): about 21,900 records/s (6,010 records in 274 ms; 14,800 records/s for 2,010); `Crypt` requests rewrite 6 / 16 for 17 / 80 POSTs, vault 2, read-back 9 / 29, and 15 / 78 statuses before POSTs prepared ahead | met |
 | Cold command | first agent contact at most 50 ms after spawn; agent startup at most 25 ms; unlock at most 10 ms on the agent side (Touch ID and the network excluded); `atem memory search` and the apply never touch the agent | 5.4 to 5.7 ms; 2.2 to 2.5 ms (2.2 ms without `mlockall`, which now locks pages as they are touched; it took about 10 ms of 13 before F5); about 5 ms; 0 (F5, `perf_5c` and `perf_5`, 2026-11-09) | met |
-| Agent memory | at most 16 MiB of private memory (RssAnon) at rest unlocked without mlock, and at most 48 MiB peak; at most 48 MiB when `mlockall` applies. File-backed code pages (RssFile: the binary's own pages, shared and reclaimable) aren't counted (owner decision 2026-12-21) | K rotation v2 (PR B, 2026-12-21, `perf_5`, no mlock, KiB): RssAnon 1,872 unlocked with `K`, 1,872 after a `custody_status`, 1,756 idle 3 s later (`main` with unlock custody, the same host: 1,888, 1,888 and 1,752); RssFile 16,592 to 16,784 beside it, not counted. Peak (VmHWM) 42.6 MiB through `perf_5`'s requests on JSON lines and 30.3 MiB over frames. Before K rotation v2 (F5, `perf_5`, 2026-11-09): at rest 13.0 to 13.6 MiB VmRSS, peak 32.4 to 32.9 MiB on JSON lines, 37.6 to 38.0 MiB adding the largest field a client sends and the largest keyed hash it allows, 25.9 to 26.6 MiB over frames; before F5, 71.3 MiB at rest and 94.9 MiB peak with mlock | met |
+| Agent memory | at most 16 MiB of private memory (RssAnon) at rest unlocked without mlock, and at most 48 MiB peak; at most 48 MiB when `mlockall` applies, counted as the whole resident set (VmHWM and VmLck: with every page locked, the binary's own file-backed pages count there). File-backed code pages (RssFile: the binary's own pages, shared and reclaimable) aren't counted without mlock (owner decision 2026-12-21) | K rotation v2 (PR B, 2026-12-21, `perf_5`, no mlock, KiB): RssAnon 1,872 unlocked with `K`, 1,872 after a `custody_status`, 1,756 idle 3 s later (`main` with unlock custody, the same host: 1,888, 1,888 and 1,752); RssFile 16,592 to 16,784 beside it, not counted. Peak (VmHWM) 42.6 MiB through `perf_5`'s requests on JSON lines and 30.3 MiB over frames. With `mlockall` (the same run): VmRSS 18.1 MiB unlocked with `K` at rest, peak VmHWM 42.7 MiB on JSON lines and 30.8 MiB over frames, VmLck 46.7 MiB. Before K rotation v2 (F5, `perf_5`, 2026-11-09): at rest 13.0 to 13.6 MiB VmRSS, peak 32.4 to 32.9 MiB on JSON lines, 37.6 to 38.0 MiB adding the largest field a client sends and the largest keyed hash it allows, 25.9 to 26.6 MiB over frames; before F5, 71.3 MiB at rest and 94.9 MiB peak with mlock | met |
 | Wire size | at most 52 B + 1.34x per field; skill files at most 1.4x raw on the wire | memory and vault met. Skill files with F8 (`perf_7`): a sealed file's value is 1.333x at 64 KiB and 1 MiB and 1.398x at 1 KiB (was 1.78x and 1.87x); a 1 MiB push or pull body is 1.334x (was 1.778x). A 1 KiB skill's push body is 1.81x (was 2.26x), mostly the fixed part (sealed path, hashes, names, JSON) | met with F8 (released together with the Station's skill file transport, #130) |
 
 **The push and migration bound, as built** (owner decision 2026-11-08: a

@@ -367,10 +367,6 @@ there's no window where it's readable by others:
 - `sync_state`: the last pulled `seq`, per account (paired Astation id), and
   the last clean sync time.
 - `harvest_map`: see above.
-- **Planned (owner decision 2026-11-08), not implemented:** an author column
-  (the authoring device's id) and a held state on `memories` and `skills`, for
-  the quarantine at the forced migration (see "Injection into agents requires
-  encryption On (planned)"). Rows with no author are held.
 - Drift is detected with the hash stored in each skill's `.atem-skill`
   marker.
 
@@ -788,10 +784,6 @@ atem memory status                  # account, machine, pending ops, last sync, 
      stopped push) or a new state starts a new run, so a sleep followed by a
      few refusals, or a refusal under each of several states, never gives
      up at once.
-   - **An unverified device's refusals never count** (the relay refuses its
-     plain text while the account encrypts, and the note says it goes
-     sealed once the device is verified): it is retried at every sync,
-     however long, and a refusal of that kind ends any run.
    - The run lives with the queued op (`pending_ops.refused_for_now`,
      `refused_since`, `refused_run`, `refused_state`) and goes with it.
 
@@ -890,19 +882,17 @@ atem memory status                  # account, machine, pending ops, last sync, 
    lookup, the cred agent or the store) only leaves them unresolved, with a
    note.
 5. **Apply** memory blocks and skills to every discovered agent, and print
-   the report. Invalid facts and unresolved rows are skipped. **Planned
-   (owner decision 2026-11-08), not implemented:** only while the account's
-   encryption is on, a transition measure until encryption is the only mode
-   (next section).
+   the report. Invalid facts and unresolved rows are skipped; plain text
+   never reached the store ("Injection into agents: encryption only").
 
 **No switch to plain text within a sync.** The account's encryption state
 is read again at every chunk sealed and every page opened (so a new key is
 followed). Once a sync has read it as encrypting (`on` or `enabling`: at the
 sync's start, or at any seal or open since), a later read of a state that
-would send or accept plain text stops it: `off` or `disabling`, this device's
-verification removed (an unpair: unverified devices are `off`), or another
-data account. No signed state at all is an error as before, which stops it
-too.
+would send or accept plain text stops it: this device's verification
+removed (an unpair: an unverified device syncs nothing) or another data
+account. K rotation v2 has no `off` or `disabling` state. No signed state
+at all is an error as before, which stops it too.
 - **Push:** the chunk it would have sealed again is never sent, and nothing
   after it; nothing more is acked. The chunk in flight, sealed before the
   change, has its results applied first. The rest stays queued.
@@ -917,99 +907,47 @@ too.
   during it, and to check `atem status`, then sync again. The sync is
   incomplete ("last sync" isn't recorded). The next sync starts from the new
   state.
-- A sync that starts with encryption off (or disabling, or an unverified
-  device) and never reads it encrypting is unchanged; the planned
-  "encryption only" work removes that case.
+- An unverified device never starts one ("Injection into agents:
+  encryption only").
 - The encryption migration's steps (the memory and skill rewrite, the vault
   rewrite, each read-back) each read the state once and use it for every
   batch; they never re-read it per batch, so a rewrite under `enabling`
   never writes plain text.
 
-## Injection into agents requires encryption On (planned)
+## Injection into agents: encryption only (built)
 
-**Planned (owner decision 2026-11-08), not implemented.** This is a
-**transition measure**, not the permanent design. It applies only until
-encryption becomes the only mode and `off` is removed
-([e2e-encryption.md](e2e-encryption.md#encryption-becomes-the-only-mode-planned),
-Atem issue #130); after that every account is `on`, the gate is gone, and what
-remains is the `on` mode's own protection. Until an account is migrated, it
-loses all injection: the cost described below, its own facts included, is
-accepted for that period.
+**Built (K rotation v2, #234 PR B; owner, 2026-12-21).** Encryption is the
+only mode ([e2e-encryption.md](e2e-encryption.md#injection-into-agents),
+Atem issue #130); the transition gate and the forced migration's quarantine
+planned on 2026-11-08 are dropped.
 
-Today the apply step (`sync::apply_all`, run by `atem sync`, by
-`atem memory apply` and after a local change) writes every valid fact into the
-managed blocks and every live skill into the skill directories of each
-discovered agent, whatever the account's encryption mode. With encryption off
-(the default) the relay can plant a plain-text fact or a skill, and it reaches
-the instructions of every paired machine's agents. With it on, Atem already
-refuses any downloaded field that isn't encrypted
-([e2e-encryption.md](e2e-encryption.md#the-astation-setting)), but memory
-writes aren't signed yet, so the relay can still serve an older ciphertext or
-change a row's unsigned metadata.
-
-Planned:
-
-- **The gate.** Atem writes relay-synced facts into the managed blocks and
-  skills into the skill directories only while the account's signed encryption
-  mode is `on` (`verification::account_mode`, read from `cred/state.json`,
-  checked at every apply). `off`, `enabling` and `disabling` close it, because
-  those modes accept plain text; so does a device that isn't verified, has no
-  signed state yet, or can't read it. The table is in
-  [e2e-encryption.md](e2e-encryption.md#injection-into-agents-by-mode).
-- **What a closed gate does.** No fact and no skill is written. A managed block
-  keeps its place and its standing instruction lines (the credential
-  instruction, and Codex's capture and replace lines) and gets one fixed line
-  saying Atem Memory is not injected because end-to-end encryption is not on,
-  and where to turn it on (Astation, Settings > Security); the line holds
-  nothing from the store. A skill directory that Atem wrote earlier (its
-  `.atem-skill` marker is there and it was not edited) is removed as a deleted
-  skill's is; an edited one is kept and reported as drift is. Nothing outside
-  the markers changes.
-- **What stays in every mode.** Pushing, pulling, the pending queue,
-  harvesting, `memory add|replace|invalidate|rm|purge`, `memory list|search`,
-  `skill add|list|history|restore|rm`. Explicit reads are not gated: whoever
-  runs `atem memory search` or `atem skill list` sees what the store holds. Only the
-  automatic injection into agents' instruction files and skill directories is.
-- **Local facts are gated too.** The store can't tell this machine's own
-  facts from relay-sourced ones: a row has no origin column. `seq` is 0 until
-  the relay acknowledges a push, but a pulled row carries a relay-chosen `seq`
-  (zero included), a pulled row replaces a local row with the same id
-  (`Store::upsert_memory`: "the relay is authoritative"), and a fact written
-  here is the same as a pulled one once the relay has acknowledged it. So the
-  gate covers every fact and skill in the store: a fact written on this
-  machine is not injected, here or elsewhere, until encryption is on. Per-row
-  author tracking (below) later gives each new row its author; a row with none
-  stays relay-sourced.
-- **Atem says why.** `atem status` gets a `Memory:` line (`injected into agents
-  (encryption on, key <kid>)`, or `not injected: encryption is <mode>; Memory
-  and skills still sync`). `atem memory status` shows the same and how many
-  valid facts are held back. The apply report marks each skipped target
-  (`◐ ~/.claude/CLAUDE.md  not injected: encryption is off`).
+- **A verified host never reads plain text.** A memory row, skill version or
+  vault field the relay serves in plain text is dropped unread: never
+  applied, sealed or migrated, with one rate-limited runtime.log line, and a
+  pull's cursor passes it. A row sealed under a kid an applied `on` retired,
+  or under a kid the committed list doesn't name, is dropped the same way;
+  when the list later names a kid it didn't before (a host whose list lagged
+  behind a rotation), the pull cursors start over and the rows are read
+  again.
+- **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
+  relay steps of `atem memory` and `atem skill` say "This device isn't
+  verified. Run `atem pair verify` first." Local commands (`memory add`,
+  `list`, `search`, `apply`, `skill add`, `list`) still work on what the
+  store holds, and changes stay queued until the device is verified.
+- **What earlier builds pulled is dropped once.** At its first open by this
+  build, `knowledge.db` drops every row the relay gave it (memory rows with
+  a relay `seq` and the skill rows no queued change names) and its pull
+  cursors, keeping the unsent queue, with one log line; the next sync pulls
+  everything again under these rules. A fact this machine wrote that the
+  relay holds only in plain text doesn't come back (harvest takes it again
+  when its Claude memory file changes).
 - **Signed writes and the anti-rollback check follow.** Build step 3 and the
   check on pulled rows
   ([e2e-encryption.md](e2e-encryption.md#anti-rollback-check-on-pulled-rows-planned))
-  are required next: `on` alone gives confidentiality and plain-text
-  rejection, not authenticity, so until each write is signed by its device and
-  a pulled row can't lower what the store holds, the relay can still replay an
-  older ciphertext, bring back a deleted fact, or retarget a row's scope,
-  project hash or validity.
-- **At the forced migration, relay-sourced content is quarantined**
-  ([e2e-encryption.md](e2e-encryption.md#quarantine-of-relay-sourced-content-at-the-migration-planned)).
-  Each device re-pushes only the rows it wrote itself. A row it only pulled
-  from the relay while the account was off is held back from agents: never
-  injected into a managed block or a skill directory, and never used as
-  context. It stays held until its author device republishes it or the owner
-  approves it in an Astation review list. Held rows stay visible to explicit
-  reads (`memory list`, `memory search`, `skill list`), marked "held: from the
-  relay before encryption; approve in Astation or republish". After the
-  migration the injection rule is "not held", and the gate above ends.
-- **Per-row author tracking is added first.** Today a row records no author
-  (`source_machine` is a string the writer or relay supplies). Planned: every
-  row carries its authoring device's id, written locally and carried encrypted
-  and signed, before the migration ships (so after signed writes). A row with
-  no recorded author is treated as relay-sourced and held; that is every row
-  written before tracking ships, so at the first migration an account's whole
-  existing store is held until approved in Astation.
+  are still required: encryption gives confidentiality and plain-text
+  rejection, not authenticity, so the relay can still replay an older
+  ciphertext, bring back a deleted fact, or retarget a row's scope, project
+  hash or validity under a key the host holds.
 
 ## Security
 
@@ -1148,15 +1086,14 @@ lives.
   own skill or memory (other skills go on; a later edit of it, its
   invalidation, a replacement naming it, on the one-op path after a 413
   too), and the edit lands at its version at the next; an unverified device
-  is told to run `atem pair verify`; a refusal for good is acked with its
-  note; what lands after a refusal for now in the same batch (a delete or
+  syncs nothing and is told to run `atem pair verify`, its queue kept; a
+  refusal for good is acked with its note; what lands after a refusal for now in the same batch (a delete or
   purge withdraws it, an invalidation of its memory follows it); refusals
-  the op causes (an off account and `e1.` text, a file named `e1.md`, an
-  earlier key's project hash after a rotation) are refused for good, while
+  the op causes (an earlier key's project hash after a rotation) are
+  refused for good, while
   a well-formed op under a key the Station moved past is kept and lands
   later; the retry limit (five syncs and a day), a run restarting after a
-  sync that didn't send the op or under a new state, an unverified device
-  never giving up and sending once verified; a fact refused for good
+  sync that didn't send the op or under a new state; a fact refused for good
   (other than by the secret check) stays here, still injected, counted as
   local only, and is never pushed again, while a credential refusal still
   removes it; a refused fact purged here since is neither kept nor quoted.

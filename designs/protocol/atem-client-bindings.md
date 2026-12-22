@@ -1512,8 +1512,8 @@ FFI's `tests/account_key.rs` and the suites.
 host in the FFI's `tests/no_lock_during_signing.rs` (refused without
 `host.keys`, a `key_info` read, a put's results, a `key_info` naming
 another device refused and the channel closed), as do
-`sign_key_statement` (a state's fresh confirmation and a grant's routine
-signature while another thread reads the same log) and `KeyHint.open`
+`sign_key_statement` (a state's and a grant's routine signatures, no
+confirmation, while another thread reads the same log) and `KeyHint.open`
 (while another thread reads the log and offers the hint to a book).
 
 ### Control records (delegated host work)
