@@ -924,23 +924,31 @@ planned on 2026-11-08 are dropped.
 - **A verified host never reads plain text.** A memory row, skill version or
   vault field the relay serves in plain text is dropped unread: never
   applied, sealed or migrated, with one rate-limited runtime.log line, and a
-  pull's cursor passes it. A row sealed under a kid an applied `on` retired,
-  or under a kid the committed list doesn't name, is dropped the same way;
-  when the list later names a kid it didn't before (a host whose list lagged
-  behind a rotation), the pull cursors start over and the rows are read
-  again.
+  pull's cursor passes it. A pull drops the same way a row sealed under a
+  kid an applied `on` retired, or under a kid the committed list doesn't
+  name (a migration only the latter; any other kid it can't open fails the
+  pass); when the list later names a kid it didn't before (a host whose
+  list lagged behind a rotation), the pull cursors start over and the rows
+  are read again.
 - **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
   relay steps of `atem memory` and `atem skill` say "This device isn't
   verified. Run `atem pair verify` first." Local commands (`memory add`,
   `list`, `search`, `apply`, `skill add`, `list`) still work on what the
   store holds, and changes stay queued until the device is verified.
 - **What earlier builds pulled is dropped once.** At its first open by this
-  build, `knowledge.db` drops every row the relay gave it (memory rows with
-  a relay `seq` and the skill rows no queued change names) and its pull
-  cursors, keeping the unsent queue, with one log line; the next sync pulls
-  everything again under these rules. A fact this machine wrote that the
-  relay holds only in plain text doesn't come back (harvest takes it again
-  when its Claude memory file changes).
+  build, `knowledge.db` drops every memory row and skill version with a
+  relay `seq` that no queued change names, the held skills and its pull
+  cursors, with one log line; the next sync pulls everything again under
+  these rules. What exists only on this machine stays: a row the relay
+  never stored (`seq` 0: a fact refused for good, one added with
+  `--force`, a skill version written here), the unsent queue and what it
+  names, and a harvested fact whose text is still its Claude memory file's
+  (so an edited file replaces it). A harvest link whose fact was dropped is
+  removed, so harvest takes the file again; a dropped skill's directory Atem
+  wrote is removed at the next apply unless the user edited it (the
+  `.atem-skill` marker). A fact this machine pushed that the relay holds
+  only in plain text doesn't come back. A relay-served row an earlier build
+  stored with `seq` 0 stays (a small residual).
 - **Signed writes and the anti-rollback check follow.** Build step 3 and the
   check on pulled rows
   ([e2e-encryption.md](e2e-encryption.md#anti-rollback-check-on-pulled-rows-planned))

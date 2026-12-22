@@ -3238,16 +3238,28 @@ reading).
   entry is left out of the relay's rewrite, a plain summary, which the
   rewrite always sets, goes empty), and the read-back leaves it out. It
   never blocks a pull or holds a migration's report.
-- **A row under a retired or unlisted kid** (owner decision 2026-12-21):
-  a row with a field sealed under a kid an applied `on` retired, or under
-  a kid the committed list's newest `k_backup` doesn't name, is dropped as
-  plain text is (skipped with a rate-limited log line, never stopping a
-  pull or a migration): after `on` it is no more trustworthy than plain
-  text, since a removed device may hold that key. A host whose list
-  lagged behind a rotation drops the new kid's rows too, so when its list
-  names a kid it didn't before, its pull cursors start over and what it
-  dropped is read again. A field under a listed, unretired kid whose `K`
-  the host lacks still stops the pull until a manager sends it.
+- **A row under a retired or unlisted kid** (owner decision 2026-12-21;
+  narrowed after review, I-1): a field the host would open (memory
+  content, a skill file's path or content, a vault field) is dropped as
+  plain text is, with a rate-limited log line, when it is sealed
+  - under a kid the committed list's newest `k_backup` doesn't name, in a
+    pull and in a migration and its read-back;
+  - under a kid an applied `on` retired (the key book's retired kids, the
+    agent's `KeyReport.retired_by_on`), in a pull only: after `on` it is
+    no more trustworthy than plain text, since a removed device may hold
+    that key.
+
+  Every other listed kid that doesn't open stops the pull and fails a
+  migration, as before: one whose `K` the host lacks, and one the agent
+  retires only failing closed (the floor not reading, or rebuilt after
+  damage, or no state counting), so a pass never takes rows it can't read
+  as migrated. The agent keeps no migration report while the floor
+  doesn't read. A migration never blanks a sealed vault summary: one under
+  a kid the list doesn't name leaves its vault out of the rewrite, and
+  only a plain summary goes empty. A host whose list lagged behind a
+  rotation drops the new kid's rows in a pull, so when its list names a
+  kid it didn't before, its pull cursors start over and what it dropped is
+  read again.
 - **Open** **[R-9]**: under a listed kid whose `K` is held and that isn't
   retired: the current kid, or another listed kid until the counting state
   is `on` (after `on`, a field under an older kid is refused: a removed
@@ -3601,13 +3613,20 @@ from its own facts. Plain text is never applied:
 
 | Device | Plain text from the relay | A row under a retired kid, or a kid the committed list doesn't name | Uploads | Injected |
 |---|---|---|---|---|
-| verified | dropped unread, never applied or sealed; one rate-limited runtime.log line; a pull's cursor and a migration pass it ([R-18]) | dropped the same way ("What counts on the host") | sealed (queued while no state counts or the key is missing) | what it opened, and its own facts |
+| verified | dropped unread, never applied or sealed; one rate-limited runtime.log line; a pull's cursor and a migration pass it ([R-18]) | dropped the same way by a pull (a migration drops only the unlisted kid's and fails on any other it can't open; "What counts on the host") | sealed (queued while no state counts or the key is missing) | what it opened, and its own facts |
 | not verified | not pulled: it syncs nothing ("This device isn't verified. Run `atem pair verify` first.") | not pulled | none | its own facts |
 
 Rows an earlier build pulled, in plain text or not, are dropped from the
-local store once, at its first open by this build (the pulled rows and the
-pull cursors; the unsent changes stay), so everything is pulled again
-under these rules and nothing taken in plain text stays applied. v1's four
+local store once, at its first open by this build: every memory row and
+skill version with a relay `seq` that no queued change names, the held
+skills and the pull cursors. What exists only on the machine stays (a row
+the relay never stored, `seq` 0; the unsent queue; a harvested fact still
+holding its file's text), a harvest link whose fact is dropped is removed
+so harvest takes its file again, and a dropped skill's directory Atem
+wrote is removed at the next apply unless the user edited it. Everything
+is pulled again under these rules, and nothing taken in plain text stays
+applied. A relay-served row an earlier build stored with `seq` 0 stays (a
+small residual: a pull didn't check that a row's `seq` moved). v1's four
 signed modes and the transition gate planned on 2026-11-08 (inject only
 while `on`) are replaced by this. Vault content is not injected: it
 reaches an agent only when the agent runs `atem vault read`, which drops
