@@ -1575,10 +1575,11 @@ impl EncryptionContext {
             .chain(known.iter().cloned())
             .filter(|project| !project.is_empty() && !is_unresolved_project(project))
             .collect();
+        let hashed = names.hashed(account);
         let pairs: Vec<(&str, &String)> = kids
             .iter()
             .flat_map(|kid| projects.iter().map(move |project| (*kid, project)))
-            .filter(|(kid, project)| !names.hashed_under(account, kid, project))
+            .filter(|(kid, project)| !hashed.contains(&((*kid).to_owned(), (*project).clone())))
             .collect();
         if pairs.is_empty() {
             return Ok(names);
@@ -1597,10 +1598,30 @@ impl EncryptionContext {
     }
 
     /// Whether `names` (project_names.json) lets this host name `project`:
-    /// not an `h1.` hash, or one it records a name for. A migration leaves
-    /// a row whose project it can't name as it is (`remaining`).
+    /// not an `h1.` hash, or one it records a name for.
     pub fn names_project(&self, names: &ProjectNames, project: &str) -> bool {
         !project.starts_with("h1.") || names.name(&self.data_account, project).is_some()
+    }
+
+    /// Whether a migration leaves a row whose project is `project` as it is
+    /// (counted in `remaining`): a project hash `names` can't name, under a
+    /// kid this host holds (it could hash a name under it) or a malformed
+    /// one. A hash under a listed kid this host doesn't hold isn't left: the
+    /// row fails the pass as any row under that kid does (its content can't
+    /// be opened either), with the way to get the key, never counted as a
+    /// project this host never used.
+    pub fn leaves(&self, names: &ProjectNames, project: &str) -> bool {
+        !self.names_project(names, project)
+            && atem_client::project::kid_of_project_hash(project)
+                .is_none_or(|kid| self.hashable.iter().any(|held| held == kid))
+    }
+
+    /// The digest of the project names project_names.json records for this
+    /// account (`names`): what a later pass compares to tell whether it
+    /// could name more (`migration::PassInputs`).
+    pub fn names_digest(&self, names: &ProjectNames) -> atem_client::encoding::Hash32 {
+        let projects = names.projects(&self.data_account);
+        crate::memory::migration::names_digest(projects.iter().map(String::as_str))
     }
 
     /// project_names.json (a migration's read-back judges each page by it).
@@ -1612,6 +1633,12 @@ impl EncryptionContext {
     /// the labels): what a sync adds to the project-name directory.
     pub fn recorded_projects(&self) -> Result<Vec<String>> {
         Ok(self.names()?.projects(&self.data_account))
+    }
+
+    /// The digest of those project keys (`names_digest`): what a sync's
+    /// mark of the directory compares.
+    pub fn recorded_digest(&self) -> Result<atem_client::encoding::Hash32> {
+        Ok(self.names_digest(&self.names()?))
     }
 
     fn remember(&self, names: Vec<(String, String)>) -> Result<()> {
@@ -1749,32 +1776,48 @@ pub async fn migrate_account_in(
         return Ok(None);
     }
     let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
-    // The project-name directory first, so the pass names what any host
-    // recorded there; one that doesn't read leaves those rows for the next
+    let log = crate::memory::project_directory::log_hourly;
+    // The project-name directory first: this host's names published (every
+    // v2 host's pass runs, whatever its owner and agents do; only while it
+    // can seal under the current kid), then the pass names what any host
+    // recorded there. One that doesn't read leaves those rows for a later
     // pass.
     let (known, directory) = match crate::memory::project_directory::Directory::load(&vault).await {
-        Ok(directory) => {
+        Ok(mut directory) => {
+            for (key, line) in directory.log_lines() {
+                log(&key, &line);
+            }
+            let recorded = encryption
+                .blocking(|encryption| encryption.recorded_projects())
+                .await?;
+            if let Err(error) = directory.add(&vault, recorded).await {
+                log(
+                    "directory-publish",
+                    &format!("atem: the project-name directory wasn't updated ({error:#}); the migration goes on"),
+                );
+            }
             let known = directory.known();
             let digest = names_digest(known.iter().map(String::as_str));
             (known, Some(digest))
         }
         Err(error) => {
-            eprintln!("atem: the project-name directory wasn't read ({error:#}); the migration names what this host knows");
+            log(
+                "directory-read",
+                &format!("atem: the project-name directory wasn't read ({error:#}); the migration names what this host knows"),
+            );
             (Vec::new(), None)
         }
     };
-    let recorded = |encryption: &EncryptionContext| -> Result<atem_client::encoding::Hash32> {
-        let names = encryption.project_names()?;
-        Ok(names_digest(names.pairs(&encryption.data_account).iter().map(String::as_str)))
-    };
     if let Some(last) = unchanged {
-        let names = encryption.blocking(move |encryption| recorded(encryption)).await?;
+        let names = encryption
+            .blocking(|encryption| Ok(encryption.names_digest(&encryption.project_names()?)))
+            .await?;
         // A directory that didn't read tells nothing: the hourly pass goes.
         if names == last.names && directory.is_none_or(|digest| Some(digest) == last.directory) {
             return Ok(Some(Pass::Unchanged));
         }
     }
-    knowledge
+    let rewritten = knowledge
         .migrate_encryption(&known)
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
@@ -1788,10 +1831,14 @@ pub async fn migrate_account_in(
     if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
         bail!(KEY_CHANGED);
     }
-    let names = encryption.blocking(move |encryption| recorded(encryption)).await?;
+    // The names as the pass named rows with them (M9 of the review: one a
+    // sync recorded during the pass makes the next check run it again).
     Ok(Some(Pass::Done {
         left,
-        inputs: PassInputs { names, directory },
+        inputs: PassInputs {
+            names: rewritten.names,
+            directory,
+        },
     }))
 }
 
@@ -1833,13 +1880,10 @@ fn relay_clients(
         paired.astation_id.clone(),
     )
     .with_encryption(src.paths.cred.clone(), agent.clone());
-    let vault = crate::vault_client::VaultClient::new(
-        paired.relay_base,
-        client_id,
-        paired.session_id,
-        paired.astation_id,
-    )
-    .with_encryption(src.paths.cred.clone(), agent.clone());
+    // The same HTTP client (one built per pass, not two).
+    let vault = knowledge
+        .vault()
+        .ok_or_else(|| anyhow!("the vault client wasn't made"))?;
     Ok((knowledge, vault))
 }
 

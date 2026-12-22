@@ -126,10 +126,12 @@ for its hash, so a pulled fact or skill of that project is **unresolved**:
   only under an earlier key (after a rotation), so running `atem sync` (or
   any command that syncs) in that checkout is enough; a push or skill
   history there records it too. A sync that pulled such a row also reads
-  the account's project-name directory, the project keys every host's sync
-  records there, sealed in a reserved vault (`atem.projects`;
+  the account's project-name directory, the project keys every host
+  publishes there (at its migration passes, and at a sync that has names
+  not yet published), sealed in a reserved vault (`atem.projects`;
   [e2e-encryption.md](e2e-encryption.md), "The project-name directory"),
-  and names the row from it with no sync in that checkout. A skill already stored under the key stays
+  and names the row from it with no sync in that checkout. A sync with no
+  such row and nothing to publish makes no directory request. A skill already stored under the key stays
   unless the resolved one is later: a higher version, or the same version
   with a higher seq (a purge rewrites its version in place, so a purge
   pulled under the name wins over the older copy).

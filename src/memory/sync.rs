@@ -928,9 +928,10 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
     pub harvest: bool,
-    /// The project-name directory (`project_directory`): read once the pull
-    /// is over (its names name the pulled hashes this host can't), then
-    /// given this host's project names it lacks. Best effort.
+    /// The project-name directory (`project_directory`), once the pull is
+    /// over: read when the pull met a hash this host can't name (its names
+    /// name it) or this host records names not marked published, then given
+    /// those names. Best effort; no request otherwise (`DirectorySync`).
     pub directory: bool,
 }
 
@@ -1733,32 +1734,119 @@ async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx, kn
     store.resolve_projects(&naming.named, &naming.stale)
 }
 
-/// The project-name directory through `client`'s vault client, or none
-/// (the tests' plain baseline, or a read that failed: logged, and the sync
-/// goes on).
-async fn load_directory(client: &KnowledgeClient) -> Option<(crate::vault_client::VaultClient, Directory)> {
-    let vault = client.vault()?;
-    match Directory::load(&vault).await {
-        Ok(directory) => Some((vault, directory)),
-        Err(error) => {
-            eprintln!("atem: the project-name directory wasn't read ({error:#}); the sync goes on without it");
-            None
-        }
-    }
+/// A store's mark that this host's recorded project names were all in the
+/// project-name directory: `directory_mark:<account>:<kid>` their digest
+/// (`migration::names_digest`, its first 8 bytes), and `…_at:…` when (unix
+/// seconds). A sync whose names match a mark less than a day old, and whose
+/// pull met no hash it can't name, reads no directory.
+const DIRECTORY_MARK: &str = "directory_mark";
+
+/// How long a mark spares a sync the directory: a day, so a directory
+/// removed or rolled back is found again.
+const DIRECTORY_MARK_SECS: i64 = 24 * 60 * 60;
+
+/// The store's key for a directory line's last time (`log_hourly`).
+const DIRECTORY_LOG: &str = "directory_log";
+
+fn directory_mark_keys(account: &str, kid: &str) -> (String, String) {
+    (
+        format!("{DIRECTORY_MARK}:{account}:{kid}"),
+        format!("{DIRECTORY_MARK}_at:{account}:{kid}"),
+    )
 }
 
-/// Adds the project names this host records (project_names.json's project
-/// keys, never the labels) that `directory` lacks. Best effort: a failure
-/// is logged and the sync goes on.
-async fn publish_directory(vault: &crate::vault_client::VaultClient, directory: &mut Directory) {
-    let added = async {
-        let context = vault.context().await?;
-        let names = context.blocking(|context| context.recorded_projects()).await?;
-        directory.add(vault, names).await
+/// A digest as the mark keeps it: its first 8 bytes, never 0 (no mark).
+fn directory_mark_value(digest: &atem_client::encoding::Hash32) -> i64 {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest.0[..8]);
+    i64::from_be_bytes(first) | 1
+}
+
+/// Writes `line` at most once an hour per `key` across this profile's
+/// commands, through `store` (each CLI command is a process of its own: an
+/// in-process limit would let every agent command print it).
+fn log_hourly(store: &Store, key: &str, line: &str) {
+    let key = format!("{DIRECTORY_LOG}:{key}");
+    let now = now_secs();
+    if let Ok(at) = store.get_state(&key)
+        && at != 0
+        && now.saturating_sub(at) < 3600
+    {
+        return;
     }
-    .await;
-    if let Err(error) = added {
-        eprintln!("atem: the project-name directory wasn't updated ({error:#}); the sync goes on");
+    let _ = store.set_state(&key, now);
+    eprintln!("{line}");
+}
+
+/// The project-name directory in one sync (`SyncOptions::directory`).
+struct DirectorySync {
+    vault: crate::vault_client::VaultClient,
+    directory: Directory,
+    account: String,
+    kid: String,
+}
+
+impl DirectorySync {
+    /// The directory, read only when it can serve this sync: the pull met a
+    /// project hash this host can't name (`unresolved`: its names may name
+    /// it), or this host can seal and records names its store's mark
+    /// doesn't show published (`directory_mark`). Otherwise none, at no
+    /// request (the tests' plain baseline, a state that seals nothing, a
+    /// read that failed: logged, and the sync goes on, as always too).
+    async fn start(store: &Store, client: &KnowledgeClient, unresolved: bool) -> Option<DirectorySync> {
+        let vault = client.vault()?;
+        let context = vault.context().await.ok()?;
+        let kid = context.kid.clone().filter(|_| context.should_encrypt())?;
+        if !unresolved {
+            if !context.can_seal() {
+                return None;
+            }
+            let digest = context.blocking(|context| context.recorded_digest()).await.ok()?;
+            let (mark, at) = directory_mark_keys(&context.data_account, &kid);
+            let fresh = now_secs().saturating_sub(store.get_state(&at).unwrap_or(0)) < DIRECTORY_MARK_SECS;
+            if fresh && store.get_state(&mark).unwrap_or(0) == directory_mark_value(&digest) {
+                return None;
+            }
+        }
+        match Directory::load(&vault).await {
+            Ok(directory) => {
+                for (key, line) in directory.log_lines() {
+                    log_hourly(store, &key, &line);
+                }
+                Some(DirectorySync { vault, directory, account: context.data_account.clone(), kid })
+            }
+            Err(error) => {
+                log_hourly(store, "read", &format!("atem: the project-name directory wasn't read ({error:#}); the sync goes on without it"));
+                None
+            }
+        }
+    }
+
+    /// Adds the project names this host records (project_names.json's
+    /// project keys, never the labels) that the directory lacks, and marks
+    /// them published once it holds them all (or is full). Best effort: a
+    /// failure is logged and the sync goes on.
+    async fn publish(&mut self, store: &Store) {
+        let added: anyhow::Result<()> = async {
+            let context = self.vault.context().await?;
+            if context.kid.as_deref() != Some(self.kid.as_str()) {
+                return Ok(());
+            }
+            let (names, digest) = context
+                .blocking(|context| Ok((context.recorded_projects()?, context.recorded_digest()?)))
+                .await?;
+            self.directory.add(&self.vault, names.clone()).await?;
+            if self.directory.full() || self.directory.holds_all(&names) {
+                let (mark, at) = directory_mark_keys(&self.account, &self.kid);
+                store.set_state(&mark, directory_mark_value(&digest))?;
+                store.set_state(&at, now_secs())?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = added {
+            log_hourly(store, "publish", &format!("atem: the project-name directory wasn't updated ({error:#}); the sync goes on"));
+        }
     }
 }
 
@@ -1789,14 +1877,19 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
             if !out.offline {
                 pull_all(store, c, &mut out).await?;
             }
-            let mut directory = if opts.directory && !out.offline { load_directory(c).await } else { None };
-            let known = directory.as_ref().map(|(_, directory)| directory.known()).unwrap_or_default();
+            let mut directory = if opts.directory && !out.offline {
+                let unresolved = !store.unresolved_projects()?.is_empty();
+                DirectorySync::start(store, c, unresolved).await
+            } else {
+                None
+            };
+            let known = directory.as_ref().map(|d| d.directory.known()).unwrap_or_default();
             // A failure only leaves those rows unresolved.
             if let Err(e) = resolve_projects(store, c, ctx, known).await {
                 out.note(format!("rows of projects this machine doesn't know yet stay unapplied: {:#}", e));
             }
-            if let Some((vault, directory)) = &mut directory {
-                publish_directory(vault, directory).await;
+            if let Some(directory) = &mut directory {
+                directory.publish(store).await;
             }
             // Only a sync where push and pull both finished cleanly counts.
             if !out.offline && !out.relay_error {

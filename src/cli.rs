@@ -1315,6 +1315,16 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
     }
 }
 
+/// Whether `command` gives a vault the project-name directory's reserved
+/// summary (`atem.projects`): a user's vault would then be read as Atem's.
+fn gives_reserved_summary(command: &VaultCommands) -> bool {
+    matches!(
+        command,
+        VaultCommands::New { summary } | VaultCommands::SetSummary { text: summary, .. }
+            if summary == crate::memory::project_directory::NAME
+    )
+}
+
 async fn handle_vault_command(command: VaultCommands) -> Result<()> {
     use crate::vault_client::{self, VaultClient};
 
@@ -1334,11 +1344,14 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
         paired.astation_id,
     );
     // Atem's project-name directory isn't the user's (or an agent's) to read
-    // or write.
+    // or write, and its summary is no user vault's.
+    if gives_reserved_summary(&command) {
+        anyhow::bail!(crate::memory::project_directory::RESERVED_SUMMARY);
+    }
     if let VaultCommands::Read { vault_id, .. }
     | VaultCommands::Write { vault_id, .. }
     | VaultCommands::SetSummary { vault_id, .. } = &command
-        && crate::memory::project_directory::reserved(&client.list().await?, vault_id)
+        && crate::memory::project_directory::is_reserved(&client, vault_id).await?
     {
         anyhow::bail!(crate::memory::project_directory::NOT_A_VAULT_COMMAND);
     }
@@ -2403,6 +2416,22 @@ mod tests {
             cli.command,
             Some(Commands::Vault { command: VaultCommands::List { all: true } })
         ));
+    }
+
+    #[test]
+    fn the_directory_summary_is_reserved() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Some(Commands::Vault { command }) => command,
+            _ => panic!("expected a vault command"),
+        };
+        assert!(gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "atem.projects"])));
+        assert!(gives_reserved_summary(&parse(&[
+            "atem", "vault", "set-summary", "--vault-id", "v-1", "--text", "atem.projects",
+        ])));
+        assert!(!gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "notes"])));
+        assert!(!gives_reserved_summary(&parse(&[
+            "atem", "vault", "write", "--vault-id", "v-1", "--text", "atem.projects",
+        ])));
     }
 
     #[test]

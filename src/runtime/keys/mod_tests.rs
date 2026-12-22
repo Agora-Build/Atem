@@ -94,6 +94,7 @@ fn whole() -> Due {
         unchanged: None,
         head: report(None, true, false).status.head,
         listed: vec![KID.into()],
+        held: vec![KID.into()],
     }
 }
 
@@ -200,6 +201,10 @@ fn a_report_that_left_rows_runs_again_only_when_it_could_name_more() {
     let mut listed = served.clone();
     listed.status.listed.push("89abcdef".into());
     assert_eq!(migration.due(&listed, next).unwrap().unchanged, None);
+    // A newly held kid (a grant of an older one): a whole pass.
+    let mut held = served.clone();
+    held.status.held.push("89abcdef".into());
+    assert_eq!(migration.due(&held, next).unwrap().unchanged, None);
     // The backstop: an hour after the last whole pass.
     assert_eq!(
         migration
@@ -261,6 +266,22 @@ fn each_memory_key_line() {
         status_line(&left, None, None, 1),
         format!(
             "{KID} (migrated but for 1 row under projects this host has never used; a host that used them, or the project-name directory, finishes them; a manager's on waits until none are left: {NO_RUNTIME})"
+        )
+    );
+    // A later pass that failed says so too (what to do may be in it).
+    assert_eq!(
+        status_line(
+            &left,
+            Some(1),
+            Some(PassFailure {
+                ago_ms: 2 * 60_000,
+                why: "remove that version",
+                retry_in_ms: 8 * 60_000,
+            }),
+            3
+        ),
+        format!(
+            "{KID} (migrated but for 3 rows under projects this host has never used; a host that used them, or the project-name directory, finishes them; a manager's on waits until none are left; the last pass failed 2 min ago: remove that version; tried again in 8 min)"
         )
     );
     assert_eq!(

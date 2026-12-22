@@ -844,7 +844,8 @@ impl KeyBook {
     /// wire, a pending code and a time within 2^53−1 (at most 8), the
     /// retired kids sorted, each once (at most 256). A book that doesn't
     /// read is refused whole (the agent stops `K` only, Atem's reading for
-    /// PR B).
+    /// PR B), but for its migration report: one that doesn't read is
+    /// dropped (the next pass reports again).
     pub fn from_json(value: &Value) -> Option<KeyBook> {
         let o = value.as_object()?;
         if o.len() != 6 || o.get("v")?.as_u64()? != 1 {
@@ -910,9 +911,12 @@ impl KeyBook {
                 kept_at,
             });
         }
+        // A report that doesn't read (one an earlier build kept, before
+        // `remaining`) is dropped, never the book: it is derived, and the
+        // next pass reports again.
         book.migration = match o.get("migration")? {
             Value::Null => None,
-            v => Some(MigrationReport::from_json(v)?),
+            v => MigrationReport::from_json(v),
         };
         Some(book)
     }

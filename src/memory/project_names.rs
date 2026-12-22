@@ -82,21 +82,29 @@ impl ProjectNames {
             .map(String::as_str)
     }
 
+    /// Every `(kid, project)` `account` records a hash for: what
+    /// `EncryptionContext::learn_names` skips, built once per call.
+    pub fn hashed(&self, account: &str) -> std::collections::HashSet<(String, String)> {
+        self.accounts
+            .get(account)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|(hash, name)| {
+                        atem_client::project::kid_of_project_hash(hash)
+                            .map(|kid| (kid.to_owned(), name.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Whether `account` records a hash of `project` under the key `kid`.
     pub fn hashed_under(&self, account: &str, kid: &str, project: &str) -> bool {
         let prefix = format!("h1.{kid}.");
         self.accounts.get(account).is_some_and(|names| {
             names.iter().any(|(hash, name)| name == project && hash.starts_with(&prefix))
         })
-    }
-
-    /// `account`'s `hash name` pairs, each as one string (a digest's input:
-    /// a name learned under another kid changes it too).
-    pub fn pairs(&self, account: &str) -> Vec<String> {
-        self.accounts
-            .get(account)
-            .map(|names| names.iter().map(|(hash, name)| format!("{hash} {name}")).collect())
-            .unwrap_or_default()
     }
 
     pub fn projects(&self, account: &str) -> Vec<String> {

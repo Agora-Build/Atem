@@ -81,17 +81,21 @@ atem C ─┘◀─────────────────────�
 
 One vault per account is Atem's own (agreed with Astation, #234
 7946663809): one whose summary opens to `atem.projects` (sealed, like every
-summary, so the relay can't tell which it is). Each entry is one project
-key a host of the account uses, sealed under the current kid; every host's
-sync adds the keys it records that the directory lacks (only while it can
-seal under that kid), and a migration (or a sync that pulled a project hash
-it can't name) reads them, so a host that never used a project can still
-name its rows ([e2e-encryption.md](e2e-encryption.md), "The project-name
-directory"). Two such vaults (made at once, or brought together by a
-merge) read as one; a writer appends to the oldest. It is a vault like any
-other on the relay (it migrates with the vault), but agents never get its
-contents: `atem vault list` hides it unless `--all`, `atem vault read`,
-`write` and `set-summary` refuse it, and a message refuses it as `--vault`
+summary; only the names are hidden: the relay sees which vault the hosts
+read, its entry count and each entry's length). Each entry is one project
+key a host of the account uses, sealed under the current kid. Each host
+adds the keys it records that the directory lacks at its first v2
+migration pass or sync (only while it can seal under that kid; then
+again whenever it records a new one), and a migration (or a sync that
+pulled a project hash it can't name) reads them, so a host that never used
+a project can still name its rows ([e2e-encryption.md](e2e-encryption.md),
+"The project-name directory"; at most 4,096 names, 64 added a call). Two
+such vaults (made at once, or brought together by a merge) read as one; a
+writer appends to the oldest. It is a vault like any other on the relay
+(it migrates with the vault), but agents never get its contents: `atem
+vault list` hides it unless `--all`, `atem vault read`, `write` and
+`set-summary` refuse it, `atem vault new` and `set-summary` refuse
+`atem.projects` as a summary, and a message refuses it as `--vault`
 context. An entry that doesn't open or isn't a project key is skipped.
 
 ## Auth model

@@ -6,7 +6,10 @@ Git remote. Suggestions never grant a device access to a credential. Agora App
 projects and local filesystem paths are not credential project identities.
 
 An updated, unlocked Atem reports its current Git remote and project names it
-has remembered for the account. It reports after authenticated connection, right
+has remembered for the account. Those include the names it learned from the
+account's project-name directory (designs/e2e-encryption.md, "The
+project-name directory"), so once hosts publish there, each host's report
+carries every project of the account, not only those it used. It reports after authenticated connection, right
 after `atem cred unlock` succeeds (the report on connect was skipped because the
 keys were still locked), and in response to `credentialProjectListRequest`. These
 reports are sent by `atem runtime`, which holds the Astation link and runs in the

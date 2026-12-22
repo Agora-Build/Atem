@@ -3075,20 +3075,20 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
             [
                 sealer
                     .seal(
-                        "v-1",
+                        "v-9",
                         "summary",
                         crate::memory::project_directory::NAME.as_bytes(),
                     )
                     .unwrap(),
                 sealer
-                    .seal("v-1", "content", b"github.com/agora/atem")
+                    .seal("v-9", "content", b"github.com/agora/atem")
                     .unwrap(),
             ]
         })
         .await
         .unwrap();
         relay.lock().unwrap().vaults.insert(
-            "v-1".into(),
+            "v-9".into(),
             (
                 sealed[0].clone(),
                 vec![crate::memory::e2e_tests::vault_entry(90, 1, 1, &sealed[1])],
@@ -3107,6 +3107,73 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
             Some(atem_client::account_key::KeyNeed::On)
         );
         assert_eq!(device.agent.key_status().unwrap().migration, Some(report));
+    });
+}
+
+/// The runtime's pass publishes this host's names to the project-name
+/// directory (review of #312, I2): a host whose owner and agents run no
+/// memory command still adds what it knows, sealed under the current kid.
+#[test]
+fn the_runtimes_pass_publishes_this_hosts_names() {
+    local(async {
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (device, relay) = migrating_device(&profile, false).await;
+        assert!(relay.lock().unwrap().vaults.is_empty());
+        let report = run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
+        assert_eq!(report.remaining, 0);
+        let (id, summary, entries) = {
+            let relay = relay.lock().unwrap();
+            assert_eq!(relay.vaults.len(), 1, "one directory");
+            let (id, (summary, entries)) = relay.vaults.iter().next().unwrap();
+            (id.clone(), summary.clone(), entries.clone())
+        };
+        let under = format!("e1.{SECOND_KID}.");
+        assert!(summary.starts_with(&under), "{summary}");
+        assert_eq!(entries.len(), 1);
+        let entry = entries[0]["content"].as_str().unwrap().to_string();
+        assert!(entry.starts_with(&under));
+        let (paths, agent) = (device.paths.clone(), device.agent.clone());
+        let carried = crate::test_profile::carry();
+        let opened = tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let context = crate::memory::crypto::EncryptionContext::for_astation_live(
+                ASTATION, &paths, agent,
+            )
+            .unwrap();
+            context
+                .open_many(&[
+                    (id.as_str(), "summary", summary.as_str()),
+                    (id.as_str(), "content", entry.as_str()),
+                ])
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            opened,
+            [b"atem.projects".to_vec(), b"github.com/agora/atem".to_vec()]
+        );
+        // Another pass adds nothing: it holds the name.
+        run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
+        assert_eq!(
+            relay
+                .lock()
+                .unwrap()
+                .vaults
+                .values()
+                .next()
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
     });
 }
 

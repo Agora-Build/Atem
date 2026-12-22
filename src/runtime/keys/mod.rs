@@ -97,22 +97,25 @@ impl Migrator for NoMigrator {
 type PassAnswer = mpsc::Receiver<Result<Migrated, String>>;
 
 /// A pass that is due ([`Migration::due`]): under `kid`, skipped when
-/// nothing changed since `unchanged`, at the committed head and with the
-/// kids listed there (what a later pass compares).
+/// nothing changed since `unchanged`, at the committed head, with the kids
+/// listed there and those the agent holds (what a later pass compares).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub kid: String,
     pub unchanged: Option<PassInputs>,
     head: Head,
     listed: Vec<String>,
+    held: Vec<String>,
 }
 
-/// The last whole pass that left rows: its kid, the head and listed kids
-/// it ran at, when it ended (host wall ms) and what it named rows with.
+/// The last whole pass that left rows: its kid, the head, listed and held
+/// kids it ran at, when it ended (host wall ms) and what it named rows
+/// with.
 struct Left {
     kid: String,
     head: Head,
     listed: Vec<String>,
+    held: Vec<String>,
     at: u64,
     inputs: PassInputs,
 }
@@ -177,8 +180,9 @@ impl Migration {
     /// none under this kid ended in the last [`MIGRATION_RETRY_MS`]; and
     /// either no report is served yet, or the one served left rows (under
     /// projects this host couldn't name) and a later pass could make
-    /// progress. That is a whole pass when the committed head or the listed
-    /// kids moved since the last whole one, or [`MIGRATION_BACKSTOP_MS`]
+    /// progress. That is a whole pass when the committed head, the listed
+    /// kids or the kids the agent holds moved since the last whole one (a
+    /// newly held kid names rows under it), or [`MIGRATION_BACKSTOP_MS`]
     /// after it (or with no record of it, a new runtime's); else one asked
     /// to skip unless the names it names rows with changed (`unchanged`: the
     /// names this host records, the project-name directory's). A report that
@@ -202,6 +206,7 @@ impl Migration {
                 if left.kid == kid
                     && left.head == status.head
                     && left.listed == status.listed
+                    && left.held == status.held
                     && now < left.at.saturating_add(MIGRATION_BACKSTOP_MS) =>
             {
                 Some(left.inputs.clone())
@@ -213,6 +218,7 @@ impl Migration {
             unchanged,
             head: status.head,
             listed: status.listed.clone(),
+            held: status.held.clone(),
         })
     }
 
@@ -262,6 +268,7 @@ impl Migration {
                     kid: kid.clone(),
                     head: due.head,
                     listed: due.listed,
+                    held: due.held,
                     at: now,
                     inputs,
                 });
@@ -437,12 +444,20 @@ pub fn status_line(
             None => match (status.state, failure) {
                 (Some(KeyMode::On), _) => format!("{kid} (on)"),
                 // A report that left rows: no `on` is asked until none are
-                // left (the Station refuses it).
+                // left (the Station refuses it); a later pass's failure says
+                // what to do too.
                 (Some(KeyMode::Enabling), _) if left > 0 && asked.is_none() => format!(
                     "{kid} (migrated but for {}; a manager's on waits until none are left: {NO_RUNTIME})",
                     left_rows(left)
                 ),
-                (Some(KeyMode::Enabling), _) if left > 0 => format!(
+                (Some(KeyMode::Enabling), Some(failure)) if left > 0 => format!(
+                    "{kid} (migrated but for {}; a manager's on waits until none are left; the last pass failed {} min ago: {}; tried again in {} min)",
+                    left_rows(left),
+                    failure.ago_ms / 60_000,
+                    crate::memory::unlock::shown(failure.why),
+                    failure.retry_in_ms.div_ceil(60_000)
+                ),
+                (Some(KeyMode::Enabling), None) if left > 0 => format!(
                     "{kid} (migrated but for {}; a manager's on waits until none are left)",
                     left_rows(left)
                 ),

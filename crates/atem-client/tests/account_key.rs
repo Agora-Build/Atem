@@ -1470,6 +1470,19 @@ fn the_migration_report_asks_for_on() {
         "rows left: no `on` asked (the Station refuses it while rows are left)"
     );
     book.keep_migration(list, report.clone()).unwrap();
+    // A report an earlier build kept (no `remaining`) is dropped, never the
+    // book: the next pass reports again.
+    let mut earlier = book.to_json();
+    earlier["migration"]
+        .as_object_mut()
+        .unwrap()
+        .remove("remaining");
+    let reread = KeyBook::from_json(&earlier).expect("the book still reads");
+    assert_eq!(reread.migration(list), None);
+    assert_eq!(
+        reread.status(list, &held(&[KID2, KID1]), false, NOW).need,
+        None
+    );
     // The book keeps it across a restart.
     let reread = KeyBook::from_json(&book.to_json()).unwrap();
     assert_eq!(reread.migration(list), Some(&report));

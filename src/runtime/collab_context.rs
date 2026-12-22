@@ -271,7 +271,7 @@ impl RelayPublisher {
     async fn read_vault(&self, reference: &VaultRef) -> Result<ContextSnapshot> {
         let (_, client) = self.clients()?;
         // Atem's project-name directory is never an agent's context.
-        crate::memory::project_directory::refuse_as_context(&client.list().await?, &reference.id)?;
+        crate::memory::project_directory::refuse_as_context(&client, &reference.id).await?;
         let versions = client.read(&reference.id, None, true).await?;
         let mut matches = versions.iter().filter(|e| {
             e.kind == "content"

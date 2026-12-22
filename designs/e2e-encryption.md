@@ -3395,7 +3395,7 @@ device_id, kid, state_hash, report)`: the kid and the statement's hash
 from `key_info.state` and the statement the custodian signed or read; a
 report of another kid or state is refused whatever its proof; the proof
 covers the report's own `remaining`, which the custodian takes as given)
-and signs `on` for the kid. The book keeps a report only for the counting
+and, once it holds and `remaining` is 0, signs `on` for the kid. The book keeps a report only for the counting
 `enabling` state (a pass under a replaced kid or state reports nothing), a
 later one replacing it, and `on` for its kid answers it.
 
@@ -3420,7 +3420,11 @@ rest (built):
   directory.
 - A memory row or skill version under a project it still can't name stays
   as it is: never rewritten or dropped, and the pass doesn't fail. Vault
-  fields carry no project tag, so a vault migrates whole, as before.
+  fields carry no project tag, so a vault migrates whole, as before. A row
+  under a listed kid this host doesn't hold isn't left: it fails the pass,
+  as any row under that kid does (its content can't be opened either),
+  with the way to get the key, never counted as a project this host never
+  used (`EncryptionContext::leaves`).
 - The read-back counts the rows it finds so (not under the kid, under a
   project it can't name) and checks every other row as before; a row
   already under the kid whose project it can't name is checked, not
@@ -3437,16 +3441,21 @@ rest (built):
   rows finishes them.
 - While rows are left the runtime runs a later pass only when it could
   make progress (`runtime::keys::Migration::due`): every 10 minutes
-  (`MIGRATION_RETRY_MS`) the migrator reads the project-name directory and
-  runs the pass only if the names it names rows with changed since the
-  last whole pass (`project_names.json`'s names for the account, the
-  directory's: `memory::migration::PassInputs`, digests; `Unchanged`
-  otherwise, nothing rewritten); a whole pass at once when the committed
-  head or the listed kids moved (a state that moved or a new current kid
-  serves no report, so a pass is due as for a first one); and a whole pass
-  an hour after the last one anyway (`MIGRATION_BACKSTOP_MS`), since each
-  reads the whole account. A pass skips what is already under the current
-  kid, as always, and its report replaces the earlier one.
+  (`MIGRATION_RETRY_MS`) the migrator reads the project-name directory
+  (publishing this host's names first) and runs the pass only if the names
+  it names rows with changed since the last whole pass
+  (`project_names.json`'s names for the account as that pass named rows
+  with them, so one recorded during it counts, and the directory's:
+  `memory::migration::PassInputs`, digests; `Unchanged` otherwise, nothing
+  rewritten); a whole pass at once when the committed head, the listed
+  kids or the kids the agent holds moved (a newly held kid names rows under
+  it; a state that moved or a new current kid serves no report, so a pass
+  is due as for a first one); and a whole pass an hour after the last one
+  anyway (`MIGRATION_BACKSTOP_MS`), since each reads the whole account. A
+  pass skips what is already under the current kid, as always, and its
+  report replaces the earlier one. A report that left rows doesn't hold
+  the runtime's idle exit, so these later passes run while a runtime
+  runs (hosting, or any command that starts it).
 
 #### The project-name directory
 
@@ -3455,44 +3464,76 @@ as a reserved vault (#234 7946663809):** so names travel between hosts and
 any one v2 host can finish a rotation (`remaining` 0) once every project's
 name is recorded, the account keeps a sealed directory of its project keys
 (`memory::project_directory`, the one module that knows its storage).
-Only hosts write it: each adds its own names at its first v2 sync. The
-only names nobody can supply are those of a host removed before it ever
-ran v2.
+Only hosts write it: each adds its own names at its first v2 migration
+pass (every v2 host's runtime runs one while it holds the key under
+`enabling`, whatever its owner and agents do) or its first sync.
 
 - **The store:** a reserved vault per account, one whose summary opens to
-  `atem.projects` (sealed under the current kid, like every vault summary,
-  so the relay can't tell which vault it is; vault ids are the Station's).
-  Each entry is one project key (`project_names.json`'s keys, never the
-  labels), sealed as the vault seals its entries (`e1.`, record the
-  vault's id, field `content`). The Station doesn't stop two hosts from
-  making one at the same moment, and a data-account merge can bring two
-  together: a reader takes the union of every such vault, and a writer
-  appends to the oldest (the first the Station lists; it lists vaults by
-  creation). `MIGRATION_STORES` stays 7 and the Station needs no change.
-- **Writing:** at each sync (`atem sync`, and the sync after a local
-  change), a host opens the directory's entries and adds, one entry each,
-  the names it records that the directory lacks. Only while it can seal
-  under the current kid (`enabling` or `on`, its `K` held, the agent
-  unlocked: `EncryptionContext::can_seal`), so a name is never written in
-  plain text. Best effort: a failure is logged and the sync goes on. The
-  Station can't dedupe entries (each seal has its own nonce): a duplicate
-  a race leaves does no harm, since a reader dedupes and nothing fails on
-  one.
-- **Reading:** a migration pass first loads the directory (a read that
-  fails is logged, and the pass names what the host knows); so does a sync
-  whose pull met a project hash it can't name. Each name is hashed under
-  the kids the unnamed hashes name and the agent holds, and the mapping
-  recorded in `project_names.json`. An entry that doesn't open, isn't
-  UTF-8 or isn't a project key (1 to 1,024 bytes, no control character or
-  surrounding white space, not `h1.`) is skipped, with a runtime.log line;
-  one the relay served in plain text, or under a kid the list doesn't
-  name, is never read.
+  `atem.projects` (sealed under the current kid, like every vault summary;
+  vault ids are the Station's). Each entry is one project key
+  (`project_names.json`'s keys, never the labels), sealed as the vault
+  seals its entries (`e1.`, record the vault's id, field `content`). Only
+  the names are hidden: the relay sees which vault every host reads, how
+  many entries it holds and how long each is, and entries arrive in bursts
+  at hosts' first passes, so it learns the number of projects and their
+  names' lengths. The Station doesn't stop two hosts from making one at
+  the same moment, and a data-account merge can bring two together: a
+  reader takes the union of every such vault, and a writer appends to the
+  oldest (the first the Station lists; it lists vaults by creation).
+  `MIGRATION_STORES` stays 7 and the Station needs no change.
+- **Its names** take one of the two forms Atem makes
+  (`atem_client::project`, `project_directory::valid_name`): a remote's
+  `<host>/<path>`, lowercase, no white space, every segment 1 to 256 bytes
+  with no control, format, line or paragraph separator character; or
+  `local:<folder>`, the folder name the same text with no `/` or
+  surrounding white space; at most 1,024 bytes. A name can only name a row
+  whose hash is its own HMAC, so a wrong one names nothing.
+- **Its size:** a reader takes at most 4,096 names (`MAX_NAMES`; the rest
+  are left, with a log line), and a writer adds at most 64 a call
+  (`MAX_ADD`) and never past 4,096: at most 4 MiB of names.
+- **Writing:** a host adds the names it records that the directory lacks,
+  sealed in one `Crypt` batch and posted 8 at a time (`POSTS_IN_FLIGHT`),
+  only while it can seal under the current kid (`enabling` or `on`, its `K`
+  held, the agent unlocked: `EncryptionContext::can_seal`), so a name is
+  never written in plain text. It does so at every migration pass and
+  every 10-minute check for one (`crypto::migrate_account_in`), and in a
+  sync (`atem sync`, and the sync after a local change) only when its
+  names differ from what its store marks as published
+  (`sync::DirectorySync`: a digest of them per account and current kid,
+  set once the directory holds them all, good for a day). Best effort: a
+  failure is logged and the sync or pass goes on. Nothing is made from a
+  read that listed no vaults (no state counted), so a state that arrives
+  during a sync never makes a second directory. The Station can't dedupe
+  entries (each seal has its own nonce): a duplicate a race leaves does no
+  harm, since a reader dedupes and nothing fails on one.
+- **Reading:** a migration pass, and its 10-minute checks, first load the
+  directory (a read that fails is logged, and the pass names what the host
+  knows); a sync reads it only when its pull met a project hash it can't
+  name, or when it has names to publish (above). Otherwise a sync makes
+  no directory request. Each name is hashed under the kids the unnamed
+  hashes name and the agent holds, and the mapping recorded in
+  `project_names.json` (so it also reaches the credential-project reports,
+  docs/credential-project-reporting.md). An entry that doesn't open, isn't
+  UTF-8 or isn't a valid name is skipped, with a log line; one the relay
+  served in plain text, or under a kid the list doesn't name, is never
+  read.
+- **Log lines** (a read that fails, a write that fails, damaged entries,
+  names past the cap) go out at most once an hour per kind: through the
+  store in a sync (each CLI command is a process of its own), in memory in
+  the runtime. The summaries' plain-text and kid lines of a vault list
+  keep their own once-a-minute limit, per process.
 - **Migration:** it is a vault, so it migrates with the vault.
 - **Agents** never get its contents: nothing applies or injects a vault;
   `atem vault` hides it (`list` unless `--all`; `read`, `write` and
-  `set-summary` refuse it); and `atem message send --vault` refuses it as
-  context. Nothing on Astation's side lists vaults, so it shows up nowhere
-  there.
+  `set-summary` refuse it, each checking only its target's own summary,
+  and `new` and `set-summary` refuse `atem.projects` as a summary); and
+  `atem message send --vault` refuses it as context (the message shows
+  `refused`). Nothing on Astation's side lists vaults, so it shows up
+  nowhere there.
+- **What it can't do:** rows under a project that only a host removed
+  before it ever ran v2 used keep `remaining > 0` on every host for good,
+  and the account stays `enabling`: no host can name them, and there is no
+  way out today short of removing those rows.
 
 ### Removed (no compatibility)
 
@@ -4251,6 +4292,7 @@ checks).
 | One request | at most 100 µs p50 for a batch-1 request; at most 4 µs per 100 B op over the socket | 15 to 17 µs p50 (100 B seal, open or keyed hash); 2.5 to 3.3 µs per op (F1) | met |
 | Large fields | at most 8 ms per MiB through the socket (seal or open) | 2.3 ms per MiB (F1) | met |
 | Sync | encryption adds at most 30 ms per 1,000 facts pushed, pulled and applied (at most 10 ms per 1,000 pulled) on loopback, and at most 5% of the wall time against the real relay | Loopback (in-memory store): push and pull +22 ms per 1,000 facts (+86 ms at 5,000), pull +2.9 ms per 1,000 (+35.5 ms at 5,000) (final run, `perf_2b`). Against a relay that answers after 20 ms: push and pull +0.8% (1,000 facts) and +0.6% (5,000), pull +3.2% and +2.8%; after 5 ms: +2.7%, +3.8%, +2.7% and +4.1% (final runs, `perf_2c`: medians of 45 quiet-host pairs in three runs of 15; one run gave +6.2% for the 5,000-fact pull at 20 ms, the other two +1.5% and +0.3%) | met on loopback, and against the relay with latency over the 45 pairs; a 5,000-fact pull is near the line in a single run (see "Where a sync's added time goes"); the real relay is not measured |
+| Project-name directory (in a sync) | no budget set yet; one row of its own (review of #312, I3) | `perf_2d` (release, Production agent, in-memory store, a sync pushing 10 facts; medians of 9 runs, 5 at 20 ms): with nothing to publish and no unnamed hash pulled, the store's mark spares the directory: the same 3 HTTP and 2 `Crypt` requests as without it (−0.9 ms on loopback, −12.6 ms at 20 ms latency: noise). A pull that met an unnamed hash reads it: +2 HTTP and +2 `Crypt` requests, +0.1 to +0.6 ms on loopback, +63 ms at 20 ms. A host's first publication: +14 HTTP requests for 11 names, +64 for 61 (the list, the vault made, its summary, one post per name, 8 in flight) and +2 `Crypt` requests (one seal batch, the summary), +1.1 / +2.7 ms on loopback, +244 ms for 61 names at 20 ms; once per host and name set (at most 64 a sync). Before the HTTP client was shared, a sync built its own for the directory: +40 ms even with nothing to send. A migration pass adds one directory read (and its first publication) per pass or 10-minute check | measured |
 | Apply and injection | encryption adds 0 ms to apply; the planned injection gate at most 0.1 ms per apply | 0 ms; `account_mode` 6.4 µs. K rotation v2 (PR B): the gate's check is what counts; the agent's cached `KeyStatus` is 14 µs in process and 40 µs over the socket (39 µs in process within the racy window after a change, the list's files read and hashed and the verified list kept; 1.0 ms with nothing cached), while `verification::counting_mode`, which reads the files and verifies the committed list at each call, takes 0.95 to 1.04 ms (a 3-entry list) | met when the gate asks the agent; `counting_mode` (used today only for vault context) is over it |
 | Vault | write plus read-back adds at most 0.5 ms for entries up to 4 KiB, at most 3 ms at 64 KiB, at most 15 ms per MiB | +0.10 ms at 1 KiB; +0.46 ms at 64 KiB; +6.0 ms at 1 MiB (F1) | met |
 | Migration | a migration (K rotation v2: every row under an older kid re-sealed into the current one; there is no plaintext migration) including the read-back at least 10,000 records/s; at most 1 `Crypt` request per 64-record rewrite batch (the statuses before POSTs of rows prepared by an earlier request are counted apart: owner decision 2026-11-08, "allow lock checks", F2's measurements) | K rotation v2 (PR B, 2026-12-21, `perf_4`, a rotation through the production socket on a loaded host): 16,477 records/s for 2,010 records (122 ms) and 19,809 for 6,010 (303 ms). `Crypt` requests for 1,000 / 5,000 facts and 10 skills: rewrite 9 / 23, vault 4, read-back 9 / 29, and 15 / 78 `KeyStatus` checks counted apart (the live checks before POSTs of rows prepared ahead; 37 / 134 agent calls in all). Against a 20 ms relay the migration adds 2.7% / 0.5% (no budget row). Before K rotation v2 (off to on, final run, `perf_4`): about 21,900 records/s (6,010 records in 274 ms; 14,800 records/s for 2,010); `Crypt` requests rewrite 6 / 16 for 17 / 80 POSTs, vault 2, read-back 9 / 29, and 15 / 78 statuses before POSTs prepared ahead | met |

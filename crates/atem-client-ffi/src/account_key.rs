@@ -543,7 +543,8 @@ pub fn key_grant_from_json(json: String) -> Result<KeyGrantWire> {
 /// read), and its proof is the one `K` gives for this account and host and
 /// the report's own `remaining`, which the custodian takes as given (the
 /// Station refuses `on` while a field under an older kid remains). Sign
-/// `on` only after it holds.
+/// `on` only after it holds and `remaining` is 0 (a host asks `on` only
+/// then).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn key_verify_migration_report(
     key: Vec<u8>,

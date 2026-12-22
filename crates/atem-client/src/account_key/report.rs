@@ -156,7 +156,7 @@ pub fn migration_report(
 /// one that `K` gives for this account and host and the report's own
 /// `remaining`, which the custodian takes as given (the Station refuses
 /// `on` while a field under an older kid remains). Sign `on` only after it
-/// holds.
+/// holds and `remaining` is 0 (a host asks `on` only then: `need: "on"`).
 pub fn verify_migration_report(
     k: &[u8; 32],
     account: &str,
