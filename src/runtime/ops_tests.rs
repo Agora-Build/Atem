@@ -3160,6 +3160,109 @@ fn a_plain_row_is_never_sealed_or_applied() {
     });
 }
 
+/// What the relay holds, to tell that a pass rewrote or blanked nothing.
+fn relay_snapshot(relay: &crate::memory::e2e_tests::RelayState) -> serde_json::Value {
+    json!({
+        "memories": relay.memories,
+        "skills": relay.skills,
+        "summary": relay.vault_summary,
+        "entries": relay.vault_entries,
+    })
+}
+
+/// A kid retired only failing closed is no migration (review of the last
+/// round of PR B, I-1): during `enabling` of a new key, with the retired
+/// floor unread and then damaged (rebuilt failing closed, the older `K`
+/// wiped), the rows under the older listed kid don't open, so the pass
+/// fails with its reason, keeps no report, and rewrites or blanks nothing on
+/// the relay (no vault summary emptied).
+#[test]
+fn a_floor_failing_closed_fails_the_migration_and_changes_nothing() {
+    local(async {
+        for case in ["unread", "damaged"] {
+            let dir = short_dir();
+            let profile = dir.path().join("profile");
+            let (device, relay) = migrating_device(&profile, false).await;
+            let before = relay_snapshot(&relay.lock().unwrap());
+            match case {
+                "unread" => std::fs::create_dir(&device.paths.retired_kids).unwrap(),
+                _ => std::fs::write(&device.paths.retired_kids, b"not a floor").unwrap(),
+            }
+            let error = run_migrator(&profile, &device).await.unwrap_err();
+            assert!(!error.is_empty(), "{case}");
+            assert_eq!(
+                relay_snapshot(&relay.lock().unwrap()),
+                before,
+                "{case}: {error}"
+            );
+            let report = device.agent.key_status().unwrap();
+            assert!(report.migration.is_none(), "{case}: no report kept");
+        }
+    });
+}
+
+/// A host whose list lags behind a rotation never blanks a newer kid's
+/// vault summary (review of the last round of PR B, I-1): a vault sealed
+/// under a kid this host's list doesn't name is left out of its rewrite,
+/// as it is on the relay, while the rest migrates and reports.
+#[test]
+fn a_lagging_list_never_blanks_a_newer_kids_vault() {
+    local(async {
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (device, relay) = migrating_device(&profile, false).await;
+        let other = short_dir();
+        let mut newer = crate::memory::fake_astation::UnlockedDevice::new(other.path());
+        newer.set_key(
+            crate::memory::crypto::EncryptionMode::On,
+            "fedcba98",
+            [9; 32],
+        );
+        let carried = crate::test_profile::carry();
+        let (paths, agent) = (newer.paths.clone(), newer.agent.clone());
+        let (summary, entry) = tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let context = crate::memory::crypto::EncryptionContext::for_astation_live(
+                ASTATION, &paths, agent,
+            )
+            .unwrap();
+            (
+                context
+                    .seal("v-test", "summary", b"a newer key's vault")
+                    .unwrap(),
+                context
+                    .seal("v-test", "content", b"a newer key's entry")
+                    .unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        {
+            let mut relay = relay.lock().unwrap();
+            relay.vault_summary = summary.clone();
+            for entry_row in &mut relay.vault_entries {
+                entry_row["content"] = json!(entry);
+            }
+        }
+        let report = run_migrator(&profile, &device).await.unwrap();
+        assert!(report.is_some());
+        let relay = relay.lock().unwrap();
+        assert_eq!(relay.vault_summary, summary, "never blanked");
+        assert!(
+            relay
+                .vault_entries
+                .iter()
+                .all(|row| row["content"] == json!(entry))
+        );
+        assert!(
+            relay
+                .memories
+                .iter()
+                .all(|memory| memory.content.starts_with(&format!("e1.{SECOND_KID}.")))
+        );
+    });
+}
+
 /// `credentialSync` is retired (owner decision 2026-12-12, #234 item 3):
 /// one Astation still sent is an unknown message on the link, with no
 /// effect (nothing saved, in the link's profile or any other) and no

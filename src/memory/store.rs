@@ -381,9 +381,13 @@ impl Store {
         migrate_pending_ops(&conn)?;
         setup_fts(&conn)?;
         let store = Store { conn };
-        if let Some((memories, skills)) = store.reset_relay_rows()? {
+        // Read before the write lock, and again inside it: after the reset a
+        // read-only open never waits for a writer.
+        if store.get_state(RELAY_ROWS_RESET)? == 0
+            && let Some((memories, skills)) = store.reset_relay_rows()?
+        {
             eprintln!(
-                "atem: dropped what earlier builds pulled from the relay ({memories} memory rows, {skills} skill rows) and reset the pull cursors, once: encryption is the only mode, so everything is pulled again and plain text is never read (unsent changes kept)"
+                "atem: dropped what earlier builds pulled from the relay ({memories} memory rows, {skills} skill versions) and reset the pull cursors, once: encryption is the only mode, so everything is pulled again and plain text is never read (what exists only on this machine is kept)"
             );
         }
         Ok(store)
@@ -391,14 +395,25 @@ impl Store {
 
     /// What earlier builds pulled, dropped once (K rotation v2, owner
     /// decision 2026-12-21: a host never reads plain text, so nothing an
-    /// earlier build pulled in plain text stays applied): every memory row
-    /// and skill row no queued change names (the store can't tell a pulled
-    /// row from one written here and pushed; those come back sealed), the
-    /// held skills and the pull cursors. The unsent queue and what it names
-    /// stay. Once per store (`RELAY_ROWS_RESET`), in one transaction, so the
-    /// next sync pulls everything again under the new rules. `Some((memory
-    /// rows, skill rows))` when anything was there to drop (the caller's one
-    /// log line), `None` when the store was reset already or was empty.
+    /// earlier build pulled in plain text stays applied). Dropped: a memory
+    /// row or skill version with a relay `seq` that no queued change names,
+    /// the held skills and the pull cursors; the next sync pulls everything
+    /// again under the new rules. Kept: everything only this machine has,
+    /// the relay never stored (`seq` 0: a fact refused for good, one added
+    /// with `--force`, a skill version this machine wrote), the unsent queue
+    /// and every row it names, and a harvested fact whose text is still
+    /// exactly what this machine took from its Claude memory file (local
+    /// data, which harvest needs to replace when the file changes). A
+    /// harvest link whose fact is dropped is removed, so harvest takes its
+    /// file again. A dropped skill is left as a tombstone (version 0, no
+    /// files), so the next apply removes the directory Atem wrote for it
+    /// unless the user edited it (the `.atem-skill` marker), and any version
+    /// pulled again replaces it. A relay-served row an earlier build stored
+    /// with `seq` 0 is kept (a pull didn't check that a row's `seq` moved):
+    /// a small residual. Once per store (`RELAY_ROWS_RESET`), in one
+    /// transaction. `Some((memory rows, skill versions))` dropped when
+    /// anything was (the caller's one log line), `None` when the store was
+    /// reset already or had nothing to drop.
     pub(crate) fn reset_relay_rows(&self) -> Result<Option<(usize, usize)>> {
         use std::collections::HashSet;
         self.in_transaction(|| {
@@ -410,7 +425,10 @@ impl Store {
             let mut skill = |scope: &Scope, project: &str, name: &str| {
                 skill_keys.insert((scope.as_str().to_string(), project.to_string(), name.to_string()))
             };
-            for (_, op) in self.pending()? {
+            let pending = self.pending().context(
+                "knowledge.db's queue of unsent changes doesn't read (a change that doesn't decode), so the one-time reset of what earlier builds pulled can't run",
+            )?;
+            for (_, op) in pending {
                 match op {
                     PendingOp::AddMemory { memory } => {
                         memory_ids.insert(memory.id);
@@ -431,8 +449,24 @@ impl Store {
                     }
                 }
             }
+            // Harvested facts this machine still has its own text for.
+            let harvested: Vec<(String, String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT origin, memory_id, content_hash FROM harvest_map WHERE status = 'synced' AND memory_id != ''",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (_, id, hash) in &harvested {
+                if self
+                    .get_memory(id)?
+                    .is_some_and(|row| crate::memory::model::content_hash(&row.content) == *hash)
+                {
+                    memory_ids.insert(id.clone());
+                }
+            }
             let ids: Vec<String> = {
-                let mut stmt = self.conn.prepare("SELECT id FROM memories")?;
+                let mut stmt = self.conn.prepare("SELECT id FROM memories WHERE seq != 0")?;
                 let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 ids.collect::<rusqlite::Result<_>>()?
             };
@@ -440,17 +474,26 @@ impl Store {
             for id in ids.iter().filter(|id| !memory_ids.contains(*id)) {
                 memories += self.conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
             }
-            let keys: Vec<(String, String, String)> = {
-                let mut stmt = self.conn.prepare("SELECT scope, project, name FROM skills")?;
-                let keys = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                keys.collect::<rusqlite::Result<_>>()?
-            };
+            for (origin, id, _) in &harvested {
+                if self.get_memory(id)?.is_none() {
+                    self.harvest_remove(origin)?;
+                }
+            }
             let mut skills = 0;
-            for (scope, project, name) in keys.iter().filter(|key| !skill_keys.contains(*key)) {
-                skills += self.conn.execute(
-                    "DELETE FROM skills WHERE scope = ?1 AND project = ?2 AND name = ?3",
-                    params![scope, project, name],
-                )?;
+            for row in self.all_skills()? {
+                let key = (row.scope.as_str().to_string(), row.project.clone(), row.name.clone());
+                if row.seq == 0 || skill_keys.contains(&key) {
+                    continue;
+                }
+                self.put_skill(&Skill {
+                    version: 0,
+                    deleted: true,
+                    files: Default::default(),
+                    content_hash: String::new(),
+                    seq: 0,
+                    ..row
+                })?;
+                skills += 1;
             }
             let held = self.conn.execute("DELETE FROM held_skills", [])?;
             let cursors = self.conn.execute(
@@ -1297,15 +1340,24 @@ mod tests {
     }
 
     /// The first open by this build drops what earlier builds pulled (K
-    /// rotation v2, owner decision 2026-12-21): every memory and skill row
-    /// no queued change names, the held skills and the pull cursors, so
-    /// the next sync pulls everything again and nothing pulled in plain text
-    /// stays applied. The unsent queue and the rows it names stay. Once: a
-    /// row pulled afterwards survives later opens.
+    /// rotation v2, owner decision 2026-12-21; review of the last round of
+    /// PR B, I-2, M-1, M-2): the memory rows and skill versions with a relay
+    /// `seq` that no queued change names, the held skills and the pull
+    /// cursors. What exists only here stays: a row the relay never stored
+    /// (`seq` 0, queued or not), the queue and what it names, a harvested
+    /// fact still holding its file's text. A harvest link whose fact goes is
+    /// removed, and a dropped skill is a tombstone (version 0) the next
+    /// apply removes. Once: a row pulled afterwards survives later opens.
     #[test]
     fn the_first_open_drops_the_relay_rows_once_and_keeps_the_unsent_queue() {
         let td = tempfile::tempdir().unwrap();
         let p = td.path().join("knowledge.db");
+        let harvested = |origin: &str, id: &str, content: &str| HarvestEntry {
+            origin: origin.into(),
+            memory_id: id.into(),
+            content_hash: content_hash(content),
+            status: HarvestStatus::Synced,
+        };
         {
             let s = Store::open(&p).unwrap();
             // As an earlier build left it: no reset mark.
@@ -1328,6 +1380,9 @@ mod tests {
             let local = mem("mem_local", "not sent yet");
             s.upsert_memory(&local).unwrap();
             s.enqueue(&PendingOp::AddMemory { memory: local }).unwrap();
+            // Refused for good, or added with --force: never on the relay.
+            s.upsert_memory(&mem("mem_only_here", "refused by the relay for good"))
+                .unwrap();
             s.upsert_memory(&Memory {
                 seq: 9,
                 ..mem("mem_invalidated", "pulled, invalidated here")
@@ -1339,12 +1394,47 @@ mod tests {
                 superseded_by: None,
             })
             .unwrap();
+            // Harvested here and acked: kept while it holds the file's text.
+            s.upsert_memory(&Memory {
+                seq: 10,
+                ..mem("mem_harvested", "prefers ripgrep")
+            })
+            .unwrap();
+            s.harvest_put(&harvested(
+                "claude:a.md",
+                "mem_harvested",
+                "prefers ripgrep",
+            ))
+            .unwrap();
+            // Its text replaced by a pull since: dropped, its link removed.
+            s.upsert_memory(&Memory {
+                seq: 11,
+                ..mem("mem_rewritten", "the relay's text")
+            })
+            .unwrap();
+            s.harvest_put(&harvested(
+                "claude:b.md",
+                "mem_rewritten",
+                "what the file said",
+            ))
+            .unwrap();
+            s.harvest_put(&HarvestEntry {
+                origin: "claude:c.md".into(),
+                memory_id: String::new(),
+                content_hash: "h".into(),
+                status: HarvestStatus::HeldBack,
+            })
+            .unwrap();
             s.put_skill(&Skill {
                 seq: 3,
                 ..skill("pulled", 1)
             })
             .unwrap();
-            let edited = skill("edited", 2);
+            s.put_skill(&skill("written_here", 1)).unwrap();
+            let edited = Skill {
+                seq: 4,
+                ..skill("edited", 2)
+            };
             s.put_skill(&edited).unwrap();
             s.enqueue(&PendingOp::PushSkill {
                 skill: edited,
@@ -1381,24 +1471,63 @@ mod tests {
             .map(|m| m.id)
             .collect();
         left.sort();
-        assert_eq!(left, ["mem_invalidated", "mem_local"]);
         assert_eq!(
-            s.all_skills()
-                .unwrap()
-                .into_iter()
-                .map(|k| k.name)
-                .collect::<Vec<_>>(),
-            ["edited"]
+            left,
+            [
+                "mem_harvested",
+                "mem_invalidated",
+                "mem_local",
+                "mem_only_here"
+            ]
+        );
+        assert_eq!(
+            s.local_only_count().unwrap(),
+            1,
+            "the fact only here stays local only"
+        );
+        assert!(s.harvest_get("claude:a.md").unwrap().is_some());
+        assert!(
+            s.harvest_get("claude:b.md").unwrap().is_none(),
+            "harvested again as new"
+        );
+        assert!(s.harvest_get("claude:c.md").unwrap().is_some());
+        let skills: Vec<(String, i64, bool)> = s
+            .all_skills()
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.name, k.version, k.deleted))
+            .collect();
+        assert_eq!(
+            skills,
+            [
+                ("edited".to_string(), 2, false),
+                ("pulled".to_string(), 0, true),
+                ("written_here".to_string(), 1, false),
+            ]
         );
         assert!(s.held_skills().unwrap().is_empty());
         assert_eq!(queued(&s).len(), 3, "the unsent queue is kept");
         assert_eq!(s.get_state(&memory_cursor_key("ast-a")).unwrap(), 0);
         assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), 0);
         assert_eq!(s.get_state(SYNC_RUNS).unwrap(), 3, "other state kept");
-        // The kids seen are forgotten too: the next pull's start resets
-        // nothing more than the reset did.
+        // The kids seen are forgotten too.
         assert!(s.cursors_for_kids("ast-a", &["0123abcd".into()]).unwrap());
         assert_eq!(s.get_state(RELAY_ROWS_RESET).unwrap(), 1);
+        // A pulled version replaces the tombstone.
+        crate::memory::sync::apply_pulled_skills(
+            &s,
+            &[Skill {
+                seq: 12,
+                ..skill("pulled", 1)
+            }],
+        )
+        .unwrap();
+        assert!(
+            !s.get_skill(Scope::Global, "", "pulled")
+                .unwrap()
+                .unwrap()
+                .deleted
+        );
         // Once: a row pulled afterwards stays across opens.
         s.upsert_memory(&Memory {
             seq: 10,
@@ -1409,6 +1538,31 @@ mod tests {
         let s = Store::open(&p).unwrap();
         assert!(s.get_memory("mem_repulled").unwrap().is_some());
         assert_eq!(s.reset_relay_rows().unwrap(), None);
+    }
+
+    /// A queue the reset can't read fails the open with the cause named, and
+    /// leaves the store as it was (no mark set).
+    #[test]
+    fn a_queue_that_doesnt_read_names_why_the_reset_cant_run() {
+        let td = tempfile::tempdir().unwrap();
+        let p = td.path().join("knowledge.db");
+        {
+            let s = Store::open(&p).unwrap();
+            s.conn
+                .execute(
+                    "DELETE FROM sync_state WHERE key = ?1",
+                    params![RELAY_ROWS_RESET],
+                )
+                .unwrap();
+            s.conn
+                .execute("INSERT INTO pending_ops (payload) VALUES ('not an op')", [])
+                .unwrap();
+        }
+        let error = format!("{:#}", Store::open(&p).err().unwrap());
+        assert!(
+            error.contains("queue of unsent changes doesn't read"),
+            "{error}"
+        );
     }
 
     /// A pull's start: a kid the list names for the first time for an

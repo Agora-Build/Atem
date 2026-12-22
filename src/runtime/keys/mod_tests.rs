@@ -28,6 +28,7 @@ fn report(state: Option<KeyMode>, held: bool, migration: bool) -> KeyReport {
             },
             pending: 0,
         },
+        retired_by_on: Vec::new(),
         migration: migration.then(|| MigrationReport {
             kid: KID.into(),
             state_hash: Hash32([1; 32]),

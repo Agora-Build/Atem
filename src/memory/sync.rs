@@ -1729,8 +1729,10 @@ async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx) ->
 
 /// `client = None` means offline: harvest and apply still run locally.
 pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx, opts: &SyncOptions) -> Result<SyncOutcome> {
-    // An unverified device syncs nothing: no harvest, push, pull or apply
-    // (the CLI asks the same gate first, `cmd::client`).
+    // A client of an unverified device is refused before anything: no
+    // harvest, push, pull or apply. The CLI asks the same gate first
+    // (`cmd::client`) and gives such a device no client, so `run_sync`
+    // only applies the store locally then.
     if let Some(c) = client {
         c.require_verified()?;
     }
@@ -2015,6 +2017,124 @@ mod tests {
         }).collect();
         assert_eq!(kinds, vec!["add", "add", "invalidate"]); // v1, v2, then v1's invalidation
         assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, live[0].id);
+    }
+
+    /// After the one-time reset of what earlier builds pulled (review of
+    /// the last round of PR B, M-1): a harvested fact kept because it holds
+    /// its file's text is replaced when the file is edited (invalidated,
+    /// never left live beside its successor), and a file whose fact was
+    /// dropped (its text no longer the file's) is harvested again as new.
+    #[test]
+    fn harvest_after_the_reset_replaces_a_kept_fact_and_takes_a_dropped_ones_file_again() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("knowledge.db");
+        let (kept, dropped) = {
+            let s = Store::open(&db).unwrap();
+            harvest(
+                &s,
+                &[
+                    h("a.md", Scope::Global, "v1 fact"),
+                    h("b.md", Scope::Global, "b fact"),
+                ],
+            );
+            for (n, _) in s.pending().unwrap() {
+                s.ack(n).unwrap();
+            }
+            let id = |file: &str| {
+                s.harvest_get(&format!("{}{}", P, file))
+                    .unwrap()
+                    .unwrap()
+                    .memory_id
+            };
+            let (kept, dropped) = (id("a.md"), id("b.md"));
+            s.set_memory_seq(&kept, 5).unwrap();
+            // A pull replaced b's text since.
+            s.upsert_memory(&Memory {
+                seq: 6,
+                ..valid(&dropped, "the relay's text")
+            })
+            .unwrap();
+            s.test_conn()
+                .execute(
+                    "DELETE FROM sync_state WHERE key = ?1",
+                    [crate::memory::store::RELAY_ROWS_RESET],
+                )
+                .unwrap();
+            (kept, dropped)
+        };
+        let s = Store::open(&db).unwrap();
+        assert!(s.get_memory(&kept).unwrap().is_some());
+        assert!(s.get_memory(&dropped).unwrap().is_none());
+        let sum = harvest(
+            &s,
+            &[
+                h("a.md", Scope::Global, "v2 fact"),
+                h("b.md", Scope::Global, "b fact"),
+            ],
+        );
+        assert_eq!((sum.added, sum.invalidated), (2, 1));
+        let old = s.get_memory(&kept).unwrap().unwrap();
+        assert!(
+            old.invalid_at.is_some(),
+            "the edited file's old fact is invalidated"
+        );
+        let mut live: Vec<String> = s
+            .live_memories()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        live.sort();
+        assert_eq!(live, ["b fact", "v2 fact"]);
+    }
+
+    /// The one-time reset's dropped skill versions are tombstones (review of
+    /// the last round of PR B, M-2): the next apply removes the directory
+    /// Atem wrote for one, and keeps one the user edited (its `.atem-skill`
+    /// marker no longer matches), as for any deleted skill.
+    #[test]
+    fn the_reset_removes_the_skill_directories_atem_wrote_for_dropped_versions() {
+        let td = tempfile::tempdir().unwrap();
+        let (_home, ctx) = test_ctx();
+        std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
+        let db = td.path().join("knowledge.db");
+        let dir = |name: &str| ctx.home.join(".claude/skills").join(name);
+        {
+            let s = Store::open(&db).unwrap();
+            s.put_skill(&Skill {
+                seq: 3,
+                ..skill_v1("pulled", "# pulled", "m2")
+            })
+            .unwrap();
+            s.put_skill(&Skill {
+                seq: 4,
+                ..skill_v1("edited", "# edited", "m2")
+            })
+            .unwrap();
+            s.put_skill(&skill_v1("mine", "# written here", "m1"))
+                .unwrap();
+            apply_all(&s, &ctx).unwrap();
+            assert!(dir("pulled").join("SKILL.md").exists());
+            std::fs::write(dir("edited").join("SKILL.md"), "# my edit").unwrap();
+            s.test_conn()
+                .execute(
+                    "DELETE FROM sync_state WHERE key = ?1",
+                    [crate::memory::store::RELAY_ROWS_RESET],
+                )
+                .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        apply_all(&s, &ctx).unwrap();
+        assert!(!dir("pulled").exists(), "removed");
+        assert_eq!(
+            std::fs::read_to_string(dir("edited").join("SKILL.md")).unwrap(),
+            "# my edit",
+            "kept"
+        );
+        assert!(
+            dir("mine").join("SKILL.md").exists(),
+            "this machine's own version kept"
+        );
     }
 
     #[test]

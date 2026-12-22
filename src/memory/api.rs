@@ -12,7 +12,7 @@ use crate::memory::skill_wire::{self, WireSkill};
 use crate::memory::store::PendingOp;
 use crate::memory::crypto::{
     memory_open_cost, memory_seal_cost, plan_groups, project_hash_cost, skill_open_cost, skill_seal_cost, Cost,
-    EncryptionContext, EncryptionMode, ProjectNaming, Steps,
+    EncryptionContext, EncryptionMode, ProjectNaming, Reading, Steps,
 };
 
 pub const PULL_LIMIT: u32 = 200;
@@ -911,12 +911,12 @@ impl KnowledgeClient {
         let mut memories = encryption.without_unreadable(
             memories,
             "memory rows",
-            EncryptionContext::unreadable_memory,
+            |context, row| context.unreadable_memory(row, Reading::Migration),
         );
         let mut skills = encryption.without_unreadable(
             skills,
             "skill versions",
-            EncryptionContext::unreadable_skill,
+            |context, row| context.unreadable_skill(row, Reading::Migration),
         );
         if let Some(kid) = encryption.kid.as_deref() {
             memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));

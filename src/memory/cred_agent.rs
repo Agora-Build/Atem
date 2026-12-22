@@ -362,6 +362,8 @@ pub struct KeyReportWire {
     pub status: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_by_on: Vec<String>,
     pub device_id: String,
     pub device_pub: String,
 }
@@ -383,6 +385,12 @@ pub struct KeyReport {
     /// The migration report the key book serves (only while it answers the
     /// counting `enabling` state).
     pub migration: Option<MigrationReport>,
+    /// The listed kids an applied `on` retired, as the key book holds them:
+    /// `status.retired` without what it retires failing closed (the floor
+    /// not reading or rebuilt after damage, no state counting). A pull drops
+    /// a row under one of these unread; under any other kid that doesn't
+    /// open it stops, as before (`crypto::Reading`).
+    pub retired_by_on: Vec<String>,
     /// This host's `atem_device_id` and pinned X25519 device key: what a
     /// grant names.
     pub device_id: String,
@@ -394,6 +402,7 @@ impl KeyReport {
         KeyReportWire {
             status: self.status.to_json(),
             migration: self.migration.as_ref().map(MigrationReport::to_json),
+            retired_by_on: self.retired_by_on.clone(),
             device_id: self.device_id.clone(),
             device_pub: STANDARD.encode(self.device_pub),
         }
@@ -401,8 +410,17 @@ impl KeyReport {
 
     fn from_wire(wire: &KeyReportWire) -> Result<KeyReport> {
         let unreadable = || anyhow!("the cred agent sent a key status that doesn't read");
+        let status = KeyStatus::from_json(&wire.status).ok_or_else(unreadable)?;
+        if !wire
+            .retired_by_on
+            .iter()
+            .all(|kid| status.retired.contains(kid))
+        {
+            return Err(unreadable());
+        }
         Ok(KeyReport {
-            status: KeyStatus::from_json(&wire.status).ok_or_else(unreadable)?,
+            retired_by_on: wire.retired_by_on.clone(),
+            status,
             migration: wire
                 .migration
                 .as_ref()
@@ -1304,8 +1322,15 @@ impl CredAgent {
 
     fn report_of(&self, now: &KeyNow) -> KeyReport {
         let status = self.status_of(now);
+        let retired_by_on = status
+            .retired
+            .iter()
+            .filter(|kid| now.book.retired().contains(*kid))
+            .cloned()
+            .collect();
         KeyReport {
             status,
+            retired_by_on,
             migration: now.book.migration(now.list()).cloned(),
             device_id: now.host.device_id.clone(),
             device_pub: now.host.device_pub,
@@ -1417,6 +1442,13 @@ impl CredAgent {
     fn migration_report(&mut self, kid: &str) -> Result<Reply> {
         self.unlocked()?;
         let now = self.key_now()?;
+        // Retired failing closed is no migration: a report waits until the
+        // floor reads (review of the last round of PR B, I-1).
+        if now.floor.is_err() {
+            bail!(
+                "cred/retired_kids.json doesn't read, so older keys are retired failing closed; the migration reports nothing until it reads"
+            );
+        }
         let list = now.list();
         let counting = now
             .book

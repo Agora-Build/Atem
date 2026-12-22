@@ -186,6 +186,9 @@ fn sync_status_line(out: &SyncOutcome, problem: Option<&PairingProblem>, paired:
     match problem {
         Some(PairingProblem::NotConfigured) => NOT_CONFIGURED_MSG.to_string(),
         Some(PairingProblem::NotPaired) => not_paired_msg(paired),
+        // `handle_sync` refuses an unverified device before its status
+        // line, and `best_effort_sync` prints the gate's note itself: this
+        // arm only keeps the match whole.
         Some(PairingProblem::NotVerified) => crate::memory::crypto::NOT_VERIFIED.to_string(),
         None if out.offline => "Relay unreachable — changes stay queued and sync next time.".to_string(),
         None if out.relay_error => format!(
