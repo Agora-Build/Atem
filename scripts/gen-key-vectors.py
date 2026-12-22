@@ -9,7 +9,8 @@ the host's judgement of each item at its committed head, the book of what
 counts (the current kid is `kids[0]` of the newest `k_backup`; pending
 items, at most 8 for 24 h; `on` over `enabling`; the kids an applied `on`
 retires for good; what the host may seal and open), the `host.keys` ops' messages (`key_get`, `key_info`, `key_put`,
-`key_put_result`) and the host's migration report. This script writes them
+`key_put_result`) and the host's migration report (with the rows it left,
+`remaining`). This script writes them
 down a second time, from that text, with Python's standard library and the
 `cryptography` package only (as scripts/check-r9-vectors.py,
 scripts/gen-cred-vectors.py and scripts/gen-custody-vectors.py), and no code
@@ -1094,7 +1095,7 @@ class Book:
         c = self.counting(lst)
         if c is None or c[1]["mode"] != "enabling" or c[1]["kid"] != report["kid"] or c[2] != report["state_hash"]:
             return "mismatch"
-        self.migration = (report["kid"], report["state_hash"], report["name"])
+        self.migration = (report["kid"], report["state_hash"], report["name"], report["remaining"])
         return "kept"
 
     def status(self, lst, locked, now):
@@ -1114,7 +1115,9 @@ class Book:
             need = "grant"
         elif state is None:
             need = "state"
-        elif self.migration_served(lst) is not None:
+        elif self.migration_served(lst) is not None and self.migration_served(lst)[3] == 0:
+            # `on` only for a report that left nothing: while rows are left
+            # the Station refuses `on` (`migration_incomplete`).
             need = "on"
         else:
             need = None
@@ -1143,14 +1146,16 @@ class Book:
 MIGRATION_LABEL = "atem-migration-complete-v2"
 MIGRATION_PROOF = b"atem-migration-proof-v1"
 # The stores a report covers, as bits (memory 1, skills with their history 2,
-# vault with its history 4), and the rows it says are left: fixed.
+# vault with its history 4): fixed. The rows it says are left (memory rows and
+# skill versions under a project the host can't name) are the report's own
+# `remaining`, 0 to 2^53-1, bound by the proof and taken as given.
 MIGRATION_STORES = 1 | 2 | 4
-MIGRATION_REMAINING = 0
+MAX_REMAINING = 2 ** 53 - 1
 
 
-def proof_input(account, device_id, kid, state_hash):
+def proof_input(account, device_id, kid, state_hash, remaining):
     return enc([MIGRATION_LABEL, account, device_id, kid, state_hash,
-                MIGRATION_STORES.to_bytes(8, "big"), MIGRATION_REMAINING.to_bytes(8, "big")])
+                MIGRATION_STORES.to_bytes(8, "big"), remaining.to_bytes(8, "big")])
 
 
 def migration_proof(k, data):
@@ -1158,26 +1163,33 @@ def migration_proof(k, data):
     return hmac256(derived, data)
 
 
-def report(name, kid, state_hash_hex, account=ACCOUNT, device_id=HOST):
-    data = proof_input(account, device_id, kid, bytes.fromhex(state_hash_hex))
+def report(name, kid, state_hash_hex, remaining=0, account=ACCOUNT, device_id=HOST):
+    data = proof_input(account, device_id, kid, bytes.fromhex(state_hash_hex), remaining)
     return {
         "name": name,
         "kid": kid,
         "account": account,
         "device_id": device_id,
         "state_hash": state_hash_hex,
+        "remaining": remaining,
         "proof_input_hex": data.hex(),
         "key_proof": migration_proof(K[kid], data).hex(),
     }
 
 
-def verify_report(k, account, device_id, kid, state_hash_hex, r):
-    """A custodian's check: the report answers the `enabling` it expects
-    (`kid`, `state_hash`), and its proof is the one `k` gives."""
-    if r["kid"] != kid or r["state_hash"] != state_hash_hex:
+def verify_report(k, account, device_id, kid, state_hash_hex, r, remaining):
+    """A custodian's check of a report carrying `remaining`: it answers the
+    `enabling` it expects (`kid`, `state_hash`), and its proof is the one `k`
+    gives for that `remaining`, taken as given."""
+    if r["kid"] != kid or r["state_hash"] != state_hash_hex or not 0 <= remaining <= MAX_REMAINING:
         return False
-    expected = migration_proof(k, proof_input(account, device_id, kid, bytes.fromhex(state_hash_hex)))
+    expected = migration_proof(k, proof_input(account, device_id, kid, bytes.fromhex(state_hash_hex), remaining))
     return hmac.compare_digest(expected.hex(), r["key_proof"])
+
+
+def migration_wire(r):
+    """A report as `key_info.migration` carries it."""
+    return {"kid": r["kid"], "state_hash": r["state_hash"], "remaining": r["remaining"], "key_proof": r["key_proof"]}
 
 
 # ------------------------------------------------------------ the ops
@@ -1343,8 +1355,10 @@ def key_info_ok(text):
         raise ValueError("pending")
     migration = d["migration"]
     if migration is not None:
-        if (not isinstance(migration, dict) or set(migration) != {"kid", "state_hash", "key_proof"} or not kid_ok(migration["kid"])
+        if (not isinstance(migration, dict) or set(migration) != {"kid", "state_hash", "remaining", "key_proof"}
+                or not kid_ok(migration["kid"])
                 or not re.fullmatch(r"[0-9a-f]{64}", str(migration["state_hash"]))
+                or type(migration["remaining"]) is not int or not 0 <= migration["remaining"] <= MAX_REMAINING
                 or not re.fullmatch(r"[0-9a-f]{64}", str(migration["key_proof"]))):
             raise ValueError("migration")
     if current is None:
@@ -1365,7 +1379,7 @@ def key_info_ok(text):
         raise ValueError("need")
     if need == "state" and (lacking is not None or state is not None):
         raise ValueError("need")
-    if need == "on" and (lacking is not None or migration is None):
+    if need == "on" and (lacking is not None or migration is None or migration["remaining"] != 0):
         raise ValueError("need")
 
 
@@ -1560,23 +1574,32 @@ def build():
     s4 = by_name["S4"]
     r1 = report("R1", KID2, s4["state_hash"])
     r2 = report("R2", KID1, by_name["S1"]["state_hash"])
-    reports = {"R1": r1, "R2": r2}
+    # A pass that left 37 rows under projects the host can't name.
+    r3 = report("R3", KID2, s4["state_hash"], remaining=37)
+    reports = {"R1": r1, "R2": r2, "R3": r3}
     report_checks = []
     s1_hash, s4_hash = by_name["S1"]["state_hash"], s4["state_hash"]
-    for name, k_kid, account, device_id, kid, state_hash_hex, want in [
-        ("R1", KID2, ACCOUNT, HOST, KID2, s4_hash, True),
-        ("R1", KID1, ACCOUNT, HOST, KID2, s4_hash, False),
-        ("R1", KID2, ACCOUNT, "host-b", KID2, s4_hash, False),
-        ("R1", KID2, "acct-test-2", HOST, KID2, s4_hash, False),
-        ("R1", KID2, ACCOUNT, HOST, KID2, s1_hash, False),
-        ("R1", KID2, ACCOUNT, HOST, KID1, s4_hash, False),
-        ("R2", KID1, ACCOUNT, HOST, KID1, s1_hash, True),
-        ("R2", KID1, ACCOUNT, HOST, KID2, s4_hash, False),
+    # Each check presents the report with `remaining` (its own, or edited
+    # under the same proof).
+    for name, remaining, k_kid, account, device_id, kid, state_hash_hex, want in [
+        ("R1", 0, KID2, ACCOUNT, HOST, KID2, s4_hash, True),
+        ("R1", 0, KID1, ACCOUNT, HOST, KID2, s4_hash, False),
+        ("R1", 0, KID2, ACCOUNT, "host-b", KID2, s4_hash, False),
+        ("R1", 0, KID2, "acct-test-2", HOST, KID2, s4_hash, False),
+        ("R1", 0, KID2, ACCOUNT, HOST, KID2, s1_hash, False),
+        ("R1", 0, KID2, ACCOUNT, HOST, KID1, s4_hash, False),
+        ("R1", 1, KID2, ACCOUNT, HOST, KID2, s4_hash, False),
+        ("R2", 0, KID1, ACCOUNT, HOST, KID1, s1_hash, True),
+        ("R2", 0, KID1, ACCOUNT, HOST, KID2, s4_hash, False),
+        ("R3", 37, KID2, ACCOUNT, HOST, KID2, s4_hash, True),
+        ("R3", 0, KID2, ACCOUNT, HOST, KID2, s4_hash, False),
+        ("R3", 36, KID2, ACCOUNT, HOST, KID2, s4_hash, False),
+        ("R3", 37, KID1, ACCOUNT, HOST, KID2, s4_hash, False),
     ]:
-        got = verify_report(K[k_kid], account, device_id, kid, state_hash_hex, reports[name])
-        assert got == want
-        report_checks.append({"report": name, "k_kid": k_kid, "account": account, "device_id": device_id,
-                              "kid": kid, "state_hash": state_hash_hex, "verified": got})
+        got = verify_report(K[k_kid], account, device_id, kid, state_hash_hex, reports[name], remaining)
+        assert got == want, (name, remaining, k_kid)
+        report_checks.append({"report": name, "remaining": remaining, "k_kid": k_kid, "account": account,
+                              "device_id": device_id, "kid": kid, "state_hash": state_hash_hex, "verified": got})
 
     books = []
     for name, note, steps in [
@@ -1602,6 +1625,8 @@ def build():
             {"op": "offer_state", "head": 11, "item": "S4"},
             {"op": "status", "head": 11},
             {"op": "keep_migration", "head": 11, "report": "R2"},
+            {"op": "keep_migration", "head": 11, "report": "R3"},
+            {"op": "status", "head": 11},
             {"op": "keep_migration", "head": 11, "report": "R1"},
             {"op": "status", "head": 11},
             {"op": "offer_state", "head": 11, "item": "S5"},
@@ -1692,9 +1717,11 @@ def build():
     # Each book is the one it was built for.
     rotation = books[1]["steps"]
     assert rotation[3]["expect"]["status"]["need"] == "grant" and rotation[3]["expect"]["status"]["state"] is None
-    assert rotation[10]["expect"]["status"]["need"] == "on"
-    assert rotation[12]["expect"]["may_open"] == {KID2: True, KID1: False}
-    assert rotation[13]["expect"] == {"outcome": "refused", "code": "key_conflict"}
+    assert rotation[9]["expect"] == {"result": "kept"}
+    assert rotation[10]["expect"]["status"]["need"] is None, "rows left: no on asked"
+    assert rotation[12]["expect"]["status"]["need"] == "on"
+    assert rotation[14]["expect"]["may_open"] == {KID2: True, KID1: False}
+    assert rotation[15]["expect"] == {"outcome": "refused", "code": "key_conflict"}
     pending = books[2]["steps"]
     assert pending[4]["expect"]["states"] == [["S6", "applied", None]]
     assert pending[9]["expect"]["status"]["state"] == "enabling"
@@ -1734,15 +1761,23 @@ def build():
         {"op": "offer_state", "head": 11, "item": "S4"},
         {"op": "keep_migration", "head": 11, "report": "R1"},
     ], 11)
+    _, rows_left = status_of([
+        {"op": "offer_grant", "head": 11, "item": "G2"},
+        {"op": "offer_state", "head": 11, "item": "S4"},
+        {"op": "keep_migration", "head": 11, "report": "R3"},
+    ], 11)
+    assert rows_left["status"]["need"] is None
     _, locked = status_of([], 11, locked=True)
     assert on_needed["status"]["need"] == "on" and state_needed["status"]["need"] == "state"
-    migration = {"kid": r1["kid"], "state_hash": r1["state_hash"], "key_proof": r1["key_proof"]}
+    migration = migration_wire(r1)
     infos = [
         ("no_key_yet", key_info_message(RE, no_key, None)),
         ("lacking", key_info_message(RE, lacking, None)),
         ("state_needed", key_info_message(RE, state_needed, None)),
         ("on_needed", key_info_message(RE, on_needed, migration)),
         ("locked", key_info_message(RE, locked, None)),
+        ("migrating_with_rows_left", key_info_message(RE, rows_left, migration_wire(r3))),
+        ("migrating_with_the_most_rows_left", key_info_message(RE, rows_left, dict(migration_wire(r3), remaining=MAX_REMAINING))),
     ]
     on_info = infos[3][1]
     lack_info = infos[1][1]
@@ -1796,6 +1831,14 @@ def build():
             ("lacking_while_locked", edited(locked_info, setter(d + ("lacking",), KID2))),
             ("a_migration_without_a_state", edited(edited(on_info, setter(d + ("state",), None)), setter(d + ("need",), None))),
             ("a_migration_of_another_kid", edited(on_info, setter(d + ("migration", "kid"), KID1))),
+            ("need_on_with_rows_left", edited(on_info, setter(d + ("migration", "remaining"), 37))),
+            ("a_migration_without_remaining", edited(on_info, lambda m: m["data"]["migration"].pop("remaining"))),
+            ("a_migration_remaining_negative", edited(on_info, setter(d + ("migration", "remaining"), -1))),
+            ("a_migration_remaining_over_2_53", edited(on_info, setter(d + ("migration", "remaining"), MAX_REMAINING + 1))),
+            ("a_migration_remaining_a_string", edited(on_info, setter(d + ("migration", "remaining"), "37"))),
+            ("a_migration_remaining_a_bool", edited(on_info, setter(d + ("migration", "remaining"), True))),
+            ("a_migration_remaining_null", edited(on_info, setter(d + ("migration", "remaining"), None))),
+            ("a_migration_with_an_extra_field", edited(on_info, setter(d + ("migration", "x"), 1))),
             ("a_state_without_a_current_kid", edited(no_key_info, setter(d + ("state",), {"kid": KID2, "mode": "enabling"}))),
             ("a_need_without_a_current_kid", edited(no_key_info, setter(d + ("need",), "grant"))),
             ("lacking_without_a_current_kid", edited(no_key_info, setter(d + ("lacking",), KID2))),
@@ -1803,7 +1846,8 @@ def build():
             ("pending_negative", edited(on_info, setter(d + ("pending",), -1))),
             ("pending_a_string", edited(on_info, setter(d + ("pending",), "1"))),
             ("pending_a_bool", edited(on_info, setter(d + ("pending",), True))),
-        ], [("pending_a_float", compact(on_info).replace('"pending":0', '"pending":0.5'))]),
+        ], [("pending_a_float", compact(on_info).replace('"pending":0', '"pending":0.5')),
+            ("a_migration_remaining_a_float", compact(on_info).replace('"remaining":0', '"remaining":0.5'))]),
         "key_put": ops_cases("key_put", key_put_ok, [
             ("state_and_grants", put_both),
             ("grants_only", session({"v": 1, "op": "key_put", "id": ID, "grants": [g2w]})),
@@ -1896,7 +1940,7 @@ def build():
         "judgements": judgements,
         "books": books,
         "key_ops": key_ops,
-        "migration_reports": {"reports": [r1, r2], "checks": report_checks},
+        "migration_reports": {"reports": [r1, r2, r3], "checks": report_checks},
     }
 
 

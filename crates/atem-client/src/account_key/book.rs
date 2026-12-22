@@ -217,7 +217,10 @@ pub enum KeyNeed {
     Grant,
     /// The `K` is held, no state counts.
     State,
-    /// `enabling` counts and this host's migration report for it is ready.
+    /// `enabling` counts and this host's migration report for it is ready,
+    /// with nothing left (`remaining` 0): while rows are left a manager
+    /// can't sign `on` (the Station refuses `migration_incomplete`), so none
+    /// is asked.
     On,
 }
 
@@ -793,7 +796,7 @@ impl KeyBook {
             Some(KeyNeed::Grant)
         } else if state.is_none() {
             Some(KeyNeed::State)
-        } else if self.migration(list).is_some() {
+        } else if self.migration(list).is_some_and(|m| m.remaining == 0) {
             Some(KeyNeed::On)
         } else {
             None
@@ -818,7 +821,7 @@ impl KeyBook {
 
     /// `{"v": 1, "account", "applied": [{statement, signature}…],
     /// "pending": [{"kind": "state" | "grant", "item", "code", "kept_at"}…],
-    /// "migration": null | {kid, state_hash, key_proof}, "retired": [kid…]}`:
+    /// "migration": null | {kid, state_hash, remaining, key_proof}, "retired": [kid…]}`:
     /// what the cred agent keeps in `cred/state.json`.
     pub fn to_json(&self) -> Value {
         json!({
@@ -841,7 +844,8 @@ impl KeyBook {
     /// wire, a pending code and a time within 2^53−1 (at most 8), the
     /// retired kids sorted, each once (at most 256). A book that doesn't
     /// read is refused whole (the agent stops `K` only, Atem's reading for
-    /// PR B).
+    /// PR B), but for its migration report: one that doesn't read is
+    /// dropped (the next pass reports again).
     pub fn from_json(value: &Value) -> Option<KeyBook> {
         let o = value.as_object()?;
         if o.len() != 6 || o.get("v")?.as_u64()? != 1 {
@@ -907,9 +911,12 @@ impl KeyBook {
                 kept_at,
             });
         }
+        // A report that doesn't read (one an earlier build kept, before
+        // `remaining`) is dropped, never the book: it is derived, and the
+        // next pass reports again.
         book.migration = match o.get("migration")? {
             Value::Null => None,
-            v => Some(MigrationReport::from_json(v)?),
+            v => MigrationReport::from_json(v),
         };
         Some(book)
     }

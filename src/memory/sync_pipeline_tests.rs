@@ -2061,7 +2061,7 @@ async fn a_migration_seals_full_groups_and_reads_back_page_by_page() {
     let recorder = Recorder::new(device.agent.clone());
     let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
     let client = client_with(&base, &device, recorder.clone());
-    client.migrate_encryption().await.unwrap();
+    client.migrate_encryption(&[]).await.unwrap();
     // The relay's chunks are unchanged: 64 facts, 16 skills per POST.
     let posts = posted_ops(&log);
     assert_eq!(
@@ -2135,7 +2135,7 @@ async fn the_read_back_checks_every_page_while_the_next_one_is_fetched() {
         }),
     );
     let client = client_with(&base, &device, recorder.clone());
-    client.migrate_encryption().await.unwrap();
+    client.migrate_encryption(&[]).await.unwrap();
     mark.store(log.lock().unwrap().len(), Ordering::SeqCst);
     client.verify_encryption_migration().await.unwrap();
     assert!(
@@ -2827,7 +2827,7 @@ async fn a_migration_rewrites_an_empty_skill_file_as_e1_text() {
     rotate(&mut device);
     let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
     let client = client_with(&base, &device, device.agent.clone());
-    client.migrate_encryption().await.unwrap();
+    client.migrate_encryption(&[]).await.unwrap();
     let rewrite = posted_ops(&log)[0][0].clone();
     assert_eq!(rewrite["op"], "rewrite");
     assert_eq!(rewrite["files_encoding"], "e1-text");
@@ -3783,7 +3783,7 @@ async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
     let client = client_with(&base, &device, device.agent.clone());
     let want = "skill bad v2 (global) can't be opened on this device (encrypted field authentication failed), so this can't finish. Remove that version with `atem skill purge bad --version 2`, then try again.";
     client
-        .migrate_encryption()
+        .migrate_encryption(&[])
         .await
         .expect("nothing to rewrite: both are under the kid");
     let error = client
@@ -3806,7 +3806,7 @@ async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
     run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
         .await
         .unwrap();
-    client.migrate_encryption().await.unwrap();
+    client.migrate_encryption(&[]).await.unwrap();
     client.verify_encryption_migration().await.unwrap();
 }
 

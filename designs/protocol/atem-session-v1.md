@@ -4596,7 +4596,7 @@ and key). The relay replies and the notices are checked by
 | `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
 | `unlock_result` | H→C | `re`, `unlock_id`, `outcome`: `accepted`, `recorded`, `refused` or `ended` (R9.15) |
 | `key_get` | C→H | `id` → `key_info{re}` (feature `host.keys`; a custodian at the host's committed head; R9.16; built in the shared core and served by a host with a pinned list) |
-| `key_info` | H→C | `re`, `device_id`, `device_pub` (32 bytes, standard base64), `head{seq, hash}`, `current_kid`, `locked`, `held`, `lacking`, `state` (`{kid, mode}` or `null`), `need` (`grant`, `state`, `on` or `null`), `pending` (0 to 8), `migration` (`{kid, state_hash, key_proof}` or `null`) (R9.16) |
+| `key_info` | H→C | `re`, `device_id`, `device_pub` (32 bytes, standard base64), `head{seq, hash}`, `current_kid`, `locked`, `held`, `lacking`, `state` (`{kid, mode}` or `null`), `need` (`grant`, `state`, `on` or `null`), `pending` (0 to 8), `migration` (`{kid, state_hash, remaining, key_proof}` or `null`) (R9.16) |
 | `key_put` | C→H | `id`, `state?` (an `atem-account-state-v2` wire), `grants` (0 to 8 `atem-grant-v2` wires), at least one item → `key_put_result{re}` (feature `host.keys`; a custodian; R9.16) |
 | `key_put_result` | H→C | `re`, `state?`, `grants`: one `{outcome, code?, detail?}` per item, the grants in the request's order, `outcome` `applied`, `duplicate`, `pending` or `refused` (R9.16) |
 | `host_routes` | C→H | `id`, `host`, `session_id` and `process_gen` (both or neither), `include_workspace?` (`true` or absent: `true` gets `{kind: "workspace_routes"}`, each session `{session_id, process_gen, workspace_id}`, asked only of a host listing `host.routes` and `host.workspaces`; Astation's choice, #120 comment 7476817767) → `host_work_result{re}`, `result` `{kind: "routes", routes: [{id, revision, profile_id, label, sessions: [{session_id, process_gen}]}]}`: the task routes a `work_enqueue` from the caller could name now, at most 64, sorted by `id`, never a route's `principals` (feature `host.routes`, listed with hosting on, in release builds too; the `notify` op: a native member holding `control`, a service or browser grant with `notify`; the host refuses a named session it doesn't have, ended, of another process generation or out of scope `forbidden`; a read; host-work-v1 §4 "Routes for a task composer"; **agreed with Astation, #120 comment 7370905131**) |
@@ -6452,18 +6452,27 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   the current kid when its `K` isn't held; `state` the counting state;
   `need` `grant`, `state`, `on` or `null` (R9.9's hint); `pending` 0 to 8;
   `migration` `null` or the host's report for the counting `enabling`
-  state (`{kid, state_hash, key_proof}`, e2e-encryption.md "The migration
-  report": `key_proof` is over `atem-migration-complete-v2`'s input, whose
-  two fixed fields are `MIGRATION_STORES` = 7, the stores covered as bits,
-  memory 1, skills 2, vault 4, and `MIGRATION_REMAINING` = 0, the rows
-  left). Exactly these fields, and consistent (the host's builder and
+  state (`{kid, state_hash, remaining, key_proof}`, e2e-encryption.md "The
+  migration report": `key_proof` is over `atem-migration-complete-v2`'s
+  input, whose last two fields are `MIGRATION_STORES` = 7, the stores
+  covered as bits, memory 1, skills 2, vault 4, and `remaining`, the rows
+  the pass left). `remaining` is an integer from 0 to 2^53−1: the memory
+  rows and skill versions under projects the host can't name, which the
+  pass leaves as they are (never rewritten or dropped; a host that used
+  those projects, or the project-name directory, finishes them; vault
+  fields carry no project, so a vault migrates whole). The proof binds it;
+  a custodian takes it as given, and the Station refuses `on`
+  (`migration_incomplete`) while a field under an older kid remains.
+  Exactly these fields, and consistent (the host's builder and
   the client's reader alike, **Atem's reading**): with no current kid
   nothing held, lacking, counting, needed or reported; locked: nothing
   held or lacking and no need; `lacking` only the current kid, and
   without it the current kid held; `state` only for the current kid;
   `migration` only beside an `enabling` state of its kid; `need: "grant"`
   only with `lacking`, `state` only with the kid held and no state, `on`
-  only with the kid held and a report. The client also refuses a
+  only with the kid held and a report that left nothing (`remaining` 0:
+  while rows are left the Station refuses `on`, so none is asked). The
+  client also refuses a
   `key_info` naming another device than its welcome's `atem_device_id`
   (**Atem's reading**).
 - **`key_put{id, state?, grants}` → `key_put_result`**: `state` an

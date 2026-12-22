@@ -5681,8 +5681,8 @@ pub fn key_grant_from_json(json: String) -> JsResult<JsValue> {
 }
 
 /// A custodian's check of a host's migration report (`{kid, stateHash,
-/// keyProof}`) with `K` of `kid`, for the `enabling` hashing to
-/// `stateHash` it expects.
+/// remaining, keyProof}`, `remaining` a non-negative safe integer) with `K`
+/// of `kid`, for the `enabling` hashing to `stateHash` it expects.
 #[wasm_bindgen(js_name = keyVerifyMigrationReport)]
 pub fn key_verify_migration_report(
     key: Vec<u8>,
@@ -5698,7 +5698,11 @@ pub fn key_verify_migration_report(
         device_id,
         kid,
         state_hash,
-        io_js(report, &["kid", "stateHash", "keyProof"], "report")?,
+        io_js(
+            report,
+            &["kid", "stateHash", "remaining", "keyProof"],
+            "report",
+        )?,
     ))
 }
 
@@ -5711,9 +5715,11 @@ pub fn key_migration_report(
     device_id: String,
     kid: String,
     state_hash: String,
+    remaining: f64,
 ) -> JsResult<JsValue> {
+    let remaining = ms(remaining).map_err(|_| bad("remaining is a non-negative safe integer"))?;
     ok(crate::account_key::key_migration_report(
-        key, account, device_id, kid, state_hash,
+        key, account, device_id, kid, state_hash, remaining,
     ))
 }
 

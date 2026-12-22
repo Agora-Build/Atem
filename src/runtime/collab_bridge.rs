@@ -138,6 +138,7 @@ fn publication_refused(detail: &str) -> bool {
             | "request_id_reused"
             | collab_context::VAULT_NEEDS_E2E
             | collab_context::VAULT_CREDENTIAL
+            | crate::memory::project_directory::NOT_CONTEXT
     ) || collab::TASK_PROBLEMS.contains(&detail)
         || detail == super::delegated_send_pass::SENDERS_OFF
         || detail.starts_with("ambiguous vault reference")
@@ -2172,5 +2173,18 @@ fn local_task(message: &Message, task_id: &str, target: wire::Target) -> hw::Wor
         prompt: message.text.clone(),
         context: message.context.clone(),
         attachments: vec![],
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    /// A `--vault` naming Atem's project-name directory is refused for
+    /// good, never retried (review of #312, M3).
+    #[test]
+    fn the_directory_as_context_is_refused_not_retried() {
+        assert!(super::publication_refused(
+            crate::memory::project_directory::NOT_CONTEXT
+        ));
+        assert!(!super::publication_refused("relay unreachable"));
     }
 }

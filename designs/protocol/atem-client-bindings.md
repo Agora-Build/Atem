@@ -1439,11 +1439,16 @@ kid)` (the seal's HPKE `info`); the wires `key_state_to_json`,
 strictly); `key_verify_migration_report(key, account, device_id, kid,
 state_hash, report)`:
 a custodian holding the kid's `K` checks a host's `key_info.migration`
-(`KeyMigrationReport{kid, state_hash, key_proof}`, constant time) before
-it signs `on`, against the `enabling` it expects (`kid` and `state_hash`,
-64 lowercase hex: from `key_info.state` and the statement it signed or
-read; a report of another kid or state is `false` whatever its proof).
-`key_migration_report` computes one: host role and vectors only (features
+(`KeyMigrationReport{kid, state_hash, remaining, key_proof}`, constant
+time) before it signs `on`, against the `enabling` it expects (`kid` and
+`state_hash`, 64 lowercase hex: from `key_info.state` and the statement it
+signed or read; a report of another kid or state is `false` whatever its
+proof). `remaining` (Swift `UInt64`, Kotlin `ULong`, JS a non-negative
+safe integer; at most 2^53−1, else `Keys{malformed}`) is the rows the
+host's pass left under projects it can't name: the proof binds it, and the
+custodian takes it as given (the Station refuses `on` while a field under
+an older kid remains). `key_migration_report(key, account, device_id, kid,
+state_hash, remaining)` computes one: host role and vectors only (features
 `host`, `test-vectors`), never in an app package.
 
 **The `host.keys` ops** (session-v1 R9.16): `keys_allowed(features)`;
@@ -1489,7 +1494,7 @@ keeps it (a resolved hint dominates its episode's opens in either order:
 only). Answer an open hint by opening a channel to the host, `key_get`,
 then what `need` asks: `grant` a grant of `lacking`, `state` an
 `enabling` (or `on`) of `current_kid`, `on` a checked migration report's
-`on`. The host's builders (`sign_key_hint`, `sign_key_resolved_hint`,
+`on` (asked only for a report that left nothing, `remaining` 0). The host's builders (`sign_key_hint`, `sign_key_resolved_hint`,
 `sign_key_hint_with_ikm`) are feature `host`, never in an app build.
 
 Adding `SigningPurpose.KeyState` and `KeyGrant`, the `SignLabelKind`s

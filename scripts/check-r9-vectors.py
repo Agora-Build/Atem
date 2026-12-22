@@ -3366,8 +3366,10 @@ def key_op_ok(op, text):
             return False
         if not (isinstance(d["pending"], int) and not isinstance(d["pending"], bool) and 0 <= d["pending"] <= 8):
             return False
-        if mig is not None and not (isinstance(mig, dict) and sorted(mig) == ["key_proof", "kid", "state_hash"] and _kid(mig["kid"])
+        if mig is not None and not (isinstance(mig, dict) and sorted(mig) == ["key_proof", "kid", "remaining", "state_hash"] and _kid(mig["kid"])
                                     and isinstance(mig["state_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", mig["state_hash"])
+                                    and isinstance(mig["remaining"], int) and not isinstance(mig["remaining"], bool)
+                                    and 0 <= mig["remaining"] <= 2 ** 53 - 1
                                     and isinstance(mig["key_proof"], str) and re.fullmatch(r"[0-9a-f]{64}", mig["key_proof"])):
             return False
         if cur is None:
@@ -3380,7 +3382,7 @@ def key_op_ok(op, text):
             mig is None or (st is not None and st["mode"] == "enabling" and st["kid"] == mig["kid"]),
             need != "grant" or lack is not None,
             need != "state" or (lack is None and st is None),
-            need != "on" or (lack is None and mig is not None),
+            need != "on" or (lack is None and mig is not None and mig["remaining"] == 0),
         ]
         return all(rules)
     raise ValueError(op)
@@ -3521,14 +3523,16 @@ def check_key_ops(file, data, report, context):
     with report.case(file, "statements and grants: coverage") as case:
         case.check(signed >= 20, f"{signed} signatures checked")
         case.check(opened_count >= 8, f"{opened_count} seals opened")
-    # The migration proof's fixed fields: the stores it covers, as bits
-    # (memory 1, skills with their history 2, vault with its history 4), and
-    # the rows it says are left.
+    # The migration proof's fixed field: the stores it covers, as bits
+    # (memory 1, skills with their history 2, vault with its history 4); then
+    # the rows the report says are left (under projects the host can't name),
+    # its own `remaining`, 0 to 2^53-1, which a custodian takes as given.
     MIGRATION_STORES = 1 | 2 | 4
-    MIGRATION_REMAINING = 0
     for r in data["migration_reports"]["reports"]:
         with report.case(file, f"migration report {r['name']}") as case:
-            data_ = enc(["atem-migration-complete-v2", r["account"], r["device_id"], r["kid"], unhex(r["state_hash"]), u64(MIGRATION_STORES), u64(MIGRATION_REMAINING)])
+            case.check(isinstance(r["remaining"], int) and not isinstance(r["remaining"], bool)
+                       and 0 <= r["remaining"] <= 2 ** 53 - 1, "remaining is 0 to 2^53-1")
+            data_ = enc(["atem-migration-complete-v2", r["account"], r["device_id"], r["kid"], unhex(r["state_hash"]), u64(MIGRATION_STORES), u64(r["remaining"])])
             case.equal(data_.hex(), r["proof_input_hex"], "proof_input")
             k = unhex(data["inputs"]["k"][r["kid"]]["secret"])
             derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"atem-migration-proof-v1").derive(k)
@@ -3539,8 +3543,10 @@ def check_key_ops(file, data, report, context):
             r = reports[c["report"]]
             k = unhex(data["inputs"]["k"][c["k_kid"]]["secret"])
             derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"atem-migration-proof-v1").derive(k)
+            # The report as presented: its kid, hash and proof, with the
+            # check's `remaining` (its own, or edited under the same proof).
             proof = hmac.new(derived, enc(["atem-migration-complete-v2", c["account"], c["device_id"], c["kid"], unhex(c["state_hash"]),
-                                           u64(MIGRATION_STORES), u64(MIGRATION_REMAINING)]), hashlib.sha256).hexdigest()
+                                           u64(MIGRATION_STORES), u64(c["remaining"])]), hashlib.sha256).hexdigest()
             verified = r["kid"] == c["kid"] and r["state_hash"] == c["state_hash"] and hmac.compare_digest(proof, r["key_proof"])
             case.equal(verified, c["verified"], "the report answers the expected enabling and K proves it")
 

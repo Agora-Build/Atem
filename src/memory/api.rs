@@ -17,6 +17,15 @@ use crate::memory::crypto::{
 
 pub const PULL_LIMIT: u32 = 200;
 
+/// What a migration's rewrite did (`KnowledgeClient::migrate_encryption`):
+/// the rows it left under projects this host can't name, and the digest of
+/// the project names it named rows with (`EncryptionContext::names_digest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rewritten {
+    pub left: u64,
+    pub names: atem_client::encoding::Hash32,
+}
+
 /// What an encryption migration rewrites on the relay, per batch POST.
 #[derive(Clone, Copy)]
 enum Rewrite {
@@ -773,11 +782,33 @@ impl KnowledgeClient {
     }
 
     /// Names what it can of the pulled project hashes `hashes`, hashing and
-    /// recording `current` (the checkout a sync runs in) and the projects it
-    /// knows first. See `EncryptionContext::learn_project_names`.
-    pub async fn learn_project_names(&self, hashes: Vec<String>, current: Option<String>) -> Result<ProjectNaming, ApiError> {
+    /// recording `current` (the checkout a sync runs in), the projects it
+    /// knows and those of the project-name directory (`known`) first. See
+    /// `EncryptionContext::learn_project_names`.
+    pub async fn learn_project_names(&self, hashes: Vec<String>, current: Option<String>, known: Vec<String>) -> Result<ProjectNaming, ApiError> {
         let encryption = self.encryption().await?;
-        encryption.blocking(move |encryption| encryption.learn_project_names(&hashes, current.as_deref())).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.learn_project_names(&hashes, current.as_deref(), &known)).await.map_err(ApiError::from)
+    }
+
+    /// The vault client of this client's account and profile, for the
+    /// project-name directory (`project_directory`); none for the tests'
+    /// plain baseline.
+    pub(crate) fn vault(&self) -> Option<crate::vault_client::VaultClient> {
+        #[cfg(test)]
+        if self.plain_for_test.is_some() {
+            return None;
+        }
+        let vault = crate::vault_client::VaultClient::with_http(
+            self.base.clone(),
+            self.client_id.clone(),
+            self.session_id.clone(),
+            self.astation_id.clone(),
+            self.http.clone(),
+        );
+        Some(match &self.encryption_with {
+            Some((paths, agent)) => vault.with_encryption(paths.clone(), agent.clone()),
+            None => vault,
+        })
     }
 
     /// A skill's history, newest first (no files).
@@ -804,29 +835,42 @@ impl KnowledgeClient {
 
     /// Read every returned historical row back and authenticate its migrated
     /// fields, page by page, each page checked while the next one is fetched.
-    pub async fn verify_encryption_migration(&self) -> Result<(), ApiError> {
+    /// The rows a pass leaves (not under the kid, under a project this host
+    /// can't name: `left`) are counted, not checked: the count is the
+    /// report's `remaining`. A row under the kid whose project this host
+    /// can't name is checked like any other (its content opened, its project
+    /// kept as the hash).
+    pub async fn verify_encryption_migration(&self) -> Result<u64, ApiError> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| ApiError::Encryption("migration key is missing".into()))?;
         let encryption = &encryption;
-        self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
+        let memories = self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
                 // A row the relay served in plain text, or under a retired
                 // or unlisted kid, is never read (the migration skipped it).
                 let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(row)).collect();
+                let names = context.project_names()?;
+                let (left, page): (Vec<Memory>, Vec<Memory>) = page.into_iter().partition(|row| {
+                    !crate::memory::crypto::memory_under_kid(row, &kid) && context.leaves(&names, &row.project)
+                });
                 for row in &page {
                     for (value, prefix) in [(&row.content, "e1"), (&row.project, "h1"), (&row.content_hash, "h1")] {
                         crate::memory::migration::verify_field(value, prefix, context.mode, &kid)?;
                     }
                 }
-                context.decrypt_memories(page)?;
-                Ok(())
+                context.decrypt_pulled_memories(page)?;
+                Ok(left.len() as u64)
             })
         }).await?;
-        self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
+        let skills = self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
                 let page: Vec<Skill> = page.into_iter().filter(|row| !context.skips_skill(row)).collect();
+                let names = context.project_names()?;
+                let (left, page): (Vec<Skill>, Vec<Skill>) = page.into_iter().partition(|row| {
+                    !crate::memory::crypto::skill_under_kid(row, &kid) && context.leaves(&names, &row.project)
+                });
                 for row in &page {
                     for value in [&row.project, &row.content_hash] {
                         crate::memory::migration::verify_field(value, "h1", context.mode, &kid)?;
@@ -836,36 +880,39 @@ impl KnowledgeClient {
                         crate::memory::migration::verify_field(std::str::from_utf8(content)?, "e1", context.mode, &kid)?;
                     }
                 }
-                context.decrypt_skills(page)?;
-                Ok(())
+                context.decrypt_pulled_skills(page)?;
+                Ok(left.len() as u64)
             })
-        }).await
+        }).await?;
+        Ok(memories + skills)
     }
 
     /// Reads one kind back from the start, checking each page (`check`)
     /// while the next one is fetched (F2); a failed check or request stops
-    /// it, and a page that doesn't move the cursor is an error.
-    async fn read_back<R, F, FF, C, CF>(&self, fetch: F, seq: fn(&R) -> i64, check: C) -> Result<(), ApiError>
+    /// it, and a page that doesn't move the cursor is an error. The sum of
+    /// what the checks counted.
+    async fn read_back<R, F, FF, C, CF>(&self, fetch: F, seq: fn(&R) -> i64, check: C) -> Result<u64, ApiError>
     where
         F: Fn(i64) -> FF,
         FF: Future<Output = Result<Vec<R>, ApiError>>,
         C: Fn(Vec<R>) -> CF,
-        CF: Future<Output = anyhow::Result<()>>,
+        CF: Future<Output = anyhow::Result<u64>>,
     {
         let mut since = 0;
+        let mut counted = 0;
         let mut page = fetch(since).await?;
         loop {
             let count = page.len();
             let next = page.iter().map(seq).max().unwrap_or(since);
             if count < PULL_LIMIT as usize {
-                return Ok(check(page).await?);
+                return Ok(counted + check(page).await?);
             }
             if next <= since {
                 check(page).await?;
                 return Err(ApiError::Encryption("migration verification cursor did not advance".into()));
             }
             let (checked, fetched) = tokio::join!(check(page), fetch(next));
-            checked?;
+            counted += checked?;
             page = fetched?;
             since = next;
         }
@@ -873,11 +920,19 @@ impl KnowledgeClient {
 
     /// Snapshot every historical row before rewriting any of them. Rewrites
     /// allocate fresh sequence values, so interleaving pull and rewrite could
-    /// otherwise keep rediscovering our own migration writes.
-    pub async fn migrate_encryption(&self) -> Result<(), ApiError> {
+    /// otherwise keep rediscovering our own migration writes. A row under a
+    /// project this host can't name, even after learning (`learn_names`:
+    /// the project keys it knows hashed under the row's kid), is left as it
+    /// is, never rewritten or dropped: the rows left, counted (the
+    /// read-back counts them again for the report). `known`: the
+    /// project-name directory's names, hashed under the rows' kids too. A
+    /// row under a listed kid this host doesn't hold isn't left: it fails the
+    /// pass (`EncryptionContext::leaves`).
+    pub async fn migrate_encryption(&self, known: &[String]) -> Result<Rewritten, ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
-            return Ok(());
+            let names = encryption.names_digest(&encryption.project_names()?);
+            return Ok(Rewritten { left: 0, names });
         }
 
         let mut memories = Vec::new();
@@ -922,6 +977,21 @@ impl KnowledgeClient {
             memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
             skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
         }
+        // The rows under a project this host can't name stay as they are.
+        let known = known.to_vec();
+        let (memories, skills, left, digest) = encryption.blocking(move |context| {
+            let projects = memories.iter().map(|row| row.project.as_str())
+                .chain(skills.iter().map(|row| row.project.as_str()));
+            let names = context.learn_names(projects, &known)?;
+            let (left_memories, memories): (Vec<Memory>, Vec<Memory>) =
+                memories.into_iter().partition(|row| context.leaves(&names, &row.project));
+            let (left_skills, skills): (Vec<Skill>, Vec<Skill>) =
+                skills.into_iter().partition(|row| context.leaves(&names, &row.project));
+            // The names as this pass named rows with them: a name recorded
+            // after this (a sync's, during the pass) makes the next check run.
+            let digest = context.names_digest(&names);
+            Ok((memories, skills, (left_memories.len() + left_skills.len()) as u64, digest))
+        }).await?;
 
         let none = Cost::default();
         self.rewrite_all(&encryption, memories, Rewrite::Memory,
@@ -934,7 +1004,8 @@ impl KnowledgeClient {
             },
             rewritten_skills,
         )
-        .await
+        .await?;
+        Ok(Rewritten { left, names: digest })
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST, in order.

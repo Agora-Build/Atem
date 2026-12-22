@@ -82,6 +82,23 @@ impl ProjectNames {
             .map(String::as_str)
     }
 
+    /// Every `(kid, project)` `account` records a hash for: what
+    /// `EncryptionContext::learn_names` skips, built once per call.
+    pub fn hashed(&self, account: &str) -> std::collections::HashSet<(String, String)> {
+        self.accounts
+            .get(account)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|(hash, name)| {
+                        atem_client::project::kid_of_project_hash(hash)
+                            .map(|kid| (kid.to_owned(), name.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Whether `account` records a hash of `project` under the key `kid`.
     pub fn hashed_under(&self, account: &str, kid: &str, project: &str) -> bool {
         let prefix = format!("h1.{kid}.");

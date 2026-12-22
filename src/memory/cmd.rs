@@ -234,7 +234,7 @@ async fn best_effort_sync_report(store: &Store, ctx: &Ctx) -> Vec<ReportLine> {
     if let Err(PairingProblem::NotVerified) = &c {
         eprintln!("note: {}", crate::memory::crypto::NOT_VERIFIED);
     }
-    match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: false }).await {
+    match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: false, directory: true }).await {
         Ok(out) => {
             for n in &out.notes {
                 eprintln!("note: {}", n);
@@ -523,7 +523,7 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     if let Err(PairingProblem::NotVerified) = &c {
         bail!(crate::memory::crypto::NOT_VERIFIED);
     }
-    let opts = SyncOptions { harvest: !no_harvest && harvest_enabled() };
+    let opts = SyncOptions { harvest: !no_harvest && harvest_enabled(), directory: true };
     let out = sync::run_sync(&store, c.as_ref().ok(), &ctx, &opts).await?;
     print_outcome(&out, c.as_ref().err(), crate::status::current_profile_paired());
     Ok(())

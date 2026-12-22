@@ -1473,7 +1473,7 @@ async fn sync_run(
         &store,
         Some(&knowledge),
         &ctx,
-        &SyncOptions { harvest: false },
+        &SyncOptions { harvest: false, directory: false },
     )
     .await
     .unwrap();
@@ -1615,7 +1615,136 @@ async fn perf_2b_sync_cycle_in_memory_store() {
     .await;
 }
 
-/// The 1-minute load average (Linux; `None` elsewhere).
+/// A sync's wall time, HTTP requests, `Crypt` requests and bytes up and
+/// down (`directory_sync`).
+type DirectoryRun = (Duration, usize, usize, usize, usize);
+
+/// One sync of `store` through `knowledge` with the project-name directory
+/// on or off, 10 facts queued first: its wall time, the relay's requests
+/// and bytes, and the `Crypt` requests.
+async fn directory_sync(
+    relay: &Relay,
+    knowledge: &KnowledgeClient,
+    counts: &Counts,
+    store: &Store,
+    ctx: &Ctx,
+    base: usize,
+    directory: bool,
+) -> DirectoryRun {
+    store
+        .in_transaction(|| {
+            for memory in (base..base + 10).map(fact) {
+                store.upsert_memory(&memory)?;
+                store.enqueue(&PendingOp::AddMemory { memory })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    relay.reset_counters();
+    counts.reset();
+    let start = Instant::now();
+    let out = run_sync(
+        store,
+        Some(knowledge),
+        ctx,
+        &SyncOptions {
+            harvest: false,
+            directory,
+        },
+    )
+    .await
+    .unwrap();
+    let total = start.elapsed();
+    assert!(!out.relay_error && !out.offline, "{:?}", out.notes);
+    let (http, up, down) = relay.traffic();
+    (total, http, counts.crypts.load(Ordering::SeqCst), up, down)
+}
+
+/// The project-name directory's part of a sync (review of #312, I3), the
+/// agent as shipped (`Production`), in-memory store, each sync pushing 10
+/// facts: no directory; the first publication of the P names this host
+/// records (one
+/// `Crypt` batch, 8 posts in flight); the steady state (the store's mark:
+/// no directory request); and a pull that met a hash this host can't name
+/// (the directory read, nothing to add). Medians; then the same with the
+/// relay answering after 20 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn perf_2d_the_project_name_directory() {
+    let (_profile, _scope) = crate::test_profile::temp();
+    let relay = Relay::start();
+    let profiles = Profiles::new(EncryptionMode::On);
+    let scratch = tempfile::tempdir().unwrap();
+    println!(
+        "\n## 2d. The project-name directory in a sync (Production agent, in-memory store, 10 facts pushed per sync), medians"
+    );
+    println!(
+        "| latency ms | names P | case | total ms | added vs no directory ms | HTTP reqs | Crypt reqs | up KiB | down KiB |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for (latency, reps, sizes) in [(0u64, 9usize, &[10usize, 60][..]), (20, 5, &[60][..])] {
+        relay.set_latency(Duration::from_millis(latency));
+        for &names in sizes {
+            let recorded: Vec<String> =
+                (0..names).map(|i| format!("github.com/agora/perf-{i:03}")).collect();
+            let context = profiles.context(Mode::Production);
+            context.wire_projects(&recorded).unwrap();
+            // Those, and the facts' own project: at most `MAX_ADD`, so one
+            // sync publishes them all.
+            let names = context.recorded_projects().unwrap().len();
+            assert!(names <= crate::memory::project_directory::MAX_ADD);
+            let mut rows: BTreeMap<&str, Vec<DirectoryRun>> = BTreeMap::new();
+            for rep in 0..reps {
+                relay.reset();
+                let (paths, agent, _) = profiles.agent(Mode::Production);
+                let (agent, counts) = metered(agent);
+                let knowledge = relay.knowledge(&paths, agent);
+                let store = Store::open_in_memory().unwrap();
+                let ctx = Ctx {
+                    home: agents_home(&scratch.path().join(format!("{latency}-{names}-{rep}"))),
+                    repo: None,
+                    atem_id: "atem-perf".into(),
+                    allow_tracked: false,
+                };
+                let run = |base, directory| directory_sync(&relay, &knowledge, &counts, &store, &ctx, base, directory);
+                rows.entry("1 no directory").or_default().push(run(0, false).await);
+                rows.entry("2 first publication").or_default().push(run(10, true).await);
+                rows.entry("3 steady (marked)").or_default().push(run(20, true).await);
+                // A fact under a project hash this host can't name.
+                {
+                    let mut unnamed = profiles
+                        .context(Mode::Production)
+                        .encrypt_memories(vec![fact(1_000_000 + rep)])
+                        .unwrap()
+                        .remove(0);
+                    unnamed.project = format!("h1.{KID}.{:064x}", rep + 1);
+                    relay.data.lock().unwrap().put_memory(unnamed);
+                }
+                rows.entry("4 pull met an unnamed hash").or_default().push(run(30, true).await);
+            }
+            let median = |runs: &[DirectoryRun]| {
+                let mut runs = runs.to_vec();
+                runs.sort_by_key(|run| run.0);
+                runs[runs.len() / 2]
+            };
+            let base = median(&rows["1 no directory"]).0;
+            for (case, runs) in &rows {
+                let (total, http, crypts, up, down) = median(runs);
+                println!(
+                    "| {latency} | {names} | {} | {:.1} | {:+.1} | {http} | {crypts} | {:.1} | {:.1} |",
+                    &case[2..],
+                    ms(total),
+                    (total.as_secs_f64() - base.as_secs_f64()) * 1e3,
+                    up as f64 / 1024.0,
+                    down as f64 / 1024.0
+                );
+            }
+        }
+    }
+    relay.set_latency(Duration::ZERO);
+}
+
+/// The 1-minute load average (Linux; `None` elsewhere)./// The 1-minute load average (Linux; `None` elsewhere).
 fn load_1min() -> Option<f64> {
     std::fs::read_to_string("/proc/loadavg")
         .ok()?
@@ -1898,7 +2027,7 @@ async fn migrate_run(
     relay.reset_counters();
     let crypts = || counts.crypts.load(Ordering::SeqCst);
     let start = Instant::now();
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     let knowledge_t = start.elapsed();
     let rewrite_crypts = crypts();
     let start = Instant::now();

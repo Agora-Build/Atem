@@ -37,8 +37,8 @@ pub use book::{
     MAX_RETIRED, Outcome, PENDING_TTL_MS, PendingItem, PendingKind, Rejudged,
 };
 pub use report::{
-    MIGRATION_REMAINING, MIGRATION_STORES, MigrationReport, STORE_MEMORY, STORE_SKILLS,
-    STORE_VAULT, migration_proof, migration_proof_input, migration_report, verify_migration_report,
+    MAX_REMAINING, MIGRATION_STORES, MigrationReport, STORE_MEMORY, STORE_SKILLS, STORE_VAULT,
+    migration_proof, migration_proof_input, migration_report, verify_migration_report,
 };
 #[cfg(feature = "test-vectors")]
 pub use sign::key_grant_request_with_ikm;

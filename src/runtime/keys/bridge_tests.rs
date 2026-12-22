@@ -88,13 +88,22 @@ struct Reporting {
 }
 
 impl crate::runtime::keys::Migrator for Reporting {
-    fn migrate(&self) -> Result<Option<atem_client::account_key::MigrationReport>, String> {
+    fn migrate(
+        &self,
+        _: Option<&crate::memory::migration::PassInputs>,
+    ) -> Result<crate::memory::migration::Migrated, String> {
         if *self.fail.lock().unwrap() {
             return Err("the relay refused the session".into());
         }
         self.agent
-            .migration_report(KID)
-            .map(Some)
+            .migration_report(KID, 0)
+            .map(|report| crate::memory::migration::Migrated::Reported {
+                report,
+                inputs: crate::memory::migration::PassInputs {
+                    names: atem_client::encoding::Hash32([0; 32]),
+                    directory: None,
+                },
+            })
             .map_err(|e| format!("{e:#}"))
     }
 }

@@ -148,10 +148,14 @@ data_enum! {
 io_record! {
     /// A host's migration report (`key_info.migration`): the kid, the
     /// `enabling` statement's hash and the proof of `K` (64 lowercase hex
-    /// each).
+    /// each), and the rows the pass left (`remaining`, 0 to 2^53−1: memory
+    /// rows and skill versions under a project the host can't name; a host
+    /// that can, or the project-name directory, finishes them). The proof
+    /// binds `remaining`; a custodian takes it as given.
     pub struct KeyMigrationReport {
         pub kid: String,
         pub state_hash: String,
+        pub remaining: u64,
         pub key_proof: String,
     }
 }
@@ -248,15 +252,18 @@ fn signed_info(s: CoreSigned) -> KeySigned {
 
 fn report_of(r: &KeyMigrationReport) -> Result<MigrationReport> {
     MigrationReport::from_json(&serde_json::json!({
-        "kid": r.kid, "state_hash": r.state_hash, "key_proof": r.key_proof,
+        "kid": r.kid, "state_hash": r.state_hash, "remaining": r.remaining, "key_proof": r.key_proof,
     }))
-    .ok_or_else(|| keys_malformed("a migration report is {kid, state_hash, key_proof}"))
+    .ok_or_else(|| {
+        keys_malformed("a migration report is {kid, state_hash, remaining (at most 2^53-1), key_proof}")
+    })
 }
 
 fn report_info(r: &MigrationReport) -> KeyMigrationReport {
     KeyMigrationReport {
         kid: r.kid.clone(),
         state_hash: r.state_hash.to_hex(),
+        remaining: r.remaining,
         key_proof: atem_client::encoding::hex(&r.key_proof),
     }
 }
@@ -533,8 +540,11 @@ pub fn key_grant_from_json(json: String) -> Result<KeyGrantWire> {
 /// (constant time): the report answers exactly the `enabling` the custodian
 /// expects (`kid`, and `state_hash`, 64 lowercase hex, the SHA-256 of that
 /// statement's bytes: from `key_info.state` and the statement it signed or
-/// read), and its proof is the one `K` gives for this account and host.
-/// Sign `on` only after it holds.
+/// read), and its proof is the one `K` gives for this account and host and
+/// the report's own `remaining`, which the custodian takes as given (the
+/// Station refuses `on` while a field under an older kid remains). Sign
+/// `on` only after it holds and `remaining` is 0 (a host asks `on` only
+/// then).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn key_verify_migration_report(
     key: Vec<u8>,
@@ -559,7 +569,8 @@ pub fn key_verify_migration_report(
 
 /// Host role and vectors (features `host`, `test-vectors`; never in an app
 /// package): the migration report for `kid` under the `enabling` statement
-/// hashing to `state_hash` (64 lowercase hex), with that kid's `K`.
+/// hashing to `state_hash` (64 lowercase hex), with that kid's `K`, saying
+/// it left `remaining` rows (at most 2^53−1).
 #[cfg(any(feature = "host", feature = "test-vectors"))]
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn key_migration_report(
@@ -568,16 +579,21 @@ pub fn key_migration_report(
     device_id: String,
     kid: String,
     state_hash: String,
+    remaining: u64,
 ) -> Result<KeyMigrationReport> {
     let key = Zeroizing::new(bytes32(&key, "a K")?);
     let state_hash = Hash32::from_hex(&state_hash)
         .map_err(|_| keys_malformed("state_hash is 64 lowercase hex"))?;
+    if remaining > core::MAX_REMAINING {
+        return Err(keys_malformed("remaining is at most 2^53-1"));
+    }
     Ok(report_info(&core::migration_report(
         &key,
         &account,
         &device_id,
         &kid,
         &state_hash,
+        remaining,
     )))
 }
 

@@ -8,6 +8,7 @@
 //! `encryptionMigrationComplete`.
 use anyhow::{Result, anyhow, bail};
 use atem_client::account_key::MigrationReport;
+use atem_client::encoding::Hash32;
 use std::sync::Arc;
 
 use crate::memory::cred_agent::CredAgentApi;
@@ -39,18 +40,59 @@ pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> Arc<tokio::sync:
     locks.entry(cred.dir.clone()).or_default().clone()
 }
 
+/// What a pass that left rows named them with: a digest of the names
+/// `project_names.json` records for the account after the pass, and of the
+/// project-name directory's names as the pass read them (`None`: it didn't
+/// read). A later pass can name more only once one of them changed (or the
+/// device list did: the runtime's part).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassInputs {
+    pub names: Hash32,
+    pub directory: Option<Hash32>,
+}
+
+/// What [`migrate_and_report`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Migrated {
+    /// No `enabling` state counts: nothing to migrate.
+    Nothing,
+    /// Asked to skip a pass that couldn't name more rows than the last one
+    /// (`unchanged`): neither the names this host records nor the
+    /// directory's changed since. Only the directory was read.
+    Unchanged,
+    /// A pass ran and the agent keeps its report; what it named rows with.
+    Reported {
+        report: MigrationReport,
+        inputs: PassInputs,
+    },
+}
+
+/// The digest of `names` (sorted, each once) as [`PassInputs`] keeps it.
+pub fn names_digest<'a>(names: impl IntoIterator<Item = &'a str>) -> Hash32 {
+    let names: std::collections::BTreeSet<&str> = names.into_iter().collect();
+    let joined: Vec<u8> = names
+        .into_iter()
+        .flat_map(|name| atem_client::encoding::enc(&[name.as_bytes()]))
+        .collect();
+    Hash32::of(&joined)
+}
+
 /// This host's migration under the counting `enabling` state of
 /// `astation_id`'s account (`crypto::migrate_account_in`: every row moved
-/// under its kid, then read back), one at a time per profile, then the
-/// agent's report of it, kept in its key book. `None` when no `enabling`
-/// state counts (nothing to migrate). A pass under a kid that moved stops
+/// under its kid, then read back, but for the rows under a project this
+/// host can't name, left and counted), one at a time per profile, then the
+/// agent's report of it (`remaining` the rows left), kept in its key book.
+/// With `unchanged` (the last pass left rows and nothing else moved), the
+/// pass runs only if the names it could name rows with changed since
+/// ([`Migrated::Unchanged`] otherwise). A pass under a kid that moved stops
 /// (`crypto::KEY_CHANGED`), and the agent refuses a report for a state that
 /// no longer counts (`cred_agent::MIGRATION_STALE`): either is an error.
 pub async fn migrate_and_report(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<Option<MigrationReport>> {
+    unchanged: Option<&PassInputs>,
+) -> Result<Migrated> {
     let lock = migration_lock(&src.paths.cred);
     let _one = lock.lock_owned().await;
     let kid = {
@@ -69,15 +111,24 @@ pub async fn migrate_and_report(
         .await?
     };
     let Some(kid) = kid else {
-        return Ok(None);
+        return Ok(Migrated::Nothing);
     };
-    if !crate::memory::crypto::migrate_account_in(astation_id, src, agent.clone()).await? {
-        return Ok(None);
-    }
-    let report = crate::memory::cred_agent::blocking(move || agent.migration_report(&kid))
+    let (left, inputs) = match crate::memory::crypto::migrate_account_in(
+        astation_id,
+        src,
+        agent.clone(),
+        unchanged,
+    )
+    .await?
+    {
+        None => return Ok(Migrated::Nothing),
+        Some(crate::memory::crypto::Pass::Unchanged) => return Ok(Migrated::Unchanged),
+        Some(crate::memory::crypto::Pass::Done { left, inputs }) => (left, inputs),
+    };
+    let report = crate::memory::cred_agent::blocking(move || agent.migration_report(&kid, left))
         .await
         .map_err(|error| anyhow!("the migration report wasn't kept: {error:#}"))?;
-    Ok(Some(report))
+    Ok(Migrated::Reported { report, inputs })
 }
 
 #[cfg(test)]
@@ -116,7 +167,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut device = UnlockedDevice::new(directory.path());
         device.set_key(EncryptionMode::Enabling, "0123abcd", [0x99; 32]);
-        let report = device.agent.migration_report("0123abcd").unwrap();
+        let report = device.agent.migration_report("0123abcd", 0).unwrap();
         let enabling = crate::memory::fake_astation::signed_state(
             &device.paths,
             &device.server.astation,
@@ -129,6 +180,7 @@ mod tests {
             DEVICE_ID,
             "0123abcd",
             &state_hash(&enabling.statement),
+            0,
         );
         assert_eq!(report.key_proof, expected.key_proof);
         assert_eq!(report.kid, "0123abcd");
@@ -136,7 +188,7 @@ mod tests {
         assert_eq!(status.migration, Some(report.clone()), "served in key_info");
         assert_eq!(status.status.need, Some(KeyNeed::On));
         assert_eq!(
-            code(device.agent.migration_report("89abcdef").unwrap_err()).as_deref(),
+            code(device.agent.migration_report("89abcdef", 0).unwrap_err()).as_deref(),
             Some(MIGRATION_STALE)
         );
         // `on` answers it: no report served, no need.
@@ -145,16 +197,16 @@ mod tests {
         assert_eq!(status.migration, None);
         assert_eq!(status.status.need, None);
         assert_eq!(
-            code(device.agent.migration_report("0123abcd").unwrap_err()).as_deref(),
+            code(device.agent.migration_report("0123abcd", 0).unwrap_err()).as_deref(),
             Some(MIGRATION_STALE)
         );
         // A replaced kid: the pass under the old one reports nothing.
         device.set_key(EncryptionMode::Enabling, "89abcdef", [0x77; 32]);
         assert_eq!(
-            code(device.agent.migration_report("0123abcd").unwrap_err()).as_deref(),
+            code(device.agent.migration_report("0123abcd", 0).unwrap_err()).as_deref(),
             Some(MIGRATION_STALE)
         );
         device.agent.lock_keys().unwrap();
-        assert!(device.agent.migration_report("89abcdef").is_err());
+        assert!(device.agent.migration_report("89abcdef", 0).is_err());
     }
 }

@@ -26,12 +26,18 @@ pub(crate) struct RelayState {
     pub(crate) vault_summary: String,
     pub(crate) vault_entries: Vec<Value>,
     pub(crate) next_seq: i64,
+    /// The vaults beside `v-test`, by id: their summary and entries (the
+    /// project-name directory, made and written through the vault API).
+    pub(crate) vaults: BTreeMap<String, (String, Vec<Value>)>,
+    /// The vault lists served (`GET /api/vault`): what reading the
+    /// project-name directory costs first.
+    pub(crate) vault_lists: usize,
 }
 
 impl RelayState {
     /// A relay that stores nothing yet.
     pub(crate) fn empty() -> Self {
-        Self { memories: Vec::new(), skills: Vec::new(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1 }
+        Self { memories: Vec::new(), skills: Vec::new(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1, vaults: BTreeMap::new(), vault_lists: 0 }
     }
 
     pub(crate) fn seeded() -> Self {
@@ -77,6 +83,8 @@ impl RelayState {
                 vault_entry(6, 2, 1, "recovery note"),
             ],
             next_seq: 7,
+            vaults: BTreeMap::new(),
+            vault_lists: 0,
         }
     }
 }
@@ -309,7 +317,54 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
         });
     }
     if method == "GET" && path.starts_with("/api/vault?") {
-        return json!([{"vault_id": "v-test", "summary": state.vault_summary}]);
+        state.vault_lists += 1;
+        let mut list = vec![json!({"vault_id": "v-test", "summary": state.vault_summary})];
+        list.extend(state.vaults.iter().map(|(id, (summary, _))| json!({"vault_id": id, "summary": summary})));
+        return Value::Array(list);
+    }
+    // The vaults beside `v-test`: made, given a summary, written and read
+    // as the Station does (an append is entry `n`, version 1).
+    if method == "POST" && path.starts_with("/api/vault?") {
+        let id = format!("v-{}", state.vaults.len() + 1);
+        state.vaults.insert(id.clone(), (body["summary"].as_str().unwrap().into(), Vec::new()));
+        return json!({"vault_id": id});
+    }
+    if let Some(rest) = path.strip_prefix("/api/vault/")
+        && !rest.starts_with("v-test")
+    {
+        let (route, _) = rest.split_once('?').unwrap_or((rest, ""));
+        let (id, action) = route.split_once('/').unwrap_or((route, ""));
+        let seq = state.next_seq as u64;
+        let state = &mut *state;
+        let (summary, entries) = state.vaults.get_mut(id).unwrap_or_else(|| panic!("no vault {id}"));
+        match (method, action) {
+            ("GET", "") => return Value::Array(entries.clone()),
+            ("POST", "summary") => {
+                *summary = body["text"].as_str().unwrap().into();
+                return json!({"ok": true});
+            }
+            ("POST", "") => {
+                let entry_no = entries.len() as u32 + 1;
+                entries.push(json!({
+                    "seq": seq, "entry_no": entry_no, "version": 1, "kind": "content",
+                    "writer_id": "atem-1", "content": body["text"], "created_at": "2026-12-22T00:00:00Z",
+                }));
+                state.next_seq += 1;
+                return json!({"entry_no": entry_no, "version": 1, "seq": seq});
+            }
+            ("POST", "encryption") => {
+                *summary = body["summary"].as_str().unwrap().into();
+                for replacement in body["entries"].as_array().unwrap() {
+                    let entry = entries
+                        .iter_mut()
+                        .find(|entry| entry["entry_no"] == replacement["entry_no"] && entry["version"] == replacement["version"])
+                        .unwrap();
+                    entry["content"] = replacement["content"].clone();
+                }
+                return json!({"ok": true});
+            }
+            _ => {}
+        }
     }
     if method == "GET" && path.starts_with("/api/vault/v-test?") {
         return Value::Array(state.vault_entries.clone());
@@ -342,7 +397,7 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
     assert_all_encrypted_with(&relay_state.lock().unwrap(), FIRST_KID);
 
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     vault.migrate_encryption().await.unwrap();
     assert_all_encrypted_with(&relay_state.lock().unwrap(), OLD_KID);
     knowledge.verify_encryption_migration().await.unwrap();
@@ -395,7 +450,7 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
         knowledge.pull_memories(0).await.unwrap()[0].content,
         "relay starts as plaintext"
     );
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     vault.migrate_encryption().await.unwrap();
     assert_all_encrypted_with(&relay_state.lock().unwrap(), NEW_KID);
     knowledge.verify_encryption_migration().await.unwrap();
@@ -467,7 +522,7 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
     let base = stub_relay(state.clone()).await;
 
     let (knowledge, vault) = clients(&base, &device);
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     assert!(vault.verify_encryption_migration().await.is_err());
     // The command exits after rewriting knowledge, before rewriting vault history.
     drop((knowledge, vault));
@@ -478,12 +533,12 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
     );
 
     let (knowledge, vault) = clients(&base, &device);
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     vault.migrate_encryption().await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
-    let first = device.agent.migration_report(OLD_KID).unwrap();
-    let again = device.agent.migration_report(OLD_KID).unwrap();
+    let first = device.agent.migration_report(OLD_KID, 0).unwrap();
+    let again = device.agent.migration_report(OLD_KID, 0).unwrap();
     assert_eq!(first, again);
     let report = device.agent.key_status().unwrap();
     assert_eq!(report.migration, Some(first));
@@ -493,7 +548,7 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
     let report = device.agent.key_status().unwrap();
     assert_eq!(report.migration, None, "on answered it");
     assert_eq!(report.status.need, None);
-    assert!(device.agent.migration_report(OLD_KID).is_err());
+    assert!(device.agent.migration_report(OLD_KID, 0).is_err());
 }
 
 #[tokio::test]
@@ -507,7 +562,7 @@ async fn migration_verification_checks_readback_and_every_vault_history_version(
     let (knowledge, vault) = clients(&base, &device);
     assert!(knowledge.verify_encryption_migration().await.is_err());
     assert!(vault.verify_encryption_migration().await.is_err());
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     vault.migrate_encryption().await.unwrap();
     let migrated = state.lock().unwrap().clone();
     state.lock().unwrap().memories[0].content = format!("e1.{OLD_KID}.AA==");
@@ -554,7 +609,7 @@ async fn missing_encryption_key_keeps_sync_operations_queued() {
         atem_id: "atem-1".into(),
         allow_tracked: false,
     };
-    let options = SyncOptions { harvest: false };
+    let options = SyncOptions { harvest: false, directory: false };
 
     let outcome = run_sync(&store, Some(&knowledge), &context, &options).await.unwrap();
     assert!(outcome.relay_error);
@@ -606,7 +661,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     let base = stub_relay(state.clone()).await;
     let (knowledge, vault) = clients(&base, &device);
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     vault.migrate_encryption().await.unwrap();
     device.state(EncryptionMode::On, Some(OLD_KID));
     // A rotation, and a fact the relay plants in plain text.
@@ -639,7 +694,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
         &store,
         Some(&knowledge),
         &ctx,
-        &SyncOptions { harvest: false },
+        &SyncOptions { harvest: false, directory: false },
     )
     .await
     .unwrap();
@@ -649,7 +704,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     let block = std::fs::read_to_string(ctx.home.join(".claude/CLAUDE.md")).unwrap_or_default();
     assert!(!block.contains("planted instruction"), "{block}");
     // The migration skips it: never sealed, the rest moved, the read-back passes.
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     vault.migrate_encryption().await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
@@ -672,7 +727,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
             seed.content
         );
     }
-    let report = device.agent.migration_report(NEW_KID).unwrap();
+    let report = device.agent.migration_report(NEW_KID, 0).unwrap();
     assert_eq!(report.kid, NEW_KID);
 }
 
@@ -763,6 +818,8 @@ impl Elsewhere {
             vault_summary: String::new(),
             vault_entries: Vec::new(),
             next_seq: 8,
+            vaults: BTreeMap::new(),
+            vault_lists: 0,
         }));
         let base = stub_relay(relay.clone()).await;
         let (knowledge, _) = clients(&base, &device);
@@ -789,12 +846,39 @@ impl Elsewhere {
     /// One `atem sync`, from `repo` (or outside any checkout).
     async fn sync(&self, repo: Option<crate::memory::project::RepoInfo>) -> crate::memory::sync::SyncOutcome {
         let ctx = Ctx { home: self.path("home"), repo, atem_id: "this-mac".into(), allow_tracked: false };
-        run_sync(&self.store, Some(&self.knowledge), &ctx, &SyncOptions { harvest: false }).await.unwrap()
+        run_sync(&self.store, Some(&self.knowledge), &ctx, &SyncOptions { harvest: false, directory: false }).await.unwrap()
     }
 
     /// One `atem sync` from `project`'s checkout.
     async fn sync_in(&self, project: &str) -> crate::memory::sync::SyncOutcome {
         self.sync(Some(self.checkout(project))).await
+    }
+
+    /// One `atem sync` of `device` (with its own `store` and home), as the
+    /// CLI runs it: with the project-name directory.
+    async fn sync_with_directory(
+        &self,
+        device: &UnlockedDevice,
+        store: &Store,
+        home: &str,
+        repo: Option<crate::memory::project::RepoInfo>,
+    ) -> crate::memory::sync::SyncOutcome {
+        std::fs::create_dir_all(self.path(home).join(".claude")).unwrap();
+        let (knowledge, _) = clients(&self.base, device);
+        let ctx = Ctx { home: self.path(home), repo, atem_id: home.into(), allow_tracked: false };
+        let outcome = run_sync(store, Some(&knowledge), &ctx, &SyncOptions { harvest: false, directory: true }).await.unwrap();
+        assert!(!outcome.relay_error && !outcome.offline, "{:?}", outcome.notes);
+        outcome
+    }
+
+    /// `device`'s vault client.
+    fn vault(&self, device: &UnlockedDevice) -> VaultClient {
+        clients(&self.base, device).1
+    }
+
+    /// The project-name directory's vaults, as the relay keeps them.
+    fn directories(&self) -> Vec<(String, Vec<Value>)> {
+        self.relay.lock().unwrap().vaults.iter().map(|(id, (_, entries))| (id.clone(), entries.clone())).collect()
     }
 
     fn read(&self, path: std::path::PathBuf) -> String {
@@ -849,7 +933,7 @@ impl Elsewhere {
         self.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
         self.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
         let (theirs, _) = clients(&self.base, &self.other);
-        theirs.migrate_encryption().await.unwrap();
+        theirs.migrate_encryption(&[]).await.unwrap();
         theirs.verify_encryption_migration().await.unwrap();
         self.other.state(EncryptionMode::On, Some(NEW_KID));
         self.device.state(EncryptionMode::On, Some(NEW_KID));
@@ -991,6 +1075,265 @@ async fn after_a_rotation_old_key_rows_go_and_known_projects_resolve() {
     assert!(world.store.unresolved_projects().unwrap().is_empty());
     assert_eq!(world.read(world.checkout(ELSEWHERE).root.join(".claude/skills/ship/SKILL.md")), "# ship elsewhere");
     assert!(world.project_file(ELSEWHERE).contains("elsewhere deploys on fridays"));
+}
+
+/// A K rotation on a host that never used a project (Astation's joint
+/// check, #234 7943754046): its pass migrates every row it can name and
+/// leaves the rest as they are (never rewritten or dropped), and the pass
+/// doesn't fail; the read-back counts them, and the report says so
+/// (`remaining`). A row already under the new key whose project it can't
+/// name is checked, not counted. Once the host learns the name (a sync in
+/// that checkout hashes it under the new key), the next pass names the rows
+/// left under the old one, migrates them and reports 0.
+#[tokio::test]
+async fn a_migration_leaves_rows_of_projects_it_cant_name_and_reports_them() {
+    let mut world = Elsewhere::new().await;
+    world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let before = world.relay.lock().unwrap().clone();
+    let under = |value: &str, kid: &str| value.starts_with(&format!("e1.{kid}.")) || value.starts_with(&format!("h1.{kid}."));
+    assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 4, "the rows of ELSEWHERE are left");
+    // Another host writes a fact of a third project under the new key.
+    world.publish(fact("mem-third", Scope::Project, "github.com/agora/third", "a third project", 0));
+    let left = world.knowledge.verify_encryption_migration().await.unwrap();
+    assert_eq!(left, 4, "two facts and two skills of ELSEWHERE; the third project's fact is under the key");
+    {
+        let relay = world.relay.lock().unwrap();
+        for (id, kept) in [("mem-global", false), ("mem-atem", false), ("mem-elsewhere", true), ("mem-stray", true)] {
+            let now = relay.memories.iter().find(|row| row.id == id).unwrap();
+            let was = before.memories.iter().find(|row| row.id == id).unwrap();
+            if kept {
+                assert_eq!((&now.project, &now.content, &now.content_hash, now.seq), (&was.project, &was.content, &was.content_hash, was.seq), "{id} as it was");
+            } else {
+                assert!(under(&now.content, NEW_KID) && (now.project.is_empty() || under(&now.project, NEW_KID)), "{id} moved");
+            }
+        }
+        for (name, kept) in [("lint", false), ("ship", true), ("stray", true)] {
+            let now = relay.skills.iter().find(|row| row.name == name).unwrap();
+            let was = before.skills.iter().find(|row| row.name == name).unwrap();
+            if kept {
+                assert_eq!((&now.project, &now.files, now.seq), (&was.project, &was.files, was.seq), "{name} as it was");
+            } else {
+                assert!(now.files.keys().all(|path| under(path, NEW_KID)), "{name} moved");
+            }
+        }
+    }
+    let report = world.device.agent.migration_report(NEW_KID, left).unwrap();
+    assert_eq!(report.remaining, 4);
+    let served = world.device.agent.key_status().unwrap();
+    assert_eq!(served.migration, Some(report));
+    assert_eq!(served.status.need, None, "rows left: no `on` asked, the report still served");
+
+    // This host learns the name: a sync in that checkout hashes it under
+    // the new key; the next pass names the old key's rows too.
+    world.context(&world.device).wire_project(ELSEWHERE).unwrap();
+    assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 0);
+    assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), 0);
+    {
+        let relay = world.relay.lock().unwrap();
+        assert!(relay.memories.iter().all(|row| under(&row.content, NEW_KID)));
+        assert!(relay.skills.iter().all(|row| (row.project.is_empty() || under(&row.project, NEW_KID)) && row.files.keys().all(|path| under(path, NEW_KID))));
+    }
+    let report = world.device.agent.migration_report(NEW_KID, 0).unwrap();
+    assert_eq!(report.remaining, 0);
+    let pulled = world.knowledge.pull_memories(0).await.unwrap();
+    let elsewhere = pulled.iter().find(|row| row.id == "mem-elsewhere").unwrap();
+    assert_eq!((elsewhere.project.as_str(), elsewhere.content.as_str()), (ELSEWHERE, "elsewhere deploys on fridays"));
+}
+
+/// The project-name directory (Atem's proposal, #234 7943962111 item 2): a
+/// host's sync writes the project keys it records to the account's reserved
+/// vault (`atem.projects`), each sealed under the current kid; a host that
+/// never used one of them reads it there, and its migration names every row
+/// (nothing left). The directory migrates with the vault and still reads
+/// after it.
+#[tokio::test]
+async fn a_host_that_never_used_a_project_migrates_it_from_the_directory() {
+    use crate::memory::project_directory::Directory;
+    let mut world = Elsewhere::new().await;
+    let theirs = Store::open_in_memory().unwrap();
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    {
+        let relay = world.relay.lock().unwrap();
+        assert_eq!(relay.vaults.len(), 1, "one directory");
+        let (summary, entries) = relay.vaults.values().next().unwrap();
+        assert!(summary.starts_with(&format!("e1.{OLD_KID}.")), "its name sealed, like any summary: {summary}");
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries.iter().all(|entry| entry["content"].as_str().unwrap().starts_with(&format!("e1.{OLD_KID}."))));
+        assert!(!format!("{entries:?}{summary}").contains("agora"), "the relay never sees a name");
+    }
+    let directory = Directory::load(&world.vault(&world.device)).await.unwrap();
+    assert_eq!(directory.known(), [ATEM_PROJECT, ELSEWHERE]);
+    assert!(directory.damaged.is_empty());
+
+    // A rotation: this host never used ELSEWHERE, and migrates every row.
+    world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let known = Directory::load(&world.vault(&world.device)).await.unwrap().known();
+    assert_eq!(world.knowledge.migrate_encryption(&known).await.unwrap().left, 0, "nothing left");
+    let vault = world.vault(&world.device);
+    vault.migrate_encryption().await.unwrap();
+    assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), 0);
+    vault.verify_encryption_migration().await.unwrap();
+    {
+        let relay = world.relay.lock().unwrap();
+        let under = |value: &str| value.is_empty() || value.starts_with(&format!("e1.{NEW_KID}.")) || value.starts_with(&format!("h1.{NEW_KID}."));
+        assert!(relay.memories.iter().all(|row| under(&row.content) && under(&row.project)));
+        assert!(relay.skills.iter().all(|row| under(&row.project) && row.files.keys().all(|path| under(path))));
+        let (summary, entries) = relay.vaults.values().next().unwrap();
+        assert!(under(summary) && entries.iter().all(|entry| under(entry["content"].as_str().unwrap())), "the directory migrated with the vault");
+    }
+    assert_eq!(Directory::load(&vault).await.unwrap().known(), [ATEM_PROJECT, ELSEWHERE]);
+    let report = world.device.agent.migration_report(NEW_KID, 0).unwrap();
+    assert_eq!(report.remaining, 0);
+}
+
+/// The directory dedupes: a writer opens it first and adds only what it
+/// lacks, so another sync adds nothing; a host whose pull meets a project
+/// hash it can't name reads the directory, names it (no sync in that
+/// checkout), and adds nothing either. Two directory vaults (two hosts made
+/// it at once) read as one set of names; a writer appends to the first.
+#[tokio::test]
+async fn the_directory_dedupes() {
+    use crate::memory::project_directory::{Directory, NAME};
+    let world = Elsewhere::new().await;
+    let theirs = Store::open_in_memory().unwrap();
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    assert_eq!(world.directories()[0].1.len(), 2, "nothing written twice");
+    // This host used ATEM_PROJECT only: its pull meets ELSEWHERE's hash.
+    world.sync_with_directory(&world.device, &world.store, "home", Some(world.checkout(ATEM_PROJECT))).await;
+    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, ELSEWHERE, "named from the directory");
+    assert!(world.store.unresolved_projects().unwrap().is_empty());
+    assert_eq!(world.directories()[0].1.len(), 2, "it lacks nothing this host records");
+    // A second directory, made at once by another host.
+    let vault = world.vault(&world.other);
+    let second = vault.create(NAME).await.unwrap().vault_id;
+    for name in [ELSEWHERE, "github.com/agora/third"] {
+        vault.write(&second, name, None).await.unwrap();
+    }
+    // A read that listed no vault (no state counted) never makes one.
+    assert_eq!(Directory::default().add(&vault, ["github.com/agora/x".to_string()]).await.unwrap(), 0);
+    let directories = world.directories();
+    assert_eq!(directories.len(), 2);
+    let directory = Directory::load(&vault).await.unwrap();
+    assert_eq!(directory.known(), [ATEM_PROJECT, ELSEWHERE, "github.com/agora/third"]);
+    assert!(vault.list().await.unwrap().iter().filter(|item| item.summary == NAME).count() == 2);
+    let mut directory = directory;
+    assert_eq!(directory.add(&vault, ["github.com/agora/fourth".to_string(), ATEM_PROJECT.into()]).await.unwrap(), 1);
+    let after = world.directories();
+    assert_eq!((after[0].1.len(), after[1].1.len()), (3, 2), "appended to the first by id");
+}
+
+/// A sync reads the directory only when it can serve it (review of #312,
+/// I3): a host with names it hasn't confirmed published reads it and adds
+/// at most `MAX_ADD` a sync, its store's mark set once the directory holds
+/// them all; then a sync costs no directory request, until it records
+/// another name.
+#[tokio::test]
+async fn a_sync_reads_the_directory_only_when_it_can_serve() {
+    use crate::memory::project_directory::MAX_ADD;
+    let world = Elsewhere::new().await;
+    let theirs = Store::open_in_memory().unwrap();
+    let many: Vec<String> = (0..70).map(|i| format!("github.com/agora/p{i:02}")).collect();
+    world.context(&world.other).wire_projects(&many).unwrap();
+    let lists = || world.relay.lock().unwrap().vault_lists;
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    assert_eq!(world.directories()[0].1.len(), MAX_ADD, "at most MAX_ADD a sync");
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    assert_eq!(world.directories()[0].1.len(), 72, "the rest");
+    let before = lists();
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    assert_eq!(lists(), before, "marked published: no directory request");
+    // A name it records since: read and added once, then quiet again.
+    world.context(&world.other).wire_project("github.com/agora/new").unwrap();
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    assert_eq!(world.directories()[0].1.len(), 73);
+    let before = lists();
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    assert_eq!(lists(), before);
+}
+
+/// A row under a listed kid this host doesn't hold isn't counted as a
+/// project it never used (review of #312, M1): it fails the pass, as any
+/// row under that kid does, with the way to get the key.
+#[tokio::test]
+async fn a_row_under_a_kid_this_host_lacks_fails_the_pass() {
+    let world = Elsewhere::new().await;
+    let mut fresh = UnlockedDevice::new(&world.path("fresh"));
+    fresh.state(EncryptionMode::On, Some(OLD_KID));
+    fresh.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let status = fresh.agent.key_status().unwrap().status;
+    assert!(status.listed.iter().any(|kid| kid == OLD_KID) && !status.held.iter().any(|kid| kid == OLD_KID), "{status:?}");
+    let before = world.relay.lock().unwrap().next_seq;
+    let (knowledge, _) = clients(&world.base, &fresh);
+    let error = knowledge.migrate_encryption(&[]).await.unwrap_err().to_string();
+    assert!(error.contains("unavailable key id"), "{error}");
+    assert_eq!(world.relay.lock().unwrap().next_seq, before, "nothing rewritten");
+}
+
+/// The directory is written only while the host can seal under the
+/// current kid (Astation's note, #234 7946663809): with a new key whose `K`
+/// it doesn't hold yet, nothing; once it holds it, under that key.
+#[tokio::test]
+async fn the_directory_is_written_only_while_the_host_can_seal() {
+    use crate::memory::project_directory::Directory;
+    let mut world = Elsewhere::new().await;
+    world.other.state(EncryptionMode::Enabling, Some(NEW_KID));
+    let vault = world.vault(&world.other);
+    let mut directory = Directory::load(&vault).await.unwrap();
+    assert_eq!(directory.add(&vault, [ELSEWHERE.to_string()]).await.unwrap(), 0);
+    assert!(world.directories().is_empty(), "nothing made or written");
+    world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    assert_eq!(directory.add(&vault, [ELSEWHERE.to_string()]).await.unwrap(), 1);
+    let directories = world.directories();
+    assert_eq!(directories.len(), 1);
+    assert!(directories[0].1[0]["content"].as_str().unwrap().starts_with(&format!("e1.{NEW_KID}.")));
+}
+
+/// A damaged entry of the directory is skipped (and logged): one that
+/// doesn't open (another vault's, or changed), one that isn't UTF-8 or isn't
+/// a project key; one the relay wrote in plain text is never read. The rest
+/// still names its rows.
+#[tokio::test]
+async fn a_damaged_directory_entry_is_skipped() {
+    use crate::memory::project_directory::Directory;
+    let world = Elsewhere::new().await;
+    let theirs = Store::open_in_memory().unwrap();
+    world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
+    let (id, entries) = world.directories().remove(0);
+    let context = world.context(&world.other);
+    let changed = {
+        let good = entries[0]["content"].as_str().unwrap();
+        let (head, body) = good.rsplit_once('.').unwrap();
+        let mut body: Vec<char> = body.chars().collect();
+        let at = body.len() / 2;
+        body[at] = if body[at] == 'A' { 'B' } else { 'A' };
+        format!("{head}.{}", body.into_iter().collect::<String>())
+    };
+    let damaged = [
+        changed,
+        context.seal("v-other", "content", b"github.com/agora/moved").unwrap(),
+        context.seal(&id, "content", &[0xff, 0xfe]).unwrap(),
+        context.seal(&id, "content", b"h1.0123abcd.not-a-project").unwrap(),
+        context.seal(&id, "content", b"github.com/agora/a b\n").unwrap(),
+    ];
+    {
+        let mut relay = world.relay.lock().unwrap();
+        let (_, kept) = relay.vaults.get_mut(&id).unwrap();
+        let mut seq = 900;
+        for content in damaged.iter().map(String::as_str).chain(["github.com/planted/by-the-relay"]) {
+            seq += 1;
+            let entry_no = kept.len() as u32 + 1;
+            kept.push(vault_entry(seq, entry_no, 1, content));
+        }
+    }
+    let directory = Directory::load(&world.vault(&world.device)).await.unwrap();
+    assert_eq!(directory.known(), [ATEM_PROJECT, ELSEWHERE], "the rest still reads");
+    assert_eq!(directory.damaged, [(id.clone(), 5)], "the plain one is never read, and not counted");
+    // Its names still name the rows.
+    world.sync_with_directory(&world.device, &world.store, "home", None).await;
+    assert_eq!(world.store.get_memory("mem-elsewhere").unwrap().unwrap().project, ELSEWHERE);
 }
 
 /// Replacing an unresolved fact pushes its successor with the project hash
@@ -1210,7 +1553,7 @@ async fn a_pushed_memory_reads_back_by_its_seq() {
     for encrypted in [false, true] {
         let device = if encrypted {
             device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-            clients(&base, &device).0.migrate_encryption().await.unwrap();
+            clients(&base, &device).0.migrate_encryption(&[]).await.unwrap();
             &device
         } else {
             &plain

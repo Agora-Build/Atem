@@ -192,15 +192,29 @@ pub struct VaultClient {
 
 impl VaultClient {
     pub fn new(base: String, client_id: String, session_id: String, astation_id: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_http(base, client_id, session_id, astation_id, http)
+    }
+
+    /// [`VaultClient::new`] over an HTTP client already built (a sync's,
+    /// for the project-name directory: building one costs tens of
+    /// milliseconds, its root certificates loaded).
+    pub(crate) fn with_http(
+        base: String,
+        client_id: String,
+        session_id: String,
+        astation_id: String,
+        http: reqwest::Client,
+    ) -> Self {
         Self {
             base,
             client_id,
             session_id,
             astation_id,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            http,
             encryption_with: None,
             encryption_on_only: false,
         }
@@ -264,6 +278,51 @@ impl VaultClient {
         Ok(created)
     }
 
+    /// The account's encryption state now, as this client's reads and
+    /// writes see it (the project-name directory opens its entries with it).
+    pub(crate) async fn context(&self) -> Result<EncryptionContext> {
+        self.encryption().await
+    }
+
+    /// The current entries of `vault_id` as the relay keeps them, not
+    /// opened (the project-name directory opens them entry by entry when
+    /// one doesn't open).
+    pub(crate) async fn sealed_entries(&self, vault_id: &str) -> Result<Vec<VaultEntry>> {
+        let req = read_vault_request(&self.base, &self.client_id, vault_id, None, false);
+        Ok(self.send(req).await?.json().await?)
+    }
+
+    /// The opened summary of `vault_id` alone (`None`: not listed, or a
+    /// summary that isn't readable here): one list, no other vault's summary
+    /// opened, so another's that doesn't open never stops it.
+    pub(crate) async fn summary_of(&self, vault_id: &str) -> Result<Option<String>> {
+        let req = list_vaults_request(&self.base, &self.client_id);
+        let encryption = self.encryption().await?;
+        let items: Vec<VaultListItem> = self.send(req).await?.json().await?;
+        let Some(item) = items.into_iter().find(|item| item.vault_id == vault_id) else {
+            return Ok(None);
+        };
+        if encryption.unreadable_vault_field(&item.summary).is_some() {
+            return Ok(None);
+        }
+        encryption
+            .blocking(move |encryption| match open_summaries(encryption, vec![item]) {
+                Ok(mut opened) => Ok(opened.pop().map(|item| item.summary)),
+                Err(error) if crate::memory::crypto::is_content_failure(&error) => Ok(None),
+                Err(error) => Err(error),
+            })
+            .await
+    }
+
+    /// Posts `text`, an `e1.` field already sealed for `vault_id`'s
+    /// `content` (the project-name directory seals its names in one batch).
+    pub(crate) async fn write_sealed(&self, vault_id: &str, text: &str) -> Result<WriteResult> {
+        let req = write_vault_request(&self.base, &self.client_id, vault_id, text, None);
+        Ok(self.send(req).await?.json().await?)
+    }
+
+    /// Every vault the account can read, the project-name directory
+    /// included (`atem vault list` hides it unless `--all`).
     pub async fn list(&self) -> Result<Vec<VaultListItem>> {
         let req = list_vaults_request(&self.base, &self.client_id);
         let encryption = self.encryption().await?;

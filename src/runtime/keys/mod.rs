@@ -20,8 +20,10 @@ pub mod need;
 
 use std::sync::{Arc, mpsc};
 
-use atem_client::account_key::{KeyMode, MigrationReport};
+use atem_client::account_key::KeyMode;
 use atem_client::membership::Head;
+
+use crate::memory::migration::{Migrated, PassInputs};
 
 use crate::memory::cred_agent::KeyReport;
 use crate::runtime::custody::jobs::AgentSource;
@@ -31,14 +33,23 @@ use crate::runtime::custody::jobs::AgentSource;
 /// shows within this.
 pub const REFRESH_MS: u64 = 15_000;
 
-/// How long after a migration pass that failed the next one is tried.
+/// How long after a migration pass that failed the next one is tried, and
+/// how often, while a report left rows, the runtime looks whether a pass
+/// could name more (`Migrated::Unchanged` when it couldn't: only the
+/// project-name directory is read).
 pub const MIGRATION_RETRY_MS: u64 = 10 * 60_000;
 
+/// While a report left rows and nothing a pass names them with changed,
+/// a whole pass runs at most this often anyway: a backstop, since each
+/// pass reads the whole account.
+pub const MIGRATION_BACKSTOP_MS: u64 = 60 * 60_000;
+
 /// What runs this host's migration under the counting `enabling` state
-/// (blocking, on a thread of its own): the report kept, `None` when there
-/// was nothing to migrate, or why it failed.
+/// (blocking, on a thread of its own), skipped when given the inputs of the
+/// last pass that left rows and nothing it could name them with changed
+/// (`unchanged`); or why it failed.
 pub trait Migrator: Send + Sync {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String>;
+    fn migrate(&self, unchanged: Option<&PassInputs>) -> Result<Migrated, String>;
 }
 
 /// The runtime's migrator: the profile's relay data through the running
@@ -50,7 +61,7 @@ pub struct RelayMigrator {
 }
 
 impl Migrator for RelayMigrator {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+    fn migrate(&self, unchanged: Option<&PassInputs>) -> Result<Migrated, String> {
         let agent: Arc<dyn crate::memory::cred_agent::CredAgentApi> = self
             .source
             .agent()
@@ -67,6 +78,7 @@ impl Migrator for RelayMigrator {
                 &paired.astation_id,
                 &self.src,
                 agent,
+                unchanged,
             ))
             .map_err(|error| format!("{error:#}"))
     }
@@ -76,19 +88,43 @@ impl Migrator for RelayMigrator {
 pub struct NoMigrator;
 
 impl Migrator for NoMigrator {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
-        Ok(None)
+    fn migrate(&self, _: Option<&PassInputs>) -> Result<Migrated, String> {
+        Ok(Migrated::Nothing)
     }
 }
 
 /// Where a running pass's answer comes.
-type PassAnswer = mpsc::Receiver<Result<Option<MigrationReport>, String>>;
+type PassAnswer = mpsc::Receiver<Result<Migrated, String>>;
+
+/// A pass that is due ([`Migration::due`]): under `kid`, skipped when
+/// nothing changed since `unchanged`, at the committed head, with the kids
+/// listed there and those the agent holds (what a later pass compares).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Due {
+    pub kid: String,
+    pub unchanged: Option<PassInputs>,
+    head: Head,
+    listed: Vec<String>,
+    held: Vec<String>,
+}
+
+/// The last whole pass that left rows: its kid, the head, listed and held
+/// kids it ran at, when it ended (host wall ms) and what it named rows
+/// with.
+struct Left {
+    kid: String,
+    head: Head,
+    listed: Vec<String>,
+    held: Vec<String>,
+    at: u64,
+    inputs: PassInputs,
+}
 
 /// The migration's state on the runtime.
 pub struct Migration {
     migrator: Arc<dyn Migrator>,
-    /// The kid a pass runs under, and its answer when it comes.
-    running: Option<(String, PassAnswer)>,
+    /// The pass that runs, and its answer when it comes.
+    running: Option<(Due, PassAnswer)>,
     /// The last pass that ended: its kid, when (host wall ms), whether it
     /// kept a report.
     last: Option<(String, u64, bool)>,
@@ -96,6 +132,8 @@ pub struct Migration {
     /// kid, when (host wall ms) and why (review 2 of PR B, I3: `atem
     /// status` says so).
     failed: Option<(String, u64, String)>,
+    /// The last whole pass whose report left rows.
+    left: Option<Left>,
 }
 
 impl Migration {
@@ -105,6 +143,7 @@ impl Migration {
             running: None,
             last: None,
             failed: None,
+            left: None,
         }
     }
 
@@ -128,6 +167,7 @@ impl Migration {
     pub fn forget(&mut self) {
         self.last = None;
         self.failed = None;
+        self.left = None;
     }
 
     /// Whether a pass runs now.
@@ -136,63 +176,115 @@ impl Migration {
     }
 
     /// Whether a pass is due under `report` at `now`: the counting state
-    /// is `enabling` for the current kid, its `K` held, no report served
-    /// yet, none running, and none under this kid ended in the last
-    /// [`MIGRATION_RETRY_MS`] (a pass that kept a report is never run again
-    /// for its kid while the report is served).
-    pub fn due(&self, report: &KeyReport, now: u64) -> Option<String> {
+    /// is `enabling` for the current kid, its `K` held, none running, and
+    /// none under this kid ended in the last [`MIGRATION_RETRY_MS`]; and
+    /// either no report is served yet, or the one served left rows (under
+    /// projects this host couldn't name) and a later pass could make
+    /// progress. That is a whole pass when the committed head, the listed
+    /// kids or the kids the agent holds moved since the last whole one (a
+    /// newly held kid names rows under it), or [`MIGRATION_BACKSTOP_MS`]
+    /// after it (or with no record of it, a new runtime's); else one asked
+    /// to skip unless the names it names rows with changed (`unchanged`: the
+    /// names this host records, the project-name directory's). A report that
+    /// left nothing is never run again for its kid while it is served.
+    pub fn due(&self, report: &KeyReport, now: u64) -> Option<Due> {
         let status = &report.status;
         let kid = status.current_kid.clone()?;
         let ready = status.state == Some(KeyMode::Enabling)
             && !status.locked
             && status.held.contains(&kid)
-            && report.migration.is_none()
+            && report.migration.as_ref().is_none_or(|m| m.remaining > 0)
             && self.running.is_none();
         let recent = self.last.as_ref().is_some_and(|(last, at, _)| {
             *last == kid && now < at.saturating_add(MIGRATION_RETRY_MS)
         });
-        (ready && !recent).then_some(kid)
+        if !ready || recent {
+            return None;
+        }
+        let unchanged = match (&report.migration, &self.left) {
+            (Some(_), Some(left))
+                if left.kid == kid
+                    && left.head == status.head
+                    && left.listed == status.listed
+                    && left.held == status.held
+                    && now < left.at.saturating_add(MIGRATION_BACKSTOP_MS) =>
+            {
+                Some(left.inputs.clone())
+            }
+            _ => None,
+        };
+        Some(Due {
+            kid,
+            unchanged,
+            head: status.head,
+            listed: status.listed.clone(),
+            held: status.held.clone(),
+        })
     }
 
-    /// Starts a pass under `kid` on a thread of its own.
-    pub fn start(&mut self, kid: String) {
+    /// Starts the pass `due` on a thread of its own.
+    pub fn start(&mut self, due: Due) {
         let (tx, rx) = mpsc::channel();
         let migrator = self.migrator.clone();
-        log(&format!("a migration pass under {kid} started"));
+        if due.unchanged.is_none() {
+            log(&format!("a migration pass under {} started", due.kid));
+        }
         #[cfg(test)]
         let carried = crate::test_profile::carry();
+        let unchanged = due.unchanged.clone();
         std::thread::spawn(move || {
             #[cfg(test)]
             let _scope = carried.enter();
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| migrator.migrate()))
-                    .unwrap_or_else(|_| Err("the migration pass failed".into()));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                migrator.migrate(unchanged.as_ref())
+            }))
+            .unwrap_or_else(|_| Err("the migration pass failed".into()));
             let _ = tx.send(result);
         });
-        self.running = Some((kid, rx));
+        self.running = Some((due, rx));
     }
 
     /// A pass that ended since the last poll (at `now`): whether it kept a
     /// report (what counts is read again then).
     pub fn poll(&mut self, now: u64) -> Option<bool> {
-        let (kid, rx) = self.running.as_ref()?;
+        let (due, rx) = self.running.as_ref()?;
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => Err("the migration pass ended".into()),
         };
-        let kid = kid.clone();
+        let due = due.clone();
+        let kid = due.kid.clone();
         self.running = None;
         let failure = result.as_ref().err().cloned();
         let kept = match result {
-            Ok(Some(report)) => {
+            Ok(Migrated::Reported { report, inputs }) if report.remaining > 0 => {
+                log(&format!(
+                    "the migration under {} is read back but for {}; its report is kept, and a pass runs again once this host or the directory knows more names (at most hourly otherwise)",
+                    report.kid,
+                    left_rows(report.remaining),
+                ));
+                self.left = Some(Left {
+                    kid: kid.clone(),
+                    head: due.head,
+                    listed: due.listed,
+                    held: due.held,
+                    at: now,
+                    inputs,
+                });
+                true
+            }
+            Ok(Migrated::Reported { report, .. }) => {
                 log(&format!(
                     "the migration under {} is read back; its report is kept for the managers",
                     report.kid
                 ));
+                self.left = None;
                 true
             }
-            Ok(None) => {
+            // Nothing new to name the rows left with: quiet.
+            Ok(Migrated::Unchanged) => false,
+            Ok(Migrated::Nothing) => {
                 log(&format!("no migration under {kid} was due"));
                 false
             }
@@ -295,16 +387,28 @@ pub fn runtime_silent(line: String) -> String {
     line.replace(NO_RUNTIME, RUNTIME_SILENT)
 }
 
+/// The rows a migration left, and why, in words: "N rows under projects
+/// this host has never used; a host that used them, or the project-name
+/// directory, finishes them".
+pub fn left_rows(remaining: u64) -> String {
+    format!(
+        "{remaining} row{} under projects this host has never used; a host that used them, or the project-name directory, finishes them",
+        if remaining == 1 { "" } else { "s" }
+    )
+}
+
 /// `atem status`'s `Memory key:` value (K rotation v2): the account's
 /// current key on this host and what it waits for, from what the cred agent
 /// says counts (`status`), with the custodians the runtime asked for it in
 /// the open episode (`asked`; `None` when no runtime says: then nothing
 /// migrates or asks, and the line says so, [`NO_RUNTIME`]), the
-/// migration's last failure (`failure`), and the items kept pending.
+/// migration's last failure (`failure`), the rows its served report left
+/// (`left`, its `remaining`), and the items kept pending.
 pub fn status_line(
     status: &atem_client::account_key::KeyStatus,
     asked: Option<usize>,
     failure: Option<PassFailure<'_>>,
+    left: u64,
 ) -> String {
     use atem_client::account_key::KeyNeed;
     let asking = |line: String| match asked {
@@ -339,6 +443,24 @@ pub fn status_line(
             }
             None => match (status.state, failure) {
                 (Some(KeyMode::On), _) => format!("{kid} (on)"),
+                // A report that left rows: no `on` is asked until none are
+                // left (the Station refuses it); a later pass's failure says
+                // what to do too.
+                (Some(KeyMode::Enabling), _) if left > 0 && asked.is_none() => format!(
+                    "{kid} (migrated but for {}; a manager's on waits until none are left: {NO_RUNTIME})",
+                    left_rows(left)
+                ),
+                (Some(KeyMode::Enabling), Some(failure)) if left > 0 => format!(
+                    "{kid} (migrated but for {}; a manager's on waits until none are left; the last pass failed {} min ago: {}; tried again in {} min)",
+                    left_rows(left),
+                    failure.ago_ms / 60_000,
+                    crate::memory::unlock::shown(failure.why),
+                    failure.retry_in_ms.div_ceil(60_000)
+                ),
+                (Some(KeyMode::Enabling), None) if left > 0 => format!(
+                    "{kid} (migrated but for {}; a manager's on waits until none are left)",
+                    left_rows(left)
+                ),
                 (Some(KeyMode::Enabling), _) if asked.is_none() => {
                     format!("{kid} (a migration to it is due: {NO_RUNTIME})")
                 }

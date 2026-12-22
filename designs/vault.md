@@ -77,6 +77,27 @@ atem C ─┘◀─────────────────────�
   state today) and the vault's latency and migration throughput under the
   performance budgets.
 
+## The project-name directory (reserved)
+
+One vault per account is Atem's own (agreed with Astation, #234
+7946663809): one whose summary opens to `atem.projects` (sealed, like every
+summary; only the names are hidden: the relay sees which vault the hosts
+read, its entry count and each entry's length). Each entry is one project
+key a host of the account uses, sealed under the current kid. Each host
+adds the keys it records that the directory lacks at its first v2
+migration pass or sync (only while it can seal under that kid; then
+again whenever it records a new one), and a migration (or a sync that
+pulled a project hash it can't name) reads them, so a host that never used
+a project can still name its rows ([e2e-encryption.md](e2e-encryption.md),
+"The project-name directory"; at most 4,096 names, 64 added a call). Two
+such vaults (made at once, or brought together by a merge) read as one; a
+writer appends to the oldest. It is a vault like any other on the relay
+(it migrates with the vault), but agents never get its contents: `atem
+vault list` hides it unless `--all`, `atem vault read`, `write` and
+`set-summary` refuse it, `atem vault new` and `set-summary` refuse
+`atem.projects` as a summary, and a message refuses it as `--vault`
+context. An entry that doesn't open or isn't a project key is skipped.
+
 ## Auth model
 
 Two distinct tokens, matching the design intent ("use sessionId to auth, use id
@@ -192,7 +213,7 @@ editing e3 never renumbers it and never reorders the view.
 | Command | Effect |
 |---------|--------|
 | `atem vault new --summary "<text>"` | Create a vault in the caller's current work session; print the new `vault_id`. |
-| `atem vault list` | List the account's vaults, with id + summary. |
+| `atem vault list [--all]` | List the account's vaults, with id + summary; `--all` also lists Atem's project-name directory (`atem.projects`). |
 | `atem vault read --vault-id <id> [--since <seq>] [--history] [--format human\|plain]` | Render current view (default), history, or only-new entries. |
 | `atem vault write --vault-id <id> [--entry-id <N>] --text "<text>"` | Append (no `--entry-id`) or override entry `eN` (with `--entry-id N`, a number). Adds caller to `writer_list`. |
 | `atem vault set-summary --vault-id <id> --text "<text>"` | Update the mutable summary (read-permission only). |

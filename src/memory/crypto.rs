@@ -488,6 +488,11 @@ pub struct EncryptionContext {
     /// unread (`drops_kid`).
     listed: Vec<String>,
     retired_by_on: Vec<String>,
+    /// The kids whose `K` the agent holds and hasn't retired (failing
+    /// closed included): what it hashes a named kid under
+    /// (`CryptOp::keyed_hash_under`), to name a project hash under an older
+    /// kid (`learn_names`).
+    hashable: Vec<String>,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -812,6 +817,12 @@ impl EncryptionContext {
             verified: true,
             listed: status.listed.clone(),
             retired_by_on: report.retired_by_on.clone(),
+            hashable: status
+                .held
+                .iter()
+                .filter(|kid| !status.retired.contains(kid))
+                .cloned()
+                .collect(),
         })
     }
 
@@ -830,6 +841,7 @@ impl EncryptionContext {
             verified: false,
             listed: Vec::new(),
             retired_by_on: Vec::new(),
+            hashable: Vec::new(),
         }
     }
 
@@ -1006,6 +1018,18 @@ impl EncryptionContext {
         matches!(self.mode, EncryptionMode::Enabling | EncryptionMode::On)
     }
 
+    /// Whether the agent seals under the current kid now: a state counts
+    /// (`enabling` or `on`), the agent is unlocked and holds that kid's `K`,
+    /// not retired. The project-name directory is written only then.
+    pub fn can_seal(&self) -> bool {
+        self.should_encrypt()
+            && !self.locked
+            && self
+                .kid
+                .as_ref()
+                .is_some_and(|kid| self.hashable.contains(kid))
+    }
+
     /// Whether this device is verified with the Astation (its mode comes
     /// from what counts in the cred agent's key book); only the tests'
     /// plain baseline isn't.
@@ -1160,7 +1184,7 @@ impl EncryptionContext {
     }
 
     /// Plain memories from relay rows; every project must have a name here
-    /// (migration and its read-back, which must write each project back).
+    /// (the rows a migration writes back under their project).
     pub fn decrypt_memories(&self, memories: Vec<Memory>) -> Result<Vec<Memory>> {
         self.open_memories(memories, false)
     }
@@ -1293,15 +1317,15 @@ impl EncryptionContext {
     }
 
     /// Plain skills from relay rows; every project must have a name here
-    /// (migration, its read-back, and a restored version).
+    /// (the rows a migration writes back, and a restored version).
     pub fn decrypt_skills(&self, skills: Vec<Skill>) -> Result<Vec<Skill>> {
         self.open_skills(skills, false)
     }
 
-    /// A pulled page: a well-formed project hash this Atem has no name for
-    /// stays as it is (see `decrypt_pulled_memories`). Sync uses
-    /// `open_pulled_skills`, which also holds rows that don't open.
-    #[cfg(test)]
+    /// A pulled page, or a migration's read-back of rows already under its
+    /// kid: a well-formed project hash this Atem has no name for stays as it
+    /// is (see `decrypt_pulled_memories`). Sync uses `open_pulled_skills`,
+    /// which also holds rows that don't open.
     pub fn decrypt_pulled_skills(&self, skills: Vec<Skill>) -> Result<Vec<Skill>> {
         self.open_skills(skills, true)
     }
@@ -1460,14 +1484,21 @@ impl EncryptionContext {
     }
 
     /// Names what it can of the pulled project hashes `hashes`, learning
-    /// first: when one under the current kid has no name, it hashes under
-    /// that kid, and records in project_names.json (which also feeds the
-    /// credential-project reports), `current` (the checkout a sync runs in)
-    /// and every project key it knows only under another kid (after a
-    /// rotation). Best effort: a locked agent leaves them for a later sync.
-    /// While not encrypting nothing is hashed.
-    pub fn learn_project_names(&self, hashes: &[String], current: Option<&str>) -> Result<ProjectNaming> {
-        let mut names = self.names()?;
+    /// first: every project key it knows and those of the project-name
+    /// directory (`known`) hashed under each kid an unnamed hash names that
+    /// the agent holds (`learn_names`), and, when one under the current kid
+    /// still has no name, it hashes under that kid, and records in
+    /// project_names.json (which also feeds the credential-project reports),
+    /// `current` (the checkout a sync runs in) and every project key it
+    /// knows only under another kid (after a rotation). Best effort: a
+    /// locked agent leaves them for a later sync. While not encrypting
+    /// nothing is hashed.
+    pub fn learn_project_names(&self, hashes: &[String], current: Option<&str>, known: &[String]) -> Result<ProjectNaming> {
+        let mut names = if self.should_encrypt() {
+            self.learn_names(hashes.iter().map(String::as_str), known)?
+        } else {
+            self.names()?
+        };
         let account = self.data_account.as_str();
         let unnamed_current = hashes.iter().any(|hash| {
             names.name(account, hash).is_none()
@@ -1511,6 +1542,103 @@ impl EncryptionContext {
             }
         }
         Ok(())
+    }
+
+    /// Learns the names of the `h1.` project hashes among `hashes` that
+    /// project_names.json has none for: every project key it records for the
+    /// account, and those in `known` (the project-name directory's), hashed
+    /// under each kid those hashes name that the agent holds and hasn't
+    /// retired (`CryptOp::keyed_hash_under`), and recorded. So a host that
+    /// used a project under one key names its rows under another (a
+    /// migration's older kid), and one that never used it names it from the
+    /// directory. project_names.json as it is then. A hash under a kid the
+    /// agent doesn't hold stays unnamed.
+    pub fn learn_names<'a>(
+        &self,
+        hashes: impl IntoIterator<Item = &'a str>,
+        known: &[String],
+    ) -> Result<ProjectNames> {
+        let names = self.names()?;
+        let account = self.data_account.as_str();
+        let kids: std::collections::BTreeSet<&str> = hashes
+            .into_iter()
+            .filter(|hash| names.name(account, hash).is_none())
+            .filter_map(atem_client::project::kid_of_project_hash)
+            .filter(|kid| self.hashable.iter().any(|held| held == kid))
+            .collect();
+        if kids.is_empty() || self.agent.is_none() {
+            return Ok(names);
+        }
+        let projects: std::collections::BTreeSet<String> = names
+            .projects(account)
+            .into_iter()
+            .chain(known.iter().cloned())
+            .filter(|project| !project.is_empty() && !is_unresolved_project(project))
+            .collect();
+        let hashed = names.hashed(account);
+        let pairs: Vec<(&str, &String)> = kids
+            .iter()
+            .flat_map(|kid| projects.iter().map(move |project| (*kid, project)))
+            .filter(|(kid, project)| !hashed.contains(&((*kid).to_owned(), (*project).clone())))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(names);
+        }
+        let ops = pairs
+            .iter()
+            .map(|(kid, project)| CryptOp::keyed_hash_under(project.as_bytes(), kid))
+            .collect();
+        let mut results = self.run(ops)?.into_iter();
+        let learned = pairs
+            .into_iter()
+            .map(|(_, project)| Ok((next_text(&mut results)?, project.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        self.remember(learned)?;
+        self.names()
+    }
+
+    /// Whether `names` (project_names.json) lets this host name `project`:
+    /// not an `h1.` hash, or one it records a name for.
+    pub fn names_project(&self, names: &ProjectNames, project: &str) -> bool {
+        !project.starts_with("h1.") || names.name(&self.data_account, project).is_some()
+    }
+
+    /// Whether a migration leaves a row whose project is `project` as it is
+    /// (counted in `remaining`): a project hash `names` can't name, under a
+    /// kid this host holds (it could hash a name under it) or a malformed
+    /// one. A hash under a listed kid this host doesn't hold isn't left: the
+    /// row fails the pass as any row under that kid does (its content can't
+    /// be opened either), with the way to get the key, never counted as a
+    /// project this host never used.
+    pub fn leaves(&self, names: &ProjectNames, project: &str) -> bool {
+        !self.names_project(names, project)
+            && atem_client::project::kid_of_project_hash(project)
+                .is_none_or(|kid| self.hashable.iter().any(|held| held == kid))
+    }
+
+    /// The digest of the project names project_names.json records for this
+    /// account (`names`): what a later pass compares to tell whether it
+    /// could name more (`migration::PassInputs`).
+    pub fn names_digest(&self, names: &ProjectNames) -> atem_client::encoding::Hash32 {
+        let projects = names.projects(&self.data_account);
+        crate::memory::migration::names_digest(projects.iter().map(String::as_str))
+    }
+
+    /// project_names.json (a migration's read-back judges each page by it).
+    pub fn project_names(&self) -> Result<ProjectNames> {
+        self.names()
+    }
+
+    /// The project keys project_names.json records for this account (never
+    /// the labels): what a sync adds to the project-name directory.
+    pub fn recorded_projects(&self) -> Result<Vec<String>> {
+        Ok(self.names()?.projects(&self.data_account))
+    }
+
+    /// The digest of those project keys (`names_digest`): what a sync's
+    /// mark of the directory compares.
+    pub fn recorded_digest(&self) -> Result<atem_client::encoding::Hash32> {
+        Ok(self.names_digest(&self.names()?))
     }
 
     fn remember(&self, names: Vec<(String, String)>) -> Result<()> {
@@ -1563,6 +1691,16 @@ impl std::error::Error for MalformedSkillField {}
 /// anything else (another build's wording, a locked agent, a key this
 /// device doesn't hold) is not a content failure: the caller stops.
 fn content_failure(error: &anyhow::Error) -> Option<&'static str> {
+    content_failure_of(error)
+}
+
+/// Whether `error` says a field's content doesn't open here
+/// (`content_failure`): the project-name directory skips such an entry.
+pub(crate) fn is_content_failure(error: &anyhow::Error) -> bool {
+    content_failure_of(error).is_some()
+}
+
+fn content_failure_of(error: &anyhow::Error) -> Option<&'static str> {
     if let Some(local) = error.downcast_ref::<MalformedSkillField>() {
         return Some(local.0);
     }
@@ -1616,25 +1754,75 @@ async fn live_context(
 /// sealed again under the counting kid, a row already under it is left as
 /// it is, and a row the relay served in plain text is skipped (never read
 /// or sealed: encryption is the only mode); then everything is read back.
-/// `false` when no `enabling` state counts. A kid that moves during the
-/// pass stops it (`KEY_CHANGED`). Callers run it through
+/// A memory row or skill version under a project this host can't name is
+/// left as it is (never rewritten or dropped) and counted: the rows left,
+/// the report's `remaining` (a host that can name them, or the
+/// project-name directory, finishes them; a later pass after this host
+/// learns the names too). It reads the project-name directory first
+/// (`project_directory`), whose names it hashes under the rows' kids. Vault
+/// fields carry no project, so a vault (the directory too) migrates whole.
+/// `None` when no `enabling` state counts. A kid that
+/// moves during the pass stops it (`KEY_CHANGED`). Callers run it through
 /// `migration::migrate_and_report`.
 pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<bool> {
+    unchanged: Option<&crate::memory::migration::PassInputs>,
+) -> Result<Option<Pass>> {
+    use crate::memory::migration::{PassInputs, names_digest};
     let encryption = live_context(astation_id, src, &agent).await?;
     if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
-    knowledge
-        .migrate_encryption()
+    let log = crate::memory::project_directory::log_hourly;
+    // The project-name directory first: this host's names published (every
+    // v2 host's pass runs, whatever its owner and agents do; only while it
+    // can seal under the current kid), then the pass names what any host
+    // recorded there. One that doesn't read leaves those rows for a later
+    // pass.
+    let (known, directory) = match crate::memory::project_directory::Directory::load(&vault).await {
+        Ok(mut directory) => {
+            for (key, line) in directory.log_lines() {
+                log(&key, &line);
+            }
+            let recorded = encryption
+                .blocking(|encryption| encryption.recorded_projects())
+                .await?;
+            if let Err(error) = directory.add(&vault, recorded).await {
+                log(
+                    "directory-publish",
+                    &format!("atem: the project-name directory wasn't updated ({error:#}); the migration goes on"),
+                );
+            }
+            let known = directory.known();
+            let digest = names_digest(known.iter().map(String::as_str));
+            (known, Some(digest))
+        }
+        Err(error) => {
+            log(
+                "directory-read",
+                &format!("atem: the project-name directory wasn't read ({error:#}); the migration names what this host knows"),
+            );
+            (Vec::new(), None)
+        }
+    };
+    if let Some(last) = unchanged {
+        let names = encryption
+            .blocking(|encryption| Ok(encryption.names_digest(&encryption.project_names()?)))
+            .await?;
+        // A directory that didn't read tells nothing: the hourly pass goes.
+        if names == last.names && directory.is_none_or(|digest| Some(digest) == last.directory) {
+            return Ok(Some(Pass::Unchanged));
+        }
+    }
+    let rewritten = knowledge
+        .migrate_encryption(&known)
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
     vault.migrate_encryption().await?;
-    knowledge
+    let left = knowledge
         .verify_encryption_migration()
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
@@ -1643,7 +1831,28 @@ pub async fn migrate_account_in(
     if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
         bail!(KEY_CHANGED);
     }
-    Ok(true)
+    // The names as the pass named rows with them (M9 of the review: one a
+    // sync recorded during the pass makes the next check run it again).
+    Ok(Some(Pass::Done {
+        left,
+        inputs: PassInputs {
+            names: rewritten.names,
+            directory,
+        },
+    }))
+}
+
+/// What [`migrate_account_in`] did under the counting `enabling` state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pass {
+    /// Nothing it could name rows with changed since the pass it was given
+    /// (`unchanged`): only the directory was read.
+    Unchanged,
+    /// The pass ran, leaving `left` rows; what it named rows with.
+    Done {
+        left: u64,
+        inputs: crate::memory::migration::PassInputs,
+    },
 }
 
 /// The paired relay's memory and vault clients for `astation_id`'s
@@ -1671,13 +1880,10 @@ fn relay_clients(
         paired.astation_id.clone(),
     )
     .with_encryption(src.paths.cred.clone(), agent.clone());
-    let vault = crate::vault_client::VaultClient::new(
-        paired.relay_base,
-        client_id,
-        paired.session_id,
-        paired.astation_id,
-    )
-    .with_encryption(src.paths.cred.clone(), agent.clone());
+    // The same HTTP client (one built per pass, not two).
+    let vault = knowledge
+        .vault()
+        .ok_or_else(|| anyhow!("the vault client wasn't made"))?;
     Ok((knowledge, vault))
 }
 

@@ -2915,6 +2915,21 @@ async fn run_migrator(
     profile: &Path,
     device: &crate::memory::fake_astation::UnlockedDevice,
 ) -> Result<Option<atem_client::account_key::MigrationReport>, String> {
+    use crate::memory::migration::Migrated;
+    Ok(match run_migrator_with(profile, device, None).await? {
+        Migrated::Nothing => None,
+        Migrated::Reported { report, .. } => Some(report),
+        Migrated::Unchanged => panic!("a whole pass is never skipped"),
+    })
+}
+
+/// [`run_migrator`], asked to skip unless what the pass names rows with
+/// changed since `unchanged`.
+async fn run_migrator_with(
+    profile: &Path,
+    device: &crate::memory::fake_astation::UnlockedDevice,
+    unchanged: Option<crate::memory::migration::PassInputs>,
+) -> Result<crate::memory::migration::Migrated, String> {
     use crate::runtime::keys::Migrator;
     let agent: Arc<dyn CredAgentApi> = device.agent.clone();
     let migrator = crate::runtime::keys::RelayMigrator {
@@ -2924,7 +2939,7 @@ async fn run_migrator(
     let carried = crate::test_profile::carry();
     tokio::task::spawn_blocking(move || {
         let _scope = carried.enter();
-        migrator.migrate()
+        migrator.migrate(unchanged.as_ref())
     })
     .await
     .unwrap()
@@ -2957,6 +2972,267 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
         );
         device.state(EncryptionMode::On, Some(SECOND_KID));
         assert_eq!(run_migrator(&profile, &device).await.unwrap(), None);
+    });
+}
+
+/// The runtime's migrator on a host that never used the account's project
+/// (its project_names.json forgotten, as on a freshly paired host): the
+/// pass doesn't fail; it migrates the vault and leaves the fact and both
+/// skill versions under that project as they are, and the agent keeps a
+/// report that says so (`remaining`, which `key_info` serves). Once the
+/// host learns the name, the next pass migrates them and reports 0.
+#[test]
+fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
+    local(async {
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (device, relay) = migrating_device(&profile, false).await;
+        let (paths, agent) = (device.paths.clone(), device.agent.clone());
+        let carried = crate::test_profile::carry();
+        let context = tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            crate::memory::crypto::EncryptionContext::for_astation_live(ASTATION, &paths, agent)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        crate::memory::project_names::forget_account_at(
+            &device.paths.project_names,
+            &context.data_account,
+        )
+        .unwrap();
+        let before = relay.lock().unwrap().clone();
+        use crate::memory::migration::Migrated;
+        let Migrated::Reported { report, inputs } =
+            run_migrator_with(&profile, &device, None).await.unwrap()
+        else {
+            panic!("a report, not a failed pass")
+        };
+        assert_eq!(
+            (report.kid.as_str(), report.remaining),
+            (SECOND_KID, 3),
+            "one fact, two skill versions"
+        );
+        {
+            let relay = relay.lock().unwrap();
+            assert_eq!(
+                relay.memories[0].content, before.memories[0].content,
+                "left as it was"
+            );
+            assert_eq!(relay.skills[0].files, before.skills[0].files);
+            assert!(
+                relay
+                    .vault_summary
+                    .starts_with(&format!("e1.{SECOND_KID}.")),
+                "the vault migrates whole"
+            );
+        }
+        let key_status = device.agent.key_status().unwrap();
+        assert_eq!(key_status.migration, Some(report.clone()));
+        assert_eq!(
+            key_status.status.need, None,
+            "no on asked while rows are left"
+        );
+        // Nothing it names rows with changed: no pass (nothing rewritten).
+        let seq = relay.lock().unwrap().next_seq;
+        assert_eq!(
+            run_migrator_with(&profile, &device, Some(inputs.clone()))
+                .await
+                .unwrap(),
+            Migrated::Unchanged
+        );
+        assert_eq!(relay.lock().unwrap().next_seq, seq);
+        // project_names.json changed (a name of another project): a pass,
+        // which still can't name these rows.
+        let wire = |context: crate::memory::crypto::EncryptionContext, project: &'static str| {
+            let carried = crate::test_profile::carry();
+            tokio::task::spawn_blocking(move || {
+                let _scope = carried.enter();
+                context.wire_project(project).unwrap();
+            })
+        };
+        wire(context.clone(), "github.com/agora/unrelated")
+            .await
+            .unwrap();
+        let Migrated::Reported { report, inputs } =
+            run_migrator_with(&profile, &device, Some(inputs))
+                .await
+                .unwrap()
+        else {
+            panic!("a pass")
+        };
+        assert_eq!(report.remaining, 3);
+        assert_eq!(
+            run_migrator_with(&profile, &device, Some(inputs.clone()))
+                .await
+                .unwrap(),
+            Migrated::Unchanged
+        );
+        // The directory gained the name: a pass, which migrates them.
+        let (sealer, seal) = (context.clone(), crate::test_profile::carry());
+        let sealed = tokio::task::spawn_blocking(move || {
+            let _scope = seal.enter();
+            [
+                sealer
+                    .seal(
+                        "v-9",
+                        "summary",
+                        crate::memory::project_directory::NAME.as_bytes(),
+                    )
+                    .unwrap(),
+                sealer
+                    .seal("v-9", "content", b"github.com/agora/atem")
+                    .unwrap(),
+            ]
+        })
+        .await
+        .unwrap();
+        relay.lock().unwrap().vaults.insert(
+            "v-9".into(),
+            (
+                sealed[0].clone(),
+                vec![crate::memory::e2e_tests::vault_entry(90, 1, 1, &sealed[1])],
+            ),
+        );
+        let Migrated::Reported { report, .. } = run_migrator_with(&profile, &device, Some(inputs))
+            .await
+            .unwrap()
+        else {
+            panic!("a pass")
+        };
+        assert_eq!(report.remaining, 0);
+        crate::memory::e2e_tests::assert_all_encrypted_with(&relay.lock().unwrap(), SECOND_KID);
+        assert_eq!(
+            device.agent.key_status().unwrap().status.need,
+            Some(atem_client::account_key::KeyNeed::On)
+        );
+        assert_eq!(device.agent.key_status().unwrap().migration, Some(report));
+    });
+}
+
+/// The runtime's pass publishes this host's names to the project-name
+/// directory (review of #312, I2): a host whose owner and agents run no
+/// memory command still adds what it knows, sealed under the current kid.
+#[test]
+fn the_runtimes_pass_publishes_this_hosts_names() {
+    local(async {
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (device, relay) = migrating_device(&profile, false).await;
+        assert!(relay.lock().unwrap().vaults.is_empty());
+        let report = run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
+        assert_eq!(report.remaining, 0);
+        let (id, summary, entries) = {
+            let relay = relay.lock().unwrap();
+            assert_eq!(relay.vaults.len(), 1, "one directory");
+            let (id, (summary, entries)) = relay.vaults.iter().next().unwrap();
+            (id.clone(), summary.clone(), entries.clone())
+        };
+        let under = format!("e1.{SECOND_KID}.");
+        assert!(summary.starts_with(&under), "{summary}");
+        assert_eq!(entries.len(), 1);
+        let entry = entries[0]["content"].as_str().unwrap().to_string();
+        assert!(entry.starts_with(&under));
+        let (paths, agent) = (device.paths.clone(), device.agent.clone());
+        let carried = crate::test_profile::carry();
+        let opened = tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let context = crate::memory::crypto::EncryptionContext::for_astation_live(
+                ASTATION, &paths, agent,
+            )
+            .unwrap();
+            context
+                .open_many(&[
+                    (id.as_str(), "summary", summary.as_str()),
+                    (id.as_str(), "content", entry.as_str()),
+                ])
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            opened,
+            [b"atem.projects".to_vec(), b"github.com/agora/atem".to_vec()]
+        );
+        // Another pass adds nothing: it holds the name.
+        run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
+        assert_eq!(
+            relay
+                .lock()
+                .unwrap()
+                .vaults
+                .values()
+                .next()
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+    });
+}
+
+/// The runtime's migrator reads the project-name directory first: a host
+/// that never used the account's project (its project_names.json
+/// forgotten) names it from the directory another host wrote, and migrates
+/// every row (nothing left).
+#[test]
+fn the_runtimes_migrator_names_projects_from_the_directory() {
+    local(async {
+        use crate::memory::project_directory::NAME;
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (device, relay) = migrating_device(&profile, false).await;
+        let (paths, agent) = (device.paths.clone(), device.agent.clone());
+        let carried = crate::test_profile::carry();
+        let (account, sealed) = tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let context = crate::memory::crypto::EncryptionContext::for_astation_live(
+                ASTATION, &paths, agent,
+            )
+            .unwrap();
+            let sealed = [
+                context.seal("v-1", "summary", NAME.as_bytes()).unwrap(),
+                context
+                    .seal("v-1", "content", b"github.com/agora/atem")
+                    .unwrap(),
+            ];
+            (context.data_account.clone(), sealed)
+        })
+        .await
+        .unwrap();
+        crate::memory::project_names::forget_account_at(&device.paths.project_names, &account)
+            .unwrap();
+        // Another host's directory, as the relay keeps it.
+        relay.lock().unwrap().vaults.insert(
+            "v-1".into(),
+            (
+                sealed[0].clone(),
+                vec![crate::memory::e2e_tests::vault_entry(90, 1, 1, &sealed[1])],
+            ),
+        );
+        let report = run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
+        assert_eq!(report.remaining, 0, "named from the directory");
+        let relay = relay.lock().unwrap();
+        assert!(
+            relay.memories[0]
+                .content
+                .starts_with(&format!("e1.{SECOND_KID}."))
+        );
+        assert!(
+            relay
+                .skills
+                .iter()
+                .all(|skill| skill.project.starts_with(&format!("h1.{SECOND_KID}.")))
+        );
     });
 }
 
@@ -3005,13 +3281,16 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
                     .build()
                     .unwrap()
                     .block_on(crate::memory::crypto::migrate_account_in(
-                        ASTATION, &src, agent,
+                        ASTATION, &src, agent, None,
                     ))
             })
             .await
             .unwrap()
             .unwrap();
-            assert!(ran);
+            assert!(
+                matches!(ran, Some(crate::memory::crypto::Pass::Done { left: 0, .. })),
+                "every row migrated: {ran:?}"
+            );
             assert_eq!(
                 snapshot(&relay.lock().unwrap()),
                 moved,
@@ -3138,7 +3417,10 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 &store,
                 Some(&knowledge),
                 &ctx,
-                &crate::memory::sync::SyncOptions { harvest: false },
+                &crate::memory::sync::SyncOptions {
+                    harvest: false,
+                    directory: false,
+                },
             )
             .await
             .unwrap();
