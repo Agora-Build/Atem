@@ -43,12 +43,43 @@ impl Rewrite {
         match self { Self::Memory => 64, Self::Skills => 16 }
     }
 
+    /// Most bytes of JSON per POST (`fitting`): three quarters of the
+    /// Station's cap on the route (2 MiB on `/api/memory/batch`, 16 MiB on
+    /// `/api/skills/batch`), so 64 large facts or 16 skills near the 1 MiB
+    /// skill limit are cut into more POSTs, never one the route refuses on
+    /// every pass. A row larger than that goes alone.
+    fn budget(self) -> usize {
+        match self {
+            Self::Memory => 1536 << 10,
+            Self::Skills => 12 << 20,
+        }
+    }
+
     fn refused(self) -> &'static str {
         match self {
             Self::Memory => "relay refused a memory encryption rewrite",
             Self::Skills => "relay refused a skill encryption rewrite",
         }
     }
+}
+
+/// The length of `value` as compact JSON, the form a request body is sent
+/// in, counted without building the text.
+pub(crate) fn json_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A `Value` always serializes, and this writer never fails.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1008,7 +1039,8 @@ impl KnowledgeClient {
         Ok(Rewritten { left, names: digest })
     }
 
-    /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST, in order.
+    /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST at most
+    /// and as many as fit in `kind.budget()` bytes (one at least), in order.
     /// The rows are opened and sealed again (`prepare`) in groups of whole
     /// POSTs (`plan_groups`), the next group while the POST before it is in
     /// flight (F2). A POST of rows prepared by an earlier request first
@@ -1024,7 +1056,7 @@ impl KnowledgeClient {
         cost: impl Fn(&R) -> Steps,
         prepare: fn(&EncryptionContext, Vec<R>) -> anyhow::Result<Vec<Value>>,
     ) -> Result<(), ApiError> {
-        let chunk = kind.chunk();
+        let (chunk, budget) = (kind.chunk(), kind.budget());
         let mut groups = plan_groups(&rows, chunk, cost).into_iter();
         let seal = |range: std::ops::Range<usize>| {
             let rows = rows[range].to_vec();
@@ -1049,7 +1081,8 @@ impl KnowledgeClient {
                     .blocking(|encryption| encryption.confirm_current())
                     .await?;
             }
-            let ops: Vec<Value> = ready.drain(..end - sent).collect();
+            let take = fitting(ready.iter().take(end - sent), budget);
+            let ops: Vec<Value> = ready.drain(..take).collect();
             // Prepare the next group while this POST is in flight, once what is
             // ready no longer covers the next POST.
             let next = if ready.len() < chunk { groups.next() } else { None };
@@ -1067,10 +1100,26 @@ impl KnowledgeClient {
             if let Some(prepared) = prepared {
                 ready.extend(prepared?);
             }
-            sent = end;
+            sent += take;
         }
         Ok(())
     }
+}
+
+/// How many of `ops`, in order, one batch POST (`{"ops":[…]}`) takes
+/// within `budget` bytes of JSON: one at least, however large.
+fn fitting<'a>(ops: impl Iterator<Item = &'a Value>, budget: usize) -> usize {
+    let mut bytes = json_len(&json!({"ops": []}));
+    let mut count = 0;
+    for op in ops {
+        let size = json_len(op) + usize::from(count > 0);
+        if count > 0 && bytes + size > budget {
+            break;
+        }
+        bytes += size;
+        count += 1;
+    }
+    count
 }
 
 /// The migration's rewrite ops for memory rows: opened, then sealed again
@@ -1127,6 +1176,27 @@ mod tests {
     use crate::memory::model::{content_hash, skill_hash, Scope};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_batch_takes_the_ops_that_fit_and_one_at_least() {
+        let op = |len: usize| json!({"op": "rewrite", "content": "x".repeat(len)});
+        let ops: Vec<Value> = (0..10).map(|_| op(100)).collect();
+        let one = json_len(&ops[0]);
+        let batch = |n: usize| json_len(&json!({"ops": ops[..n]}));
+        assert_eq!(batch(1), json_len(&json!({"ops": []})) + one);
+        // Exactly at the budget, then one byte short of it.
+        assert_eq!(fitting(ops.iter(), batch(4)), 4);
+        assert_eq!(fitting(ops.iter(), batch(4) - 1), 3);
+        assert_eq!(fitting(ops.iter(), usize::MAX), 10);
+        // One op over the budget goes alone.
+        let large = [op(5000), op(100)];
+        assert_eq!(fitting(large.iter(), 1000), 1);
+        assert_eq!(fitting(std::iter::empty(), 1000), 0);
+        assert_eq!(
+            json_len(&ops[0]),
+            serde_json::to_vec(&ops[0]).unwrap().len()
+        );
+    }
 
     #[test]
     fn an_encryption_error_keeps_its_cause() {

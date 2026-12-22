@@ -3967,10 +3967,32 @@ signed final state is useful delivery assurance, not an authorization rule.
    cred-agent requests' worth of 1,024 ops and 2 MiB per step, and never more
    requests than one POST at a time; the first group is the first POST
    alone), the next group while the POST before it is in flight (vaults: the
-   next vault while the previous one is POSTed).
-   A POST of rows prepared by an earlier request first confirms that the
-   cred agent is still unlocked (a `status`, not a `Crypt` request), so a
-   lock stops the migration within one POST. While disabling, the rows
+   next vault while the previous one is POSTed). A POST also stays within a
+   byte budget, three quarters of the Station's cap on its route: 1.5 MiB of
+   facts (`/api/memory/batch`, 2 MiB) and 12 MiB of skills
+   (`/api/skills/batch`, 16 MiB), so large rows go in more, smaller POSTs and
+   one larger than the budget goes alone.
+   A vault is rewritten in calls of at most 768 KiB of JSON
+   (`POST /api/vault/{id}/encryption`; under the 1 MiB the Station's proxy
+   takes on the route today, 16 MiB after Astation #402), its entry versions
+   in history order and one larger than that alone; the vault is opened and
+   sealed whole in batches, not per call. Astation's semantics (#120
+   7964147663): a call re-seals exactly the versions it lists, in one
+   transaction, and keeps every other version as it is; a version the relay
+   doesn't have refuses the whole call (`404`), changing nothing. Every
+   call carries the vault's sealed summary: before #402 a call without one
+   blanks it, after it a summary present replaces it and an absent one keeps
+   it, so the same summary in each call is right either way. The calls go
+   in order, so a pass that fails at one (any refusal, a `413` too) leaves
+   the calls before it re-sealed and sends nothing after it; the next pass
+   leaves out what is already under the counting kid and goes on from there.
+   A call the relay refuses as too large while it carries a single version
+   fails the pass naming the vault and the entry, on every pass, until the
+   relay takes it.
+   A POST of rows prepared by an earlier request (a vault's calls after its
+   first included) first confirms that the cred agent is still unlocked
+   under the counting kid (a `status`, not a `Crypt` request), so a lock or
+   a new kid stops the migration within one POST. While disabling, the rows
    prepared ahead are opened plain text: up to one group (about four
    requests' worth, some 4,096 rows or 8 MiB) of rewrite bodies is held,
    unwiped, ahead of its POSTs, against one 64-row POST before. They are

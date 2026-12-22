@@ -2100,6 +2100,67 @@ async fn a_migration_seals_full_groups_and_reads_back_page_by_page() {
     assert_eq!(read_back, vec![200, 200, 200, 200, 200, 20 * 3 * 2]);
 }
 
+/// Facts too large for 64 of them in one POST under the route's 2 MiB cap
+/// (about 2.6 MiB sealed): the rewrite cuts them into POSTs within its
+/// budget, in order, every row once, all under the new kid.
+#[tokio::test]
+async fn large_rows_are_rewritten_in_more_posts_each_within_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    {
+        let big = |i: usize| {
+            valid(
+                &format!("mem_{i:04}"),
+                &format!("fact {i} {}", "z".repeat(30 << 10)),
+            )
+        };
+        let sealed = context(&device)
+            .encrypt_memories((0..100).map(big).collect())
+            .unwrap();
+        let mut r = relay.lock().unwrap();
+        for m in sealed {
+            r.put(m);
+        }
+    }
+    rotate(&mut device);
+    let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
+    let client = client_with(&base, &device, device.agent.clone());
+    client.migrate_encryption(&[]).await.unwrap();
+    let bodies: Vec<serde_json::Value> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _, _)| m == "POST")
+        .map(|(_, _, body)| body.clone())
+        .collect();
+    assert!(bodies.len() >= 2, "{} POSTs", bodies.len());
+    for body in &bodies {
+        let bytes = serde_json::to_vec(body).unwrap().len();
+        assert!(bytes <= 1536 << 10, "{bytes}");
+        assert!(body["ops"].as_array().unwrap().len() <= 64);
+    }
+    let ids: Vec<String> = bodies
+        .iter()
+        .flat_map(|b| b["ops"].as_array().unwrap().clone())
+        .map(|op| op["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        (0..100).map(|i| format!("mem_{i:04}")).collect::<Vec<_>>()
+    );
+    let envelope = format!("e1.{KID}.");
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .rows
+            .values()
+            .all(|m| m.content.starts_with(&envelope))
+    );
+    client.verify_encryption_migration().await.unwrap();
+}
+
 #[tokio::test]
 async fn the_read_back_checks_every_page_while_the_next_one_is_fetched() {
     let dir = tempfile::tempdir().unwrap();
@@ -2264,6 +2325,353 @@ async fn vaults_are_sealed_while_the_one_before_is_posted_and_all_read_back() {
         format!("e1.{OLDER}.AAAA").into();
     let err = vault.verify_encryption_migration().await.unwrap_err();
     assert!(err.to_string().contains("unmigrated field"), "{err}");
+}
+
+// ─────────────── a vault rewritten in calls under the proxy's cap ───────────────
+
+/// The proxy's body cap on the vault rewrite route before Astation #402.
+const PROXY_CAP: usize = 1 << 20;
+
+/// A Station's vault routes over `vaults`, the rewrite as Astation agreed
+/// it (#120 7964147663): a call re-seals exactly the versions it lists, in
+/// one transaction, and an unknown one refuses it whole (`404`), nothing
+/// changed; a body over `cap` bytes is refused (`413`, the proxy's cap); a
+/// call without a summary blanks it (before Astation #402). `fail`: the
+/// call (counted from 1) refused once with that status, nothing changed.
+fn rewriting_relay(
+    vaults: Vaults,
+    cap: usize,
+    fail: Arc<Mutex<Option<(usize, u16)>>>,
+) -> Box<super::tests::Handler> {
+    let calls = AtomicUsize::new(0);
+    Box::new(move |m, p, body| {
+        let path = p.split_once('?').map_or(p, |(path, _)| path);
+        if m == "GET" && path == "/api/vault" {
+            let list: Vec<_> = vaults
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, (summary, _))| serde_json::json!({"vault_id": id, "summary": summary}))
+                .collect();
+            return (200, serde_json::Value::Array(list));
+        }
+        let rest = path.strip_prefix("/api/vault/").unwrap();
+        if m == "GET" {
+            return (
+                200,
+                serde_json::Value::Array(vaults.lock().unwrap()[rest].1.clone()),
+            );
+        }
+        let id = rest.strip_suffix("/encryption").unwrap();
+        let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if crate::memory::api::json_len(body) > cap {
+            return (413, serde_json::json!({"error": "request body too large"}));
+        }
+        {
+            let mut fail = fail.lock().unwrap();
+            if let Some((at, status)) = *fail
+                && at == call
+            {
+                *fail = None;
+                return (status, serde_json::json!({"error": "refused"}));
+            }
+        }
+        let mut vaults = vaults.lock().unwrap();
+        let (summary, entries) = vaults.get_mut(id).unwrap();
+        let listed = body["entries"].as_array().unwrap();
+        let at: Option<Vec<usize>> = listed
+            .iter()
+            .map(|row| {
+                entries.iter().position(|e| {
+                    e["entry_no"] == row["entry_no"] && e["version"] == row["version"]
+                })
+            })
+            .collect();
+        let Some(at) = at else {
+            return (404, serde_json::json!({"error": "no such entry version"}));
+        };
+        for (index, row) in at.into_iter().zip(listed) {
+            entries[index]["content"] = row["content"].clone();
+        }
+        *summary = body["summary"].as_str().unwrap_or_default().into();
+        (200, serde_json::json!({}))
+    })
+}
+
+/// Vault `v-1` with a summary and the entry versions `rows` (`(entry_no,
+/// version, plain bytes)`), sealed under the device's current kid.
+fn seed_vault(device: &UnlockedDevice, rows: &[(u32, u32, usize)]) -> Vaults {
+    let context = context(device);
+    let plain: Vec<String> = rows
+        .iter()
+        .map(|&(n, v, len)| {
+            let head = format!("entry {n} version {v} ");
+            head.clone() + &"a".repeat(len.saturating_sub(head.len()))
+        })
+        .collect();
+    let fields: Vec<(&str, &str, &[u8])> = plain
+        .iter()
+        .map(|text| ("v-1", "content", text.as_bytes()))
+        .collect();
+    let sealed = context.seal_many(&fields).unwrap();
+    let entries = rows
+        .iter()
+        .zip(sealed)
+        .enumerate()
+        .map(|(seq, (&(n, v, _), content))| {
+            serde_json::json!({"seq": seq + 1, "entry_no": n, "version": v, "kind": "content",
+                "writer_id": "seed", "content": content, "created_at": "2026-12-22T00:00:00Z"})
+        })
+        .collect();
+    let summary = context.seal("v-1", "summary", b"handoff notes").unwrap();
+    Arc::new(Mutex::new(BTreeMap::from([(
+        "v-1".to_string(),
+        (summary, entries),
+    )])))
+}
+
+/// The rewrite calls the relay got, in order.
+fn rewrite_bodies(log: &Log) -> Vec<serde_json::Value> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.contains("/encryption"))
+        .map(|(_, _, body)| body.clone())
+        .collect()
+}
+
+/// `(entry_no, version)` of every entry version a call lists.
+fn rows_of(body: &serde_json::Value) -> Vec<(u64, u64)> {
+    body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["entry_no"].as_u64().unwrap(),
+                e["version"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `(entry_no, version)` of the relay's versions under `kid`.
+fn under_kid(vaults: &Vaults, kid: &str) -> Vec<(u64, u64)> {
+    let envelope = format!("e1.{kid}.");
+    vaults.lock().unwrap()["v-1"]
+        .1
+        .iter()
+        .filter(|e| e["content"].as_str().unwrap().starts_with(&envelope))
+        .map(|e| {
+            (
+                e["entry_no"].as_u64().unwrap(),
+                e["version"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn vault_client(
+    base: &str,
+    device: &UnlockedDevice,
+    agent: Arc<dyn CredAgentApi>,
+) -> crate::vault_client::VaultClient {
+    crate::vault_client::VaultClient::new(
+        base.into(),
+        "inst".into(),
+        "sess".into(),
+        ASTATION_ID.into(),
+    )
+    .with_encryption(device.paths.clone(), agent)
+}
+
+/// Twelve entries of two 100 KiB versions each (about 3.2 MiB sealed):
+/// one body would be over the proxy's 1 MiB cap. The rewrite goes in
+/// calls of at most 768 KiB, in order, each with the vault's sealed
+/// summary, opened and sealed in full batches, not one round trip per
+/// entry; the read-back checks them all.
+#[tokio::test]
+async fn a_vault_over_the_cap_is_resealed_in_calls_that_each_carry_its_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let rows: Vec<(u32, u32, usize)> = (1..=12)
+        .flat_map(|n| [(n, 1, 100 << 10), (n, 2, 100 << 10)])
+        .collect();
+    let vaults = seed_vault(&device, &rows);
+    rotate(&mut device);
+    let recorder = Recorder::new(device.agent.clone());
+    let fail = Arc::new(Mutex::new(None));
+    let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
+    let vault = vault_client(&base, &device, recorder.clone());
+    vault.migrate_encryption().await.unwrap();
+
+    let bodies = rewrite_bodies(&log);
+    assert!(bodies.len() >= 4, "{} calls", bodies.len());
+    let summary = vaults.lock().unwrap()["v-1"].0.clone();
+    assert!(summary.starts_with(&format!("e1.{KID}.")), "{summary}");
+    for body in &bodies {
+        let bytes = serde_json::to_vec(body).unwrap().len();
+        assert!(bytes <= crate::vault_client::REWRITE_CALL_BYTES, "{bytes}");
+        assert_eq!(
+            body["summary"],
+            summary.as_str(),
+            "every call carries the summary"
+        );
+    }
+    let sent: Vec<(u64, u64)> = bodies.iter().flat_map(rows_of).collect();
+    let all: Vec<(u64, u64)> = rows.iter().map(|&(n, v, _)| (n as u64, v as u64)).collect();
+    assert_eq!(sent, all, "every version once, in order");
+    assert_eq!(under_kid(&vaults, KID), all);
+    // Opened, then sealed, in full batches of the agent's 2 MiB: four
+    // requests each for 25 fields, never one per field.
+    let (seals, opens) = recorder.seals_and_opens();
+    for phase in [&seals, &opens] {
+        let bytes: usize = phase.iter().map(|c| c.bytes).sum();
+        assert_eq!(phase.len(), bytes.div_ceil(CRYPT_BATCH_BYTES), "{phase:?}");
+        assert!(
+            phase.iter().all(|c| c.ok && c.bytes <= CRYPT_BATCH_BYTES),
+            "{phase:?}"
+        );
+    }
+    assert_eq!((seals.len(), opens.len()), (4, 4));
+    vault.verify_encryption_migration().await.unwrap();
+}
+
+/// A call refused midway, an unknown version (`404`) or a body too large
+/// (`413`), fails the pass: the calls before it stay re-sealed, nothing
+/// after it is sent. The next pass leaves out what is already under the
+/// kid and finishes.
+#[tokio::test]
+async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
+    for status in [404, 413] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut device = rotating_device(dir.path());
+        let rows: Vec<(u32, u32, usize)> = (1..=20).map(|n| (n, 1, 120 << 10)).collect();
+        let vaults = seed_vault(&device, &rows);
+        rotate(&mut device);
+        let fail = Arc::new(Mutex::new(Some((2, status))));
+        let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
+        let vault = vault_client(&base, &device, device.agent.clone());
+        let error = vault.migrate_encryption().await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("vault v-1: re-sealing") && text.contains(&status.to_string()),
+            "{text}"
+        );
+
+        let first = rewrite_bodies(&log);
+        assert_eq!(first.len(), 2, "{status}: nothing after the refused call");
+        let applied = rows_of(&first[0]);
+        assert_eq!(under_kid(&vaults, KID), applied, "{status}");
+        assert!(
+            vaults.lock().unwrap()["v-1"]
+                .0
+                .starts_with(&format!("e1.{KID}."))
+        );
+
+        log.lock().unwrap().clear();
+        vault.migrate_encryption().await.unwrap();
+        let second: Vec<(u64, u64)> = rewrite_bodies(&log).iter().flat_map(rows_of).collect();
+        let all: Vec<(u64, u64)> = rows.iter().map(|&(n, v, _)| (n as u64, v as u64)).collect();
+        assert_eq!(
+            second,
+            all[applied.len()..].to_vec(),
+            "{status}: only what the first pass left"
+        );
+        assert_eq!(under_kid(&vaults, KID), all, "{status}");
+        vault.verify_encryption_migration().await.unwrap();
+    }
+}
+
+/// An entry version larger than a call's budget goes alone (it fits the
+/// proxy's cap: re-sealed); one the relay refuses even alone fails the pass
+/// naming the vault and the entry, after the versions before it, on every
+/// pass.
+#[tokio::test]
+async fn an_entry_too_large_for_one_call_goes_alone_and_one_too_large_for_the_relay_fails_naming_it()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let rows = [
+        (1, 1, 1000),
+        (2, 1, 700 << 10),
+        (3, 1, 1000),
+        (4, 1, 900 << 10),
+        (5, 1, 1000),
+    ];
+    let vaults = seed_vault(&device, &rows);
+    rotate(&mut device);
+    let fail = Arc::new(Mutex::new(None));
+    let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
+    let vault = vault_client(&base, &device, device.agent.clone());
+    for pass in 0..2 {
+        let error = vault.migrate_encryption().await.unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("vault v-1: entry 4 version 1 is too large for the relay to re-seal"),
+            "pass {pass}: {text}"
+        );
+        assert!(format!("{error:#}").contains("413"), "{error:#}");
+        assert_eq!(
+            under_kid(&vaults, KID),
+            [(1, 1), (2, 1), (3, 1)],
+            "pass {pass}"
+        );
+    }
+    let calls: Vec<Vec<(u64, u64)>> = rewrite_bodies(&log).iter().map(rows_of).collect();
+    assert_eq!(
+        calls,
+        [
+            vec![(1, 1)],
+            vec![(2, 1)],
+            vec![(3, 1)],
+            vec![(4, 1)],
+            vec![(4, 1)]
+        ],
+        "the large versions alone; the second pass starts at entry 4"
+    );
+}
+
+/// The account's current kid moves while a vault's first call is in
+/// flight: its next call, sealed with the first under the old kid, is never
+/// sent.
+#[tokio::test]
+async fn a_kid_change_between_calls_stops_the_vault_before_its_next_call() {
+    const NEW_KID: &str = "89abcdef";
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let rows: Vec<(u32, u32, usize)> = (1..=12).map(|n| (n, 1, 120 << 10)).collect();
+    let vaults = seed_vault(&device, &rows);
+    rotate(&mut device);
+    let (agent, paths) = (device.agent.clone(), device.paths.clone());
+    let device = Arc::new(Mutex::new(device));
+    let (switch, first) = (device.clone(), AtomicBool::new(true));
+    let relay = rewriting_relay(vaults.clone(), PROXY_CAP, Arc::new(Mutex::new(None)));
+    let (base, log) = stub_relay(Box::new(move |m, p, body| {
+        if m == "POST" && first.swap(false, Ordering::SeqCst) {
+            switch
+                .lock()
+                .unwrap()
+                .set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+        }
+        relay(m, p, body)
+    }))
+    .await;
+    let vault = crate::vault_client::VaultClient::new(
+        base,
+        "inst".into(),
+        "sess".into(),
+        ASTATION_ID.into(),
+    )
+    .with_encryption(paths, agent);
+    let error = vault.migrate_encryption().await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains(crate::memory::crypto::KEY_CHANGED),
+        "{error:#}"
+    );
+    let bodies = rewrite_bodies(&log);
+    assert_eq!(bodies.len(), 1, "only the call in flight went");
+    assert_eq!(under_kid(&vaults, KID), rows_of(&bodies[0]));
 }
 
 // ─────────────── projects not known here yet (#132) in the pipeline ───────────────
