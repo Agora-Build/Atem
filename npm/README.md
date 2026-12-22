@@ -50,8 +50,9 @@ use your own `atem login`, on a paired machine too: Astation doesn't share
 its login with the host.
 
 `atem pair` pairs this machine with Astation, then verifies the device:
-atem and your Mac each show a 12-character safety code. If they match, type
-`y` here; on the Mac click **Codes Match**, then approve with Touch ID.
+atem and your Astation device (a Mac, an iPhone or an Android phone: the
+manager approving the pairing) each show a 12-character safety code. If they
+match, type `y` here, and approve on that device.
 Either side can finish first. atem reads that `y` from the terminal itself,
 never from piped input or keys typed earlier, so run `atem pair` in an
 interactive terminal. If verification fails, the pairing stays saved, Astation
@@ -74,14 +75,16 @@ running`.
 ### Device keys (`atem cred`)
 
 ```bash
-atem cred unlock                        # Unlock this device's keys (approve with Touch ID on your Mac)
+atem cred unlock                        # Unlock this device's keys (approve on your Astation device)
 atem cred lock                          # Wipe unlocked keys and stop the cred agent
 atem cred projects                      # Send known Git projects to Astation's credential picker (keys must be unlocked)
 ```
 
-This device's keys are sealed on disk under a storage key that only the paired
-Mac (the home Astation) holds. `atem cred unlock` asks the Mac for it (Touch
-ID) and starts a background `atem cred-agent` that holds the keys in memory;
+This device's keys are sealed on disk under a storage key held by its
+custodians: every current manager of the account's device list with a
+P-256 key (the Mac, iPhone and Android apps alike). `atem cred unlock` asks
+every custodian at once (approve on any one of them) and starts a
+background `atem cred-agent` that holds the keys in memory;
 on a device no Astation verified it stops with `This device isn't verified.
 Run atem pair verify first.` and never starts pairing or verification.
 `atem cred lock` wipes them and stops the agent. After upgrading atem, run
@@ -89,7 +92,7 @@ Run atem pair verify first.` and never starts pairing or verification.
 first updates Atem's runtime, which starts the agent, to the new build).
 
 `atem cred projects` sends this repo's Git remote, and the project names atem
-remembers, to Astation's credential picker, encrypted to your Mac. An
+remembers, to Astation's credential picker, encrypted to the paired Astation. An
 unlocked atem also sends it on its own whenever it connects to Astation (the
 TUI, `atem pair`, and right after `atem cred unlock`), so you need
 `atem cred projects` only to send it right away from another repo.

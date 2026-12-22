@@ -1973,6 +1973,7 @@ impl Server {
                         && matches!(app.astation_client.via(), Some(LinkVia::Local)),
                 )
             }),
+            unknown_host: app.connect_retry.unknown_host(),
             list_pinned: self.bridge.as_ref().is_some_and(HostBridge::list_pinned),
             journal_halted: self.bridge.as_ref().is_some_and(HostBridge::journal_halted),
             host_error,

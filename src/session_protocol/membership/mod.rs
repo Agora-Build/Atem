@@ -551,6 +551,13 @@ pub const HOST_REMOVED_RELAY: &str = "Astation only; no r9 route: removed from t
 /// removal: the relay still holds it, but nothing is served on it.
 pub const HOST_REMOVED_ROUTED: &str = "nothing served: removed from the device list";
 
+/// What `atem status`'s `Relay:` line adds while the relay keeps refusing
+/// this host's route `unknown_host`: the Station's device list doesn't hold
+/// this host (removed, and this host's own list hasn't caught up; Astation's
+/// note, #120 7908054663 item 2). The retries slow meanwhile
+/// (`app/retry.rs`).
+pub const HOST_UNKNOWN_TO_STATION: &str = "the Station says this host isn't on the device list, perhaps removed; re-pair: atem unpair, then atem pair";
+
 /// A committed removal of this host from its device list
 /// ([`host_removed_at`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

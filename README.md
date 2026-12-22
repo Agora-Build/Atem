@@ -79,8 +79,9 @@ use your own `atem login`, on a paired machine too: Astation doesn't share
 its login with the host.
 
 `atem pair` pairs this machine with Astation, then verifies the device:
-atem and your Mac each show a 12-character safety code. If they match, type
-`y` here; on the Mac click **Codes Match**, then approve with Touch ID.
+atem and your Astation device (a Mac, an iPhone or an Android phone: the
+manager approving the pairing) each show a 12-character safety code. If they
+match, type `y` here, and approve on that device.
 Either side can finish first. atem reads that `y` from the terminal itself,
 never from piped input or keys typed earlier, so run `atem pair` in an
 interactive terminal. If verification fails, the pairing stays saved, Astation
@@ -158,7 +159,7 @@ your custodians. This needs Astation builds with unlock custody on your Mac
 and phones.
 
 `atem cred projects` sends this repo's Git remote, and the project names atem
-remembers, to Astation's credential picker, encrypted to your Mac. An
+remembers, to Astation's credential picker, encrypted to the paired Astation. An
 unlocked atem also sends it on its own whenever it connects to Astation (the
 TUI, `atem pair`, and right after `atem cred unlock`), so you need
 `atem cred projects` only to send it right away from another repo.

@@ -8270,7 +8270,8 @@ leaves them open; each is in the shared core, its vectors and the host):
 4. **The sealed `detail`** is at most 256 bytes (an alert's reason's
    bound, a small push payload) with no control or format character,
    empty allowed: the host turns a line break (line feed, carriage
-   return, vertical tab, form feed, next line) or a tab into one space,
+   return, vertical tab, form feed, next line, line separator U+2028,
+   paragraph separator U+2029) or a tab into one space,
    leaves the other such characters out of the task's detail, leaves
    White_Space at its start out, cuts it back to a whole character within
    256 bytes and leaves White_Space at its end out.

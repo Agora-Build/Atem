@@ -191,6 +191,7 @@ impl App {
         self.astation_client = client;
         self.astation_connected = true;
         self.astation_connected_at = Some(std::time::Instant::now());
+        self.connect_retry.linked();
         self.astation_routed = false;
         self.astation_link_gen += 1;
         self.r9_channel_gen += 1;

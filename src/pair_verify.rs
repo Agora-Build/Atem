@@ -12,13 +12,13 @@ use crate::websocket_client::{AstationClient, AstationMessage};
 
 /// How long Astation has to answer `verifyCommit` (older Astations never do).
 pub(crate) const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long the user has to approve on the Mac with Touch ID.
+/// How long the user has to approve on the Astation device.
 pub(crate) const TOUCH_ID_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The question the runtime asks (the CLI adds "Type y or n: ").
-pub(crate) const CODES_QUESTION: &str = "Does the code on your Mac match?";
+pub(crate) const CODES_QUESTION: &str = "Does the code on your Astation device match?";
 #[cfg(test)]
-const PROMPT: &str = "Does the code on your Mac match? Type y or n: ";
+const PROMPT: &str = "Does the code on your Astation device match? Type y or n: ";
 /// Longer answers are cut (they are never y/n anyway).
 const MAX_LINE: usize = 256;
 

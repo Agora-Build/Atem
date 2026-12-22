@@ -669,7 +669,7 @@ pub(crate) async fn verify_device<U: OpUi>(
     };
 
     // r9 (§R9.4): this host's frozen device lists must be readable before
-    // the codes are compared and Touch ID is asked (the certificate's list
+    // the codes are compared and the Astation device asked to approve (the certificate's list
     // is checked against them); an unreadable copy fails now, the remedy
     // shown here, a short reason without a local path sent to Astation.
     let pairing = capture.sources().paths.pairing.clone();
@@ -757,11 +757,11 @@ pub(crate) async fn verify_device<U: OpUi>(
     ui.print(PrintLevel::Info, &format!("Safety code:  {code}"));
     ui.print(
         PrintLevel::Info,
-        "Your Mac shows a code too. They must match exactly.",
+        "Your Astation device shows a code too. They must match exactly.",
     );
     ui.print(
         PrintLevel::Info,
-        "Confirm on both, in either order: type y here, and approve on your Mac with Touch ID.",
+        "Confirm on both, in either order: type y here, and approve on that device.",
     );
     // The CLI reads it from its terminal (/dev/tty), never stdin.
     let answer = ui
@@ -773,7 +773,7 @@ pub(crate) async fn verify_device<U: OpUi>(
 
     ui.print(
         PrintLevel::Info,
-        "Waiting for your Mac (approve with Touch ID if you haven't yet)…",
+        "Waiting for your Astation device to approve…",
     );
     let reply = tokio::select! {
         reply = await_device_verified(client, TOUCH_ID_TIMEOUT) => reply,
@@ -1091,7 +1091,7 @@ fn pairing_reply(
         ("introduction", _) => PairingReply::Refused("Astation sent an invalid introduction.".into()),
         ("error", _) => PairingReply::Refused(match code.unwrap_or_default() {
             "not_signed_in" => {
-                "Astation isn't signed in to Agora.Build. Sign in on the Mac, then run `atem pair` again.".into()
+                "Astation isn't signed in to Agora.Build. Sign in to Astation on your device, then run `atem pair` again.".into()
             }
             "pairing_cancelled" => "The pairing was cancelled in Astation.".into(),
             "pairing_expired" => PAIRING_EXPIRED.into(),

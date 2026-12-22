@@ -894,6 +894,14 @@ pub enum Reply {
     Nothing,
     /// `host_route_ok`, then the relay closes the connection at once.
     OkThenClose { host_id: String, head: Value },
+    /// The WebSocket upgrade answered HTTP 503 (a replica draining), no
+    /// link: reported as [`RelayEvent::Closed`].
+    Unavailable,
+    /// The room's owner is in the room: `host_challenge`, then Astation's
+    /// `auth_required` at once; once both the proof and Atem's `auth`
+    /// arrived (Atem waiting for Astation's reply), `host_route_refused`
+    /// with this code, and the relay closes. Astation never answers.
+    AstationFirstRefused(&'static str),
     /// No verdict and no proof expected: after the challenge the link
     /// carries what the test sends (a pairing-code room's link, which
     /// answers no challenge, gets the pairing introduction from the test).
@@ -1088,12 +1096,22 @@ async fn relay_link(
     (auth, tap, nonces): (Arc<Mutex<AuthReply>>, Tap, RelayNonces),
 ) {
     let mut query = String::new();
+    let unavailable = matches!(reply, Reply::Unavailable);
     let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                     response| {
         query = request.uri().query().unwrap_or_default().to_owned();
+        if unavailable {
+            return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(503)
+                .body(None)
+                .unwrap());
+        }
         Ok(response)
     };
     let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+        if unavailable {
+            let _ = relay.send(RelayEvent::Closed(n));
+        }
         return;
     };
     let query: Vec<(String, String)> = query
@@ -1151,6 +1169,40 @@ async fn relay_link(
     }
     if let Reply::Serve = reply {
         serve(n, socket, events, commands, auth, tap).await;
+        let _ = relay.send(RelayEvent::Closed(n));
+        return;
+    }
+    if let Reply::AstationFirstRefused(code) = reply {
+        let _ = socket
+            .send(Message::Text(auth_required("relay").to_string()))
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let (mut proof, mut asked) = (None, false);
+        while proof.is_none() || !asked {
+            let frame = tokio::time::timeout_at(deadline, socket.next()).await;
+            let Ok(Some(Ok(frame))) = frame else { break };
+            let Message::Text(text) = frame else { continue };
+            match serde_json::from_str::<Value>(&text) {
+                Ok(value) if value["op"] == "host_route" => proof = Some(text.to_string()),
+                Ok(value) if is_auth(&value) => asked = true,
+                _ => {}
+            }
+        }
+        if let Some(message) = proof {
+            let _ = relay.send(RelayEvent::Proof {
+                link: n,
+                query,
+                nonce: challenge.nonce,
+                room,
+                message,
+            });
+        }
+        if asked {
+            let refused =
+                json!({"type": "relay", "op": "host_route_refused", "v": 1, "code": code});
+            let _ = socket.send(Message::Text(refused.to_string())).await;
+        }
+        let _ = socket.close(None).await;
         let _ = relay.send(RelayEvent::Closed(n));
         return;
     }
@@ -1232,7 +1284,9 @@ async fn relay_link(
         | Reply::Nothing
         | Reply::AstationFirst { .. }
         | Reply::Serve
-        | Reply::Station { .. } => {}
+        | Reply::Station { .. }
+        | Reply::Unavailable
+        | Reply::AstationFirstRefused(_) => {}
     }
     serve(n, socket, events, commands, auth, tap).await;
     let _ = relay.send(RelayEvent::Closed(n));

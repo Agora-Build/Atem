@@ -15,7 +15,11 @@
 //! - an `ok` that isn't for this link's proof (before the challenge,
 //!   another host, a head the host doesn't hold, a late one on a retried
 //!   link) is ignored and never holds the link;
-//! - `host_route_refused` closes it and the runtime retries;
+//! - `host_route_refused` closes it and the runtime retries (`unknown_host`
+//!   in a row more slowly, and `atem status` says the Station doesn't hold
+//!   the host);
+//! - an HTTP 503 at the upgrade is tried again after 1–2 s once, then at
+//!   the usual 30 s;
 //! - a held host answers no challenge;
 //! - with Astation in the room challenging first (`Reply::AstationFirst`),
 //!   an `ok` that arrives during the authentication (before or after
@@ -60,6 +64,9 @@ const HOST: &str = "host-route";
 const AUTH_DEADLINE: Duration = Duration::from_secs(10);
 /// The runtime's retry after a failed connect.
 const RETRY: Duration = Duration::from_secs(30);
+/// What `atem status`'s Relay line adds while the relay refuses this host's
+/// route `unknown_host`.
+const SAYS: &str = "the Station says this host isn't on the device list, perhaps removed; re-pair: atem unpair, then atem pair";
 
 struct Rig {
     sandbox: Sandbox,
@@ -822,6 +829,113 @@ fn a_refused_route_is_closed_and_retried() {
     assert!(rig.event(Duration::from_secs(12)).is_none(), "held");
     let log = rig.runtime_log();
     assert!(log.contains("host_route refused: unknown_host"), "{log}");
+}
+
+/// Astation's note (#120 7908054663 item 2): a relay that keeps refusing
+/// this host's route `unknown_host` (the Station's list no longer holds
+/// it; the host's own list hasn't caught up): `atem status` says so, and
+/// the retries slow, 30 s, then 60 s.
+#[test]
+fn a_relay_that_doesnt_know_the_host_is_shown_and_retried_slower() {
+    let rig = Rig::start(false, |_, _| Reply::Refused("unknown_host"));
+    rig.proof(1, Duration::from_secs(20));
+    rig.closed(1, Duration::from_secs(5));
+    within("the status to say so", || rig.status().contains(SAYS));
+    rig.proof(2, RETRY + Duration::from_secs(15));
+    rig.closed(2, Duration::from_secs(5));
+    let refused = Instant::now();
+    assert!(
+        rig.event(Duration::from_secs(50)).is_none(),
+        "the second refusal's retry waits 60 s\n{}",
+        rig.runtime_log()
+    );
+    rig.proof(3, Duration::from_secs(25));
+    assert!(refused.elapsed() >= Duration::from_secs(58));
+    let log = rig.runtime_log();
+    assert!(
+        log.contains(&format!("relay: {SAYS}; next try in 60 s")),
+        "{log}"
+    );
+    assert!(rig.status().contains(SAYS));
+}
+
+/// A refusal read while Astation authenticates the link (its
+/// `auth_required` first, Atem waiting for its reply, the relay closing
+/// after the refusal): the connect fails with the relay's refusal, not as
+/// a session problem, so `unknown_host` is shown and paces the retry;
+/// another code is the usual 30 s and says nothing.
+#[test]
+fn a_refusal_while_astation_authenticates_is_the_relays() {
+    let rig = Rig::start(false, |_, _| Reply::AstationFirstRefused("unknown_host"));
+    rig.proof(1, Duration::from_secs(20));
+    rig.closed(1, Duration::from_secs(5));
+    within("the status to say so", || rig.status().contains(SAYS));
+    let log = rig.runtime_log();
+    assert!(
+        log.contains(&format!("relay: {SAYS}; next try in 30 s")),
+        "{log}"
+    );
+    let other = Rig::start(false, |_, _| Reply::AstationFirstRefused("bad_signature"));
+    other.proof(1, Duration::from_secs(20));
+    other.closed(1, Duration::from_secs(5));
+    within("the connect to fail", || {
+        other.status().contains("not connected (retrying)")
+    });
+    assert!(!other.status().contains(SAYS));
+    assert!(
+        !other.runtime_log().contains("next try in"),
+        "{}",
+        other.runtime_log()
+    );
+}
+
+/// Astation's note (#120 7908054663 item 3): a connect the relay answers
+/// HTTP 503 at the upgrade (a replica draining) is tried again after 1–2 s
+/// once, then after the usual 30 s; the next one is routed.
+#[test]
+fn a_503_at_the_upgrade_is_retried_soon_once() {
+    let rig = Rig::start(false, |n, head| {
+        if n <= 2 {
+            Reply::Unavailable
+        } else {
+            ok(n, head)
+        }
+    });
+    rig.closed(1, Duration::from_secs(20));
+    let first = Instant::now();
+    rig.closed(2, Duration::from_secs(5));
+    let soon = first.elapsed();
+    assert!(
+        soon >= Duration::from_millis(800) && soon < Duration::from_secs(4),
+        "{soon:?}\n{}",
+        rig.runtime_log()
+    );
+    let second = Instant::now();
+    rig.proof(3, RETRY + Duration::from_secs(15));
+    assert!(
+        second.elapsed() >= RETRY - Duration::from_secs(2),
+        "{:?}",
+        second.elapsed()
+    );
+    within("the route to be held", || {
+        rig.runtime_log().contains("relay route held (no Astation)")
+    });
+    let log = rig.runtime_log();
+    let tries: Vec<u64> = log
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix(
+                "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in ",
+            )?
+            .strip_suffix(" ms")?
+            .parse()
+            .ok()
+        })
+        .collect();
+    assert!(
+        matches!(tries[..], [soon, 30_000] if (1_000..=2_000).contains(&soon)),
+        "{log}"
+    );
 }
 
 /// (b): an `ok` before the challenge holds nothing: the link is dropped at
