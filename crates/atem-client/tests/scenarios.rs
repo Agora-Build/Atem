@@ -963,12 +963,18 @@ impl<'a> ClientSide<'a> {
         }
     }
 
-    /// Seals as the caller of `Step::Seal` would: with the vectors' `ikmE`
-    /// when a vector envelope has these parameters (so its bytes are
-    /// reproduced), else with a fresh ephemeral.
-    fn seal(&self, log: &Membership, version: u64, job: &BackupJob) -> KBackupEnvelope {
-        let keys: Vec<BackupKey> = job
-            .kids
+    /// Seals as the caller of `Step::Seal` would, the keys of `kids` in
+    /// their order: with the vectors' `ikmE` when a vector envelope has
+    /// these parameters (so its bytes are reproduced), else with a fresh
+    /// ephemeral.
+    fn seal(
+        &self,
+        log: &Membership,
+        version: u64,
+        kids: &[String],
+        job: &BackupJob,
+    ) -> KBackupEnvelope {
+        let keys: Vec<BackupKey> = kids
             .iter()
             .map(|kid| BackupKey {
                 kid: kid.clone(),
@@ -978,7 +984,7 @@ impl<'a> ClientSide<'a> {
         let recovery = load("r9-vectors-recovery");
         for vector in [&recovery["k_backup"], &recovery["k_backup_rotated"]] {
             let env = KBackupEnvelope::from_strict(&strict(&vector["wire"])).unwrap();
-            if env.blob_version == version && env.kids == job.kids && env.recovery_key == job.kit {
+            if env.blob_version == version && env.kids == kids && env.recovery_key == job.kit {
                 let ikm = unhex32(vector["ikmE_hex"].as_str().unwrap());
                 return KBackupEnvelope::seal_with_ikm(
                     log.account_id(),
@@ -1015,11 +1021,11 @@ impl<'a> ClientSide<'a> {
                 w.step = Some(writer.sign(&book.provider, &book.auth(&w.by)));
                 continue;
             }
-            let Some(Step::Seal { blob_version }) = w.step.clone() else {
+            let Some(Step::Seal { blob_version, kids }) = w.step.clone() else {
                 return;
             };
             let job = w.writer.as_ref().unwrap().job().clone();
-            let envelope = self.seal(&w.log, blob_version, &job);
+            let envelope = self.seal(&w.log, blob_version, &kids, &job);
             let w = self.writers.get_mut(name).unwrap();
             let signed_at = KB_SIGNED_AT + w.log.head().seq + 1;
             let step = w
@@ -1057,6 +1063,7 @@ impl<'a> ClientSide<'a> {
                 let w = self.writers.get_mut(&name).unwrap();
                 let job = BackupJob {
                     kids: labels(&spec["kids"]),
+                    pruned: spec.get("pruned").map(labels).unwrap_or_default(),
                     kit,
                     signer: w.by.clone(),
                 };

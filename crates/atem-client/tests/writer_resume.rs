@@ -44,11 +44,18 @@ fn a_restarted_writer_signs_the_same_body_and_resends_the_same_bytes() {
     let kit = book.kit("recovery");
     let job = BackupJob {
         kids: vec!["b982533d".into()],
+        pruned: Vec::new(),
         kit: kit.recovery_key(),
         signer: "dev-mac".into(),
     };
     let (mut writer, step) = BackupWriter::start(&log, job);
-    assert_eq!(step, Step::Seal { blob_version: 1 });
+    assert_eq!(
+        step,
+        Step::Seal {
+            blob_version: 1,
+            kids: vec!["b982533d".into()]
+        }
+    );
     let (resumed, again) = roundtrip(&writer);
     assert_eq!(again, step, "allocation survives");
     drop(resumed);
@@ -112,6 +119,7 @@ fn damaged_or_inconsistent_writer_state_is_refused() {
     let kit = book.kit("recovery");
     let job = BackupJob {
         kids: vec!["b982533d".into()],
+        pruned: Vec::new(),
         kit: kit.recovery_key(),
         signer: "dev-mac".into(),
     };

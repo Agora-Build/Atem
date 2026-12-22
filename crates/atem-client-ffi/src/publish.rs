@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use atem_client::backup::KBackupEnvelope;
 use atem_client::backup_writer::{BackupError, BackupJob, BackupWriter, PutReply, Step};
 use atem_client::membership::publish::{AppendReply, Prepared, Published, Publisher};
-use atem_client::membership::{Entry, HostNow};
+use atem_client::membership::{ChangeRefusal, Entry, HostNow};
 use atem_client::provider::{KeyId, KeyProvider};
 
 use crate::encoding::{canonical_lossy, safe_int, strict};
@@ -308,7 +308,7 @@ impl EntryPublisher {
 
 fn step_info(step: Step) -> BackupStep {
     match step {
-        Step::Seal { blob_version } => BackupStep::Seal { blob_version },
+        Step::Seal { blob_version, kids } => BackupStep::Seal { blob_version, kids },
         Step::Sign { body } => BackupStep::Sign {
             body_json: canonical_lossy(&body),
         },
@@ -338,10 +338,23 @@ fn step_info(step: Step) -> BackupStep {
                 BackupError::Waiting { .. } => "waiting",
                 BackupError::RelayInconsistent => "relay_inconsistent",
                 BackupError::UnexpectedReply => "unexpected_reply",
+                BackupError::MissingKey { .. } => "k_backup_missing_key",
+                BackupError::TooManyKids { .. } => "k_backup_too_many_kids",
+                BackupError::Refused(refusal) => refusal.code(),
+            };
+            // The kid a refusal names, else the error as the core has it.
+            let detail = match &error {
+                BackupError::MissingKey { kid }
+                | BackupError::Refused(
+                    ChangeRefusal::KBackupDropsKid { kid }
+                    | ChangeRefusal::KBackupOlderKidFirst { kid }
+                    | ChangeRefusal::KBackupPruneNotTrailing { kid },
+                ) => kid.clone(),
+                _ => format!("{error:?}"),
             };
             BackupStep::Failed {
                 code: code.into(),
-                detail: format!("{error:?}"),
+                detail,
             }
         }
     }
@@ -414,17 +427,25 @@ impl KBackupWriter {
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl KBackupWriter {
-    /// Backs up `kids` (current first) to the kit `kit_recovery_key`, as the
-    /// manager `signer`.
+    /// Backs up the keys of `kids` (current first: a first kid the newest
+    /// committed `k_backup` doesn't list is a new current kid) to the kit
+    /// `kit_recovery_key`, as the manager `signer`. `pruned`: kids of the
+    /// newest committed `k_backup` dropped on purpose (trailing ones after
+    /// its current kid, retired by an `on`). Each `Seal` step names the
+    /// kids to seal, the job re-based on the newest committed `k_backup`;
+    /// one it must keep that isn't in `kids` fails the job
+    /// (`k_backup_missing_key`), never a backup that drops it.
     #[cfg_attr(feature = "uniffi", uniffi::constructor)]
     pub fn start(
         log: Arc<MembershipLog>,
         kids: Vec<String>,
+        pruned: Vec<String>,
         kit_recovery_key: PublicKeyData,
         signer: String,
     ) -> Result<Arc<Self>> {
         let job = BackupJob {
             kids,
+            pruned,
             kit: kit_recovery_key.to_key()?,
             signer,
         };

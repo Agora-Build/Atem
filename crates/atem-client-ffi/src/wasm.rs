@@ -4173,9 +4173,12 @@ pub struct KBackupWriter(Arc<crate::publish::KBackupWriter>);
 
 #[wasm_bindgen]
 impl KBackupWriter {
+    /// `pruned`: kids of the newest committed `k_backup` the job drops on
+    /// purpose (trailing ones after its current kid); `[]` keeps them all.
     pub fn start(
         log: &MembershipLog,
         kids: Vec<String>,
+        pruned: Vec<String>,
         recovery_alg: &str,
         recovery_raw: Vec<u8>,
         signer: String,
@@ -4183,6 +4186,7 @@ impl KBackupWriter {
         Ok(KBackupWriter(err(crate::publish::KBackupWriter::start(
             log.0.clone(),
             kids,
+            pruned,
             key(recovery_alg, recovery_raw)?,
             signer,
         ))?))

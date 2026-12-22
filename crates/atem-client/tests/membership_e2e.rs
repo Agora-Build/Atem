@@ -6,14 +6,14 @@
 mod support;
 
 use atem_client::backup::{BackupKey, KBackupEnvelope};
-use atem_client::backup_writer::{BackupJob, BackupWriter, PutReply, Step};
+use atem_client::backup_writer::{BackupError, BackupJob, BackupWriter, PutReply, Step};
 use atem_client::encoding::Hash32;
 use atem_client::kit::RecoveryKit;
 use atem_client::membership::publish::{Published, Publisher};
 use atem_client::membership::{
-    Action, Admission, Check, Conflict, Effect, Entry, EvidenceReason, Head, HostRecord, Invalid,
-    KitMode, Member, MemberKind, Membership, RECOVERY_SIGNER, RECOVERY_WAIT_MS, RecoveryState,
-    Role, RolesChange, Scope, Stop, draft_on, sign_entry,
+    Action, Admission, ChangeRefusal, Check, Conflict, Effect, Entry, EvidenceReason, Head,
+    HostRecord, Invalid, KitMode, Member, MemberKind, Membership, RECOVERY_SIGNER,
+    RECOVERY_WAIT_MS, RecoveryState, Role, RolesChange, Scope, Stop, draft_on, sign_entry,
 };
 use atem_client::restore::restore;
 use atem_client::{Alg, KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
@@ -872,11 +872,13 @@ fn write_backup(
     device: &mut Device,
     relay: &mut FakeRelay,
     keys: &[BackupKey],
+    pruned: &[&str],
     kit: &PublicKey,
     mut before_put: impl FnMut(&mut FakeRelay, u64),
 ) -> (BackupWriter, Step, Vec<u64>) {
     let job = BackupJob {
         kids: keys.iter().map(|k| k.kid.clone()).collect(),
+        pruned: pruned.iter().map(|kid| kid.to_string()).collect(),
         kit: kit.clone(),
         signer: device.id.clone(),
     };
@@ -884,7 +886,9 @@ fn write_backup(
     let mut uploads = Vec::new();
     loop {
         step = match step {
-            Step::Seal { blob_version } => {
+            Step::Seal { blob_version, kids } => {
+                let held: Vec<String> = keys.iter().map(|k| k.kid.clone()).collect();
+                assert_eq!(kids, held, "the job's keys, re-based");
                 let env = KBackupEnvelope::seal(
                     ACCOUNT,
                     device.log.genesis_hash(),
@@ -937,12 +941,19 @@ fn k_backup_allocation_survives_repeated_409s() {
     let kit_key = w.kit.recovery_key();
     let keys = k_set(&[("b982533d", 1), ("1f2e3d4c", 2)]);
     // Another writer keeps taking the version we are about to upload.
-    let (_, step, uploads) = write_backup(&mut w.mac, &mut w.relay, &keys, &kit_key, |relay, v| {
-        if v < 4 {
-            relay.occupy(v + 1);
-            relay.occupy(v);
-        }
-    });
+    let (_, step, uploads) = write_backup(
+        &mut w.mac,
+        &mut w.relay,
+        &keys,
+        &[],
+        &kit_key,
+        |relay, v| {
+            if v < 4 {
+                relay.occupy(v + 1);
+                relay.occupy(v);
+            }
+        },
+    );
     assert_eq!(step, Step::Done { committed: 5 });
     assert_eq!(uploads, [1, 3, 5], "each 409 allocates above max_occupied");
     assert_eq!(w.mac.log.k_backup().unwrap().blob_version, 5);
@@ -966,11 +977,20 @@ fn k_backup_allocation_survives_repeated_409s() {
 
     // A relay reporting a version more than 1024 above the committed one is
     // misbehaving: the writer stops instead of jumping.
+    // A rotation that prunes the oldest kid (retired by an `on`).
     let rotated = k_set(&[("7a3c9e10", 3), ("b982533d", 1)]);
-    let (_, step, _) = write_backup(&mut w.mac, &mut w.relay, &rotated, &kit_key, |relay, v| {
-        relay.occupy(v);
-        relay.occupy(v + 2000);
-    });
+    let pruned = ["1f2e3d4c"];
+    let (_, step, _) = write_backup(
+        &mut w.mac,
+        &mut w.relay,
+        &rotated,
+        &pruned,
+        &kit_key,
+        |relay, v| {
+            relay.occupy(v);
+            relay.occupy(v + 2000);
+        },
+    );
     assert!(matches!(
         step,
         Step::Failed(atem_client::backup_writer::BackupError::RelayMisbehaviour { .. })
@@ -985,13 +1005,15 @@ fn k_backup_allocation_survives_repeated_409s() {
     let mut phone_raced = false;
     let job = BackupJob {
         kids: vec!["7a3c9e10".into(), "b982533d".into()],
+        pruned: vec!["1f2e3d4c".into()],
         kit: kit_key.clone(),
         signer: "dev-mac".into(),
     };
     let (mut writer, mut step) = BackupWriter::start(&w.mac.log, job);
     let committed = loop {
         step = match step {
-            Step::Seal { blob_version } => {
+            Step::Seal { blob_version, kids } => {
+                assert_eq!(kids, ["7a3c9e10", "b982533d"]);
                 let env =
                     KBackupEnvelope::seal(ACCOUNT, w.genesis, blob_version, &kit_key, &rotated)
                         .unwrap();
@@ -1071,6 +1093,239 @@ fn k_backup_allocation_survives_repeated_409s() {
     assert_eq!(refused.err().unwrap().code(), "backup_hash_mismatch");
 }
 
+/// Drives `writer` from `step` against the fake relay, sealing each `Seal`
+/// step's kids from the keys `held`; `before_append` runs once, before its
+/// first append (another manager racing it). The last step, and the kids
+/// of every `Seal` step.
+fn drive(
+    writer: &mut BackupWriter,
+    mut step: Step,
+    device: &mut Device,
+    relay: &mut FakeRelay,
+    held: &[BackupKey],
+    mut before_append: impl FnMut(&mut FakeRelay),
+) -> (Step, Vec<Vec<String>>) {
+    let kit = writer.job().kit.clone();
+    let mut sealed = Vec::new();
+    let mut raced = false;
+    loop {
+        let now = device.clock.now.clone();
+        step = match step {
+            Step::Seal { blob_version, kids } => {
+                let keys: Vec<BackupKey> = kids
+                    .iter()
+                    .map(|kid| BackupKey {
+                        kid: kid.clone(),
+                        k: Zeroizing::new(*held.iter().find(|k| k.kid == *kid).unwrap().k),
+                    })
+                    .collect();
+                sealed.push(kids);
+                let genesis = device.log.genesis_hash();
+                let env =
+                    KBackupEnvelope::seal(ACCOUNT, genesis, blob_version, &kit, &keys).unwrap();
+                writer.sealed(&device.log, env, now.wall_ms)
+            }
+            Step::Sign { .. } => writer.sign(&device.keys, &auth()),
+            Step::Put {
+                blob_version,
+                bytes,
+            } => {
+                let reply = match relay.put(blob_version, &bytes) {
+                    Ok(()) => PutReply::Stored,
+                    Err(max_occupied) => PutReply::Occupied { max_occupied },
+                };
+                writer.put_reply(&device.log, reply)
+            }
+            Step::Append { entry, expected } => {
+                if !raced {
+                    raced = true;
+                    before_append(relay);
+                }
+                let answer = relay.append(&entry, expected);
+                writer.append_reply(&mut device.log, answer.reply(), &now, now.wall_ms)
+            }
+            Step::Fetch { after } => {
+                let (entries, more) = relay.after_page(after);
+                writer.fetched(&mut device.log, &entries, more, &now, now.wall_ms)
+            }
+            done @ (Step::Done { .. } | Step::Failed(_)) => return (done, sealed),
+        };
+    }
+}
+
+fn kid_list(kids: &[&str]) -> Vec<String> {
+    kids.iter().map(|kid| kid.to_string()).collect()
+}
+
+/// #234 7964779752: the Mac rotates to a new kid while the phone, in the
+/// same race, commits a rotation to `180bd286`, which the Mac never got.
+/// The Mac loses the CAS and re-bases on the phone's backup: it would have
+/// to drop `180bd286`, so it stops (`MissingKey`) and commits nothing.
+#[test]
+fn a_writer_that_loses_to_a_backup_listing_a_kid_it_lacks_stops() {
+    let mut w = world();
+    let kit_key = w.kit.recovery_key();
+    let first = k_set(&[("b982533d", 1)]);
+    let (_, step, _) = write_backup(&mut w.mac, &mut w.relay, &first, &[], &kit_key, |_, _| {});
+    assert_eq!(step, Step::Done { committed: 1 });
+    w.phone.sync(&w.relay);
+
+    let mac_keys = k_set(&[("c0ffee00", 4), ("b982533d", 1)]);
+    let phone_keys = k_set(&[("180bd286", 3), ("b982533d", 1)]);
+    let job = BackupJob {
+        kids: kid_list(&["c0ffee00", "b982533d"]),
+        pruned: Vec::new(),
+        kit: kit_key.clone(),
+        signer: "dev-mac".into(),
+    };
+    let (mut writer, step) = BackupWriter::start(&w.mac.log, job);
+    let phone = &mut w.phone;
+    let (step, sealed) = drive(
+        &mut writer,
+        step,
+        &mut w.mac,
+        &mut w.relay,
+        &mac_keys,
+        |relay| {
+            let (_, won, _) = write_backup(phone, relay, &phone_keys, &[], &kit_key, |_, _| {});
+            assert_eq!(won, Step::Done { committed: 3 }, "above the Mac's upload");
+        },
+    );
+    assert_eq!(sealed, [kid_list(&["c0ffee00", "b982533d"])]);
+    assert_eq!(
+        step,
+        Step::Failed(BackupError::MissingKey {
+            kid: "180bd286".into()
+        })
+    );
+    // Nothing of the Mac's is committed: the phone's backup is the newest.
+    let newest = w.mac.log.k_backup().unwrap();
+    assert_eq!(
+        (newest.blob_version, newest.kids.clone()),
+        (3, kid_list(&["180bd286", "b982533d"]))
+    );
+    assert_eq!(w.mac.log.head(), w.phone.log.head());
+    assert!(writer.to_json().is_none(), "nothing in flight");
+}
+
+/// The same race, the Mac holding `180bd286` too (the phone's grant came):
+/// it re-bases on the phone's backup and commits its new kid first, then
+/// every kid the phone's backup lists.
+#[test]
+fn a_writer_that_loses_the_race_rebases_and_keeps_the_newer_kids() {
+    let mut w = world();
+    let kit_key = w.kit.recovery_key();
+    let first = k_set(&[("b982533d", 1)]);
+    write_backup(&mut w.mac, &mut w.relay, &first, &[], &kit_key, |_, _| {});
+    w.phone.sync(&w.relay);
+
+    let mac_keys = k_set(&[("c0ffee00", 4), ("180bd286", 3), ("b982533d", 1)]);
+    let phone_keys = k_set(&[("180bd286", 3), ("b982533d", 1)]);
+    let job = BackupJob {
+        kids: kid_list(&["c0ffee00", "180bd286", "b982533d"]),
+        pruned: Vec::new(),
+        kit: kit_key.clone(),
+        signer: "dev-mac".into(),
+    };
+    let (mut writer, step) = BackupWriter::start(&w.mac.log, job);
+    let phone = &mut w.phone;
+    let (step, sealed) = drive(
+        &mut writer,
+        step,
+        &mut w.mac,
+        &mut w.relay,
+        &mac_keys,
+        |relay| {
+            write_backup(phone, relay, &phone_keys, &[], &kit_key, |_, _| {});
+        },
+    );
+    assert_eq!(
+        sealed,
+        [
+            // A kid no committed backup lists isn't sealed.
+            kid_list(&["c0ffee00", "b982533d"]),
+            kid_list(&["c0ffee00", "180bd286", "b982533d"]),
+        ]
+    );
+    assert_eq!(step, Step::Done { committed: 4 });
+    let newest = w.mac.log.k_backup().unwrap();
+    assert_eq!(newest.kids, kid_list(&["c0ffee00", "180bd286", "b982533d"]));
+}
+
+/// A backup drops only the trailing kids its job declares pruned; one it
+/// keeps whose key it lacks, or a prune that isn't trailing, stops it
+/// before anything is sealed.
+#[test]
+fn a_writer_prunes_only_declared_trailing_kids() {
+    let mut w = world();
+    let kit_key = w.kit.recovery_key();
+    let all = k_set(&[("7a3c9e10", 3), ("b982533d", 1), ("1f2e3d4c", 2)]);
+    let (_, step, _) = write_backup(&mut w.mac, &mut w.relay, &all, &[], &kit_key, |_, _| {});
+    assert_eq!(step, Step::Done { committed: 1 });
+    let head = w.relay.log.len();
+
+    // Not declared: the oldest kid would be dropped.
+    let two = k_set(&[("7a3c9e10", 3), ("b982533d", 1)]);
+    let (_, step, uploads) = write_backup(&mut w.mac, &mut w.relay, &two, &[], &kit_key, |_, _| {});
+    assert_eq!(
+        step,
+        Step::Failed(BackupError::MissingKey {
+            kid: "1f2e3d4c".into()
+        })
+    );
+    // Not trailing: a kid after it is kept.
+    let gap = k_set(&[("7a3c9e10", 3), ("1f2e3d4c", 2)]);
+    let (_, step, _) = write_backup(
+        &mut w.mac,
+        &mut w.relay,
+        &gap,
+        &["b982533d"],
+        &kit_key,
+        |_, _| {},
+    );
+    assert_eq!(
+        step,
+        Step::Failed(BackupError::Refused(
+            ChangeRefusal::KBackupPruneNotTrailing {
+                kid: "b982533d".into()
+            }
+        ))
+    );
+    assert!(uploads.is_empty());
+    assert_eq!(w.relay.log.len(), head, "nothing appended");
+
+    // Declared: the job's state keeps what it prunes across a restart.
+    let job = BackupJob {
+        kids: kid_list(&["7a3c9e10", "b982533d"]),
+        pruned: kid_list(&["1f2e3d4c"]),
+        kit: kit_key.clone(),
+        signer: "dev-mac".into(),
+    };
+    let (writer, step) = BackupWriter::start(&w.mac.log, job.clone());
+    let (resumed, again) = BackupWriter::from_json(&writer.to_json().unwrap()).unwrap();
+    assert_eq!((resumed.job(), &again), (&job, &step));
+    let (_, step, _) = write_backup(
+        &mut w.mac,
+        &mut w.relay,
+        &two,
+        &["1f2e3d4c"],
+        &kit_key,
+        |_, _| {},
+    );
+    assert_eq!(step, Step::Done { committed: 2 });
+    assert_eq!(
+        w.mac.log.k_backup().unwrap().kids,
+        kid_list(&["7a3c9e10", "b982533d"])
+    );
+    // Every older kid after an `on`; one already gone needs no declaring
+    // again.
+    let one = k_set(&[("7a3c9e10", 3)]);
+    let pruned = ["b982533d", "1f2e3d4c"];
+    let (_, step, _) = write_backup(&mut w.mac, &mut w.relay, &one, &pruned, &kit_key, |_, _| {});
+    assert!(matches!(step, Step::Done { .. }), "{step:?}");
+    assert_eq!(w.mac.log.k_backup().unwrap().kids, kid_list(&["7a3c9e10"]));
+}
+
 /// A restore waits for a host-signed head (never an unconfirmed one),
 /// refuses a log behind a host's head, then publishes a `recovery_add` on
 /// the confirmed head that hosts accept as pending.
@@ -1079,7 +1334,7 @@ fn a_restore_waits_for_a_host_head_and_publishes_a_pending_enrollment() {
     let mut w = world();
     let keys = k_set(&[("b982533d", 1)]);
     let kit_key = w.kit.recovery_key();
-    let (_, step, _) = write_backup(&mut w.mac, &mut w.relay, &keys, &kit_key, |_, _| {});
+    let (_, step, _) = write_backup(&mut w.mac, &mut w.relay, &keys, &[], &kit_key, |_, _| {});
     assert_eq!(step, Step::Done { committed: 1 });
     let mut host = Host::pin(&w.relay, &w.genesis, w.relay.log.len() as u64);
     let entries: Vec<Entry> = w

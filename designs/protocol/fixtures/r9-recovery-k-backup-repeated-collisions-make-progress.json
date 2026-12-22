@@ -4,7 +4,7 @@
   "kind": "scenario",
   "side": "client",
   "log": "r9-vectors-membership-log",
-  "note": "R9.5 \"Writing a backup\" (Astation r4 review 3): other writers keep occupying versions while phone uploads: 409 {max_occupied: 4}, then 409 {max_occupied: 6}. Each 409 moves the next allocation strictly above the reported version (4, 5, 7), so phone commits version 7 after two collisions. A later 409 reporting a max_occupied more than 1024 above the newest committed version is relay misbehaviour: the writer stops and reports it instead of jumping.",
+  "note": "R9.5 \"Writing a backup\" (Astation r4 review 3): other writers keep occupying versions while phone uploads: 409 {max_occupied: 4}, then 409 {max_occupied: 6}. Each 409 moves the next allocation strictly above the reported version (4, 5, 7), so phone commits version 7 after two collisions. A later backup that prunes the oldest kid (declared: it never drops a listed kid by accident) gets a 409 reporting a max_occupied more than 1024 above the newest committed version: relay misbehaviour, the writer stops and reports it instead of jumping.",
   "setup": {
     "account_id": "acct-test-1",
     "genesis_hash": "${hash:E1}",
@@ -119,6 +119,9 @@
         "kids": [
           "7a3c9e10",
           "b982533d"
+        ],
+        "pruned": [
+          "1f2e3d4c"
         ],
         "kit": "recovery"
       }

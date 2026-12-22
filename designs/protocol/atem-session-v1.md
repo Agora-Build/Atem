@@ -3515,7 +3515,13 @@ kid is dropped only once `on` for a newer kid retired it (account-trust.md
 kids it prunes with `check_k_backup_prune`, each a trailing kid of the
 newest `k_backup` after its current one, every kid listed after it
 pruned too (`k_backup_prune_not_trailing` otherwise; never the current
-kid). The account's first `k_backup` takes any `kids`.
+kid). The account's first `k_backup` takes any `kids`. The shared
+`BackupWriter` applies the same rule at every seal: it re-bases the job on
+the newest committed `k_backup` (the job's new current kid, if any, then
+every listed kid but the declared pruned) and stops, rather than seal, when
+a kid it must keep is one it holds no key for (`k_backup_missing_key`),
+so a writer that loses a race to a rotation it never received commits
+nothing.
 
 **Committed and occupied versions** (Astation r4 review 3). A version
 is **committed** only when a `k_backup` entry in the verified log names

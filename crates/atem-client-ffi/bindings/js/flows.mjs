@@ -134,9 +134,9 @@ check("K backup: seal, sign, upload, append; 409s allocate higher", () => {
   const log = logOf(["E1", "E2", "E3", "E4", "E5", "E6"]);
   const kit = kit1().recoveryKey();
   const kids = K.map((k) => k.kid);
-  const w = m.KBackupWriter.start(log, kids, kit.alg, kit.raw, "dev-mac");
+  const w = m.KBackupWriter.start(log, kids, [], kit.alg, kit.raw, "dev-mac");
   let step = w.step();
-  eq(step, { type: "seal", blobVersion: 1 });
+  eq(step, { type: "seal", blobVersion: 1, kids });
   // The relay says version 1 is taken (another writer): seal again higher.
   const env1 = m.sealKBackup(ACCOUNT, GENESIS, 1, kit.alg, kit.raw, K);
   step = w.sealed(log, env1, 1792400009000);
@@ -147,7 +147,7 @@ check("K backup: seal, sign, upload, append; 409s allocate higher", () => {
   eq([step.type, step.blobVersion], ["put", 1]);
   eq(m.parseKBackup(step.bytes).blobVersion, 1);
   step = w.putReply(log, 3);
-  eq(step, { type: "seal", blobVersion: 4 });
+  eq(step, { type: "seal", blobVersion: 4, kids });
   const env4 = m.sealKBackup(ACCOUNT, GENESIS, 4, kit.alg, kit.raw, K);
   step = w.sealed(log, env4, 1792400010000);
   step = w.sign(store(), "dev-mac/auth");
@@ -163,7 +163,7 @@ check("K backup: seal, sign, upload, append; 409s allocate higher", () => {
   // The committed envelope opens with the kit to the same keys.
   eq(m.openKBackup(env4, kit1()).map((k) => hex(k.k)), K.map((k) => hex(k.k)));
   // A writer whose relay reports max_occupied far ahead stops.
-  const w2 = m.KBackupWriter.start(logOf(["E1", "E2", "E3", "E4", "E5", "E6"]), kids, kit.alg, kit.raw, "dev-mac");
+  const w2 = m.KBackupWriter.start(logOf(["E1", "E2", "E3", "E4", "E5", "E6"]), kids, [], kit.alg, kit.raw, "dev-mac");
   w2.sealed(logOf(["E1", "E2", "E3", "E4", "E5", "E6"]), env1, 1);
   w2.sign(store(), "dev-mac/auth");
   eq(w2.putReply(logOf(["E1", "E2", "E3", "E4", "E5", "E6"]), 5000).code, "relay_misbehaviour");
@@ -172,7 +172,7 @@ check("K backup: seal, sign, upload, append; 409s allocate higher", () => {
 check("K backup: a 409 on the append fetches and rebuilds on the new head", () => {
   const log = logOf(["E1", "E2", "E3", "E4", "E5", "E6"]);
   const kit = kit1().recoveryKey();
-  const w = m.KBackupWriter.start(log, K.map((k) => k.kid), kit.alg, kit.raw, "dev-mac");
+  const w = m.KBackupWriter.start(log, K.map((k) => k.kid), [], kit.alg, kit.raw, "dev-mac");
   w.sealed(log, m.sealKBackup(ACCOUNT, GENESIS, 1, kit.alg, kit.raw, K), 1);
   w.sign(store(), "dev-mac/auth");
   w.putReply(log, undefined);
@@ -216,7 +216,7 @@ check("restore: enroll publishes a pending recovery_add; a 409 rebuilds", () => 
 check("restarts: the writer and the enrollment resume where they were", () => {
   const log = logOf(["E1", "E2", "E3", "E4", "E5", "E6"]);
   const kit = kit1().recoveryKey();
-  const w = m.KBackupWriter.start(log, K.map((k) => k.kid), kit.alg, kit.raw, "dev-mac");
+  const w = m.KBackupWriter.start(log, K.map((k) => k.kid), [], kit.alg, kit.raw, "dev-mac");
   const step = w.sealed(log, m.sealKBackup(ACCOUNT, GENESIS, 1, kit.alg, kit.raw, K), 5);
   const saved = w.preparedJson();
   // Another write for the device is refused while this one is prepared.

@@ -603,24 +603,44 @@ start.
 
 ### KBackupWriter (§R9.5 "Writing a backup")
 
-`KBackupWriter::start(log, kids, kit_recovery_key, signer)`, then perform
-each `BackupStep` and feed the answer back:
+`KBackupWriter::start(log, kids, pruned, kit_recovery_key, signer)` (WASM
+`start(log, kids, pruned, alg, raw, signer)`), then perform each
+`BackupStep` and feed the answer back. `kids` are the kids whose `K` the
+app holds, current first (a first kid the newest committed `k_backup`
+doesn't list is a new current kid); `pruned` the kids of the newest
+committed `k_backup` it drops on purpose, trailing ones after its current
+kid that `on` for a newer kid retired (`[]` keeps them all). **Never a
+rollback** (#234 7964779752): each seal is re-based on the newest
+committed `k_backup` the writer's log holds then, at the start and after
+every lost race or `409`: the job's new current kid, if it brings one,
+then every kid that backup lists except the pruned (a pruned kid it no
+longer lists is already gone), checked with `check_k_backup_prune`. A kid
+it must keep that isn't one of `kids` stops the job
+(`Failed{k_backup_missing_key}`, `detail` the kid: get its grant, then
+back up again), never a backup without it; a guard refusal stops it with
+the refusal's code (`k_backup_prune_not_trailing`,
+`k_backup_older_kid_first`; `detail` the kid), more than 8 kids with
+`k_backup_too_many_kids`. A log that moved between `Seal` and `sealed` so
+that the job re-bases on other kids asks for a new `Seal`; an entry is
+rebuilt on a new head only while the job still re-bases on its envelope's
+kids, else it is sealed again.
 
 | step | the app |
 |---|---|
-| `Seal{blob_version}` | `seal_k_backup(account, genesis, blob_version, kit_recovery_key, keys)` (the app holds `K`), then `sealed(log, envelope_json, signed_at)` |
+| `Seal{blob_version, kids}` | `seal_k_backup(account, genesis, blob_version, kit_recovery_key, keys)` with the keys of `kids`, in that order (the app holds `K`), then `sealed(log, envelope_json, signed_at)` |
 | `Sign{body_json}` | `sign(provider, manager_key)` (purpose `KeyBackup`, fresh confirmation of `body_json`) |
 | `Put{blob_version, bytes}` | upload put-if-absent, then `put_reply(log, None)` (200) or `put_reply(log, Some(max_occupied))` (409) |
 | `Append{request}` | append with the CAS, then `append_stored` / `append_conflict` |
 | `Fetch{after}` | fetch, then `fetched(log, entries, more, now, signed_at)` |
 | `Done{committed}` | the newest committed backup covers the job |
-| `Failed{code}` | stop (`relay_misbehaviour`, `diverged`, `waiting`, …) |
+| `Failed{code, detail}` | stop (`k_backup_missing_key`, `k_backup_too_many_kids`, a `check_k_backup_prune` code, `relay_misbehaviour`, `diverged`, `waiting`, …) |
 
 `restart()` after an uncertain outcome resends the upload, then the entry.
 
 Durability (§R9.5 step 2, §R9.4 rules 1 and 4): **persist
 `prepared_json()` after every call, before performing the returned step**.
-It holds the job, the phase, the envelope bytes and their version, the
+It holds the job (its `kids` and `pruned`; `v: 2`, an earlier writer's
+state is refused), the phase (a `Seal` with its kids), the envelope bytes and their version, the
 versions uploaded and not committed, the last `max_occupied`, the prepared
 `k_backup` body (and its signature once signed) and what was discarded;
 `None` once nothing is in flight (`Done`, `Failed`). After a restart,

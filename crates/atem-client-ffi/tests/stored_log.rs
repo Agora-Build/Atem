@@ -612,13 +612,17 @@ fn a_restored_log_drives_a_k_backup_writer() {
     let writer = KBackupWriter::start(
         log.clone(),
         vec!["b982533d".into()],
+        Vec::new(),
         kit_pub,
         "dev-mac".into(),
     )
     .unwrap();
     assert!(matches!(
         writer.step(),
-        BackupStep::Seal { blob_version: 1 }
+        BackupStep::Seal {
+            blob_version: 1,
+            ..
+        }
     ));
 }
 

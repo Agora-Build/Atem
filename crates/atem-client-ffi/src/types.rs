@@ -1040,9 +1040,11 @@ data_enum! {
     /// The K-backup writer's next step (the app performs it and feeds the
     /// answer back).
     pub enum BackupStep {
-        /// Seal the job's keys at this version (`seal_k_backup`), then call
-        /// `sealed`.
-        Seal { blob_version: u64 },
+        /// Seal the keys of `kids`, in this order, at this version
+        /// (`seal_k_backup`), then call `sealed`: the job re-based on the
+        /// newest committed `k_backup` (its own new current kid, then every
+        /// kid that backup lists but the pruned), each one of the job's.
+        Seal { blob_version: u64, kids: Vec<String> },
         /// The body to sign is stored: ask the manager's key (`sign`).
         Sign { body_json: String },
         /// Upload these envelope bytes (put-if-absent at this version).
@@ -1053,6 +1055,14 @@ data_enum! {
         Fetch { after: u64 },
         /// The newest committed backup covers the job.
         Done { committed: u64 },
+        /// Stopped. `k_backup_missing_key` (`detail` the kid): the newest
+        /// committed `k_backup` lists a kid the job neither holds nor
+        /// prunes, so it would drop it: get its grant, then back up again;
+        /// `k_backup_too_many_kids`: prune retired kids first; a
+        /// `check_k_backup_prune` refusal by its code (`detail` the kid it
+        /// names); the relay's and the writer's own (`relay_misbehaviour`,
+        /// `wrong_envelope`, `relay_invalid`, `diverged`, `sign`, `waiting`,
+        /// `relay_inconsistent`, `unexpected_reply`).
         Failed { code: String, detail: String },
     }
 }
