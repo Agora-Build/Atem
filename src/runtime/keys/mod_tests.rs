@@ -1,5 +1,5 @@
 use super::*;
-use atem_client::account_key::{KeyNeed, KeyStatus};
+use atem_client::account_key::{KeyNeed, KeyStatus, MigrationReport};
 use atem_client::encoding::Hash32;
 use std::sync::Mutex;
 
@@ -40,16 +40,60 @@ fn report(state: Option<KeyMode>, held: bool, migration: bool) -> KeyReport {
     }
 }
 
-/// A migrator that answers what it is told, counting its passes.
+/// A migrator that answers what it is told, counting its passes and
+/// keeping what each was asked to skip unless changed.
 struct Scripted {
-    answer: Mutex<Result<Option<MigrationReport>, String>>,
+    answer: Mutex<Result<Migrated, String>>,
     runs: Mutex<usize>,
+    asked: Mutex<Vec<Option<PassInputs>>>,
+}
+
+impl Scripted {
+    fn answering(answer: Result<Migrated, String>) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            answer: Mutex::new(answer),
+            runs: Mutex::new(0),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
 }
 
 impl Migrator for Scripted {
-    fn migrate(&self) -> Result<Option<MigrationReport>, String> {
+    fn migrate(&self, unchanged: Option<&PassInputs>) -> Result<Migrated, String> {
         *self.runs.lock().unwrap() += 1;
+        self.asked.lock().unwrap().push(unchanged.cloned());
         self.answer.lock().unwrap().clone()
+    }
+}
+
+/// What a pass named rows with, told apart by `n`.
+fn inputs(n: u8) -> PassInputs {
+    PassInputs {
+        names: Hash32([n; 32]),
+        directory: Some(Hash32([n + 100; 32])),
+    }
+}
+
+/// A pass that kept a report leaving `remaining` rows.
+fn reported(remaining: u64, inputs: PassInputs) -> Migrated {
+    Migrated::Reported {
+        report: MigrationReport {
+            kid: KID.into(),
+            state_hash: Hash32([1; 32]),
+            remaining,
+            key_proof: [2; 32],
+        },
+        inputs,
+    }
+}
+
+/// A whole pass under KID at the fixed head.
+fn whole() -> Due {
+    Due {
+        kid: KID.into(),
+        unchanged: None,
+        head: report(None, true, false).status.head,
+        listed: vec![KID.into()],
     }
 }
 
@@ -70,10 +114,7 @@ fn wait(migration: &mut Migration, now: u64) -> bool {
 /// while the report is served.
 #[test]
 fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
-    let scripted = Arc::new(Scripted {
-        answer: Mutex::new(Err("the relay is down".into())),
-        runs: Mutex::new(0),
-    });
+    let scripted = Scripted::answering(Err("the relay is down".into()));
     let mut migration = Migration::new(scripted.clone());
     assert_eq!(
         migration.due(&report(None, true, false), 0),
@@ -96,60 +137,88 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
         "a report is served"
     );
     let ready = report(Some(KeyMode::Enabling), true, false);
-    assert_eq!(migration.due(&ready, 0).as_deref(), Some(KID));
-    migration.start(KID.into());
+    assert_eq!(migration.due(&ready, 0), Some(whole()));
+    migration.start(whole());
     assert!(migration.running());
     assert_eq!(migration.due(&ready, 0), None, "one at a time");
     assert!(!wait(&mut migration, 10));
     assert_eq!(migration.due(&ready, 10 + MIGRATION_RETRY_MS - 1), None);
     assert_eq!(
-        migration.due(&ready, 10 + MIGRATION_RETRY_MS).as_deref(),
-        Some(KID)
+        migration.due(&ready, 10 + MIGRATION_RETRY_MS),
+        Some(whole())
     );
-    *scripted.answer.lock().unwrap() = Ok(Some(MigrationReport {
-        kid: KID.into(),
-        state_hash: Hash32([1; 32]),
-        remaining: 0,
-        key_proof: [2; 32],
-    }));
-    migration.start(KID.into());
+    *scripted.answer.lock().unwrap() = Ok(reported(0, inputs(1)));
+    migration.start(whole());
     assert!(wait(&mut migration, 20 + MIGRATION_RETRY_MS));
     assert_eq!(*scripted.runs.lock().unwrap(), 2);
 }
 
 /// A report that left rows (under projects this host couldn't name) is
-/// served, and a later pass is due again [`MIGRATION_RETRY_MS`] after it,
-/// to migrate what the host learned since; one that left none isn't.
+/// served, and a later pass runs only when it could name more: every
+/// [`MIGRATION_RETRY_MS`] one asked to skip unless the names it names rows
+/// with changed (the migrator reads only the directory then), a whole one
+/// once the committed head or the listed kids moved, and one an hour after
+/// the last whole one anyway (the backstop). One that left none isn't run
+/// again while served.
 #[test]
-fn a_report_that_left_rows_is_tried_again() {
-    let scripted = Arc::new(Scripted {
-        answer: Mutex::new(Ok(Some(MigrationReport {
-            kid: KID.into(),
-            state_hash: Hash32([1; 32]),
-            remaining: 4,
-            key_proof: [2; 32],
-        }))),
-        runs: Mutex::new(0),
-    });
+fn a_report_that_left_rows_runs_again_only_when_it_could_name_more() {
+    let scripted = Scripted::answering(Ok(reported(4, inputs(1))));
     let mut migration = Migration::new(scripted.clone());
     let mut served = report(Some(KeyMode::Enabling), true, true);
     served.migration.as_mut().unwrap().remaining = 4;
+    served.status.need = None;
     assert_eq!(
-        migration.due(&served, 0).as_deref(),
-        Some(KID),
-        "a fresh runtime"
+        migration.due(&served, 0),
+        Some(whole()),
+        "a fresh runtime: a whole pass"
     );
-    migration.start(KID.into());
+    migration.start(whole());
     assert!(wait(&mut migration, 10), "kept");
     assert_eq!(migration.failure(KID), None);
     assert_eq!(migration.due(&served, 10 + MIGRATION_RETRY_MS - 1), None);
-    assert_eq!(
-        migration.due(&served, 10 + MIGRATION_RETRY_MS).as_deref(),
-        Some(KID)
+    let skip = migration.due(&served, 10 + MIGRATION_RETRY_MS).unwrap();
+    assert_eq!(skip.unchanged, Some(inputs(1)));
+    *scripted.answer.lock().unwrap() = Ok(Migrated::Unchanged);
+    migration.start(skip);
+    assert!(
+        !wait(&mut migration, 20 + MIGRATION_RETRY_MS),
+        "skipped: nothing kept"
     );
-    // Nothing left: never again while served.
+    assert_eq!(*scripted.asked.lock().unwrap(), [None, Some(inputs(1))]);
+    let next = 20 + 2 * MIGRATION_RETRY_MS;
+    assert_eq!(
+        migration.due(&served, next).unwrap().unchanged,
+        Some(inputs(1))
+    );
+    // The list moved, or another kid is listed: a whole pass.
+    let mut moved = served.clone();
+    moved.status.head = Head {
+        seq: 4,
+        hash: Hash32([4; 32]),
+    };
+    assert_eq!(migration.due(&moved, next).unwrap().unchanged, None);
+    let mut listed = served.clone();
+    listed.status.listed.push("89abcdef".into());
+    assert_eq!(migration.due(&listed, next).unwrap().unchanged, None);
+    // The backstop: an hour after the last whole pass.
+    assert_eq!(
+        migration
+            .due(&served, 10 + MIGRATION_BACKSTOP_MS - 1)
+            .unwrap()
+            .unchanged,
+        Some(inputs(1))
+    );
+    let backstop = migration.due(&served, 10 + MIGRATION_BACKSTOP_MS).unwrap();
+    assert_eq!(backstop, whole());
+    // A pass that left nothing: never again while served.
+    *scripted.answer.lock().unwrap() = Ok(reported(0, inputs(2)));
+    migration.start(backstop);
+    assert!(wait(&mut migration, 20 + MIGRATION_BACKSTOP_MS));
     let finished = report(Some(KeyMode::Enabling), true, true);
-    assert_eq!(migration.due(&finished, 10 + 10 * MIGRATION_RETRY_MS), None);
+    assert_eq!(
+        migration.due(&finished, 30 + 2 * MIGRATION_BACKSTOP_MS),
+        None
+    );
 }
 
 /// `atem status`'s `Memory key:` value, each case from a fixed status.
@@ -179,18 +248,19 @@ fn each_memory_key_line() {
         line(Some(KeyMode::Enabling), true, true, None),
         format!("{KID} (migrated; waiting for a manager's on: {NO_RUNTIME})")
     );
-    // A report that left rows says how many, and why.
-    let left = report(Some(KeyMode::Enabling), true, true).status;
+    // A report that left rows says how many, and why; no `on` is asked.
+    let mut left = report(Some(KeyMode::Enabling), true, true).status;
+    left.need = None;
     assert_eq!(
         status_line(&left, Some(1), None, 3),
         format!(
-            "{KID} (migrated but for 3 rows under projects this host has never used; a host that used them, or the project-name directory, finishes them; waiting for a manager's on)"
+            "{KID} (migrated but for 3 rows under projects this host has never used; a host that used them, or the project-name directory, finishes them; a manager's on waits until none are left)"
         )
     );
     assert_eq!(
         status_line(&left, None, None, 1),
         format!(
-            "{KID} (migrated but for 1 row under projects this host has never used; a host that used them, or the project-name directory, finishes them; waiting for a manager's on: {NO_RUNTIME})"
+            "{KID} (migrated but for 1 row under projects this host has never used; a host that used them, or the project-name directory, finishes them; a manager's on waits until none are left: {NO_RUNTIME})"
         )
     );
     assert_eq!(
@@ -284,34 +354,26 @@ fn each_memory_key_line() {
 /// (review 2 of PR B, I3).
 #[test]
 fn a_failed_pass_is_kept_until_one_reports() {
-    let scripted = Arc::new(Scripted {
-        answer: Mutex::new(Err("the relay refused the session".into())),
-        runs: Mutex::new(0),
-    });
+    let scripted = Scripted::answering(Err("the relay refused the session".into()));
     let mut migration = Migration::new(scripted.clone());
-    migration.start(KID.into());
+    migration.start(whole());
     assert!(!wait(&mut migration, 20), "failed: no report");
     assert_eq!(
         migration.failure(KID),
         Some((20, "the relay refused the session"))
     );
     assert_eq!(migration.failure("89abcdef"), None);
-    *scripted.answer.lock().unwrap() = Ok(Some(MigrationReport {
-        kid: KID.into(),
-        state_hash: Hash32([1; 32]),
-        remaining: 0,
-        key_proof: [2; 32],
-    }));
-    migration.start(KID.into());
+    *scripted.answer.lock().unwrap() = Ok(reported(0, inputs(1)));
+    migration.start(whole());
     assert!(wait(&mut migration, 40));
     assert_eq!(migration.failure(KID), None);
     // A new identity forgets what ended (review of PR B, N-2).
     *scripted.answer.lock().unwrap() = Err("the relay is down".into());
-    migration.start(KID.into());
+    migration.start(whole());
     assert!(!wait(&mut migration, 50));
     assert!(migration.failure(KID).is_some());
     migration.forget();
     assert_eq!(migration.failure(KID), None);
     let ready = report(Some(KeyMode::Enabling), true, false);
-    assert_eq!(migration.due(&ready, 51).as_deref(), Some(KID), "forgotten");
+    assert_eq!(migration.due(&ready, 51), Some(whole()), "forgotten");
 }

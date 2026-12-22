@@ -4910,7 +4910,7 @@ final class ConformanceTests: XCTestCase {
             var edited = on.migration!
             edited.remaining = 1
             try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: edited), false)
-            let leftCase = a(keyOps["key_info"]).map(o).first { s($0["name"]) == "on_needed_with_rows_left" }!
+            let leftCase = a(keyOps["key_info"]).map(o).first { s($0["name"]) == "migrating_with_rows_left" }!
             let left = try keyInfoRead(messageJson: s(leftCase["text"]))
             try eq(left.migration!.remaining, UInt64(37))
             try eq(try keyVerifyMigrationReport(key: kvK(kid2), account: "acct-test-1", deviceId: "host-a", kid: kid2, stateHash: s4Hash, report: left.migration!), true)

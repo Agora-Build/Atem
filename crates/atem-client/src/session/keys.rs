@@ -288,7 +288,9 @@ impl KeyInfo {
             None => true,
             Some(KeyNeed::Grant) => self.lacking.is_some(),
             Some(KeyNeed::State) => self.lacking.is_none() && self.state.is_none(),
-            Some(KeyNeed::On) => self.lacking.is_none() && self.migration.is_some(),
+            Some(KeyNeed::On) => {
+                self.lacking.is_none() && self.migration.as_ref().is_some_and(|m| m.remaining == 0)
+            }
         };
         if !need_ok {
             return Err("need");

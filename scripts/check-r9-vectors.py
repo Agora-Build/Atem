@@ -3382,7 +3382,7 @@ def key_op_ok(op, text):
             mig is None or (st is not None and st["mode"] == "enabling" and st["kid"] == mig["kid"]),
             need != "grant" or lack is not None,
             need != "state" or (lack is None and st is None),
-            need != "on" or (lack is None and mig is not None),
+            need != "on" or (lack is None and mig is not None and mig["remaining"] == 0),
         ]
         return all(rules)
     raise ValueError(op)

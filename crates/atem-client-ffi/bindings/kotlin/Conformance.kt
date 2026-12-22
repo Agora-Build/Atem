@@ -4188,7 +4188,7 @@ fun main(args: Array<String>) {
         eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, kvRecord("S1")["state_hash"].s(), on.migration!!), false)
         // `remaining` is bound by the proof: one with rows left checks with its own count only.
         eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, s4Hash, on.migration!!.copy(remaining = 1uL)), false)
-        val left = keyInfoRead(kv["key_ops"]["key_info"].arr().first { it["name"] == "on_needed_with_rows_left" }["text"].s())
+        val left = keyInfoRead(kv["key_ops"]["key_info"].arr().first { it["name"] == "migrating_with_rows_left" }["text"].s())
         eq(left.migration!!.remaining, 37uL)
         eq(keyVerifyMigrationReport(kvK(kid2), "acct-test-1", "host-a", kid2, s4Hash, left.migration!!), true)
         eq(keyInfoHost(on).deviceId, "host-a")

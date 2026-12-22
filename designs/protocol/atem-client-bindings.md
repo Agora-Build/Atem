@@ -1494,7 +1494,7 @@ keeps it (a resolved hint dominates its episode's opens in either order:
 only). Answer an open hint by opening a channel to the host, `key_get`,
 then what `need` asks: `grant` a grant of `lacking`, `state` an
 `enabling` (or `on`) of `current_kid`, `on` a checked migration report's
-`on`. The host's builders (`sign_key_hint`, `sign_key_resolved_hint`,
+`on` (asked only for a report that left nothing, `remaining` 0). The host's builders (`sign_key_hint`, `sign_key_resolved_hint`,
 `sign_key_hint_with_ikm`) are feature `host`, never in an app build.
 
 Adding `SigningPurpose.KeyState` and `KeyGrant`, the `SignLabelKind`s

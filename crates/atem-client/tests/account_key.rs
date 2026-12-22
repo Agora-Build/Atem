@@ -1466,8 +1466,8 @@ fn the_migration_report_asks_for_on() {
     ));
     assert_eq!(
         book.status(list, &held(&[KID2, KID1]), false, NOW).need,
-        Some(KeyNeed::On),
-        "a custodian takes `remaining` as given"
+        None,
+        "rows left: no `on` asked (the Station refuses it while rows are left)"
     );
     book.keep_migration(list, report.clone()).unwrap();
     // The book keeps it across a restart.

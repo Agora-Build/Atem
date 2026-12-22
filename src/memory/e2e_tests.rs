@@ -1117,7 +1117,7 @@ async fn a_migration_leaves_rows_of_projects_it_cant_name_and_reports_them() {
     assert_eq!(report.remaining, 4);
     let served = world.device.agent.key_status().unwrap();
     assert_eq!(served.migration, Some(report));
-    assert_eq!(served.status.need, Some(KeyNeed::On), "a custodian takes `remaining` as given");
+    assert_eq!(served.status.need, None, "rows left: no `on` asked, the report still served");
 
     // This host learns the name: a sync in that checkout hashes it under
     // the new key; the next pass names the old key's rows too.

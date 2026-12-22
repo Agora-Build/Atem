@@ -6470,7 +6470,9 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   without it the current kid held; `state` only for the current kid;
   `migration` only beside an `enabling` state of its kid; `need: "grant"`
   only with `lacking`, `state` only with the kid held and no state, `on`
-  only with the kid held and a report. The client also refuses a
+  only with the kid held and a report that left nothing (`remaining` 0:
+  while rows are left the Station refuses `on`, so none is asked). The
+  client also refuses a
   `key_info` naming another device than its welcome's `atem_device_id`
   (**Atem's reading**).
 - **`key_put{id, state?, grants}` → `key_put_result`**: `state` an

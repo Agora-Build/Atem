@@ -217,7 +217,10 @@ pub enum KeyNeed {
     Grant,
     /// The `K` is held, no state counts.
     State,
-    /// `enabling` counts and this host's migration report for it is ready.
+    /// `enabling` counts and this host's migration report for it is ready,
+    /// with nothing left (`remaining` 0): while rows are left a manager
+    /// can't sign `on` (the Station refuses `migration_incomplete`), so none
+    /// is asked.
     On,
 }
 
@@ -793,7 +796,7 @@ impl KeyBook {
             Some(KeyNeed::Grant)
         } else if state.is_none() {
             Some(KeyNeed::State)
-        } else if self.migration(list).is_some() {
+        } else if self.migration(list).is_some_and(|m| m.remaining == 0) {
             Some(KeyNeed::On)
         } else {
             None

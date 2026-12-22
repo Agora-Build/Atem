@@ -3617,7 +3617,7 @@ check("keys: the host.keys messages read or refused", () => {
   // `remaining` is bound by the proof: one with rows left checks with its own count only.
   eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, { ...on.migration, remaining: 1 }), false);
   throwsCode(() => m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, { ...on.migration, remaining: 0.5 }), "malformed");
-  const left = m.keyInfoRead(kv.key_ops.key_info.find((c) => c.name === "on_needed_with_rows_left").text);
+  const left = m.keyInfoRead(kv.key_ops.key_info.find((c) => c.name === "migrating_with_rows_left").text);
   eq(left.migration.remaining, 37);
   eq(m.keyVerifyMigrationReport(kvK(KID2), "acct-test-1", "host-a", KID2, r4.state_hash, left.migration), true);
 });

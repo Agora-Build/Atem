@@ -2915,6 +2915,21 @@ async fn run_migrator(
     profile: &Path,
     device: &crate::memory::fake_astation::UnlockedDevice,
 ) -> Result<Option<atem_client::account_key::MigrationReport>, String> {
+    use crate::memory::migration::Migrated;
+    Ok(match run_migrator_with(profile, device, None).await? {
+        Migrated::Nothing => None,
+        Migrated::Reported { report, .. } => Some(report),
+        Migrated::Unchanged => panic!("a whole pass is never skipped"),
+    })
+}
+
+/// [`run_migrator`], asked to skip unless what the pass names rows with
+/// changed since `unchanged`.
+async fn run_migrator_with(
+    profile: &Path,
+    device: &crate::memory::fake_astation::UnlockedDevice,
+    unchanged: Option<crate::memory::migration::PassInputs>,
+) -> Result<crate::memory::migration::Migrated, String> {
     use crate::runtime::keys::Migrator;
     let agent: Arc<dyn CredAgentApi> = device.agent.clone();
     let migrator = crate::runtime::keys::RelayMigrator {
@@ -2924,7 +2939,7 @@ async fn run_migrator(
     let carried = crate::test_profile::carry();
     tokio::task::spawn_blocking(move || {
         let _scope = carried.enter();
-        migrator.migrate()
+        migrator.migrate(unchanged.as_ref())
     })
     .await
     .unwrap()
@@ -2987,10 +3002,12 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         )
         .unwrap();
         let before = relay.lock().unwrap().clone();
-        let report = run_migrator(&profile, &device)
-            .await
-            .unwrap()
-            .expect("a report, not a failed pass");
+        use crate::memory::migration::Migrated;
+        let Migrated::Reported { report, inputs } =
+            run_migrator_with(&profile, &device, None).await.unwrap()
+        else {
+            panic!("a report, not a failed pass")
+        };
         assert_eq!(
             (report.kid.as_str(), report.remaining),
             (SECOND_KID, 3),
@@ -3010,21 +3027,85 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
                 "the vault migrates whole"
             );
         }
-        assert_eq!(device.agent.key_status().unwrap().migration, Some(report));
-        // The host learns the name (a sync in that checkout).
-        let carried = crate::test_profile::carry();
-        tokio::task::spawn_blocking(move || {
-            let _scope = carried.enter();
-            context.wire_project("github.com/agora/atem").unwrap();
+        let key_status = device.agent.key_status().unwrap();
+        assert_eq!(key_status.migration, Some(report.clone()));
+        assert_eq!(
+            key_status.status.need, None,
+            "no on asked while rows are left"
+        );
+        // Nothing it names rows with changed: no pass (nothing rewritten).
+        let seq = relay.lock().unwrap().next_seq;
+        assert_eq!(
+            run_migrator_with(&profile, &device, Some(inputs.clone()))
+                .await
+                .unwrap(),
+            Migrated::Unchanged
+        );
+        assert_eq!(relay.lock().unwrap().next_seq, seq);
+        // project_names.json changed (a name of another project): a pass,
+        // which still can't name these rows.
+        let wire = |context: crate::memory::crypto::EncryptionContext, project: &'static str| {
+            let carried = crate::test_profile::carry();
+            tokio::task::spawn_blocking(move || {
+                let _scope = carried.enter();
+                context.wire_project(project).unwrap();
+            })
+        };
+        wire(context.clone(), "github.com/agora/unrelated")
+            .await
+            .unwrap();
+        let Migrated::Reported { report, inputs } =
+            run_migrator_with(&profile, &device, Some(inputs))
+                .await
+                .unwrap()
+        else {
+            panic!("a pass")
+        };
+        assert_eq!(report.remaining, 3);
+        assert_eq!(
+            run_migrator_with(&profile, &device, Some(inputs.clone()))
+                .await
+                .unwrap(),
+            Migrated::Unchanged
+        );
+        // The directory gained the name: a pass, which migrates them.
+        let (sealer, seal) = (context.clone(), crate::test_profile::carry());
+        let sealed = tokio::task::spawn_blocking(move || {
+            let _scope = seal.enter();
+            [
+                sealer
+                    .seal(
+                        "v-1",
+                        "summary",
+                        crate::memory::project_directory::NAME.as_bytes(),
+                    )
+                    .unwrap(),
+                sealer
+                    .seal("v-1", "content", b"github.com/agora/atem")
+                    .unwrap(),
+            ]
         })
         .await
         .unwrap();
-        let report = run_migrator(&profile, &device)
+        relay.lock().unwrap().vaults.insert(
+            "v-1".into(),
+            (
+                sealed[0].clone(),
+                vec![crate::memory::e2e_tests::vault_entry(90, 1, 1, &sealed[1])],
+            ),
+        );
+        let Migrated::Reported { report, .. } = run_migrator_with(&profile, &device, Some(inputs))
             .await
             .unwrap()
-            .expect("a report");
+        else {
+            panic!("a pass")
+        };
         assert_eq!(report.remaining, 0);
         crate::memory::e2e_tests::assert_all_encrypted_with(&relay.lock().unwrap(), SECOND_KID);
+        assert_eq!(
+            device.agent.key_status().unwrap().status.need,
+            Some(atem_client::account_key::KeyNeed::On)
+        );
         assert_eq!(device.agent.key_status().unwrap().migration, Some(report));
     });
 }
@@ -3133,13 +3214,16 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
                     .build()
                     .unwrap()
                     .block_on(crate::memory::crypto::migrate_account_in(
-                        ASTATION, &src, agent,
+                        ASTATION, &src, agent, None,
                     ))
             })
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(ran, Some(0), "every row migrated");
+            assert!(
+                matches!(ran, Some(crate::memory::crypto::Pass::Done { left: 0, .. })),
+                "every row migrated: {ran:?}"
+            );
             assert_eq!(
                 snapshot(&relay.lock().unwrap()),
                 moved,

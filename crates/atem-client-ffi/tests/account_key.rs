@@ -596,7 +596,7 @@ fn the_key_ops() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["name"] == "on_needed_with_rows_left")
+        .find(|c| c["name"] == "migrating_with_rows_left")
         .unwrap();
     let left = key_info_read(s(&left["text"])).unwrap().migration.unwrap();
     assert_eq!(left.remaining, 37);

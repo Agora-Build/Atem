@@ -90,6 +90,15 @@ impl ProjectNames {
         })
     }
 
+    /// `account`'s `hash name` pairs, each as one string (a digest's input:
+    /// a name learned under another kid changes it too).
+    pub fn pairs(&self, account: &str) -> Vec<String> {
+        self.accounts
+            .get(account)
+            .map(|names| names.iter().map(|(hash, name)| format!("{hash} {name}")).collect())
+            .unwrap_or_default()
+    }
+
     pub fn projects(&self, account: &str) -> Vec<String> {
         self.accounts.get(account).map(|names| names.values().cloned().collect()).unwrap_or_default()
     }

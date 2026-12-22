@@ -1095,7 +1095,7 @@ class Book:
         c = self.counting(lst)
         if c is None or c[1]["mode"] != "enabling" or c[1]["kid"] != report["kid"] or c[2] != report["state_hash"]:
             return "mismatch"
-        self.migration = (report["kid"], report["state_hash"], report["name"])
+        self.migration = (report["kid"], report["state_hash"], report["name"], report["remaining"])
         return "kept"
 
     def status(self, lst, locked, now):
@@ -1115,7 +1115,9 @@ class Book:
             need = "grant"
         elif state is None:
             need = "state"
-        elif self.migration_served(lst) is not None:
+        elif self.migration_served(lst) is not None and self.migration_served(lst)[3] == 0:
+            # `on` only for a report that left nothing: while rows are left
+            # the Station refuses `on` (`migration_incomplete`).
             need = "on"
         else:
             need = None
@@ -1377,7 +1379,7 @@ def key_info_ok(text):
         raise ValueError("need")
     if need == "state" and (lacking is not None or state is not None):
         raise ValueError("need")
-    if need == "on" and (lacking is not None or migration is None):
+    if need == "on" and (lacking is not None or migration is None or migration["remaining"] != 0):
         raise ValueError("need")
 
 
@@ -1623,6 +1625,8 @@ def build():
             {"op": "offer_state", "head": 11, "item": "S4"},
             {"op": "status", "head": 11},
             {"op": "keep_migration", "head": 11, "report": "R2"},
+            {"op": "keep_migration", "head": 11, "report": "R3"},
+            {"op": "status", "head": 11},
             {"op": "keep_migration", "head": 11, "report": "R1"},
             {"op": "status", "head": 11},
             {"op": "offer_state", "head": 11, "item": "S5"},
@@ -1713,9 +1717,11 @@ def build():
     # Each book is the one it was built for.
     rotation = books[1]["steps"]
     assert rotation[3]["expect"]["status"]["need"] == "grant" and rotation[3]["expect"]["status"]["state"] is None
-    assert rotation[10]["expect"]["status"]["need"] == "on"
-    assert rotation[12]["expect"]["may_open"] == {KID2: True, KID1: False}
-    assert rotation[13]["expect"] == {"outcome": "refused", "code": "key_conflict"}
+    assert rotation[9]["expect"] == {"result": "kept"}
+    assert rotation[10]["expect"]["status"]["need"] is None, "rows left: no on asked"
+    assert rotation[12]["expect"]["status"]["need"] == "on"
+    assert rotation[14]["expect"]["may_open"] == {KID2: True, KID1: False}
+    assert rotation[15]["expect"] == {"outcome": "refused", "code": "key_conflict"}
     pending = books[2]["steps"]
     assert pending[4]["expect"]["states"] == [["S6", "applied", None]]
     assert pending[9]["expect"]["status"]["state"] == "enabling"
@@ -1755,6 +1761,12 @@ def build():
         {"op": "offer_state", "head": 11, "item": "S4"},
         {"op": "keep_migration", "head": 11, "report": "R1"},
     ], 11)
+    _, rows_left = status_of([
+        {"op": "offer_grant", "head": 11, "item": "G2"},
+        {"op": "offer_state", "head": 11, "item": "S4"},
+        {"op": "keep_migration", "head": 11, "report": "R3"},
+    ], 11)
+    assert rows_left["status"]["need"] is None
     _, locked = status_of([], 11, locked=True)
     assert on_needed["status"]["need"] == "on" and state_needed["status"]["need"] == "state"
     migration = migration_wire(r1)
@@ -1764,8 +1776,8 @@ def build():
         ("state_needed", key_info_message(RE, state_needed, None)),
         ("on_needed", key_info_message(RE, on_needed, migration)),
         ("locked", key_info_message(RE, locked, None)),
-        ("on_needed_with_rows_left", key_info_message(RE, on_needed, migration_wire(r3))),
-        ("on_needed_with_the_most_rows_left", key_info_message(RE, on_needed, dict(migration_wire(r3), remaining=MAX_REMAINING))),
+        ("migrating_with_rows_left", key_info_message(RE, rows_left, migration_wire(r3))),
+        ("migrating_with_the_most_rows_left", key_info_message(RE, rows_left, dict(migration_wire(r3), remaining=MAX_REMAINING))),
     ]
     on_info = infos[3][1]
     lack_info = infos[1][1]
@@ -1819,6 +1831,7 @@ def build():
             ("lacking_while_locked", edited(locked_info, setter(d + ("lacking",), KID2))),
             ("a_migration_without_a_state", edited(edited(on_info, setter(d + ("state",), None)), setter(d + ("need",), None))),
             ("a_migration_of_another_kid", edited(on_info, setter(d + ("migration", "kid"), KID1))),
+            ("need_on_with_rows_left", edited(on_info, setter(d + ("migration", "remaining"), 37))),
             ("a_migration_without_remaining", edited(on_info, lambda m: m["data"]["migration"].pop("remaining"))),
             ("a_migration_remaining_negative", edited(on_info, setter(d + ("migration", "remaining"), -1))),
             ("a_migration_remaining_over_2_53", edited(on_info, setter(d + ("migration", "remaining"), MAX_REMAINING + 1))),

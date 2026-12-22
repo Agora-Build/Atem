@@ -84,13 +84,54 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// The runtime.log line for `count` damaged entries of the directory vault
-/// `vault_id`, skipped.
+/// `vault_id`, skipped (at most once an hour per vault: `DamagedLog`).
 pub fn damaged_line(count: usize, vault_id: &str) -> String {
     format!(
         "atem: skipped {count} damaged entr{} of the project-name directory ({vault_id}): {}",
         if count == 1 { "y" } else { "ies" },
         "it doesn't open, isn't UTF-8 or isn't a project key"
     )
+}
+
+/// How often the damaged-entry line is written per directory vault.
+pub const DAMAGED_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// When the damaged-entry line last went out for each directory vault.
+#[derive(Default)]
+pub struct DamagedLog {
+    last: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl DamagedLog {
+    /// Whether the line for `vault_id` goes out at `now`: the first, then
+    /// once each [`DAMAGED_LOG_EVERY`] (every sync and migration pass reads
+    /// the directory).
+    pub fn due(&mut self, vault_id: &str, now: std::time::Instant) -> bool {
+        if self
+            .last
+            .get(vault_id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < DAMAGED_LOG_EVERY)
+        {
+            return false;
+        }
+        self.last.insert(vault_id.to_owned(), now);
+        true
+    }
+}
+
+/// Logs `count` damaged entries of `vault_id` (`damaged_line`), at most once
+/// an hour per vault.
+fn log_damaged(count: usize, vault_id: &str) {
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Mutex<DamagedLog>> = OnceLock::new();
+    let due = LOG
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .due(vault_id, std::time::Instant::now());
+    if due {
+        eprintln!("{}", damaged_line(count, vault_id));
+    }
 }
 
 /// The directory as one read found it.
@@ -227,7 +268,7 @@ fn open_names(
         }
     }
     if damaged > 0 {
-        eprintln!("{}", damaged_line(damaged, vault_id));
+        log_damaged(damaged, vault_id);
     }
     Ok((names, damaged))
 }
@@ -261,6 +302,19 @@ mod tests {
             "atem: skipped 1 damaged entry of the project-name directory (v-1): it doesn't open, isn't UTF-8 or isn't a project key"
         );
         assert!(damaged_line(2, "v-1").contains("2 damaged entries"));
+    }
+
+    #[test]
+    fn the_damaged_line_goes_out_once_an_hour_per_vault() {
+        let mut log = DamagedLog::default();
+        let now = std::time::Instant::now();
+        assert!(log.due("v-1", now));
+        assert!(
+            !log.due("v-1", now + DAMAGED_LOG_EVERY / 2),
+            "within the hour"
+        );
+        assert!(log.due("v-2", now), "another vault");
+        assert!(log.due("v-1", now + DAMAGED_LOG_EVERY));
     }
 
     #[test]

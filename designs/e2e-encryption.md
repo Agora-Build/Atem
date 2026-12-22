@@ -3368,8 +3368,9 @@ promoted while a need is open gets its own hint at the next pass.
 
 **[R-16]** replaces `encryptionMigrationComplete`. After a successful
 migration pass ("Migration completion lifecycle", step 2) under the
-counting `enabling` state, the host keeps a report, serves it in
-`key_info.migration` and hints `need: "on"`:
+counting `enabling` state, the host keeps a report and serves it in
+`key_info.migration`; once its report left nothing (`remaining` 0) it hints
+`need: "on"`:
 
 ```json
 "migration":{"kid":"7a3c9e10","state_hash":"<64 hex>","remaining":0,"key_proof":"<64 hex>"}
@@ -3428,14 +3429,24 @@ rest (built):
   were left and why ("N rows under projects this host has never used; a
   host that used them, or the project-name directory, finishes them"),
   and `key_info.migration.remaining` carries the count.
-- A report with `remaining > 0` is still served and hints `need: "on"`: a
-  custodian takes `remaining` as given, and the Station refuses `on` with
-  409 `migration_incomplete` while a field under an older kid remains
-  (another host that can name them finishes them). The runtime runs a
-  later pass 10 minutes after one that left rows (`MIGRATION_RETRY_MS`):
-  it skips what is already under the current kid, as always, so it
-  migrates only what the host learned to name since, and its report
-  replaces the earlier one.
+- A report with `remaining > 0` is served, but asks no `on` (`need` is
+  `null`; `key_info`'s readers refuse `need: "on"` beside one): the
+  Station refuses `on` with 409 `migration_incomplete` while a field under
+  an older kid remains, so the hint would only make noise. A custodian
+  that reads it takes `remaining` as given; another host that can name the
+  rows finishes them.
+- While rows are left the runtime runs a later pass only when it could
+  make progress (`runtime::keys::Migration::due`): every 10 minutes
+  (`MIGRATION_RETRY_MS`) the migrator reads the project-name directory and
+  runs the pass only if the names it names rows with changed since the
+  last whole pass (`project_names.json`'s names for the account, the
+  directory's: `memory::migration::PassInputs`, digests; `Unchanged`
+  otherwise, nothing rewritten); a whole pass at once when the committed
+  head or the listed kids moved (a state that moved or a new current kid
+  serves no report, so a pass is due as for a first one); and a whole pass
+  an hour after the last one anyway (`MIGRATION_BACKSTOP_MS`), since each
+  reads the whole account. A pass skips what is already under the current
+  kid, as always, and its report replaces the earlier one.
 
 #### The project-name directory
 
@@ -3858,8 +3869,8 @@ current kid at its committed head and hints the managers (`key_needed`,
 `need: "grant"`); a manager online answers over the host's channel with an
 `atem-grant-v2` (and the state). The host then seals only under the new
 kid, re-encrypts what it holds and pushes it again, and once its read-back
-passes it serves its migration report and hints `need: "on"`; a manager
-checks the report and signs `on`. Until `on` a host still opens fields
+passes it serves its migration report and, once the report left nothing,
+hints `need: "on"`; a manager checks the report and signs `on`. Until `on` a host still opens fields
 under an older listed kid; once `on` applies, those kids are retired on
 that host for good, through every later rotation, and their `K` is wiped
 there. A removed device can still read anything it already downloaded,

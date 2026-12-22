@@ -241,7 +241,7 @@ fn key_info_is_read_exactly() {
     // With the K, an enabling state and a migration report: `need: on`.
     let enabling = status_at_11(&chain, &[KID2, KID1], Some(KeyMode::Enabling));
     assert_eq!(enabling.need, None);
-    let report = migration_report(&k_of(KID2), ACCOUNT, HOST, KID2, &Hash32([5; 32]), 3);
+    let report = migration_report(&k_of(KID2), ACCOUNT, HOST, KID2, &Hash32([5; 32]), 0);
     let with_on = KeyStatus {
         need: Some(KeyNeed::On),
         ..enabling.clone()
@@ -257,8 +257,20 @@ fn key_info_is_read_exactly() {
     let data = info.to_json()["data"].clone();
     assert_eq!(data["state"], json!({"kid": KID2, "mode": "enabling"}));
     assert_eq!(data["migration"], report.to_json());
-    assert_eq!(data["migration"]["remaining"], 3);
     assert_eq!(KeyInfo::from_data(&data), Ok(info.clone()));
+    // A report that left rows: served with its count, but no `on` is
+    // asked (the Station refuses it while rows are left).
+    let left = migration_report(&k_of(KID2), ACCOUNT, HOST, KID2, &Hash32([5; 32]), 3);
+    assert!(KeyInfo::of_status(RE, HOST, &host_device_pub(), &with_on, Some(&left)).is_err());
+    let left_info =
+        KeyInfo::of_status(RE, HOST, &host_device_pub(), &enabling, Some(&left)).unwrap();
+    let left_data = left_info.to_json()["data"].clone();
+    assert_eq!(left_data["migration"]["remaining"], 3);
+    assert_eq!(left_data["need"], Value::Null);
+    assert_eq!(KeyInfo::from_data(&left_data), Ok(left_info));
+    let mut asking = left_data.clone();
+    asking["need"] = json!("on");
+    assert_eq!(KeyInfo::from_data(&asking), Err("need"));
     // No key yet.
     let none = KeyBook::new(ACCOUNT).status(chain.at(7), &held(&[]), false, JUDGE_NOW);
     let info_none = KeyInfo::of_status(RE, HOST, &host_device_pub(), &none, None).unwrap();

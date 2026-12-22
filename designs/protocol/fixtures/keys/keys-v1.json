@@ -5243,6 +5243,50 @@
         {
           "op": "keep_migration",
           "head": 11,
+          "report": "R3",
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "result": "kept"
+          }
+        },
+        {
+          "op": "status",
+          "head": 11,
+          "now": 1793264500000,
+          "locked": false,
+          "expect": {
+            "status": {
+              "head": {
+                "seq": 11,
+                "hash": "572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64"
+              },
+              "current_kid": "7a3c9e10",
+              "listed": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "retired": [],
+              "state": "enabling",
+              "locked": false,
+              "held": [
+                "7a3c9e10",
+                "b982533d"
+              ],
+              "lacking": null,
+              "need": null,
+              "pending": 0
+            },
+            "may_seal": true,
+            "may_open": {
+              "7a3c9e10": true,
+              "b982533d": true
+            }
+          }
+        },
+        {
+          "op": "keep_migration",
+          "head": 11,
           "report": "R1",
           "now": 1793264500000,
           "locked": false,
@@ -6763,13 +6807,13 @@
         "valid": true
       },
       {
-        "name": "on_needed_with_rows_left",
-        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"remaining\":37,\"key_proof\":\"e563a7b4b2f5e995be1814947e1268ceadee635c2e98518c66039438b2eb4430\"}}}",
+        "name": "migrating_with_rows_left",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":null,\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"remaining\":37,\"key_proof\":\"e563a7b4b2f5e995be1814947e1268ceadee635c2e98518c66039438b2eb4430\"}}}",
         "valid": true
       },
       {
-        "name": "on_needed_with_the_most_rows_left",
-        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"remaining\":9007199254740991,\"key_proof\":\"e563a7b4b2f5e995be1814947e1268ceadee635c2e98518c66039438b2eb4430\"}}}",
+        "name": "migrating_with_the_most_rows_left",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":null,\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"remaining\":9007199254740991,\"key_proof\":\"e563a7b4b2f5e995be1814947e1268ceadee635c2e98518c66039438b2eb4430\"}}}",
         "valid": true
       },
       {
@@ -6900,6 +6944,11 @@
       {
         "name": "a_migration_of_another_kid",
         "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":0,\"migration\":{\"kid\":\"b982533d\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"remaining\":0,\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
+        "valid": false
+      },
+      {
+        "name": "need_on_with_rows_left",
+        "text": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"key_info\",\"id\":\"aaaaaaaa-0000-4000-8000-0000000000f1\",\"re\":\"aaaaaaaa-0000-4000-8000-0000000000f2\",\"device_id\":\"host-a\",\"device_pub\":\"4YQG5OQshemTIQ/+NITtER+sN7+owfzrAOsgcBSGPTs=\",\"head\":{\"seq\":11,\"hash\":\"572bf1349bc2cf024904d15a03bf925d53a3a7c4713d6fd3162d9c6023881b64\"},\"current_kid\":\"7a3c9e10\",\"locked\":false,\"held\":[\"7a3c9e10\"],\"lacking\":null,\"state\":{\"kid\":\"7a3c9e10\",\"mode\":\"enabling\"},\"need\":\"on\",\"pending\":0,\"migration\":{\"kid\":\"7a3c9e10\",\"state_hash\":\"605e215263ad8e888f10f64e0837e1a5e654572a0cbf88d0a8f2047198bb5f92\",\"remaining\":37,\"key_proof\":\"2a8b52dd87e0550b65576623644c285e8b942091bcc2e03007cc14decf595565\"}}}",
         "valid": false
       },
       {

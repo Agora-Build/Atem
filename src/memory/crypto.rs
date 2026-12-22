@@ -1741,7 +1741,9 @@ pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<Option<u64>> {
+    unchanged: Option<&crate::memory::migration::PassInputs>,
+) -> Result<Option<Pass>> {
+    use crate::memory::migration::{PassInputs, names_digest};
     let encryption = live_context(astation_id, src, &agent).await?;
     if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
         return Ok(None);
@@ -1750,13 +1752,28 @@ pub async fn migrate_account_in(
     // The project-name directory first, so the pass names what any host
     // recorded there; one that doesn't read leaves those rows for the next
     // pass.
-    let known = match crate::memory::project_directory::Directory::load(&vault).await {
-        Ok(directory) => directory.known(),
+    let (known, directory) = match crate::memory::project_directory::Directory::load(&vault).await {
+        Ok(directory) => {
+            let known = directory.known();
+            let digest = names_digest(known.iter().map(String::as_str));
+            (known, Some(digest))
+        }
         Err(error) => {
             eprintln!("atem: the project-name directory wasn't read ({error:#}); the migration names what this host knows");
-            Vec::new()
+            (Vec::new(), None)
         }
     };
+    let recorded = |encryption: &EncryptionContext| -> Result<atem_client::encoding::Hash32> {
+        let names = encryption.project_names()?;
+        Ok(names_digest(names.pairs(&encryption.data_account).iter().map(String::as_str)))
+    };
+    if let Some(last) = unchanged {
+        let names = encryption.blocking(move |encryption| recorded(encryption)).await?;
+        // A directory that didn't read tells nothing: the hourly pass goes.
+        if names == last.names && directory.is_none_or(|digest| Some(digest) == last.directory) {
+            return Ok(Some(Pass::Unchanged));
+        }
+    }
     knowledge
         .migrate_encryption(&known)
         .await
@@ -1771,7 +1788,24 @@ pub async fn migrate_account_in(
     if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
         bail!(KEY_CHANGED);
     }
-    Ok(Some(left))
+    let names = encryption.blocking(move |encryption| recorded(encryption)).await?;
+    Ok(Some(Pass::Done {
+        left,
+        inputs: PassInputs { names, directory },
+    }))
+}
+
+/// What [`migrate_account_in`] did under the counting `enabling` state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pass {
+    /// Nothing it could name rows with changed since the pass it was given
+    /// (`unchanged`): only the directory was read.
+    Unchanged,
+    /// The pass ran, leaving `left` rows; what it named rows with.
+    Done {
+        left: u64,
+        inputs: crate::memory::migration::PassInputs,
+    },
 }
 
 /// The paired relay's memory and vault clients for `astation_id`'s
