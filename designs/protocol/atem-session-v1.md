@@ -2242,7 +2242,7 @@ What it does now:
 | (`atem-unlock-grant-v2`, an unlock custodian's grant; agreed for Atem #234, the same section; built in the shared core, `atem_client::custody::unlock`) | `atem-unlock-grant-v2` over fields, never a body: `enc([label, account, signer, device_id, storage_kid, request_hash, sealed_hash])` | a custodian: a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time (or, on a host with no list pinned, its home Astation, checked with the `astation_sign_pub` it pinned). A host signs none |
 | (`atem-unlock-request-v1`, a host's unlock request; e2e-encryption.md "Wire messages (build step 2a)", unchanged by Atem #234; its one definition in the shared core, `atem_client::custody::unlock`) | `atem-unlock-request-v1` over fields, never a body: `enc([label, account, device_id, boot_id, ticket, e_pub, nonce, u64(time), storage_kid])` | the host's unlock-auth key (Ed25519), which a custodian takes from the copy it holds (`unlock_auth_pub`) |
 | (`astation-custody-read-v1`, reserved for Atem #234, the same section; in the shared core as a reserved string only, `domain::ASTATION_CUSTODY_READ`, no signing label until Astation gives the challenge's format) | `astation-custody-read-v1` over the Station's short-lived read challenge (its format is Astation's) | an unlock custodian's `auth_key`, a routine signature with no owner confirmation, to read its custody copies |
-| (`atem-account-state-v2` and `atem-grant-v2`, K rotation v2's statements; agreed for Atem #234, e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::account_key`, not yet read by a host) | `atem-account-state-v2` over fields, never a body: `enc([label, account, signer, mode, kid])`; `atem-grant-v2`: `enc([label, account, signer, device_id, device_pub, kid, sealed_hash])` | a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer` (the custodian rule); a state with a fresh confirmation (`SigningPurpose::KeyState`), a grant routine (`KeyGrant`, Atem's proposal, open on #234). A host signs none; they replace `atem-account-state-v1` and `atem-grant-v1` once the host's side lands |
+| (`atem-account-state-v2` and `atem-grant-v2`, K rotation v2's statements; agreed for Atem #234, e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::account_key`, read by the host's cred agent) | `atem-account-state-v2` over fields, never a body: `enc([label, account, signer, mode, kid])`; `atem-grant-v2`: `enc([label, account, signer, device_id, device_pub, kid, sealed_hash])` | a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer` (the custodian rule); both routine signatures with no confirmation (`SigningPurpose::KeyState` and `KeyGrant`; owner decision 2026-12-20, agreed with Astation, #234 7927553143). A host signs none; they replace `atem-account-state-v1` and `atem-grant-v1`, which no host reads |
 
 Other domain strings (never signing inputs of another kind):
 `atem-membership-hash-v1`, `atem-browser-grant-hash-v1`,
@@ -4595,7 +4595,7 @@ and key). The relay replies and the notices are checked by
 | `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64 (R9.15) |
 | `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
 | `unlock_result` | H→C | `re`, `unlock_id`, `outcome`: `accepted`, `recorded`, `refused` or `ended` (R9.15) |
-| `key_get` | C→H | `id` → `key_info{re}` (feature `host.keys`; a custodian at the host's committed head; R9.16; built in the shared core, not yet served by a host) |
+| `key_get` | C→H | `id` → `key_info{re}` (feature `host.keys`; a custodian at the host's committed head; R9.16; built in the shared core and served by a host with a pinned list) |
 | `key_info` | H→C | `re`, `device_id`, `device_pub` (32 bytes, standard base64), `head{seq, hash}`, `current_kid`, `locked`, `held`, `lacking`, `state` (`{kid, mode}` or `null`), `need` (`grant`, `state`, `on` or `null`), `pending` (0 to 8), `migration` (`{kid, state_hash, key_proof}` or `null`) (R9.16) |
 | `key_put` | C→H | `id`, `state?` (an `atem-account-state-v2` wire), `grants` (0 to 8 `atem-grant-v2` wires), at least one item → `key_put_result{re}` (feature `host.keys`; a custodian; R9.16) |
 | `key_put_result` | H→C | `re`, `state?`, `grants`: one `{outcome, code?, detail?}` per item, the grants in the request's order, `outcome` `applied`, `duplicate`, `pending` or `refused` (R9.16) |
@@ -5061,27 +5061,16 @@ with a `state`:
   staleness; duplicates as for opens; then the sealed part (`bad_sealed`).
   The approval, alert, unlock and task verifiers refuse it `malformed`,
   and its verifier refuses theirs.
-- Delivery and schedule are an unlock hint's: resent every 10 s and at
-  each reconnect until acknowledged, the episode's resolved hint is
-  acknowledged, or `expires_at + 300 000`; the resolved hint cancels what
-  is left and replaces what went (`RelayLedger`, which forgets an episode
-  once its hints are stale). No seen.
-- **Collapse id** (**Atem's reading, for Astation's agreement**): one per
-  host for every episode of its need, never the `need_id`:
-  `key-` and the first 32 hex digits of `SHA-256(enc(["key_needed",
-  account_id, genesis_hash (hex), host_id, u64(host_trust_gen)]))`
-  (`KeyNeedKey::collapse_id`), which a relay derives from the body. The kid
-  is sealed, and a host has one need at a time, so an unanswered need's
-  back-to-back episodes replace each other's notification instead of
-  stacking one every 15 minutes. So a resolved episode replaces only what
-  it opened itself: an episode older than its host's newest one that
-  opened (by `created_at`, then `need_id`) sends nothing more, its
-  `replace` included, whatever order the hints came in (`RelayLedger`), so
-  it never overwrites the next episode's live notification. How a hint is presented is Astation's: it
-  is meant to be silent (Atem suggests a background answer on the Mac,
-  phones answering when in the foreground; an open question on #234); the
-  reference ledger's schedule (an unlock's: desktop at once, mobile at
-  60 s) is provisional until Astation answers.
+- Delivery is an unlock hint's: resent every 10 s and at each reconnect
+  until acknowledged, the episode's resolved hint is acknowledged, or
+  `expires_at + 300 000`; the relay forgets an episode once its hints are
+  stale (`RelayLedger`). No seen.
+- **Silent** (Astation, #234 7927553143): the Mac answers it at once in
+  the background, a phone while Astation is in the foreground, with no
+  notification and no provider push, so the relay schedules no push of any
+  kind for it (no desktop, mobile or `replace` push, no timer: the
+  reference `RelayLedger`) and there is no collapse id; it reaches a
+  custodian's connected client as any relay message does.
 - **The host** (not yet built): signs an episode's first hints only while
   Atem's link carries relay messages, within 120 s of its `created_at`;
   the suppression and message bounds of the unlocks. The relay must accept
@@ -6461,7 +6450,10 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   `need` `grant`, `state`, `on` or `null` (R9.9's hint); `pending` 0 to 8;
   `migration` `null` or the host's report for the counting `enabling`
   state (`{kid, state_hash, key_proof}`, e2e-encryption.md "The migration
-  report"). Exactly these fields, and consistent (the host's builder and
+  report": `key_proof` is over `atem-migration-complete-v2`'s input, whose
+  two fixed fields are `MIGRATION_STORES` = 7, the stores covered as bits,
+  memory 1, skills 2, vault 4, and `MIGRATION_REMAINING` = 0, the rows
+  left). Exactly these fields, and consistent (the host's builder and
   the client's reader alike, **Atem's reading**): with no current kid
   nothing held, lacking, counting, needed or reported; locked: nothing
   held or lacking and no need; `lacking` only the current kid, and
@@ -6500,11 +6492,13 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   **[R-12]**: unlike `unlock_answer`, every outcome is a function of the
   host's book, so a resend after a lost result is judged again and gets
   `duplicate` for what applied. A client reads `key_info` again rather
-  than expecting it in the result (Atem's proposal, open on #234).
+  than expecting it in the result (agreed with Astation, #234
+  7927553143).
 - **A manager's side** (`account_key::key_state_request`,
   `key_grant_request`, `KeyStatementRequest::finish`,
-  `sign_key_statement`; the bindings' `SigningPurpose::KeyState`, a fresh
-  confirmation, and `KeyGrant`, routine: Atem's proposal, open on #234):
+  `sign_key_statement`; the bindings' `SigningPurpose::KeyState` and
+  `KeyGrant`, both routine with no confirmation: owner decision
+  2026-12-20, agreed with Astation, #234 7927553143):
   the builders refuse before asking for a signature what the host would
   refuse at the signer's own head (a frozen list, the signer's class, a
   kid other than the current one for a state or unlisted for a grant, a

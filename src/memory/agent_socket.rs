@@ -1755,16 +1755,17 @@ fn outgoing(conn: &Conn, request: &Request) -> Result<Outgoing> {
 /// Whether `request` may go once more on a new connection when its
 /// connection dropped before any byte of the reply: only requests that
 /// leave the agent as they found them (reads, signatures over the current
-/// state, field operations; the prune `Crypt` and `HeldKid` run follows the
-/// signed states, so running it twice changes nothing more). A request that
-/// changes the agent never goes twice: a dropped connection is its error.
+/// state, field operations; the reconcile `Crypt`, `KeyStatus` and
+/// `KeyReconcile` run follows the committed device list, so running it twice
+/// changes nothing more). A request that changes the agent never goes twice:
+/// a dropped connection is its error.
 pub(crate) fn resendable(request: &Request) -> bool {
     match request {
         Request::Status
         | Request::PublicKeys
         | Request::Crypt { .. }
-        | Request::HeldKid { .. }
-        | Request::MigrationComplete { .. }
+        | Request::KeyStatus
+        | Request::KeyReconcile
         // Credential ops leave the agent as it was (an opened key kept or
         // not changes no answer).
         | Request::CredHmacs { .. }
@@ -1785,7 +1786,9 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::CustodyComplete { .. }
         | Request::CredentialProjects { .. }
         | Request::LoadUnlocked { .. }
-        | Request::InstallGrant { .. }
+        // K rotation v2: a put applies or installs; a report is kept.
+        | Request::KeyPut { .. }
+        | Request::MigrationReport { .. }
         | Request::Lock { .. } => false,
     }
 }
@@ -3054,8 +3057,8 @@ mod tests {
     fn replies_decode_through_their_kind() {
         let line = |reply: &str| format!(r#"{{"v":{PROTOCOL_VERSION},"ok":true,"reply":{reply}}}"#);
         assert!(matches!(
-            decode_response(&line(r#"{"kind":"grant_installed","kid":"ab12cd34"}"#)).unwrap(),
-            Reply::GrantInstalled { kid } if kid == "ab12cd34"
+            decode_response(&line(r#"{"kind":"key_status","status":{},"device_id":"dev","device_pub":"AA=="}"#)).unwrap(),
+            Reply::KeyStatus(report) if report.device_id == "dev"
         ));
         assert!(matches!(
             decode_response(&line(
@@ -3096,17 +3099,11 @@ mod tests {
 
     /// Requests that carry secrets, grants (with and without trust) and an unlock answer.
     fn rich_requests() -> Vec<Request> {
-        use crate::memory::grant::GrantWire;
         use crate::memory::statements::SignedWire;
         use crate::memory::storage_key::UnlockGrantWire;
         let signed = || SignedWire {
             statement: "AA==".into(),
             signature: "AA==".into(),
-        };
-        let grant = || GrantWire {
-            signed: signed(),
-            encapped_key: "AA==".into(),
-            ciphertext: "AA==".into(),
         };
         vec![
             Request::LoadUnlocked {
@@ -3117,9 +3114,13 @@ mod tests {
                 storage_kid: "abcd1234".into(),
                 storage_key: Zeroizing::new("a2V5".into()),
             },
-            Request::InstallGrant {
-                astation_id: "a".into(),
-                grant: grant(),
+            Request::KeyPut {
+                state: Some(serde_json::json!({"statement": "AA==", "signature": "AA=="})),
+                grants: vec![serde_json::json!({
+                    "grant": {"statement": "AA==", "signature": "AA=="},
+                    "encapped_key": "AA==",
+                    "ciphertext": "AA==",
+                })],
             },
             Request::CustodyUnlockFinish {
                 request: "AA==".into(),
@@ -3137,8 +3138,9 @@ mod tests {
                     crate::memory::account_keys::CryptOp::keyed_hash(b"p"),
                 ],
             },
-            Request::HeldKid {
-                astation_id: "a".into(),
+            Request::KeyStatus,
+            Request::MigrationReport {
+                kid: "ab12cd34".into(),
             },
         ]
     }

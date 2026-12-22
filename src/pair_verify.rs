@@ -7,7 +7,6 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::websocket_client::{AstationClient, AstationMessage};
 
@@ -266,8 +265,8 @@ pub(crate) fn code_failure(answer: CodeAnswer) -> Option<VerifyFailure> {
     }
 }
 
-/// Waits for the next device-verification message, holding unrelated
-/// encryption traffic for after the verification.
+/// Waits for the next device-verification message, skipping unrelated
+/// traffic.
 pub(crate) async fn next_verify_message(client: &mut AstationClient) -> Result<AstationMessage> {
     loop {
         match client.recv_message_async().await {
@@ -276,8 +275,7 @@ pub(crate) async fn next_verify_message(client: &mut AstationClient) -> Result<A
                 | AstationMessage::DeviceVerified { .. }
                 | AstationMessage::VerifyAbort { .. }),
             ) => return Ok(message),
-            // Applied after the verification, against the pins it sets.
-            Some(message) => client.hold_encryption(message),
+            Some(_) => {}
             None => anyhow::bail!("Astation connection closed during device verification"),
         }
     }
@@ -404,11 +402,13 @@ pub(crate) fn make_ceremony_key(
     }
 }
 
-/// Astation's signed answer after Touch ID.
+/// Astation's signed answer after Touch ID: the certificate, and K rotation
+/// v2's items (a state, when the account has a `k_backup`, and grants), each
+/// as its wire JSON.
 pub(crate) struct DeviceVerifiedReply {
     pub device_verified: SignedWire,
-    pub account_state: SignedWire,
-    pub grants: Vec<GrantWire>,
+    pub account_state: Option<serde_json::Value>,
+    pub grants: Vec<serde_json::Value>,
     /// r9: the device list, genesis to this host's `add_host`.
     pub membership: Option<serde_json::Value>,
 }
@@ -512,8 +512,9 @@ pub(crate) fn apply_device_verified(
             agent,
             astation_id,
             keys,
+            &log.list,
             &reply.device_verified,
-            &reply.account_state,
+            reply.account_state.as_ref(),
             &reply.grants,
         )
         .inspect_err(|_| pin::unpin_locked(pairing))
@@ -583,33 +584,6 @@ pub(crate) async fn abandon_verification(
     }
     failure.error
 }
-
-/// Asks Astation for `K` after a successful verification. A failure is a
-/// warning (returned), never a verification failure: `atem cred unlock`
-/// asks again.
-pub(crate) async fn request_key_after_verification(
-    client: &AstationClient,
-    public_key: String,
-) -> Option<String> {
-    match client
-        .send_message_flushed(AstationMessage::KeyRequest { public_key })
-        .await
-    {
-        Ok(()) => None,
-        Err(error) => Some(format!(
-            "Couldn't request the encryption key: {error:#}; run `atem cred unlock` to ask again"
-        )),
-    }
-}
-
-/// How long `atem pair` and `atem pair verify` wait for the `keyGrant`
-/// their `keyRequest` asked for (as `atem cred unlock` does).
-pub(crate) const KEY_GRANT_WAIT: Duration = Duration::from_secs(15);
-
-/// The warning when no `K` came in time after `keyRequest`: only what
-/// happens next (`handle_encryption_message` asks again when an
-/// `encryptionMode` finds `K` still missing; `atem cred unlock` asks too).
-pub(crate) const KEY_NOT_GRANTED: &str = "⚠️  Astation didn't send the encryption key in time. atem asks for it again when Astation sends its encryption state on a later connection, or when you run `atem cred unlock`.";
 
 /// What `atem pair` and `atem pair verify` end with when the verification
 /// failed. True for both: `atem pair` saved the pairing before it verified,
@@ -1010,33 +984,6 @@ mod tests {
         assert!(server.await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn the_key_request_is_delivered_after_a_verification() {
-        let (url, server) = astation(Vec::new()).await;
-        let client = connected(&url).await;
-        assert_eq!(
-            request_key_after_verification(&client, "cHVi".into()).await,
-            None
-        );
-        drop(client);
-        let frames = server.await.unwrap();
-        assert_eq!(types(&frames), ["keyRequest"]);
-        assert_eq!(frames[0]["data"]["public_key"], "cHVi");
-    }
-
-    #[tokio::test]
-    async fn a_failed_key_request_is_a_warning_not_a_failure() {
-        let client = AstationClient::new();
-        let warning = request_key_after_verification(&client, "cHVi".into())
-            .await
-            .expect("a warning");
-        assert!(
-            warning.contains("Couldn't request the encryption key"),
-            "{warning}"
-        );
-        assert!(warning.contains("atem cred unlock"), "{warning}");
-    }
-
     /// `atem pair` (the pairing was just saved) and `atem pair verify` (it
     /// already existed) both end here: one warning line with the reason, then
     /// an error that says the pairing stands and the device isn't verified.
@@ -1112,7 +1059,7 @@ mod tests {
             let before = crate::status::tests::snapshot(dir.path());
             let reply = DeviceVerifiedReply {
                 device_verified: wire(),
-                account_state: wire(),
+                account_state: None,
                 grants: Vec::new(),
                 membership: None,
             };

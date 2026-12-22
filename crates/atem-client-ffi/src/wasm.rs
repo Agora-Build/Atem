@@ -5604,7 +5604,7 @@ impl KeyStatementRequest {
     pub fn signer(&self) -> String {
         self.0.signer()
     }
-    /// Purpose `key_state` (a fresh confirmation) or `key_grant` (routine).
+    /// Purpose `key_state` or `key_grant`, both routine (no confirmation).
     #[wasm_bindgen(js_name = signingRequest)]
     pub fn signing_request(&self, key_id: String) -> JsResult<JsValue> {
         to_js(&self.0.signing_request(key_id))

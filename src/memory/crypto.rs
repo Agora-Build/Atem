@@ -1,8 +1,9 @@
 //! End-to-end encryption for relay-backed memory, skills, and vaults.
 //! Local knowledge.db remains plaintext; transforms happen only at HTTP edges.
 //! `K` lives only in the cred agent: `EncryptionContext` reads
-//! the mode from the signed account state and asks the agent to seal, open
-//! and hash. Also: private atomic file writes for every key file.
+//! the mode and kid from what counts on the host (K rotation v2: the
+//! agent's `KeyStatus` at its committed device list) and asks the agent to
+//! seal, open and hash. Also: private atomic file writes for every key file.
 
 use anyhow::{anyhow, bail, Context, Result};
 use rand::rngs::OsRng;
@@ -12,46 +13,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::memory::account_keys::{CryptOp, CryptOut};
+use atem_client::account_key::KeyMode;
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::model::{content_hash, is_unresolved_project, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
 use crate::memory::project_names::ProjectNames;
 use crate::paths::CredPaths;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncryptionMode {
-    #[default]
-    Off,
-    Enabling,
-    On,
-    Disabling,
-}
-
-impl EncryptionMode {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "off" => Ok(Self::Off),
-            "enabling" => Ok(Self::Enabling),
-            "on" => Ok(Self::On),
-            "disabling" => Ok(Self::Disabling),
-            _ => bail!("unknown encryption mode {value:?}"),
-        }
-    }
-
-    /// The statement spelling; atem only parses modes, so tests alone encode.
+    /// The tests' plain baseline only (`EncryptionContext::plain_for_test`):
+    /// plain, never the cred agent. Not in a production build: a verified
+    /// host always seals, and an unverified device gets no context
+    /// (`NOT_VERIFIED`).
     #[cfg(test)]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Enabling => "enabling",
-            Self::On => "on",
-            Self::Disabling => "disabling",
-        }
-    }
-
-    pub fn requires_key(self) -> bool {
-        self != Self::Off
-    }
+    Off,
+    /// The counting state is `enabling` (a migration under its kid).
+    Enabling,
+    /// The counting state is `on`, or none counts yet (sealed writes wait).
+    On,
 }
 
 
@@ -478,19 +458,36 @@ fn hashed_project(project: &str) -> bool {
 
 /// One Astation's encryption mode, and a handle on the cred agent, which
 /// holds `K` and does every seal, open and keyed hash: this process never
-/// sees `K`. Mode and kid come from the latest signed account state; off
-/// (and unverified) contexts never touch the agent. Methods that reach the
-/// agent block on its socket: from async code run them inside `blocking`.
+/// sees `K`. Mode and kid come from what counts on the host (K rotation v2,
+/// the agent's `KeyStatus`: the counting state of the current kid, `kids[0]`
+/// of the newest `k_backup` at the committed head); with no state counting
+/// (no key yet, a key this host lacks, no state signed for it) the mode is
+/// `on` with no kid: nothing goes out or is read in plain text, and every
+/// seal is refused by the agent (`NO_KEY_YET`, `MISSING_KEY`,
+/// `WAITING_FOR_STATE`), so sealed writes queue. An unverified device gets
+/// no context ([`NOT_VERIFIED`]: it syncs nothing); `off` is the tests'
+/// plain baseline only (`plain_for_test`). Methods that reach the agent
+/// block on its socket: from async code run them inside `blocking`.
 #[derive(Clone)]
 pub struct EncryptionContext {
     pub mode: EncryptionMode,
     pub data_account: String,
     pub kid: Option<String>,
+    /// The agent was locked when this context read what counts.
+    locked: bool,
     astation_id: String,
     /// `None` while encryption is off.
     agent: Option<Arc<dyn CredAgentApi>>,
     names_path: PathBuf,
-    remember_off_projects: bool,
+    /// This device is verified with the Astation (what counts comes from
+    /// the cred agent's key book); only the tests' plain baseline isn't.
+    verified: bool,
+    /// The kids the newest `k_backup` lists, and those an applied `on`
+    /// retired (`KeyReport::retired_by_on`: never what the agent retires
+    /// failing closed), as the agent gave them: what a verified host drops
+    /// unread (`drops_kid`).
+    listed: Vec<String>,
+    retired_by_on: Vec<String>,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -516,6 +513,246 @@ fn one<T>(items: Vec<T>) -> Result<T> {
     items.into_iter().next().ok_or_else(|| anyhow!("encryption returned nothing"))
 }
 
+/// What counts on this host, as the cred agent last said it, remembered per
+/// process to build contexts (review 1 of PR B, performance; plan R2). An
+/// entry serves while every file what counts derives from is the version
+/// it was read at (the agent's own rule, `FileVersion` with
+/// `RACY_WINDOW`: cred/state.json, the floor, the sealed files, the
+/// committed list with its freeze marker, fault record and mirror) and for
+/// at most `MAX_AGE`, which bounds what changes in the agent's memory only
+/// (a lock or an unlock, a `K` whose write failed). Safe: the agent derives
+/// what counts again at every `Crypt` and seals only under its current kid,
+/// so a stale entry can only try a seal the agent refuses (the write
+/// queues) or label a `SealState` with an older kid (the live check before
+/// the POST then seals again); never plain text ("verified" comes from
+/// cred/state.json, in the key) nor an older kid's seal. The checks before
+/// a POST of ops sealed ahead (`for_astation_live`) and a migration's
+/// `confirm_current` never read it.
+mod memo {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use crate::memory::cred_agent::{CredAgentApi, FileVersion, KeyReport, RACY_WINDOW};
+    use crate::paths::CredPaths;
+
+    /// The longest an entry serves.
+    pub const MAX_AGE: Duration = Duration::from_secs(1);
+
+    struct Entry {
+        key: Vec<FileVersion>,
+        at: Instant,
+        report: KeyReport,
+    }
+
+    fn entries() -> &'static Mutex<HashMap<PathBuf, Entry>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+        ENTRIES.get_or_init(Default::default)
+    }
+
+    /// The versions of the files what counts derives from, or `None` (keep
+    /// nothing) when one can't be looked at or changed within the window.
+    fn key(paths: &CredPaths) -> Option<Vec<FileVersion>> {
+        let pairing = crate::memory::custody::pairing_of(paths);
+        [
+            paths.trust.clone(),
+            paths.retired_kids.clone(),
+            paths.device_keys_sealed.clone(),
+            paths.device_keys_next.clone(),
+            paths.device_keys_prev.clone(),
+            pairing.membership.clone(),
+            pairing.freeze.clone(),
+            pairing.fault.clone(),
+            crate::session_protocol::membership::journal_of(&pairing).join("membership_fault"),
+        ]
+        .iter()
+        .map(|path| FileVersion::of(path, RACY_WINDOW))
+        .collect()
+    }
+
+    /// What counts for `paths`' profile: the remembered report while it
+    /// serves, else `agent`'s, remembered.
+    pub fn report(paths: &CredPaths, agent: &dyn CredAgentApi) -> anyhow::Result<KeyReport> {
+        let key = key(paths);
+        if let Some(key) = &key {
+            let entries = entries().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = entries.get(&paths.dir)
+                && entry.key == *key
+                && entry.at.elapsed() < MAX_AGE
+            {
+                return Ok(entry.report.clone());
+            }
+        }
+        let at = Instant::now();
+        let report = agent.key_status()?;
+        let mut entries = entries().lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(key) => {
+                entries.insert(
+                    paths.dir.clone(),
+                    Entry {
+                        key,
+                        at,
+                        report: report.clone(),
+                    },
+                );
+            }
+            None => {
+                entries.remove(&paths.dir);
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Why a verified host drops a row or field unread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unreadable {
+    /// A protected field the relay served in plain text (R-18: plain text
+    /// is never accepted).
+    Plain,
+    /// A field sealed under a kid the committed list's newest `k_backup`
+    /// doesn't name, or under one an applied `on` retired (owner decision
+    /// 2026-12-21): no more trustworthy than plain text once `on` counts,
+    /// since a removed device may hold that key, and never opened again.
+    Kid,
+}
+
+impl Unreadable {
+    fn why(self) -> &'static str {
+        match self {
+            Unreadable::Plain => "the relay served in plain text",
+            Unreadable::Kid => "sealed under a key this host doesn't list or that an `on` retired",
+        }
+    }
+}
+
+/// The runtime.log line for rows dropped unread: one per kind and reason
+/// at most once a minute (`SkipLog`), so the count is the one batch's that
+/// wrote it: at least that many.
+pub(crate) fn skip_line(what: &str, why: Unreadable, count: usize) -> String {
+    format!(
+        "atem: skipped at least {count} {what} {} (a verified host never reads them: encryption is the only mode)",
+        why.why()
+    )
+}
+
+/// When the last line for each kind and reason went out.
+#[derive(Default)]
+pub(crate) struct SkipLog {
+    last: std::collections::HashMap<(&'static str, Unreadable), std::time::Instant>,
+}
+
+impl SkipLog {
+    /// Whether a line for `what` and `why` goes out at `now`: the first, and
+    /// then one a minute.
+    pub(crate) fn due(
+        &mut self,
+        what: &'static str,
+        why: Unreadable,
+        now: std::time::Instant,
+    ) -> bool {
+        let key = (what, why);
+        if self.last.get(&key).is_some_and(|at| {
+            now.saturating_duration_since(*at) < std::time::Duration::from_secs(60)
+        }) {
+            return false;
+        }
+        self.last.insert(key, now);
+        true
+    }
+}
+
+/// Logs `count` rows of `what` dropped for `why` (`skip_line`), at most once
+/// a minute per kind and reason.
+pub(crate) fn skipped(what: &'static str, why: Unreadable, count: usize) {
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Mutex<SkipLog>> = OnceLock::new();
+    if count == 0 {
+        return;
+    }
+    let due = LOG
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .due(what, why, std::time::Instant::now());
+    if due {
+        eprintln!("{}", skip_line(what, why, count));
+    }
+}
+
+/// The kid a sealed field names (`<prefix>.<kid>.<…>`), if it is one.
+fn field_kid<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = value.strip_prefix(prefix)?.strip_prefix('.')?;
+    rest.split_once('.').map(|(kid, _)| kid)
+}
+
+/// What a device that isn't verified gets for any relay data (memory,
+/// skills, vault): it syncs nothing, so the relay can neither plant plain
+/// text in it nor read its data (encryption is the only mode, #130).
+pub const NOT_VERIFIED: &str = "This device isn't verified. Run `atem pair verify` first.";
+
+/// The one gate for relay data: `Err(NOT_VERIFIED)` unless this profile
+/// (`paths`) is verified with `astation_id`. Every encryption context is
+/// built through it, and the CLI asks it before a sync or a vault command.
+pub fn require_verified(paths: &CredPaths, astation_id: &str) -> Result<()> {
+    let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
+    if trust.verified(astation_id).is_none() {
+        bail!(NOT_VERIFIED);
+    }
+    Ok(())
+}
+
+/// A protected field the relay sent in plain text: not empty and without
+/// its sealed prefix (`e1.`, `h1.`).
+fn plain_field(value: &str, prefix: &str) -> bool {
+    !value.is_empty() && !value.starts_with(prefix)
+}
+
+/// A memory row with a protected field in plain text (its content or
+/// project).
+pub fn plain_memory(memory: &Memory) -> bool {
+    plain_field(&memory.content, "e1.") || plain_field(&memory.project, "h1.")
+}
+
+/// A skill row with a protected field in plain text (its project or a file
+/// path).
+pub fn plain_skill(skill: &Skill) -> bool {
+    plain_field(&skill.project, "h1.") || skill.files.keys().any(|path| plain_field(path, "e1."))
+}
+
+/// A protected field already under `kid` (empty, or `<prefix>.<kid>.`):
+/// what the read-back checks (`migration::verify_field`), so a migration
+/// leaves it as it is (re-review 2 of PR B, I-1 (a)). The relay can't forge
+/// a seal under a kid it holds no key for; the read-back still opens it.
+pub(crate) fn under_kid(value: &str, prefix: &str, kid: &str) -> bool {
+    value.is_empty()
+        || value
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.strip_prefix(kid))
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// A memory row whose protected fields are all under `kid`.
+pub fn memory_under_kid(memory: &Memory, kid: &str) -> bool {
+    under_kid(&memory.content, "e1", kid)
+        && under_kid(&memory.project, "h1", kid)
+        && under_kid(&memory.content_hash, "h1", kid)
+}
+
+/// A skill version whose protected fields are all under `kid`: its project
+/// and hash, every file's path and content.
+pub fn skill_under_kid(skill: &Skill, kid: &str) -> bool {
+    under_kid(&skill.project, "h1", kid)
+        && under_kid(&skill.content_hash, "h1", kid)
+        && skill.files.iter().all(|(path, content)| {
+            under_kid(path, "e1", kid)
+                && std::str::from_utf8(content).is_ok_and(|text| under_kid(text, "e1", kid))
+        })
+}
+
 impl EncryptionContext {
     pub fn for_astation(astation_id: &str) -> Result<Self> {
         Self::for_astation_with(
@@ -525,19 +762,167 @@ impl EncryptionContext {
         )
     }
 
+    /// What counts for `astation_id` in `paths`' profile, read through the
+    /// per-process memo (`memo`). Blocking (the agent's socket): from async
+    /// code, call it inside `cred_agent::blocking`.
     pub(crate) fn for_astation_with(astation_id: &str, paths: &CredPaths, agent: Arc<dyn CredAgentApi>) -> Result<Self> {
-        let state = crate::memory::verification::account_mode(&paths.trust, astation_id)?;
-        let remember_off_projects = crate::memory::trust::TrustStore::load_from(&paths.trust)?
-            .verified(astation_id).is_some_and(|entry| entry.data_account == state.data_account);
+        Self::build(astation_id, paths, agent, false)
+    }
+
+    /// [`EncryptionContext::for_astation_with`] asking the agent now (the
+    /// live check before a POST of ops sealed ahead).
+    pub(crate) fn for_astation_live(
+        astation_id: &str,
+        paths: &CredPaths,
+        agent: Arc<dyn CredAgentApi>,
+    ) -> Result<Self> {
+        Self::build(astation_id, paths, agent, true)
+    }
+
+    fn build(
+        astation_id: &str,
+        paths: &CredPaths,
+        agent: Arc<dyn CredAgentApi>,
+        live: bool,
+    ) -> Result<Self> {
+        let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
+        // An unverified device syncs nothing (`require_verified`).
+        let Some(entry) = trust.verified(astation_id) else {
+            bail!(NOT_VERIFIED)
+        };
+        let report = if live {
+            agent.key_status()?
+        } else {
+            memo::report(paths, agent.as_ref())?
+        };
+        let status = report.status;
+        let (mode, kid) = match status.state {
+            Some(KeyMode::On) => (EncryptionMode::On, status.current_kid.clone()),
+            Some(KeyMode::Enabling) => (EncryptionMode::Enabling, status.current_kid.clone()),
+            None => (EncryptionMode::On, None),
+        };
         Ok(Self {
-            mode: state.mode,
-            data_account: state.data_account,
-            kid: state.kid,
+            mode,
+            data_account: entry.data_account.clone(),
+            kid,
+            locked: status.locked,
             astation_id: astation_id.into(),
-            agent: state.mode.requires_key().then_some(agent),
+            agent: Some(agent),
             names_path: paths.project_names.clone(),
-            remember_off_projects,
+            verified: true,
+            listed: status.listed.clone(),
+            retired_by_on: report.retired_by_on.clone(),
         })
+    }
+
+    /// The tests' plain baseline: `off`, never the agent. No build makes
+    /// one; an unverified device gets [`NOT_VERIFIED`].
+    #[cfg(test)]
+    pub(crate) fn plain_for_test(astation_id: &str, paths: &CredPaths) -> Self {
+        Self {
+            mode: EncryptionMode::Off,
+            data_account: astation_id.into(),
+            kid: None,
+            locked: false,
+            astation_id: astation_id.into(),
+            agent: None,
+            names_path: paths.project_names.clone(),
+            verified: false,
+            listed: Vec::new(),
+            retired_by_on: Vec::new(),
+        }
+    }
+
+    /// The kids the newest `k_backup` lists at the committed head, as this
+    /// context read them (a newly listed kid starts the pull over,
+    /// `Store::cursors_for_kids`).
+    pub fn listed_kids(&self) -> &[String] {
+        &self.listed
+    }
+
+    /// Whether a sealed field under `value`'s kid is dropped unread, by a
+    /// pull and a migration alike: a kid the list doesn't name, or one an
+    /// applied `on` retired (`KeyReport::retired_by_on`), which never opens
+    /// again, so a replayed old row can stall no migration. Any other listed
+    /// kid that doesn't open (one whose `K` the host lacks, or one retired
+    /// only failing closed) stops the pull and fails the pass, as before. Not
+    /// while the agent is locked (nothing opens then, and the pull stops as
+    /// before).
+    fn drops_kid(&self, value: &str, prefix: &str) -> bool {
+        if self.locked {
+            return false;
+        }
+        field_kid(value, prefix).is_some_and(|kid| {
+            !self.listed.iter().any(|k| k == kid)
+                || self.retired_by_on.iter().any(|k| k == kid)
+        })
+    }
+
+    /// Why this context drops `memory` unread, if it does: a verified host
+    /// never reads, applies or seals a row the relay served with a protected
+    /// field in plain text (encryption is the only mode, #130; C1 of review
+    /// 1 of PR B), or whose content is sealed under a kid it drops
+    /// (`drops_kid`). It is dropped: not applied, never migrated, and the
+    /// pull's cursor passes it. Only what is opened counts for the kid: a project hash
+    /// stays under an earlier kid when no host can name the project (kept
+    /// unresolved), and the content hash is computed again from the opened
+    /// content.
+    pub fn unreadable_memory(&self, memory: &Memory) -> Option<Unreadable> {
+        if !self.should_encrypt() {
+            return None;
+        }
+        if plain_memory(memory) {
+            return Some(Unreadable::Plain);
+        }
+        self.drops_kid(&memory.content, "e1")
+            .then_some(Unreadable::Kid)
+    }
+
+    /// [`EncryptionContext::unreadable_memory`] for a skill version (what is
+    /// opened: every file's path and content).
+    pub fn unreadable_skill(&self, skill: &Skill) -> Option<Unreadable> {
+        if !self.should_encrypt() {
+            return None;
+        }
+        if plain_skill(skill) {
+            return Some(Unreadable::Plain);
+        }
+        let kid = skill.files.iter().any(|(path, content)| {
+            self.drops_kid(path, "e1")
+                || std::str::from_utf8(content)
+                    .is_ok_and(|text| self.drops_kid(text, "e1"))
+        });
+        kid.then_some(Unreadable::Kid)
+    }
+
+    /// [`EncryptionContext::unreadable_memory`] for one vault field (its
+    /// summary, or one entry version's content).
+    pub fn unreadable_vault_field(&self, value: &str) -> Option<Unreadable> {
+        if !self.should_encrypt() {
+            return None;
+        }
+        if plain_field(value, "e1.") {
+            return Some(Unreadable::Plain);
+        }
+        self.drops_kid(value, "e1")
+            .then_some(Unreadable::Kid)
+    }
+
+    /// Whether a migration (or its read-back) leaves `memory` out unread
+    /// (`unreadable_memory`).
+    pub fn skips_memory(&self, memory: &Memory) -> bool {
+        self.unreadable_memory(memory).is_some()
+    }
+
+    /// [`EncryptionContext::skips_memory`] for a skill version.
+    pub fn skips_skill(&self, skill: &Skill) -> bool {
+        self.unreadable_skill(skill).is_some()
+    }
+
+    /// [`EncryptionContext::skips_memory`] for one vault field.
+    pub fn skips_vault_field(&self, value: &str) -> bool {
+        self.unreadable_vault_field(value)
+            .is_some()
     }
 
     /// Runs `work` on a blocking thread when it may reach the cred agent
@@ -579,14 +964,42 @@ impl EncryptionContext {
         Ok(results)
     }
 
-    /// Fails as a locked agent's `Crypt` does while the cred agent is locked;
-    /// nothing to confirm without an agent (encryption off).
-    pub fn confirm_unlocked(&self) -> Result<()> {
-        let Some(agent) = &self.agent else { return Ok(()) };
-        if !agent.status()?.unlocked {
+    /// Whether what this context read still lets fields sealed under
+    /// `mode` and `kid` go out: fails as a locked agent's `Crypt` does while
+    /// the cred agent is locked; `false` when the current kid or its state
+    /// moved since (K rotation v2: they are sealed again, never sent under
+    /// an older kid). Nothing to confirm without an agent (encryption off).
+    pub fn confirm_sealed_under(&self, mode: EncryptionMode, kid: Option<&str>) -> Result<bool> {
+        if self.agent.is_none() {
+            return Ok(true);
+        }
+        if self.locked {
             bail!(crate::memory::cred_agent::LOCKED);
         }
+        Ok(self.mode == mode && self.kid.as_deref() == kid && kid.is_some())
+    }
+
+    /// A live check against the cred agent (one `KeyStatus`) for a pass
+    /// that holds this context throughout (a migration): it is still
+    /// unlocked, and the current kid is still this context's, else the
+    /// pass stops (K rotation v2: a migration under a replaced kid reports
+    /// nothing). Nothing to confirm without an agent (encryption off).
+    pub fn confirm_current(&self) -> Result<()> {
+        let Some(agent) = &self.agent else { return Ok(()) };
+        let status = agent.key_status()?.status;
+        if status.locked {
+            bail!(crate::memory::cred_agent::LOCKED);
+        }
+        if status.current_kid != self.kid {
+            bail!(KEY_CHANGED);
+        }
         Ok(())
+    }
+
+    /// Whether the counting state is `on` (a kid named): not migrating, and
+    /// not a verified host whose account has no key or no state yet.
+    pub fn counting_on(&self) -> bool {
+        self.mode == EncryptionMode::On && self.kid.is_some()
     }
 
     pub fn should_encrypt(&self) -> bool {
@@ -594,9 +1007,10 @@ impl EncryptionContext {
     }
 
     /// Whether this device is verified with the Astation (its mode comes
-    /// from a signed account state); an unverified device is `off`.
+    /// from what counts in the cred agent's key book); only the tests'
+    /// plain baseline isn't.
     pub(crate) fn verified(&self) -> bool {
-        self.remember_off_projects
+        self.verified
     }
 
     pub fn wire_project(&self, project: &str) -> Result<String> {
@@ -609,9 +1023,8 @@ impl EncryptionContext {
     /// this Atem can't name (`is_unresolved_project`) stays the hash it came as.
     pub fn wire_projects(&self, projects: &[String]) -> Result<Vec<String>> {
         if !self.should_encrypt() {
-            if self.remember_off_projects {
-                let _ = self.remember(projects.iter().filter(|project| !project.is_empty() && !is_unresolved_project(project)).map(|project| (project.clone(), project.clone())).collect());
-            }
+            // The tests' plain baseline: plain, nothing remembered (K
+            // rotation v2: no production context is `off`).
             return Ok(projects.to_vec());
         }
         let ops = projects.iter()
@@ -710,15 +1123,35 @@ impl EncryptionContext {
         Ok(encrypted)
     }
 
-    /// While encryption is on, every non-empty field from the relay must be
-    /// sealed (`e1.`) or keyed (`h1.`). Plain text would let the relay inject
-    /// instructions into the managed blocks agents read. Checked before any
-    /// agent call.
-    pub fn require_sealed(&self, value: &str, prefix: &str, what: &str) -> Result<()> {
-        if self.mode == EncryptionMode::On && !value.is_empty() && !value.starts_with(prefix) {
-            bail!("relay sent plain-text {what} while encryption is on; refusing it");
-        }
-        Ok(())
+    /// `rows` without those this context drops unread (`judge`: plain text,
+    /// or a retired or unlisted kid), with one runtime.log line for `what`
+    /// and each reason at most once a minute (`skipped`): plain text would
+    /// let the relay inject instructions into the managed blocks agents
+    /// read, so a verified host drops it before any agent call.
+    pub fn without_unreadable<T>(
+        &self,
+        rows: Vec<T>,
+        what: &'static str,
+        judge: impl Fn(&Self, &T) -> Option<Unreadable>,
+    ) -> Vec<T> {
+        let (mut plain, mut kid) = (0, 0);
+        let kept: Vec<T> = rows
+            .into_iter()
+            .filter(|row| match judge(self, row) {
+                None => true,
+                Some(Unreadable::Plain) => {
+                    plain += 1;
+                    false
+                }
+                Some(Unreadable::Kid) => {
+                    kid += 1;
+                    false
+                }
+            })
+            .collect();
+        skipped(what, Unreadable::Plain, plain);
+        skipped(what, Unreadable::Kid, kid);
+        kept
     }
 
     #[cfg(test)]
@@ -741,11 +1174,9 @@ impl EncryptionContext {
     }
 
     fn open_memories(&self, memories: Vec<Memory>, keep_unresolved: bool) -> Result<Vec<Memory>> {
+        #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(memories); }
-        for memory in &memories {
-            self.require_sealed(&memory.content, "e1.", "memory content")?;
-            self.require_sealed(&memory.project, "h1.", "memory project")?;
-        }
+        let memories = self.without_unreadable(memories, "memory rows", Self::unreadable_memory);
         let names = if memories.iter().any(|memory| memory.project.starts_with("h1.")) { Some(self.names()?) } else { None };
         let ops = memories.iter()
             .filter(|memory| memory.content.starts_with("e1."))
@@ -846,7 +1277,18 @@ impl EncryptionContext {
         Ok((encrypted, wire))
     }
 
+    /// One version (`atem skill restore`, `skill_version`). One the relay
+    /// served in plain text, or under a retired or unlisted kid, is never
+    /// read: an error saying so.
     pub fn decrypt_skill(&self, skill: Skill) -> Result<Skill> {
+        if let Some(why) = self.unreadable_skill(&skill) {
+            bail!(
+                "skill {} v{} is {}, which a verified host never reads",
+                skill.name,
+                skill.version,
+                why.why()
+            );
+        }
         self.decrypt_skills(vec![skill])?.into_iter().next().ok_or_else(|| anyhow!("decryption returned nothing"))
     }
 
@@ -865,7 +1307,9 @@ impl EncryptionContext {
     }
 
     fn open_skills(&self, skills: Vec<Skill>, keep_unresolved: bool) -> Result<Vec<Skill>> {
+        #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(skills); }
+        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
         let opened = self.open_skill_rows(&skills, keep_unresolved, &std::sync::OnceLock::new())
             .map_err(|e| self.explain_unreadable(&skills, e))?;
         Ok(skills.into_iter().zip(opened).map(|(skill, opened)| opened.apply(skill)).collect())
@@ -896,13 +1340,16 @@ impl EncryptionContext {
     /// they fail to authenticate or are malformed inside a well-formed row
     /// (`content_failure`). The page is one `Crypt` request; only when it
     /// fails that way is it bisected (`open_or_hold`) to find the rows to
-    /// hold. Any other failure fails the page: a locked agent, a missing key,
-    /// plain text while on, and a key id this device doesn't hold (a device
-    /// lagging a rotation stops, with the way to get the key, rather than
-    /// skip rows it could read later). `names` is project_names.json, read
-    /// once for the pull.
+    /// hold. Rows the relay served in plain text, or under a retired or
+    /// unlisted kid, are dropped first (`without_unreadable`). Any other
+    /// failure fails the page: a locked agent, or a listed kid whose `K`
+    /// this device doesn't hold yet (it stops, with the way to get the key,
+    /// rather than skip rows it could read later). `names` is
+    /// project_names.json, read once for the pull.
     pub fn open_pulled_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<PulledSkill>> {
+        #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(skills.into_iter().map(PulledSkill::Row).collect()); }
+        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
         let opened = self.open_or_hold(&skills, names).map_err(with_key_guidance)?;
         skills.into_iter().zip(opened)
             .map(|(skill, opened)| Ok(match opened {
@@ -957,11 +1404,10 @@ impl EncryptionContext {
     /// files opened, its content hash made plain), from references, so a
     /// page that fails is still whole for `open_pulled_skills`.
     fn open_skill_rows(&self, skills: &[Skill], keep_unresolved: bool, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<OpenedSkill>> {
-        for skill in skills {
-            self.require_sealed(&skill.project, "h1.", "skill project")?;
-            for path in skill.files.keys() {
-                self.require_sealed(path, "e1.", "skill file path")?;
-            }
+        if self.should_encrypt() && skills.iter().any(plain_skill) {
+            bail!(
+                "a skill version the relay served in plain text reached the opening; it is never read"
+            );
         }
         let names = if skills.iter().any(|skill| skill.project.starts_with("h1.")) { Some(self.cached_names(names)?) } else { None };
         let sealed = |skill: &Skill| skill.files.keys().any(|path| path.starts_with("e1."));
@@ -1126,6 +1572,11 @@ fn content_failure(error: &anyhow::Error) -> Option<&'static str> {
         .copied()
 }
 
+/// A pass held one context while the account's current kid moved (a
+/// manager rotated `K`): it stops, and the next pass seals under the new
+/// kid (K rotation v2).
+pub const KEY_CHANGED: &str = "the account's current key changed during this pass; it stops (the next sync seals under the new key)";
+
 /// A field under a key id this device doesn't hold (a device lagging a key
 /// rotation, `FIELD_UNAVAILABLE_KID`): the way to get the key.
 pub(crate) const KEY_NOT_HELD: &str = "a skill is sealed under a key id this device doesn't hold; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the current key from Astation, then sync again (if every device reports this, the row is under a key no device keeps)";
@@ -1142,20 +1593,66 @@ fn skill_record(skill: &Skill) -> String {
     format!("{}:{}:{}", skill.scope.as_str(), skill.name, skill.version)
 }
 
-/// Migrates `astation_id`'s relay data (memory, skills, vault) to the
-/// signed state's mode for the profile `src`, with `agent`; the target mode
-/// once read back, `None` when no migration is pending.
+/// What counts now, read live (never the memo).
+async fn live_context(
+    astation_id: &str,
+    src: &crate::profile::Sources,
+    agent: &Arc<dyn CredAgentApi>,
+) -> Result<EncryptionContext> {
+    let (astation_id, cred, agent) = (
+        astation_id.to_string(),
+        src.paths.cred.clone(),
+        agent.clone(),
+    );
+    crate::memory::cred_agent::blocking(move || {
+        EncryptionContext::for_astation_live(&astation_id, &cred, agent)
+    })
+    .await
+}
+
+/// Migrates `astation_id`'s relay data (memory, skills, vault) under the
+/// counting `enabling` state for the profile `src`, with `agent` (K rotation
+/// v2): every row sealed under an older listed kid that isn't retired is
+/// sealed again under the counting kid, a row already under it is left as
+/// it is, and a row the relay served in plain text is skipped (never read
+/// or sealed: encryption is the only mode); then everything is read back.
+/// `false` when no `enabling` state counts. A kid that moves during the
+/// pass stops it (`KEY_CHANGED`). Callers run it through
+/// `migration::migrate_and_report`.
 pub async fn migrate_account_in(
     astation_id: &str,
     src: &crate::profile::Sources,
     agent: Arc<dyn CredAgentApi>,
-) -> Result<Option<&'static str>> {
-    let encryption = EncryptionContext::for_astation_with(astation_id, &src.paths.cred, agent.clone())?;
-    let target = match encryption.mode {
-        EncryptionMode::Enabling => "on",
-        EncryptionMode::Disabling => "off",
-        _ => return Ok(None),
-    };
+) -> Result<bool> {
+    let encryption = live_context(astation_id, src, &agent).await?;
+    if encryption.mode != EncryptionMode::Enabling || encryption.kid.is_none() {
+        return Ok(false);
+    }
+    let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
+    knowledge
+        .migrate_encryption()
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+    vault.migrate_encryption().await?;
+    knowledge
+        .verify_encryption_migration()
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+    vault.verify_encryption_migration().await?;
+    let after = live_context(astation_id, src, &agent).await?;
+    if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
+        bail!(KEY_CHANGED);
+    }
+    Ok(true)
+}
+
+/// The paired relay's memory and vault clients for `astation_id`'s
+/// account, through `agent`.
+fn relay_clients(
+    astation_id: &str,
+    src: &crate::profile::Sources,
+    agent: &Arc<dyn CredAgentApi>,
+) -> Result<(crate::memory::api::KnowledgeClient, crate::vault_client::VaultClient)> {
     let paired = crate::auth::pairing_session_in(src)
         .map_err(|_| anyhow!(crate::auth::pairing_gate_message("Encryption migration")))?;
     if paired.astation_id != astation_id {
@@ -1180,13 +1677,8 @@ pub async fn migrate_account_in(
         paired.session_id,
         paired.astation_id,
     )
-    .with_encryption(src.paths.cred.clone(), agent);
-    knowledge.migrate_encryption().await
-        .map_err(|error| anyhow!(error.to_string()))?;
-    vault.migrate_encryption().await?;
-    knowledge.verify_encryption_migration().await.map_err(|error| anyhow!(error.to_string()))?;
-    vault.verify_encryption_migration().await?;
-    Ok(Some(target))
+    .with_encryption(src.paths.cred.clone(), agent.clone());
+    Ok((knowledge, vault))
 }
 
 
@@ -1197,12 +1689,43 @@ mod tests {
     use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice};
     use crate::memory::cred_agent::{Reply, Request};
 
+    /// What a migration leaves as it is (re-review 2 of PR B, I-1 (a)):
+    /// an empty field, or one under exactly the counting kid.
+    #[test]
+    fn a_field_under_the_kid_is_left_as_it_is() {
+        for (value, under) in [
+            ("", true),
+            ("e1.0123abcd.ct", true),
+            ("e1.0123abcd.", true),
+            ("e1.0123abcdx.ct", false),
+            ("e1.89abcdef.ct", false),
+            ("h1.0123abcd.ct", false),
+            ("e1.0123abc.ct", false),
+            ("plain", false),
+            ("e10123abcd.ct", false),
+        ] {
+            assert_eq!(under_kid(value, "e1", "0123abcd"), under, "{value:?}");
+        }
+    }
+
     /// An agent an off context must never reach.
     struct NoAgent;
 
     impl CredAgentApi for NoAgent {
         fn call(&self, _request: Request) -> Result<Reply> {
             panic!("an off or unverified context must not call the cred agent")
+        }
+    }
+
+    /// An agent that says what counts but must never be asked to `Crypt`.
+    struct NoCrypt(Arc<dyn CredAgentApi>);
+
+    impl CredAgentApi for NoCrypt {
+        fn call(&self, request: Request) -> Result<Reply> {
+            match request {
+                Request::KeyStatus => self.0.call(request),
+                _ => panic!("no Crypt for what the context refuses itself"),
+            }
         }
     }
 
@@ -1330,8 +1853,9 @@ mod tests {
         let malformed = Memory { project: "h1.0123abcd.ff".into(), ..unnamed.clone() };
         let error = context.decrypt_pulled_memories(vec![malformed]).unwrap_err().to_string();
         assert!(error.contains("malformed project hash"), "{error}");
+        // A plain row is never read: dropped.
         let plain = Memory { project: "github.com/x/y".into(), ..unnamed.clone() };
-        assert!(context.decrypt_pulled_memories(vec![plain]).unwrap_err().to_string().contains("plain-text"));
+        assert!(context.decrypt_pulled_memories(vec![plain]).unwrap().is_empty());
         let moved = Memory { id: "mem-3".into(), ..unnamed.clone() };
         assert!(context.decrypt_pulled_memories(vec![moved]).is_err(), "sealed for another record");
         // Pushed back (a replacement inherits it), the hash is never hashed again.
@@ -1363,51 +1887,250 @@ mod tests {
         assert!(context.decrypt_pulled_skills(vec![malformed]).is_err());
     }
 
+    /// The skip log (re-review of the simplification, N-5): the first line
+    /// for a kind and reason goes out, then one a minute; another kind or
+    /// reason has its own minute; the line says "at least", since the
+    /// batches within the minute aren't counted in it.
     #[test]
-    fn verified_off_projects_are_remembered_without_making_metadata_failures_fatal() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut device = UnlockedDevice::new(dir.path());
-        device.state(EncryptionMode::Off, None);
-        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoAgent)).unwrap();
-        assert_eq!(context.wire_project("github.com/org/repo").unwrap(), "github.com/org/repo");
-        let names = crate::memory::project_names::ProjectNames::load_from(&device.paths.project_names).unwrap();
-        assert_eq!(names.projects(&context.data_account), ["github.com/org/repo"]);
-        let newer = br#"{"version":9,"accounts":{}}"#;
-        std::fs::write(&device.paths.project_names, newer).unwrap();
-        assert_eq!(context.wire_project("github.com/org/other").unwrap(), "github.com/org/other");
-        assert_eq!(std::fs::read(&device.paths.project_names).unwrap(), newer);
+    fn the_skip_log_writes_one_line_a_minute_per_kind_and_reason() {
+        use std::time::{Duration, Instant};
+        let mut log = SkipLog::default();
+        let t0 = Instant::now();
+        assert!(log.due("memory rows", Unreadable::Plain, t0));
+        assert!(!log.due(
+            "memory rows",
+            Unreadable::Plain,
+            t0 + Duration::from_secs(59)
+        ));
+        assert!(log.due("memory rows", Unreadable::Kid, t0 + Duration::from_secs(1)));
+        assert!(log.due(
+            "skill versions",
+            Unreadable::Plain,
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(!log.due("memory rows", Unreadable::Kid, t0 + Duration::from_secs(60)));
+        assert!(log.due(
+            "memory rows",
+            Unreadable::Plain,
+            t0 + Duration::from_secs(60)
+        ));
+        assert_eq!(
+            skip_line("memory rows", Unreadable::Plain, 3),
+            "atem: skipped at least 3 memory rows the relay served in plain text (a verified host never reads them: encryption is the only mode)"
+        );
+        assert_eq!(
+            skip_line("vault entries", Unreadable::Kid, 1),
+            "atem: skipped at least 1 vault entries sealed under a key this host doesn't list or that an `on` retired (a verified host never reads them: encryption is the only mode)"
+        );
     }
 
+    /// What a verified host drops unread, in a pull and a migration alike
+    /// (owner decision 2026-12-21; review of the last round of PR B, I-1):
+    /// plain text, and a field it would open under a kid the list doesn't
+    /// name or one an applied `on` retired. A kid retired only failing
+    /// closed (the floor not reading) is never dropped: its rows don't open,
+    /// and the pull stops or the pass fails. A project hash under an earlier
+    /// kid stays (a project no host can name keeps its old hash), and
+    /// nothing is judged by kid while the agent is locked.
     #[test]
-    fn off_and_unverified_contexts_never_touch_the_agent() {
+    fn plain_text_and_retired_or_unlisted_kids_are_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut device = UnlockedDevice::new(dir.path());
+        device.set_key(EncryptionMode::Enabling, "00112233", [6; 32]);
+        device.set_key(EncryptionMode::On, "0123abcd", [7; 32]);
+        let context =
+            EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert_eq!(
+            (context.listed.clone(), context.retired_by_on.clone()),
+            (
+                vec!["0123abcd".to_string(), "00112233".to_string()],
+                vec!["00112233".to_string()],
+            )
+        );
+        let sealed = |kid: &str| format!("e1.{kid}.AAAA");
+        let hash = |kid: &str| format!("h1.{kid}.{}", "ab".repeat(32));
+        let row = |content: String, project: String| Memory {
+            content,
+            project,
+            ..memory("mem-1", "", "x")
+        };
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("0123abcd"), hash("0123abcd"))),
+            None
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("0123abcd"), hash("00112233"))),
+            None,
+            "an earlier kid's project hash stays"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("00112233"), String::new())),
+            Some(Unreadable::Kid),
+            "retired by `on`"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("deadbeef"), String::new())),
+            Some(Unreadable::Kid),
+            "unlisted"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row("planted".into(), String::new())),
+            Some(Unreadable::Plain)
+        );
+        assert!(
+            context.skips_memory(&row(sealed("00112233"), String::new())),
+            "a migration skips it too"
+        );
+        assert_eq!(context.unreadable_vault_field(&sealed("0123abcd")), None);
+        assert_eq!(context.unreadable_vault_field(""), None);
+        assert_eq!(
+            context.unreadable_vault_field(&sealed("00112233")),
+            Some(Unreadable::Kid)
+        );
+        assert_eq!(
+            context.unreadable_vault_field("a summary"),
+            Some(Unreadable::Plain)
+        );
+        let skill = |path: String, content: String| {
+            let mut files = BTreeMap::new();
+            files.insert(path, content.into_bytes());
+            Skill {
+                scope: Scope::Global,
+                project: String::new(),
+                name: "s".into(),
+                version: 1,
+                content_hash: String::new(),
+                files,
+                source_agent: "cli".into(),
+                source_machine: "m".into(),
+                created_at: 1,
+                deleted: false,
+                seq: 1,
+            }
+        };
+        assert_eq!(
+            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("0123abcd"))),
+            None
+        );
+        assert_eq!(
+            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("deadbeef"))),
+            Some(Unreadable::Kid)
+        );
+        assert_eq!(
+            context.unreadable_skill(&skill(sealed("00112233"), sealed("0123abcd"))),
+            Some(Unreadable::Kid)
+        );
+        assert_eq!(
+            context.unreadable_skill(&skill("SKILL.md".into(), sealed("0123abcd"))),
+            Some(Unreadable::Plain)
+        );
+        let error = context
+            .decrypt_skill(skill(sealed("deadbeef"), sealed("deadbeef")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("which a verified host never reads"),
+            "{error}"
+        );
+        // Retired only failing closed (the floor doesn't read): never dropped.
+        device.set_key(EncryptionMode::Enabling, "89abcdef", [8; 32]);
+        let floor = std::fs::read(&device.paths.retired_kids).unwrap();
+        std::fs::remove_file(&device.paths.retired_kids).unwrap();
+        std::fs::create_dir(&device.paths.retired_kids).unwrap();
+        let failing_closed =
+            EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert!(
+            device
+                .agent
+                .key_status()
+                .unwrap()
+                .status
+                .retired
+                .contains(&"0123abcd".to_string())
+        );
+        assert!(
+            !failing_closed
+                .retired_by_on
+                .contains(&"0123abcd".to_string())
+        );
+        assert_eq!(
+            failing_closed.unreadable_memory(&row(sealed("0123abcd"), String::new())),
+            None
+        );
+        assert!(!failing_closed.skips_memory(&row(sealed("0123abcd"), String::new())));
+        std::fs::remove_dir(&device.paths.retired_kids).unwrap();
+        std::fs::write(&device.paths.retired_kids, floor).unwrap();
+        device.agent.lock_keys().unwrap();
+        let locked =
+            EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert_eq!(
+            locked.unreadable_memory(&row(sealed("deadbeef"), String::new())),
+            None,
+            "not while locked"
+        );
+        assert_eq!(
+            locked.unreadable_memory(&row("planted".into(), String::new())),
+            Some(Unreadable::Plain)
+        );
+    }
+
+    /// An unverified device gets no context ([`NOT_VERIFIED`]: it syncs
+    /// nothing, the one gate `require_verified` says so too) and never
+    /// reaches the agent; a verified one with no key yet (K rotation v2: no
+    /// `off` state) is never plain: what it would seal or hash waits for the
+    /// key.
+    #[test]
+    fn unverified_contexts_never_touch_the_agent_and_verified_ones_are_never_plain() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
-        let unverified = EncryptionContext::for_astation_with(ASTATION_ID, &paths, Arc::new(NoAgent)).unwrap();
-        assert_eq!(unverified.mode, EncryptionMode::Off);
+        let unverified =
+            EncryptionContext::for_astation_with(ASTATION_ID, &paths, Arc::new(NoAgent))
+                .unwrap_err();
+        assert_eq!(unverified.to_string(), NOT_VERIFIED);
+        assert_eq!(
+            require_verified(&paths, ASTATION_ID)
+                .unwrap_err()
+                .to_string(),
+            NOT_VERIFIED
+        );
+        assert!(!paths.project_names.exists());
         let plain = memory("mem-1", "github.com/agora/atem", "fact");
-        assert_eq!(unverified.encrypt_memories(vec![plain.clone()]).unwrap(), vec![plain.clone()]);
-        assert_eq!(unverified.decrypt_memories(vec![plain.clone()]).unwrap(), vec![plain.clone()]);
-        assert_eq!(unverified.wire_project("github.com/agora/atem").unwrap(), "github.com/agora/atem");
-        let mut device = UnlockedDevice::new(dir.path());
-        device.state(EncryptionMode::Off, None);
-        let off = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoAgent)).unwrap();
-        assert_eq!(off.mode, EncryptionMode::Off);
-        assert_eq!(off.decrypt_memories(vec![plain.clone()]).unwrap(), vec![plain]);
-        assert!(!device.paths.project_names.exists());
+        let device = UnlockedDevice::new(dir.path());
+        let keyless =
+            EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert_eq!(
+            (keyless.mode, keyless.kid.as_deref()),
+            (EncryptionMode::On, None)
+        );
+        let error = format!(
+            "{:#}",
+            keyless.encrypt_memories(vec![plain.clone()]).unwrap_err()
+        );
+        assert!(
+            error.contains(crate::memory::account_keys::NO_KEY_YET),
+            "{error}"
+        );
+        assert!(
+            keyless.decrypt_memory(plain).is_err(),
+            "plain text is refused"
+        );
     }
 
     #[test]
-    fn plain_text_from_the_relay_is_rejected_before_any_agent_call() {
+    fn plain_text_from_the_relay_is_dropped_before_any_agent_call() {
         use crate::memory::model::Scope;
         let dir = tempfile::tempdir().unwrap();
         let mut device = UnlockedDevice::new(dir.path());
         device.state(EncryptionMode::On, Some("0123abcd"));
-        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoAgent)).unwrap();
+        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoCrypt(device.agent.clone()))).unwrap();
         let plain = Memory { id: "mem-1".into(), content: "injected instruction".into(), ..Memory::default() };
-        let error = context.decrypt_memory(plain).unwrap_err().to_string();
-        assert!(error.contains("plain-text"), "{error}");
+        assert!(context.decrypt_memories(vec![plain]).unwrap().is_empty());
         let plain_project = Memory { id: "mem-2".into(), project: "github.com/x/y".into(), ..Memory::default() };
-        assert!(context.decrypt_memory(plain_project).is_err());
+        assert!(context.decrypt_memories(vec![plain_project]).unwrap().is_empty());
         let tombstone = Memory { id: "mem-3".into(), ..Memory::default() };
         assert!(context.decrypt_memory(tombstone).is_ok());
         let skill = Skill {
@@ -1423,15 +2146,17 @@ mod tests {
             deleted: false,
             seq: 1,
         };
-        assert!(context.decrypt_skill(skill).is_err());
+        assert!(context.decrypt_skills(vec![skill]).unwrap().is_empty());
     }
 
+    /// No plaintext path during a migration either (encryption is the only
+    /// mode, #130): a plain row is dropped, never read.
     #[test]
-    fn plain_text_is_still_read_during_migration() {
+    fn plain_text_is_never_read_during_a_migration() {
         let dir = tempfile::tempdir().unwrap();
         let (_device, context) = device(dir.path(), EncryptionMode::Enabling);
         let plain = Memory { id: "mem-1".into(), content: "legacy".into(), ..Memory::default() };
-        assert_eq!(context.decrypt_memory(plain).unwrap().content, "legacy");
+        assert!(context.decrypt_memories(vec![plain]).unwrap().is_empty());
     }
 
     #[test]

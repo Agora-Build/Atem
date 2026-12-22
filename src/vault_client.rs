@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use crate::memory::crypto::EncryptionContext;
+use crate::memory::crypto::{EncryptionContext, Unreadable};
 
 /// A vault HTTP request, fully built but not yet sent. Pure + testable.
 #[derive(Debug, Clone, PartialEq)]
@@ -221,11 +221,18 @@ impl VaultClient {
         self
     }
 
-    fn encryption(&self) -> Result<EncryptionContext> {
-        if let Some((paths, agent)) = &self.encryption_with {
-            return EncryptionContext::for_astation_with(&self.astation_id, paths, agent.clone());
-        }
-        EncryptionContext::for_astation(&self.astation_id)
+    /// The account's encryption state now (through the per-process memo of
+    /// what counts), built off the async thread (the agent's socket).
+    async fn encryption(&self) -> Result<EncryptionContext> {
+        let astation_id = self.astation_id.clone();
+        let with = self.encryption_with.clone();
+        crate::memory::cred_agent::blocking(move || match with {
+            Some((paths, agent)) => {
+                EncryptionContext::for_astation_with(&astation_id, &paths, agent)
+            }
+            None => EncryptionContext::for_astation(&astation_id),
+        })
+        .await
     }
 
     async fn send(&self, req: VaultRequest) -> Result<reqwest::Response> {
@@ -247,7 +254,7 @@ impl VaultClient {
     }
 
     pub async fn create(&self, summary: &str) -> Result<CreatedVault> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let initial = if encryption.should_encrypt() { "" } else { summary };
         let req = create_vault_request(&self.base, &self.client_id, initial);
         let created: CreatedVault = self.send(req).await?.json().await?;
@@ -259,20 +266,24 @@ impl VaultClient {
 
     pub async fn list(&self) -> Result<Vec<VaultListItem>> {
         let req = list_vaults_request(&self.base, &self.client_id);
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let items: Vec<VaultListItem> = self.send(req).await?.json().await?;
-        encryption.blocking(move |encryption| open_summaries(encryption, items)).await
+        encryption
+            .blocking(move |encryption| open_summaries(encryption, items))
+            .await
     }
 
     pub async fn read(&self, vault_id: &str, since: Option<u64>, history: bool) -> Result<Vec<VaultEntry>> {
         let req = read_vault_request(&self.base, &self.client_id, vault_id, since, history);
-        let encryption = self.encryption()?;
-        if self.encryption_on_only && encryption.mode != crate::memory::crypto::EncryptionMode::On {
+        let encryption = self.encryption().await?;
+        if self.encryption_on_only && !encryption.counting_on() {
             return Err(anyhow!(crate::runtime::collab_context::VAULT_NEEDS_E2E));
         }
         let entries: Vec<VaultEntry> = self.send(req).await?.json().await?;
         let vault_id = vault_id.to_string();
-        encryption.blocking(move |encryption| open_entries(encryption, &vault_id, entries)).await
+        encryption
+            .blocking(move |encryption| open_entries(encryption, &vault_id, entries))
+            .await
     }
 
     pub async fn read_back(&self, vault_id: &str, entry_no: u32, version: u32, seq: u64) -> Result<String> {
@@ -282,7 +293,7 @@ impl VaultClient {
     }
 
     pub async fn write(&self, vault_id: &str, text: &str, entry_id: Option<u32>) -> Result<WriteResult> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let text = if encryption.should_encrypt() {
             let (id, plain) = (vault_id.to_string(), text.to_string());
             encryption.blocking(move |encryption| encryption.seal(&id, "content", plain.as_bytes())).await?
@@ -292,7 +303,7 @@ impl VaultClient {
     }
 
     pub async fn set_summary(&self, vault_id: &str, text: &str) -> Result<()> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let text = if encryption.should_encrypt() {
             let (id, plain) = (vault_id.to_string(), text.to_string());
             encryption.blocking(move |encryption| encryption.seal(&id, "summary", plain.as_bytes())).await?
@@ -308,14 +319,24 @@ impl VaultClient {
     }
 
     /// Reads every vault's history back and checks its migrated fields,
-    /// each vault checked while the next one's history is fetched.
+    /// each vault checked while the next one's history is fetched. A field
+    /// the relay served in plain text, or under a retired or unlisted kid,
+    /// is never read (the migration dropped it): left out of the check.
     pub async fn verify_encryption_migration(&self) -> Result<()> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| anyhow!("migration key is missing"))?;
         let list: Vec<VaultListItem> = self.send(list_vaults_request(&self.base, &self.client_id)).await?.json().await?;
         let check = |item: VaultListItem, entries: Vec<VaultEntry>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
+                let mut item = item;
+                if context.skips_vault_field(&item.summary) {
+                    item.summary = String::new();
+                }
+                let entries: Vec<VaultEntry> = entries
+                    .into_iter()
+                    .filter(|entry| !context.skips_vault_field(&entry.content))
+                    .collect();
                 crate::memory::migration::verify_field(&item.summary, "e1", context.mode, &kid)?;
                 for entry in &entries {
                     crate::memory::migration::verify_field(&entry.content, "e1", context.mode, &kid)?;
@@ -336,10 +357,19 @@ impl VaultClient {
         }
     }
 
+    /// Every vault's sealed fields moved under the counting `enabling`
+    /// state's kid. A field the relay served in plain text, or under a
+    /// retired or unlisted kid, is dropped, never read or sealed (encryption
+    /// is the only mode): such an entry is left out of the rewrite (the
+    /// relay keeps it, and nothing reads it), and such a summary, which the
+    /// relay's rewrite always sets, goes empty. A
+    /// field already under the counting kid is left out too, and a vault
+    /// with nothing else to move isn't rewritten (re-review 2 of PR B, I-1
+    /// (a)); the read-back checks the sealed ones.
     pub async fn migrate_encryption(&self) -> Result<()> {
         use crate::memory::crypto::EncryptionMode;
-        let encryption = self.encryption()?;
-        if !matches!(encryption.mode, EncryptionMode::Enabling | EncryptionMode::Disabling) {
+        let encryption = self.encryption().await?;
+        if encryption.mode != EncryptionMode::Enabling {
             return Ok(());
         }
 
@@ -353,6 +383,35 @@ impl VaultClient {
             let entries = self.history(&item.vault_id).await?;
             snapshot.push((item, entries));
         }
+        let kid = encryption.kid.clone().unwrap_or_default();
+        let under = |value: &str| crate::memory::crypto::under_kid(value, "e1", &kid);
+        let snapshot: Vec<(VaultListItem, Vec<VaultEntry>)> = snapshot
+            .into_iter()
+            .filter_map(|(mut item, entries)| {
+                let entries = encryption.without_unreadable(
+                    entries,
+                    "vault entries",
+                    |context, entry: &VaultEntry| {
+                        context.unreadable_vault_field(&entry.content)
+                    },
+                );
+                let entries: Vec<VaultEntry> =
+                    entries.into_iter().filter(|entry| !under(&entry.content)).collect();
+                match encryption.unreadable_vault_field(&item.summary) {
+                    // Plain: emptied, since the relay's rewrite always sets
+                    // the summary, and plain text is never sealed.
+                    Some(Unreadable::Plain) => item.summary = String::new(),
+                    // Sealed under a kid the list doesn't name (a newer
+                    // one, on a host whose list lags): the vault is left out
+                    // of the rewrite, never blanked (review of the last
+                    // round of PR B, I-1).
+                    Some(Unreadable::Kid) => return None,
+                    None if under(&item.summary) && entries.is_empty() => return None,
+                    None => {}
+                }
+                Some((item, entries))
+            })
+            .collect();
 
         // Each vault is opened and sealed again while the one before it is
         // POSTed; a vault prepared that way is POSTed only while the cred
@@ -374,12 +433,16 @@ impl VaultClient {
             body: Some(body),
         });
         let mut snapshot = snapshot.into_iter();
-        let Some(first) = snapshot.next() else { return Ok(()) };
+        let Some(first) = snapshot.next() else {
+            return Ok(());
+        };
         let (mut vault_id, mut body) = prepare(first).await?;
         let mut prepared_ahead = false;
         loop {
             if prepared_ahead {
-                encryption.blocking(|encryption| encryption.confirm_unlocked()).await?;
+                encryption
+                    .blocking(|encryption| encryption.confirm_current())
+                    .await?;
             }
             let Some(next) = snapshot.next() else {
                 post(vault_id, body).await?;
@@ -393,12 +456,25 @@ impl VaultClient {
     }
 }
 
-/// Opens every sealed summary in one cred-agent round trip; plain text is
-/// refused while encryption is on.
-fn open_summaries(encryption: &EncryptionContext, mut items: Vec<VaultListItem>) -> Result<Vec<VaultListItem>> {
-    for item in &items {
-        encryption.require_sealed(&item.summary, "e1.", "vault summary")?;
+/// Opens every sealed summary in one cred-agent round trip; a summary the
+/// relay served in plain text, or under a retired or unlisted kid, is never
+/// read: it reads as empty.
+fn open_summaries(
+    encryption: &EncryptionContext,
+    mut items: Vec<VaultListItem>,
+) -> Result<Vec<VaultListItem>> {
+    use crate::memory::crypto::skipped;
+    let (mut plain, mut kid) = (0, 0);
+    for item in &mut items {
+        match encryption.unreadable_vault_field(&item.summary) {
+            None => continue,
+            Some(Unreadable::Plain) => plain += 1,
+            Some(Unreadable::Kid) => kid += 1,
+        }
+        item.summary = String::new();
     }
+    skipped("vault summaries", Unreadable::Plain, plain);
+    skipped("vault summaries", Unreadable::Kid, kid);
     let opened = {
         let sealed: Vec<(&str, &str, &str)> = items.iter()
             .filter(|item| item.summary.starts_with("e1."))
@@ -416,11 +492,13 @@ fn open_summaries(encryption: &EncryptionContext, mut items: Vec<VaultListItem>)
     Ok(items)
 }
 
-/// Opens every sealed entry of `vault_id` in one cred-agent round trip.
-fn open_entries(encryption: &EncryptionContext, vault_id: &str, mut entries: Vec<VaultEntry>) -> Result<Vec<VaultEntry>> {
-    for entry in &entries {
-        encryption.require_sealed(&entry.content, "e1.", "vault entry")?;
-    }
+/// Opens every sealed entry of `vault_id` in one cred-agent round trip; an
+/// entry the relay served in plain text, or under a retired or unlisted
+/// kid, is never read: it is dropped.
+fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<VaultEntry>) -> Result<Vec<VaultEntry>> {
+    let mut entries = encryption.without_unreadable(entries, "vault entries", |context, entry: &VaultEntry| {
+        context.unreadable_vault_field(&entry.content)
+    });
     let opened = {
         let sealed: Vec<(&str, &str, &str)> = entries.iter()
             .filter(|entry| entry.content.starts_with("e1."))
@@ -438,11 +516,15 @@ fn open_entries(encryption: &EncryptionContext, vault_id: &str, mut entries: Vec
     Ok(entries)
 }
 
-/// One vault's summary and every entry version, re-sealed under the current
-/// key (`enabling`) or opened to plain text (`disabling`): the body of
-/// `POST /api/vault/{id}/encryption`, in one or two cred-agent round trips.
+/// One vault's summary and every entry version, re-sealed under the counting
+/// `enabling` state's kid: the body of `POST /api/vault/{id}/encryption`,
+/// in two cred-agent round trips.
 fn migrated_vault(encryption: &EncryptionContext, item: &VaultListItem, entries: &[VaultEntry]) -> Result<Value> {
     use crate::memory::crypto::EncryptionMode;
+    anyhow::ensure!(
+        encryption.mode == EncryptionMode::Enabling,
+        "a migration seals only under `enabling`"
+    );
     let id = item.vault_id.as_str();
     let mut sealed: Vec<(&str, &str, &str)> = Vec::new();
     if item.summary.starts_with("e1.") {
@@ -463,15 +545,16 @@ fn migrated_vault(encryption: &EncryptionContext, item: &VaultListItem, entries:
     let contents = entries.iter()
         .map(|entry| plain(&entry.content, "vault entry is not UTF-8"))
         .collect::<Result<Vec<_>>>()?;
-    let (summary, contents) = if encryption.mode == EncryptionMode::Enabling {
-        let mut fields: Vec<(&str, &str, &[u8])> = vec![(id, "summary", summary.as_bytes())];
-        fields.extend(contents.iter().map(|content| (id, "content", content.as_bytes())));
-        let mut resealed = encryption.seal_many(&fields)?.into_iter();
-        let summary = resealed.next().unwrap_or_default();
-        (summary, resealed.collect::<Vec<_>>())
-    } else {
-        (summary, contents)
-    };
+    let mut fields: Vec<(&str, &str, &[u8])> = vec![(id, "summary", summary.as_bytes())];
+    fields.extend(
+        contents
+            .iter()
+            .map(|content| (id, "content", content.as_bytes())),
+    );
+    let mut resealed = encryption.seal_many(&fields)?.into_iter();
+    let summary = resealed.next().unwrap_or_default();
+    let contents = resealed.collect::<Vec<_>>();
+    anyhow::ensure!(contents.len() == entries.len(), "a migration batch lost entries");
     let rewritten: Vec<Value> = entries.iter().zip(contents)
         .map(|(entry, content)| json!({
             "entry_no": entry.entry_no,

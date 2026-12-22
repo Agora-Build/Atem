@@ -136,6 +136,14 @@ fn history_unpaired(paired: bool) -> anyhow::Error {
     anyhow!(not_paired_history_msg(paired))
 }
 
+/// Why skill history can't reach the relay: not verified, or not paired.
+fn history_client_error(problem: PairingProblem) -> anyhow::Error {
+    match problem {
+        PairingProblem::NotVerified => anyhow!(crate::memory::crypto::NOT_VERIFIED),
+        _ => history_unpaired(crate::status::current_profile_paired()),
+    }
+}
+
 /// `NOT_PAIRED_HISTORY_MSG`, or the advice for a paired profile.
 fn not_paired_history_msg(paired: bool) -> String {
     crate::status::pairing_advice(paired, NOT_PAIRED_HISTORY_MSG)
@@ -148,6 +156,15 @@ fn not_paired_history_msg(paired: bool) -> String {
 /// is found out later, when a request actually goes out.
 async fn client() -> Result<KnowledgeClient, PairingProblem> {
     let paired = crate::auth::pairing_session()?;
+    // The one gate for relay data: an unverified device syncs nothing
+    // (`crypto::require_verified`; a trust store that doesn't read is left
+    // to the context, which reports it).
+    let trust = crate::memory::trust::TrustStore::load_from(
+        &crate::paths::CredPaths::default_paths().trust,
+    );
+    if trust.is_ok_and(|trust| trust.verified(&paired.astation_id).is_none()) {
+        return Err(PairingProblem::NotVerified);
+    }
     Ok(KnowledgeClient::new(
         paired.relay_base,
         crate::config::AtemConfig::ensure_instance_id(),
@@ -169,6 +186,10 @@ fn sync_status_line(out: &SyncOutcome, problem: Option<&PairingProblem>, paired:
     match problem {
         Some(PairingProblem::NotConfigured) => NOT_CONFIGURED_MSG.to_string(),
         Some(PairingProblem::NotPaired) => not_paired_msg(paired),
+        // `handle_sync` refuses an unverified device before its status
+        // line, and `best_effort_sync` prints the gate's note itself: this
+        // arm only keeps the match whole.
+        Some(PairingProblem::NotVerified) => crate::memory::crypto::NOT_VERIFIED.to_string(),
         None if out.offline => "Relay unreachable — changes stay queued and sync next time.".to_string(),
         None if out.relay_error => format!(
             "Sync incomplete — pushed {} change(s), pulled {} update(s){}; the rest stay queued (see notes).",
@@ -210,6 +231,9 @@ async fn best_effort_sync(store: &Store, ctx: &Ctx) {
 /// `best_effort_sync`, returning the apply report (empty if sync failed).
 async fn best_effort_sync_report(store: &Store, ctx: &Ctx) -> Vec<ReportLine> {
     let c = client().await;
+    if let Err(PairingProblem::NotVerified) = &c {
+        eprintln!("note: {}", crate::memory::crypto::NOT_VERIFIED);
+    }
     match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: false }).await {
         Ok(out) => {
             for n in &out.notes {
@@ -496,6 +520,9 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     let ctx = build_ctx(allow_tracked)?;
     let store = Store::open(&store_path())?;
     let c = client().await;
+    if let Err(PairingProblem::NotVerified) = &c {
+        bail!(crate::memory::crypto::NOT_VERIFIED);
+    }
     let opts = SyncOptions { harvest: !no_harvest && harvest_enabled() };
     let out = sync::run_sync(&store, c.as_ref().ok(), &ctx, &opts).await?;
     print_outcome(&out, c.as_ref().err(), crate::status::current_profile_paired());
@@ -808,7 +835,7 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
             check_history_name(&name)?;
             let scope = skill_scope(&scope)?;
             let project = project_for_scope(scope, &ctx, None)?;
-            let c = client().await.map_err(|_| history_unpaired(crate::status::current_profile_paired()))?;
+            let c = client().await.map_err(history_client_error)?;
             let versions = c.skill_versions(scope, &project, &name).await
                 .map_err(|e| sync::skill_history_error(e, &name, None))?;
             if versions.is_empty() {
@@ -822,7 +849,7 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
             check_history_name(&name)?;
             let scope = skill_scope(&scope)?;
             let project = project_for_scope(scope, &ctx, None)?;
-            let c = client().await.map_err(|_| history_unpaired(crate::status::current_profile_paired()))?;
+            let c = client().await.map_err(history_client_error)?;
             let restored = sync::restore_skill(&store, &c, &ctx.atem_id, scope, &project, &name, version).await?;
             println!("Restored {} v{} as v{}.", name, version, restored.version);
             let report = best_effort_sync_report(&store, &ctx).await;

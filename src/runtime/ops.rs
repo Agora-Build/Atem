@@ -10,7 +10,7 @@
 
 use super::protocol::{AnswerValue, AskKind, OpKind, OpOptions, PrintLevel, RuntimeMsg};
 use crate::memory::cred_agent::{CredAgentApi, LOCKED, blocking, default_agent};
-use crate::memory::unlock::{AstationLink, shown};
+use crate::memory::unlock::shown;
 use crate::pair_verify::{CodeAnswer, VerifyFailure};
 use crate::pairing_wire::{PAIRING_V, valid_astation_id};
 use crate::paths::CredPaths;
@@ -173,9 +173,6 @@ pub struct OpEnv {
     /// The unlock record `atem cred unlock` shares with the bridge's r9
     /// carrier (unlock custody, #234; `runtime::custody::unlock`).
     pub unlocks: crate::runtime::custody::unlock::Unlocks,
-    /// How long a verification waits for the `keyGrant` its `keyRequest`
-    /// asked for (`Ceremony::key_grant`).
-    pub key_grant_wait: Duration,
     /// Tests: how long `atem pair` waits between installing its link and
     /// the ceremony, so broker passes run in between.
     #[cfg(test)]
@@ -191,7 +188,6 @@ impl OpEnv {
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
-            key_grant_wait: crate::pair_verify::KEY_GRANT_WAIT,
             #[cfg(test)]
             install_settle: Duration::ZERO,
         }
@@ -206,7 +202,6 @@ impl OpEnv {
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
-            key_grant_wait: crate::pair_verify::KEY_GRANT_WAIT,
             install_settle: Duration::ZERO,
         }
     }
@@ -233,13 +228,6 @@ impl OpEnv {
         self
     }
 
-    /// A verification waits `wait` for the `keyGrant` it asked for.
-    #[cfg(test)]
-    pub fn with_key_grant_wait(mut self, wait: Duration) -> Self {
-        self.key_grant_wait = wait;
-        self
-    }
-
     /// No profile: every operation fails (a runtime that runs none).
     #[cfg(test)]
     pub fn unavailable() -> Self {
@@ -249,7 +237,6 @@ impl OpEnv {
             link_wait: LINK_WAIT,
             first_reply_wait: crate::pair_verify::FIRST_REPLY_TIMEOUT,
             unlocks: crate::runtime::custody::unlock::Unlocks::new(),
-            key_grant_wait: crate::pair_verify::KEY_GRANT_WAIT,
             install_settle: Duration::ZERO,
         }
     }
@@ -309,13 +296,12 @@ pub(super) enum OpCall {
     /// A handle on the authenticated link, its replies routed to it (waits
     /// for the link to come up).
     Link {
-        encryption: bool,
         /// The link, or why the saved session couldn't authenticate it.
         reply: oneshot::Sender<Result<AstationClient, String>>,
     },
     /// A first pairing's authenticated client becomes the broker's link,
-    /// and the operation's handle on it (its replies routed to it,
-    /// encryption messages too) in the same step: no broker pass runs
+    /// and the operation's handle on it (its replies routed to it) in the
+    /// same step: no broker pass runs
     /// between the two, so a paired host's local link, which a pass drops
     /// unless an operation runs on it (relay only), carries the ceremony.
     Install {
@@ -400,14 +386,10 @@ async fn guard<U: OpUi, T>(ui: &U, work: impl Future<Output = Result<T>>) -> Res
 }
 
 /// A handle on the broker's authenticated link (waits up to `LINK_WAIT`).
-async fn link(
-    calls: &mpsc::UnboundedSender<OpCall>,
-    wait: Duration,
-    encryption: bool,
-) -> Result<AstationClient> {
+async fn link(calls: &mpsc::UnboundedSender<OpCall>, wait: Duration) -> Result<AstationClient> {
     let (reply, answer) = oneshot::channel();
     calls
-        .send(OpCall::Link { encryption, reply })
+        .send(OpCall::Link { reply })
         .map_err(|_| anyhow!("the atem runtime is stopping"))?;
     tokio::time::timeout(wait, answer)
         .await
@@ -422,9 +404,8 @@ async fn link_to(
     env: &OpEnv,
     astation_id: &str,
     what: &str,
-    encryption: bool,
 ) -> Result<AstationClient> {
-    let view = link(calls, env.link_wait, encryption).await?;
+    let view = link(calls, env.link_wait).await?;
     linked_to(view, astation_id, what)
 }
 
@@ -439,76 +420,13 @@ fn linked_to(view: AstationClient, astation_id: &str, what: &str) -> Result<Asta
     }
 }
 
-/// Applies the encryption messages held during the operation and any still
-/// queued for it (they were routed to it), against the pins it set.
-async fn settle_encryption<U: OpUi>(view: &mut AstationClient, ui: &U) {
-    while let Some(message) = view.recv_message() {
-        view.hold_encryption(message);
-    }
-    for status in view.apply_held_encryption().await {
-        if !status.is_empty() {
-            ui.print(PrintLevel::Info, &shown(&status));
-        }
-    }
-}
-
-/// After a verification's `keyRequest`: applies, in order, the encryption
-/// messages the ceremony held and those that come within `wait` (against
-/// the pins it set, showing what they did), until the newest signed state
-/// no longer needs `K`: a grant that installed it, or a state that needs
-/// none. A `keyGrant` with no grant, or one the device can't use, installs
-/// nothing and the wait goes on. Whether `K` is no longer needed by the
-/// end (false: the wait ended, or the link went).
-async fn await_key<U: OpUi>(
-    client: &mut AstationClient,
-    ui: &U,
-    paths: &CredPaths,
-    agent: &Arc<dyn CredAgentApi>,
-    astation_id: &str,
-    wait: Duration,
-) -> bool {
-    let needed = || {
-        let (paths, agent, astation_id) = (paths.clone(), agent.clone(), astation_id.to_string());
-        async move {
-            blocking(move || {
-                crate::memory::verification::key_needed(&paths, agent.as_ref(), &astation_id)
-            })
-            .await
-            // Unreadable: still needed, as far as this wait knows.
-            .unwrap_or(true)
-        }
-    };
-    let settled = async {
-        loop {
-            for status in client.apply_held_encryption().await {
-                if !status.is_empty() {
-                    ui.print(PrintLevel::Info, &shown(&status));
-                }
-            }
-            if !needed().await {
-                return true;
-            }
-            match client.recv_message_async().await {
-                Some(message) => client.hold_encryption(message),
-                None => return false,
-            }
-        }
-    };
-    tokio::time::timeout(wait, settled).await.unwrap_or(false)
-}
-
-/// The end of `atem pair` and `atem pair verify` after the ceremony:
-/// applies the encryption messages held meanwhile and shows what they did,
-/// and only then the verdict (`verification_result`, ending a failure with
-/// `failed`), so no status line lands between a failure's lines and the
-/// error that ends them.
+/// The end of `atem pair` and `atem pair verify` after the ceremony: the
+/// verdict (`verification_result`, ending a failure with `failed`).
 async fn conclude_verification<U: OpUi>(
-    view: &mut AstationClient,
     ui: &U,
     verification: Result<Option<String>>,
     failed: &'static str,
 ) -> Result<()> {
-    settle_encryption(view, ui).await;
     // The verification's closing line (a pairing during the account's
     // recovery: when this host is usable), last.
     let closing = verification.as_ref().ok().cloned().flatten();
@@ -542,11 +460,7 @@ async fn pair_verify<U: OpUi>(
     // cancelled (`atem unpair` keeps cred/state.json), verifies like any
     // other, so nothing of its key files is needed first.
     let agent = env.agent()?;
-    let mut view = guard(
-        ui,
-        link_to(calls, env, &astation_id, "the paired Astation", true),
-    )
-    .await?;
+    let mut view = guard(ui, link_to(calls, env, &astation_id, "the paired Astation")).await?;
     // A fresh ceremony is a fresh host_channel_key: it runs in the next
     // host trust generation (durable before verifyCommit), so Astation can
     // add the new key even if an earlier, aborted ceremony had an add_host
@@ -569,7 +483,6 @@ async fn pair_verify<U: OpUi>(
     );
     let ceremony = Ceremony {
         first_reply: env.first_reply_wait,
-        key_grant: env.key_grant_wait,
     };
     let verification = verify_device(
         &mut view,
@@ -580,13 +493,7 @@ async fn pair_verify<U: OpUi>(
         ceremony,
     )
     .await;
-    conclude_verification(
-        &mut view,
-        ui,
-        verification,
-        crate::pair_verify::PAIRED_NOT_VERIFIED,
-    )
-    .await
+    conclude_verification(ui, verification, crate::pair_verify::PAIRED_NOT_VERIFIED).await
 }
 
 /// How a verification's ceremony runs. Every verification draws fresh
@@ -599,9 +506,6 @@ pub(crate) struct Ceremony {
     /// How long Astation has to answer `verifyCommit`: none answering is a
     /// failure (nothing pinned).
     pub first_reply: Duration,
-    /// How long the operation waits for the `keyGrant` its `keyRequest`
-    /// asked for (`pair_verify::await_key_grant`); none is only a warning.
-    pub key_grant: Duration,
 }
 
 /// `verifyAbort` reason when this host's record of frozen device lists
@@ -640,7 +544,7 @@ pub(crate) async fn verify_device<U: OpUi>(
     use crate::memory::verification::{AstationKeys, Handshake};
     use crate::pair_verify::{
         TOUCH_ID_TIMEOUT, abandon_verification, await_device_verified, code_failure,
-        next_verify_message, request_key_after_verification,
+        next_verify_message,
     };
 
     // The pairing this verification runs under: every cred-agent request,
@@ -957,25 +861,36 @@ pub(crate) async fn verify_device<U: OpUi>(
             None
         }
     };
-    if outcome.key_needed {
-        match request_key_after_verification(client, STANDARD.encode(reveal.device_pub)).await {
-            None => {
-                ui.print(PrintLevel::Info, "Encryption key requested from Astation");
-                // The grant comes back on this link: waited for here, since
-                // the host is paired now and a local link is dropped once
-                // the operation ended (relay only), the grant with it.
-                let settled = tokio::select! {
-                    settled = await_key(client, ui, paths, &raw_agent, astation_id, ceremony.key_grant) => Some(settled),
-                    _ = ui.gone() => None,
-                };
-                if settled == Some(false) {
-                    ui.print(PrintLevel::Warn, crate::pair_verify::KEY_NOT_GRANTED);
-                }
-            }
-            Some(warning) => ui.print(PrintLevel::Warn, &format!("⚠️  {warning}")),
-        }
+    // K rotation v2: no `keyRequest`. A host lacking the account's key
+    // asks the managers itself (the runtime's `key_needed` hint), and a
+    // manager online answers over this host's channel (`host.keys`).
+    if let Some(line) = outcome.key.as_ref().and_then(key_line) {
+        ui.print(PrintLevel::Info, &line);
     }
     Ok(closing)
+}
+
+/// What a verification says about the account key once its items were
+/// handed to the cred agent (K rotation v2), when it has something to say:
+/// the key this host still lacks, or the state it waits for.
+pub(crate) fn key_line(status: &atem_client::account_key::KeyStatus) -> Option<String> {
+    use atem_client::account_key::KeyNeed;
+    let Some(kid) = status.current_kid.as_deref() else {
+        // As `atem status` says it (review 2 of PR B, M7).
+        return Some(
+            "The account has no key yet (no K backup in the device list); a manager creates it, and this host asks for it then."
+                .into(),
+        );
+    };
+    match status.need? {
+        KeyNeed::Grant => Some(format!(
+            "This host doesn't hold the account key {kid} yet; it asks the managers, and one that is online sends it."
+        )),
+        KeyNeed::State => Some(format!(
+            "This host waits for a manager's signed state for the account key {kid}; it asks the managers, and one that is online sends it."
+        )),
+        KeyNeed::On => None,
+    }
 }
 
 /// What `atem pair` says after a verification (unlock custody, the custody
@@ -1062,7 +977,7 @@ async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEn
         (astation_id, String::new())
     } else {
         guard(ui, async {
-            tokio::time::timeout(PAIR_INTRODUCTION_WAIT, introduction_from(&mut client, ui))
+            tokio::time::timeout(PAIR_INTRODUCTION_WAIT, introduction_from(&mut client))
                 .await
                 .map_err(|_| anyhow!(PAIRING_EXPIRED))?
         })
@@ -1073,9 +988,6 @@ async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEn
             PrintLevel::Info,
             "Establishing an authenticated relay session...",
         );
-        // The pairing-code connection never learns Astation's identity:
-        // encryption messages it held are applied on the authenticated one.
-        let held = client.take_held_encryption();
         drop(client);
         // The same attempt: the room's code and the hello's id, so
         // Astation attaches this link to it (never a second code).
@@ -1091,9 +1003,6 @@ async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEn
         .map_err(|error| {
             anyhow!("Relay room paired, but device authentication failed: {error:#}")
         })?;
-        for message in held {
-            identity.hold_encryption(message);
-        }
         identity
     } else {
         client
@@ -1105,7 +1014,6 @@ async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEn
     ui.print(PrintLevel::Info, "Paired with Astation.");
     // The new connection is the runtime's link from now on; the
     // verification runs on it.
-    let held = active.take_held_encryption();
     let (reply, installed) = oneshot::channel();
     calls
         .send(OpCall::Install {
@@ -1123,14 +1031,10 @@ async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEn
         &astation_id,
         "the paired Astation",
     )?;
-    for message in held {
-        view.hold_encryption(message);
-    }
     // A failed verification is shown, then makes the result a failure; the
     // pairing stays saved.
     let ceremony = Ceremony {
         first_reply: env.first_reply_wait,
-        key_grant: env.key_grant_wait,
     };
     let verification = verify_device(
         &mut view,
@@ -1141,13 +1045,7 @@ async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEn
         ceremony,
     )
     .await;
-    conclude_verification(
-        &mut view,
-        ui,
-        verification,
-        crate::pair_verify::PAIRED_NOT_VERIFIED,
-    )
-    .await
+    conclude_verification(ui, verification, crate::pair_verify::PAIRED_NOT_VERIFIED).await
 }
 
 /// How long a first pairing waits for Astation's introduction (the relay's
@@ -1208,14 +1106,11 @@ fn pairing_reply(
 
 /// The token-free pairing bootstrap v1 on the pairing connection: sends
 /// `pairing hello{id}` (again every few seconds, same `id`) until
-/// Astation's `introduction{id, astation_id}`, applying (or holding)
-/// encryption messages on the way; returns Astation's routing id and the
+/// Astation's `introduction{id, astation_id}`, answering a credential
+/// project list request on the way; returns Astation's routing id and the
 /// hello's id (the attempt the identity link continues). The relay buffers
 /// nothing, so the same hello is resent until Astation is in the room.
-async fn introduction_from<U: OpUi>(
-    client: &mut AstationClient,
-    ui: &U,
-) -> Result<(String, String)> {
+async fn introduction_from(client: &mut AstationClient) -> Result<(String, String)> {
     let hello_id = uuid::Uuid::new_v4().to_string();
     let hello = || AstationMessage::Pairing {
         v: PAIRING_V,
@@ -1236,24 +1131,8 @@ async fn introduction_from<U: OpUi>(
         let Some(message) = message else {
             bail!("Astation connection closed before Astation answered the pairing.");
         };
-        match client.handle_encryption_message(&message).await {
-            Ok(Some(status)) => {
-                if status != crate::websocket_client::HOLDING_ENCRYPTION && !status.is_empty() {
-                    ui.print(PrintLevel::Info, &shown(&status));
-                }
-                continue;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                ui.print(
-                    PrintLevel::Warn,
-                    &format!(
-                        "Ignored an encryption message: {}",
-                        shown(&format!("{error:#}"))
-                    ),
-                );
-                continue;
-            }
+        if client.answer_project_list_request(&message).await {
+            continue;
         }
         match message {
             AstationMessage::Pairing {
@@ -1293,11 +1172,11 @@ async fn cred_unlock<U: OpUi>(
     let src = env.sources()?;
     // A host paired before custody is told to pair again here, first
     // (`unlock_home`).
-    let home = {
+    {
         let src = src.clone();
-        blocking(move || crate::memory::unlock::unlock_home(&src)).await?
-    };
-    cred_unlock_custody(ui, calls, env, &src, &home).await
+        blocking(move || crate::memory::unlock::unlock_home(&src)).await?;
+    }
+    cred_unlock_custody(ui, calls, env, &src).await
 }
 
 /// `atem cred unlock` (unlock custody, plan rows 10, 11 and 13;
@@ -1309,52 +1188,31 @@ async fn cred_unlock<U: OpUi>(
 /// for now, used once it is up while the unlock is open). Only a
 /// custodian's `atem-unlock-grant-v2` unlocks; no v1 rotation or escrow
 /// follows: rotating to the custodians is the runtime's driver's. `K` is
-/// asked for as today, on the link (with none, the command says to run it
-/// again once Astation is connected).
+/// no longer asked for on the link (K rotation v2): the agent judges the
+/// grants it kept pending while locked, and a key the host still lacks it
+/// asks the managers for itself (`key_needed`).
 async fn cred_unlock_custody<U: OpUi>(
     ui: &U,
     calls: &mpsc::UnboundedSender<OpCall>,
     env: &OpEnv,
     src: &Sources,
-    home: &str,
 ) -> Result<()> {
     use crate::memory::custody_unlock::{LinkPath, LinkSlot, custodians_of, unlock};
-    use crate::memory::trust::TrustStore;
-    use crate::memory::unlock::{migration_pending, request_missing_key};
-    use crate::memory::verification::key_needed;
     let paths = &src.paths.cred;
     let agent = env.agent()?;
-    let nothing_to_do = {
-        let (agent, paths, home) = (agent.clone(), paths.clone(), home.to_string());
-        blocking(move || {
-            let status = agent.status()?;
-            Ok(
-                (status.unlocked && !key_needed(&paths, agent.as_ref(), &home)?)
-                    .then(|| status.storage_kid.unwrap_or_default()),
-            )
-        })
-        .await?
+    let status = {
+        let agent = agent.clone();
+        blocking(move || agent.status()).await?
     };
-    if let Some(kid) = nothing_to_do {
+    if status.unlocked {
         ui.print(
             PrintLevel::Info,
-            &format!("Already unlocked (storage key {kid})."),
+            &format!(
+                "Already unlocked (storage key {}).",
+                status.storage_kid.unwrap_or_default()
+            ),
         );
-        if migration_pending(&TrustStore::load_from(&paths.trust)?, home)? {
-            ui.print(
-                PrintLevel::Info,
-                "Finishing the encryption migration with Astation…",
-            );
-            let view = link_to(calls, env, home, "this device's home Astation", true).await?;
-            match view.finish_pending_migration(home).await {
-                Ok(Some(status)) => ui.print(PrintLevel::Info, &shown(&status)),
-                Ok(None) => {}
-                Err(error) => ui.print(
-                    PrintLevel::Warn,
-                    &format!("⚠️  {}", shown(&format!("{error:#}"))),
-                ),
-            }
-        }
+        print_key_line(ui, &agent).await;
         return Ok(());
     }
     // Every cred-agent request from here on runs only while the pairing
@@ -1366,25 +1224,16 @@ async fn cred_unlock_custody<U: OpUi>(
     let paired = crate::records::PairingRecord::load(&src.paths.pairing)?
         .map(|record| record.astation_id)
         .ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?;
-    let status = {
-        let agent = agent.clone();
-        blocking(move || agent.status()).await?
-    };
     // The link: asked for at once, used when it comes (the paired
     // Astation's, authenticated under this pairing).
     let (reply, answer) = oneshot::channel();
-    let asked = calls
-        .send(OpCall::Link {
-            encryption: true,
-            reply,
-        })
-        .is_ok();
+    let asked = calls.send(OpCall::Link { reply }).is_ok();
     let link_of = {
         let (paired, state) = (paired.clone(), captured.state.clone());
         move |view: AstationClient| {
             (view.connected_astation_id() == Some(paired.as_str())
                 && view.capture().is_some_and(|c| c.state == state))
-            .then_some(OwnedUiLink { client: view, ui })
+            .then_some(view)
         }
     };
     let waiting = async move {
@@ -1393,131 +1242,74 @@ async fn cred_unlock_custody<U: OpUi>(
         }
         answer.await.ok()?.ok().and_then(link_of)
     };
-    let link: Option<OwnedUiLink<'_, U>> = if status.unlocked {
-        // Unlocked, but `K` is missing: asked for below.
-        ui.print(
-            PrintLevel::Info,
-            &format!(
-                "Already unlocked (storage key {}).",
-                status.storage_kid.unwrap_or_default()
-            ),
-        );
-        tokio::time::timeout(env.link_wait, waiting)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        let custodians = {
-            let (paths, paired) = (paths.clone(), paired.clone());
-            blocking(move || custodians_of(&paths, Some(&paired))).await?
-        };
-        ui.print(
-            PrintLevel::Info,
-            &format!(
-                "Asking this host's unlock custodians ({}) to release its storage key…",
-                custodians.all.join(", ")
-            ),
-        );
-        let mut path = match &custodians.link {
-            Some(device) => Some(LinkPath {
-                astation_id: paired.clone(),
-                device: device.clone(),
-                slot: LinkSlot::Waiting(Box::pin(waiting)),
-            }),
-            None => {
-                ui.print(
-                    PrintLevel::Info,
-                    &format!(
-                        "Astation {paired} isn't one of them: only their notices carry this unlock."
-                    ),
-                );
-                None
-            }
-        };
-        let say = |level: PrintLevel, text: &str| ui.print(level, text);
-        let granted = unlock(
-            &env.unlocks,
-            &agent,
-            paths,
-            &mut path,
-            &say,
-            crate::memory::unlock::UNLOCK_TIMEOUT,
-        )
-        .await?;
-        let by = granted
-            .signer
-            .map(|signer| format!(", released by {signer}"))
-            .unwrap_or_default();
-        ui.print(
-            PrintLevel::Info,
-            &format!("✅ Unlocked (storage key {}{by}).", granted.storage_kid),
-        );
-        match path.map(|p| p.slot) {
-            Some(LinkSlot::Up(l)) => Some(l),
-            Some(LinkSlot::Waiting(waiting)) => {
-                // `K` may be needed: the link a little longer.
-                let needed = {
-                    let (agent, paths, home) = (agent.clone(), paths.clone(), home.to_string());
-                    blocking(move || key_needed(&paths, agent.as_ref(), &home)).await?
-                };
-                if needed {
-                    tokio::time::timeout(env.link_wait, waiting)
-                        .await
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+    let custodians = {
+        let (paths, paired) = (paths.clone(), paired.clone());
+        blocking(move || custodians_of(&paths, Some(&paired))).await?
     };
-    let Some(mut link) = link else {
-        let needed = {
-            let (agent, paths, home) = (agent.clone(), paths.clone(), home.to_string());
-            blocking(move || key_needed(&paths, agent.as_ref(), &home)).await?
-        };
-        if needed {
+    ui.print(
+        PrintLevel::Info,
+        &format!(
+            "Asking this host's unlock custodians ({}) to release its storage key…",
+            custodians.all.join(", ")
+        ),
+    );
+    let mut path = match &custodians.link {
+        Some(device) => Some(LinkPath {
+            astation_id: paired.clone(),
+            device: device.clone(),
+            slot: LinkSlot::Waiting(Box::pin(waiting)),
+        }),
+        None => {
             ui.print(
-                PrintLevel::Warn,
-                "⚠️  The account key wasn't asked for: Astation isn't connected. Run `atem cred unlock` again once it is.",
+                PrintLevel::Info,
+                &format!(
+                    "Astation {paired} isn't one of them: only their notices carry this unlock."
+                ),
             );
+            None
         }
-        return Ok(());
     };
-    request_missing_key(&mut link, &agent, paths, &paired).await?;
-    settle_encryption(&mut link.client, ui).await;
+    let say = |level: PrintLevel, text: &str| ui.print(level, text);
+    let granted = unlock(
+        &env.unlocks,
+        &agent,
+        paths,
+        &mut path,
+        &say,
+        crate::memory::unlock::UNLOCK_TIMEOUT,
+    )
+    .await?;
+    let by = granted
+        .signer
+        .map(|signer| format!(", released by {signer}"))
+        .unwrap_or_default();
+    ui.print(
+        PrintLevel::Info,
+        &format!("✅ Unlocked (storage key {}{by}).", granted.storage_kid),
+    );
+    // K rotation v2: no `keyRequest`. The agent judged the grants kept
+    // pending while it was locked; a key this host still lacks it asks the
+    // managers for itself (`key_needed`).
+    print_key_line(ui, &agent).await;
     // The report sent on connect was skipped (the keys were still locked);
-    // send it now. Best effort, like on connect.
-    let _ = link
-        .client
-        .report_credential_projects_with(None, env.agent()?)
-        .await;
+    // sent now on the link the unlock used, if it came. Best effort, like
+    // on connect.
+    if let Some(LinkSlot::Up(link)) = path.map(|p| p.slot) {
+        let _ = link
+            .report_credential_projects_with(None, env.agent()?)
+            .await;
+    }
     Ok(())
 }
 
-/// An `AstationLink` that owns its link handle, its output to the CLI: the
-/// link `atem cred unlock` gets while its unlock runs.
-pub(crate) struct OwnedUiLink<'a, U: OpUi> {
-    pub client: AstationClient,
-    pub ui: &'a U,
-}
-
-impl<U: OpUi> AstationLink for OwnedUiLink<'_, U> {
-    async fn send(&mut self, message: AstationMessage) -> Result<()> {
-        self.client.send_message(message).await
-    }
-
-    async fn recv(&mut self) -> Option<AstationMessage> {
-        self.client.recv_message_async().await
-    }
-
-    async fn apply_encryption(&mut self, message: &AstationMessage) -> Result<Option<String>> {
-        self.client.handle_encryption_message(message).await
-    }
-
-    fn print(&mut self, level: PrintLevel, text: &str) {
-        self.ui.print(level, text);
+/// The line about the account key after an unlock (`key_line`), if the
+/// agent says anything (best effort).
+async fn print_key_line<U: OpUi>(ui: &U, agent: &Arc<dyn CredAgentApi>) {
+    let agent = agent.clone();
+    if let Ok(report) = blocking(move || agent.key_status()).await
+        && let Some(line) = key_line(&report.status)
+    {
+        ui.print(PrintLevel::Info, &line);
     }
 }
 
@@ -1538,7 +1330,7 @@ async fn cred_projects<U: OpUi>(
     if !blocking(move || status.status().map(|status| status.unlocked)).await? {
         bail!(LOCKED);
     }
-    let view = link_to(calls, env, &home, "this device's home Astation", false).await?;
+    let view = link_to(calls, env, &home, "this device's home Astation").await?;
     view.report_credential_projects_with(cwd, agent)
         .await
         .context("Project reporting requires an updated, unlocked Atem cred agent")?;

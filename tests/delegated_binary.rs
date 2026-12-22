@@ -1942,7 +1942,7 @@ fn task_resolve_refused_inside_an_agent_session() {
 fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
     use sha2::{Digest, Sha256};
     let mut rig = Rig::prepared(4 * HOUR, false);
-    support::astation::write_encryption_mode(&rig.sandbox.config(), "on");
+    support::astation::write_encryption_mode(&rig.sandbox.config(), &mut rig.log, "on");
     rig.with_station();
     rig.context = true;
     rig.start();
@@ -2060,7 +2060,7 @@ fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
 fn a_done_whose_client_goes_away_resolves_nothing_and_says_so() {
     use sha2::{Digest, Sha256};
     let mut rig = Rig::prepared(4 * HOUR, false);
-    support::astation::write_encryption_mode(&rig.sandbox.config(), "on");
+    support::astation::write_encryption_mode(&rig.sandbox.config(), &mut rig.log, "on");
     let (out, err, ok) = rig.sandbox.atem(&["task", "list", "--unknown"]);
     assert!(!ok, "{out}");
     assert!(

@@ -17,8 +17,8 @@
 //! A signature is P-256 ECDSA over SHA-256 of the statement's exact bytes,
 //! normalized to low S and checked under the signer's key in the list
 //! ([`KeyStatementRequest::finish`]). The app's provider sees purpose
-//! `KeyState` (a fresh confirmation) or `KeyGrant` (routine, Atem's
-//! proposal pending Astation's answer).
+//! `KeyState` or `KeyGrant`, both routine (no confirmation: owner decision
+//! 2026-12-20).
 use super::statements::{AccountStateV2, KGrantV2, KGrantWire, KeyMode, SignedStatement};
 use super::verify::{HostKeyIdentity, current_kid, listed_kids, signer_key};
 use super::{KeyCode, KeyRefusal, KeyResult};

@@ -74,8 +74,12 @@
 //! [`KeyPlain`]) and one resolved hint when the need ends
 //! ([`key_resolved_hint`]: `applied` or `ended`). Its identity is the
 //! need's episode, `need_id` ([`KeyNeedKey`], [`Identity::KeyOpen`],
-//! [`Identity::KeyResolved`]); [`HintBook`], [`Outbox`] and [`RelayLedger`]
-//! carry it as an unlock's, a resolved hint dominating its opens.
+//! [`Identity::KeyResolved`]); [`HintBook`] and [`Outbox`] carry it as an
+//! unlock's, a resolved hint dominating its opens. It is **silent**
+//! (Astation, #234 7927553143): the Mac answers at once in the background,
+//! a phone while Astation is in the foreground, with no notification and no
+//! provider push, so [`RelayLedger`] schedules none for it (it acknowledges
+//! and forwards it, and forgets an episode once its hints are stale).
 //! [`HostKeyNeed`] is the host's record of one episode (15 minutes; a need
 //! that lasts starts the next as the window ends). The other verifiers
 //! refuse it `malformed`, and its verifier theirs. A custodian that opens
@@ -429,26 +433,6 @@ pub struct KeyNeedKey {
 }
 
 impl KeyNeedKey {
-    /// The notification's collapse id (APNs collapse id, FCM tag) for every
-    /// episode of this host's need: `key-` and the first 32 hex digits of
-    /// `SHA-256(enc(["key_needed", account_id, genesis_hash, host_id,
-    /// u64(host_trust_gen)]))`, never the `need_id`. A host has one need at
-    /// a time (its current kid; the kid is sealed, so a relay can't key on
-    /// it), so an unanswered need's episodes replace each other's
-    /// notification instead of stacking one every 15 minutes (Atem's
-    /// reading, for Astation's agreement: the hint is meant to be silent,
-    /// how it is presented is Astation's).
-    pub fn collapse_id(&self) -> String {
-        let hash = Hash32::of_enc(&[
-            KEY_KIND.as_bytes(),
-            self.account_id.as_bytes(),
-            self.genesis_hash.as_bytes(),
-            self.host_id.as_bytes(),
-            &u64_field(self.host_trust_gen),
-        ]);
-        format!("key-{}", &hash.to_hex()[..32])
-    }
-
     /// The episode `need_id` of host `host_id` (at `host_trust_gen`) of the
     /// account `log` names.
     pub fn new(log: &Membership, host_id: &str, host_trust_gen: u64, need_id: &str) -> Self {
@@ -3755,23 +3739,13 @@ struct UnlockRelayState {
     replaced: bool,
 }
 
-/// One `key_needed` episode's push state at the relay: an unlock's, the
-/// earliest `created_at` of its hints (the episode's order among its host's)
-/// and the latest `expires_at` (the episode is forgotten 300 s after it,
-/// when every hint of it is stale).
+/// One `key_needed` episode at the relay: silent (no notification and no
+/// provider push, Astation's decision), kept only for its latest
+/// `expires_at` (the episode is forgotten 300 s after it, when every hint of
+/// it is stale).
 #[derive(Debug, Clone, Default)]
 struct KeyRelayState {
-    need: UnlockRelayState,
-    created_at: Option<u64>,
     expires_at: u64,
-}
-
-impl KeyRelayState {
-    /// The episode's order among its host's: its `created_at`, then its
-    /// `need_id`.
-    fn order(&self, key: &KeyNeedKey) -> (u64, String) {
-        (self.created_at.unwrap_or(0), key.need_id.clone())
-    }
 }
 
 /// One task's push state for one device at the relay: its latest hint on the
@@ -3805,9 +3779,8 @@ pub struct RelayLedger {
     /// The `task_status` hints, by task and device (collapse id:
     /// `hint_id`).
     tasks: BTreeMap<(TaskHintKey, String), TaskRelayState>,
-    /// The `key_needed` hints' needs (collapse id: the host's, stable
-    /// across episodes, [`KeyNeedKey::collapse_id`]), on an unlock's
-    /// schedule, each forgotten 300 s after its latest `expires_at`.
+    /// The `key_needed` hints' episodes, silent (no push of any kind),
+    /// each forgotten 300 s after its latest `expires_at`.
     key_needs: BTreeMap<KeyNeedKey, KeyRelayState>,
     /// Seens with no open yet, by identity, with their arrival order.
     pending: BTreeMap<Identity, (u64, Seen)>,
@@ -4023,8 +3996,7 @@ impl RelayLedger {
         };
         let identity = hint.identity();
         let key = hint.key.clone();
-        let (created_at, expires_at) = (hint.created_at, hint.expires_at);
-        let state = hint.state.clone();
+        let expires_at = hint.expires_at;
         let verdict = match self.book.offer_key(hint) {
             Err(r) => return (Verdict::Refused(r), Some(identity)),
             Ok(Accepted::Idempotent) => Verdict::Idempotent,
@@ -4034,15 +4006,6 @@ impl RelayLedger {
         if verdict == Verdict::Accepted {
             let entry = self.key_needs.entry(key).or_default();
             entry.expires_at = entry.expires_at.max(expires_at);
-            entry.created_at = Some(entry.created_at.map_or(created_at, |c| c.min(created_at)));
-            let need = &mut entry.need;
-            match state {
-                KeyHintState::Open { device_id, .. } => {
-                    need.recipients
-                        .insert(device_id, (created_at, expires_at, now));
-                }
-                KeyHintState::Resolved { .. } => need.resolved = true,
-            }
         }
         (verdict, Some(identity))
     }
@@ -4243,46 +4206,7 @@ impl RelayLedger {
                 }
             }
         }
-        let superseded = self.key_superseded();
-        for (key, k) in &mut self.key_needs {
-            if superseded.contains(key) {
-                // Superseded: nothing more of it is sent.
-                k.need.resolved = true;
-                k.need.replaced = true;
-                continue;
-            }
-            let u = &mut k.need;
-            if u.resolved {
-                if !u.replaced {
-                    u.replaced = true;
-                    for d in u.recipients.keys() {
-                        pushes.push(Push {
-                            device_id: d.clone(),
-                            kind: "replace",
-                            due_at: now,
-                            collapse_id: key.collapse_id(),
-                        });
-                    }
-                }
-                continue;
-            }
-            for (d, (created_at, expires_at, accepted_at)) in &u.recipients {
-                for (stage, due) in stages(*created_at, device(d)) {
-                    if !stage.is_provider_push() || u.sent.contains(&(d.clone(), stage)) {
-                        continue;
-                    }
-                    if send_now(stage, due, now, *expires_at, false, false) {
-                        u.sent.insert((d.clone(), stage));
-                        pushes.push(Push {
-                            device_id: d.clone(),
-                            kind: stage.kind(),
-                            due_at: due.max(*accepted_at),
-                            collapse_id: key.collapse_id(),
-                        });
-                    }
-                }
-            }
-        }
+        // `key_needed` is silent: nothing is pushed for it.
         for ((key, d), t) in &mut self.tasks {
             for (stage, due) in stages(t.created_at, device(d)) {
                 if !stage.is_provider_push() || t.sent.contains(&stage) {
@@ -4303,38 +4227,6 @@ impl RelayLedger {
     }
 
     /// The earliest time [`RelayLedger::due`] may return something.
-    /// The `key_needed` episodes superseded by a newer one of their host.
-    /// One collapse id per host across its episodes: an episode older than
-    /// the host's newest one that opened (by `created_at`, then `need_id`)
-    /// never pushes again, its `replace` included, since the newer
-    /// episode's push replaces its notification; so a resolved episode
-    /// replaces only what it opened itself, never the next episode's live
-    /// notification, whatever order they came in.
-    fn key_superseded(&self) -> BTreeSet<KeyNeedKey> {
-        let mut newest: BTreeMap<String, (u64, String)> = BTreeMap::new();
-        for (key, k) in &self.key_needs {
-            if k.need.recipients.is_empty() {
-                continue;
-            }
-            let order = k.order(key);
-            let slot = newest
-                .entry(key.collapse_id())
-                .or_insert_with(|| order.clone());
-            if order > *slot {
-                *slot = order;
-            }
-        }
-        self.key_needs
-            .iter()
-            .filter(|(key, k)| {
-                newest
-                    .get(&key.collapse_id())
-                    .is_some_and(|n| *n > k.order(key))
-            })
-            .map(|(key, _)| key.clone())
-            .collect()
-    }
-
     pub fn next_wake(&self, now: u64, device: &dyn Fn(&str) -> RecipientInfo) -> Option<u64> {
         let alerts = self.alerts.values().flat_map(|a| {
             a.recipients.keys().filter_map(move |d| {
@@ -4364,28 +4256,6 @@ impl RelayLedger {
                         .min()
                 })
         });
-        let superseded = self.key_superseded();
-        let key_needs = self
-            .key_needs
-            .iter()
-            .filter(|(key, _)| !superseded.contains(*key))
-            .map(|(_, k)| &k.need)
-            .filter(|u| !u.resolved)
-            .flat_map(|u| {
-                u.recipients
-                    .iter()
-                    .filter_map(move |(d, (created_at, expires_at, _))| {
-                        stages(*created_at, device(d))
-                            .into_iter()
-                            .filter(|(s, due)| {
-                                s.is_provider_push()
-                                    && !u.sent.contains(&(d.clone(), *s))
-                                    && *due < guard(*expires_at)
-                            })
-                            .map(|(_, due)| due.max(now))
-                            .min()
-                    })
-            });
         let tasks = self.tasks.iter().filter_map(|((_, d), t)| {
             stages(t.created_at, device(d))
                 .into_iter()
@@ -4420,7 +4290,6 @@ impl RelayLedger {
             })
             .chain(alerts)
             .chain(unlocks)
-            .chain(key_needs)
             .chain(tasks)
             .min()
     }

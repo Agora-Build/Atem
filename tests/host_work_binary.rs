@@ -2188,7 +2188,7 @@ fn a_reply_with_context_reads_publishing_then_submitted_and_survives_a_restart()
     let mut rig = Rig::prepared("claude", |_| {});
     rig.context_hook = true;
     // Vault context needs the account's encryption on.
-    write_encryption_mode(&rig.sandbox.config(), "on");
+    write_encryption_mode(&rig.sandbox.config(), &mut rig.log, "on");
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
@@ -2266,7 +2266,7 @@ fn a_reply_with_context_reads_publishing_then_submitted_and_survives_a_restart()
 fn a_refused_reply_reads_refused_until_a_corrected_one_replaces_it() {
     let mut rig = Rig::prepared("claude", |_| {});
     rig.context_hook = true;
-    write_encryption_mode(&rig.sandbox.config(), "on");
+    write_encryption_mode(&rig.sandbox.config(), &mut rig.log, "on");
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);

@@ -263,8 +263,7 @@ mod tests {
             .open_with_accounts(&storage_key, keys.unlock_auth_key())
             .unwrap();
         assert_eq!(opened.device_pub(), keys.device_pub());
-        assert_eq!(held.current_kid("acct"), Some("89abcdef"));
-        assert_eq!(held.previous_kids("acct"), vec!["0123abcd".to_string()]);
+        assert_eq!(held.kids("acct"), ["89abcdef", "0123abcd"]);
         assert_eq!(
             file.open(&storage_key, keys.unlock_auth_key())
                 .unwrap()

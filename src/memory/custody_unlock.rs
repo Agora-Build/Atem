@@ -67,7 +67,7 @@ use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::statements::SignedWire;
 use crate::memory::storage_key::UnlockGrantWire;
 use crate::memory::trust::TrustStore;
-use crate::memory::unlock::{AstationLink, apply_encryption_message, boot_id, now_secs, shown};
+use crate::memory::unlock::{AstationLink, boot_id, now_secs, shown};
 use crate::paths::CredPaths;
 use crate::runtime::custody::unlock::{Event, GrantEnd, Judged, Outcome, Request, RunId, Unlocks};
 use crate::runtime::protocol::PrintLevel;
@@ -671,7 +671,7 @@ async fn retry<L: AstationLink>(
 }
 
 /// One message on the link: a grant (judged by the agent), a denial
-/// (recorded, or the owner's ending the run), or encryption traffic. Gives
+/// (recorded, or the owner's ending the run), or other traffic. Gives
 /// a recorded refusal's `held`.
 #[allow(clippy::too_many_arguments)]
 async fn on_link_message<L: AstationLink>(
@@ -688,7 +688,7 @@ async fn on_link_message<L: AstationLink>(
 ) -> Result<Option<HeldKid>> {
     let path = link.as_mut().expect("a link path");
     let (who, device, astation_id) = (path.who(), path.device.clone(), path.astation_id.clone());
-    let LinkSlot::Up(l) = &mut path.slot else {
+    let LinkSlot::Up(_) = &path.slot else {
         return Ok(None);
     };
     match message {
@@ -861,9 +861,8 @@ async fn on_link_message<L: AstationLink>(
             );
             Ok(held.filter(|_| code == DeniedCode::StorageKidNotCurrent))
         }
-        other => {
-            apply_encryption_message(l, &other).await;
-            Ok(None)
-        }
+        // Other traffic on the link (the link's `K` messages are retired
+        // with K rotation v2) is no answer.
+        _ => Ok(None),
     }
 }

@@ -132,6 +132,13 @@ pub struct StatusReport {
     /// a rotation under way or what one waits for, an alarm (let running
     /// work finish, then `atem unpair`, then `atem pair`), no custodian.
     pub custody: Option<Line>,
+    /// K rotation v2 (`Memory key:`, e2e-encryption.md "K rotation v2
+    /// (#234)"): the account's current key on this host and what it waits
+    /// for (a manager's grant, its signed state, `on`), the items kept
+    /// pending; the running runtime's line (with the managers its hint
+    /// asked), else a passive look at the running cred agent, else
+    /// `unknown`. Only for a paired host with a pinned list.
+    pub memory_key: Option<Line>,
     /// `Agent hosting:` only while `runtime.toml` exists and doesn't load:
     /// why, as the runtime says it when it turns hosting off
     /// (designs/agent-workspaces.md §8: a version 1 file, a profile's
@@ -434,8 +441,9 @@ fn trust_note(src: &Sources, astation_id: &str) -> String {
 #[cfg(test)]
 pub fn gather_with(src: &Sources, agent: Option<&dyn CredAgentApi>) -> StatusReport {
     let custody = agent.and_then(|agent| agent.custody_status().ok());
+    let keys = agent.map(|agent| agent.key_status().map_err(|error| format!("{error:#}")));
     let agent = agent.map(|agent| agent.status().map_err(|error| format!("{error:#}")));
-    gather_report(src, agent.as_ref(), custody, &Look::NotRunning)
+    gather_report(src, agent.as_ref(), custody, keys, &Look::NotRunning)
 }
 
 /// Whether this profile has a device list, in any state: any device-list
@@ -466,7 +474,7 @@ pub fn gather_full(
     agent: Option<&Result<AgentStatus, String>>,
     runtime: &Look,
 ) -> StatusReport {
-    gather_report(src, agent, None, runtime)
+    gather_report(src, agent, None, None, runtime)
 }
 
 /// [`gather_full`], with the running cred agent's own `custody_status`
@@ -475,6 +483,7 @@ fn gather_report(
     src: &Sources,
     agent: Option<&Result<AgentStatus, String>>,
     agent_custody: Option<crate::memory::custody::Status>,
+    agent_keys: Option<Result<crate::memory::cred_agent::KeyReport, String>>,
     runtime: &Look,
 ) -> StatusReport {
     let paired = pairing(src);
@@ -540,6 +549,7 @@ fn gather_report(
             .then(|| passive_custody_line(&src.paths.cred, &src.paths.pairing, agent_custody))
             .flatten()
     });
+    let memory_key = memory_key_line(src, paired.as_ref(), agent, agent_keys, runtime);
     // What the running runtime runs, never this process's own environment.
     let host_key = matches!(
         runtime,
@@ -565,9 +575,49 @@ fn gather_report(
         workspaces,
         host_key: host_key_line(src, host_key),
         custody,
+        memory_key,
         hosting: hosting_line(src),
         notes,
     }
+}
+
+/// `Memory key:` (K rotation v2): the running runtime's line, else what the
+/// running cred agent's `key_status` says (`agent_keys`), else `unknown`
+/// with no agent running. Only for a paired host with a pinned list.
+fn memory_key_line(
+    src: &Sources,
+    paired: Option<&Pairing>,
+    agent: Option<&Result<AgentStatus, String>>,
+    agent_keys: Option<Result<crate::memory::cred_agent::KeyReport, String>>,
+    runtime: &Look,
+) -> Option<Line> {
+    if let Look::Running {
+        status: Some(status),
+        ..
+    } = runtime
+        && let Some(line) = &status.keys
+    {
+        return Some(Line::new(line.clone()));
+    }
+    let bound = paired.is_some_and(|p| bound(src, &p.astation_id));
+    if !bound || !crate::session_protocol::membership::has_device_list_files(&src.paths.pairing) {
+        return None;
+    }
+    let running = matches!(runtime, Look::Running { .. });
+    Some(Line::new(match (agent, agent_keys) {
+        (_, Some(Ok(report))) => {
+            let line = crate::runtime::keys::status_line(&report.status, None, None);
+            // A runtime runs but said no key line: never "start it"
+            // (re-review 2 of PR B, N-4).
+            if running {
+                crate::runtime::keys::runtime_silent(line)
+            } else {
+                line
+            }
+        }
+        (Some(Ok(_)), Some(Err(error))) => format!("unknown ({error})"),
+        _ => crate::runtime::keys::STATUS_NO_AGENT.to_string(),
+    }))
 }
 
 /// `Agent hosting:`: why `runtime.toml` doesn't load, when it exists and
@@ -729,7 +779,18 @@ pub fn gather(src: &Sources) -> StatusReport {
         }
         _ => None,
     };
-    gather_report(src, agent.as_ref(), agent_custody, &runtime)
+    // The running agent's own key status, when the runtime gives no
+    // `Memory key:` line (none runs, or no list is pinned there).
+    let runtime_keys = matches!(&runtime, Look::Running { status: Some(status), .. }
+        if status.keys.is_some());
+    let agent_keys = match &agent {
+        Some(Ok(_)) if !runtime_keys => crate::memory::cred_agent::look_keys(
+            &src.paths.cred,
+            crate::runtime::client::LOOK_TIMEOUT,
+        ),
+        _ => None,
+    };
+    gather_report(src, agent.as_ref(), agent_custody, agent_keys, &runtime)
 }
 
 /// `atem status`'s `Custody:` value when the runtime gives none: the cred
@@ -1044,6 +1105,9 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.custody {
         out.push_str(&format!("{:<16}{}\n", "Custody:", line.value));
     }
+    if let Some(line) = &report.memory_key {
+        out.push_str(&format!("{:<16}{}\n", "Memory key:", line.value));
+    }
     if let Some(line) = &report.host_senders {
         out.push_str(&format!("{:<16}{}\n", "Host senders:", line.value));
     }
@@ -1182,9 +1246,6 @@ pub(crate) mod tests {
             unlock_auth_pub: "u".into(),
             safety_code: code.into(),
             transcript: String::new(),
-            epoch_floor: 0,
-            account_state: None,
-            account_epoch: 0,
         }
     }
 
@@ -1297,6 +1358,7 @@ pub(crate) mod tests {
             workspaces: None,
             host_key: None,
             custody: None,
+            memory_key: None,
             hosting: None,
             notes: Vec::new(),
         };
@@ -1455,6 +1517,7 @@ pub(crate) mod tests {
             workspaces: None,
             host_key: None,
             custody: None,
+            memory_key: None,
             hosting: None,
             notes: Vec::new(),
         };

@@ -758,6 +758,10 @@ pub struct HostBridge {
     /// waiting for the link and the grants with the cred agent
     /// (`custody/unlock_pass.rs`).
     unlock: crate::runtime::custody::carrier::Carrier,
+    /// K rotation v2 (#234): the custodians' `key_get` and `key_put`, what
+    /// counts as the cred agent last said, the `key_needed` hints'
+    /// episodes and the migration (`keys/pass.rs`).
+    pub(super) keys: crate::runtime::keys::Keys,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -1027,8 +1031,20 @@ impl HostBridge {
         #[cfg(test)]
         let custody_agent: Arc<dyn crate::runtime::custody::jobs::AgentSource> =
             Arc::new(crate::runtime::custody::jobs::NoAgent);
+        // K rotation v2's agent jobs and migration: the same running agent
+        // (none in unit tests unless one gives its own).
+        let keys_migrator: Arc<dyn crate::runtime::keys::Migrator> = match profile {
+            #[cfg(not(test))]
+            Some(src) => Arc::new(crate::runtime::keys::RelayMigrator {
+                src: src.clone(),
+                source: custody_agent.clone(),
+            }),
+            _ => Arc::new(crate::runtime::keys::NoMigrator),
+        };
+        let keys = crate::runtime::keys::Keys::new(custody_agent.clone(), keys_migrator);
         let mut bridge = Self {
             custody: crate::runtime::custody::Custody::new(custody_agent),
+            keys,
             local: None,
             features,
             start_mode: None,
@@ -1311,8 +1327,10 @@ impl HostBridge {
     /// generation goes on (envelopes of this pass are still served).
     fn restart_channels(&mut self, cx: &mut Cx) {
         // The old pin's approvals and their hints go with it (§R9.9: a
-        // hint is bound to the account, genesis and host trust generation).
+        // hint is bound to the account, genesis and host trust generation),
+        // and the key needs it tracked (review 2 of PR B, M1).
         self.r9.reset_push();
+        self.keys.reset_identity();
         let before = self.r9_attachments();
         // The closes are queued in the engine with the ones already there
         // and sent on this socket by the pass's flush.
@@ -2382,6 +2400,9 @@ impl HostBridge {
         // Unlock custody's carrier (`host.unlock`) is served while custody
         // runs, before any channel of this pass is welcomed or asks.
         self.r9.set_unlock_feature(self.custody_runs());
+        // K rotation v2's carrier (`host.keys`): every welcome on a host
+        // with a pinned list, hosting on or off.
+        self.r9.set_keys_feature(self.custody_list());
         // A notice for a link this pass just synced (installed or
         // authenticated again in the notice's tick): applied before the
         // pass reads the Station's messages on it. The order (the first call
@@ -2490,6 +2511,10 @@ impl HostBridge {
         // Unlock custody's carrier (#234): its hints, expiry and the
         // custodians' ops, before this pass's relay flush.
         self.unlock_pass();
+        // K rotation v2 (#234): the custodians' key ops, what counts, the
+        // migration and the `key_needed` hints, before this pass's relay
+        // flush.
+        self.keys_pass();
         self.drain_remote(&mut cx);
         self.view_pause_pass(&cx);
         // Each session's newest message as each viewer sees it, once this

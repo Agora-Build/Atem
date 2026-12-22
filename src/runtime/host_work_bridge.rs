@@ -90,6 +90,8 @@ mod delegated_admit_pass;
 mod delegated_dispatch;
 #[path = "delegated/feed_pass.rs"]
 mod delegated_feed_pass;
+#[path = "keys/pass.rs"]
+mod keys_pass;
 pub(super) use delegated_feed_pass::sync_clocks;
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
@@ -4752,6 +4754,12 @@ mod local_tests {
         use atem_client::custody::CustodyObject;
         include!("custody/bridge_tests.rs");
     }
+    /// K rotation v2's keys pass in the bridge (review 2 of PR B, M8),
+    /// beside the rig.
+    mod keys_tests {
+        use super::*;
+        include!("keys/bridge_tests.rs");
+    }
     /// Unlock custody's r9 carrier (#234, the custody plan's row 11),
     /// beside the rig.
     mod custody_unlock_tests {
@@ -5051,6 +5059,8 @@ principals = ["local"]
         let astation = crate::memory::statements::FakeAstation::new();
         let keys = crate::memory::device_keys::DeviceKeys::generate();
         pin(&paths, &astation, &keys, true);
+        // K rotation v2: what counts is judged at the committed device list.
+        crate::memory::fake_astation::custodian_list(&paths, &astation);
         set_state(
             &paths,
             &astation,

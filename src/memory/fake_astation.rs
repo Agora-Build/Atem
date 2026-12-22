@@ -15,10 +15,10 @@ use crate::memory::account_keys::AccountKeys;
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, build_unlock_request, test_agent};
 use crate::memory::crypto::EncryptionMode;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
-use crate::memory::grant::{GrantWire, hpke_seal, seal_k_grant};
+use crate::memory::grant::hpke_seal;
 use crate::memory::statements::{
-    AccountState, DeviceVerified, FakeAstation, SignedWire, UnlockRequest, sealed_hash,
-    unlock_info, unlock_request_hash, verify_device,
+    DeviceVerified, FakeAstation, SignedWire, UnlockRequest, sealed_hash, unlock_info,
+    unlock_request_hash, verify_device,
 };
 use crate::memory::storage_key::{SealedDeviceKeys, UnlockGrantWire, new_storage_key};
 use crate::memory::trust::TrustStore;
@@ -385,6 +385,194 @@ pub(crate) fn custodian_list(
     log
 }
 
+// ------------------------------------------------------------ K rotation v2
+
+/// The custodian's view of the account's device list (e2e-encryption.md
+/// "K rotation v2 (#234)"): the list committed in `paths`' profile, resumed
+/// with `astation`'s key as its Mac ([`CUSTODIAN`]), so it can write on
+/// (a `k_backup`) and sign v2 states and grants as a manager does.
+pub(crate) fn manager_log(
+    paths: &CredPaths,
+    astation: &FakeAstation,
+) -> crate::session_protocol::membership::r9log::TestLog {
+    let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
+    let (list, _) = crate::session_protocol::membership::committed_head(&pairing)
+        .unwrap_or_else(|refused| panic!("a committed list: {}", refused.text));
+    crate::session_protocol::membership::r9log::TestLog::resume(
+        &list,
+        &astation.sign_secret_bytes(),
+    )
+}
+
+/// Commits a `k_backup` whose current kid (`kids[0]`) is `kid`, the kids
+/// listed before it after it (at most 8 in all), unless `kid` is current
+/// already: the manager's list, committed.
+pub(crate) fn make_current(
+    paths: &CredPaths,
+    astation: &FakeAstation,
+    kid: &str,
+) -> crate::session_protocol::membership::r9log::TestLog {
+    use atem_client::account_key::{current_kid, listed_kids};
+    let mut log = manager_log(paths, astation);
+    if current_kid(&log.log) != Some(kid) {
+        let mut kids = vec![kid.to_string()];
+        kids.extend(listed_kids(&log.log).iter().filter(|k| *k != kid).cloned());
+        kids.truncate(8);
+        log.k_backup(&kids.iter().map(String::as_str).collect::<Vec<_>>());
+        commit_list(paths, &log.log, DEVICE_ID);
+    }
+    log
+}
+
+/// Commits a `k_backup` that lists `kid` (after the kids listed, or as the
+/// first one when none is), unless it is listed already.
+pub(crate) fn make_listed(
+    paths: &CredPaths,
+    astation: &FakeAstation,
+    kid: &str,
+) -> crate::session_protocol::membership::r9log::TestLog {
+    use atem_client::account_key::listed_kids;
+    let mut log = manager_log(paths, astation);
+    if !listed_kids(&log.log).iter().any(|k| k == kid) {
+        let mut kids: Vec<String> = listed_kids(&log.log).to_vec();
+        kids.push(kid.to_string());
+        if kids.len() > 8 {
+            kids.remove(kids.len() - 2);
+        }
+        log.k_backup(&kids.iter().map(String::as_str).collect::<Vec<_>>());
+        commit_list(paths, &log.log, DEVICE_ID);
+    }
+    log
+}
+
+/// A v2 `atem-account-state-v2` of `kid` (made the current kid first) with
+/// `mode`, signed by the custodian with the shared core's builder.
+pub(crate) fn signed_state(
+    paths: &CredPaths,
+    astation: &FakeAstation,
+    mode: atem_client::account_key::KeyMode,
+    kid: &str,
+) -> atem_client::account_key::SignedStatement {
+    use atem_client::account_key::{KeySigned, key_state_request, sign_key_statement};
+    let log = make_current(paths, astation, kid);
+    let request = key_state_request(&log.log, CUSTODIAN, mode, kid).expect("a state request");
+    match sign_key_statement(
+        &log.keys,
+        &crate::session_protocol::membership::r9log::auth(CUSTODIAN),
+        &request,
+    )
+    .expect("signed")
+    {
+        KeySigned::State(signed) => signed,
+        KeySigned::Grant(_) => unreachable!("a state request"),
+    }
+}
+
+/// A v2 `atem-grant-v2` of `key` under `kid` (listed first) to this host
+/// ([`DEVICE_ID`], its pinned `device_pub`), signed by the custodian.
+pub(crate) fn signed_grant(
+    paths: &CredPaths,
+    astation: &FakeAstation,
+    device_pub: [u8; 32],
+    kid: &str,
+    key: [u8; 32],
+) -> atem_client::account_key::KGrantWire {
+    use atem_client::account_key::{
+        HostKeyIdentity, KeySigned, key_grant_request, sign_key_statement,
+    };
+    let log = make_listed(paths, astation, kid);
+    let host = HostKeyIdentity {
+        account_id: log.log.account_id().to_owned(),
+        device_id: DEVICE_ID.into(),
+        device_pub,
+    };
+    let request =
+        key_grant_request(&log.log, CUSTODIAN, &host, kid, &key).expect("a grant request");
+    match sign_key_statement(
+        &log.keys,
+        &crate::session_protocol::membership::r9log::auth(CUSTODIAN),
+        &request,
+    )
+    .expect("signed")
+    {
+        KeySigned::Grant(grant) => grant,
+        KeySigned::State(_) => unreachable!("a grant request"),
+    }
+}
+
+/// A v2 state `fake` signs as the list's genesis manager ([`CUSTODIAN`]) of
+/// account [`ACCOUNT`], as its wire JSON, built with no builder's checks
+/// (the host judges it at its committed list: one whose kid isn't listed
+/// there is kept pending).
+pub(crate) fn state_by(
+    fake: &FakeAstation,
+    mode: atem_client::account_key::KeyMode,
+    kid: &str,
+) -> serde_json::Value {
+    state_as(fake, ACCOUNT, mode, kid)
+}
+
+/// [`state_by`] for `account`.
+pub(crate) fn state_as(
+    fake: &FakeAstation,
+    account: &str,
+    mode: atem_client::account_key::KeyMode,
+    kid: &str,
+) -> serde_json::Value {
+    let state = atem_client::account_key::AccountStateV2 {
+        account: account.into(),
+        signer: CUSTODIAN.into(),
+        mode,
+        kid: kid.into(),
+    };
+    serde_json::to_value(fake.sign(&state.encode())).unwrap()
+}
+
+/// A v2 grant of `key` under `kid` to this host ([`DEVICE_ID`],
+/// `device_pub`) `fake` signs as [`CUSTODIAN`], as its wire JSON, built with
+/// no builder's checks.
+pub(crate) fn grant_by(
+    fake: &FakeAstation,
+    device_pub: [u8; 32],
+    kid: &str,
+    key: [u8; 32],
+) -> serde_json::Value {
+    grant_as(fake, ACCOUNT, DEVICE_ID, device_pub, kid, key)
+}
+
+/// [`grant_by`] for `account`'s host `device_id`.
+pub(crate) fn grant_as(
+    fake: &FakeAstation,
+    account: &str,
+    device_id: &str,
+    device_pub: [u8; 32],
+    kid: &str,
+    key: [u8; 32],
+) -> serde_json::Value {
+    use atem_client::account_key::{KGrantV2, KGrantWire, k_grant_info};
+    let info = k_grant_info(account, device_id, &device_pub, kid);
+    let (encapped_key, ciphertext) = hpke_seal(&device_pub, &info, &key).unwrap();
+    let sealed = KGrantWire {
+        statement: Vec::new(),
+        signature: Vec::new(),
+        encapped_key: encapped_key.clone(),
+        ciphertext: ciphertext.clone(),
+    };
+    let grant = KGrantV2 {
+        account: account.into(),
+        signer: CUSTODIAN.into(),
+        device_id: device_id.into(),
+        device_pub,
+        kid: kid.into(),
+        sealed_hash: sealed.sealed_hash(),
+    };
+    serde_json::json!({
+        "grant": serde_json::to_value(fake.sign(&grant.encode())).unwrap(),
+        "encapped_key": STANDARD.encode(encapped_key),
+        "ciphertext": STANDARD.encode(ciphertext),
+    })
+}
+
 /// What `atem cred unlock` does with `agent`, against `server`'s custodian
 /// (unlock custody): a request for the newest sealed file's kid, the
 /// custodian's grant, the agent's finish. Gives the kid released.
@@ -403,39 +591,63 @@ pub(crate) fn unlock_with(
         .storage_kid)
 }
 
-/// Signs `mode`/`kid` at `epoch` as `astation` and accepts it into
-/// `paths.trust`, as `apply_account_state` does.
+/// The v2 key mode of a test's `mode` (K rotation v2 signs only `enabling`
+/// and `on`).
+pub(crate) fn key_mode(mode: EncryptionMode) -> atem_client::account_key::KeyMode {
+    use atem_client::account_key::KeyMode;
+    match mode {
+        EncryptionMode::Enabling => KeyMode::Enabling,
+        EncryptionMode::On => KeyMode::On,
+        other => panic!("K rotation v2 signs no {other:?} state"),
+    }
+}
+
+/// Makes `kid` the current kid (a `k_backup`) and applies `astation`'s
+/// (the custodian's) v2 state of it with `mode` to the host's key book in
+/// `paths.trust` (`write_book_state`: book only, no agent). `_epoch` is
+/// v1's, kept so callers read as before.
 pub(crate) fn set_state(
     paths: &CredPaths,
     astation: &FakeAstation,
     mode: EncryptionMode,
     kid: Option<&str>,
-    epoch: u64,
+    _epoch: u64,
 ) {
-    set_state_as(paths, ASTATION_ID, astation, mode, kid, epoch);
+    let kid = kid.expect("a v2 state names its kid");
+    let signed = signed_state(paths, astation, key_mode(mode), kid);
+    write_book_state(paths, &signed);
 }
 
-/// [`set_state`] for the Astation pinned as `astation_id`.
-pub(crate) fn set_state_as(
+/// Applies `signed` to the host's key book in `paths.trust` at the committed
+/// head; it must apply (or repeat). **Book only** (review 1 of PR B, M6):
+/// it writes the book directly, bypassing the cred agent, so an `on` it
+/// applies retires kids the floor (`cred/retired_kids.json`) doesn't hold
+/// yet (the agent raises the floor at its next request) and wipes no `K`;
+/// tests of that order put the state through the agent (`UnlockedDevice::state`).
+pub(crate) fn write_book_state(
     paths: &CredPaths,
-    astation_id: &str,
-    astation: &FakeAstation,
-    mode: EncryptionMode,
-    kid: Option<&str>,
-    epoch: u64,
+    signed: &atem_client::account_key::SignedStatement,
 ) {
-    let signed = astation.sign(
-        &AccountState {
-            account: ACCOUNT.into(),
-            sign_gen: 1,
-            mode,
-            kid: kid.map(str::to_string),
-            epoch,
-        }
-        .encode(),
-    );
+    use atem_client::account_key::{KeyBook, Outcome};
+    let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
+    let (list, _) = crate::session_protocol::membership::committed_head(&pairing)
+        .unwrap_or_else(|refused| panic!("a committed list: {}", refused.text));
     TrustStore::update(&paths.trust, |trust| {
-        trust.accept_account_state(astation_id, &signed)?;
+        let mut book = trust
+            .keys()
+            .and_then(KeyBook::from_json)
+            .filter(|book| book.account() == list.account_id())
+            .unwrap_or_else(|| KeyBook::new(list.account_id()));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let outcome = book.offer_state(&list, signed, now);
+        assert!(
+            matches!(outcome, Outcome::Applied | Outcome::Duplicate),
+            "{outcome:?}"
+        );
+        trust.set_keys(book.to_json());
         Ok(())
     })
     .unwrap();
@@ -470,7 +682,6 @@ pub(crate) struct UnlockedDevice {
     pub server: FakeKeyServer,
     pub keys: DeviceKeys,
     pub agent: Arc<Mutex<CredAgent>>,
-    epoch: u64,
 }
 
 impl UnlockedDevice {
@@ -483,38 +694,127 @@ impl UnlockedDevice {
             server,
             keys,
             agent,
-            epoch: 1,
         }
     }
 
-    /// Signs and applies the next account state.
+    /// The custodian's v2 state of `kid` (made the current kid first) with
+    /// `mode`, put to the agent (`KeyPut`): applied, or a repeat.
     pub(crate) fn state(&mut self, mode: EncryptionMode, kid: Option<&str>) {
-        self.epoch += 1;
-        set_state(&self.paths, &self.server.astation, mode, kid, self.epoch);
+        let kid = kid.expect("a v2 state names its kid");
+        let signed = signed_state(&self.paths, &self.server.astation, key_mode(mode), kid);
+        let done = self.agent.key_put(Some(&signed), &[]).unwrap();
+        let outcome = done.state.expect("a state result").outcome;
+        assert!(
+            matches!(
+                outcome,
+                atem_client::session::keys::ItemOutcome::Applied
+                    | atem_client::session::keys::ItemOutcome::Duplicate
+            ),
+            "{outcome:?}"
+        );
     }
 
-    /// A signed `K` grant for this device.
-    pub(crate) fn grant(&self, kid: &str, key: [u8; 32]) -> GrantWire {
-        seal_k_grant(
+    /// The custodian's v2 grant of `key` under `kid` (listed first) to this
+    /// device.
+    pub(crate) fn grant(&self, kid: &str, key: [u8; 32]) -> atem_client::account_key::KGrantWire {
+        signed_grant(
+            &self.paths,
             &self.server.astation,
-            ACCOUNT,
-            DEVICE_ID,
             self.keys.device_pub(),
             kid,
             key,
         )
     }
 
-    /// A new state with `kid`, and its grant installed by the agent.
+    /// A state of `kid` with `mode`, and its grant put to the agent: `kid`
+    /// current, its `K` held.
     pub(crate) fn set_key(&mut self, mode: EncryptionMode, kid: &str, key: [u8; 32]) {
         self.state(mode, Some(kid));
-        self.agent
-            .install_grant(ASTATION_ID, &self.grant(kid, key))
-            .unwrap();
+        let done = self.agent.key_put(None, &[self.grant(kid, key)]).unwrap();
+        let outcome = done.grants[0].outcome;
+        assert!(
+            matches!(
+                outcome,
+                atem_client::session::keys::ItemOutcome::Applied
+                    | atem_client::session::keys::ItemOutcome::Duplicate
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// The baseline profile of a comparison: no Astation verifies it any
+    /// more, so its contexts are `off` and sync in plain text with no agent
+    /// call (K rotation v2 signs no `off` state).
+    pub(crate) fn plain(&mut self) {
+        TrustStore::update(&self.paths.trust, |trust| {
+            trust.forget_retired_keys();
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// The account keys in the current sealed file, opened directly.
     pub(crate) fn sealed_accounts(&self) -> AccountKeys {
         sealed_account_keys(&self.server, &self.paths, &self.paths.device_keys_sealed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atem_client::account_key::{
+        HostKeyIdentity, KeyBook, KeyMode, Outcome, check_k_grant, current_kid, listed_kids,
+    };
+
+    /// The custodian's v2 items are what a host takes (K rotation v2): a
+    /// state of the kid it made current applies at the committed head, a
+    /// grant of a listed kid opens with the device key; a newer kid made
+    /// current lists the older one after it.
+    #[test]
+    fn the_custodians_v2_items_are_what_a_host_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
+        assert_eq!(
+            current_kid(&manager_log(&paths, &server.astation).log),
+            None
+        );
+        let state = signed_state(&paths, &server.astation, KeyMode::Enabling, "0123abcd");
+        let list = manager_log(&paths, &server.astation).log;
+        assert_eq!(current_kid(&list), Some("0123abcd"));
+        let mut book = KeyBook::new(ACCOUNT);
+        assert_eq!(book.offer_state(&list, &state, 1), Outcome::Applied);
+        let grant = signed_grant(
+            &paths,
+            &server.astation,
+            keys.device_pub(),
+            "0123abcd",
+            [42; 32],
+        );
+        let host = HostKeyIdentity {
+            account_id: ACCOUNT.into(),
+            device_id: DEVICE_ID.into(),
+            device_pub: keys.device_pub(),
+        };
+        let checked = check_k_grant(&list, &host, &grant).unwrap();
+        assert_eq!(
+            *checked
+                .open_with_secret(&keys.device_secret_bytes())
+                .unwrap()
+                .bytes(),
+            [42; 32]
+        );
+        signed_state(&paths, &server.astation, KeyMode::On, "89abcdef");
+        let list = manager_log(&paths, &server.astation).log;
+        assert_eq!(listed_kids(&list), ["89abcdef", "0123abcd"]);
+        // A grant of an older kid keeps the current one first.
+        signed_grant(
+            &paths,
+            &server.astation,
+            keys.device_pub(),
+            "4567cdef",
+            [7; 32],
+        );
+        let list = manager_log(&paths, &server.astation).log;
+        assert_eq!(listed_kids(&list), ["89abcdef", "0123abcd", "4567cdef"]);
     }
 }

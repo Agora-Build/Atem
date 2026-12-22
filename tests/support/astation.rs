@@ -634,7 +634,7 @@ pub fn write_verified_trust(config: &Path, account: &str, device: &str) {
         "device_id": device, "data_account": account, "sign_gen": 1,
         "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
         "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
-        "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
+        "safety_code": "",
     });
     std::fs::create_dir_all(super::profile::CredPaths::in_dir(config).dir).unwrap();
     std::fs::write(
@@ -655,31 +655,50 @@ pub fn write_unverified_trust(config: &Path) {
     .unwrap();
 }
 
-/// Stores `mode` (`off`, `on`, …) as the account's signed encryption state
-/// in the pairing `write_verified_pairing` wrote, at the next epoch, as atem
-/// keeps an accepted `encryptionMode`: a stored state is read, never checked
-/// against its signature again.
-pub fn write_encryption_mode(config: &Path, mode: &str) {
-    use atem_client::encoding::{enc, u64_field};
-    use base64::Engine;
+/// The account key the binary tests' accounts have once their encryption is
+/// on (K rotation v2).
+pub const KEY_KID: &str = "0a1b2c3d";
+
+/// K rotation v2: what counts for the account's key in the profile
+/// `config`, whose pinned device list is `log`'s (`r9::write_pin`). `"on"`
+/// makes [`KEY_KID`] the current kid (a `k_backup` the Mac signs, committed
+/// with the list when it isn't yet) and applies the Mac's signed `on` state
+/// to the host's key book in cred/state.json, as the cred agent keeps it
+/// (`KeyBook::offer_state` at the pinned head); `"off"` removes the book
+/// (no state counts). Vault context needs `on`. Call it while no runtime
+/// commits the list.
+pub fn write_encryption_mode(config: &Path, log: &mut super::r9log::TestLog, mode: &str) {
+    use super::r9log::{MAC, auth};
+    use atem_client::account_key::{
+        KeyBook, KeyMode, KeySigned, Outcome, current_kid, key_state_request, sign_key_statement,
+    };
     let path = super::profile::CredPaths::in_dir(config).trust;
     let mut trust: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entry = &mut trust["astations"][ASTATION];
-    let epoch = entry["account_epoch"].as_u64().unwrap() + 1;
-    let kid: &[u8] = if mode == "off" { b"" } else { b"0a1b2c3d" };
-    let statement = enc(&[
-        b"atem-account-state-v1",
-        entry["data_account"].as_str().unwrap().as_bytes(),
-        &u64_field(1),
-        mode.as_bytes(),
-        kid,
-        &u64_field(epoch),
-    ]);
-    entry["account_state"] = json!({
-        "statement": base64::engine::general_purpose::STANDARD.encode(statement),
-        "signature": "",
-    });
-    entry["account_epoch"] = json!(epoch);
+    match mode {
+        "off" => {
+            trust.as_object_mut().unwrap().remove("keys");
+        }
+        "on" => {
+            if current_kid(&log.log) != Some(KEY_KID) {
+                log.k_backup(&[KEY_KID]);
+                super::r9::commit_list(config, log);
+            }
+            let request = key_state_request(&log.log, MAC, KeyMode::On, KEY_KID).unwrap();
+            let KeySigned::State(signed) =
+                sign_key_statement(&log.keys, &auth(MAC), &request).unwrap()
+            else {
+                panic!("a state")
+            };
+            let mut book = KeyBook::new(log.log.account_id());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            assert_eq!(book.offer_state(&log.log, &signed, now), Outcome::Applied);
+            trust["keys"] = book.to_json();
+        }
+        other => panic!("K rotation v2 has no {other} state a test writes"),
+    }
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, trust.to_string()).unwrap();
     std::fs::rename(temp, path).unwrap();
@@ -692,7 +711,7 @@ pub fn write_encryption_mode(config: &Path, mode: &str) {
 /// them), the device list grown with the host's `add_host` and, under the
 /// same confirmation, the `host_enc_key` of the revealed key at the next
 /// `seq` (unless the account's signing gate is closed), and the signed
-/// `deviceVerified` (account state `off`, no grants).
+/// `deviceVerified` (the account has no key: no state, no grants).
 pub struct Ceremony {
     pub account: String,
     /// The account's device list: the Mac's genesis, whose manager key is
@@ -836,18 +855,10 @@ impl Ceremony {
             &transcript,
             &u64_field(1),
         ]);
-        let state = enc(&[
-            b"atem-account-state-v1",
-            self.account.as_bytes(),
-            &u64_field(1),
-            b"off",
-            b"",
-            &u64_field(1),
-        ]);
+        // K rotation v2: the account has no key yet, so no state.
         Ok((
             json!({"type": "deviceVerified", "data": {
                 "device_verified": self.sign(&certificate),
-                "account_state": self.sign(&state),
                 "grants": [],
                 "membership": {"entries": self.log.wire()}}}),
             enc_pub,

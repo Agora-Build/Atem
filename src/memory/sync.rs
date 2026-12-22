@@ -253,8 +253,7 @@ struct Applied {
 ///   row over at least `REFUSED_FOR_NOW_SECS` it is refused for good. In a
 ///   row: consecutive syncs (`SYNC_RUNS`) that sent it, sealed under the same
 ///   state (`sealed_under`: `SealState::fingerprint`; `None` in tests that
-///   apply results directly); a refusal because this device isn't verified
-///   (`ModeRefusal::Unverified`) never counts and ends a run.
+///   apply results directly).
 ///
 /// A result count that doesn't match can't be paired
 /// up, so nothing is acked: the batch stays queued and a note explains why.
@@ -303,10 +302,6 @@ fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpR
     let mut given_up = BTreeMap::new();
     let mut runs = BTreeMap::new();
     for (i, (n, _)) in sent.iter().enumerate().filter(|(i, _)| results[*i].is_temporary_refusal()) {
-        if results[i].mode_refusal == ModeRefusal::Unverified {
-            runs.insert(i, RefusedRun::default());
-            continue;
-        }
         let last = store.refused_for_now(*n)?;
         let in_a_row = last.run == Some(this_run - 1) && last.state.as_deref() == Some(state.as_str());
         let run = RefusedRun {
@@ -626,9 +621,9 @@ fn defer_refusals<T>(sent: &[(i64, PendingOp)], results: &[OpResult], given_up: 
 /// reason and cause (`ModeRefusal`), naming the first few (a key rotation
 /// can refuse a whole batch).
 fn refused_for_now_notes(sent: &[(i64, PendingOp)], results: &[OpResult], deferred: &BTreeMap<usize, Deferred>) -> Vec<String> {
-    let mut by_reason: Vec<((&str, bool), Vec<String>)> = Vec::new();
+    let mut by_reason: Vec<(&str, Vec<String>)> = Vec::new();
     for (&i, _) in deferred.iter().filter(|(_, d)| **d == Deferred::Retry) {
-        let reason = (results[i].error.as_deref().unwrap_or_default(), results[i].mode_refusal == ModeRefusal::Unverified);
+        let reason = results[i].error.as_deref().unwrap_or_default();
         let what = describe(&sent[i].1);
         match by_reason.iter_mut().find(|(r, _)| *r == reason) {
             Some((_, ops)) => ops.push(what),
@@ -637,21 +632,15 @@ fn refused_for_now_notes(sent: &[(i64, PendingOp)], results: &[OpResult], deferr
     }
     const NAMED: usize = 3;
     by_reason.into_iter()
-        .map(|((reason, unverified), ops)| {
+        .map(|(reason, ops)| {
             let (what, stay) = match ops.len() {
                 1 => (ops[0].clone(), "it stays queued and is"),
                 n if n <= NAMED => (format!("{n} changes ({})", ops.join(", ")), "they stay queued and are"),
                 n => (format!("{n} changes ({} and {} more)", ops[..NAMED].join(", "), n - NAMED), "they stay queued and are"),
             };
-            if unverified {
-                format!(
-                    "relay refused {what} for now: {reason} (this device isn't verified, so it sends without end-to-end encryption, and the account encrypts); {stay} sent sealed once this device is verified: run `atem pair verify` (see `atem status`)."
-                )
-            } else {
-                format!(
-                    "relay refused {what} for now: {reason} (the account's encryption mode or key is changing); {stay} sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected."
-                )
-            }
+            format!(
+                "relay refused {what} for now: {reason} (the account's encryption mode or key is changing); {stay} sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected."
+            )
         })
         .collect()
 }
@@ -673,20 +662,13 @@ fn judge_mode_refusals(wire: &[Value], state: &SealState, posted: std::result::R
 
 /// What a mode refusal of `sent` (an op's wire form) means. The Station
 /// accepts a field only as its mode allows: while it encrypts, an envelope
-/// or keyed hash under its current key; while off, a value that doesn't
-/// start with `e1.` (text) or `h1.` (a hash); while disabling, either
-/// (Astation `knowledge_routes.rs` `allowed_field` at 9eb5320).
-/// - Sealed (a keyed `content_hash`): refused for good when its project is
-///   a hash under another key than the rest of it (a project this machine
-///   can't name, kept as an earlier key's hash), which never passes under
-///   the current key; else the Station's key or mode isn't the one it was
-///   sealed under (for now).
-/// - Plain from a device that isn't verified: for now (it goes sealed once
-///   the device is verified).
-/// - Plain under a signed off or disabling state: refused for good when one
-///   of its values starts like a sealed one (`e1.` text, a file's name or
-///   text, an `h1.` project), which the Station refuses while off; else the
-///   Station already encrypts (for now).
+/// or keyed hash under its current key (Astation `knowledge_routes.rs`
+/// `allowed_field` at 9eb5320). A sealed op (a keyed `content_hash`) is
+/// refused for good when its project is a hash under another key than the
+/// rest of it (a project this machine can't name, kept as an earlier key's
+/// hash), which never passes under the current key; else the Station's key
+/// or mode isn't the one it was sealed under (for now). A verified host
+/// sends nothing plain, and an unverified device sends nothing.
 fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
     let row = match sent["op"].as_str() {
         Some("add") => &sent["memory"],
@@ -704,34 +686,10 @@ fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
         }
         return ModeRefusal::Changing;
     }
-    if !state.verified() {
-        return ModeRefusal::Unverified;
-    }
-    let sealed_like = |text: &str| text.starts_with("e1.");
-    let files = || {
-        row["files"].as_object().into_iter().flatten().map(|(path, value)| {
-            let text = value.as_str()
-                .and_then(|text| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text).ok())
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default();
-            (path.clone(), text)
-        })
-    };
-    let why = if project.starts_with("h1.") {
-        Some("its project is kept as a key's hash, a project this machine can't name")
-    } else if sealed_like(field("content")) {
-        Some("its text starts with `e1.`")
-    } else if files().any(|(path, _)| sealed_like(&path)) {
-        Some("a file's name starts with `e1.`")
-    } else if files().any(|(_, text)| sealed_like(&text)) {
-        Some("a file's text starts with `e1.`")
-    } else {
-        None
-    };
-    match why {
-        Some(why) => ModeRefusal::Own(format!("{why}, which the relay takes for an encrypted value while the account's encryption is off")),
-        None => ModeRefusal::Changing,
-    }
+    // K rotation v2: a verified host always encrypts (no `off` state), and
+    // an unverified device sends nothing: only the tests' plain baseline
+    // gets here.
+    ModeRefusal::Changing
 }
 
 /// The skills a batch's results coalesced past a concurrent edit: no later
@@ -1279,7 +1237,14 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         // The state ops are sealed under now, and the chunk's ops as they
         // would be sealed now (a project hash named since under its name):
         // what an op sealed ahead must still be to go out as sealed.
-        let (state, named) = match client.seal_state(chunk.iter().map(|(_, op)| op.clone()).collect()) {
+        // One context for the group's steps (review 1 of PR B: what counts
+        // read once per group, not per step); the check before a POST of
+        // ops sealed ahead stays live (`confirm_sealed`).
+        let context = match client.context().await {
+            Ok(context) => context,
+            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+        };
+        let (state, named) = match client.seal_state_in(&context, chunk.iter().map(|(_, op)| op.clone()).collect()) {
             Ok((state, named)) => (state, chunk.iter().map(|&(n, _)| n).zip(named).collect::<Vec<_>>()),
             Err(e) => return group_failed(store, e, &chunk, is_mem, out),
         };
@@ -1300,10 +1265,24 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
             Ok(wire) => wire,
             Err(e) => return group_failed(store, e, &chunk, is_mem, out),
         };
-        // Ops the agent sealed in an earlier request: still unlocked?
-        if unchecked && let Err(e) = client.confirm_unlocked().await {
-            return group_failed(store, e, &chunk, is_mem, out);
-        }
+        // Ops the agent sealed in an earlier request: still unlocked, and
+        // still under the kid that counts (K rotation v2)? A moved kid seals
+        // the chunk again, never sends it under the older one.
+        let (wire, state) = match if unchecked {
+            client.confirm_sealed(&state).await
+        } else {
+            Ok(true)
+        } {
+            Ok(true) => (wire, state),
+            Ok(false) => match client
+                .seal_ops(named.iter().map(|(_, op)| op.clone()).collect())
+                .await
+            {
+                Ok((now, sealed)) => (sealed.into_iter().map(|(_, wire)| wire).collect(), now),
+                Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            },
+            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+        };
         // Seal the next group while this chunk is in flight, once the
         // read-ahead no longer covers the next chunk.
         let next = if ahead.sealed.len() < chunk_size {
@@ -1315,7 +1294,10 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         let posted = if let Some(&(through, _)) = next.last() {
             ahead.through = through;
             let (ns, ops): (Vec<i64>, Vec<PendingOp>) = next.into_iter().unzip();
-            let (posted, sealed) = tokio::join!(client.post_ops(&wire, is_mem), client.seal_ops(ops));
+            let (posted, sealed) = tokio::join!(
+                client.post_ops(&wire, is_mem),
+                client.seal_ops_in(&context, ops)
+            );
             match sealed {
                 Ok((state, sealed)) => ahead.add(state, &ns, sealed),
                 Err(e) => ahead_failed = Some(e),
@@ -1339,13 +1321,26 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                         continue;
                     }
                     let one = [(*n, op)];
-                    let single = match client.seal_state(vec![one[0].1.clone()]) {
+                    let single = match client.seal_state(vec![one[0].1.clone()]).await {
                         // Sealed before the chunk's POST: an op the agent
                         // sealed waits for the unlocked check, so a lock
                         // while the chunk was in flight stops it.
                         Ok((now, renamed)) if reusable(sent, &state, &renamed[0], &now) => {
-                            let checked = if sealed_by_agent(sent, &state) { client.confirm_unlocked().await } else { Ok(()) };
-                            checked.map(|()| (now, vec![sealed.clone()]))
+                            let current = if sealed_by_agent(sent, &state) {
+                                client.confirm_sealed(&state).await
+                            } else {
+                                Ok(true)
+                            };
+                            match current {
+                                Ok(true) => Ok((now, vec![sealed.clone()])),
+                                // The kid moved since: sealed again.
+                                Ok(false) => client.seal_ops(vec![one[0].1.clone()]).await.map(
+                                    |(now, ops)| {
+                                        (now, ops.into_iter().map(|(_, wire)| wire).collect())
+                                    },
+                                ),
+                                Err(e) => Err(e),
+                            }
                         }
                         Ok(_) => client.seal_ops(vec![one[0].1.clone()]).await
                             .map(|(now, ops)| (now, ops.into_iter().map(|(_, wire)| wire).collect())),
@@ -1482,8 +1477,13 @@ async fn push_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome
 }
 
 /// Pull cursors are per account (the paired Astation id); see
-/// `memory_cursor_key`.
+/// `memory_cursor_key`. A kid the committed list names for the first time
+/// starts them over (`Store::cursors_for_kids`); a context that can't be
+/// read leaves them, and the pull's own reads report why.
 async fn pull_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome) -> Result<()> {
+    if let Ok(context) = client.context().await {
+        store.cursors_for_kids(client.account(), context.listed_kids())?;
+    }
     let memories = {
         let (fetching, opening) = (client.clone(), client.clone());
         pull_pages(store, out, &memory_cursor_key(client.account()),
@@ -1541,11 +1541,13 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// A fetched page: the cursor it was fetched from, its row count, and its
-/// rows being opened on a task of their own.
+/// A fetched page: the cursor it was fetched from, its row count, its
+/// highest `seq` as the relay sent it, and its rows being opened on a task
+/// of their own.
 struct FetchedPage<R> {
     since: i64,
     len: usize,
+    max: i64,
     opened: AbortOnDrop<std::result::Result<Vec<R>, ApiError>>,
 }
 
@@ -1597,7 +1599,7 @@ impl<R: Send + 'static> PagesInFlight<R> {
                         // a short page or one that doesn't move the cursor.
                         let next = (len >= PULL_LIMIT as usize && max > since).then_some(max);
                         let opened = AbortOnDrop(tokio::spawn(open(rows)));
-                        (Ok(FetchedPage { since, len, opened }), next)
+                        (Ok(FetchedPage { since, len, max, opened }), next)
                     }
                     Err(e) => (Err(e), None),
                 };
@@ -1616,8 +1618,9 @@ impl<R: Send + 'static> PagesInFlight<R> {
 
 /// Pulls one kind's pages from its committed cursor `key`. Each page's rows
 /// and its cursor commit in one transaction, before the page is counted: the
-/// cursor never passes a row that isn't stored, and a page cut short (an
-/// error, a crash) is pulled again whole (upserts are idempotent).
+/// cursor never passes a row that isn't stored, but for one the relay served
+/// in plain text, which a verified host drops unread, and a page cut short
+/// (an error, a crash) is pulled again whole (upserts are idempotent).
 ///
 /// The next page is fetched and opened while this one is applied
 /// (`PagesInFlight`, F2), from the cursor this one ends at. A page's
@@ -1669,7 +1672,7 @@ where
             in_flight = PagesInFlight::start(since, fetch.clone(), open.clone(), seq);
             continue;
         }
-        let len = page.len;
+        let (len, raw_max) = (page.len, page.max);
         let opened = match page.opened().await {
             Ok(opened) => opened,
             Err(e) => {
@@ -1677,8 +1680,12 @@ where
                 return Ok(false);
             }
         };
+        // The cursor passes a row the opening dropped (one the relay served
+        // in plain text: a verified host never reads it), so it never stops
+        // the pull.
         let (max, notes) = store.in_transaction(|| {
             let (max, notes) = apply(store, &opened)?;
+            let max = max.max(raw_max);
             store.set_state(key, max.max(since))?;
             Ok((max, notes))
         })?;
@@ -1722,6 +1729,13 @@ async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx) ->
 
 /// `client = None` means offline: harvest and apply still run locally.
 pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx, opts: &SyncOptions) -> Result<SyncOutcome> {
+    // A client of an unverified device is refused before anything: no
+    // harvest, push, pull or apply. The CLI asks the same gate first
+    // (`cmd::client`) and gives such a device no client, so `run_sync`
+    // only applies the store locally then.
+    if let Some(c) = client {
+        c.require_verified()?;
+    }
     let mut out = SyncOutcome::default();
     // Every run counts, offline too: a refusal for now is "in a row" only
     // across consecutive runs (`apply_batch`).
@@ -1735,7 +1749,7 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
     match client {
         Some(c) => {
             // Never from sealed to plain text within this sync.
-            let c = &c.for_sync();
+            let c = &c.for_sync().await;
             push_all(store, c, &mut out).await?;
             if !out.offline {
                 pull_all(store, c, &mut out).await?;
@@ -2003,6 +2017,124 @@ mod tests {
         }).collect();
         assert_eq!(kinds, vec!["add", "add", "invalidate"]); // v1, v2, then v1's invalidation
         assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, live[0].id);
+    }
+
+    /// After the one-time reset of what earlier builds pulled (review of
+    /// the last round of PR B, M-1): a harvested fact kept because it holds
+    /// its file's text is replaced when the file is edited (invalidated,
+    /// never left live beside its successor), and a file whose fact was
+    /// dropped (its text no longer the file's) is harvested again as new.
+    #[test]
+    fn harvest_after_the_reset_replaces_a_kept_fact_and_takes_a_dropped_ones_file_again() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("knowledge.db");
+        let (kept, dropped) = {
+            let s = Store::open(&db).unwrap();
+            harvest(
+                &s,
+                &[
+                    h("a.md", Scope::Global, "v1 fact"),
+                    h("b.md", Scope::Global, "b fact"),
+                ],
+            );
+            for (n, _) in s.pending().unwrap() {
+                s.ack(n).unwrap();
+            }
+            let id = |file: &str| {
+                s.harvest_get(&format!("{}{}", P, file))
+                    .unwrap()
+                    .unwrap()
+                    .memory_id
+            };
+            let (kept, dropped) = (id("a.md"), id("b.md"));
+            s.set_memory_seq(&kept, 5).unwrap();
+            // A pull replaced b's text since.
+            s.upsert_memory(&Memory {
+                seq: 6,
+                ..valid(&dropped, "the relay's text")
+            })
+            .unwrap();
+            s.test_conn()
+                .execute(
+                    "DELETE FROM sync_state WHERE key = ?1",
+                    [crate::memory::store::RELAY_ROWS_RESET],
+                )
+                .unwrap();
+            (kept, dropped)
+        };
+        let s = Store::open(&db).unwrap();
+        assert!(s.get_memory(&kept).unwrap().is_some());
+        assert!(s.get_memory(&dropped).unwrap().is_none());
+        let sum = harvest(
+            &s,
+            &[
+                h("a.md", Scope::Global, "v2 fact"),
+                h("b.md", Scope::Global, "b fact"),
+            ],
+        );
+        assert_eq!((sum.added, sum.invalidated), (2, 1));
+        let old = s.get_memory(&kept).unwrap().unwrap();
+        assert!(
+            old.invalid_at.is_some(),
+            "the edited file's old fact is invalidated"
+        );
+        let mut live: Vec<String> = s
+            .live_memories()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        live.sort();
+        assert_eq!(live, ["b fact", "v2 fact"]);
+    }
+
+    /// The one-time reset's dropped skill versions are tombstones (review of
+    /// the last round of PR B, M-2): the next apply removes the directory
+    /// Atem wrote for one, and keeps one the user edited (its `.atem-skill`
+    /// marker no longer matches), as for any deleted skill.
+    #[test]
+    fn the_reset_removes_the_skill_directories_atem_wrote_for_dropped_versions() {
+        let td = tempfile::tempdir().unwrap();
+        let (_home, ctx) = test_ctx();
+        std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
+        let db = td.path().join("knowledge.db");
+        let dir = |name: &str| ctx.home.join(".claude/skills").join(name);
+        {
+            let s = Store::open(&db).unwrap();
+            s.put_skill(&Skill {
+                seq: 3,
+                ..skill_v1("pulled", "# pulled", "m2")
+            })
+            .unwrap();
+            s.put_skill(&Skill {
+                seq: 4,
+                ..skill_v1("edited", "# edited", "m2")
+            })
+            .unwrap();
+            s.put_skill(&skill_v1("mine", "# written here", "m1"))
+                .unwrap();
+            apply_all(&s, &ctx).unwrap();
+            assert!(dir("pulled").join("SKILL.md").exists());
+            std::fs::write(dir("edited").join("SKILL.md"), "# my edit").unwrap();
+            s.test_conn()
+                .execute(
+                    "DELETE FROM sync_state WHERE key = ?1",
+                    [crate::memory::store::RELAY_ROWS_RESET],
+                )
+                .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        apply_all(&s, &ctx).unwrap();
+        assert!(!dir("pulled").exists(), "removed");
+        assert_eq!(
+            std::fs::read_to_string(dir("edited").join("SKILL.md")).unwrap(),
+            "# my edit",
+            "kept"
+        );
+        assert!(
+            dir("mine").join("SKILL.md").exists(),
+            "this machine's own version kept"
+        );
     }
 
     #[test]
@@ -2355,11 +2487,10 @@ mod tests {
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(out.relay_error, "{:?}", out.notes);
         assert_eq!(out.pushed, 10, "{:?}", out.notes);
-        // An unverified device (this client) sends plain: told to verify.
-        let why = "(this device isn't verified, so it sends without end-to-end encryption, and the account encrypts)";
+        let why = "(the account's encryption mode or key is changing)";
         assert_eq!(out.notes, vec![
-            format!("relay refused memory mem_port 8765 for now: {} {why}; it stays queued and is sent sealed once this device is verified: run `atem pair verify` (see `atem status`).", FOR_NOW[0]),
-            format!("relay refused skill skill3 v1 for now: {} {why}; it stays queued and is sent sealed once this device is verified: run `atem pair verify` (see `atem status`).", FOR_NOW[1]),
+            format!("relay refused memory mem_port 8765 for now: {} {why}; it stays queued and is sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected.", FOR_NOW[0]),
+            format!("relay refused skill skill3 v1 for now: {} {why}; it stays queued and is sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected.", FOR_NOW[1]),
         ]);
         let left: Vec<_> = queued.iter().filter(|(_, op)| match op {
             PendingOp::AddMemory { memory } => memory.content == "port 8765",
@@ -2525,13 +2656,6 @@ mod tests {
         let notes = sync_round(&s, &sent, &[refused(FOR_NOW[0])], &new_key);
         assert!(notes[0].contains(" for now: "), "{notes:?}");
         assert_eq!(s.refused_for_now(n).unwrap().count, 1);
-        // An unverified device's refusal ends the run and never counts.
-        let unverified = SealState::for_test(crate::memory::crypto::EncryptionMode::Off, None, false);
-        let as_unverified = OpResult { mode_refusal: ModeRefusal::Unverified, ..refused(FOR_NOW[0]) };
-        for _ in 0..2 * REFUSED_FOR_NOW_SYNCS {
-            sync_round(&s, &sent, std::slice::from_ref(&as_unverified), &unverified);
-        }
-        assert_eq!(s.refused_for_now(n).unwrap(), RefusedRun::default());
         assert_eq!(s.pending().unwrap(), sent);
     }
 
@@ -2760,14 +2884,14 @@ mod tests {
         (td, ctx)
     }
 
-    /// Keys in a profile that doesn't exist (unverified: encryption off),
-    /// never the user's.
+    /// The tests' plain baseline (`plain_for_test`: encryption off), in a
+    /// profile that doesn't exist, never the user's. The sync's logic is
+    /// tested on it; an unverified device syncs nothing.
     fn client(base: &str, account: &str) -> KnowledgeClient {
         let nowhere = std::env::temp_dir().join(format!("atem-sync-{}", uuid::Uuid::new_v4()));
         let paths = crate::paths::CredPaths::in_dir(&nowhere);
-        let agent = std::sync::Arc::new(crate::memory::cred_agent::test_agent(&paths));
         KnowledgeClient::new(base.to_string(), "inst".into(), "sess".into(), account.into())
-            .with_encryption(paths, agent)
+            .plain_for_test(paths)
     }
 
     fn queue_memories(s: &Store, contents: &[&str]) {

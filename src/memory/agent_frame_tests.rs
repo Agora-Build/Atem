@@ -629,24 +629,27 @@ fn every_refusal_over_a_frame_is_the_one_a_json_line_gets() {
         &seal,
         crate::memory::account_keys::MISSING_KEY,
     );
-    device.state(EncryptionMode::Off, None);
+    // K rotation v2: a new current kid whose K came before any state.
+    crate::memory::fake_astation::make_current(&device.paths, &device.server.astation, "fedcba98");
+    let grant = device.grant("fedcba98", [5; 32]);
+    device.agent.key_put(None, &[grant]).unwrap();
     same(
-        "encryption off",
+        "a held key with no state",
         ASTATION_ID,
         &seal,
-        crate::memory::account_keys::ENCRYPTION_OFF,
+        crate::memory::account_keys::WAITING_FOR_STATE,
     );
-    device.state(EncryptionMode::On, Some(KID));
-    let mut store: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&device.paths.trust).unwrap()).unwrap();
-    store["astations"][ASTATION_ID]["account_state"]["statement"] = "not base64!".into();
+    let kept = std::fs::read(&device.paths.trust).unwrap();
+    let mut store: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    store["keys"] = "not a key book".into();
     std::fs::write(&device.paths.trust, serde_json::to_vec(&store).unwrap()).unwrap();
     same(
-        "a stored state that doesn't decode",
+        "a key book that doesn't read",
         ASTATION_ID,
         &seal,
-        "not base64",
+        "the key book in cred/state.json doesn't read",
     );
+    std::fs::write(&device.paths.trust, kept).unwrap();
     device.agent.lock_keys().unwrap();
     same(
         "a locked agent",
@@ -654,7 +657,7 @@ fn every_refusal_over_a_frame_is_the_one_a_json_line_gets() {
         &seal,
         crate::memory::cred_agent::LOCKED,
     );
-    // No signed state at all.
+    // No key at all (no K backup in the device list).
     let fresh = UnlockedDevice::new(&dir.path().join("fresh"));
     let socket = sock(&dir.path().join("fresh-run"));
     serve_on_thread(&socket, fresh.agent.clone(), true, None);
@@ -663,7 +666,10 @@ fn every_refusal_over_a_frame_is_the_one_a_json_line_gets() {
     assert_eq!(framed.traffic().frames(), 1);
     let by_line = error_of(CredAgentClient::at(socket).crypt(ASTATION_ID, seal()));
     assert_eq!(by_frame, by_line);
-    assert!(by_frame.contains("signed encryption state"), "{by_frame}");
+    assert!(
+        by_frame.contains(crate::memory::account_keys::NO_KEY_YET),
+        "{by_frame}"
+    );
 }
 
 /// `atem cred-agent` with only HOME, XDG_RUNTIME_DIR and PATH (temp dirs).
@@ -687,7 +693,7 @@ fn real_agent_process(home: &Path, run: &Path, log: &Path) -> super::tests::Reap
 #[test]
 fn the_real_agent_seals_opens_and_hashes_over_frames() {
     use crate::memory::device_keys::DeviceKeys;
-    use crate::memory::fake_astation::{ACCOUNT, DEVICE_ID, pin, set_state};
+    use crate::memory::fake_astation::{pin, set_state};
     use crate::memory::statements::FakeAstation;
     let dir = short_dir();
     let (home, run) = (dir.path().join("h"), dir.path().join("r"));
@@ -701,21 +707,21 @@ fn the_real_agent_seals_opens_and_hashes_over_frames() {
     keys.save_to(&paths.device_keys).unwrap();
     let astation = FakeAstation::new();
     pin(&paths, &astation, &keys, false);
+    crate::memory::fake_astation::custodian_list(&paths, &astation);
     set_state(&paths, &astation, EncryptionMode::On, Some(KID), 2);
     let _agent = real_agent_process(&home, &run, &dir.path().join("agent.log"));
     let lines = CredAgentClient::for_paths(&paths, Some(run.clone().into_os_string()), None);
     assert!(eventually(|| lines
         .status()
         .is_ok_and(|status| status.unlocked)));
-    let grant = crate::memory::grant::seal_k_grant(
+    let grant = crate::memory::fake_astation::signed_grant(
+        &paths,
         &astation,
-        ACCOUNT,
-        DEVICE_ID,
         keys.device_pub(),
         KID,
         [7; 32],
     );
-    lines.install_grant(ASTATION_ID, &grant).unwrap();
+    lines.key_put(None, &[grant]).unwrap();
     let build = lines.status().unwrap().build;
     let framed =
         CredAgentClient::for_paths(&paths, Some(run.into_os_string()), None).checking_build(&build);

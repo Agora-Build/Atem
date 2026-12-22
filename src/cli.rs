@@ -1317,6 +1317,11 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
     // Tier-2 gate: Astation is the control plane, so vault needs an active
     // pairing session. Also resolves relay base + client id + session.
     let paired = crate::auth::require_pairing("Atem Vault")?;
+    // An unverified device syncs nothing, the vault included.
+    crate::memory::crypto::require_verified(
+        &crate::paths::CredPaths::default_paths(),
+        &paired.astation_id,
+    )?;
     let client_id = crate::config::AtemConfig::ensure_instance_id();
     let client = VaultClient::new(
         paired.relay_base,
@@ -1429,6 +1434,13 @@ fn unpair_profile(
 ) -> Result<Vec<String>> {
     let (_, mut notices) = crate::pairing::unpair_with_notices(src)?;
     // Unpaired from here on: what happens to revoked keys is only reported.
+    // The account keys' book and retired kids go too: the next pairing
+    // starts them fresh (K rotation v2; review 1 of PR B, I2).
+    if src.paths.cred.trust.exists()
+        && let Err(error) = crate::memory::verification::reset_key_state(&src.paths.cred)
+    {
+        notices.push(format!("Couldn't reset the account key book: {error:#}"));
+    }
     match crate::memory::verification::set_aside_revoked_keys(&src.paths.cred, agent) {
         Ok(Some(notice)) => notices.push(notice),
         Ok(None) => {}
@@ -2472,9 +2484,6 @@ mod tests {
             unlock_auth_pub: "u".into(),
             safety_code: "MN3H-A74N-FJE4".into(),
             transcript: String::new(),
-            epoch_floor: 0,
-            account_state: None,
-            account_epoch: 0,
         };
         let mut store = serde_json::json!({
             "version": 1,

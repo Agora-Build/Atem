@@ -333,8 +333,8 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
   go to it, not to the general handler. When no operation is active, or after
   it ended (success, refusal, Touch ID timeout, client gone), such messages
   are dropped with a log line; a late `deviceVerified` is never applied.
-  `encryptionMode`/`keyGrant` keep their current handling (held during
-  verification, applied after).
+  The retired key messages (`encryptionMode`, `keyGrant`, K rotation v2)
+  are dropped with one runtime.log line per kind per socket.
 - **Client gone.** If the CLI disconnects or is interrupted mid-operation, the
   runtime ends it as a failure: device verification sends `verifyAbort`
   (as `atem pair` does today); the saved pairing stays.
@@ -345,8 +345,8 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
   operation: the link counts as down only once what it read was handled. So
   a `deviceVerified` followed by the Station's 1013 close (it asks a
   re-verified host to prove its route under the new device list) is applied
-  and the verification succeeds; only its tail (`keyRequest`)
-  warns on the closed socket. When that certificate came over the relay, the
+  and the verification succeeds (K rotation v2: it has no tail on the link;
+  a host lacking `K` asks the managers with its `key_needed` hint). When that certificate came over the relay, the
   next connect attempt (its local step too) waits until the operation ended
   and the next pass read the list it pinned, at most 10 s, and that 1013
   close skips the 30 s short-link backoff.

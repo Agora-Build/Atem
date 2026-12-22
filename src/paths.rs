@@ -166,6 +166,12 @@ pub struct CredPaths {
     /// rewrite of that file by a build that drops the state never pulls an
     /// epoch back.
     pub custody_floor: PathBuf,
+    /// `retired_kids.json`: the account keys an applied `on` retired, per
+    /// data account (K rotation v2, `memory::retired_kids`), only ever
+    /// grown, under `state.lock`, written before the key book in
+    /// `state.json`, so a book rolled back, lost or replaced never opens a
+    /// retired kid again.
+    pub retired_kids: PathBuf,
 }
 
 impl CredPaths {
@@ -187,6 +193,7 @@ impl CredPaths {
             agent_log: dir.join("agent.log"),
             trust_gen_floor: dir.join("trust_gen_floor"),
             custody_floor: dir.join("custody_floor"),
+            retired_kids: dir.join("retired_kids.json"),
             dir,
         }
     }

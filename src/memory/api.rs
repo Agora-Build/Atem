@@ -62,7 +62,8 @@ pub fn op_to_wire(op: &PendingOp) -> Value {
         PendingOp::AddMemory { memory } => json!({"op": "add", "memory": memory}),
         PendingOp::DeleteMemory { id } => json!({"op": "delete", "id": id}),
         PendingOp::InvalidateMemory { id, invalid_at, superseded_by } => json!({"op": "invalidate", "id": id, "invalid_at": invalid_at, "superseded_by": superseded_by}),
-        // Plain: sent as it is only while the account's mode permits it.
+        // Plain: the tests' plain baseline only (no production context is
+        // `off`; `encrypted_ops` seals every push).
         PendingOp::PushSkill { skill, base_version } => json!({"op": "push", "skill": skill_wire::plain_skill(skill), "base_version": base_version}),
         PendingOp::DeleteSkill { scope, project, name } => json!({"op": "delete", "scope": scope, "project": project, "name": name}),
         PendingOp::PurgeSkill { scope, project, name, versions } => json!({"op": "purge", "scope": scope, "project": project, "name": name, "versions": versions}),
@@ -193,17 +194,11 @@ pub enum ModeRefusal {
     /// Not judged (its batch's wire wasn't at hand): for now.
     #[default]
     NotJudged,
-    /// Sealed, or sent plain under a signed off or disabling state: the
-    /// account's mode or key on the Station isn't the one Atem sealed under
-    /// (a mode change, a rotation, a migration racing the push). For now.
+    /// Sealed: the account's mode or key on the Station isn't the one Atem
+    /// sealed under (a rotation, a migration racing the push). For now.
     Changing,
-    /// Sent plain by a device that isn't verified, to an account the Station
-    /// encrypts. For now: it goes sealed once this device is verified.
-    Unverified,
-    /// The op's own value can never pass while the state lasts (a plain
-    /// value that starts like a sealed one while the account is off, or a
-    /// project kept under an earlier key's hash): refused for good, why
-    /// given.
+    /// The op's own value can never pass while the state lasts (a project
+    /// kept under an earlier key's hash): refused for good, why given.
     Own(String),
 }
 
@@ -329,6 +324,9 @@ pub struct KnowledgeClient {
     encryption_with: Option<(crate::paths::CredPaths, std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>)>,
     /// Set for one sync (`for_sync`), shared by its clones.
     sync_floor: Option<std::sync::Arc<std::sync::Mutex<SyncFloor>>>,
+    /// The tests' plain baseline (`plain_for_test`).
+    #[cfg(test)]
+    plain_for_test: Option<crate::paths::CredPaths>,
 }
 
 /// Why a sync that started encrypted stops when the account's state would
@@ -346,8 +344,8 @@ struct SyncFloor {
 impl SyncFloor {
     /// Admits a state just read (whether it encrypts, and its data account),
     /// or refuses one that would switch the sync to plain text: not
-    /// encrypting (off, disabling, an unverified device), or another data
-    /// account. A state with no signed account state never gets here (it is
+    /// encrypting (only the tests' plain baseline: an unverified device gets
+    /// no context at all), or another data account. A state with no signed account state never gets here (it is
     /// an error already).
     fn admit(&mut self, encrypts: bool, data_account: &str) -> Result<(), ApiError> {
         match &self.encrypted_for {
@@ -459,12 +457,6 @@ impl SealState {
         matches!(self.mode, EncryptionMode::Enabling | EncryptionMode::On)
     }
 
-    /// Whether this device is verified with the account's Astation (an
-    /// unverified one is `off` whatever the account's mode).
-    pub fn verified(&self) -> bool {
-        self.verified
-    }
-
     /// The state as one string (mode, key, data account, verification), to
     /// tell whether two refusals for now came under the same state
     /// (`sync::apply_batch`).
@@ -503,23 +495,47 @@ impl KnowledgeClient {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             encryption_with: None,
             sync_floor: None,
+            #[cfg(test)]
+            plain_for_test: None,
         }
+    }
+
+    /// The tests' plain baseline: every context `off`
+    /// (`EncryptionContext::plain_for_test`); an unverified device gets none.
+    #[cfg(test)]
+    pub(crate) fn plain_for_test(mut self, paths: crate::paths::CredPaths) -> Self {
+        self.plain_for_test = Some(paths);
+        self
+    }
+
+    /// The one gate for relay data (`crypto::require_verified`) for this
+    /// client's profile: an unverified device syncs nothing.
+    pub fn require_verified(&self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self.plain_for_test.is_some() {
+            return Ok(());
+        }
+        let paths = match &self.encryption_with {
+            Some((paths, _)) => paths.clone(),
+            None => crate::paths::CredPaths::default_paths(),
+        };
+        crate::memory::crypto::require_verified(&paths, &self.astation_id)
     }
 
     /// This client for one sync, which never switches from sealed to plain
     /// text: once the sync has read the account's state as encrypting (`on`
     /// or `enabling`: at its start, here, or at any seal or open since),
-    /// every later read of a state that would send or accept plain text
-    /// (off, disabling, this device unverified, another data account) fails
-    /// with `NO_PLAIN_AFTER_SEALED`, so nothing more is sealed, sent, opened
-    /// or acked. The state is read again at each chunk and page as before
-    /// (a new key is followed). A sync that starts with encryption off, and
-    /// never sees it encrypting, is unchanged.
-    pub fn for_sync(&self) -> Self {
+    /// every later read of a state that would send or accept plain text (the
+    /// tests' plain baseline, or another data account) fails with
+    /// `NO_PLAIN_AFTER_SEALED`, so nothing more is sealed, sent, opened or
+    /// acked; this device's verification removed fails every read with
+    /// `NOT_VERIFIED`. The state is read again at each chunk and page as
+    /// before (a new key is followed).
+    pub async fn for_sync(&self) -> Self {
         let client = Self { sync_floor: Some(Default::default()), ..self.clone() };
         // The state it starts under; one that can't be read latches nothing
         // (every later read fails the same way).
-        let _ = client.encryption();
+        let _ = client.encryption().await;
         client
     }
 
@@ -557,14 +573,41 @@ impl KnowledgeClient {
         Ok(resp)
     }
 
-    /// The account's encryption state now (read at every seal and open);
-    /// during a sync, admitted by its `SyncFloor` first.
-    fn encryption(&self) -> Result<EncryptionContext, ApiError> {
-        let encryption = if let Some((paths, agent)) = &self.encryption_with {
-            EncryptionContext::for_astation_with(&self.astation_id, paths, agent.clone())
-        } else {
-            EncryptionContext::for_astation(&self.astation_id)
-        }
+    /// The account's encryption state now (read at every seal and open,
+    /// through the per-process memo of what counts), built off the async
+    /// thread (the agent's socket); during a sync, admitted by its
+    /// `SyncFloor` first.
+    async fn encryption(&self) -> Result<EncryptionContext, ApiError> {
+        self.encryption_as(false).await
+    }
+
+    /// [`KnowledgeClient::encryption`] with `live`: what counts asked of the
+    /// agent now, never the memo (the check before a POST of ops sealed
+    /// ahead).
+    async fn encryption_as(&self, live: bool) -> Result<EncryptionContext, ApiError> {
+        let astation_id = self.astation_id.clone();
+        let with = self.encryption_with.clone();
+        #[cfg(test)]
+        let plain = self.plain_for_test.clone();
+        let encryption = crate::memory::cred_agent::blocking(move || {
+            #[cfg(test)]
+            if let Some(paths) = plain {
+                return Ok(EncryptionContext::plain_for_test(&astation_id, &paths));
+            }
+            let (paths, agent) = match with {
+                Some(with) => with,
+                None => (
+                    crate::paths::CredPaths::default_paths(),
+                    crate::memory::cred_agent::default_agent(),
+                ),
+            };
+            if live {
+                EncryptionContext::for_astation_live(&astation_id, &paths, agent)
+            } else {
+                EncryptionContext::for_astation_with(&astation_id, &paths, agent)
+            }
+        })
+        .await
         .map_err(ApiError::from)?;
         if let Some(floor) = &self.sync_floor {
             floor.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -577,10 +620,28 @@ impl KnowledgeClient {
     /// would be sealed now (`named_ops`; project_names.json is read only
     /// when some op has a project pulled as a hash). An op sealed earlier
     /// goes out as sealed only while both are unchanged (`sync::reusable`).
-    pub fn seal_state(&self, ops: Vec<PendingOp>) -> Result<(SealState, Vec<PendingOp>), ApiError> {
-        let encryption = self.encryption()?;
-        let named = named_ops(&encryption, ops)?;
-        Ok((SealState::of(&encryption), named))
+    pub async fn seal_state(
+        &self,
+        ops: Vec<PendingOp>,
+    ) -> Result<(SealState, Vec<PendingOp>), ApiError> {
+        let encryption = self.encryption().await?;
+        self.seal_state_in(&encryption, ops)
+    }
+
+    /// The context a push group's steps share (`seal_state_in`,
+    /// `seal_ops_in`): one per group, not one per step.
+    pub async fn context(&self) -> Result<EncryptionContext, ApiError> {
+        self.encryption().await
+    }
+
+    /// [`KnowledgeClient::seal_state`] under `encryption`.
+    pub fn seal_state_in(
+        &self,
+        encryption: &EncryptionContext,
+        ops: Vec<PendingOp>,
+    ) -> Result<(SealState, Vec<PendingOp>), ApiError> {
+        let named = named_ops(encryption, ops)?;
+        Ok((SealState::of(encryption), named))
     }
 
     /// `ops` in their wire form, sealed while the account is encrypted, and
@@ -589,8 +650,17 @@ impl KnowledgeClient {
     /// Ops planned with `seal_cost` to fit one batch are one `Crypt` request
     /// per step.
     pub async fn seal_ops(&self, ops: Vec<PendingOp>) -> Result<(SealState, Vec<(PendingOp, Value)>), ApiError> {
-        let encryption = self.encryption()?;
-        let state = SealState::of(&encryption);
+        let encryption = self.encryption().await?;
+        self.seal_ops_in(&encryption, ops).await
+    }
+
+    /// [`KnowledgeClient::seal_ops`] under `encryption`.
+    pub async fn seal_ops_in(
+        &self,
+        encryption: &EncryptionContext,
+        ops: Vec<PendingOp>,
+    ) -> Result<(SealState, Vec<(PendingOp, Value)>), ApiError> {
+        let state = SealState::of(encryption);
         let sealed = encryption.blocking(move |encryption| {
             let ops = named_ops(encryption, ops)?;
             let wire = encrypted_ops(encryption, &ops)?;
@@ -600,15 +670,21 @@ impl KnowledgeClient {
     }
 
     /// Before ops sealed by an earlier request are sent: the cred agent is
-    /// still unlocked (a status on the shared connection), so a lock stops a
-    /// push within one POST, as when each chunk was sealed just before its
-    /// POST. Nothing to confirm while the account isn't encrypting.
-    pub async fn confirm_unlocked(&self) -> Result<(), ApiError> {
-        let encryption = self.encryption()?;
+    /// still unlocked (what counts, read again: one `KeyStatus` on the
+    /// shared connection), so a lock stops a push within one POST, as when
+    /// each chunk was sealed just before its POST; and the state they were
+    /// sealed under (`sealed_under`'s mode and kid) still counts (K rotation
+    /// v2): `false` when the current kid or its state moved since, and they
+    /// are sealed again, never sent under an older kid. Nothing to confirm
+    /// while the account isn't encrypting.
+    pub async fn confirm_sealed(&self, sealed_under: &SealState) -> Result<bool, ApiError> {
+        let encryption = self.encryption_as(true).await?;
         if !encryption.should_encrypt() {
-            return Ok(());
+            return Ok(true);
         }
-        encryption.blocking(|encryption| encryption.confirm_unlocked()).await.map_err(ApiError::from)
+        encryption
+            .confirm_sealed_under(sealed_under.mode, sealed_under.kid.as_deref())
+            .map_err(ApiError::from)
     }
 
     /// POSTs ops in their wire form (`seal_ops`) as one batch.
@@ -645,7 +721,7 @@ impl KnowledgeClient {
     /// plain text is refused while encryption is on, and a well-formed
     /// project hash this Atem can't name stays as it is (unresolved).
     pub async fn open_memories(&self, rows: Vec<Memory>) -> Result<Vec<Memory>, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         encryption.blocking(move |encryption| encryption.decrypt_pulled_memories(rows)).await.map_err(ApiError::from)
     }
 
@@ -667,7 +743,7 @@ impl KnowledgeClient {
     /// `open_memories`, and a row whose files don't open here is held, not
     /// the page. `names`: project_names.json, read once for the pull.
     pub async fn open_skills(&self, rows: Vec<Skill>, names: std::sync::Arc<std::sync::OnceLock<crate::memory::project_names::ProjectNames>>) -> Result<Vec<PulledSkill>, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         encryption.blocking(move |encryption| encryption.open_pulled_skills(rows, &names)).await.map_err(ApiError::from)
     }
 
@@ -700,13 +776,13 @@ impl KnowledgeClient {
     /// recording `current` (the checkout a sync runs in) and the projects it
     /// knows first. See `EncryptionContext::learn_project_names`.
     pub async fn learn_project_names(&self, hashes: Vec<String>, current: Option<String>) -> Result<ProjectNaming, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         encryption.blocking(move |encryption| encryption.learn_project_names(&hashes, current.as_deref())).await.map_err(ApiError::from)
     }
 
     /// A skill's history, newest first (no files).
     pub async fn skill_versions(&self, scope: Scope, project: &str, name: &str) -> Result<Vec<SkillVersionInfo>, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let project = project.to_string();
         let project = encryption.blocking(move |encryption| encryption.wire_project(&project)).await.map_err(ApiError::from)?;
         let req = skill_versions_request(&self.base, &self.client_id, scope, &project, name);
@@ -717,7 +793,7 @@ impl KnowledgeClient {
     /// One version with its files. 404 unknown (the Station's "no such skill
     /// version"), 410 purged (as `ApiError::Http`).
     pub async fn skill_version(&self, scope: Scope, project: &str, name: &str, version: i64) -> Result<Skill, ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let project = project.to_string();
         let project = encryption.blocking(move |encryption| encryption.wire_project(&project)).await.map_err(ApiError::from)?;
         let req = skill_version_request(&self.base, &self.client_id, scope, &project, name, version);
@@ -729,12 +805,15 @@ impl KnowledgeClient {
     /// Read every returned historical row back and authenticate its migrated
     /// fields, page by page, each page checked while the next one is fetched.
     pub async fn verify_encryption_migration(&self) -> Result<(), ApiError> {
-        let encryption = self.encryption()?;
+        let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| ApiError::Encryption("migration key is missing".into()))?;
         let encryption = &encryption;
         self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
+                // A row the relay served in plain text, or under a retired
+                // or unlisted kid, is never read (the migration skipped it).
+                let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(row)).collect();
                 for row in &page {
                     for (value, prefix) in [(&row.content, "e1"), (&row.project, "h1"), (&row.content_hash, "h1")] {
                         crate::memory::migration::verify_field(value, prefix, context.mode, &kid)?;
@@ -747,17 +826,14 @@ impl KnowledgeClient {
         self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
+                let page: Vec<Skill> = page.into_iter().filter(|row| !context.skips_skill(row)).collect();
                 for row in &page {
                     for value in [&row.project, &row.content_hash] {
                         crate::memory::migration::verify_field(value, "h1", context.mode, &kid)?;
                     }
                     for (path, content) in &row.files {
                         crate::memory::migration::verify_field(path, "e1", context.mode, &kid)?;
-                        if context.mode == EncryptionMode::Enabling {
-                            crate::memory::migration::verify_field(std::str::from_utf8(content)?, "e1", context.mode, &kid)?;
-                        } else if let Ok(content) = std::str::from_utf8(content) {
-                            crate::memory::migration::verify_field(content, "e1", context.mode, &kid)?;
-                        }
+                        crate::memory::migration::verify_field(std::str::from_utf8(content)?, "e1", context.mode, &kid)?;
                     }
                 }
                 context.decrypt_skills(page)?;
@@ -799,8 +875,8 @@ impl KnowledgeClient {
     /// allocate fresh sequence values, so interleaving pull and rewrite could
     /// otherwise keep rediscovering our own migration writes.
     pub async fn migrate_encryption(&self) -> Result<(), ApiError> {
-        let encryption = self.encryption()?;
-        if !matches!(encryption.mode, EncryptionMode::Enabling | EncryptionMode::Disabling) {
+        let encryption = self.encryption().await?;
+        if encryption.mode != EncryptionMode::Enabling {
             return Ok(());
         }
 
@@ -825,18 +901,40 @@ impl KnowledgeClient {
             skills.extend(page);
             if count < PULL_LIMIT as usize { break; }
         }
+        // Only rows sealed under an older listed kid that isn't retired are
+        // sealed again: a row the relay served in plain text, or under a
+        // retired or unlisted kid, is skipped, never read or sealed
+        // (encryption is the only mode), and one already under the counting
+        // kid is left as it is (re-review 2 of PR B, I-1 (a): a rewrite gets
+        // a fresh `seq` every host pulls again). The read-back checks the
+        // sealed ones.
+        let mut memories = encryption.without_unreadable(
+            memories,
+            "memory rows",
+            EncryptionContext::unreadable_memory,
+        );
+        let mut skills = encryption.without_unreadable(
+            skills,
+            "skill versions",
+            EncryptionContext::unreadable_skill,
+        );
+        if let Some(kid) = encryption.kid.as_deref() {
+            memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
+            skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
+        }
 
-        let enabling = encryption.mode == EncryptionMode::Enabling;
         let none = Cost::default();
         self.rewrite_all(&encryption, memories, Rewrite::Memory,
-            |row| [memory_open_cost(row), if enabling { memory_seal_cost(row) } else { none }, none],
+            |row| [memory_open_cost(row), memory_seal_cost(row), none],
             rewritten_memories).await?;
         self.rewrite_all(&encryption, skills, Rewrite::Skills,
             |row| {
-                let [paths, files] = if enabling { skill_seal_cost(row) } else { [none; 2] };
+                let [paths, files] = skill_seal_cost(row);
                 [skill_open_cost(row), paths, files]
             },
-            rewritten_skills).await
+            rewritten_skills,
+        )
+        .await
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST, in order.
@@ -876,7 +974,9 @@ impl KnowledgeClient {
                 return Err(ApiError::Encryption("a migration batch lost rows".into()));
             }
             if !prepared_now {
-                encryption.blocking(|encryption| encryption.confirm_unlocked()).await?;
+                encryption
+                    .blocking(|encryption| encryption.confirm_current())
+                    .await?;
             }
             let ops: Vec<Value> = ready.drain(..end - sent).collect();
             // Prepare the next group while this POST is in flight, once what is
@@ -903,10 +1003,15 @@ impl KnowledgeClient {
 }
 
 /// The migration's rewrite ops for memory rows: opened, then sealed again
-/// while enabling.
+/// under the counting `enabling` state's kid. `raw` and what opens pair by
+/// position, so they must be as many (the caller dropped what doesn't
+/// open): a mismatch would write one row's content under another's id.
 fn rewritten_memories(encryption: &EncryptionContext, raw: Vec<Memory>) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(encryption.mode == EncryptionMode::Enabling, "a migration seals only under `enabling`");
     let plain = encryption.decrypt_memories(raw.clone())?;
-    let desired = if encryption.mode == EncryptionMode::Enabling { encryption.encrypt_memories(plain)? } else { plain };
+    anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
+    let desired = encryption.encrypt_memories(plain)?;
+    anyhow::ensure!(desired.len() == raw.len(), "a migration batch lost rows");
     Ok(raw.iter().zip(desired).map(|(old, desired)| json!({
         "op": "rewrite",
         "id": old.id,
@@ -917,18 +1022,20 @@ fn rewritten_memories(encryption: &EncryptionContext, raw: Vec<Memory>) -> anyho
 }
 
 /// The migration's rewrite ops for skill rows: opened, then sealed again
-/// while enabling (`e1-text`); plain while disabling (`base64`, which the
-/// mode permits).
+/// under the counting `enabling` state's kid (`e1-text`). `raw` and what
+/// opens pair by position (see `rewritten_memories`).
 fn rewritten_skills(encryption: &EncryptionContext, raw: Vec<Skill>) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(
+        encryption.mode == EncryptionMode::Enabling,
+        "a migration seals only under `enabling`"
+    );
     let plain = encryption.decrypt_skills(raw.clone())?;
-    let enabling = encryption.mode == EncryptionMode::Enabling;
-    let desired = if enabling { encryption.encrypt_skills(plain)? } else { plain };
+    anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
+    let desired = encryption.encrypt_skills(plain)?;
+    anyhow::ensure!(desired.len() == raw.len(), "a migration batch lost rows");
     raw.iter().zip(desired).map(|(old, desired)| {
-        let (encoding, files) = if enabling {
-            (skill_wire::FilesEncoding::E1Text, skill_wire::sealed_files(&desired.files)?)
-        } else {
-            (skill_wire::FilesEncoding::Base64, skill_wire::plain_files(&desired.files))
-        };
+        let (encoding, files) =
+            (skill_wire::FilesEncoding::E1Text, skill_wire::sealed_files(&desired.files)?);
         Ok(json!({
             "op": "rewrite",
             "scope": desired.scope,
@@ -1022,8 +1129,8 @@ mod tests {
         assert_eq!(purge_one["versions"], json!([2]));
     }
 
-    /// Once a sync read an encrypting state, a state that isn't (off,
-    /// disabling, unverified) or names another data account is refused; a
+    /// Once a sync read an encrypting state, a state that isn't (the tests'
+    /// plain baseline) or names another data account is refused; a
     /// new key under the same account is not a switch. Before that, a sync
     /// that started off goes on as it did.
     #[test]

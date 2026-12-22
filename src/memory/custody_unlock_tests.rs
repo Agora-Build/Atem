@@ -65,7 +65,6 @@ struct CustodianLink {
     requests: Vec<(SignedWire, String)>,
     /// Everything else sent.
     other: Vec<AstationMessage>,
-    printed: Vec<String>,
     /// With nothing queued, `recv` ends (the connection closed) instead of
     /// waiting.
     closes: bool,
@@ -83,7 +82,6 @@ impl CustodianLink {
             inbox: VecDeque::new(),
             requests: Vec::new(),
             other: Vec::new(),
-            printed: Vec::new(),
             closes: false,
             on_request: None,
             refuses_sends: false,
@@ -114,9 +112,8 @@ impl AstationLink for CustodianLink {
             run();
         }
         // Unrelated traffic arrives before every answer, as on the socket.
-        self.inbox.push_back(AstationMessage::EncryptionMode {
-            account_state: None,
-        });
+        self.inbox
+            .push_back(AstationMessage::CredentialProjectListRequest);
         let answer = |custodian: &FakeCustodian| custodian.answer(&request).message();
         match self.script.pop_front().unwrap_or(Script::Answer) {
             Script::Answer => self.inbox.push_back(answer(&self.custodian)),
@@ -151,14 +148,6 @@ impl AstationLink for CustodianLink {
             None if self.closes => None,
             None => std::future::pending().await,
         }
-    }
-
-    async fn apply_encryption(&mut self, _: &AstationMessage) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    fn print(&mut self, _: PrintLevel, text: &str) {
-        self.printed.push(text.into());
     }
 }
 

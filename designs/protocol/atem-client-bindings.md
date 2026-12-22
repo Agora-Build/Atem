@@ -1512,8 +1512,8 @@ FFI's `tests/account_key.rs` and the suites.
 host in the FFI's `tests/no_lock_during_signing.rs` (refused without
 `host.keys`, a `key_info` read, a put's results, a `key_info` naming
 another device refused and the channel closed), as do
-`sign_key_statement` (a state's fresh confirmation and a grant's routine
-signature while another thread reads the same log) and `KeyHint.open`
+`sign_key_statement` (a state's and a grant's routine signatures, no
+confirmation, while another thread reads the same log) and `KeyHint.open`
 (while another thread reads the log and offers the hint to a book).
 
 ### Control records (delegated host work)
@@ -1810,12 +1810,12 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `StationBinding` | a native manager's Station binding proof (`atem-station-binding`, §2 "A manager's Station binding proof"): it decides which Agora.Build account's state controls whether a Station serves this account's hosts; the body is the Station's challenge, checked by the core (show the Station, the action, the R9 account, the Agora.Build account in `subject`, for a transfer the old owner too, and that line) | fresh, every time: never the 5-minute reuse |
   | `Credentials` | a manager's account Credentials statement (`atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, §2 "Account Credentials"), signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()` and what the app knows: the scope, the names, what changes; for a grant, the host and the scope); one confirmation may cover one write's statements | fresh, every time: never a cached approval |
   | `UnlockGrant` | a custodian's unlock grant (`atem-unlock-grant-v2`, §2 "Unlock custody (#234)"): one host's storage key released to one unlock request, signed over its fields by the custodian's P-256 `auth_key`; `body_json` always present (refuse an `UnlockGrant` request without it): the statement's fields, `confirmations` (`["fresh"]`, or `["fresh","stale_key"]`) and for a copy beyond W `stale_key{days, host, date}`. Ask each confirmation in order and sign only once each was given: the stale-key one is distinct, after the first, states the key's age in days, the host and the date (normative; the wording is the app's: "If <host> was used after <date>, deny and reset it"), never remembered, batched or reused | fresh, every time: never the 5-minute reuse, never in the background or a notification extension |
-  | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): show the kid and the mode from `KeyStatementRequest.statement()` | fresh, every time |
-  | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine (Atem's proposal, open on #234): it hands a key the account already shares to a host the device list holds current, so the Mac may sign it in the background; a phone signs it in the foreground |
+  | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): the kid and the mode are `KeyStatementRequest.statement()` | routine (owner decision 2026-12-20, #234): no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
+  | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine (owner decision 2026-12-20, #234): it hands a key the account already shares to a host the device list holds current, so the Mac signs it in the background, a phone while Astation is in the foreground |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
-  `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport` and
-  `KeyGrant`. A control record's purpose comes from
+  `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport`,
+  `KeyState` and `KeyGrant`. A control record's purpose comes from
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
@@ -2069,7 +2069,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
   conformance checks per language, of the 204 and 206 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
-  `KeyState`, the vectors' bytes) and grants (purpose `KeyGrant`: a fresh
+  `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
   bytes; Kotlin signs a state with the JDK's provider
   and checks it with `key_check_state`, Swift and JS sign through the Rust

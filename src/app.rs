@@ -854,19 +854,12 @@ impl App {
         let Some(message) = self.route_to_op(message) else {
             return;
         };
-        match self.astation_client.handle_encryption_message(&message).await {
-            Ok(Some(status)) => {
-                // Empty: handled, nothing to say; the status stays as it was.
-                if !status.is_empty() {
-                    self.status_message = Some(status);
-                }
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.status_message = Some(format!("Encryption setup failed: {error}"));
-                return;
-            }
+        if self
+            .astation_client
+            .answer_project_list_request(&message)
+            .await
+        {
+            return;
         }
         match message {
             AstationMessage::ProjectListResponse {

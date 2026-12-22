@@ -1293,12 +1293,13 @@ fn the_key_book() {
     assert!(!b.is_key_resolved(&key));
 }
 
-/// The relay's ledger: acknowledged by identity; scheduled from each hint's
-/// signed `created_at`; the resolved hint replaces what went, collapsing on
-/// the host's collapse id (stable across its episodes, never the
-/// `need_id`), and an episode is forgotten once its hints are stale.
+/// The relay's ledger: acknowledged by identity, a resolved hint
+/// dominating its opens; and **silent** (Astation, #234 7927553143: the Mac
+/// answers at once in the background, a phone while Astation is in the
+/// foreground): no notification and no provider push for `key_needed`, at
+/// any time, for any recipient, and no timer.
 #[test]
-fn the_key_relay_ledger() {
+fn the_key_relay_ledger_is_silent() {
     let chain = KeysChain::build();
     let log = chain.at(11);
     let hints = push::key_hints(
@@ -1310,14 +1311,20 @@ fn the_key_relay_ledger() {
         &key_plain(),
     )
     .unwrap();
-    let device = |d: &str| RecipientInfo {
-        class: if d == "dev-mac" {
-            DeviceClass::Desktop
-        } else {
-            DeviceClass::Mobile
-        },
-        connected: false,
-        immediate_mobile: false,
+    let silent = |ledger: &mut RelayLedger, at: u64| {
+        for connected in [false, true] {
+            let device = |d: &str| RecipientInfo {
+                class: if d == "dev-mac" {
+                    DeviceClass::Desktop
+                } else {
+                    DeviceClass::Mobile
+                },
+                connected,
+                immediate_mobile: true,
+            };
+            assert!(ledger.due(at, &device).is_empty(), "no push at {at}");
+            assert_eq!(ledger.next_wake(at, &device), None, "no timer at {at}");
+        }
     };
     let mut ledger = RelayLedger::new();
     for h in &hints {
@@ -1329,37 +1336,9 @@ fn the_key_relay_ledger() {
             Verdict::Idempotent
         );
     }
-    let pushes = ledger.due(NOW + 1_000, &device);
-    assert_eq!(
-        pushes
-            .iter()
-            .map(|p| (p.device_id.as_str(), p.kind, p.collapse_id.as_str()))
-            .collect::<Vec<_>>(),
-        [(
-            "dev-mac",
-            "desktop_os",
-            need_key(log, NEED_ID).collapse_id().as_str()
-        )]
-    );
-    // Every episode of this host's need collapses on one id; another
-    // host's doesn't.
-    let collapse = need_key(log, NEED_ID).collapse_id();
-    assert_eq!(need_key(log, NEXT_ID).collapse_id(), collapse);
-    assert_ne!(
-        KeyNeedKey::new(log, "host-b", 1, NEED_ID).collapse_id(),
-        collapse
-    );
-    assert_ne!(
-        KeyNeedKey::new(log, "host-a", 2, NEED_ID).collapse_id(),
-        collapse
-    );
-    assert!(collapse.starts_with("key-") && collapse.len() == 36);
-    assert_eq!(ledger.next_wake(NOW + 1_000, &device), Some(NOW + 60_000));
-    assert_eq!(
-        ledger.due(NOW + 60_000, &device).len(),
-        1,
-        "dev-laptop, a phone"
-    );
+    for at in [NOW + 1_000, NOW + 60_000, NOW + 600_000] {
+        silent(&mut ledger, at);
+    }
     let again = key_hint_to(&chain, log, "dev-mac");
     assert_eq!(
         ledger.receive_hint(&again, log, NOW + 2_000).0,
@@ -1374,25 +1353,12 @@ fn the_key_relay_ledger() {
             key: need_key(log, NEED_ID)
         })
     );
-    let replaced: BTreeSet<(String, &str)> = ledger
-        .due(NOW + 70_000, &device)
-        .into_iter()
-        .map(|p| (p.device_id, p.kind))
-        .collect();
-    assert_eq!(
-        replaced,
-        BTreeSet::from([
-            ("dev-laptop".to_owned(), "replace"),
-            ("dev-mac".to_owned(), "replace")
-        ])
-    );
-    assert_eq!(ledger.next_wake(NOW + 80_000, &device), None);
+    silent(&mut ledger, NOW + 70_000);
     assert_eq!(
         ledger.receive_hint(&hints[0], log, NOW + 90_000).0,
         Verdict::IgnoredAfterResolved
     );
-    // The next episode, unanswered: its stages push under the same id, and
-    // it is forgotten once its hints are stale.
+    // The next episode: accepted, silent too.
     let next_at = NOW + WINDOW;
     let next = push::key_hints(
         &chain.book.provider,
@@ -1409,119 +1375,8 @@ fn the_key_relay_ledger() {
             Verdict::Accepted
         );
     }
-    let pushes = ledger.due(next_at + 1_000, &device);
-    assert_eq!(pushes.len(), 1);
-    assert_eq!(pushes[0].collapse_id, collapse);
-    assert_eq!(
-        ledger.next_wake(next_at + 1_000, &device),
-        Some(next_at + 60_000)
-    );
-    assert!(ledger.due(next_at + WINDOW + 300_000, &device).is_empty());
-    assert_eq!(ledger.next_wake(next_at + WINDOW + 300_000, &device), None);
-}
-
-/// Two episodes of one host under its one collapse id: the first one's
-/// resolved hint and the next one's opens accepted before one `due()`, in
-/// either order, never let the resolved episode's `replace` overwrite the
-/// next episode's live notification; an older episode's open arriving
-/// after a newer one pushes nothing.
-#[test]
-fn a_resolved_episode_never_replaces_the_next_one() {
-    let chain = KeysChain::build();
-    let log = chain.at(11);
-    let device = |d: &str| RecipientInfo {
-        class: if d == "dev-mac" {
-            DeviceClass::Desktop
-        } else {
-            DeviceClass::Mobile
-        },
-        connected: false,
-        immediate_mobile: false,
-    };
-    let first = push::key_hints(
-        &chain.book.provider,
-        &host_key(),
-        log,
-        &need_key(log, NEED_ID),
-        NOW,
-        &key_plain(),
-    )
-    .unwrap();
-    let resolved = key_resolved(&chain, log, KeyReason::Applied);
-    let next_at = NOW + 30_000;
-    let next = push::key_hints(
-        &chain.book.provider,
-        &host_key(),
-        log,
-        &need_key(log, NEXT_ID),
-        next_at,
-        &KeyPlain {
-            kid: KID2.into(),
-            need: KeyNeed::State,
-        },
-    )
-    .unwrap();
-    let collapse = need_key(log, NEED_ID).collapse_id();
-    for resolved_first in [true, false] {
-        let mut ledger = RelayLedger::new();
-        for h in &first {
-            assert_eq!(
-                ledger.receive_hint(h, log, NOW + 1_000).0,
-                Verdict::Accepted
-            );
-        }
-        assert_eq!(
-            ledger.due(NOW + 1_000, &device).len(),
-            1,
-            "the first episode's desktop push"
-        );
-        let mut later: Vec<&SignedObject> = vec![&resolved];
-        later.extend(next.iter());
-        if !resolved_first {
-            later.rotate_left(1);
-        }
-        for h in later {
-            assert_eq!(
-                ledger.receive_hint(h, log, next_at + 1_000).0,
-                Verdict::Accepted
-            );
-        }
-        let pushes = ledger.due(next_at + 1_000, &device);
-        assert_eq!(
-            pushes
-                .iter()
-                .map(|p| (p.device_id.as_str(), p.kind, p.collapse_id.as_str()))
-                .collect::<Vec<_>>(),
-            [("dev-mac", "desktop_os", collapse.as_str())],
-            "the next episode's push only, no replace after it (resolved first: {resolved_first})"
-        );
-        // The first episode sends nothing more; the next one goes on.
-        assert_eq!(
-            ledger.next_wake(next_at + 1_000, &device),
-            Some(next_at + 60_000)
-        );
-        let mobile = ledger.due(next_at + 60_000, &device);
-        assert_eq!(mobile.len(), 1);
-        assert_eq!(mobile[0].kind, "mobile");
-        assert_eq!(mobile[0].due_at, next_at + 60_000);
-    }
-    // An older episode's opens arriving after the newer one's: nothing.
-    let mut ledger = RelayLedger::new();
-    for h in &next {
-        ledger.receive_hint(h, log, next_at + 1_000);
-    }
-    assert_eq!(ledger.due(next_at + 1_000, &device).len(), 1);
-    for h in &first {
-        assert_eq!(
-            ledger.receive_hint(h, log, next_at + 2_000).0,
-            Verdict::Accepted
-        );
-    }
-    assert!(ledger.due(next_at + 2_000, &device).is_empty());
-    assert_eq!(
-        ledger.next_wake(next_at + 2_000, &device),
-        Some(next_at + 60_000)
-    );
+    silent(&mut ledger, next_at + 1_000);
+    silent(&mut ledger, next_at + WINDOW + 300_000);
 }
 
 /// The outbox: resent every 10 s and at each reconnect until acknowledged;

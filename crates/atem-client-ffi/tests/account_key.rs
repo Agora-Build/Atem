@@ -2,8 +2,8 @@
 //! `atem_client_ffi::push`'s `key_needed` hint; e2e-encryption.md "K
 //! rotation v2 (#234)"), over `keys/keys-v1.json` and
 //! `r9-vectors-push-hint`'s `key_*` entries: a manager's
-//! `KeyStatementRequest` (purpose `KeyState`, a fresh confirmation, or
-//! `KeyGrant`, routine) and synchronous signer, its refusals before any
+//! `KeyStatementRequest` (purpose `KeyState` or `KeyGrant`, both routine:
+//! no confirmation) and synchronous signer, its refusals before any
 //! signature as `AtemError::Keys{code, detail}`, a state judged against a
 //! `MembershipLog` at each head, the `host.keys` messages built and read,
 //! the migration report, and every `key_needed` hint verified, opened and
@@ -209,7 +209,7 @@ const KID2: &str = "7a3c9e10";
 
 /// A manager's states, built and signed through the binding at the heads
 /// where it signs, are the vectors' byte for byte; its signing request
-/// asks a fresh confirmation (`KeyState`).
+/// is routine (`KeyState`, no confirmation: owner decision 2026-12-20).
 #[test]
 fn a_managers_states_are_the_vectors() {
     let f = keys_file();
@@ -231,7 +231,7 @@ fn a_managers_states_are_the_vectors() {
         );
         let sign = request.signing_request(format!("{signer}/auth"));
         assert_eq!(sign.purpose, SigningPurpose::KeyState);
-        assert!(sign.fresh_confirmation);
+        assert!(!sign.fresh_confirmation);
         assert_eq!(sign.label, "atem-account-state-v2");
         assert_eq!(sign.input, request.statement_bytes());
         assert_eq!(sign.body_json, None);

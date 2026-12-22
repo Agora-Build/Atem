@@ -1,9 +1,13 @@
-//! The account keys `K` (current and previous, per account) as the cred agent
-//! holds them, and the field operations it performs for callers that never
-//! see `K`: `e1.` seals and opens, `h1.` keyed hashes. Formats and associated
-//! data are exactly those of build steps 0–2a, so ciphertext on the relay
-//! doesn't change. See designs/e2e-encryption.md "Keys on disk (atem)".
+//! The account keys `K` as the cred agent holds them (per account, by kid),
+//! and the field operations it performs for callers that never see `K`:
+//! `e1.` seals and opens, `h1.` keyed hashes. Formats and associated data
+//! are exactly those of build steps 0–2a, so ciphertext on the relay
+//! doesn't change. Which kid counts is the host's committed device list's
+//! (K rotation v2, e2e-encryption.md "K rotation v2 (#234)": `kids[0]` of
+//! the newest `k_backup`, the agent's [`KeyStatus`]), never this ring's
+//! order. See designs/e2e-encryption.md "Keys on disk (atem)".
 use anyhow::{Context, Result, anyhow, bail};
+use atem_client::account_key::{Installed, KeyStatus};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
@@ -13,17 +17,32 @@ use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
-use crate::memory::crypto::{EncryptionMode, valid_kid};
+use crate::memory::crypto::valid_kid;
 use crate::memory::device_keys::decode32;
 use crate::memory::encoding::SecretBytes;
 
-/// The error every caller treats as "no `K` yet": sync keeps its changes
-/// queued, and atem asks Astation for the key.
-pub const MISSING_KEY: &str =
-    "this account requires encryption; connect to Astation to receive the encryption key";
+/// This host lacks the account's current key (`kids[0]` of the newest
+/// `k_backup` at its committed head): sealed writes queue, never in plain
+/// text, never under an older kid, until a manager's grant arrives (its
+/// `key_needed` hint asks the managers).
+pub const MISSING_KEY: &str = "this host lacks the account's current key; Atem's runtime asks the managers while it runs, and one online sends it over the host's channel (see `atem status`)";
+
+/// The account has no key yet (its device list holds no `k_backup`): no
+/// state counts, and sealed writes queue, never in plain text.
+pub const NO_KEY_YET: &str =
+    "the account has no key yet (no K backup in the device list); a manager creates it";
+
+/// The current kid is one an applied `on` retired (never sealed or opened
+/// again): sealed writes queue until a manager rotates to a new key.
+pub const KEY_RETIRED: &str =
+    "the account's current key was retired; sealed writes wait for a manager's new key";
+
+/// The current key is held but no manager's signed state for it counts yet
+/// (`enabling` or `on`): sealed writes queue.
+pub const WAITING_FOR_STATE: &str = "waiting for a manager's signed state for the account's current key, which Atem's runtime asks for while it runs";
 
 /// The agent's refusal of a kid it doesn't hold (neither current nor a
 /// retained previous generation): `"<NOT_RETAINED> <kid>"`. The runtime's
@@ -32,16 +51,17 @@ pub const MISSING_KEY: &str =
 /// apart from this constant.
 pub const NOT_RETAINED: &str = "no retained key";
 
-/// The refusal while the account's signed state has encryption off: no
-/// `e1.`/`h1.` operation runs. Project scopes drop their cached hashes on
-/// it (fail closed, as a fresh runtime would leave those sessions out).
+/// The refusal of an encryption context with no cred agent (a device that
+/// isn't verified reads `off`): no `e1.`/`h1.` operation runs. Project
+/// scopes drop their cached hashes on it (fail closed).
 pub const ENCRYPTION_OFF: &str = "encryption is off for this account";
 
 /// Why a field doesn't open. All but `FIELD_UNAVAILABLE_KID` are its
 /// content (`FIELD_CONTENT_FAILURES`): a pulled skill row failing with one
 /// is held (`EncryptionContext::open_pulled_skills`), not the whole page.
 /// `FIELD_UNAVAILABLE_KID` is this device lacking the key (a rotation it
-/// hasn't received): the pull stops, as for `MISSING_KEY`.
+/// hasn't received), or a key older than the current one once the counting
+/// state is `on` (Atem's reading R-9): the pull stops, as for `MISSING_KEY`.
 pub const FIELD_MALFORMED: &str = "encrypted field is malformed";
 pub const FIELD_UNAVAILABLE_KID: &str = "encrypted field uses an unavailable key id";
 pub const FIELD_INVALID: &str = "invalid encrypted field";
@@ -60,134 +80,134 @@ pub struct AccountKey {
     pub key: Zeroizing<[u8; 32]>,
 }
 
-/// One account's current `K` and the keys it replaced, kept while a
-/// rotation's migration may still meet fields sealed under them.
-#[derive(Clone)]
-struct KeyRing {
-    current: AccountKey,
-    previous: Vec<AccountKey>,
-}
-
+/// Each account's keys by kid, the newest installed first. One kid never
+/// names two keys ([`Installed::Conflict`]).
 #[derive(Clone, Default)]
 pub struct AccountKeys {
-    rings: BTreeMap<String, KeyRing>,
+    rings: BTreeMap<String, Vec<AccountKey>>,
 }
 
-/// The latest signed state of each account a verified Astation names:
-/// `(mode, kid)`, or `None` while that Astation has sent no state yet.
-pub type SignedModes = BTreeMap<String, Option<(EncryptionMode, Option<String>)>>;
-
 impl AccountKeys {
-    pub fn migration_proof(&self, account: &str, kid: &str, input: &[u8]) -> Result<[u8; 32]> {
-        let ring = self
-            .rings
-            .get(account)
-            .filter(|ring| ring.current.kid == kid)
-            .ok_or_else(|| anyhow!(MISSING_KEY))?;
-        let mut derived = Zeroizing::new([0u8; 32]);
-        hkdf::Hkdf::<Sha256>::new(None, &ring.current.key[..])
-            .expand(b"atem-migration-proof-v1", &mut *derived)
-            .map_err(|_| anyhow!("migration proof key derivation failed"))?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&derived[..])
-            .expect("HMAC accepts a 32-byte key");
-        mac.update(input);
-        Ok(mac.finalize().into_bytes().into())
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.rings.is_empty()
+        self.rings.values().all(Vec::is_empty)
     }
 
-    pub fn current_kid(&self, account: &str) -> Option<&str> {
+    /// The kids held for `account`.
+    pub fn held(&self, account: &str) -> BTreeSet<String> {
         self.rings
             .get(account)
-            .map(|ring| ring.current.kid.as_str())
-    }
-
-    /// The kids of the keys `account`'s current key replaced, oldest first.
-    #[cfg(test)]
-    pub fn previous_kids(&self, account: &str) -> Vec<String> {
-        self.rings
-            .get(account)
-            .map(|ring| ring.previous.iter().map(|key| key.kid.clone()).collect())
+            .map(|ring| ring.iter().map(|key| key.kid.clone()).collect())
             .unwrap_or_default()
     }
 
-    /// Makes `key` the current key of `account`; a different current key
-    /// becomes a previous one. Returns whether anything changed.
-    pub fn install(&mut self, account: &str, kid: &str, key: Zeroizing<[u8; 32]>) -> bool {
-        let fresh = AccountKey {
-            kid: kid.into(),
-            key,
-        };
-        let Some(ring) = self.rings.get_mut(account) else {
-            self.rings.insert(
-                account.into(),
-                KeyRing {
-                    current: fresh,
-                    previous: Vec::new(),
-                },
-            );
-            return true;
-        };
-        if ring.current.kid == kid && *ring.current.key == *fresh.key {
-            return false;
-        }
-        let replaced = std::mem::replace(&mut ring.current, fresh);
-        ring.previous
-            .retain(|previous| previous.kid != kid && previous.kid != replaced.kid);
-        if replaced.kid != kid {
-            ring.previous.push(replaced);
-        }
-        true
+    /// `account`'s key under `kid`.
+    pub(crate) fn key(&self, account: &str, kid: &str) -> Option<&AccountKey> {
+        self.rings.get(account)?.iter().find(|key| key.kid == kid)
     }
 
-    /// Drops what the signed states retired: every key of an account no
-    /// verified Astation names or whose state is `off`, and the previous keys
-    /// once the state is `on` with the current kid (every field has moved to
-    /// it). Returns whether anything changed.
-    pub fn reconcile(&mut self, modes: &SignedModes) -> bool {
-        let before = self.shape();
-        self.rings.retain(|account, _| match modes.get(account) {
-            None | Some(Some((EncryptionMode::Off, _))) => false,
-            Some(_) => true,
-        });
-        for (account, ring) in &mut self.rings {
-            if let Some(Some((EncryptionMode::On, kid))) = modes.get(account)
-                && kid.as_deref() == Some(ring.current.kid.as_str())
-            {
-                ring.previous.clear();
-            }
+    /// The kids held for `account`, the newest installed first (tests).
+    #[cfg(test)]
+    pub fn kids(&self, account: &str) -> Vec<String> {
+        self.rings
+            .get(account)
+            .map(|ring| ring.iter().map(|key| key.kid.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Keeps `key` under `kid` for `account`: [`Installed::New`] for a kid
+    /// not held, [`Installed::Same`] for the same bytes, and
+    /// [`Installed::Conflict`] for other bytes under a kid held (nothing
+    /// changes: one kid never names two keys, Atem's reading R-6).
+    pub fn install(&mut self, account: &str, kid: &str, key: Zeroizing<[u8; 32]>) -> Installed {
+        let ring = self.rings.entry(account.into()).or_default();
+        if let Some(held) = ring.iter().find(|held| held.kid == kid) {
+            return if *held.key == *key {
+                Installed::Same
+            } else {
+                Installed::Conflict
+            };
         }
+        ring.insert(
+            0,
+            AccountKey {
+                kid: kid.into(),
+                key,
+            },
+        );
+        Installed::New
+    }
+
+    /// Drops what the device list retired: every other account's keys, and
+    /// `account`'s keys whose kid the newest `k_backup` no longer lists
+    /// (`listed`, its `kids`; none, before the account's first `k_backup`:
+    /// nothing of `account` goes, and nothing it holds counts). Returns
+    /// whether anything changed.
+    pub fn reconcile(&mut self, account: &str, listed: Option<&[String]>) -> bool {
+        let before = self.shape();
+        self.rings.retain(|held, _| held == account);
+        if let (Some(listed), Some(ring)) = (listed, self.rings.get_mut(account)) {
+            ring.retain(|key| listed.contains(&key.kid));
+        }
+        self.rings.retain(|_, ring| !ring.is_empty());
         before != self.shape()
     }
 
-    fn shape(&self) -> (usize, usize) {
-        (
-            self.rings.len(),
-            self.rings.values().map(|ring| ring.previous.len()).sum(),
-        )
+    /// Drops `account`'s keys under `kids` (retired for good, A-M1).
+    pub fn forget(&mut self, account: &str, kids: &BTreeSet<String>) {
+        if let Some(ring) = self.rings.get_mut(account) {
+            ring.retain(|key| !kids.contains(&key.kid));
+        }
+        self.rings.retain(|_, ring| !ring.is_empty());
     }
 
-    /// Runs `ops` for `account` under the signed `mode` and `kid`, results in
-    /// order. Seals and hashes use the current key, which must be `kid`;
-    /// opens use the key the field names (a previous one only while the mode
-    /// isn't `on`). Any failure fails the whole batch.
+    fn shape(&self) -> Vec<(String, Vec<String>)> {
+        self.rings
+            .iter()
+            .map(|(account, ring)| {
+                (
+                    account.clone(),
+                    ring.iter().map(|key| key.kid.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// The key a seal or an unnamed keyed hash uses (e2e-encryption.md "K
+    /// rotation v2 (#234)", "What counts on the host"): the current kid's,
+    /// only while its `K` is held and a state counts; else why not
+    /// ([`NO_KEY_YET`], [`MISSING_KEY`], [`WAITING_FOR_STATE`]), and the
+    /// write queues.
+    fn sealing(&self, account: &str, status: &KeyStatus) -> Result<&AccountKey> {
+        let current = status
+            .current_kid
+            .as_deref()
+            .ok_or_else(|| anyhow!(NO_KEY_YET))?;
+        if status.retired.iter().any(|kid| kid == current) {
+            bail!(KEY_RETIRED);
+        }
+        if !status.held.iter().any(|kid| kid == current) {
+            bail!(MISSING_KEY);
+        }
+        if status.state.is_none() {
+            bail!(WAITING_FOR_STATE);
+        }
+        self.key(account, current)
+            .ok_or_else(|| anyhow!(MISSING_KEY))
+    }
+
+    /// Runs `ops` for `account` under `status` (the agent's, at its
+    /// committed head), results in order. Seals and unnamed hashes use the
+    /// current kid while it may seal ([`KeyStatus::may_seal`]); opens the
+    /// kid the field names while it may open ([`KeyStatus::may_open`]: an
+    /// older listed kid only until `on`); a hash under a named kid any kid
+    /// the newest `k_backup` lists and this host holds (service `projects`
+    /// scopes). Any failure fails the whole batch.
     pub fn crypt(
         &self,
         account: &str,
-        mode: EncryptionMode,
-        kid: Option<&str>,
+        status: &KeyStatus,
         ops: Vec<CryptOp>,
     ) -> Result<Vec<CryptOut>> {
-        if mode == EncryptionMode::Off {
-            bail!(ENCRYPTION_OFF);
-        }
-        let ring = self
-            .rings
-            .get(account)
-            .filter(|ring| Some(ring.current.kid.as_str()) == kid)
-            .ok_or_else(|| anyhow!(MISSING_KEY))?;
         ops.into_iter()
             .map(|op| match op {
                 CryptOp::Seal {
@@ -195,7 +215,7 @@ impl AccountKeys {
                     field,
                     plain,
                 } => Ok(CryptOut::Sealed(seal_field(
-                    &ring.current,
+                    self.sealing(account, status)?,
                     &record,
                     &field,
                     &plain,
@@ -205,17 +225,26 @@ impl AccountKeys {
                     field,
                     value,
                 } => Ok(CryptOut::Opened(open_field(
-                    ring, mode, &record, &field, &value,
+                    |kid| {
+                        status
+                            .may_open(kid)
+                            .then(|| self.key(account, kid))
+                            .flatten()
+                    },
+                    &record,
+                    &field,
+                    &value,
                 )?)),
                 CryptOp::KeyedHash { value, kid } => {
                     let key = match kid.as_deref() {
-                        None => &ring.current,
-                        Some(kid) if kid == ring.current.kid => &ring.current,
-                        Some(kid) => ring
-                            .previous
-                            .iter()
-                            .find(|key| key.kid == kid)
-                            .ok_or_else(|| anyhow!("{NOT_RETAINED} {kid}"))?,
+                        None => self.sealing(account, status)?,
+                        // A held kid that isn't retired (review 1 of PR B,
+                        // M4: hashes under a retired kid end).
+                        Some(kid) => (status.held.iter().any(|held| held == kid)
+                            && !status.retired.iter().any(|retired| retired == kid))
+                        .then(|| self.key(account, kid))
+                        .flatten()
+                        .ok_or_else(|| anyhow!("{NOT_RETAINED} {kid}"))?,
                     };
                     Ok(CryptOut::Hashed(keyed_hash(key, &value)))
                 }
@@ -223,18 +252,21 @@ impl AccountKeys {
             .collect()
     }
 
-    /// The form stored inside the sealed payload of `device_keys.sealed`.
+    /// The form stored inside the sealed payload of `device_keys.sealed`
+    /// (unchanged since build step 2b: each account's newest key as `kid`,
+    /// the others as `previous`), so a file written before K rotation v2
+    /// reads, and one written after reads in a build before it.
     pub fn to_wire(&self) -> AccountKeysWire {
         self.rings
             .iter()
-            .map(|(account, ring)| {
-                (
+            .filter_map(|(account, ring)| {
+                let (first, rest) = ring.split_first()?;
+                Some((
                     account.clone(),
                     RingWire {
-                        kid: ring.current.kid.clone(),
-                        key: Zeroizing::new(STANDARD.encode(&ring.current.key[..])),
-                        previous: ring
-                            .previous
+                        kid: first.kid.clone(),
+                        key: Zeroizing::new(STANDARD.encode(&first.key[..])),
+                        previous: rest
                             .iter()
                             .map(|key| KeyWire {
                                 kid: key.kid.clone(),
@@ -242,7 +274,7 @@ impl AccountKeys {
                             })
                             .collect(),
                     },
-                )
+                ))
             })
             .collect()
     }
@@ -250,13 +282,15 @@ impl AccountKeys {
     pub fn from_wire(wire: AccountKeysWire) -> Result<Self> {
         let mut rings = BTreeMap::new();
         for (account, ring) in wire {
-            let current = key_from_wire(ring.kid, &ring.key)?;
-            let previous = ring
-                .previous
-                .into_iter()
-                .map(|key| key_from_wire(key.kid, &key.key))
-                .collect::<Result<Vec<_>>>()?;
-            rings.insert(account, KeyRing { current, previous });
+            let mut keys = vec![key_from_wire(ring.kid, &ring.key)?];
+            for key in ring.previous {
+                let key = key_from_wire(key.kid, &key.key)?;
+                // A kid twice keeps its first (newest) key.
+                if !keys.iter().any(|held: &AccountKey| held.kid == key.kid) {
+                    keys.push(key);
+                }
+            }
+            rings.insert(account, keys);
         }
         Ok(Self { rings })
     }
@@ -279,6 +313,27 @@ pub struct RingWire {
 }
 
 pub type AccountKeysWire = BTreeMap<String, RingWire>;
+
+/// What counts for a test whose only kid `kid` is current, its `K` held and
+/// its state `on` (a sealed field's round trip).
+#[cfg(test)]
+pub(crate) fn on_status(kid: &str) -> KeyStatus {
+    KeyStatus {
+        head: atem_client::membership::Head {
+            seq: 2,
+            hash: atem_client::encoding::Hash32([2; 32]),
+        },
+        current_kid: Some(kid.into()),
+        listed: vec![kid.into()],
+        retired: Vec::new(),
+        state: Some(atem_client::account_key::KeyMode::On),
+        locked: false,
+        held: vec![kid.into()],
+        lacking: None,
+        need: None,
+        pending: 0,
+    }
+}
 
 fn key_from_wire(kid: String, key: &str) -> Result<AccountKey> {
     if !valid_kid(&kid) {
@@ -534,9 +589,8 @@ fn seal_field_with_nonce(
     Ok(format!("e1.{}.{}", key.kid, STANDARD.encode(payload)))
 }
 
-fn open_field(
-    ring: &KeyRing,
-    mode: EncryptionMode,
+fn open_field<'a>(
+    key_of: impl FnOnce(&str) -> Option<&'a AccountKey>,
     record: &str,
     field: &str,
     value: &str,
@@ -550,16 +604,7 @@ fn open_field(
     let (kid, encoded) = rest
         .split_once('.')
         .ok_or_else(|| anyhow!(FIELD_MALFORMED))?;
-    let key = if ring.current.kid == kid {
-        &ring.current
-    } else if mode != EncryptionMode::On {
-        ring.previous
-            .iter()
-            .find(|key| key.kid == kid)
-            .ok_or_else(|| anyhow!(FIELD_UNAVAILABLE_KID))?
-    } else {
-        bail!(FIELD_UNAVAILABLE_KID);
-    };
+    let key = key_of(kid).ok_or_else(|| anyhow!(FIELD_UNAVAILABLE_KID))?;
     let payload = STANDARD.decode(encoded).context(FIELD_INVALID)?;
     if payload.len() < 40 {
         bail!(FIELD_TOO_SHORT);
@@ -594,6 +639,9 @@ fn keyed_hash(key: &AccountKey, value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atem_client::account_key::KeyMode;
+    use atem_client::encoding::Hash32;
+    use atem_client::membership::Head;
 
     const KID: &str = "0123abcd";
     /// `e1.` of "use port 27183" for record `mem-1`, field `content`, under
@@ -613,8 +661,43 @@ mod tests {
 
     fn keys_with(kid: &str, byte: u8) -> AccountKeys {
         let mut keys = AccountKeys::default();
-        keys.install("acct", kid, Zeroizing::new([byte; 32]));
+        assert_eq!(
+            keys.install("acct", kid, Zeroizing::new([byte; 32])),
+            Installed::New
+        );
         keys
+    }
+
+    /// What counts at a head whose newest `k_backup` lists `listed`
+    /// (current first), with `state` counting and `held` kids held (only
+    /// the listed ones count as held, as the book's status says).
+    fn status(listed: &[&str], state: Option<KeyMode>, held: &[&str]) -> KeyStatus {
+        let listed: Vec<String> = listed.iter().map(|k| k.to_string()).collect();
+        let current_kid = listed.first().cloned();
+        let held: Vec<String> = listed
+            .iter()
+            .filter(|k| held.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        KeyStatus {
+            head: Head {
+                seq: 9,
+                hash: Hash32([9; 32]),
+            },
+            lacking: current_kid.clone().filter(|kid| !held.contains(kid)),
+            current_kid,
+            listed,
+            retired: Vec::new(),
+            state,
+            locked: false,
+            held,
+            need: None,
+            pending: 0,
+        }
+    }
+
+    fn on(kid: &str) -> KeyStatus {
+        status(&[kid], Some(KeyMode::On), &[kid])
     }
 
     fn texts(results: Vec<CryptOut>) -> Vec<String> {
@@ -640,8 +723,7 @@ mod tests {
         let mut out = keys
             .crypt(
                 "acct",
-                EncryptionMode::On,
-                Some(KID),
+                &on(KID),
                 vec![
                     CryptOp::open("mem-1", "content", E1_VECTOR),
                     CryptOp::keyed_hash(b"github.com/agora/atem"),
@@ -662,8 +744,7 @@ mod tests {
         let sealed = texts(
             keys.crypt(
                 "acct",
-                EncryptionMode::On,
-                Some(KID),
+                &on(KID),
                 vec![CryptOp::seal("mem-1", "content", b"hello")],
             )
             .unwrap(),
@@ -671,12 +752,7 @@ mod tests {
         .remove(0);
         assert!(sealed.starts_with("e1.0123abcd."));
         let open = |record: &str, field: &str, value: &str| {
-            keys.crypt(
-                "acct",
-                EncryptionMode::On,
-                Some(KID),
-                vec![CryptOp::open(record, field, value)],
-            )
+            keys.crypt("acct", &on(KID), vec![CryptOp::open(record, field, value)])
         };
         assert_eq!(
             &*open("mem-1", "content", &sealed)
@@ -695,39 +771,43 @@ mod tests {
     }
 
     /// §R9.6: a service scope names its `h1.` entry's kid; the hash is made
-    /// under that retained key (current or previous), never another.
+    /// under that key while the newest `k_backup` lists it and this host
+    /// holds it (current or older, whatever the state), never another.
     #[test]
     fn a_keyed_hash_under_a_named_kid_uses_that_key() {
         let mut keys = keys_with(KID, 7);
         keys.install("acct", "4567cdef", Zeroizing::new([8; 32]));
-        let hash = |kid: Option<&str>| {
+        let at = status(&["4567cdef", KID], Some(KeyMode::On), &["4567cdef", KID]);
+        let hash = |status: &KeyStatus, kid: Option<&str>| {
             let op = match kid {
                 Some(kid) => CryptOp::keyed_hash_under(b"github.com/agora/atem", kid),
                 None => CryptOp::keyed_hash(b"github.com/agora/atem"),
             };
-            keys.crypt("acct", EncryptionMode::Enabling, Some("4567cdef"), vec![op])
+            keys.crypt("acct", status, vec![op])
                 .map(|mut out| out.remove(0).into_text().unwrap())
         };
-        let previous = hash(Some(KID)).unwrap();
-        let current = hash(None).unwrap();
+        let previous = hash(&at, Some(KID)).unwrap();
+        let current = hash(&at, None).unwrap();
         assert!(previous.starts_with(&format!("h1.{KID}.")), "{previous}");
         assert!(current.starts_with("h1.4567cdef."), "{current}");
-        assert_eq!(hash(Some("4567cdef")).unwrap(), current);
-        // The texts the runtime's project scopes match (`NOT_RETAINED`,
-        // `ENCRYPTION_OFF`): built from the shared constants.
-        let refused = hash(Some("89abcdef")).unwrap_err().to_string();
+        assert_eq!(hash(&at, Some("4567cdef")).unwrap(), current);
+        // The text the runtime's project scopes match (`NOT_RETAINED`):
+        // built from the shared constant, for a kid not held, and for one
+        // held that the newest k_backup no longer lists.
+        let refused = hash(&at, Some("89abcdef")).unwrap_err().to_string();
         assert_eq!(refused, format!("{NOT_RETAINED} 89abcdef"));
-        let off = keys
-            .crypt(
-                "acct",
-                EncryptionMode::Off,
-                Some("4567cdef"),
-                vec![CryptOp::keyed_hash(b"x")],
-            )
-            .err()
-            .unwrap()
-            .to_string();
-        assert_eq!(off, ENCRYPTION_OFF);
+        let dropped = status(&["4567cdef"], Some(KeyMode::On), &["4567cdef"]);
+        assert_eq!(
+            hash(&dropped, Some(KID)).unwrap_err().to_string(),
+            format!("{NOT_RETAINED} {KID}")
+        );
+        // A named kid needs no counting state; an unnamed one does.
+        let waiting = status(&["4567cdef", KID], None, &["4567cdef", KID]);
+        assert_eq!(hash(&waiting, Some(KID)).unwrap(), previous);
+        assert_eq!(
+            hash(&waiting, None).unwrap_err().to_string(),
+            WAITING_FOR_STATE
+        );
         // The wire form stays the old one without a kid.
         assert_eq!(
             serde_json::to_string(&CryptOp::keyed_hash_under(b"hi", KID)).unwrap(),
@@ -743,6 +823,11 @@ mod tests {
     fn the_shared_core_project_hash_is_the_agents() {
         let mut keys = keys_with(KID, 7);
         keys.install("acct", "4567cdef", Zeroizing::new([8; 32]));
+        let at = status(
+            &["4567cdef", KID],
+            Some(KeyMode::Enabling),
+            &["4567cdef", KID],
+        );
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             assert!(
@@ -773,8 +858,7 @@ mod tests {
                 let agent = keys
                     .crypt(
                         "acct",
-                        EncryptionMode::Enabling,
-                        Some("4567cdef"),
+                        &at,
                         vec![CryptOp::keyed_hash_under(project_key.as_bytes(), kid)],
                     )
                     .unwrap()
@@ -812,8 +896,7 @@ mod tests {
         let mut out = keys
             .crypt(
                 "acct",
-                EncryptionMode::On,
-                Some(KID),
+                &on(KID),
                 vec![CryptOp::seal("r", "f", b""), CryptOp::open("r", "f", "")],
             )
             .unwrap()
@@ -822,106 +905,139 @@ mod tests {
         assert!(out.next().unwrap().into_plain().unwrap().is_empty());
     }
 
+    /// Sealing needs the current kid's `K` and a counting state; each gap
+    /// has its own refusal, and each leaves a write queued (K rotation v2).
     #[test]
-    fn crypt_needs_the_signed_kid_and_a_mode_that_is_not_off() {
+    fn a_seal_needs_the_current_key_and_a_counting_state() {
         let keys = keys_with(KID, 7);
-        let hash = || vec![CryptOp::keyed_hash(b"x")];
-        let error = |result: Result<Vec<CryptOut>>| format!("{:#}", result.err().unwrap());
-        assert!(
-            error(keys.crypt("acct", EncryptionMode::On, Some("89abcdef"), hash()))
-                .contains("requires encryption")
-        );
-        assert!(
-            error(keys.crypt("other", EncryptionMode::On, Some(KID), hash()))
-                .contains("requires encryption")
-        );
-        assert!(error(keys.crypt("acct", EncryptionMode::Off, None, hash())).contains("off"));
-        assert!(
-            keys.crypt("acct", EncryptionMode::Enabling, Some(KID), hash())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn previous_keys_open_until_the_state_is_on() {
-        let mut keys = keys_with("0123abcd", 1);
-        let old = seal_field(&key("0123abcd", 1), "mem", "content", b"old").unwrap();
-        assert!(keys.install("acct", "89abcdef", Zeroizing::new([2; 32])));
-        assert_eq!(keys.current_kid("acct"), Some("89abcdef"));
-        assert_eq!(keys.previous_kids("acct"), vec!["0123abcd".to_string()]);
-        let open = |keys: &AccountKeys, mode| {
-            keys.crypt(
-                "acct",
-                mode,
-                Some("89abcdef"),
-                vec![CryptOp::open("mem", "content", &old)],
-            )
+        let seal = |status: &KeyStatus, account: &str| {
+            keys.crypt(account, status, vec![CryptOp::seal("r", "f", b"x")])
+                .err()
+                .map(|e| e.to_string())
         };
-        assert!(open(&keys, EncryptionMode::Enabling).is_ok());
-        assert!(open(&keys, EncryptionMode::Disabling).is_ok());
-        let error = format!("{:#}", open(&keys, EncryptionMode::On).err().unwrap());
-        assert!(error.contains("unavailable key id"), "{error}");
-    }
-
-    #[test]
-    fn install_reports_changes_and_never_duplicates_kids() {
-        let mut keys = keys_with("0123abcd", 1);
-        assert!(
-            !keys.install("acct", "0123abcd", Zeroizing::new([1; 32])),
-            "a repeat changes nothing"
+        assert_eq!(seal(&on(KID), "acct"), None);
+        assert_eq!(
+            seal(&status(&[], None, &[]), "acct").as_deref(),
+            Some(NO_KEY_YET)
         );
-        assert!(keys.install("acct", "89abcdef", Zeroizing::new([2; 32])));
-        assert!(keys.install("acct", "0123abcd", Zeroizing::new([1; 32])));
-        assert_eq!(keys.current_kid("acct"), Some("0123abcd"));
-        assert_eq!(keys.previous_kids("acct"), vec!["89abcdef".to_string()]);
+        assert_eq!(
+            seal(
+                &status(&["89abcdef", KID], Some(KeyMode::On), &[KID]),
+                "acct"
+            )
+            .as_deref(),
+            Some(MISSING_KEY),
+            "never under an older kid"
+        );
+        assert_eq!(
+            seal(&status(&[KID], None, &[KID]), "acct").as_deref(),
+            Some(WAITING_FOR_STATE)
+        );
+        assert_eq!(
+            seal(&status(&[KID], Some(KeyMode::Enabling), &[KID]), "acct"),
+            None
+        );
+        assert_eq!(
+            seal(&on(KID), "other").as_deref(),
+            Some(MISSING_KEY),
+            "another account's ring holds nothing"
+        );
     }
 
+    /// Atem's reading R-9: an older listed kid opens until the counting
+    /// state is `on`; the current one always; one not listed never.
     #[test]
-    fn reconcile_drops_what_the_signed_states_retired() {
-        let mut keys = keys_with("0123abcd", 1);
+    fn older_listed_keys_open_until_the_state_is_on() {
+        let old = seal_field(&key(KID, 1), "mem", "content", b"old").unwrap();
+        let mut keys = keys_with(KID, 1);
+        keys.install("acct", "89abcdef", Zeroizing::new([2; 32]));
+        let open = |status: &KeyStatus| {
+            keys.crypt("acct", status, vec![CryptOp::open("mem", "content", &old)])
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        };
+        let both = ["89abcdef", KID];
+        assert_eq!(open(&status(&both, Some(KeyMode::Enabling), &both)), Ok(()));
+        assert_eq!(open(&status(&both, None, &both)), Ok(()));
+        let refused = open(&status(&both, Some(KeyMode::On), &both)).unwrap_err();
+        assert!(refused.contains(FIELD_UNAVAILABLE_KID), "{refused}");
+        let unlisted = open(&status(
+            &["89abcdef"],
+            Some(KeyMode::Enabling),
+            &["89abcdef"],
+        ));
+        assert!(unlisted.unwrap_err().contains(FIELD_UNAVAILABLE_KID));
+        let mut locked = status(&both, Some(KeyMode::Enabling), &both);
+        locked.locked = true;
+        assert!(open(&locked).is_err(), "a locked status opens nothing");
+    }
+
+    /// One kid never names two keys; a repeat changes nothing; the newest
+    /// install comes first in the ring.
+    #[test]
+    fn install_reports_new_same_and_conflict() {
+        let mut keys = keys_with(KID, 1);
+        assert_eq!(
+            keys.install("acct", KID, Zeroizing::new([1; 32])),
+            Installed::Same
+        );
+        assert_eq!(
+            keys.install("acct", KID, Zeroizing::new([9; 32])),
+            Installed::Conflict
+        );
+        assert_eq!(*keys.key("acct", KID).unwrap().key, [1; 32], "kept");
+        assert_eq!(
+            keys.install("acct", "89abcdef", Zeroizing::new([2; 32])),
+            Installed::New
+        );
+        assert_eq!(keys.kids("acct"), ["89abcdef", KID]);
+        assert_eq!(
+            keys.held("acct"),
+            BTreeSet::from(["89abcdef".to_string(), KID.to_string()])
+        );
+    }
+
+    /// The newest `k_backup` retires a kid it no longer lists, and every
+    /// other account; before the first `k_backup` nothing of the account
+    /// goes.
+    #[test]
+    fn reconcile_drops_what_the_device_list_retired() {
+        let mut keys = keys_with(KID, 1);
         keys.install("acct", "89abcdef", Zeroizing::new([2; 32]));
         keys.install("gone", "11112222", Zeroizing::new([3; 32]));
-        keys.install("waiting", "33334444", Zeroizing::new([4; 32]));
-        let mut modes = SignedModes::new();
-        modes.insert(
-            "acct".into(),
-            Some((EncryptionMode::Enabling, Some("89abcdef".into()))),
-        );
-        modes.insert("waiting".into(), None);
-        assert!(
-            keys.reconcile(&modes),
-            "an account no verified Astation names goes"
-        );
-        assert_eq!(keys.current_kid("gone"), None);
-        assert_eq!(
-            keys.current_kid("waiting"),
-            Some("33334444"),
-            "no state yet: kept"
-        );
-        assert_eq!(keys.previous_kids("acct"), vec!["0123abcd".to_string()]);
-        assert!(!keys.reconcile(&modes));
-        modes.insert(
-            "acct".into(),
-            Some((EncryptionMode::On, Some("89abcdef".into()))),
-        );
-        assert!(keys.reconcile(&modes));
-        assert!(
-            keys.previous_kids("acct").is_empty(),
-            "on with the current kid: history goes"
-        );
-        modes.insert("acct".into(), Some((EncryptionMode::Off, None)));
-        assert!(keys.reconcile(&modes));
-        assert_eq!(keys.current_kid("acct"), None, "off: K goes");
+        assert!(keys.reconcile("acct", None), "another account goes");
+        assert!(keys.held("gone").is_empty());
+        assert_eq!(keys.kids("acct"), ["89abcdef", KID], "no k_backup yet");
+        let listed = vec!["89abcdef".to_string(), KID.to_string()];
+        assert!(!keys.reconcile("acct", Some(&listed)));
+        assert!(keys.reconcile("acct", Some(&listed[..1])));
+        assert_eq!(keys.kids("acct"), ["89abcdef"]);
+        assert!(keys.reconcile("acct", Some(&[])));
+        assert!(keys.is_empty());
     }
 
+    /// The sealed payload's wire is build step 2b's (`RingWire`): a file of
+    /// a build before K rotation v2 reads, every kid it names held.
     #[test]
     fn the_wire_form_round_trips_and_is_checked() {
         let mut keys = keys_with("0123abcd", 1);
         keys.install("acct", "89abcdef", Zeroizing::new([2; 32]));
         let json = serde_json::to_string(&keys.to_wire()).unwrap();
+        assert!(
+            json.contains(r#""kid":"89abcdef""#) && json.contains(r#""previous":"#),
+            "{json}"
+        );
         let back = AccountKeys::from_wire(serde_json::from_str(&json).unwrap()).unwrap();
-        assert_eq!(back.current_kid("acct"), Some("89abcdef"));
-        assert_eq!(back.previous_kids("acct"), vec!["0123abcd".to_string()]);
+        assert_eq!(back.kids("acct"), ["89abcdef", "0123abcd"]);
+        assert_eq!(*back.key("acct", "0123abcd").unwrap().key, [1; 32]);
+        // An older build's file: current and previous.
+        let older = format!(
+            r#"{{"acct":{{"kid":"0123abcd","key":"{}","previous":[{{"kid":"4567cdef","key":"{}"}}]}}}}"#,
+            STANDARD.encode([5; 32]),
+            STANDARD.encode([6; 32])
+        );
+        let read = AccountKeys::from_wire(serde_json::from_str(&older).unwrap()).unwrap();
+        assert_eq!(read.kids("acct"), ["0123abcd", "4567cdef"]);
         let bad_kid =
             r#"{"acct":{"kid":"XYZ","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}"#;
         assert!(AccountKeys::from_wire(serde_json::from_str(bad_kid).unwrap()).is_err());
