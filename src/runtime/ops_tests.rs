@@ -3201,6 +3201,103 @@ fn a_floor_failing_closed_fails_the_migration_and_changes_nothing() {
     });
 }
 
+/// A replayed row under a kid an applied `on` retired never stalls a
+/// migration: it can never be opened again, so the next `enabling` pass
+/// skips it (logged, left as it is on the relay), migrates the rest, and
+/// reports. Otherwise a relay replaying old ciphertext could stall every
+/// rotation.
+#[test]
+fn a_replayed_row_under_an_on_retired_kid_is_skipped_and_the_pass_reports() {
+    local(async {
+        use crate::memory::crypto::{EncryptionContext, EncryptionMode};
+        use crate::memory::e2e_tests::{RelayState, stub_relay};
+        const ZERO_KID: &str = "00112233";
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        paired(&profile);
+        let mut device = crate::memory::fake_astation::UnlockedDevice::new(&profile);
+        device.set_key(EncryptionMode::Enabling, ZERO_KID, [5; 32]);
+        let context = |device: &crate::memory::fake_astation::UnlockedDevice| {
+            let (paths, agent) = (device.paths.clone(), device.agent.clone());
+            let carried = crate::test_profile::carry();
+            tokio::task::spawn_blocking(move || {
+                let _scope = carried.enter();
+                EncryptionContext::for_astation_live(ASTATION, &paths, agent).unwrap()
+            })
+        };
+        let old = context(&device).await.unwrap();
+        let replayed = tokio::task::spawn_blocking(move || {
+            let memory = crate::memory::model::Memory {
+                id: "mem-replayed".into(),
+                content: "an old fact".into(),
+                content_hash: crate::memory::model::content_hash("an old fact"),
+                confidence: "high".into(),
+                ..Default::default()
+            };
+            (
+                old.encrypt_memories(vec![memory]).unwrap().remove(0),
+                old.seal("v-test", "content", b"an old entry").unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        device.set_key(EncryptionMode::On, FIRST_KID, [7; 32]);
+        let current = context(&device).await.unwrap();
+        let mut state = tokio::task::spawn_blocking(move || RelayState::sealed_with(&current))
+            .await
+            .unwrap();
+        let (memory, entry) = replayed;
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        state
+            .memories
+            .push(crate::memory::model::Memory { seq, ..memory });
+        let entry_no = state.vault_entries.len() + 1;
+        state.vault_entries.push(json!({"seq": seq + 1, "entry_no": entry_no, "version": 1,
+            "kind": "content", "writer_id": "seed", "content": entry, "created_at": "2026-11-08T00:00:00Z"}));
+        state.next_seq += 1;
+        let relay = Arc::new(std::sync::Mutex::new(state));
+        let base = stub_relay(relay.clone()).await;
+        std::fs::write(
+            profile.join("config.toml"),
+            format!("astation_relay_url = \"{base}\"\ninstance_id = \"atem-1\"\n"),
+        )
+        .unwrap();
+        device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
+        let report = run_migrator(&profile, &device).await.unwrap();
+        assert!(report.is_some(), "the pass completes and reports");
+        let relay = relay.lock().unwrap();
+        let (replayed, migrated): (Vec<_>, Vec<_>) = relay
+            .memories
+            .iter()
+            .partition(|memory| memory.id == "mem-replayed");
+        assert!(
+            replayed[0].content.starts_with(&format!("e1.{ZERO_KID}.")),
+            "left as it is"
+        );
+        assert!(
+            migrated
+                .iter()
+                .all(|memory| memory.content.starts_with(&format!("e1.{SECOND_KID}.")))
+        );
+        let entries: Vec<&str> = relay
+            .vault_entries
+            .iter()
+            .map(|row| row["content"].as_str().unwrap())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|content| content.starts_with(&format!("e1.{ZERO_KID}.")))
+        );
+        assert!(
+            relay
+                .vault_summary
+                .starts_with(&format!("e1.{SECOND_KID}."))
+        );
+    });
+}
+
 /// A host whose list lags behind a rotation never blanks a newer kid's
 /// vault summary (review of the last round of PR B, I-1): a vault sealed
 /// under a kid this host's list doesn't name is left out of its rewrite,

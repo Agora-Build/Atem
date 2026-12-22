@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use crate::memory::crypto::{EncryptionContext, Reading, Unreadable};
+use crate::memory::crypto::{EncryptionContext, Unreadable};
 
 /// A vault HTTP request, fully built but not yet sent. Pure + testable.
 #[derive(Debug, Clone, PartialEq)]
@@ -269,7 +269,7 @@ impl VaultClient {
         let encryption = self.encryption().await?;
         let items: Vec<VaultListItem> = self.send(req).await?.json().await?;
         encryption
-            .blocking(move |encryption| open_summaries(encryption, items, Reading::Pull))
+            .blocking(move |encryption| open_summaries(encryption, items))
             .await
     }
 
@@ -282,7 +282,7 @@ impl VaultClient {
         let entries: Vec<VaultEntry> = self.send(req).await?.json().await?;
         let vault_id = vault_id.to_string();
         encryption
-            .blocking(move |encryption| open_entries(encryption, &vault_id, entries, Reading::Pull))
+            .blocking(move |encryption| open_entries(encryption, &vault_id, entries))
             .await
     }
 
@@ -341,8 +341,8 @@ impl VaultClient {
                 for entry in &entries {
                     crate::memory::migration::verify_field(&entry.content, "e1", context.mode, &kid)?;
                 }
-                open_summaries(context, vec![item.clone()], Reading::Migration)?;
-                open_entries(context, &item.vault_id, entries, Reading::Migration)?;
+                open_summaries(context, vec![item.clone()])?;
+                open_entries(context, &item.vault_id, entries)?;
                 Ok(())
             })
         };
@@ -392,12 +392,12 @@ impl VaultClient {
                     entries,
                     "vault entries",
                     |context, entry: &VaultEntry| {
-                        context.unreadable_vault_field(&entry.content, Reading::Migration)
+                        context.unreadable_vault_field(&entry.content)
                     },
                 );
                 let entries: Vec<VaultEntry> =
                     entries.into_iter().filter(|entry| !under(&entry.content)).collect();
-                match encryption.unreadable_vault_field(&item.summary, Reading::Migration) {
+                match encryption.unreadable_vault_field(&item.summary) {
                     // Plain: emptied, since the relay's rewrite always sets
                     // the summary, and plain text is never sealed.
                     Some(Unreadable::Plain) => item.summary = String::new(),
@@ -462,12 +462,11 @@ impl VaultClient {
 fn open_summaries(
     encryption: &EncryptionContext,
     mut items: Vec<VaultListItem>,
-    reading: Reading,
 ) -> Result<Vec<VaultListItem>> {
     use crate::memory::crypto::skipped;
     let (mut plain, mut kid) = (0, 0);
     for item in &mut items {
-        match encryption.unreadable_vault_field(&item.summary, reading) {
+        match encryption.unreadable_vault_field(&item.summary) {
             None => continue,
             Some(Unreadable::Plain) => plain += 1,
             Some(Unreadable::Kid) => kid += 1,
@@ -496,9 +495,9 @@ fn open_summaries(
 /// Opens every sealed entry of `vault_id` in one cred-agent round trip; an
 /// entry the relay served in plain text, or under a retired or unlisted
 /// kid, is never read: it is dropped.
-fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<VaultEntry>, reading: Reading) -> Result<Vec<VaultEntry>> {
+fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<VaultEntry>) -> Result<Vec<VaultEntry>> {
     let mut entries = encryption.without_unreadable(entries, "vault entries", |context, entry: &VaultEntry| {
-        context.unreadable_vault_field(&entry.content, reading)
+        context.unreadable_vault_field(&entry.content)
     });
     let opened = {
         let sealed: Vec<(&str, &str, &str)> = entries.iter()

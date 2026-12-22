@@ -485,25 +485,9 @@ pub struct EncryptionContext {
     /// The kids the newest `k_backup` lists, and those an applied `on`
     /// retired (`KeyReport::retired_by_on`: never what the agent retires
     /// failing closed), as the agent gave them: what a verified host drops
-    /// unread (`Reading`).
+    /// unread (`drops_kid`).
     listed: Vec<String>,
     retired_by_on: Vec<String>,
-}
-
-/// Which rows a verified host drops unread, besides plain text (owner
-/// decision 2026-12-21; review of the last round of PR B, I-1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reading {
-    /// A pull (and a restored version): also a field under a kid the
-    /// committed list doesn't name, or one an applied `on` retired. A kid
-    /// the agent retires only failing closed (the floor not reading or
-    /// rebuilt, no state counting) isn't dropped: its rows don't open and
-    /// the pull stops, as before.
-    Pull,
-    /// A migration and its read-back: also a field under a kid the list
-    /// doesn't name, only. Any listed kid that doesn't open, retired or
-    /// not, fails the pass; it is never skipped as migrated.
-    Migration,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -629,9 +613,9 @@ pub enum Unreadable {
     /// is never accepted).
     Plain,
     /// A field sealed under a kid the committed list's newest `k_backup`
-    /// doesn't name, or (a pull) under one an applied `on` retired (owner
-    /// decision 2026-12-21; `Reading`): no more trustworthy than plain text
-    /// once `on` counts, since a removed device may hold that key.
+    /// doesn't name, or under one an applied `on` retired (owner decision
+    /// 2026-12-21): no more trustworthy than plain text once `on` counts,
+    /// since a removed device may hold that key, and never opened again.
     Kid,
 }
 
@@ -856,43 +840,47 @@ impl EncryptionContext {
         &self.listed
     }
 
-    /// Whether a sealed field under `value`'s kid is dropped unread in
-    /// `reading`: a kid the list doesn't name, or (a pull) one an applied
-    /// `on` retired. Not while the agent is locked (nothing opens then, and
-    /// the pull stops as before).
-    fn drops_kid(&self, value: &str, prefix: &str, reading: Reading) -> bool {
+    /// Whether a sealed field under `value`'s kid is dropped unread, by a
+    /// pull and a migration alike: a kid the list doesn't name, or one an
+    /// applied `on` retired (`KeyReport::retired_by_on`), which never opens
+    /// again, so a replayed old row can stall no migration. Any other listed
+    /// kid that doesn't open (one whose `K` the host lacks, or one retired
+    /// only failing closed) stops the pull and fails the pass, as before. Not
+    /// while the agent is locked (nothing opens then, and the pull stops as
+    /// before).
+    fn drops_kid(&self, value: &str, prefix: &str) -> bool {
         if self.locked {
             return false;
         }
         field_kid(value, prefix).is_some_and(|kid| {
             !self.listed.iter().any(|k| k == kid)
-                || (reading == Reading::Pull && self.retired_by_on.iter().any(|k| k == kid))
+                || self.retired_by_on.iter().any(|k| k == kid)
         })
     }
 
     /// Why this context drops `memory` unread, if it does: a verified host
     /// never reads, applies or seals a row the relay served with a protected
     /// field in plain text (encryption is the only mode, #130; C1 of review
-    /// 1 of PR B), or whose content is sealed under a kid `reading` drops
-    /// (`Reading`). It is dropped: not applied, never migrated, and the
+    /// 1 of PR B), or whose content is sealed under a kid it drops
+    /// (`drops_kid`). It is dropped: not applied, never migrated, and the
     /// pull's cursor passes it. Only what is opened counts for the kid: a project hash
     /// stays under an earlier kid when no host can name the project (kept
     /// unresolved), and the content hash is computed again from the opened
     /// content.
-    pub fn unreadable_memory(&self, memory: &Memory, reading: Reading) -> Option<Unreadable> {
+    pub fn unreadable_memory(&self, memory: &Memory) -> Option<Unreadable> {
         if !self.should_encrypt() {
             return None;
         }
         if plain_memory(memory) {
             return Some(Unreadable::Plain);
         }
-        self.drops_kid(&memory.content, "e1", reading)
+        self.drops_kid(&memory.content, "e1")
             .then_some(Unreadable::Kid)
     }
 
     /// [`EncryptionContext::unreadable_memory`] for a skill version (what is
     /// opened: every file's path and content).
-    pub fn unreadable_skill(&self, skill: &Skill, reading: Reading) -> Option<Unreadable> {
+    pub fn unreadable_skill(&self, skill: &Skill) -> Option<Unreadable> {
         if !self.should_encrypt() {
             return None;
         }
@@ -900,40 +888,40 @@ impl EncryptionContext {
             return Some(Unreadable::Plain);
         }
         let kid = skill.files.iter().any(|(path, content)| {
-            self.drops_kid(path, "e1", reading)
+            self.drops_kid(path, "e1")
                 || std::str::from_utf8(content)
-                    .is_ok_and(|text| self.drops_kid(text, "e1", reading))
+                    .is_ok_and(|text| self.drops_kid(text, "e1"))
         });
         kid.then_some(Unreadable::Kid)
     }
 
     /// [`EncryptionContext::unreadable_memory`] for one vault field (its
     /// summary, or one entry version's content).
-    pub fn unreadable_vault_field(&self, value: &str, reading: Reading) -> Option<Unreadable> {
+    pub fn unreadable_vault_field(&self, value: &str) -> Option<Unreadable> {
         if !self.should_encrypt() {
             return None;
         }
         if plain_field(value, "e1.") {
             return Some(Unreadable::Plain);
         }
-        self.drops_kid(value, "e1", reading)
+        self.drops_kid(value, "e1")
             .then_some(Unreadable::Kid)
     }
 
     /// Whether a migration (or its read-back) leaves `memory` out unread
-    /// (`Reading::Migration`: plain text, or a kid the list doesn't name).
+    /// (`unreadable_memory`).
     pub fn skips_memory(&self, memory: &Memory) -> bool {
-        self.unreadable_memory(memory, Reading::Migration).is_some()
+        self.unreadable_memory(memory).is_some()
     }
 
     /// [`EncryptionContext::skips_memory`] for a skill version.
     pub fn skips_skill(&self, skill: &Skill) -> bool {
-        self.unreadable_skill(skill, Reading::Migration).is_some()
+        self.unreadable_skill(skill).is_some()
     }
 
     /// [`EncryptionContext::skips_memory`] for one vault field.
     pub fn skips_vault_field(&self, value: &str) -> bool {
-        self.unreadable_vault_field(value, Reading::Migration)
+        self.unreadable_vault_field(value)
             .is_some()
     }
 
@@ -1174,7 +1162,7 @@ impl EncryptionContext {
     /// Plain memories from relay rows; every project must have a name here
     /// (migration and its read-back, which must write each project back).
     pub fn decrypt_memories(&self, memories: Vec<Memory>) -> Result<Vec<Memory>> {
-        self.open_memories(memories, false, Reading::Migration)
+        self.open_memories(memories, false)
     }
 
     /// A pulled page: like `decrypt_memories`, except that a well-formed
@@ -1182,20 +1170,13 @@ impl EncryptionContext {
     /// kept, never applied, named once this Atem learns it), so one fact
     /// from a project never used here can't stop the pull.
     pub fn decrypt_pulled_memories(&self, memories: Vec<Memory>) -> Result<Vec<Memory>> {
-        self.open_memories(memories, true, Reading::Pull)
+        self.open_memories(memories, true)
     }
 
-    fn open_memories(
-        &self,
-        memories: Vec<Memory>,
-        keep_unresolved: bool,
-        reading: Reading,
-    ) -> Result<Vec<Memory>> {
+    fn open_memories(&self, memories: Vec<Memory>, keep_unresolved: bool) -> Result<Vec<Memory>> {
         #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(memories); }
-        let memories = self.without_unreadable(memories, "memory rows", |context, memory| {
-            context.unreadable_memory(memory, reading)
-        });
+        let memories = self.without_unreadable(memories, "memory rows", Self::unreadable_memory);
         let names = if memories.iter().any(|memory| memory.project.starts_with("h1.")) { Some(self.names()?) } else { None };
         let ops = memories.iter()
             .filter(|memory| memory.content.starts_with("e1."))
@@ -1300,7 +1281,7 @@ impl EncryptionContext {
     /// served in plain text, or under a retired or unlisted kid, is never
     /// read: an error saying so.
     pub fn decrypt_skill(&self, skill: Skill) -> Result<Skill> {
-        if let Some(why) = self.unreadable_skill(&skill, Reading::Pull) {
+        if let Some(why) = self.unreadable_skill(&skill) {
             bail!(
                 "skill {} v{} is {}, which a verified host never reads",
                 skill.name,
@@ -1314,7 +1295,7 @@ impl EncryptionContext {
     /// Plain skills from relay rows; every project must have a name here
     /// (migration, its read-back, and a restored version).
     pub fn decrypt_skills(&self, skills: Vec<Skill>) -> Result<Vec<Skill>> {
-        self.open_skills(skills, false, Reading::Migration)
+        self.open_skills(skills, false)
     }
 
     /// A pulled page: a well-formed project hash this Atem has no name for
@@ -1322,18 +1303,13 @@ impl EncryptionContext {
     /// `open_pulled_skills`, which also holds rows that don't open.
     #[cfg(test)]
     pub fn decrypt_pulled_skills(&self, skills: Vec<Skill>) -> Result<Vec<Skill>> {
-        self.open_skills(skills, true, Reading::Pull)
+        self.open_skills(skills, true)
     }
 
-    fn open_skills(
-        &self,
-        skills: Vec<Skill>,
-        keep_unresolved: bool,
-        reading: Reading,
-    ) -> Result<Vec<Skill>> {
+    fn open_skills(&self, skills: Vec<Skill>, keep_unresolved: bool) -> Result<Vec<Skill>> {
         #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(skills); }
-        let skills = self.without_unreadable(skills, "skill versions", |context, skill| context.unreadable_skill(skill, reading));
+        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
         let opened = self.open_skill_rows(&skills, keep_unresolved, &std::sync::OnceLock::new())
             .map_err(|e| self.explain_unreadable(&skills, e))?;
         Ok(skills.into_iter().zip(opened).map(|(skill, opened)| opened.apply(skill)).collect())
@@ -1373,7 +1349,7 @@ impl EncryptionContext {
     pub fn open_pulled_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<PulledSkill>> {
         #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(skills.into_iter().map(PulledSkill::Row).collect()); }
-        let skills = self.without_unreadable(skills, "skill versions", |context, skill| context.unreadable_skill(skill, Reading::Pull));
+        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
         let opened = self.open_or_hold(&skills, names).map_err(with_key_guidance)?;
         skills.into_iter().zip(opened)
             .map(|(skill, opened)| Ok(match opened {
@@ -1948,17 +1924,16 @@ mod tests {
         );
     }
 
-    /// What a verified host drops unread (owner decision 2026-12-21; review
-    /// of the last round of PR B, I-1): plain text always; in a pull, a
-    /// field it would open under a kid the list doesn't name or one an
-    /// applied `on` retired; in a migration, only the unlisted kid's (a
-    /// listed kid that doesn't open fails the pass). A kid retired only
-    /// failing closed (the floor not reading) is never dropped. A project
-    /// hash under an earlier kid stays (a project no host can name keeps its
-    /// old hash), and nothing is judged by kid while the agent is locked.
+    /// What a verified host drops unread, in a pull and a migration alike
+    /// (owner decision 2026-12-21; review of the last round of PR B, I-1):
+    /// plain text, and a field it would open under a kid the list doesn't
+    /// name or one an applied `on` retired. A kid retired only failing
+    /// closed (the floor not reading) is never dropped: its rows don't open,
+    /// and the pull stops or the pass fails. A project hash under an earlier
+    /// kid stays (a project no host can name keeps its old hash), and
+    /// nothing is judged by kid while the agent is locked.
     #[test]
     fn plain_text_and_retired_or_unlisted_kids_are_unreadable() {
-        use Reading::{Migration, Pull};
         let dir = tempfile::tempdir().unwrap();
         let mut device = UnlockedDevice::new(dir.path());
         device.set_key(EncryptionMode::Enabling, "00112233", [6; 32]);
@@ -1980,51 +1955,42 @@ mod tests {
             project,
             ..memory("mem-1", "", "x")
         };
-        for reading in [Pull, Migration] {
-            assert_eq!(
-                context.unreadable_memory(&row(sealed("0123abcd"), hash("0123abcd")), reading),
-                None
-            );
-            assert_eq!(
-                context.unreadable_memory(&row(sealed("0123abcd"), hash("00112233")), reading),
-                None,
-                "an earlier kid's project hash stays"
-            );
-            assert_eq!(
-                context.unreadable_memory(&row(sealed("deadbeef"), String::new()), reading),
-                Some(Unreadable::Kid),
-                "unlisted"
-            );
-            assert_eq!(
-                context.unreadable_memory(&row("planted".into(), String::new()), reading),
-                Some(Unreadable::Plain)
-            );
-            assert_eq!(
-                context.unreadable_vault_field(&sealed("0123abcd"), reading),
-                None
-            );
-            assert_eq!(context.unreadable_vault_field("", reading), None);
-            assert_eq!(
-                context.unreadable_vault_field("a summary", reading),
-                Some(Unreadable::Plain)
-            );
-        }
-        // Retired by an applied `on`: dropped by a pull, a migration's failure.
         assert_eq!(
-            context.unreadable_memory(&row(sealed("00112233"), String::new()), Pull),
-            Some(Unreadable::Kid)
-        );
-        assert_eq!(
-            context.unreadable_memory(&row(sealed("00112233"), String::new()), Migration),
+            context.unreadable_memory(&row(sealed("0123abcd"), hash("0123abcd"))),
             None
         );
         assert_eq!(
-            context.unreadable_vault_field(&sealed("00112233"), Pull),
+            context.unreadable_memory(&row(sealed("0123abcd"), hash("00112233"))),
+            None,
+            "an earlier kid's project hash stays"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("00112233"), String::new())),
+            Some(Unreadable::Kid),
+            "retired by `on`"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("deadbeef"), String::new())),
+            Some(Unreadable::Kid),
+            "unlisted"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row("planted".into(), String::new())),
+            Some(Unreadable::Plain)
+        );
+        assert!(
+            context.skips_memory(&row(sealed("00112233"), String::new())),
+            "a migration skips it too"
+        );
+        assert_eq!(context.unreadable_vault_field(&sealed("0123abcd")), None);
+        assert_eq!(context.unreadable_vault_field(""), None);
+        assert_eq!(
+            context.unreadable_vault_field(&sealed("00112233")),
             Some(Unreadable::Kid)
         );
         assert_eq!(
-            context.unreadable_vault_field(&sealed("00112233"), Migration),
-            None
+            context.unreadable_vault_field("a summary"),
+            Some(Unreadable::Plain)
         );
         let skill = |path: String, content: String| {
             let mut files = BTreeMap::new();
@@ -2044,23 +2010,19 @@ mod tests {
             }
         };
         assert_eq!(
-            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("0123abcd")), Pull),
+            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("0123abcd"))),
             None
         );
         assert_eq!(
-            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("deadbeef")), Migration),
+            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("deadbeef"))),
             Some(Unreadable::Kid)
         );
         assert_eq!(
-            context.unreadable_skill(&skill(sealed("00112233"), sealed("0123abcd")), Pull),
+            context.unreadable_skill(&skill(sealed("00112233"), sealed("0123abcd"))),
             Some(Unreadable::Kid)
         );
         assert_eq!(
-            context.unreadable_skill(&skill(sealed("00112233"), sealed("0123abcd")), Migration),
-            None
-        );
-        assert_eq!(
-            context.unreadable_skill(&skill("SKILL.md".into(), sealed("0123abcd")), Migration),
+            context.unreadable_skill(&skill("SKILL.md".into(), sealed("0123abcd"))),
             Some(Unreadable::Plain)
         );
         let error = context
@@ -2093,12 +2055,11 @@ mod tests {
                 .retired_by_on
                 .contains(&"0123abcd".to_string())
         );
-        for reading in [Pull, Migration] {
-            assert_eq!(
-                failing_closed.unreadable_memory(&row(sealed("0123abcd"), String::new()), reading),
-                None
-            );
-        }
+        assert_eq!(
+            failing_closed.unreadable_memory(&row(sealed("0123abcd"), String::new())),
+            None
+        );
+        assert!(!failing_closed.skips_memory(&row(sealed("0123abcd"), String::new())));
         std::fs::remove_dir(&device.paths.retired_kids).unwrap();
         std::fs::write(&device.paths.retired_kids, floor).unwrap();
         device.agent.lock_keys().unwrap();
@@ -2106,12 +2067,12 @@ mod tests {
             EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
                 .unwrap();
         assert_eq!(
-            locked.unreadable_memory(&row(sealed("deadbeef"), String::new()), Pull),
+            locked.unreadable_memory(&row(sealed("deadbeef"), String::new())),
             None,
             "not while locked"
         );
         assert_eq!(
-            locked.unreadable_memory(&row("planted".into(), String::new()), Pull),
+            locked.unreadable_memory(&row("planted".into(), String::new())),
             Some(Unreadable::Plain)
         );
     }

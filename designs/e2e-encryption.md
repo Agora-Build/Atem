@@ -3241,13 +3241,14 @@ reading).
 - **A row under a retired or unlisted kid** (owner decision 2026-12-21;
   narrowed after review, I-1): a field the host would open (memory
   content, a skill file's path or content, a vault field) is dropped as
-  plain text is, with a rate-limited log line, when it is sealed
-  - under a kid the committed list's newest `k_backup` doesn't name, in a
-    pull and in a migration and its read-back;
+  plain text is, with a rate-limited log line, by a pull and by a
+  migration and its read-back alike, when it is sealed
+  - under a kid the committed list's newest `k_backup` doesn't name;
   - under a kid an applied `on` retired (the key book's retired kids, the
-    agent's `KeyReport.retired_by_on`), in a pull only: after `on` it is
-    no more trustworthy than plain text, since a removed device may hold
-    that key.
+    agent's `KeyReport.retired_by_on`): after `on` it is no more
+    trustworthy than plain text, since a removed device may hold that key,
+    and it never opens again, so a relay replaying old ciphertext can
+    stall no rotation.
 
   Every other listed kid that doesn't open stops the pull and fails a
   migration, as before: one whose `K` the host lacks, and one the agent
@@ -3613,7 +3614,7 @@ from its own facts. Plain text is never applied:
 
 | Device | Plain text from the relay | A row under a retired kid, or a kid the committed list doesn't name | Uploads | Injected |
 |---|---|---|---|---|
-| verified | dropped unread, never applied or sealed; one rate-limited runtime.log line; a pull's cursor and a migration pass it ([R-18]) | dropped the same way by a pull (a migration drops only the unlisted kid's and fails on any other it can't open; "What counts on the host") | sealed (queued while no state counts or the key is missing) | what it opened, and its own facts |
+| verified | dropped unread, never applied or sealed; one rate-limited runtime.log line; a pull's cursor and a migration pass it ([R-18]) | dropped the same way (a migration fails on any other listed kid it can't open; "What counts on the host") | sealed (queued while no state counts or the key is missing) | what it opened, and its own facts |
 | not verified | not pulled: it syncs nothing ("This device isn't verified. Run `atem pair verify` first.") | not pulled | none | its own facts |
 
 Rows an earlier build pulled, in plain text or not, are dropped from the

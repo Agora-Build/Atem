@@ -924,10 +924,10 @@ planned on 2026-11-08 are dropped.
 - **A verified host never reads plain text.** A memory row, skill version or
   vault field the relay serves in plain text is dropped unread: never
   applied, sealed or migrated, with one rate-limited runtime.log line, and a
-  pull's cursor passes it. A pull drops the same way a row sealed under a
-  kid an applied `on` retired, or under a kid the committed list doesn't
-  name (a migration only the latter; any other kid it can't open fails the
-  pass); when the list later names a kid it didn't before (a host whose
+  pull's cursor passes it. A row sealed under a kid an applied `on`
+  retired, or under a kid the committed list doesn't name, is dropped the
+  same way, by a pull and a migration (any other listed kid it can't open
+  stops the pull or fails the pass); when the list later names a kid it didn't before (a host whose
   list lagged behind a rotation), the pull cursors start over and the rows
   are read again.
 - **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
