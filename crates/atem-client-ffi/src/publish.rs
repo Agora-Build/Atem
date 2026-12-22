@@ -16,16 +16,20 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use atem_client::backup::KBackupEnvelope;
-use atem_client::backup_writer::{BackupError, BackupJob, BackupWriter, PutReply, Step};
+use atem_client::backup_writer::{
+    BackupError, BackupJob, BackupWriter, PutReply, SavedEntry, Step,
+};
 use atem_client::membership::publish::{AppendReply, Prepared, Published, Publisher};
-use atem_client::membership::{Entry, HostNow};
+use atem_client::membership::{ChangeRefusal, Entry, HostNow};
 use atem_client::provider::{KeyId, KeyProvider};
 
 use crate::encoding::{canonical_lossy, safe_int, strict};
 use crate::error::{AtemError, Result};
 use crate::kit::RecoveryKitHandle;
 use crate::log::{MembershipLog, object_json, objects_of, structural_entry};
-use crate::types::{AppendRequest, BackupStep, HostClock, LogHead, PublicKeyData, PublishOutcome};
+use crate::types::{
+    AppendRequest, BackupStep, HostClock, LogHead, PublicKeyData, PublishOutcome, SavedEntryInfo,
+};
 
 // ----------------------------------------------- one append per device
 
@@ -306,9 +310,43 @@ impl EntryPublisher {
 
 // ------------------------------------------------------- KBackupWriter
 
+/// What became of the `k_backup` entry in `saved_json` (a writer's
+/// `prepared_json()`, `{"account_id", "writer"}`, of any build: one that
+/// `KBackupWriter::resume` refuses too), judged against `log`, the relay's
+/// log verified to its head. Nothing is resumed or sent: never resend a
+/// refused state's bytes (atem-client-bindings.md, "A saved writer state
+/// from an earlier build").
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn k_backup_saved_entry(saved_json: String, log: Arc<MembershipLog>) -> Result<SavedEntryInfo> {
+    let value = strict(&saved_json)?;
+    let o = value
+        .as_object()
+        .filter(|o| o.len() == 2)
+        .ok_or_else(|| AtemError::malformed("saved writer state"))?;
+    let log = log.lock();
+    if o.get("account_id").and_then(serde_json::Value::as_str) != Some(log.account_id()) {
+        return Err(AtemError::malformed(
+            "the saved writer state is another account's",
+        ));
+    }
+    let writer = o
+        .get("writer")
+        .ok_or_else(|| AtemError::malformed("saved writer state"))?;
+    let entry =
+        BackupWriter::saved_entry(writer, &log).map_err(|r| AtemError::membership(&r, None))?;
+    Ok(match entry {
+        SavedEntry::Nothing => SavedEntryInfo::Nothing,
+        SavedEntry::Unsigned => SavedEntryInfo::Unsigned,
+        SavedEntry::Committed { seq } => SavedEntryInfo::Committed { seq },
+        SavedEntry::Lost { seq } => SavedEntryInfo::Lost { seq },
+        SavedEntry::Unanswered { seq } => SavedEntryInfo::Unanswered { seq },
+        SavedEntry::Behind => SavedEntryInfo::Behind,
+    })
+}
+
 fn step_info(step: Step) -> BackupStep {
     match step {
-        Step::Seal { blob_version } => BackupStep::Seal { blob_version },
+        Step::Seal { blob_version, kids } => BackupStep::Seal { blob_version, kids },
         Step::Sign { body } => BackupStep::Sign {
             body_json: canonical_lossy(&body),
         },
@@ -338,10 +376,27 @@ fn step_info(step: Step) -> BackupStep {
                 BackupError::Waiting { .. } => "waiting",
                 BackupError::RelayInconsistent => "relay_inconsistent",
                 BackupError::UnexpectedReply => "unexpected_reply",
+                BackupError::MissingKey { .. } => "k_backup_missing_key",
+                BackupError::TooManyKids { .. } => "k_backup_too_many_kids",
+                BackupError::NoKids => "k_backup_no_kids",
+                BackupError::BadRelist { .. } => "k_backup_bad_relist",
+                BackupError::Refused(refusal) => refusal.code(),
+            };
+            // The kid a refusal names, else the error as the core has it.
+            let detail = match &error {
+                BackupError::MissingKey { kid }
+                | BackupError::BadRelist { kid }
+                | BackupError::Refused(
+                    ChangeRefusal::KBackupDropsKid { kid }
+                    | ChangeRefusal::KBackupOlderKidFirst { kid }
+                    | ChangeRefusal::KBackupPruneNotTrailing { kid }
+                    | ChangeRefusal::KBackupOutOfOrder { kid },
+                ) => kid.clone(),
+                _ => format!("{error:?}"),
             };
             BackupStep::Failed {
                 code: code.into(),
-                detail: format!("{error:?}"),
+                detail,
             }
         }
     }
@@ -414,17 +469,30 @@ impl KBackupWriter {
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl KBackupWriter {
-    /// Backs up `kids` (current first) to the kit `kit_recovery_key`, as the
-    /// manager `signer`.
+    /// Backs up the keys of `kids` (current first: a first kid the newest
+    /// committed `k_backup` doesn't list is a new current kid) to the kit
+    /// `kit_recovery_key`, as the manager `signer`. `pruned`: kids of the
+    /// newest committed `k_backup` dropped on purpose (trailing ones after
+    /// its current kid, retired by an `on`). `relist`: kids of `kids` the
+    /// newest committed `k_backup` doesn't list that it lists again, after
+    /// that backup's kids (a kid a rollback dropped); any other later kid
+    /// of `kids` that backup doesn't list is not sealed. Each `Seal` step
+    /// names the kids to seal, the job re-based on the newest committed
+    /// `k_backup`; one it must keep that isn't in `kids` fails the job
+    /// (`k_backup_missing_key`), never a backup that drops it.
     #[cfg_attr(feature = "uniffi", uniffi::constructor)]
     pub fn start(
         log: Arc<MembershipLog>,
         kids: Vec<String>,
+        pruned: Vec<String>,
+        relist: Vec<String>,
         kit_recovery_key: PublicKeyData,
         signer: String,
     ) -> Result<Arc<Self>> {
         let job = BackupJob {
             kids,
+            pruned,
+            relist,
             kit: kit_recovery_key.to_key()?,
             signer,
         };

@@ -178,6 +178,28 @@ pub fn render_history(entries: &[VaultEntry], fmt: OutFormat) -> String {
     }
 }
 
+/// The relay's answer to a vault request when it isn't a success
+/// (`VaultClient::send`).
+#[derive(Debug)]
+struct VaultStatus {
+    status: reqwest::StatusCode,
+    text: String,
+}
+
+impl std::fmt::Display for VaultStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "vault returned {}: {}", self.status, self.text)
+    }
+}
+
+impl std::error::Error for VaultStatus {}
+
+/// The most one call of a vault's migration rewrite (`POST
+/// /api/vault/{id}/encryption`) carries, as JSON: under the Station's 1 MiB
+/// proxy cap on the route today (Astation #402 raises it to 16 MiB). One
+/// entry version larger than that goes alone.
+pub(crate) const REWRITE_CALL_BYTES: usize = 768 << 10;
+
 pub struct VaultClient {
     base: String,
     client_id: String,
@@ -262,7 +284,7 @@ impl VaultClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("vault returned {}: {}", status, text));
+            return Err(VaultStatus { status, text }.into());
         }
         Ok(resp)
     }
@@ -425,6 +447,11 @@ impl VaultClient {
     /// field already under the counting kid is left out too, and a vault
     /// with nothing else to move isn't rewritten (re-review 2 of PR B, I-1
     /// (a)); the read-back checks the sealed ones.
+    ///
+    /// A vault is rewritten in calls of at most [`REWRITE_CALL_BYTES`]
+    /// (`rewrite_calls`), in order, each its own transaction on the relay:
+    /// a pass that stops partway leaves the calls before it applied, and
+    /// the next pass leaves out what they moved (already under the kid).
     pub async fn migrate_encryption(&self) -> Result<()> {
         use crate::memory::crypto::EncryptionMode;
         let encryption = self.encryption().await?;
@@ -472,46 +499,124 @@ impl VaultClient {
             })
             .collect();
 
-        // Each vault is opened and sealed again while the one before it is
-        // POSTed; a vault prepared that way is POSTed only while the cred
-        // agent is still unlocked (a lock stops the migration within one
-        // POST, as when each vault was prepared just before its POST).
+        // Each vault is opened and sealed again, all its calls at once,
+        // while the one before it is POSTed; a call prepared by an earlier
+        // request (every call of a vault prepared that way, and each call
+        // after a vault's first) is POSTed only while the cred agent is
+        // still unlocked under this kid (a lock stops the migration within
+        // one POST, as when each call was prepared just before its POST).
+        let encryption = &encryption;
         let prepare = |(item, entries): (VaultListItem, Vec<VaultEntry>)| {
             let vault_id = item.vault_id.clone();
-            let body = encryption.blocking(move |encryption| migrated_vault(encryption, &item, &entries));
-            async move { Ok::<_, anyhow::Error>((vault_id, body.await?)) }
+            let calls =
+                encryption.blocking(move |encryption| migrated_vault(encryption, &item, &entries));
+            async move { Ok::<_, anyhow::Error>((vault_id, calls.await?)) }
         };
-        let post = |vault_id: String, body: Value| self.send(VaultRequest {
-            method: "POST",
-            url: format!(
-                "{}/api/vault/{}/encryption?id={}",
-                base_trim(&self.base),
-                enc(&vault_id),
-                enc(&self.client_id),
-            ),
-            body: Some(body),
-        });
+        // A call the relay refuses as too large ends its vault only (`Ok(Some)`):
+        // the other vaults go on, and the pass fails at the end with the
+        // first such refusal. Any other failure stops the pass at once.
+        let post = |vault_id: String, calls: Vec<Value>, prepared_ahead: bool| async move {
+            for (index, body) in calls.into_iter().enumerate() {
+                if prepared_ahead || index > 0 {
+                    encryption
+                        .blocking(|encryption| encryption.confirm_current())
+                        .await?;
+                }
+                if let Err(error) = self.rewrite_call(&vault_id, body).await {
+                    let too_large = error.downcast_ref::<VaultStatus>().is_some_and(|answer| {
+                        answer.status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    });
+                    return if too_large {
+                        Ok(Some(error))
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
+            Ok::<_, anyhow::Error>(None)
+        };
         let mut snapshot = snapshot.into_iter();
         let Some(first) = snapshot.next() else {
             return Ok(());
         };
-        let (mut vault_id, mut body) = prepare(first).await?;
+        let (mut vault_id, mut calls) = prepare(first).await?;
         let mut prepared_ahead = false;
+        let mut refused = None;
         loop {
-            if prepared_ahead {
-                encryption
-                    .blocking(|encryption| encryption.confirm_current())
-                    .await?;
-            }
             let Some(next) = snapshot.next() else {
-                post(vault_id, body).await?;
-                return Ok(());
+                let last = post(vault_id, calls, prepared_ahead).await?;
+                return match refused.or(last) {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
             };
-            let (posted, prepared) = tokio::join!(post(vault_id, body), prepare(next));
-            posted?;
-            (vault_id, body) = prepared?;
+            let (posted, prepared) =
+                tokio::join!(post(vault_id, calls, prepared_ahead), prepare(next));
+            if let Some(error) = posted? {
+                refused.get_or_insert(error);
+            }
+            (vault_id, calls) = prepared?;
             prepared_ahead = true;
         }
+    }
+
+    /// One call of `vault_id`'s rewrite. A refusal names the vault and the
+    /// entry versions the call carried; one the relay refuses as too large
+    /// (`413`) while it carries one entry version (or none) says so: it
+    /// can't be cut further: its vault stops there (the others go on) and
+    /// the pass fails at it until the relay takes it. A summary that alone
+    /// is over a call's budget is named instead (every call carries it).
+    async fn rewrite_call(&self, vault_id: &str, body: Value) -> Result<()> {
+        let summary_bytes =
+            crate::memory::api::json_len(&json!({"summary": body["summary"], "entries": []}));
+        let rows: Vec<(u64, u64)> = body["entries"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| {
+                        let field = |name: &str| entry[name].as_u64().unwrap_or_default();
+                        (field("entry_no"), field("version"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bytes = crate::memory::api::json_len(&body);
+        let request = VaultRequest {
+            method: "POST",
+            url: format!(
+                "{}/api/vault/{}/encryption?id={}",
+                base_trim(&self.base),
+                enc(vault_id),
+                enc(&self.client_id),
+            ),
+            body: Some(body),
+        };
+        let Err(error) = self.send(request).await else {
+            return Ok(());
+        };
+        let too_large = error
+            .downcast_ref::<VaultStatus>()
+            .is_some_and(|answer| answer.status == reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let what = match rows.as_slice() {
+            [] => "its summary".to_string(),
+            [(entry_no, version)] => format!("entry {entry_no} version {version}"),
+            [(first_no, first_version), .., (last_no, last_version)] => format!(
+                "{} entry versions (entry {first_no} version {first_version} to entry {last_no} version {last_version})",
+                rows.len()
+            ),
+        };
+        Err(if too_large && summary_bytes > REWRITE_CALL_BYTES {
+            error.context(format!(
+                "vault {vault_id}: its summary is too large for the relay to re-seal ({summary_bytes} bytes in every call); the migration can't finish until the relay takes it"
+            ))
+        } else if too_large && rows.len() <= 1 {
+            error.context(format!(
+                "vault {vault_id}: {what} is too large for the relay to re-seal ({bytes} bytes alone in one call); the migration can't finish until the relay takes it"
+            ))
+        } else {
+            error.context(format!("vault {vault_id}: re-sealing {what} failed"))
+        })
     }
 }
 
@@ -576,9 +681,14 @@ fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<Vau
 }
 
 /// One vault's summary and every entry version, re-sealed under the counting
-/// `enabling` state's kid: the body of `POST /api/vault/{id}/encryption`,
-/// in two cred-agent round trips.
-fn migrated_vault(encryption: &EncryptionContext, item: &VaultListItem, entries: &[VaultEntry]) -> Result<Value> {
+/// `enabling` state's kid in two batches of cred-agent requests: the bodies
+/// of its `POST /api/vault/{id}/encryption` calls, in order
+/// (`rewrite_calls`).
+fn migrated_vault(
+    encryption: &EncryptionContext,
+    item: &VaultListItem,
+    entries: &[VaultEntry],
+) -> Result<Vec<Value>> {
     use crate::memory::crypto::EncryptionMode;
     anyhow::ensure!(
         encryption.mode == EncryptionMode::Enabling,
@@ -621,7 +731,39 @@ fn migrated_vault(encryption: &EncryptionContext, item: &VaultListItem, entries:
             "content": content,
         }))
         .collect();
-    Ok(json!({"summary": summary, "entries": rewritten}))
+    Ok(rewrite_calls(&summary, rewritten, REWRITE_CALL_BYTES))
+}
+
+/// A vault's re-sealed entry versions (`{entry_no, version, content}`)
+/// cut into the bodies of its rewrite calls, in order: each at most
+/// `budget` bytes of JSON, except one whose single entry version is larger
+/// alone. The relay re-seals exactly the versions a call lists, in one
+/// transaction (an unknown one refuses the whole call, `404`, changing
+/// nothing), and keeps every other version as it is. Every call carries
+/// the sealed `summary`, which keeps it: before Astation #402 a call
+/// without one blanks it, after it a summary present replaces it. So a
+/// summary another device sets between two calls of a vault is put back to
+/// this pass's snapshot (once #402 is live, only a vault's first call
+/// needs it). A vault with only its summary to move is one call with no
+/// entries.
+fn rewrite_calls(summary: &str, entries: Vec<Value>, budget: usize) -> Vec<Value> {
+    let empty = crate::memory::api::json_len(&json!({"summary": summary, "entries": []}));
+    let mut calls = Vec::new();
+    let (mut call, mut bytes) = (Vec::new(), empty);
+    for entry in entries {
+        let size = crate::memory::api::json_len(&entry);
+        if !call.is_empty() && bytes + 1 + size > budget {
+            calls.push(json!({"summary": summary, "entries": std::mem::take(&mut call)}));
+            bytes = empty;
+        }
+        // A comma before every entry but a call's first.
+        bytes += size + usize::from(!call.is_empty());
+        call.push(entry);
+    }
+    if !call.is_empty() || calls.is_empty() {
+        calls.push(json!({"summary": summary, "entries": call}));
+    }
+    calls
 }
 
 #[cfg(test)]
@@ -749,6 +891,52 @@ mod tests {
         ];
         let out = render_history(&entries, OutFormat::Human);
         assert_eq!(out, "  e1 v1 [alice] v1 text\n  e1 v2 [bob] v2 text\n");
+    }
+
+    #[test]
+    fn rewrite_calls_fill_each_call_within_the_budget_in_order_with_the_summary() {
+        use crate::memory::api::json_len;
+        let entry =
+            |n: u32, len: usize| json!({"entry_no": n, "version": 1, "content": "x".repeat(len)});
+        let entries: Vec<Value> = (1..=10).map(|n| entry(n, 300)).collect();
+        let budget = 1000;
+        let calls = rewrite_calls("e1.summary", entries.clone(), budget);
+        assert_eq!(calls.len(), 5);
+        for call in &calls {
+            assert_eq!(call["summary"], "e1.summary");
+            assert!(json_len(call) <= budget, "{}", json_len(call));
+            assert_eq!(json_len(call), serde_json::to_vec(call).unwrap().len());
+        }
+        let sent: Vec<Value> = calls
+            .iter()
+            .flat_map(|c| c["entries"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(sent, entries);
+        // As many as fit: a call taking the next call's first would be over.
+        for pair in calls.windows(2) {
+            let mut more = pair[0].clone();
+            more["entries"]
+                .as_array_mut()
+                .unwrap()
+                .push(pair[1]["entries"][0].clone());
+            assert!(json_len(&more) > budget);
+        }
+        // One larger than the budget goes alone, in its place.
+        let mut mixed = entries[..2].to_vec();
+        mixed.push(entry(99, 2000));
+        mixed.extend_from_slice(&entries[2..4]);
+        let calls = rewrite_calls("s", mixed, budget);
+        let sizes: Vec<usize> = calls
+            .iter()
+            .map(|c| c["entries"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [2, 1, 2]);
+        assert_eq!(calls[1]["entries"][0]["entry_no"], 99);
+        // Only the summary to move: one call with no entries.
+        assert_eq!(
+            rewrite_calls("s", Vec::new(), budget),
+            vec![json!({"summary": "s", "entries": []})]
+        );
     }
 
     #[test]

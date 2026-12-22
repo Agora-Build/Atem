@@ -639,11 +639,19 @@ fn the_backup_writer_stores_the_body_before_signing() {
     }];
     let job = BackupJob {
         kids: vec!["k1".into()],
+        pruned: Vec::new(),
+        relist: Vec::new(),
         kit: kit1.recovery_key(),
         signer: "dev-mac".into(),
     };
     let (mut writer, step) = BackupWriter::start(&log, job);
-    assert_eq!(step, Step::Seal { blob_version: 1 });
+    assert_eq!(
+        step,
+        Step::Seal {
+            blob_version: 1,
+            kids: vec!["k1".into()]
+        }
+    );
     let env =
         KBackupEnvelope::seal(ACCOUNT, log.genesis_hash(), 1, &kit1.recovery_key(), &keys).unwrap();
     let Step::Sign { body } = writer.sealed(&log, env, 9) else {
@@ -667,6 +675,8 @@ fn the_backup_writer_stores_the_body_before_signing() {
         &log,
         BackupJob {
             kids: vec!["k1".into()],
+            pruned: Vec::new(),
+            relist: Vec::new(),
             kit: kit1.recovery_key(),
             signer: "dev-mac".into(),
         },
@@ -962,11 +972,19 @@ fn a_fetch_without_progress_stops_the_writer() {
         &log,
         BackupJob {
             kids: vec!["k1".into()],
+            pruned: Vec::new(),
+            relist: Vec::new(),
             kit: kit1.recovery_key(),
             signer: "dev-mac".into(),
         },
     );
-    assert_eq!(step, Step::Seal { blob_version: 1 });
+    assert_eq!(
+        step,
+        Step::Seal {
+            blob_version: 1,
+            kids: vec!["k1".into()]
+        }
+    );
     let env =
         KBackupEnvelope::seal(ACCOUNT, log.genesis_hash(), 1, &kit1.recovery_key(), &keys).unwrap();
     assert!(matches!(writer.sealed(&log, env, 1), Step::Sign { .. }));

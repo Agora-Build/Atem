@@ -2374,7 +2374,7 @@ anything new (a later `expires_at` included) within 24 h of that
 service's last grant (its `add`, or a `set_roles` that granted something
 new; a narrowing doesn't restart the clock) by `signed_at` (a product
 default, `SERVICE_CHANGE_MIN_INTERVAL_MS`); narrowing and `remove` are
-never paced. `signed_at` is the signers' own clock: the guard is
+never paced; no `k_backup` that drops a listed kid (R9.5, "Signers"). `signed_at` is the signers' own clock: the guard is
 advisory by design, never a verifier rule. Managing devices show a
 warning from nearly full (`MembershipLog::capacity`); `atem status`
 shows `N/1024 entries, M/256 members, H/64 hosts` and a warning per
@@ -3500,6 +3500,40 @@ blob_version)`, put-if-absent (the same bytes again: `200`; other bytes:
 `409 {max_occupied}`, the highest version it holds for that log), and
 keeps those named by the two newest `k_backup` entries of
 each recovery key; an envelope no entry names is garbage after an hour.
+
+*Signers (non-normative; the verifier takes any order).* `kids` orders
+the account's keys and a Recovery Kit restores exactly the kids the
+newest `k_backup` lists, so a manager never drops a listed kid by
+accident: `check_change` refuses a `k_backup` whose `kids` leave out a
+kid the newest committed `k_backup` lists (`k_backup_drops_kid`; #234
+7964779752: a backup naming only the old kid while the account migrated
+to a new one rolled the key back) or whose `kids[0]` is a kid a
+committed `k_backup` listed but not the newest one's current kid
+(`k_backup_older_kid_first`; a new current kid is one never listed), and
+one that moves the kept kids against the newest one's order, puts a
+never-listed kid anywhere but first, or a re-listed kid (one an earlier
+committed `k_backup` listed, a kid a rollback dropped) before a kept one
+(`k_backup_out_of_order`): so a later prune never judges "trailing" on a
+reordered list. A
+kid is dropped only once `on` for a newer kid retired it (account-trust.md
+"The order of `K`"), which the list can't show: the manager declares the
+kids it prunes with `check_k_backup_prune`, each a trailing kid of the
+newest `k_backup` after its current one, every kid listed after it
+pruned too (`k_backup_prune_not_trailing` otherwise; never the current
+kid). The account's first `k_backup` takes any `kids`. The shared
+`BackupWriter` applies the same rule at every seal: it re-bases the job on
+the newest committed `k_backup` (the job's new current kid, if any, then
+every listed kid but the declared pruned, then the kids it declares
+re-listed) and stops, rather than seal, when a kid it must keep is one it
+holds no key for (`k_backup_missing_key`), so a writer that loses a race
+to a rotation it never received commits nothing. The guard is the
+signers' only: the verifier takes any order, so a manager on an earlier
+pin can still sign a rollback and every host applies it; every manager app
+needs this pin before the next rotation (a verifier rule for the current
+kid's part, checkable from the list alone, is a follow-up to agree with
+Astation). A rolled-back account is repaired by rotating again,
+re-listing the dropped kid after the kept ones: `[D, b982533d, 180bd286]`
+over `[b982533d]`; `[180bd286, b982533d]` is refused.
 
 **Committed and occupied versions** (Astation r4 review 3). A version
 is **committed** only when a `k_backup` entry in the verified log names

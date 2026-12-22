@@ -109,6 +109,8 @@ fn a_k_backup_resumes_mid_flight_and_signs_the_same_body() {
     let writer = KBackupWriter::start(
         log.clone(),
         vec!["b982533d".into()],
+        Vec::new(),
+        Vec::new(),
         kit_pub.clone(),
         "dev-mac".into(),
     )
@@ -135,6 +137,8 @@ fn a_k_backup_resumes_mid_flight_and_signs_the_same_body() {
     let other = KBackupWriter::start(
         log.clone(),
         vec!["b982533d".into()],
+        Vec::new(),
+        Vec::new(),
         kit_pub.clone(),
         "dev-mac".into(),
     )
@@ -242,7 +246,10 @@ fn a_k_backup_resumes_mid_flight_and_signs_the_same_body() {
     drop(resumed);
     assert!(matches!(
         KBackupWriter::resume(saved_seal).unwrap().step(),
-        BackupStep::Seal { blob_version: 1 }
+        BackupStep::Seal {
+            blob_version: 1,
+            ..
+        }
     ));
 }
 
@@ -390,6 +397,8 @@ fn a_writer_resumed_at_seal_claims_the_device_once_sealed() {
     let writer = KBackupWriter::start(
         log.clone(),
         vec!["1f2e3d4c".into()],
+        Vec::new(),
+        Vec::new(),
         kit_pub.clone(),
         "dev-ipad".into(),
     )
@@ -477,6 +486,8 @@ fn resumed_state_must_hold_together() {
     let w = KBackupWriter::start(
         log.clone(),
         vec!["b982533d".into()],
+        Vec::new(),
+        Vec::new(),
         kit_pub.clone(),
         "dev-other".into(),
     )

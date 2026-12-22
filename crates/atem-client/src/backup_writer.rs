@@ -16,6 +16,14 @@
 //! - A version is **committed** only once a `k_backup` entry in the log
 //!   names it; anything else the relay holds is occupied but uncommitted
 //!   and never trusted.
+//! - **Never a rollback** (#234 7964779752): each seal is re-based on the
+//!   log's newest committed `k_backup` ([`BackupWriter::kids_for`]): the
+//!   job's own new current kid, if it brings one, then every kid the
+//!   newest backup lists but those the job declares pruned. A kid it must
+//!   keep whose key the job doesn't hold stops the job
+//!   ([`BackupError::MissingKey`]), and the result is checked with
+//!   [`check_k_backup_prune`] before each seal and before an entry is
+//!   rebuilt on a new head.
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
@@ -25,9 +33,11 @@ use crate::encoding::Hash32;
 use crate::keys::PublicKey;
 use crate::membership::publish::{AppendReply, Prepared, Published, Publisher};
 use crate::membership::{
-    Action, Conflict, Head, HostNow, Invalid, KBackupRecord, Membership, Stop,
+    Action, ChangeRefusal, Conflict, Head, HostNow, Invalid, KBackupRecord, Membership, Stop,
+    check_k_backup_prune,
 };
 use crate::provider::{KeyId, KeyProvider};
+use crate::signed::MAX_BACKUP_KEYS;
 use crate::signed::SignedObject;
 
 /// A `max_occupied` more than this above the newest committed version is
@@ -38,7 +48,22 @@ pub const MAX_VERSION_SKIP: u64 = 1024;
 /// manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupJob {
+    /// The kids whose `K` the manager holds and backs up, current first.
+    /// A first kid the newest committed `k_backup` doesn't list is the job's
+    /// new current kid (a rotation); what is sealed is re-based on that
+    /// backup ([`BackupWriter::kids_for`]), so these are the keys the
+    /// manager can seal, not the list it commits. A later kid the newest
+    /// backup doesn't list is not sealed unless `relist` names it.
     pub kids: Vec<String>,
+    /// Kids of the newest committed `k_backup` the job drops on purpose:
+    /// trailing ones after its current kid, which `on` for a newer kid
+    /// retired (the list can't show it). Empty: every listed kid is kept.
+    pub pruned: Vec<String>,
+    /// Kids of the job's the newest committed `k_backup` doesn't list that
+    /// it lists again, after that backup's kids (never first, never also
+    /// pruned): a kid an earlier backup listed and a rollback dropped
+    /// (#234 7964779752), never one an `on` retired. Empty: none.
+    pub relist: Vec<String>,
     /// The kit's recovery key (current or pending).
     pub kit: PublicKey,
     /// The manager's device id (the entry's `signer`).
@@ -57,9 +82,15 @@ pub enum PutReply {
 /// The next thing the caller does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    /// Seal the job's keys to its kit at this version
-    /// (`KBackupEnvelope::seal`) and pass it to [`BackupWriter::sealed`].
-    Seal { blob_version: u64 },
+    /// Seal the keys of `kids`, in this order, to the job's kit at this
+    /// version (`KBackupEnvelope::seal`) and pass it to
+    /// [`BackupWriter::sealed`]. `kids` is the job re-based on the newest
+    /// committed `k_backup` ([`BackupWriter::kids_for`]): every one is a
+    /// kid of the job's.
+    Seal {
+        blob_version: u64,
+        kids: Vec<String>,
+    },
     /// Store the writer (it now holds this exact body: §R9.4 rule 1), then
     /// have the manager's key sign it with [`BackupWriter::sign`].
     Sign { body: Value },
@@ -98,6 +129,44 @@ pub enum BackupError {
     RelayInconsistent,
     /// An answer that doesn't fit the current step.
     UnexpectedReply,
+    /// The newest committed `k_backup` lists `kid`, which the job neither
+    /// holds nor declares pruned: sealing without it would drop a key the
+    /// account still uses (#234 7964779752). Get its grant, then back up
+    /// again.
+    MissingKey { kid: String },
+    /// The re-based kids are more than a backup holds (`count` of
+    /// [`MAX_BACKUP_KEYS`]): prune retired kids first.
+    TooManyKids { count: usize },
+    /// The job names no kid to back up.
+    NoKids,
+    /// The job's `relist` names `kid`, which it also prunes or which is its
+    /// own current kid.
+    BadRelist { kid: String },
+    /// The signer guard refuses the re-based `k_backup`
+    /// ([`check_k_backup_prune`]): a declared prune that isn't trailing, an
+    /// older kid as the current one, a full log.
+    Refused(ChangeRefusal),
+}
+
+/// What became of the `k_backup` entry a saved writer state holds, against
+/// a verified log ([`BackupWriter::saved_entry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedEntry {
+    /// No entry was prepared: nothing was signed.
+    Nothing,
+    /// The entry was prepared and never signed: never sent.
+    Unsigned,
+    /// The log holds the entry at `seq`: it committed.
+    Committed { seq: u64 },
+    /// Another entry holds `seq`, or the log goes on from another head than
+    /// the one it was built on: it never commits.
+    Lost { seq: u64 },
+    /// The log still ends at the head it was built on: it never landed, or
+    /// its answer was lost. Any entry drafted now takes `seq` too.
+    Unanswered { seq: u64 },
+    /// The log is behind the head it was built on: fetch the relay's log
+    /// first.
+    Behind,
 }
 
 /// What was discarded durably: an envelope, and an entry that was sent and
@@ -117,6 +186,7 @@ pub enum Discarded {
 enum Phase {
     Seal {
         blob_version: u64,
+        kids: Vec<String>,
     },
     /// The body is stored; next the signature, then the upload (a new
     /// envelope) or the append (an entry rebuilt on a new head).
@@ -182,6 +252,80 @@ impl BackupWriter {
         log.k_backup().map_or(0, |r| r.blob_version)
     }
 
+    /// What this job seals on `log` (§R9.5; #234 7964779752): its own new
+    /// current kid, when `kids[0]` is a kid the newest committed `k_backup`
+    /// doesn't list, then every kid that backup lists except the ones the
+    /// job declares pruned (a declared kid the backup no longer lists is
+    /// already gone), then the `relist` kids it doesn't list. Any other job
+    /// kid that backup doesn't list is not sealed. With no committed
+    /// `k_backup` (the account's first key), the job's kids, nothing to
+    /// prune. Refused when the job names no kid, when a kid to keep or to
+    /// re-list isn't one of the job's ([`BackupError::MissingKey`]), when
+    /// `relist` names a pruned kid or the job's current one, when there are
+    /// more than a backup holds, and when [`check_k_backup_prune`] refuses
+    /// it (a prune that isn't trailing, an older kid first, a re-listed kid
+    /// no backup listed, a full log).
+    pub fn kids_for(&self, log: &Membership) -> Result<Vec<String>, BackupError> {
+        let job = &self.job;
+        if job.kids.is_empty() {
+            return Err(BackupError::NoKids);
+        }
+        if let Some(kid) = job
+            .relist
+            .iter()
+            .find(|kid| job.pruned.contains(kid) || job.kids.first() == Some(kid))
+        {
+            return Err(BackupError::BadRelist { kid: kid.clone() });
+        }
+        if let Some(kid) = job.relist.iter().find(|kid| !job.kids.contains(kid)) {
+            return Err(BackupError::MissingKey { kid: kid.clone() });
+        }
+        let newest = log.k_backup().map(|record| record.kids.as_slice());
+        let kids: Vec<String> = match newest {
+            None => {
+                if let Some(kid) = job.pruned.first() {
+                    return Err(BackupError::Refused(
+                        ChangeRefusal::KBackupPruneNotTrailing { kid: kid.clone() },
+                    ));
+                }
+                job.kids.clone()
+            }
+            Some(newest) => {
+                let new_current = job.kids.first().filter(|kid| !newest.contains(kid));
+                // Never the job's current kid (refused above).
+                let relisted = job.relist.iter().filter(|kid| !newest.contains(kid));
+                new_current
+                    .into_iter()
+                    .chain(newest.iter().filter(|kid| !job.pruned.contains(kid)))
+                    .chain(relisted)
+                    .cloned()
+                    .collect()
+            }
+        };
+        if let Some(kid) = kids.iter().find(|kid| !job.kids.contains(kid)) {
+            return Err(BackupError::MissingKey { kid: kid.clone() });
+        }
+        if kids.len() > MAX_BACKUP_KEYS {
+            return Err(BackupError::TooManyKids { count: kids.len() });
+        }
+        let pruned: Vec<String> = job
+            .pruned
+            .iter()
+            .filter(|kid| newest.is_some_and(|newest| newest.contains(kid)))
+            .cloned()
+            .collect();
+        // Only the kids are judged: a `k_backup` is never paced, and the
+        // version and hash are the verifier's.
+        let action = Action::KBackup(KBackupRecord {
+            blob_version: 1,
+            kids: kids.clone(),
+            recovery_key: job.kit.clone(),
+            backup_hash: Hash32([0; 32]),
+        });
+        check_k_backup_prune(log, &action, 0, &pruned).map_err(BackupError::Refused)?;
+        Ok(kids)
+    }
+
     /// The log's newest committed backup covers this `K` sequence and the
     /// current kit: nothing more to write.
     pub fn covers(log: &Membership, kids: &[String]) -> bool {
@@ -209,11 +353,21 @@ impl BackupWriter {
         self.resume()
     }
 
+    /// Whether `log`'s newest committed backup covers what this job would
+    /// seal on it, with the current kit.
+    fn covered(&self, log: &Membership) -> bool {
+        self.job.kit == *log.recovery_key()
+            && self
+                .kids_for(log)
+                .is_ok_and(|kids| Self::covers(log, &kids))
+    }
+
     /// The current step (to send again, e.g. after a timeout).
     pub fn resume(&self) -> Step {
         match &self.phase {
-            Phase::Seal { blob_version } => Step::Seal {
+            Phase::Seal { blob_version, kids } => Step::Seal {
                 blob_version: *blob_version,
+                kids: kids.clone(),
             },
             Phase::Sign { .. } => match self.publisher.prepared() {
                 Some(prepared) => Step::Sign {
@@ -261,9 +415,16 @@ impl BackupWriter {
         .into_iter()
         .max()
         .unwrap_or(0);
+        let kids = match self.kids_for(log) {
+            Ok(kids) => kids,
+            Err(error) => return self.fail(error),
+        };
         let blob_version = highest + 1;
-        self.phase = Phase::Seal { blob_version };
-        Step::Seal { blob_version }
+        self.phase = Phase::Seal {
+            blob_version,
+            kids: kids.clone(),
+        };
+        Step::Seal { blob_version, kids }
     }
 
     fn fail(&mut self, error: BackupError) -> Step {
@@ -279,17 +440,28 @@ impl BackupWriter {
 
     /// The caller sealed the asked version (step 2): the envelope and the
     /// prepared entry are stored, then the entry is signed. Next: upload.
+    /// A log that moved since the seal was asked, so that the job re-bases
+    /// on other kids, drops the envelope and asks for a new seal.
     pub fn sealed(&mut self, log: &Membership, envelope: KBackupEnvelope, signed_at: u64) -> Step {
-        let Phase::Seal { blob_version } = self.phase else {
+        let Phase::Seal {
+            blob_version,
+            ref kids,
+        } = self.phase
+        else {
             return Step::Failed(BackupError::UnexpectedReply);
         };
         let fits = envelope.blob_version == blob_version
-            && envelope.kids == self.job.kids
+            && envelope.kids == *kids
             && envelope.recovery_key == self.job.kit
             && envelope.account_id == log.account_id()
             && envelope.genesis_hash == log.genesis_hash();
         if !fits {
             return Step::Failed(BackupError::WrongEnvelope);
+        }
+        match self.kids_for(log) {
+            Ok(now) if now == envelope.kids => {}
+            Ok(_) => return self.allocate(log),
+            Err(error) => return self.fail(error),
         }
         if let Err(error) = self.draft_entry(log, &envelope, signed_at) {
             return self.fail(error);
@@ -368,7 +540,7 @@ impl BackupWriter {
                 self.discard_envelope();
                 self.last_max_occupied =
                     Some(self.last_max_occupied.unwrap_or(0).max(max_occupied));
-                if Self::covers(log, &self.job.kids) && self.job.kit == *log.recovery_key() {
+                if self.covered(log) {
                     return self.done(log);
                 }
                 self.allocate(log)
@@ -477,9 +649,11 @@ impl BackupWriter {
             if let Some(entry_hash) = sent {
                 self.discarded.push(Discarded::Entry { entry_hash });
             }
-            if Self::covers(log, &self.job.kids) {
+            if self.covered(log) {
                 return self.done(log);
             }
+            // Re-based on the backup that won: its kids kept, or the job
+            // stops for a key it lacks.
             return self.allocate(log);
         }
         // An unrelated entry won the seq: keep the uploaded envelope (its
@@ -493,6 +667,17 @@ impl BackupWriter {
             return self.allocate(log);
         }
         let envelope = self.envelope.clone().expect("publishing");
+        // A lower version committed meanwhile can name other kids: the
+        // envelope is rebuilt on the new head only while the job still
+        // re-bases on its kids, else it is sealed again (or the job stops).
+        match self.kids_for(log) {
+            Ok(kids) if kids == envelope.kids => {}
+            Ok(_) => {
+                self.discard_envelope();
+                return self.allocate(log);
+            }
+            Err(error) => return self.fail(error),
+        }
         match self.draft_entry(log, &envelope, signed_at) {
             Ok(()) => {
                 self.phase = Phase::Sign { then_upload: false };
@@ -515,7 +700,9 @@ impl BackupWriter {
     /// flight (`Done`, `Failed`).
     pub fn to_json(&self) -> Option<Value> {
         let phase = match &self.phase {
-            Phase::Seal { blob_version } => json!({"name": "seal", "blob_version": blob_version}),
+            Phase::Seal { blob_version, kids } => {
+                json!({"name": "seal", "blob_version": blob_version, "kids": kids})
+            }
             Phase::Sign { then_upload } => json!({"name": "sign", "then_upload": then_upload}),
             Phase::Upload => json!({"name": "upload"}),
             Phase::Publish => json!({"name": "publish"}),
@@ -536,8 +723,14 @@ impl BackupWriter {
             })
             .collect();
         Some(json!({
-            "v": 1,
-            "job": {"kids": self.job.kids, "kit": self.job.kit.to_json(), "signer": self.job.signer},
+            "v": 2,
+            "job": {
+                "kids": self.job.kids,
+                "pruned": self.job.pruned,
+                "relist": self.job.relist,
+                "kit": self.job.kit.to_json(),
+                "signer": self.job.signer,
+            },
             "phase": phase,
             "envelope": self.envelope.as_ref().map(KBackupEnvelope::to_json),
             "uploaded": self.uploaded.iter().collect::<Vec<_>>(),
@@ -545,6 +738,44 @@ impl BackupWriter {
             "prepared": self.publisher.prepared().map(Prepared::to_json),
             "discarded": discarded,
         }))
+    }
+
+    /// What became of the entry in a saved writer state of any version (an
+    /// earlier build's `v: 1` too, which [`BackupWriter::from_json`]
+    /// refuses), judged against `log`, the relay's log verified up to its
+    /// head: only its `prepared` part is read, nothing is resumed or sent.
+    /// What an app does with a state it can't resume (never resend its
+    /// bytes): atem-client-bindings.md, "A saved writer state from an
+    /// earlier build". Refuses a state whose prepared entry is another
+    /// account's or another log's.
+    pub fn saved_entry(saved: &Value, log: &Membership) -> Result<SavedEntry, Invalid> {
+        let prepared = match saved.get("prepared") {
+            None | Some(Value::Null) => return Ok(SavedEntry::Nothing),
+            Some(value) => Prepared::from_json(value)?,
+        };
+        let genesis = log.genesis_hash().to_hex();
+        if prepared.body["account_id"].as_str() != Some(log.account_id())
+            || prepared.body["genesis_hash"].as_str() != Some(genesis.as_str())
+        {
+            return Err(Invalid::Malformed("the saved entry is another log's"));
+        }
+        let Some(entry) = &prepared.signed else {
+            return Ok(SavedEntry::Unsigned);
+        };
+        let seq = entry.seq;
+        if let Some(at) = log.entry(seq) {
+            return Ok(if at.hash() == entry.hash() {
+                SavedEntry::Committed { seq }
+            } else {
+                SavedEntry::Lost { seq }
+            });
+        }
+        let expected = prepared.expected;
+        Ok(match log.entry(expected.seq) {
+            Some(at) if at.hash() == expected.hash => SavedEntry::Unanswered { seq },
+            Some(_) => SavedEntry::Lost { seq },
+            None => SavedEntry::Behind,
+        })
     }
 
     /// A writer resumed from [`BackupWriter::to_json`] after a restart, and
@@ -555,17 +786,23 @@ impl BackupWriter {
     pub fn from_json(value: &Value) -> Result<(BackupWriter, Step), Invalid> {
         let bad = |what: &'static str| Invalid::Malformed(what);
         let o = value.as_object().ok_or(bad("writer state"))?;
-        if o.get("v").and_then(Value::as_u64) != Some(1) || o.len() != 8 {
+        if o.get("v").and_then(Value::as_u64) != Some(2) || o.len() != 8 {
             return Err(bad("writer state"));
         }
         let job = o.get("job").and_then(Value::as_object).ok_or(bad("job"))?;
-        let kids = job
-            .get("kids")
-            .and_then(Value::as_array)
-            .ok_or(bad("job kids"))?
-            .iter()
-            .map(|k| k.as_str().map(str::to_owned).ok_or(bad("job kids")))
-            .collect::<Result<Vec<_>, _>>()?;
+        if job.len() != 5 {
+            return Err(bad("job"));
+        }
+        let strings = |v: Option<&Value>, what: &'static str| {
+            v.and_then(Value::as_array)
+                .ok_or(bad(what))?
+                .iter()
+                .map(|k| k.as_str().map(str::to_owned).ok_or(bad(what)))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let kids = strings(job.get("kids"), "job kids")?;
+        let pruned = strings(job.get("pruned"), "job pruned")?;
+        let relist = strings(job.get("relist"), "job relist")?;
         let kit = PublicKey::from_json_as(
             job.get("kit").ok_or(bad("job kit"))?,
             crate::keys::Alg::Ed25519,
@@ -584,6 +821,7 @@ impl BackupWriter {
         let phase = match phase_v.get("name").and_then(Value::as_str) {
             Some("seal") => Phase::Seal {
                 blob_version: u64_of(phase_v.get("blob_version"), "phase")?,
+                kids: strings(phase_v.get("kids"), "phase")?,
             },
             Some("sign") => Phase::Sign {
                 then_upload: phase_v
@@ -668,8 +906,15 @@ impl BackupWriter {
         if !ok {
             return Err(bad("writer state for its phase"));
         }
+        // What is sealed, or to be sealed, is the job's keys.
+        let the_jobs = |sealed: &[String]| sealed.iter().all(|kid| kids.contains(kid));
+        if let Phase::Seal { kids: sealing, .. } = &phase
+            && !the_jobs(sealing)
+        {
+            return Err(bad("the seal is not the job's"));
+        }
         if let Some(e) = &envelope
-            && (e.kids != kids || e.recovery_key != kit)
+            && (!the_jobs(&e.kids) || e.recovery_key != kit)
         {
             return Err(bad("the envelope is not the job's"));
         }
@@ -698,7 +943,13 @@ impl BackupWriter {
             other => other,
         };
         let writer = BackupWriter {
-            job: BackupJob { kids, kit, signer },
+            job: BackupJob {
+                kids,
+                pruned,
+                relist,
+                kit,
+                signer,
+            },
             phase,
             envelope,
             uploaded,

@@ -255,9 +255,17 @@ GET  /api/vault                  list readable                        → [{vaul
 GET  /api/vault/<id>             read (current)  [?since= &history=]   → entries
 POST /api/vault/<id>             write content   {text, entry_id?}     → {entry_no, version, seq}
 POST /api/vault/<id>/summary     set summary     {text}
+POST /api/vault/<id>/encryption  re-seal         {summary, entries: [{entry_no, version, content}]}
 ```
 
 All carry `?id=<client_id>` + session auth; all run the authz predicates above.
+
+`/encryption` is the key migration's rewrite (e2e-encryption.md "Migrate
+and verify"): one call re-seals exactly the versions it lists, in one
+transaction (a version it doesn't have refuses the call, `404`, changing
+nothing), and keeps every other version. Atem sends a vault in calls of at
+most 768 KiB, each with the sealed summary (before Astation #402 a call
+without one blanks it; the route's cap is 1 MiB, 16 MiB after #402).
 
 ## Open questions
 

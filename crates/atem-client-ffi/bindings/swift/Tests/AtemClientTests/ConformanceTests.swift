@@ -519,6 +519,37 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("membership_invalid") { _ = try log.checkChange(actionJson: "{\"action\":\"remove\"}", nowMs: at) }
         }
 
+        check("check_change keeps a k_backup's listed kids; check_k_backup_prune prunes only the tail (#234)") {
+            let log = try logL()
+            try eq(try log.extend(entries: [entry("KB7"), entry("KB8")], now: now).appended, 2)
+            let kb8Body = o(o(byLabel["KB8"]!["entry"])["body"])
+            let kb8 = o(kb8Body["k_backup"])
+            let kids = ["7a3c9e10", "b982533d", "1f2e3d4c"]
+            try eq(a(kb8["kids"]).map(s), kids)
+            func backup(_ list: [String]) -> String {
+                var record = kb8
+                record["blob_version"] = 5
+                record["kids"] = list
+                return js(["action": "k_backup", "k_backup": record] as [String: Any])
+            }
+            let at = u(kb8Body["signed_at"]) + 1
+            try eq(try log.checkChange(actionJson: backup(kids), nowMs: at), nil, "the same kids again")
+            try eq(try log.checkChange(actionJson: backup(["c0ffee00"] + kids), nowMs: at), nil, "a new current kid")
+            try eq(try log.checkChange(actionJson: backup(["b982533d", "1f2e3d4c"]), nowMs: at), .kBackupDropsKid(kid: "7a3c9e10"), "the rollback")
+            try eq(try log.checkChange(actionJson: backup(["7a3c9e10", "b982533d"]), nowMs: at), .kBackupDropsKid(kid: "1f2e3d4c"), "a prune not declared")
+            try eq(try log.checkChange(actionJson: backup(["b982533d", "7a3c9e10", "1f2e3d4c"]), nowMs: at), .kBackupOlderKidFirst(kid: "b982533d"), "an older kid first")
+            try eq(try log.checkChange(actionJson: backup(["7a3c9e10", "1f2e3d4c", "b982533d"]), nowMs: at), .kBackupOutOfOrder(kid: "1f2e3d4c"), "kept kids reordered")
+            try eq(try log.checkChange(actionJson: backup(kids + ["c0ffee00"]), nowMs: at), .kBackupOutOfOrder(kid: "c0ffee00"), "a new kid not first")
+            try eq(try log.checkKBackupPrune(actionJson: backup(["7a3c9e10", "b982533d"]), nowMs: at, pruned: ["1f2e3d4c"]), nil, "the oldest pruned")
+            try eq(try log.checkKBackupPrune(actionJson: backup(["7a3c9e10"]), nowMs: at, pruned: ["b982533d", "1f2e3d4c"]), nil, "every older kid pruned")
+            try eq(try log.checkKBackupPrune(actionJson: backup(["7a3c9e10", "1f2e3d4c"]), nowMs: at, pruned: ["b982533d"]), .kBackupPruneNotTrailing(kid: "b982533d"), "not trailing")
+            try eq(try log.checkKBackupPrune(actionJson: backup(["b982533d", "1f2e3d4c"]), nowMs: at, pruned: ["7a3c9e10"]), .kBackupPruneNotTrailing(kid: "7a3c9e10"), "never the current kid")
+            let remove = "{\"action\":\"remove\",\"device_id\":\"svc-discord\"}"
+            try eq(try log.checkKBackupPrune(actionJson: remove, nowMs: at, pruned: []), nil, "another action")
+            try eq(try log.checkKBackupPrune(actionJson: remove, nowMs: at, pruned: ["1f2e3d4c"]), .kBackupPruneNotTrailing(kid: "1f2e3d4c"), "another action prunes nothing")
+            try eq(try logL().checkChange(actionJson: backup(["b982533d"]), nowMs: at), nil, "the account's first backup")
+        }
+
         check("service builders: add, set_roles, renewal, narrowing (§R9.6)") {
             let log = try logL()
             let e5 = o(o(byLabel["E5"]!["entry"])["body"])
@@ -4983,7 +5014,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 206)
+        XCTAssertEqual(passed, 207)
     }
 }
 

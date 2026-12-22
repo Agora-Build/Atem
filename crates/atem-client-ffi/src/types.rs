@@ -779,6 +779,44 @@ data_enum! {
         /// newest `add_host` (current, previous, retired or no longer
         /// kept): ask the host for a new key.
         EncKeyReused,
+        /// A `k_backup` whose `kids` leave out `kid`, which the newest
+        /// committed `k_backup` lists (not declared pruned,
+        /// `check_k_backup_prune`): it would roll the account's keys back.
+        KBackupDropsKid { kid: String },
+        /// A `k_backup` whose current kid (`kids[0]`), `kid`, a committed
+        /// `k_backup` listed before, isn't the newest one's current kid.
+        KBackupOlderKidFirst { kid: String },
+        /// `check_k_backup_prune` was told `kid` is pruned, but it isn't a
+        /// trailing kid of the newest committed `k_backup` after its
+        /// current one, or the action isn't a `k_backup`.
+        KBackupPruneNotTrailing { kid: String },
+        /// A `k_backup` whose `kids` put `kid` out of order: a kept kid
+        /// moved against the others the newest committed `k_backup` lists,
+        /// a never-listed kid anywhere but first, or a re-listed kid (one
+        /// an earlier committed `k_backup` listed) before a kept one.
+        KBackupOutOfOrder { kid: String },
+    }
+}
+
+data_enum! {
+    /// What became of the `k_backup` entry in a saved writer state
+    /// (`k_backup_saved_entry`, for a state `KBackupWriter::resume`
+    /// refuses, an earlier build's): never resend its bytes.
+    pub enum SavedEntryInfo {
+        /// No entry was prepared: nothing was signed.
+        Nothing,
+        /// Prepared, never signed: never sent.
+        Unsigned,
+        /// The log holds it at `seq`: it committed.
+        Committed { seq: u64 },
+        /// Another entry holds `seq`, or the log goes on from another head:
+        /// it never commits.
+        Lost { seq: u64 },
+        /// The log still ends at the head it was built on: it never landed,
+        /// or its answer was lost; an entry drafted now takes `seq` too.
+        Unanswered { seq: u64 },
+        /// The log is behind the head it was built on: fetch first.
+        Behind,
     }
 }
 
@@ -1029,9 +1067,11 @@ data_enum! {
     /// The K-backup writer's next step (the app performs it and feeds the
     /// answer back).
     pub enum BackupStep {
-        /// Seal the job's keys at this version (`seal_k_backup`), then call
-        /// `sealed`.
-        Seal { blob_version: u64 },
+        /// Seal the keys of `kids`, in this order, at this version
+        /// (`seal_k_backup`), then call `sealed`: the job re-based on the
+        /// newest committed `k_backup` (its own new current kid, then every
+        /// kid that backup lists but the pruned), each one of the job's.
+        Seal { blob_version: u64, kids: Vec<String> },
         /// The body to sign is stored: ask the manager's key (`sign`).
         Sign { body_json: String },
         /// Upload these envelope bytes (put-if-absent at this version).
@@ -1042,6 +1082,20 @@ data_enum! {
         Fetch { after: u64 },
         /// The newest committed backup covers the job.
         Done { committed: u64 },
+        /// Stopped. `k_backup_missing_key` (`detail` the kid): the newest
+        /// committed `k_backup` lists a kid the job neither holds nor
+        /// prunes, so it would drop it, or the job re-lists a kid it
+        /// doesn't hold: get its grant, then back up again;
+        /// `k_backup_too_many_kids`: prune retired kids first;
+        /// `k_backup_no_kids`: the job names no kid; `k_backup_bad_relist`
+        /// (`detail` the kid): `relist` names a pruned kid or the job's
+        /// current one; a `check_k_backup_prune` refusal by its code
+        /// (`k_backup_prune_not_trailing`, `k_backup_older_kid_first`,
+        /// `k_backup_out_of_order`, `detail` the kid; `log_full`, `detail`
+        /// the core's error text); the relay's and the writer's own
+        /// (`relay_misbehaviour`, `wrong_envelope`, `relay_invalid`,
+        /// `diverged`, `sign`, `waiting`, `relay_inconsistent`,
+        /// `unexpected_reply`, `detail` the core's error text).
         Failed { code: String, detail: String },
     }
 }
