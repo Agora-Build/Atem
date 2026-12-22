@@ -3411,10 +3411,12 @@ rotation for good. So a pass migrates what it can name and reports the
 rest (built):
 
 - First it learns what it can: every project key `project_names.json`
-  records for the account, hashed under each kid an unnamed row's hash
-  names that the agent holds and hasn't retired
-  (`EncryptionContext::learn_names`), and recorded. So a host that used a
-  project under another key names its rows under the older one.
+  records for the account, and every name in the project-name directory
+  (below), hashed under each kid an unnamed row's hash names that the
+  agent holds and hasn't retired (`EncryptionContext::learn_names`), and
+  recorded. So a host that used a project under another key names its
+  rows under the older one, and one that never used it names it from the
+  directory.
 - A memory row or skill version under a project it still can't name stays
   as it is: never rewritten or dropped, and the pass doesn't fail. Vault
   fields carry no project tag, so a vault migrates whole, as before.
@@ -3434,6 +3436,52 @@ rest (built):
   it skips what is already under the current kid, as always, so it
   migrates only what the host learned to name since, and its report
   replaces the earlier one.
+
+#### The project-name directory
+
+**Built; Atem's proposal (#234 7943962111 item 2), agreed with Astation
+as a reserved vault (#234 7946663809):** so names travel between hosts and
+any one v2 host can finish a rotation (`remaining` 0) once every project's
+name is recorded, the account keeps a sealed directory of its project keys
+(`memory::project_directory`, the one module that knows its storage).
+Only hosts write it: each adds its own names at its first v2 sync. The
+only names nobody can supply are those of a host removed before it ever
+ran v2.
+
+- **The store:** a reserved vault per account, one whose summary opens to
+  `atem.projects` (sealed under the current kid, like every vault summary,
+  so the relay can't tell which vault it is; vault ids are the Station's).
+  Each entry is one project key (`project_names.json`'s keys, never the
+  labels), sealed as the vault seals its entries (`e1.`, record the
+  vault's id, field `content`). The Station doesn't stop two hosts from
+  making one at the same moment, and a data-account merge can bring two
+  together: a reader takes the union of every such vault, and a writer
+  appends to the oldest (the first the Station lists; it lists vaults by
+  creation). `MIGRATION_STORES` stays 7 and the Station needs no change.
+- **Writing:** at each sync (`atem sync`, and the sync after a local
+  change), a host opens the directory's entries and adds, one entry each,
+  the names it records that the directory lacks. Only while it can seal
+  under the current kid (`enabling` or `on`, its `K` held, the agent
+  unlocked: `EncryptionContext::can_seal`), so a name is never written in
+  plain text. Best effort: a failure is logged and the sync goes on. The
+  Station can't dedupe entries (each seal has its own nonce): a duplicate
+  a race leaves does no harm, since a reader dedupes and nothing fails on
+  one.
+- **Reading:** a migration pass first loads the directory (a read that
+  fails is logged, and the pass names what the host knows); so does a sync
+  whose pull met a project hash it can't name. Each name is hashed under
+  the kids the unnamed hashes name and the agent holds, and the mapping
+  recorded in `project_names.json`. An entry that doesn't open, isn't
+  UTF-8 or isn't a project key (1 to 1,024 bytes, no control character or
+  surrounding white space, not `h1.`) is skipped, with a runtime.log line;
+  one the relay served in plain text, or under a kid the list doesn't
+  name, is never read.
+- **Migration:** it is a vault, so it migrates with the vault.
+- **Agents** never get its contents: nothing applies or injects a vault;
+  `atem vault` hides it (`list` unless `--all`; `read`, `write` and
+  `set-summary` refuse it); and `atem message send --vault` refuses it as
+  context. Nothing on Astation's side lists vaults, so it shows up nowhere
+  there.
 
 ### Removed (no compatibility)
 

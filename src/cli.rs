@@ -592,7 +592,11 @@ pub enum VaultCommands {
         summary: String,
     },
     /// List vaults you can read
-    List,
+    List {
+        /// Also list Atem's own project-name directory (`atem.projects`)
+        #[arg(long)]
+        all: bool,
+    },
     /// Read a vault's current contents (or history)
     Read {
         /// Vault id (from 'vault new' / 'vault list')
@@ -1329,15 +1333,27 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
         paired.session_id,
         paired.astation_id,
     );
+    // Atem's project-name directory isn't the user's (or an agent's) to read
+    // or write.
+    if let VaultCommands::Read { vault_id, .. }
+    | VaultCommands::Write { vault_id, .. }
+    | VaultCommands::SetSummary { vault_id, .. } = &command
+        && crate::memory::project_directory::reserved(&client.list().await?, vault_id)
+    {
+        anyhow::bail!(crate::memory::project_directory::NOT_A_VAULT_COMMAND);
+    }
 
     match command {
         VaultCommands::New { summary } => {
             let v = client.create(&summary).await?;
             println!("Created vault {}", v.vault_id);
         }
-        VaultCommands::List => {
+        VaultCommands::List { all } => {
             for item in client.list().await? {
-                println!("{}  {}", item.vault_id, item.summary);
+                // Atem's project-name directory, unless asked for.
+                if all || !crate::memory::project_directory::is_directory(&item) {
+                    println!("{}  {}", item.vault_id, item.summary);
+                }
             }
         }
         VaultCommands::Read { vault_id, since, history, format } => {
@@ -2373,6 +2389,20 @@ mod tests {
             }
             _ => panic!("expected vault new"),
         }
+    }
+
+    #[test]
+    fn cli_vault_list_parses_with_and_without_all() {
+        let cli = Cli::try_parse_from(["atem", "vault", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vault { command: VaultCommands::List { all: false } })
+        ));
+        let cli = Cli::try_parse_from(["atem", "vault", "list", "--all"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vault { command: VaultCommands::List { all: true } })
+        ));
     }
 
     #[test]

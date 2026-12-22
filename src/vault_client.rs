@@ -264,6 +264,22 @@ impl VaultClient {
         Ok(created)
     }
 
+    /// The account's encryption state now, as this client's reads and
+    /// writes see it (the project-name directory opens its entries with it).
+    pub(crate) async fn context(&self) -> Result<EncryptionContext> {
+        self.encryption().await
+    }
+
+    /// The current entries of `vault_id` as the relay keeps them, not
+    /// opened (the project-name directory opens them entry by entry when
+    /// one doesn't open).
+    pub(crate) async fn sealed_entries(&self, vault_id: &str) -> Result<Vec<VaultEntry>> {
+        let req = read_vault_request(&self.base, &self.client_id, vault_id, None, false);
+        Ok(self.send(req).await?.json().await?)
+    }
+
+    /// Every vault the account can read, the project-name directory
+    /// included (`atem vault list` hides it unless `--all`).
     pub async fn list(&self) -> Result<Vec<VaultListItem>> {
         let req = list_vaults_request(&self.base, &self.client_id);
         let encryption = self.encryption().await?;

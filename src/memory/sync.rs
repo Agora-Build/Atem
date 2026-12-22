@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, ReportLine};
 use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, StoredVersion, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
 use crate::memory::crypto::{total, Planner};
+use crate::memory::project_directory::Directory;
 use crate::memory::block::contains_reserved;
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested};
 use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
@@ -927,6 +928,10 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
     pub harvest: bool,
+    /// The project-name directory (`project_directory`): read once the pull
+    /// is over (its names name the pulled hashes this host can't), then
+    /// given this host's project names it lacks. Best effort.
+    pub directory: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1716,15 +1721,45 @@ where
 /// Runs once the pull is over (`pull_all` returns after its last page
 /// committed, the pages fetched or opened beyond it discarded), never inside
 /// a page's transaction: the agent's work comes first, then one transaction
-/// of its own.
-async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx) -> Result<()> {
+/// of its own. `known`: the project-name directory's names, hashed under
+/// the unnamed hashes' kids too.
+async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx, known: Vec<String>) -> Result<()> {
     let hashes = store.unresolved_projects()?;
     if hashes.is_empty() {
         return Ok(());
     }
     let current = ctx.repo.as_ref().map(|repo| repo.key.clone());
-    let naming = client.learn_project_names(hashes, current).await?;
+    let naming = client.learn_project_names(hashes, current, known).await?;
     store.resolve_projects(&naming.named, &naming.stale)
+}
+
+/// The project-name directory through `client`'s vault client, or none
+/// (the tests' plain baseline, or a read that failed: logged, and the sync
+/// goes on).
+async fn load_directory(client: &KnowledgeClient) -> Option<(crate::vault_client::VaultClient, Directory)> {
+    let vault = client.vault()?;
+    match Directory::load(&vault).await {
+        Ok(directory) => Some((vault, directory)),
+        Err(error) => {
+            eprintln!("atem: the project-name directory wasn't read ({error:#}); the sync goes on without it");
+            None
+        }
+    }
+}
+
+/// Adds the project names this host records (project_names.json's project
+/// keys, never the labels) that `directory` lacks. Best effort: a failure
+/// is logged and the sync goes on.
+async fn publish_directory(vault: &crate::vault_client::VaultClient, directory: &mut Directory) {
+    let added = async {
+        let context = vault.context().await?;
+        let names = context.blocking(|context| context.recorded_projects()).await?;
+        directory.add(vault, names).await
+    }
+    .await;
+    if let Err(error) = added {
+        eprintln!("atem: the project-name directory wasn't updated ({error:#}); the sync goes on");
+    }
 }
 
 /// `client = None` means offline: harvest and apply still run locally.
@@ -1754,9 +1789,14 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
             if !out.offline {
                 pull_all(store, c, &mut out).await?;
             }
+            let mut directory = if opts.directory && !out.offline { load_directory(c).await } else { None };
+            let known = directory.as_ref().map(|(_, directory)| directory.known()).unwrap_or_default();
             // A failure only leaves those rows unresolved.
-            if let Err(e) = resolve_projects(store, c, ctx).await {
+            if let Err(e) = resolve_projects(store, c, ctx, known).await {
                 out.note(format!("rows of projects this machine doesn't know yet stay unapplied: {:#}", e));
+            }
+            if let Some((vault, directory)) = &mut directory {
+                publish_directory(vault, directory).await;
             }
             // Only a sync where push and pull both finished cleanly counts.
             if !out.offline && !out.relay_error {
@@ -2906,7 +2946,7 @@ mod tests {
         }
     }
 
-    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: false };
+    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: false, directory: false };
 
     #[tokio::test]
     async fn pulled_replacement_leaves_the_block_but_stays_in_history() {

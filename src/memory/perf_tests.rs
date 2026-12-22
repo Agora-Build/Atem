@@ -1473,7 +1473,7 @@ async fn sync_run(
         &store,
         Some(&knowledge),
         &ctx,
-        &SyncOptions { harvest: false },
+        &SyncOptions { harvest: false, directory: false },
     )
     .await
     .unwrap();
@@ -1898,7 +1898,7 @@ async fn migrate_run(
     relay.reset_counters();
     let crypts = || counts.crypts.load(Ordering::SeqCst);
     let start = Instant::now();
-    knowledge.migrate_encryption().await.unwrap();
+    knowledge.migrate_encryption(&[]).await.unwrap();
     let knowledge_t = start.elapsed();
     let rewrite_crypts = crypts();
     let start = Instant::now();

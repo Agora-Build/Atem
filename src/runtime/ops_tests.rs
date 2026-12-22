@@ -3029,6 +3029,65 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
     });
 }
 
+/// The runtime's migrator reads the project-name directory first: a host
+/// that never used the account's project (its project_names.json
+/// forgotten) names it from the directory another host wrote, and migrates
+/// every row (nothing left).
+#[test]
+fn the_runtimes_migrator_names_projects_from_the_directory() {
+    local(async {
+        use crate::memory::project_directory::NAME;
+        let dir = short_dir();
+        let profile = dir.path().join("profile");
+        let (device, relay) = migrating_device(&profile, false).await;
+        let (paths, agent) = (device.paths.clone(), device.agent.clone());
+        let carried = crate::test_profile::carry();
+        let (account, sealed) = tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let context = crate::memory::crypto::EncryptionContext::for_astation_live(
+                ASTATION, &paths, agent,
+            )
+            .unwrap();
+            let sealed = [
+                context.seal("v-1", "summary", NAME.as_bytes()).unwrap(),
+                context
+                    .seal("v-1", "content", b"github.com/agora/atem")
+                    .unwrap(),
+            ];
+            (context.data_account.clone(), sealed)
+        })
+        .await
+        .unwrap();
+        crate::memory::project_names::forget_account_at(&device.paths.project_names, &account)
+            .unwrap();
+        // Another host's directory, as the relay keeps it.
+        relay.lock().unwrap().vaults.insert(
+            "v-1".into(),
+            (
+                sealed[0].clone(),
+                vec![crate::memory::e2e_tests::vault_entry(90, 1, 1, &sealed[1])],
+            ),
+        );
+        let report = run_migrator(&profile, &device)
+            .await
+            .unwrap()
+            .expect("a report");
+        assert_eq!(report.remaining, 0, "named from the directory");
+        let relay = relay.lock().unwrap();
+        assert!(
+            relay.memories[0]
+                .content
+                .starts_with(&format!("e1.{SECOND_KID}."))
+        );
+        assert!(
+            relay
+                .skills
+                .iter()
+                .all(|skill| skill.project.starts_with(&format!("h1.{SECOND_KID}.")))
+        );
+    });
+}
+
 /// A migration leaves what is already under the counting kid as it is
 /// (re-review 2 of PR B, I-1 (a)), so a pass tried again rewrites nothing
 /// on the relay (no fresh `seq` for every host to pull).
@@ -3207,7 +3266,10 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 &store,
                 Some(&knowledge),
                 &ctx,
-                &crate::memory::sync::SyncOptions { harvest: false },
+                &crate::memory::sync::SyncOptions {
+                    harvest: false,
+                    directory: false,
+                },
             )
             .await
             .unwrap();

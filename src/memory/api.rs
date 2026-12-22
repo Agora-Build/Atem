@@ -773,11 +773,32 @@ impl KnowledgeClient {
     }
 
     /// Names what it can of the pulled project hashes `hashes`, hashing and
-    /// recording `current` (the checkout a sync runs in) and the projects it
-    /// knows first. See `EncryptionContext::learn_project_names`.
-    pub async fn learn_project_names(&self, hashes: Vec<String>, current: Option<String>) -> Result<ProjectNaming, ApiError> {
+    /// recording `current` (the checkout a sync runs in), the projects it
+    /// knows and those of the project-name directory (`known`) first. See
+    /// `EncryptionContext::learn_project_names`.
+    pub async fn learn_project_names(&self, hashes: Vec<String>, current: Option<String>, known: Vec<String>) -> Result<ProjectNaming, ApiError> {
         let encryption = self.encryption().await?;
-        encryption.blocking(move |encryption| encryption.learn_project_names(&hashes, current.as_deref())).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.learn_project_names(&hashes, current.as_deref(), &known)).await.map_err(ApiError::from)
+    }
+
+    /// The vault client of this client's account and profile, for the
+    /// project-name directory (`project_directory`); none for the tests'
+    /// plain baseline.
+    pub(crate) fn vault(&self) -> Option<crate::vault_client::VaultClient> {
+        #[cfg(test)]
+        if self.plain_for_test.is_some() {
+            return None;
+        }
+        let vault = crate::vault_client::VaultClient::new(
+            self.base.clone(),
+            self.client_id.clone(),
+            self.session_id.clone(),
+            self.astation_id.clone(),
+        );
+        Some(match &self.encryption_with {
+            Some((paths, agent)) => vault.with_encryption(paths.clone(), agent.clone()),
+            None => vault,
+        })
     }
 
     /// A skill's history, newest first (no files).
@@ -893,8 +914,9 @@ impl KnowledgeClient {
     /// project this host can't name, even after learning (`learn_names`:
     /// the project keys it knows hashed under the row's kid), is left as it
     /// is, never rewritten or dropped: the rows left, counted (the
-    /// read-back counts them again for the report).
-    pub async fn migrate_encryption(&self) -> Result<u64, ApiError> {
+    /// read-back counts them again for the report). `known`: the
+    /// project-name directory's names, hashed under the rows' kids too.
+    pub async fn migrate_encryption(&self, known: &[String]) -> Result<u64, ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
             return Ok(0);
@@ -943,10 +965,11 @@ impl KnowledgeClient {
             skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
         }
         // The rows under a project this host can't name stay as they are.
+        let known = known.to_vec();
         let (memories, skills, left) = encryption.blocking(move |context| {
             let projects = memories.iter().map(|row| row.project.as_str())
                 .chain(skills.iter().map(|row| row.project.as_str()));
-            let names = context.learn_names(projects, &[])?;
+            let names = context.learn_names(projects, &known)?;
             let (memories, left_memories): (Vec<Memory>, Vec<Memory>) =
                 memories.into_iter().partition(|row| context.names_project(&names, &row.project));
             let (skills, left_skills): (Vec<Skill>, Vec<Skill>) =
