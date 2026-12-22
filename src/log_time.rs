@@ -3,12 +3,12 @@
 //!
 //! The daemons write with `eprintln!` from everywhere, so the choke point is
 //! the process's own stderr: at startup, when stderr is a regular file (the
-//! log the detached spawn opened), fd 1 and fd 2 are replaced by a pipe whose
-//! reader thread prefixes each line with `2026-12-22T19:14:01.520Z ` and
-//! appends it to that file. A terminal, a pipe or a socket is left alone.
+//! log the detached spawn opened), fd 1 and fd 2 become a pipe to a small
+//! `atem log-prefix` process that prefixes each line with
+//! `2026-12-22T19:14:01.520Z ` and appends it to that file, and that outlives
+//! a crash of this process. A terminal, a pipe or a socket is left alone.
 
 use std::io::{Read, Write};
-use std::os::unix::io::FromRawFd;
 
 /// `secs`/`millis` since the Unix epoch as RFC 3339 UTC with milliseconds.
 pub fn rfc3339_millis(secs: u64, millis: u32) -> String {
@@ -84,51 +84,85 @@ impl<W: Write> LinePrefixer<W> {
     }
 }
 
-/// Installs the prefixing pipe when stderr is a regular file. Best effort:
-/// on any failure stdout and stderr stay as they were.
+/// The hidden `atem log-prefix`: copies stdin to stdout (the log file), a UTC
+/// time in front of each line, until stdin ends, i.e. until every process that
+/// held the pipe's write end is gone, a crashed one included.
+pub fn run_prefixer() {
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let mut input = std::io::stdin().lock();
+    let mut out = std::io::stdout().lock();
+    let mut prefixer = LinePrefixer::new(&mut out, now);
+    let mut buf = [0u8; 8192];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if prefixer.write_chunk(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// When stderr is a regular file (the log a detached spawn opened), starts
+/// `atem log-prefix` in a session of its own, appending to that file, and
+/// points stdout and stderr at its pipe. The prefixer outlives this process
+/// and drains the pipe to its end, so the lines a crash, an abort or a
+/// SIGKILL leaves still reach the log. If it can't start, stdout and stderr
+/// stay as they were (unprefixed).
 pub fn install_if_log_file() {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::fstat(2, &mut st) != 0 || st.st_mode & libc::S_IFMT != libc::S_IFREG {
             return;
         }
-        let log_fd = libc::dup(2);
+        let log_fd = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3);
         if log_fd < 0 {
             return;
         }
+        let log = std::fs::File::from_raw_fd(log_fd);
         let mut fds = [0; 2];
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            libc::close(log_fd);
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
             return;
         }
-        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
-        libc::fcntl(log_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        let mut reader = std::fs::File::from_raw_fd(fds[0]);
-        let mut log = std::fs::File::from_raw_fd(log_fd);
-        let spawned = std::thread::Builder::new()
-            .name("log-times".into())
-            .spawn(move || {
-                let mut prefixer = LinePrefixer::new(&mut log, now);
-                let mut buf = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let _ = prefixer.write_chunk(&buf[..n]);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
-            });
-        if spawned.is_err() {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-            return;
-        }
-        libc::dup2(fds[1], 1);
-        libc::dup2(fds[1], 2);
-        libc::close(fds[1]);
+        let read_end = OwnedFd::from_raw_fd(fds[0]);
+        let write_end = OwnedFd::from_raw_fd(fds[1]);
+        let Ok(out) = log.try_clone() else { return };
+        let mut command = std::process::Command::new("/proc/self/exe");
+        command
+            .arg("log-prefix")
+            .stdin(std::process::Stdio::from(read_end))
+            .stdout(std::process::Stdio::from(out))
+            .stderr(std::process::Stdio::from(log));
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        let Ok(child) = command.spawn() else { return };
+        // Never waited for: it ends after this process does.
+        drop(child);
+        libc::dup2(write_end.as_raw_fd_value(), 1);
+        libc::dup2(write_end.as_raw_fd_value(), 2);
+    }
+}
+
+trait RawValue {
+    fn as_raw_fd_value(&self) -> i32;
+}
+impl RawValue for std::os::unix::io::OwnedFd {
+    fn as_raw_fd_value(&self) -> i32 {
+        std::os::unix::io::AsRawFd::as_raw_fd(self)
     }
 }
 

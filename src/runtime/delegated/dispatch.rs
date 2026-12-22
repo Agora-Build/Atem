@@ -272,8 +272,6 @@ impl HostBridge {
             eprintln!(
                 "atem runtime: test hook: killed after an attempt's commit, before its submit"
             );
-            // The log's time-prefixing thread writes the line a moment later.
-            std::thread::sleep(std::time::Duration::from_millis(200));
             // SAFETY: signals this process; nothing after it runs.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
         }
