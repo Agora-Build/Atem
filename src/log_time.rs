@@ -59,6 +59,16 @@ impl<W: Write> LinePrefixer<W> {
         }
     }
 
+    /// At the end of the input: ends a line left unfinished, so the next
+    /// writer's first line doesn't continue it.
+    pub fn finish(&mut self) {
+        if !self.at_start {
+            let _ = self.out.write_all(b"\n");
+            let _ = self.out.flush();
+            self.at_start = true;
+        }
+    }
+
     pub fn write_chunk(&mut self, mut data: &[u8]) -> std::io::Result<()> {
         let mut buf = Vec::with_capacity(data.len() + 32);
         while !data.is_empty() {
@@ -91,6 +101,7 @@ pub fn run_prefixer() {
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let mut input = std::io::stdin().lock();
@@ -101,14 +112,16 @@ pub fn run_prefixer() {
         match input.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if prefixer.write_chunk(&buf[..n]).is_err() {
-                    break;
-                }
+                // A failed write (disk full, I/O error) drops those lines: the
+                // pipe is drained to its end whatever happens, or the
+                // daemon's next write would fail.
+                let _ = prefixer.write_chunk(&buf[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
+    prefixer.finish();
 }
 
 /// When stderr is a regular file (the log a detached spawn opened), starts
@@ -131,13 +144,20 @@ pub fn install_if_log_file() {
         }
         let log = std::fs::File::from_raw_fd(log_fd);
         let mut fds = [0; 2];
-        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+        // `pipe2` isn't on macOS: `pipe`, then close-on-exec on both ends (the
+        // child gets its end as stdin through `Stdio`, which dup2s it).
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
             return;
         }
+        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
         let read_end = OwnedFd::from_raw_fd(fds[0]);
         let write_end = OwnedFd::from_raw_fd(fds[1]);
         let Ok(out) = log.try_clone() else { return };
-        let mut command = std::process::Command::new("/proc/self/exe");
+        let mut command = std::process::Command::new(match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(_) => return,
+        });
         command
             .arg("log-prefix")
             .stdin(std::process::Stdio::from(read_end))
@@ -177,6 +197,16 @@ mod tests {
             rfc3339_millis(1_782_155_641, 520),
             "2026-06-22T19:14:01.520Z"
         );
+    }
+
+    #[test]
+    fn an_unfinished_line_is_ended_at_the_end_of_input() {
+        let mut out = Vec::new();
+        let mut p = LinePrefixer::new(&mut out, || "T".to_string());
+        p.write_chunk(b"a\nb").unwrap();
+        p.finish();
+        p.finish();
+        assert_eq!(String::from_utf8(out).unwrap(), "T a\nT b\n");
     }
 
     #[test]
