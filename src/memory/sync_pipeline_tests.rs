@@ -2161,6 +2161,57 @@ async fn large_rows_are_rewritten_in_more_posts_each_within_the_budget() {
     client.verify_encryption_migration().await.unwrap();
 }
 
+/// A fact too large for the route's cap even alone fails the pass naming
+/// it, after the POSTs before it.
+#[tokio::test]
+async fn a_row_too_large_for_the_relay_alone_fails_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    {
+        let mut rows: Vec<Memory> = (0..3).map(|i| fact(i, false)).collect();
+        rows.push(valid("mem_huge", &"y".repeat(2 << 20)));
+        let sealed = context(&device).encrypt_memories(rows).unwrap();
+        let mut r = relay.lock().unwrap();
+        for m in sealed {
+            r.put(m);
+        }
+    }
+    rotate(&mut device);
+    let keeping = keeping_relay(relay.clone());
+    let (base, log) = stub_relay(Box::new(move |m, p, body| {
+        if m == "POST" && crate::memory::api::json_len(body) > 2 << 20 {
+            return (413, serde_json::json!({"error": "request body too large"}));
+        }
+        keeping(m, p, body)
+    }))
+    .await;
+    let client = client_with(&base, &device, device.agent.clone());
+    let error = client
+        .migrate_encryption(&[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("413")
+            && error.contains("memory row mem_huge is too large for the relay to re-seal"),
+        "{error}"
+    );
+    let posts: Vec<Vec<String>> = posted_ops(&log)
+        .iter()
+        .map(|ops| {
+            ops.iter()
+                .map(|op| op["id"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        posts.last().unwrap(),
+        &["mem_huge".to_string()],
+        "{posts:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_read_back_checks_every_page_while_the_next_one_is_fetched() {
     let dir = tempfile::tempdir().unwrap();

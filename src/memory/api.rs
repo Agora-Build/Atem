@@ -55,6 +55,18 @@ impl Rewrite {
         }
     }
 
+    /// The row a rewrite op names, for an error.
+    fn row(self, op: &Value) -> String {
+        let text = |name: &str| match &op[name] {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        match self {
+            Self::Memory => format!("memory row {}", text("id")),
+            Self::Skills => format!("skill {} version {}", text("name"), text("version")),
+        }
+    }
+
     fn refused(self) -> &'static str {
         match self {
             Self::Memory => "relay refused a memory encryption rewrite",
@@ -1093,7 +1105,20 @@ impl KnowledgeClient {
                 }
                 None => (self.post_batch(kind.memory(), &ops).await, None),
             };
-            let results = posted?;
+            let results = match posted {
+                // Alone in its POST, a row can't be cut further: name it.
+                Err(ApiError::Http(413, body)) if ops.len() == 1 => {
+                    let bytes = json_len(&json!({ "ops": ops }));
+                    return Err(ApiError::Http(
+                        413,
+                        format!(
+                            "{} is too large for the relay to re-seal ({bytes} bytes alone in one POST); the migration stops there: {body}",
+                            kind.row(&ops[0])
+                        ),
+                    ));
+                }
+                posted => posted?,
+            };
             if results.len() != ops.len() || results.iter().any(|result| !result.ok) {
                 return Err(ApiError::Encryption(kind.refused().into()));
             }

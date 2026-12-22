@@ -3971,7 +3971,9 @@ signed final state is useful delivery assurance, not an authorization rule.
    byte budget, three quarters of the Station's cap on its route: 1.5 MiB of
    facts (`/api/memory/batch`, 2 MiB) and 12 MiB of skills
    (`/api/skills/batch`, 16 MiB), so large rows go in more, smaller POSTs and
-   one larger than the budget goes alone.
+   one larger than the budget goes alone; one the relay refuses even alone
+   (`413`) fails the pass naming it (`memory row <id>`, `skill <name>
+   version <n>`).
    A vault is rewritten in calls of at most 768 KiB of JSON
    (`POST /api/vault/{id}/encryption`; under the 1 MiB the Station's proxy
    takes on the route today, 16 MiB after Astation #402), its entry versions
