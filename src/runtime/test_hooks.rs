@@ -1140,6 +1140,9 @@ pub fn crash_point(_name: &str, _what: &str) {
         while imp::crash_held() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // The log's time-prefixing thread (`log_time.rs`) writes the line
+        // above a moment after it was printed; give it that moment.
+        std::thread::sleep(std::time::Duration::from_millis(200));
         // SAFETY: signals this process; nothing after it runs.
         unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
     }

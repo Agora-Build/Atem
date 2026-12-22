@@ -2162,6 +2162,8 @@ impl MembershipHost {
     fn crash_now(&mut self) -> bool {
         if crate::runtime::test_hooks::crash_after_membership_commit() {
             log("test hook: killed after the commit, before its fences");
+            // The log's time-prefixing thread writes the line a moment later.
+            std::thread::sleep(std::time::Duration::from_millis(200));
             // SAFETY: signals this process; nothing after it runs.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
         }

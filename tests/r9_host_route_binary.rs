@@ -924,7 +924,8 @@ fn a_503_at_the_upgrade_is_retried_soon_once() {
     let tries: Vec<u64> = log
         .lines()
         .filter_map(|line| {
-            line.strip_prefix(
+            // A line starts with its UTC time.
+            line.split_once(' ')?.1.strip_prefix(
                 "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in ",
             )?
             .strip_suffix(" ms")?
