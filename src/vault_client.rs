@@ -512,6 +512,9 @@ impl VaultClient {
                 encryption.blocking(move |encryption| migrated_vault(encryption, &item, &entries));
             async move { Ok::<_, anyhow::Error>((vault_id, calls.await?)) }
         };
+        // A call the relay refuses as too large ends its vault only (`Ok(Some)`):
+        // the other vaults go on, and the pass fails at the end with the
+        // first such refusal. Any other failure stops the pass at once.
         let post = |vault_id: String, calls: Vec<Value>, prepared_ahead: bool| async move {
             for (index, body) in calls.into_iter().enumerate() {
                 if prepared_ahead || index > 0 {
@@ -519,9 +522,18 @@ impl VaultClient {
                         .blocking(|encryption| encryption.confirm_current())
                         .await?;
                 }
-                self.rewrite_call(&vault_id, body).await?;
+                if let Err(error) = self.rewrite_call(&vault_id, body).await {
+                    let too_large = error.downcast_ref::<VaultStatus>().is_some_and(|answer| {
+                        answer.status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    });
+                    return if too_large {
+                        Ok(Some(error))
+                    } else {
+                        Err(error)
+                    };
+                }
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(None)
         };
         let mut snapshot = snapshot.into_iter();
         let Some(first) = snapshot.next() else {
@@ -529,13 +541,20 @@ impl VaultClient {
         };
         let (mut vault_id, mut calls) = prepare(first).await?;
         let mut prepared_ahead = false;
+        let mut refused = None;
         loop {
             let Some(next) = snapshot.next() else {
-                return post(vault_id, calls, prepared_ahead).await;
+                let last = post(vault_id, calls, prepared_ahead).await?;
+                return match refused.or(last) {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
             };
             let (posted, prepared) =
                 tokio::join!(post(vault_id, calls, prepared_ahead), prepare(next));
-            posted?;
+            if let Some(error) = posted? {
+                refused.get_or_insert(error);
+            }
             (vault_id, calls) = prepared?;
             prepared_ahead = true;
         }
@@ -544,9 +563,12 @@ impl VaultClient {
     /// One call of `vault_id`'s rewrite. A refusal names the vault and the
     /// entry versions the call carried; one the relay refuses as too large
     /// (`413`) while it carries one entry version (or none) says so: it
-    /// can't be cut further, and the pass fails at it until the relay
-    /// takes it.
+    /// can't be cut further: its vault stops there (the others go on) and
+    /// the pass fails at it until the relay takes it. A summary that alone
+    /// is over a call's budget is named instead (every call carries it).
     async fn rewrite_call(&self, vault_id: &str, body: Value) -> Result<()> {
+        let summary_bytes =
+            crate::memory::api::json_len(&json!({"summary": body["summary"], "entries": []}));
         let rows: Vec<(u64, u64)> = body["entries"]
             .as_array()
             .map(|entries| {
@@ -584,9 +606,13 @@ impl VaultClient {
                 rows.len()
             ),
         };
-        Err(if too_large && rows.len() <= 1 {
+        Err(if too_large && summary_bytes > REWRITE_CALL_BYTES {
             error.context(format!(
-                "vault {vault_id}: {what} is too large for the relay to re-seal ({bytes} bytes alone in one call); the migration stops there"
+                "vault {vault_id}: its summary is too large for the relay to re-seal ({summary_bytes} bytes in every call); the migration can't finish until the relay takes it"
+            ))
+        } else if too_large && rows.len() <= 1 {
+            error.context(format!(
+                "vault {vault_id}: {what} is too large for the relay to re-seal ({bytes} bytes alone in one call); the migration can't finish until the relay takes it"
             ))
         } else {
             error.context(format!("vault {vault_id}: re-sealing {what} failed"))
@@ -714,10 +740,12 @@ fn migrated_vault(
 /// alone. The relay re-seals exactly the versions a call lists, in one
 /// transaction (an unknown one refuses the whole call, `404`, changing
 /// nothing), and keeps every other version as it is. Every call carries
-/// the sealed `summary`: before Astation #402 a call without one blanks
-/// it, after it a summary present replaces it, so the same one in each
-/// call is right either way. A vault with only its summary to move is one
-/// call with no entries.
+/// the sealed `summary`, which keeps it: before Astation #402 a call
+/// without one blanks it, after it a summary present replaces it. So a
+/// summary another device sets between two calls of a vault is put back to
+/// this pass's snapshot (once #402 is live, only a vault's first call
+/// needs it). A vault with only its summary to move is one call with no
+/// entries.
 fn rewrite_calls(summary: &str, entries: Vec<Value>, budget: usize) -> Vec<Value> {
     let empty = crate::memory::api::json_len(&json!({"summary": summary, "entries": []}));
     let mut calls = Vec::new();

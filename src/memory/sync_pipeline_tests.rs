@@ -2212,6 +2212,77 @@ async fn a_row_too_large_for_the_relay_alone_fails_naming_it() {
     );
 }
 
+/// A route with a smaller cap than the budget assumes: a POST of several
+/// rows it refuses as too large goes again with half the bytes, until the
+/// POSTs fit; every row rewritten once, in order.
+#[tokio::test]
+async fn a_route_with_a_smaller_cap_gets_fewer_rows_per_post() {
+    const CAP: usize = 600 << 10;
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    {
+        let big = |i: usize| {
+            valid(
+                &format!("mem_{i:04}"),
+                &format!("fact {i} {}", "z".repeat(20 << 10)),
+            )
+        };
+        let sealed = context(&device)
+            .encrypt_memories((0..64).map(big).collect())
+            .unwrap();
+        let mut r = relay.lock().unwrap();
+        for m in sealed {
+            r.put(m);
+        }
+    }
+    rotate(&mut device);
+    let keeping = keeping_relay(relay.clone());
+    let (base, log) = stub_relay(Box::new(move |m, p, body| {
+        if m == "POST" && crate::memory::api::json_len(body) > CAP {
+            return (413, serde_json::json!({"error": "request body too large"}));
+        }
+        keeping(m, p, body)
+    }))
+    .await;
+    let client = client_with(&base, &device, device.agent.clone());
+    client.migrate_encryption(&[]).await.unwrap();
+    let posts: Vec<serde_json::Value> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _, _)| m == "POST")
+        .map(|(_, _, body)| body.clone())
+        .collect();
+    let (refused, taken): (Vec<_>, Vec<_>) = posts
+        .iter()
+        .partition(|body| crate::memory::api::json_len(body) > CAP);
+    assert!(
+        !refused.is_empty() && taken.len() >= 3,
+        "{} refused, {} taken",
+        refused.len(),
+        taken.len()
+    );
+    let ids: Vec<String> = taken
+        .iter()
+        .flat_map(|b| b["ops"].as_array().unwrap().clone())
+        .map(|op| op["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        (0..64).map(|i| format!("mem_{i:04}")).collect::<Vec<_>>()
+    );
+    let envelope = format!("e1.{KID}.");
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .rows
+            .values()
+            .all(|m| m.content.starts_with(&envelope))
+    );
+}
+
 #[tokio::test]
 async fn the_read_back_checks_every_page_while_the_next_one_is_fetched() {
     let dir = tempfile::tempdir().unwrap();
@@ -2452,6 +2523,20 @@ fn rewriting_relay(
 /// Vault `v-1` with a summary and the entry versions `rows` (`(entry_no,
 /// version, plain bytes)`), sealed under the device's current kid.
 fn seed_vault(device: &UnlockedDevice, rows: &[(u32, u32, usize)]) -> Vaults {
+    let vaults: Vaults = Arc::new(Mutex::new(BTreeMap::new()));
+    add_vault(&vaults, device, "v-1", rows, "handoff notes");
+    vaults
+}
+
+/// Vault `id` with `summary` and the entry versions `rows`, as
+/// [`seed_vault`] makes them.
+fn add_vault(
+    vaults: &Vaults,
+    device: &UnlockedDevice,
+    id: &str,
+    rows: &[(u32, u32, usize)],
+    summary: &str,
+) {
     let context = context(device);
     let plain: Vec<String> = rows
         .iter()
@@ -2462,7 +2547,7 @@ fn seed_vault(device: &UnlockedDevice, rows: &[(u32, u32, usize)]) -> Vaults {
         .collect();
     let fields: Vec<(&str, &str, &[u8])> = plain
         .iter()
-        .map(|text| ("v-1", "content", text.as_bytes()))
+        .map(|text| (id, "content", text.as_bytes()))
         .collect();
     let sealed = context.seal_many(&fields).unwrap();
     let entries = rows
@@ -2474,19 +2559,19 @@ fn seed_vault(device: &UnlockedDevice, rows: &[(u32, u32, usize)]) -> Vaults {
                 "writer_id": "seed", "content": content, "created_at": "2026-12-22T00:00:00Z"})
         })
         .collect();
-    let summary = context.seal("v-1", "summary", b"handoff notes").unwrap();
-    Arc::new(Mutex::new(BTreeMap::from([(
-        "v-1".to_string(),
-        (summary, entries),
-    )])))
+    let summary = context.seal(id, "summary", summary.as_bytes()).unwrap();
+    vaults
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), (summary, entries));
 }
 
-/// The rewrite calls the relay got, in order.
+/// The rewrite calls of `v-1` the relay got, in order.
 fn rewrite_bodies(log: &Log) -> Vec<serde_json::Value> {
     log.lock()
         .unwrap()
         .iter()
-        .filter(|(m, p, _)| m == "POST" && p.contains("/encryption"))
+        .filter(|(m, p, _)| m == "POST" && p.contains("/api/vault/v-1/encryption"))
         .map(|(_, _, body)| body.clone())
         .collect()
 }
@@ -2651,6 +2736,14 @@ async fn an_entry_too_large_for_one_call_goes_alone_and_one_too_large_for_the_re
         (5, 1, 1000),
     ];
     let vaults = seed_vault(&device, &rows);
+    // Another vault, after it: re-sealed whatever `v-1`'s fate.
+    add_vault(
+        &vaults,
+        &device,
+        "v-2",
+        &[(1, 1, 1000), (2, 1, 1000)],
+        "notes",
+    );
     rotate(&mut device);
     let fail = Arc::new(Mutex::new(None));
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
@@ -2680,6 +2773,39 @@ async fn an_entry_too_large_for_one_call_goes_alone_and_one_too_large_for_the_re
             vec![(4, 1)]
         ],
         "the large versions alone; the second pass starts at entry 4"
+    );
+    let envelope = format!("e1.{KID}.");
+    let (summary, entries) = vaults.lock().unwrap()["v-2"].clone();
+    assert!(summary.starts_with(&envelope), "the next vault goes on");
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["content"].as_str().unwrap().starts_with(&envelope))
+    );
+}
+
+/// A sealed summary over a call's budget rides in every call: the one the
+/// relay refuses is reported as the summary's, not its entry's.
+#[tokio::test]
+async fn a_summary_too_large_for_the_relay_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let vaults: Vaults = Arc::new(Mutex::new(BTreeMap::new()));
+    add_vault(
+        &vaults,
+        &device,
+        "v-1",
+        &[(1, 1, 1000)],
+        &"s".repeat(800 << 10),
+    );
+    rotate(&mut device);
+    let fail = Arc::new(Mutex::new(None));
+    let (base, _log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
+    let vault = vault_client(&base, &device, device.agent.clone());
+    let error = vault.migrate_encryption().await.unwrap_err().to_string();
+    assert!(
+        error.contains("vault v-1: its summary is too large for the relay to re-seal"),
+        "{error}"
     );
 }
 

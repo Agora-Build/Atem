@@ -1052,7 +1052,10 @@ impl KnowledgeClient {
     }
 
     /// Rewrites `rows` on the relay, `kind.chunk()` rows per POST at most
-    /// and as many as fit in `kind.budget()` bytes (one at least), in order.
+    /// and as many as fit in `kind.budget()` bytes (one at least), in order;
+    /// a POST of several rows the relay refuses as too large goes again
+    /// with half the budget, and one of a single row fails the pass naming
+    /// it.
     /// The rows are opened and sealed again (`prepare`) in groups of whole
     /// POSTs (`plan_groups`), the next group while the POST before it is in
     /// flight (F2). A POST of rows prepared by an earlier request first
@@ -1068,7 +1071,7 @@ impl KnowledgeClient {
         cost: impl Fn(&R) -> Steps,
         prepare: fn(&EncryptionContext, Vec<R>) -> anyhow::Result<Vec<Value>>,
     ) -> Result<(), ApiError> {
-        let (chunk, budget) = (kind.chunk(), kind.budget());
+        let (chunk, mut budget) = (kind.chunk(), kind.budget());
         let mut groups = plan_groups(&rows, chunk, cost).into_iter();
         let seal = |range: std::ops::Range<usize>| {
             let rows = rows[range].to_vec();
@@ -1116,6 +1119,19 @@ impl KnowledgeClient {
                             kind.row(&ops[0])
                         ),
                     ));
+                }
+                // The route takes less than the budget assumes (a Station
+                // with a smaller cap): these rows go again, half the bytes
+                // at a time, and so does the rest of the pass.
+                Err(ApiError::Http(413, _)) => {
+                    budget = json_len(&json!({ "ops": ops })) / 2;
+                    for op in ops.into_iter().rev() {
+                        ready.push_front(op);
+                    }
+                    if let Some(prepared) = prepared {
+                        ready.extend(prepared?);
+                    }
+                    continue;
                 }
                 posted => posted?,
             };

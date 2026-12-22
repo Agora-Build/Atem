@@ -3971,9 +3971,11 @@ signed final state is useful delivery assurance, not an authorization rule.
    byte budget, three quarters of the Station's cap on its route: 1.5 MiB of
    facts (`/api/memory/batch`, 2 MiB) and 12 MiB of skills
    (`/api/skills/batch`, 16 MiB), so large rows go in more, smaller POSTs and
-   one larger than the budget goes alone; one the relay refuses even alone
-   (`413`) fails the pass naming it (`memory row <id>`, `skill <name>
-   version <n>`).
+   one larger than the budget goes alone; a POST of several rows the relay
+   refuses as too large (`413`: a Station with a smaller cap) goes again
+   with half the budget, and so does the rest of the pass; one row it
+   refuses alone fails the pass naming it (`memory row <id>`, `skill
+   <name> version <n>`).
    A vault is rewritten in calls of at most 768 KiB of JSON
    (`POST /api/vault/{id}/encryption`; under the 1 MiB the Station's proxy
    takes on the route today, 16 MiB after Astation #402), its entry versions
@@ -3982,15 +3984,20 @@ signed final state is useful delivery assurance, not an authorization rule.
    7964147663): a call re-seals exactly the versions it lists, in one
    transaction, and keeps every other version as it is; a version the relay
    doesn't have refuses the whole call (`404`), changing nothing. Every
-   call carries the vault's sealed summary: before #402 a call without one
-   blanks it, after it a summary present replaces it and an absent one keeps
-   it, so the same summary in each call is right either way. The calls go
-   in order, so a pass that fails at one (any refusal, a `413` too) leaves
-   the calls before it re-sealed and sends nothing after it; the next pass
-   leaves out what is already under the counting kid and goes on from there.
-   A call the relay refuses as too large while it carries a single version
-   fails the pass naming the vault and the entry, on every pass, until the
-   relay takes it.
+   call carries the vault's sealed summary, which keeps it: before #402 a
+   call without one blanks it, after it a summary present replaces it and
+   an absent one keeps it. A summary another device sets between two calls
+   of a vault is put back to the pass's snapshot (taken at the pass's
+   start, as before); once #402 is live only a vault's first call needs
+   it. The calls go in order, so a pass that fails at one leaves the calls
+   before it re-sealed and sends nothing more of that vault; the next pass
+   leaves out what is already under the counting kid and goes on from
+   there. A call the relay refuses as too large (`413`) ends only its
+   vault: the other vaults go on and the pass fails at the end with the
+   first such refusal; any other refusal stops the pass. One that carries a
+   single version fails the pass naming the vault and the entry, on every
+   pass, until the relay takes it; a summary that alone is over a call's
+   budget is named as the vault's summary.
    A POST of rows prepared by an earlier request (a vault's calls after its
    first included) first confirms that the cred agent is still unlocked
    under the counting kid (a `status`, not a `Crypt` request), so a lock or
