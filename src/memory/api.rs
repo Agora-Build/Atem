@@ -62,7 +62,8 @@ pub fn op_to_wire(op: &PendingOp) -> Value {
         PendingOp::AddMemory { memory } => json!({"op": "add", "memory": memory}),
         PendingOp::DeleteMemory { id } => json!({"op": "delete", "id": id}),
         PendingOp::InvalidateMemory { id, invalid_at, superseded_by } => json!({"op": "invalidate", "id": id, "invalid_at": invalid_at, "superseded_by": superseded_by}),
-        // Plain: sent as it is only while the account's mode permits it.
+        // Plain: the tests' plain baseline only (no production context is
+        // `off`; `encrypted_ops` seals every push).
         PendingOp::PushSkill { skill, base_version } => json!({"op": "push", "skill": skill_wire::plain_skill(skill), "base_version": base_version}),
         PendingOp::DeleteSkill { scope, project, name } => json!({"op": "delete", "scope": scope, "project": project, "name": name}),
         PendingOp::PurgeSkill { scope, project, name, versions } => json!({"op": "purge", "scope": scope, "project": project, "name": name, "versions": versions}),
@@ -193,17 +194,11 @@ pub enum ModeRefusal {
     /// Not judged (its batch's wire wasn't at hand): for now.
     #[default]
     NotJudged,
-    /// Sealed, or sent plain under a signed off or disabling state: the
-    /// account's mode or key on the Station isn't the one Atem sealed under
-    /// (a mode change, a rotation, a migration racing the push). For now.
+    /// Sealed: the account's mode or key on the Station isn't the one Atem
+    /// sealed under (a rotation, a migration racing the push). For now.
     Changing,
-    /// Sent plain by a device that isn't verified, to an account the Station
-    /// encrypts. For now: it goes sealed once this device is verified.
-    Unverified,
-    /// The op's own value can never pass while the state lasts (a plain
-    /// value that starts like a sealed one while the account is off, or a
-    /// project kept under an earlier key's hash): refused for good, why
-    /// given.
+    /// The op's own value can never pass while the state lasts (a project
+    /// kept under an earlier key's hash): refused for good, why given.
     Own(String),
 }
 
@@ -329,6 +324,9 @@ pub struct KnowledgeClient {
     encryption_with: Option<(crate::paths::CredPaths, std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>)>,
     /// Set for one sync (`for_sync`), shared by its clones.
     sync_floor: Option<std::sync::Arc<std::sync::Mutex<SyncFloor>>>,
+    /// The tests' plain baseline (`plain_for_test`).
+    #[cfg(test)]
+    plain_for_test: Option<crate::paths::CredPaths>,
 }
 
 /// Why a sync that started encrypted stops when the account's state would
@@ -346,8 +344,8 @@ struct SyncFloor {
 impl SyncFloor {
     /// Admits a state just read (whether it encrypts, and its data account),
     /// or refuses one that would switch the sync to plain text: not
-    /// encrypting (off, disabling, an unverified device), or another data
-    /// account. A state with no signed account state never gets here (it is
+    /// encrypting (only the tests' plain baseline: an unverified device gets
+    /// no context at all), or another data account. A state with no signed account state never gets here (it is
     /// an error already).
     fn admit(&mut self, encrypts: bool, data_account: &str) -> Result<(), ApiError> {
         match &self.encrypted_for {
@@ -459,12 +457,6 @@ impl SealState {
         matches!(self.mode, EncryptionMode::Enabling | EncryptionMode::On)
     }
 
-    /// Whether this device is verified with the account's Astation (an
-    /// unverified one is `off` whatever the account's mode).
-    pub fn verified(&self) -> bool {
-        self.verified
-    }
-
     /// The state as one string (mode, key, data account, verification), to
     /// tell whether two refusals for now came under the same state
     /// (`sync::apply_batch`).
@@ -503,18 +495,42 @@ impl KnowledgeClient {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             encryption_with: None,
             sync_floor: None,
+            #[cfg(test)]
+            plain_for_test: None,
         }
+    }
+
+    /// The tests' plain baseline: every context `off`
+    /// (`EncryptionContext::plain_for_test`); an unverified device gets none.
+    #[cfg(test)]
+    pub(crate) fn plain_for_test(mut self, paths: crate::paths::CredPaths) -> Self {
+        self.plain_for_test = Some(paths);
+        self
+    }
+
+    /// The one gate for relay data (`crypto::require_verified`) for this
+    /// client's profile: an unverified device syncs nothing.
+    pub fn require_verified(&self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self.plain_for_test.is_some() {
+            return Ok(());
+        }
+        let paths = match &self.encryption_with {
+            Some((paths, _)) => paths.clone(),
+            None => crate::paths::CredPaths::default_paths(),
+        };
+        crate::memory::crypto::require_verified(&paths, &self.astation_id)
     }
 
     /// This client for one sync, which never switches from sealed to plain
     /// text: once the sync has read the account's state as encrypting (`on`
     /// or `enabling`: at its start, here, or at any seal or open since),
-    /// every later read of a state that would send or accept plain text
-    /// (off, disabling, this device unverified, another data account) fails
-    /// with `NO_PLAIN_AFTER_SEALED`, so nothing more is sealed, sent, opened
-    /// or acked. The state is read again at each chunk and page as before
-    /// (a new key is followed). A sync that starts with encryption off, and
-    /// never sees it encrypting, is unchanged.
+    /// every later read of a state that would send or accept plain text (the
+    /// tests' plain baseline, or another data account) fails with
+    /// `NO_PLAIN_AFTER_SEALED`, so nothing more is sealed, sent, opened or
+    /// acked; this device's verification removed fails every read with
+    /// `NOT_VERIFIED`. The state is read again at each chunk and page as
+    /// before (a new key is followed).
     pub async fn for_sync(&self) -> Self {
         let client = Self { sync_floor: Some(Default::default()), ..self.clone() };
         // The state it starts under; one that can't be read latches nothing
@@ -571,7 +587,13 @@ impl KnowledgeClient {
     async fn encryption_as(&self, live: bool) -> Result<EncryptionContext, ApiError> {
         let astation_id = self.astation_id.clone();
         let with = self.encryption_with.clone();
+        #[cfg(test)]
+        let plain = self.plain_for_test.clone();
         let encryption = crate::memory::cred_agent::blocking(move || {
+            #[cfg(test)]
+            if let Some(paths) = plain {
+                return Ok(EncryptionContext::plain_for_test(&astation_id, &paths));
+            }
             let (paths, agent) = match with {
                 Some(with) => with,
                 None => (
@@ -789,8 +811,8 @@ impl KnowledgeClient {
         self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
-                // A row the relay served in plain text is never read (the
-                // migration skipped it).
+                // A row the relay served in plain text, or under a retired
+                // or unlisted kid, is never read (the migration skipped it).
                 let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(row)).collect();
                 for row in &page {
                     for (value, prefix) in [(&row.content, "e1"), (&row.project, "h1"), (&row.content_hash, "h1")] {
@@ -811,11 +833,7 @@ impl KnowledgeClient {
                     }
                     for (path, content) in &row.files {
                         crate::memory::migration::verify_field(path, "e1", context.mode, &kid)?;
-                        if context.mode == EncryptionMode::Enabling {
-                            crate::memory::migration::verify_field(std::str::from_utf8(content)?, "e1", context.mode, &kid)?;
-                        } else if let Ok(content) = std::str::from_utf8(content) {
-                            crate::memory::migration::verify_field(content, "e1", context.mode, &kid)?;
-                        }
+                        crate::memory::migration::verify_field(std::str::from_utf8(content)?, "e1", context.mode, &kid)?;
                     }
                 }
                 context.decrypt_skills(page)?;
@@ -883,29 +901,35 @@ impl KnowledgeClient {
             skills.extend(page);
             if count < PULL_LIMIT as usize { break; }
         }
-        // Only rows sealed under an older kid are sealed again: a row the
-        // relay served in plain text is skipped, never read or sealed
+        // Only rows sealed under an older listed kid that isn't retired are
+        // sealed again: a row the relay served in plain text, or under a
+        // retired or unlisted kid, is skipped, never read or sealed
         // (encryption is the only mode), and one already under the counting
         // kid is left as it is (re-review 2 of PR B, I-1 (a): a rewrite gets
         // a fresh `seq` every host pulls again). The read-back checks the
         // sealed ones.
-        let mut memories =
-            encryption.without_plain(memories, "memory rows", EncryptionContext::skips_memory);
-        let mut skills =
-            encryption.without_plain(skills, "skill versions", EncryptionContext::skips_skill);
+        let mut memories = encryption.without_unreadable(
+            memories,
+            "memory rows",
+            EncryptionContext::unreadable_memory,
+        );
+        let mut skills = encryption.without_unreadable(
+            skills,
+            "skill versions",
+            EncryptionContext::unreadable_skill,
+        );
         if let Some(kid) = encryption.kid.as_deref() {
             memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
             skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
         }
 
-        let enabling = encryption.mode == EncryptionMode::Enabling;
         let none = Cost::default();
         self.rewrite_all(&encryption, memories, Rewrite::Memory,
-            |row| [memory_open_cost(row), if enabling { memory_seal_cost(row) } else { none }, none],
+            |row| [memory_open_cost(row), memory_seal_cost(row), none],
             rewritten_memories).await?;
         self.rewrite_all(&encryption, skills, Rewrite::Skills,
             |row| {
-                let [paths, files] = if enabling { skill_seal_cost(row) } else { [none; 2] };
+                let [paths, files] = skill_seal_cost(row);
                 [skill_open_cost(row), paths, files]
             },
             rewritten_skills,
@@ -979,10 +1003,15 @@ impl KnowledgeClient {
 }
 
 /// The migration's rewrite ops for memory rows: opened, then sealed again
-/// while enabling.
+/// under the counting `enabling` state's kid. `raw` and what opens pair by
+/// position, so they must be as many (the caller dropped what doesn't
+/// open): a mismatch would write one row's content under another's id.
 fn rewritten_memories(encryption: &EncryptionContext, raw: Vec<Memory>) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(encryption.mode == EncryptionMode::Enabling, "a migration seals only under `enabling`");
     let plain = encryption.decrypt_memories(raw.clone())?;
-    let desired = if encryption.mode == EncryptionMode::Enabling { encryption.encrypt_memories(plain)? } else { plain };
+    anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
+    let desired = encryption.encrypt_memories(plain)?;
+    anyhow::ensure!(desired.len() == raw.len(), "a migration batch lost rows");
     Ok(raw.iter().zip(desired).map(|(old, desired)| json!({
         "op": "rewrite",
         "id": old.id,
@@ -993,18 +1022,20 @@ fn rewritten_memories(encryption: &EncryptionContext, raw: Vec<Memory>) -> anyho
 }
 
 /// The migration's rewrite ops for skill rows: opened, then sealed again
-/// while enabling (`e1-text`); plain while disabling (`base64`, which the
-/// mode permits).
+/// under the counting `enabling` state's kid (`e1-text`). `raw` and what
+/// opens pair by position (see `rewritten_memories`).
 fn rewritten_skills(encryption: &EncryptionContext, raw: Vec<Skill>) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(
+        encryption.mode == EncryptionMode::Enabling,
+        "a migration seals only under `enabling`"
+    );
     let plain = encryption.decrypt_skills(raw.clone())?;
-    let enabling = encryption.mode == EncryptionMode::Enabling;
-    let desired = if enabling { encryption.encrypt_skills(plain)? } else { plain };
+    anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
+    let desired = encryption.encrypt_skills(plain)?;
+    anyhow::ensure!(desired.len() == raw.len(), "a migration batch lost rows");
     raw.iter().zip(desired).map(|(old, desired)| {
-        let (encoding, files) = if enabling {
-            (skill_wire::FilesEncoding::E1Text, skill_wire::sealed_files(&desired.files)?)
-        } else {
-            (skill_wire::FilesEncoding::Base64, skill_wire::plain_files(&desired.files))
-        };
+        let (encoding, files) =
+            (skill_wire::FilesEncoding::E1Text, skill_wire::sealed_files(&desired.files)?);
         Ok(json!({
             "op": "rewrite",
             "scope": desired.scope,
@@ -1098,8 +1129,8 @@ mod tests {
         assert_eq!(purge_one["versions"], json!([2]));
     }
 
-    /// Once a sync read an encrypting state, a state that isn't (off,
-    /// disabling, unverified) or names another data account is refused; a
+    /// Once a sync read an encrypting state, a state that isn't (the tests'
+    /// plain baseline) or names another data account is refused; a
     /// new key under the same account is not a switch. Before that, a sync
     /// that started off goes on as it did.
     #[test]

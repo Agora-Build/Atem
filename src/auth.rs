@@ -17,6 +17,9 @@ pub enum PairingProblem {
     NotConfigured,
     /// A pairing without a valid session.
     NotPaired,
+    /// Paired, but this device isn't verified with its Astation: it syncs
+    /// nothing (`memory::crypto::NOT_VERIFIED`).
+    NotVerified,
 }
 
 /// A resolved pairing: the relay base URL, the paired Astation's id, and

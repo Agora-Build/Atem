@@ -22,7 +22,10 @@ use crate::paths::CredPaths;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncryptionMode {
-    /// An unverified device: plain, never the cred agent.
+    /// The tests' plain baseline only (`EncryptionContext::plain_for_test`):
+    /// plain, never the cred agent. No production context is `off`: a
+    /// verified host always seals, and an unverified device gets no context
+    /// (`NOT_VERIFIED`).
     #[default]
     Off,
     /// The counting state is `enabling` (a migration under its kid).
@@ -461,9 +464,10 @@ fn hashed_project(project: &str) -> bool {
 /// (no key yet, a key this host lacks, no state signed for it) the mode is
 /// `on` with no kid: nothing goes out or is read in plain text, and every
 /// seal is refused by the agent (`NO_KEY_YET`, `MISSING_KEY`,
-/// `WAITING_FOR_STATE`), so sealed writes queue. An unverified device's
-/// context is `off` and never touches the agent. Methods that reach the
-/// agent block on its socket: from async code run them inside `blocking`.
+/// `WAITING_FOR_STATE`), so sealed writes queue. An unverified device gets
+/// no context ([`NOT_VERIFIED`]: it syncs nothing); `off` is the tests'
+/// plain baseline only (`plain_for_test`). Methods that reach the agent
+/// block on its socket: from async code run them inside `blocking`.
 #[derive(Clone)]
 pub struct EncryptionContext {
     pub mode: EncryptionMode,
@@ -476,8 +480,14 @@ pub struct EncryptionContext {
     agent: Option<Arc<dyn CredAgentApi>>,
     names_path: PathBuf,
     /// This device is verified with the Astation (what counts comes from
-    /// the cred agent's key book); an unverified one is `off`.
+    /// the cred agent's key book); only the tests' plain baseline isn't.
     verified: bool,
+    /// The kids the newest `k_backup` lists and those an applied `on`
+    /// retired, as the agent's `KeyStatus` gave them: a row sealed under a
+    /// retired kid or one not listed is dropped unread
+    /// (`unreadable_memory`).
+    listed: Vec<String>,
+    retired: Vec<String>,
 }
 
 impl std::fmt::Debug for EncryptionContext {
@@ -596,28 +606,102 @@ mod memo {
     }
 }
 
-/// One line per kind of row at most once a minute: what a verified host
-/// dropped because the relay served it in plain text.
-pub(crate) fn skipped_plain(what: &'static str, count: usize) {
-    use std::collections::HashMap;
+/// Why a verified host drops a row or field unread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unreadable {
+    /// A protected field the relay served in plain text (R-18: plain text
+    /// is never accepted).
+    Plain,
+    /// A field sealed under a kid an applied `on` retired, or under a kid
+    /// the committed list's newest `k_backup` doesn't name (owner decision
+    /// 2026-12-21): no more trustworthy than plain text once `on` counts,
+    /// since a removed device may hold that key.
+    Kid,
+}
+
+impl Unreadable {
+    fn why(self) -> &'static str {
+        match self {
+            Unreadable::Plain => "the relay served in plain text",
+            Unreadable::Kid => "sealed under a key this host doesn't list or that an `on` retired",
+        }
+    }
+}
+
+/// The runtime.log line for rows dropped unread: one per kind and reason
+/// at most once a minute (`SkipLog`), so the count is the one batch's that
+/// wrote it: at least that many.
+pub(crate) fn skip_line(what: &str, why: Unreadable, count: usize) -> String {
+    format!(
+        "atem: skipped at least {count} {what} {} (a verified host never reads them: encryption is the only mode)",
+        why.why()
+    )
+}
+
+/// When the last line for each kind and reason went out.
+#[derive(Default)]
+pub(crate) struct SkipLog {
+    last: std::collections::HashMap<(&'static str, Unreadable), std::time::Instant>,
+}
+
+impl SkipLog {
+    /// Whether a line for `what` and `why` goes out at `now`: the first, and
+    /// then one a minute.
+    pub(crate) fn due(
+        &mut self,
+        what: &'static str,
+        why: Unreadable,
+        now: std::time::Instant,
+    ) -> bool {
+        let key = (what, why);
+        if self.last.get(&key).is_some_and(|at| {
+            now.saturating_duration_since(*at) < std::time::Duration::from_secs(60)
+        }) {
+            return false;
+        }
+        self.last.insert(key, now);
+        true
+    }
+}
+
+/// Logs `count` rows of `what` dropped for `why` (`skip_line`), at most once
+/// a minute per kind and reason.
+pub(crate) fn skipped(what: &'static str, why: Unreadable, count: usize) {
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    static LAST: OnceLock<Mutex<HashMap<&'static str, Instant>>> = OnceLock::new();
-    let mut last = LAST
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = Instant::now();
-    if last
-        .get(what)
-        .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
-    {
+    static LOG: OnceLock<Mutex<SkipLog>> = OnceLock::new();
+    if count == 0 {
         return;
     }
-    last.insert(what, now);
-    eprintln!(
-        "atem: skipped {count} {what} the relay served in plain text (a verified host never reads plain text: encryption is the only mode)"
-    );
+    let due = LOG
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .due(what, why, std::time::Instant::now());
+    if due {
+        eprintln!("{}", skip_line(what, why, count));
+    }
+}
+
+/// The kid a sealed field names (`<prefix>.<kid>.<…>`), if it is one.
+fn field_kid<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = value.strip_prefix(prefix)?.strip_prefix('.')?;
+    rest.split_once('.').map(|(kid, _)| kid)
+}
+
+/// What a device that isn't verified gets for any relay data (memory,
+/// skills, vault): it syncs nothing, so the relay can neither plant plain
+/// text in it nor read its data (encryption is the only mode, #130).
+pub const NOT_VERIFIED: &str = "This device isn't verified. Run `atem pair verify` first.";
+
+/// The one gate for relay data: `Err(NOT_VERIFIED)` unless this profile
+/// (`paths`) is verified with `astation_id`. Every encryption context is
+/// built through it, and the CLI asks it before a sync or a vault command.
+pub fn require_verified(paths: &CredPaths, astation_id: &str) -> Result<()> {
+    let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
+    if trust.verified(astation_id).is_none() {
+        bail!(NOT_VERIFIED);
+    }
+    Ok(())
 }
 
 /// A protected field the relay sent in plain text: not empty and without
@@ -702,19 +786,9 @@ impl EncryptionContext {
         live: bool,
     ) -> Result<Self> {
         let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
+        // An unverified device syncs nothing (`require_verified`).
         let Some(entry) = trust.verified(astation_id) else {
-            // Unverified: `off`, never the agent (its keys aren't this
-            // Astation's account's).
-            return Ok(Self {
-                mode: EncryptionMode::Off,
-                data_account: astation_id.into(),
-                kid: None,
-                locked: false,
-                astation_id: astation_id.into(),
-                agent: None,
-                names_path: paths.project_names.clone(),
-                verified: false,
-            });
+            bail!(NOT_VERIFIED)
         };
         let report = if live {
             agent.key_status()?
@@ -736,27 +810,110 @@ impl EncryptionContext {
             agent: Some(agent),
             names_path: paths.project_names.clone(),
             verified: true,
+            listed: status.listed.clone(),
+            retired: status.retired.clone(),
         })
     }
 
-    /// Whether this context skips `memory`: a verified host never reads,
-    /// applies or seals a row the relay served with a protected field in
-    /// plain text (encryption is the only mode, #130; C1 of review 1 of PR
-    /// B). It is dropped: not applied, never migrated, and the pull's cursor
-    /// passes it.
+    /// The tests' plain baseline: `off`, never the agent. No build makes
+    /// one; an unverified device gets [`NOT_VERIFIED`].
+    #[cfg(test)]
+    pub(crate) fn plain_for_test(astation_id: &str, paths: &CredPaths) -> Self {
+        Self {
+            mode: EncryptionMode::Off,
+            data_account: astation_id.into(),
+            kid: None,
+            locked: false,
+            astation_id: astation_id.into(),
+            agent: None,
+            names_path: paths.project_names.clone(),
+            verified: false,
+            listed: Vec::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    /// The kids the newest `k_backup` lists at the committed head, as this
+    /// context read them (a newly listed kid starts the pull over,
+    /// `Store::cursors_for_kids`).
+    pub fn listed_kids(&self) -> &[String] {
+        &self.listed
+    }
+
+    /// Whether a sealed field under `value`'s kid is dropped unread: the kid
+    /// an applied `on` retired, or one the list doesn't name. Not while the
+    /// agent is locked (nothing opens then, and the pull stops as before).
+    fn drops_kid(&self, value: &str, prefix: &str) -> bool {
+        if self.locked {
+            return false;
+        }
+        field_kid(value, prefix).is_some_and(|kid| {
+            self.retired.iter().any(|k| k == kid) || !self.listed.iter().any(|k| k == kid)
+        })
+    }
+
+    /// Why this context drops `memory` unread, if it does: a verified host
+    /// never reads, applies or seals a row the relay served with a protected
+    /// field in plain text (encryption is the only mode, #130; C1 of review
+    /// 1 of PR B), or whose content is sealed under a retired or unlisted
+    /// kid. It is dropped: not applied, never migrated, and the pull's cursor
+    /// passes it. Only what is opened counts for the kid: a project hash
+    /// stays under an earlier kid when no host can name the project (kept
+    /// unresolved), and the content hash is computed again from the opened
+    /// content.
+    pub fn unreadable_memory(&self, memory: &Memory) -> Option<Unreadable> {
+        if !self.should_encrypt() {
+            return None;
+        }
+        if plain_memory(memory) {
+            return Some(Unreadable::Plain);
+        }
+        self.drops_kid(&memory.content, "e1")
+            .then_some(Unreadable::Kid)
+    }
+
+    /// [`EncryptionContext::unreadable_memory`] for a skill version (what is
+    /// opened: every file's path and content).
+    pub fn unreadable_skill(&self, skill: &Skill) -> Option<Unreadable> {
+        if !self.should_encrypt() {
+            return None;
+        }
+        if plain_skill(skill) {
+            return Some(Unreadable::Plain);
+        }
+        let kid = skill.files.iter().any(|(path, content)| {
+            self.drops_kid(path, "e1")
+                || std::str::from_utf8(content).is_ok_and(|text| self.drops_kid(text, "e1"))
+        });
+        kid.then_some(Unreadable::Kid)
+    }
+
+    /// [`EncryptionContext::unreadable_memory`] for one vault field (its
+    /// summary, or one entry version's content).
+    pub fn unreadable_vault_field(&self, value: &str) -> Option<Unreadable> {
+        if !self.should_encrypt() {
+            return None;
+        }
+        if plain_field(value, "e1.") {
+            return Some(Unreadable::Plain);
+        }
+        self.drops_kid(value, "e1").then_some(Unreadable::Kid)
+    }
+
+    /// Whether this context drops `memory` unread (`unreadable_memory`).
     pub fn skips_memory(&self, memory: &Memory) -> bool {
-        self.should_encrypt() && plain_memory(memory)
+        self.unreadable_memory(memory).is_some()
     }
 
-    /// [`EncryptionContext::skips_memory`] for a skill row.
+    /// Whether this context drops `skill` unread (`unreadable_skill`).
     pub fn skips_skill(&self, skill: &Skill) -> bool {
-        self.should_encrypt() && plain_skill(skill)
+        self.unreadable_skill(skill).is_some()
     }
 
-    /// [`EncryptionContext::skips_memory`] for one vault field (its summary,
-    /// or one entry version's content).
+    /// Whether this context drops one vault field unread
+    /// (`unreadable_vault_field`).
     pub fn skips_vault_field(&self, value: &str) -> bool {
-        self.should_encrypt() && plain_field(value, "e1.")
+        self.unreadable_vault_field(value).is_some()
     }
 
     /// Runs `work` on a blocking thread when it may reach the cred agent
@@ -841,8 +998,8 @@ impl EncryptionContext {
     }
 
     /// Whether this device is verified with the Astation (its mode comes
-    /// from what counts in the cred agent's key book); an unverified device
-    /// is `off`.
+    /// from what counts in the cred agent's key book); only the tests'
+    /// plain baseline isn't.
     pub(crate) fn verified(&self) -> bool {
         self.verified
     }
@@ -857,8 +1014,8 @@ impl EncryptionContext {
     /// this Atem can't name (`is_unresolved_project`) stays the hash it came as.
     pub fn wire_projects(&self, projects: &[String]) -> Result<Vec<String>> {
         if !self.should_encrypt() {
-            // Unverified: plain, nothing remembered (K rotation v2: a
-            // verified context is never `off`).
+            // The tests' plain baseline: plain, nothing remembered (K
+            // rotation v2: no production context is `off`).
             return Ok(projects.to_vec());
         }
         let ops = projects.iter()
@@ -957,16 +1114,34 @@ impl EncryptionContext {
         Ok(encrypted)
     }
 
-    /// `rows` without those the relay served in plain text (`skips`), with
-    /// one runtime.log line for `what` at most once a minute: plain text
-    /// would let the relay inject instructions into the managed blocks
-    /// agents read, so a verified host drops it before any agent call.
-    pub fn without_plain<T>(&self, rows: Vec<T>, what: &'static str, skips: impl Fn(&Self, &T) -> bool) -> Vec<T> {
-        let total = rows.len();
-        let kept: Vec<T> = rows.into_iter().filter(|row| !skips(self, row)).collect();
-        if kept.len() < total {
-            skipped_plain(what, total - kept.len());
-        }
+    /// `rows` without those this context drops unread (`judge`: plain text,
+    /// or a retired or unlisted kid), with one runtime.log line for `what`
+    /// and each reason at most once a minute (`skipped`): plain text would
+    /// let the relay inject instructions into the managed blocks agents
+    /// read, so a verified host drops it before any agent call.
+    pub fn without_unreadable<T>(
+        &self,
+        rows: Vec<T>,
+        what: &'static str,
+        judge: impl Fn(&Self, &T) -> Option<Unreadable>,
+    ) -> Vec<T> {
+        let (mut plain, mut kid) = (0, 0);
+        let kept: Vec<T> = rows
+            .into_iter()
+            .filter(|row| match judge(self, row) {
+                None => true,
+                Some(Unreadable::Plain) => {
+                    plain += 1;
+                    false
+                }
+                Some(Unreadable::Kid) => {
+                    kid += 1;
+                    false
+                }
+            })
+            .collect();
+        skipped(what, Unreadable::Plain, plain);
+        skipped(what, Unreadable::Kid, kid);
         kept
     }
 
@@ -991,7 +1166,7 @@ impl EncryptionContext {
 
     fn open_memories(&self, memories: Vec<Memory>, keep_unresolved: bool) -> Result<Vec<Memory>> {
         if self.mode == EncryptionMode::Off { return Ok(memories); }
-        let memories = self.without_plain(memories, "memory rows", Self::skips_memory);
+        let memories = self.without_unreadable(memories, "memory rows", Self::unreadable_memory);
         let names = if memories.iter().any(|memory| memory.project.starts_with("h1.")) { Some(self.names()?) } else { None };
         let ops = memories.iter()
             .filter(|memory| memory.content.starts_with("e1."))
@@ -1092,7 +1267,18 @@ impl EncryptionContext {
         Ok((encrypted, wire))
     }
 
+    /// One version (`atem skill restore`, `skill_version`). One the relay
+    /// served in plain text, or under a retired or unlisted kid, is never
+    /// read: an error saying so.
     pub fn decrypt_skill(&self, skill: Skill) -> Result<Skill> {
+        if let Some(why) = self.unreadable_skill(&skill) {
+            bail!(
+                "skill {} v{} is {}, which a verified host never reads",
+                skill.name,
+                skill.version,
+                why.why()
+            );
+        }
         self.decrypt_skills(vec![skill])?.into_iter().next().ok_or_else(|| anyhow!("decryption returned nothing"))
     }
 
@@ -1112,7 +1298,7 @@ impl EncryptionContext {
 
     fn open_skills(&self, skills: Vec<Skill>, keep_unresolved: bool) -> Result<Vec<Skill>> {
         if self.mode == EncryptionMode::Off { return Ok(skills); }
-        let skills = self.without_plain(skills, "skill versions", Self::skips_skill);
+        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
         let opened = self.open_skill_rows(&skills, keep_unresolved, &std::sync::OnceLock::new())
             .map_err(|e| self.explain_unreadable(&skills, e))?;
         Ok(skills.into_iter().zip(opened).map(|(skill, opened)| opened.apply(skill)).collect())
@@ -1143,14 +1329,15 @@ impl EncryptionContext {
     /// they fail to authenticate or are malformed inside a well-formed row
     /// (`content_failure`). The page is one `Crypt` request; only when it
     /// fails that way is it bisected (`open_or_hold`) to find the rows to
-    /// hold. Any other failure fails the page: a locked agent, a missing key,
-    /// plain text while on, and a key id this device doesn't hold (a device
-    /// lagging a rotation stops, with the way to get the key, rather than
-    /// skip rows it could read later). `names` is project_names.json, read
-    /// once for the pull.
+    /// hold. Rows the relay served in plain text, or under a retired or
+    /// unlisted kid, are dropped first (`without_unreadable`). Any other
+    /// failure fails the page: a locked agent, or a listed kid whose `K`
+    /// this device doesn't hold yet (it stops, with the way to get the key,
+    /// rather than skip rows it could read later). `names` is
+    /// project_names.json, read once for the pull.
     pub fn open_pulled_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<PulledSkill>> {
         if self.mode == EncryptionMode::Off { return Ok(skills.into_iter().map(PulledSkill::Row).collect()); }
-        let skills = self.without_plain(skills, "skill versions", Self::skips_skill);
+        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
         let opened = self.open_or_hold(&skills, names).map_err(with_key_guidance)?;
         skills.into_iter().zip(opened)
             .map(|(skill, opened)| Ok(match opened {
@@ -1688,20 +1875,181 @@ mod tests {
         assert!(context.decrypt_pulled_skills(vec![malformed]).is_err());
     }
 
-    /// An unverified context is `off` and never reaches the agent; a
-    /// verified one with no key yet (K rotation v2: no `off` state) is never
-    /// plain: what it would seal or hash waits for the key.
+    /// The skip log (re-review of the simplification, N-5): the first line
+    /// for a kind and reason goes out, then one a minute; another kind or
+    /// reason has its own minute; the line says "at least", since the
+    /// batches within the minute aren't counted in it.
+    #[test]
+    fn the_skip_log_writes_one_line_a_minute_per_kind_and_reason() {
+        use std::time::{Duration, Instant};
+        let mut log = SkipLog::default();
+        let t0 = Instant::now();
+        assert!(log.due("memory rows", Unreadable::Plain, t0));
+        assert!(!log.due(
+            "memory rows",
+            Unreadable::Plain,
+            t0 + Duration::from_secs(59)
+        ));
+        assert!(log.due("memory rows", Unreadable::Kid, t0 + Duration::from_secs(1)));
+        assert!(log.due(
+            "skill versions",
+            Unreadable::Plain,
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(!log.due("memory rows", Unreadable::Kid, t0 + Duration::from_secs(60)));
+        assert!(log.due(
+            "memory rows",
+            Unreadable::Plain,
+            t0 + Duration::from_secs(60)
+        ));
+        assert_eq!(
+            skip_line("memory rows", Unreadable::Plain, 3),
+            "atem: skipped at least 3 memory rows the relay served in plain text (a verified host never reads them: encryption is the only mode)"
+        );
+        assert_eq!(
+            skip_line("vault entries", Unreadable::Kid, 1),
+            "atem: skipped at least 1 vault entries sealed under a key this host doesn't list or that an `on` retired (a verified host never reads them: encryption is the only mode)"
+        );
+    }
+
+    /// What a verified host drops unread (owner decision 2026-12-21): plain
+    /// text, and a field it would open under a kid an applied `on` retired
+    /// or one the list doesn't name; a project hash under an earlier kid
+    /// stays (a project no host can name keeps its old hash), and nothing is
+    /// judged by kid while the agent is locked (the pull stops then).
+    #[test]
+    fn plain_text_and_retired_or_unlisted_kids_are_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut device = UnlockedDevice::new(dir.path());
+        device.set_key(EncryptionMode::Enabling, "00112233", [6; 32]);
+        device.set_key(EncryptionMode::On, "0123abcd", [7; 32]);
+        let context =
+            EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert_eq!(
+            (context.listed.clone(), context.retired.clone()),
+            (
+                vec!["0123abcd".to_string(), "00112233".to_string()],
+                vec!["00112233".to_string()],
+            )
+        );
+        let sealed = |kid: &str| format!("e1.{kid}.AAAA");
+        let hash = |kid: &str| format!("h1.{kid}.{}", "ab".repeat(32));
+        let row = |content: String, project: String| Memory {
+            content,
+            project,
+            ..memory("mem-1", "", "x")
+        };
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("0123abcd"), hash("0123abcd"))),
+            None
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("0123abcd"), hash("00112233"))),
+            None,
+            "an earlier kid's project hash stays"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("00112233"), String::new())),
+            Some(Unreadable::Kid),
+            "retired"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row(sealed("deadbeef"), String::new())),
+            Some(Unreadable::Kid),
+            "unlisted"
+        );
+        assert_eq!(
+            context.unreadable_memory(&row("planted".into(), String::new())),
+            Some(Unreadable::Plain)
+        );
+        let skill = |path: String, content: String| {
+            let mut files = BTreeMap::new();
+            files.insert(path, content.into_bytes());
+            Skill {
+                scope: Scope::Global,
+                project: String::new(),
+                name: "s".into(),
+                version: 1,
+                content_hash: String::new(),
+                files,
+                source_agent: "cli".into(),
+                source_machine: "m".into(),
+                created_at: 1,
+                deleted: false,
+                seq: 1,
+            }
+        };
+        assert_eq!(
+            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("0123abcd"))),
+            None
+        );
+        assert_eq!(
+            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("deadbeef"))),
+            Some(Unreadable::Kid)
+        );
+        assert_eq!(
+            context.unreadable_skill(&skill(sealed("00112233"), sealed("0123abcd"))),
+            Some(Unreadable::Kid)
+        );
+        assert_eq!(
+            context.unreadable_skill(&skill("SKILL.md".into(), sealed("0123abcd"))),
+            Some(Unreadable::Plain)
+        );
+        assert_eq!(context.unreadable_vault_field(&sealed("0123abcd")), None);
+        assert_eq!(context.unreadable_vault_field(""), None);
+        assert_eq!(
+            context.unreadable_vault_field(&sealed("00112233")),
+            Some(Unreadable::Kid)
+        );
+        assert_eq!(
+            context.unreadable_vault_field("a summary"),
+            Some(Unreadable::Plain)
+        );
+        let error = context
+            .decrypt_skill(skill(sealed("deadbeef"), sealed("deadbeef")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("which a verified host never reads"),
+            "{error}"
+        );
+        device.agent.lock_keys().unwrap();
+        let locked =
+            EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert_eq!(
+            locked.unreadable_memory(&row(sealed("deadbeef"), String::new())),
+            None,
+            "not while locked"
+        );
+        assert_eq!(
+            locked.unreadable_memory(&row("planted".into(), String::new())),
+            Some(Unreadable::Plain)
+        );
+    }
+
+    /// An unverified device gets no context ([`NOT_VERIFIED`]: it syncs
+    /// nothing, the one gate `require_verified` says so too) and never
+    /// reaches the agent; a verified one with no key yet (K rotation v2: no
+    /// `off` state) is never plain: what it would seal or hash waits for the
+    /// key.
     #[test]
     fn unverified_contexts_never_touch_the_agent_and_verified_ones_are_never_plain() {
         let dir = tempfile::tempdir().unwrap();
         let paths = CredPaths::in_dir(dir.path());
-        let unverified = EncryptionContext::for_astation_with(ASTATION_ID, &paths, Arc::new(NoAgent)).unwrap();
-        assert_eq!(unverified.mode, EncryptionMode::Off);
-        let plain = memory("mem-1", "github.com/agora/atem", "fact");
-        assert_eq!(unverified.encrypt_memories(vec![plain.clone()]).unwrap(), vec![plain.clone()]);
-        assert_eq!(unverified.decrypt_memories(vec![plain.clone()]).unwrap(), vec![plain.clone()]);
-        assert_eq!(unverified.wire_project("github.com/agora/atem").unwrap(), "github.com/agora/atem");
+        let unverified =
+            EncryptionContext::for_astation_with(ASTATION_ID, &paths, Arc::new(NoAgent))
+                .unwrap_err();
+        assert_eq!(unverified.to_string(), NOT_VERIFIED);
+        assert_eq!(
+            require_verified(&paths, ASTATION_ID)
+                .unwrap_err()
+                .to_string(),
+            NOT_VERIFIED
+        );
         assert!(!paths.project_names.exists());
+        let plain = memory("mem-1", "github.com/agora/atem", "fact");
         let device = UnlockedDevice::new(dir.path());
         let keyless =
             EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())

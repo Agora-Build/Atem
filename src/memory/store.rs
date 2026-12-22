@@ -19,6 +19,16 @@ pub fn memory_cursor_key(account: &str) -> String {
     format!("{}:{}", MEMORY_CURSOR, account)
 }
 
+/// Set once `knowledge.db` dropped what earlier builds pulled
+/// (`Store::reset_relay_rows`).
+pub const RELAY_ROWS_RESET: &str = "relay_rows_reset_v2";
+
+/// The `sync_state` key recording that the committed list named `kid` at a
+/// pull for `account` (`Store::cursors_for_kids`).
+fn listed_kid_key(account: &str, kid: &str) -> String {
+    format!("listed_kid:{account}:{kid}")
+}
+
 /// The skill pull cursor for `account`; see `memory_cursor_key`.
 pub fn skill_cursor_key(account: &str) -> String {
     format!("{}:{}", SKILL_CURSOR, account)
@@ -370,7 +380,117 @@ impl Store {
         migrate_replacements(&conn)?;
         migrate_pending_ops(&conn)?;
         setup_fts(&conn)?;
-        Ok(Store { conn })
+        let store = Store { conn };
+        if let Some((memories, skills)) = store.reset_relay_rows()? {
+            eprintln!(
+                "atem: dropped what earlier builds pulled from the relay ({memories} memory rows, {skills} skill rows) and reset the pull cursors, once: encryption is the only mode, so everything is pulled again and plain text is never read (unsent changes kept)"
+            );
+        }
+        Ok(store)
+    }
+
+    /// What earlier builds pulled, dropped once (K rotation v2, owner
+    /// decision 2026-12-21: a host never reads plain text, so nothing an
+    /// earlier build pulled in plain text stays applied): every memory row
+    /// and skill row no queued change names (the store can't tell a pulled
+    /// row from one written here and pushed; those come back sealed), the
+    /// held skills and the pull cursors. The unsent queue and what it names
+    /// stay. Once per store (`RELAY_ROWS_RESET`), in one transaction, so the
+    /// next sync pulls everything again under the new rules. `Some((memory
+    /// rows, skill rows))` when anything was there to drop (the caller's one
+    /// log line), `None` when the store was reset already or was empty.
+    pub(crate) fn reset_relay_rows(&self) -> Result<Option<(usize, usize)>> {
+        use std::collections::HashSet;
+        self.in_transaction(|| {
+            if self.get_state(RELAY_ROWS_RESET)? != 0 {
+                return Ok(None);
+            }
+            let mut memory_ids: HashSet<String> = HashSet::new();
+            let mut skill_keys: HashSet<(String, String, String)> = HashSet::new();
+            let mut skill = |scope: &Scope, project: &str, name: &str| {
+                skill_keys.insert((scope.as_str().to_string(), project.to_string(), name.to_string()))
+            };
+            for (_, op) in self.pending()? {
+                match op {
+                    PendingOp::AddMemory { memory } => {
+                        memory_ids.insert(memory.id);
+                    }
+                    PendingOp::DeleteMemory { id } => {
+                        memory_ids.insert(id);
+                    }
+                    PendingOp::InvalidateMemory { id, superseded_by, .. } => {
+                        memory_ids.insert(id);
+                        memory_ids.extend(superseded_by);
+                    }
+                    PendingOp::PushSkill { skill: pushed, .. } => {
+                        skill(&pushed.scope, &pushed.project, &pushed.name);
+                    }
+                    PendingOp::DeleteSkill { scope, project, name }
+                    | PendingOp::PurgeSkill { scope, project, name, .. } => {
+                        skill(&scope, &project, &name);
+                    }
+                }
+            }
+            let ids: Vec<String> = {
+                let mut stmt = self.conn.prepare("SELECT id FROM memories")?;
+                let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                ids.collect::<rusqlite::Result<_>>()?
+            };
+            let mut memories = 0;
+            for id in ids.iter().filter(|id| !memory_ids.contains(*id)) {
+                memories += self.conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+            }
+            let keys: Vec<(String, String, String)> = {
+                let mut stmt = self.conn.prepare("SELECT scope, project, name FROM skills")?;
+                let keys = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                keys.collect::<rusqlite::Result<_>>()?
+            };
+            let mut skills = 0;
+            for (scope, project, name) in keys.iter().filter(|key| !skill_keys.contains(*key)) {
+                skills += self.conn.execute(
+                    "DELETE FROM skills WHERE scope = ?1 AND project = ?2 AND name = ?3",
+                    params![scope, project, name],
+                )?;
+            }
+            let held = self.conn.execute("DELETE FROM held_skills", [])?;
+            let cursors = self.conn.execute(
+                "DELETE FROM sync_state WHERE key LIKE 'memory_cursor%' OR key LIKE 'skill_cursor%' OR key LIKE 'listed_kid:%'",
+                [],
+            )?;
+            self.set_state(RELAY_ROWS_RESET, 1)?;
+            Ok((memories + skills + held + cursors > 0).then_some((memories, skills)))
+        })
+    }
+
+    /// A pull's start for `account` (owner decision 2026-12-21): a row
+    /// sealed under a kid the committed list doesn't name is dropped unread
+    /// and the cursor passes it, so a host whose list lagged behind a
+    /// rotation drops the new kid's rows too. When `listed` (the kids the
+    /// list names now) holds one no earlier pull saw, both pull cursors
+    /// start over, and what was dropped is read again. Returns whether they
+    /// did. Nothing with no kid listed (no key yet, or the tests' plain
+    /// baseline).
+    pub fn cursors_for_kids(&self, account: &str, listed: &[String]) -> Result<bool> {
+        if listed.is_empty() {
+            return Ok(false);
+        }
+        self.in_transaction(|| {
+            let mut new = false;
+            for kid in listed {
+                let key = listed_kid_key(account, kid);
+                if self.get_state(&key)? == 0 {
+                    self.set_state(&key, 1)?;
+                    new = true;
+                }
+            }
+            if new {
+                self.conn.execute(
+                    "DELETE FROM sync_state WHERE key IN (?1, ?2)",
+                    params![memory_cursor_key(account), skill_cursor_key(account)],
+                )?;
+            }
+            Ok(new)
+        })
     }
 
     /// Run `f` in one IMMEDIATE transaction on this store: everything it
@@ -1109,6 +1229,7 @@ mod tests {
               deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0);
             INSERT INTO memories VALUES ('mem_live','global','','','DialF uses TCP 8765','h1','medium','cli','m',1,0,4);
             INSERT INTO memories VALUES ('mem_gone','global','','','','','medium','cli','m',1,1,5);").unwrap();
+            already_reset(&c);
         }
         let before = crate::memory::model::now_secs();
         let s = Store::open(&p).unwrap();
@@ -1162,6 +1283,165 @@ mod tests {
           source_agent TEXT NOT NULL, source_machine TEXT NOT NULL, created_at INTEGER NOT NULL,
           deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0);
         INSERT INTO memories VALUES ('mem_live','global','','','DialF uses TCP 8765','h1','medium','cli','m',1,0,4);").unwrap();
+        already_reset(&c);
+    }
+
+    /// A legacy DB whose relay rows were already dropped once
+    /// (`RELAY_ROWS_RESET`), so a schema migration test keeps its rows.
+    fn already_reset(c: &Connection) {
+        c.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             INSERT INTO sync_state VALUES ('{RELAY_ROWS_RESET}', 1);"
+        ))
+        .unwrap();
+    }
+
+    /// The first open by this build drops what earlier builds pulled (K
+    /// rotation v2, owner decision 2026-12-21): every memory and skill row
+    /// no queued change names, the held skills and the pull cursors, so
+    /// the next sync pulls everything again and nothing pulled in plain text
+    /// stays applied. The unsent queue and the rows it names stay. Once: a
+    /// row pulled afterwards survives later opens.
+    #[test]
+    fn the_first_open_drops_the_relay_rows_once_and_keeps_the_unsent_queue() {
+        let td = tempfile::tempdir().unwrap();
+        let p = td.path().join("knowledge.db");
+        {
+            let s = Store::open(&p).unwrap();
+            // As an earlier build left it: no reset mark.
+            s.conn
+                .execute(
+                    "DELETE FROM sync_state WHERE key = ?1",
+                    params![RELAY_ROWS_RESET],
+                )
+                .unwrap();
+            s.upsert_memory(&Memory {
+                seq: 7,
+                ..mem("mem_pulled", "planted in plain text")
+            })
+            .unwrap();
+            s.upsert_memory(&Memory {
+                seq: 8,
+                ..mem("mem_pushed", "pushed, then acked")
+            })
+            .unwrap();
+            let local = mem("mem_local", "not sent yet");
+            s.upsert_memory(&local).unwrap();
+            s.enqueue(&PendingOp::AddMemory { memory: local }).unwrap();
+            s.upsert_memory(&Memory {
+                seq: 9,
+                ..mem("mem_invalidated", "pulled, invalidated here")
+            })
+            .unwrap();
+            s.enqueue(&PendingOp::InvalidateMemory {
+                id: "mem_invalidated".into(),
+                invalid_at: 5,
+                superseded_by: None,
+            })
+            .unwrap();
+            s.put_skill(&Skill {
+                seq: 3,
+                ..skill("pulled", 1)
+            })
+            .unwrap();
+            let edited = skill("edited", 2);
+            s.put_skill(&edited).unwrap();
+            s.enqueue(&PendingOp::PushSkill {
+                skill: edited,
+                base_version: 1,
+            })
+            .unwrap();
+            s.hold_skill(&HeldSkill {
+                scope: Scope::Global,
+                project: String::new(),
+                name: "held".into(),
+                version: 1,
+                seq: 4,
+                reason: "encrypted field authentication failed".into(),
+            })
+            .unwrap();
+            s.set_state(&memory_cursor_key("ast-a"), 9).unwrap();
+            s.set_state(&skill_cursor_key("ast-a"), 4).unwrap();
+            assert!(s.cursors_for_kids("ast-a", &["0123abcd".into()]).unwrap());
+            s.set_state(&memory_cursor_key("ast-a"), 9).unwrap();
+            s.set_state(SYNC_RUNS, 3).unwrap();
+        }
+        let queued = |s: &Store| {
+            s.pending()
+                .unwrap()
+                .into_iter()
+                .map(|(_, op)| op)
+                .collect::<Vec<_>>()
+        };
+        let s = Store::open(&p).unwrap();
+        let mut left: Vec<String> = s
+            .history_memories()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["mem_invalidated", "mem_local"]);
+        assert_eq!(
+            s.all_skills()
+                .unwrap()
+                .into_iter()
+                .map(|k| k.name)
+                .collect::<Vec<_>>(),
+            ["edited"]
+        );
+        assert!(s.held_skills().unwrap().is_empty());
+        assert_eq!(queued(&s).len(), 3, "the unsent queue is kept");
+        assert_eq!(s.get_state(&memory_cursor_key("ast-a")).unwrap(), 0);
+        assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), 0);
+        assert_eq!(s.get_state(SYNC_RUNS).unwrap(), 3, "other state kept");
+        // The kids seen are forgotten too: the next pull's start resets
+        // nothing more than the reset did.
+        assert!(s.cursors_for_kids("ast-a", &["0123abcd".into()]).unwrap());
+        assert_eq!(s.get_state(RELAY_ROWS_RESET).unwrap(), 1);
+        // Once: a row pulled afterwards stays across opens.
+        s.upsert_memory(&Memory {
+            seq: 10,
+            ..mem("mem_repulled", "pulled again, sealed")
+        })
+        .unwrap();
+        drop(s);
+        let s = Store::open(&p).unwrap();
+        assert!(s.get_memory("mem_repulled").unwrap().is_some());
+        assert_eq!(s.reset_relay_rows().unwrap(), None);
+    }
+
+    /// A pull's start: a kid the list names for the first time for an
+    /// account starts both its cursors over; one seen before, another
+    /// account's, or no kid at all changes nothing.
+    #[test]
+    fn a_newly_listed_kid_starts_the_pull_cursors_over() {
+        let s = Store::open_in_memory().unwrap();
+        let set = |account: &str| {
+            s.set_state(&memory_cursor_key(account), 50).unwrap();
+            s.set_state(&skill_cursor_key(account), 20).unwrap();
+        };
+        let cursors = |account: &str| {
+            (
+                s.get_state(&memory_cursor_key(account)).unwrap(),
+                s.get_state(&skill_cursor_key(account)).unwrap(),
+            )
+        };
+        set("ast-a");
+        set("ast-b");
+        assert!(!s.cursors_for_kids("ast-a", &[]).unwrap());
+        assert_eq!(cursors("ast-a"), (50, 20));
+        assert!(s.cursors_for_kids("ast-a", &["0123abcd".into()]).unwrap());
+        assert_eq!(cursors("ast-a"), (0, 0));
+        set("ast-a");
+        assert!(!s.cursors_for_kids("ast-a", &["0123abcd".into()]).unwrap());
+        assert_eq!(cursors("ast-a"), (50, 20));
+        assert!(
+            s.cursors_for_kids("ast-a", &["89abcdef".into(), "0123abcd".into()])
+                .unwrap()
+        );
+        assert_eq!(cursors("ast-a"), (0, 0));
+        assert_eq!(cursors("ast-b"), (50, 20), "another account's cursors stay");
     }
 
     #[test]

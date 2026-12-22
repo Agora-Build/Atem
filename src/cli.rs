@@ -1317,6 +1317,11 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
     // Tier-2 gate: Astation is the control plane, so vault needs an active
     // pairing session. Also resolves relay base + client id + session.
     let paired = crate::auth::require_pairing("Atem Vault")?;
+    // An unverified device syncs nothing, the vault included.
+    crate::memory::crypto::require_verified(
+        &crate::paths::CredPaths::default_paths(),
+        &paired.astation_id,
+    )?;
     let client_id = crate::config::AtemConfig::ensure_instance_id();
     let client = VaultClient::new(
         paired.relay_base,

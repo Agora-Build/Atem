@@ -3004,7 +3004,9 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(crate::memory::crypto::migrate_account_in(ASTATION, &src, agent))
+                    .block_on(crate::memory::crypto::migrate_account_in(
+                        ASTATION, &src, agent,
+                    ))
             })
             .await
             .unwrap()
@@ -3019,83 +3021,142 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
     });
 }
 
-/// Encryption is the only mode (#130): a host never reads, applies or
-/// seals a row the relay serves in plain text, not under the account's
-/// first key and not during a rotation. Here the relay keeps an account's
-/// rows from before encryption (plain), and a fact is planted in plain
-/// text during the rotation: the migration skips them (never sealed, still
-/// plain on the relay) and still reports; a pull skips them (never
-/// applied) and its cursor passes them.
+/// A device migrating to the account's first key (`enabling FIRST_KID`, no
+/// key before it), its relay holding the account's rows from before
+/// encryption, in plain text.
+async fn first_key_device(
+    profile: &Path,
+) -> (
+    crate::memory::fake_astation::UnlockedDevice,
+    Arc<std::sync::Mutex<crate::memory::e2e_tests::RelayState>>,
+) {
+    use crate::memory::crypto::EncryptionMode;
+    use crate::memory::e2e_tests::{RelayState, stub_relay};
+    paired(profile);
+    let mut device = crate::memory::fake_astation::UnlockedDevice::new(profile);
+    device.set_key(EncryptionMode::Enabling, FIRST_KID, [7; 32]);
+    let relay = Arc::new(std::sync::Mutex::new(RelayState::seeded()));
+    let base = stub_relay(relay.clone()).await;
+    std::fs::write(
+        profile.join("config.toml"),
+        format!("astation_relay_url = \"{base}\"\ninstance_id = \"atem-1\"\n"),
+    )
+    .unwrap();
+    (device, relay)
+}
+
+/// Encryption is the only mode (#130), and a row under a kid no `k_backup`
+/// lists is no better (owner decision 2026-12-21): a host never reads,
+/// applies or seals either, under the account's first key and during a
+/// rotation. The relay keeps an account's rows from before encryption
+/// (plain), and a fact is planted under an unlisted kid: the migration
+/// skips them (never sealed, left as they are on the relay) and still
+/// reports; a pull skips them (never applied) and its cursor passes them.
 #[test]
 fn a_plain_row_is_never_sealed_or_applied() {
     local(async {
         use crate::memory::store::Store;
-        let dir = short_dir();
-        let profile = dir.path().join("profile");
-        let (device, relay) = migrating_device(&profile, true).await;
-        let report = run_migrator(&profile, &device).await.unwrap();
-        assert!(report.is_some(), "plain rows don't hold the report");
-        {
-            let relay = relay.lock().unwrap();
-            assert_eq!(relay.memories[0].content, "relay starts as plaintext");
-            assert!(
+        for case in ["first key", "rotation"] {
+            let dir = short_dir();
+            let profile = dir.path().join("profile");
+            let (device, relay) = match case {
+                "first key" => first_key_device(&profile).await,
+                _ => migrating_device(&profile, true).await,
+            };
+            {
+                let mut relay = relay.lock().unwrap();
+                let seq = relay.next_seq;
+                relay.next_seq += 1;
+                relay.memories.push(crate::memory::model::Memory {
+                    id: "mem-planted".into(),
+                    content: "e1.deadbeef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                        .into(),
+                    content_hash: format!("h1.deadbeef.{}", "00".repeat(32)),
+                    confidence: "high".into(),
+                    seq,
+                    ..Default::default()
+                });
+            }
+            let report = run_migrator(&profile, &device).await.unwrap();
+            assert!(report.is_some(), "{case}: plain rows don't hold the report");
+            let last_seq = {
+                let relay = relay.lock().unwrap();
+                assert_eq!(
+                    relay.memories[0].content, "relay starts as plaintext",
+                    "{case}"
+                );
+                assert!(
+                    relay.memories[1].content.starts_with("e1.deadbeef."),
+                    "{case}: an unlisted kid's row is left as it is"
+                );
+                assert!(
+                    relay
+                        .skills
+                        .iter()
+                        .all(|skill| !skill.project.starts_with("h1.")),
+                    "{case}"
+                );
+                assert_eq!(
+                    relay.vault_summary, "",
+                    "{case}: a plain summary goes empty, never sealed"
+                );
+                assert!(
+                    relay
+                        .vault_entries
+                        .iter()
+                        .all(|entry| !entry["content"].as_str().unwrap().starts_with("e1.")),
+                    "{case}: plain entries are left as they are, never sealed"
+                );
                 relay
-                    .skills
+                    .memories
                     .iter()
-                    .all(|skill| !skill.project.starts_with("h1."))
-            );
+                    .map(|memory| memory.seq)
+                    .max()
+                    .unwrap()
+            };
+            // A pull applies none of them, and its cursor passes them.
+            let knowledge = crate::memory::api::KnowledgeClient::new(
+                crate::auth::pairing_session_in(&crate::profile::Sources::in_dir(&profile))
+                    .unwrap()
+                    .relay_base,
+                "atem-1".into(),
+                "session-1".into(),
+                ASTATION.into(),
+            )
+            .with_encryption(device.paths.clone(), device.agent.clone());
+            let pulled = knowledge.pull_memories(0).await.unwrap();
+            assert!(pulled.is_empty(), "{case}: {pulled:?}");
+            let store = Store::open_in_memory().unwrap();
+            let ctx = crate::memory::adapters::Ctx {
+                home: dir.path().join("home"),
+                repo: None,
+                atem_id: "atem-1".into(),
+                allow_tracked: false,
+            };
+            std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
+            let outcome = crate::memory::sync::run_sync(
+                &store,
+                Some(&knowledge),
+                &ctx,
+                &crate::memory::sync::SyncOptions { harvest: false },
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.relay_error, "{case}: {:?}", outcome.notes);
+            for id in ["mem-seed", "mem-planted"] {
+                assert!(
+                    store.get_memory(id).unwrap().is_none(),
+                    "{case}: {id} never applied"
+                );
+            }
             assert_eq!(
-                relay.vault_summary, "",
-                "a plain summary goes empty, never sealed"
-            );
-            assert!(
-                relay
-                    .vault_entries
-                    .iter()
-                    .all(|entry| !entry["content"].as_str().unwrap().starts_with("e1.")),
-                "plain entries are left as they are, never sealed"
+                store
+                    .get_state(&crate::memory::store::memory_cursor_key(ASTATION))
+                    .unwrap(),
+                last_seq,
+                "{case}: the cursor passed them"
             );
         }
-        // A pull applies none of them, and its cursor passes them.
-        let knowledge = crate::memory::api::KnowledgeClient::new(
-            crate::auth::pairing_session_in(&crate::profile::Sources::in_dir(&profile))
-                .unwrap()
-                .relay_base,
-            "atem-1".into(),
-            "session-1".into(),
-            ASTATION.into(),
-        )
-        .with_encryption(device.paths.clone(), device.agent.clone());
-        let pulled = knowledge.pull_memories(0).await.unwrap();
-        assert!(pulled.is_empty(), "{pulled:?}");
-        let store = Store::open_in_memory().unwrap();
-        let ctx = crate::memory::adapters::Ctx {
-            home: dir.path().join("home"),
-            repo: None,
-            atem_id: "atem-1".into(),
-            allow_tracked: false,
-        };
-        std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
-        let outcome = crate::memory::sync::run_sync(
-            &store,
-            Some(&knowledge),
-            &ctx,
-            &crate::memory::sync::SyncOptions { harvest: false },
-        )
-        .await
-        .unwrap();
-        assert!(!outcome.relay_error, "{:?}", outcome.notes);
-        assert!(
-            store.get_memory("mem-seed").unwrap().is_none(),
-            "never applied"
-        );
-        assert_eq!(
-            store
-                .get_state(&crate::memory::store::memory_cursor_key(ASTATION))
-                .unwrap(),
-            relay.lock().unwrap().memories[0].seq,
-            "the cursor passed it"
-        );
     });
 }
 

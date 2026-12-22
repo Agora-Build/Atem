@@ -253,8 +253,7 @@ struct Applied {
 ///   row over at least `REFUSED_FOR_NOW_SECS` it is refused for good. In a
 ///   row: consecutive syncs (`SYNC_RUNS`) that sent it, sealed under the same
 ///   state (`sealed_under`: `SealState::fingerprint`; `None` in tests that
-///   apply results directly); a refusal because this device isn't verified
-///   (`ModeRefusal::Unverified`) never counts and ends a run.
+///   apply results directly).
 ///
 /// A result count that doesn't match can't be paired
 /// up, so nothing is acked: the batch stays queued and a note explains why.
@@ -303,10 +302,6 @@ fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpR
     let mut given_up = BTreeMap::new();
     let mut runs = BTreeMap::new();
     for (i, (n, _)) in sent.iter().enumerate().filter(|(i, _)| results[*i].is_temporary_refusal()) {
-        if results[i].mode_refusal == ModeRefusal::Unverified {
-            runs.insert(i, RefusedRun::default());
-            continue;
-        }
         let last = store.refused_for_now(*n)?;
         let in_a_row = last.run == Some(this_run - 1) && last.state.as_deref() == Some(state.as_str());
         let run = RefusedRun {
@@ -626,9 +621,9 @@ fn defer_refusals<T>(sent: &[(i64, PendingOp)], results: &[OpResult], given_up: 
 /// reason and cause (`ModeRefusal`), naming the first few (a key rotation
 /// can refuse a whole batch).
 fn refused_for_now_notes(sent: &[(i64, PendingOp)], results: &[OpResult], deferred: &BTreeMap<usize, Deferred>) -> Vec<String> {
-    let mut by_reason: Vec<((&str, bool), Vec<String>)> = Vec::new();
+    let mut by_reason: Vec<(&str, Vec<String>)> = Vec::new();
     for (&i, _) in deferred.iter().filter(|(_, d)| **d == Deferred::Retry) {
-        let reason = (results[i].error.as_deref().unwrap_or_default(), results[i].mode_refusal == ModeRefusal::Unverified);
+        let reason = results[i].error.as_deref().unwrap_or_default();
         let what = describe(&sent[i].1);
         match by_reason.iter_mut().find(|(r, _)| *r == reason) {
             Some((_, ops)) => ops.push(what),
@@ -637,21 +632,15 @@ fn refused_for_now_notes(sent: &[(i64, PendingOp)], results: &[OpResult], deferr
     }
     const NAMED: usize = 3;
     by_reason.into_iter()
-        .map(|((reason, unverified), ops)| {
+        .map(|(reason, ops)| {
             let (what, stay) = match ops.len() {
                 1 => (ops[0].clone(), "it stays queued and is"),
                 n if n <= NAMED => (format!("{n} changes ({})", ops.join(", ")), "they stay queued and are"),
                 n => (format!("{n} changes ({} and {} more)", ops[..NAMED].join(", "), n - NAMED), "they stay queued and are"),
             };
-            if unverified {
-                format!(
-                    "relay refused {what} for now: {reason} (this device isn't verified, so it sends without end-to-end encryption, and the account encrypts); {stay} sent sealed once this device is verified: run `atem pair verify` (see `atem status`)."
-                )
-            } else {
-                format!(
-                    "relay refused {what} for now: {reason} (the account's encryption mode or key is changing); {stay} sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected."
-                )
-            }
+            format!(
+                "relay refused {what} for now: {reason} (the account's encryption mode or key is changing); {stay} sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected."
+            )
         })
         .collect()
 }
@@ -673,20 +662,13 @@ fn judge_mode_refusals(wire: &[Value], state: &SealState, posted: std::result::R
 
 /// What a mode refusal of `sent` (an op's wire form) means. The Station
 /// accepts a field only as its mode allows: while it encrypts, an envelope
-/// or keyed hash under its current key; while off, a value that doesn't
-/// start with `e1.` (text) or `h1.` (a hash); while disabling, either
-/// (Astation `knowledge_routes.rs` `allowed_field` at 9eb5320).
-/// - Sealed (a keyed `content_hash`): refused for good when its project is
-///   a hash under another key than the rest of it (a project this machine
-///   can't name, kept as an earlier key's hash), which never passes under
-///   the current key; else the Station's key or mode isn't the one it was
-///   sealed under (for now).
-/// - Plain from a device that isn't verified: for now (it goes sealed once
-///   the device is verified).
-/// - Plain under a signed off or disabling state: refused for good when one
-///   of its values starts like a sealed one (`e1.` text, a file's name or
-///   text, an `h1.` project), which the Station refuses while off; else the
-///   Station already encrypts (for now).
+/// or keyed hash under its current key (Astation `knowledge_routes.rs`
+/// `allowed_field` at 9eb5320). A sealed op (a keyed `content_hash`) is
+/// refused for good when its project is a hash under another key than the
+/// rest of it (a project this machine can't name, kept as an earlier key's
+/// hash), which never passes under the current key; else the Station's key
+/// or mode isn't the one it was sealed under (for now). A verified host
+/// sends nothing plain, and an unverified device sends nothing.
 fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
     let row = match sent["op"].as_str() {
         Some("add") => &sent["memory"],
@@ -704,11 +686,9 @@ fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
         }
         return ModeRefusal::Changing;
     }
-    if !state.verified() {
-        return ModeRefusal::Unverified;
-    }
-    // K rotation v2: a verified host always encrypts (no `off` state), so
-    // nothing it sends is plain text the relay could take for a sealed value.
+    // K rotation v2: a verified host always encrypts (no `off` state), and
+    // an unverified device sends nothing: only the tests' plain baseline
+    // gets here.
     ModeRefusal::Changing
 }
 
@@ -1497,8 +1477,13 @@ async fn push_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome
 }
 
 /// Pull cursors are per account (the paired Astation id); see
-/// `memory_cursor_key`.
+/// `memory_cursor_key`. A kid the committed list names for the first time
+/// starts them over (`Store::cursors_for_kids`); a context that can't be
+/// read leaves them, and the pull's own reads report why.
 async fn pull_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome) -> Result<()> {
+    if let Ok(context) = client.context().await {
+        store.cursors_for_kids(client.account(), context.listed_kids())?;
+    }
     let memories = {
         let (fetching, opening) = (client.clone(), client.clone());
         pull_pages(store, out, &memory_cursor_key(client.account()),
@@ -1744,6 +1729,11 @@ async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx) ->
 
 /// `client = None` means offline: harvest and apply still run locally.
 pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx, opts: &SyncOptions) -> Result<SyncOutcome> {
+    // An unverified device syncs nothing: no harvest, push, pull or apply
+    // (the CLI asks the same gate first, `cmd::client`).
+    if let Some(c) = client {
+        c.require_verified()?;
+    }
     let mut out = SyncOutcome::default();
     // Every run counts, offline too: a refusal for now is "in a row" only
     // across consecutive runs (`apply_batch`).
@@ -2377,11 +2367,10 @@ mod tests {
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(out.relay_error, "{:?}", out.notes);
         assert_eq!(out.pushed, 10, "{:?}", out.notes);
-        // An unverified device (this client) sends plain: told to verify.
-        let why = "(this device isn't verified, so it sends without end-to-end encryption, and the account encrypts)";
+        let why = "(the account's encryption mode or key is changing)";
         assert_eq!(out.notes, vec![
-            format!("relay refused memory mem_port 8765 for now: {} {why}; it stays queued and is sent sealed once this device is verified: run `atem pair verify` (see `atem status`).", FOR_NOW[0]),
-            format!("relay refused skill skill3 v1 for now: {} {why}; it stays queued and is sent sealed once this device is verified: run `atem pair verify` (see `atem status`).", FOR_NOW[1]),
+            format!("relay refused memory mem_port 8765 for now: {} {why}; it stays queued and is sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected.", FOR_NOW[0]),
+            format!("relay refused skill skill3 v1 for now: {} {why}; it stays queued and is sealed again at the next sync. If this repeats, check `atem status` and that Astation is connected.", FOR_NOW[1]),
         ]);
         let left: Vec<_> = queued.iter().filter(|(_, op)| match op {
             PendingOp::AddMemory { memory } => memory.content == "port 8765",
@@ -2547,13 +2536,6 @@ mod tests {
         let notes = sync_round(&s, &sent, &[refused(FOR_NOW[0])], &new_key);
         assert!(notes[0].contains(" for now: "), "{notes:?}");
         assert_eq!(s.refused_for_now(n).unwrap().count, 1);
-        // An unverified device's refusal ends the run and never counts.
-        let unverified = SealState::for_test(crate::memory::crypto::EncryptionMode::Off, None, false);
-        let as_unverified = OpResult { mode_refusal: ModeRefusal::Unverified, ..refused(FOR_NOW[0]) };
-        for _ in 0..2 * REFUSED_FOR_NOW_SYNCS {
-            sync_round(&s, &sent, std::slice::from_ref(&as_unverified), &unverified);
-        }
-        assert_eq!(s.refused_for_now(n).unwrap(), RefusedRun::default());
         assert_eq!(s.pending().unwrap(), sent);
     }
 
@@ -2782,14 +2764,14 @@ mod tests {
         (td, ctx)
     }
 
-    /// Keys in a profile that doesn't exist (unverified: encryption off),
-    /// never the user's.
+    /// The tests' plain baseline (`plain_for_test`: encryption off), in a
+    /// profile that doesn't exist, never the user's. The sync's logic is
+    /// tested on it; an unverified device syncs nothing.
     fn client(base: &str, account: &str) -> KnowledgeClient {
         let nowhere = std::env::temp_dir().join(format!("atem-sync-{}", uuid::Uuid::new_v4()));
         let paths = crate::paths::CredPaths::in_dir(&nowhere);
-        let agent = std::sync::Arc::new(crate::memory::cred_agent::test_agent(&paths));
         KnowledgeClient::new(base.to_string(), "inst".into(), "sess".into(), account.into())
-            .with_encryption(paths, agent)
+            .plain_for_test(paths)
     }
 
     fn queue_memories(s: &Store, contents: &[&str]) {

@@ -316,8 +316,8 @@ impl VaultClient {
 
     /// Reads every vault's history back and checks its migrated fields,
     /// each vault checked while the next one's history is fetched. A field
-    /// the relay served in plain text is never read (the migration dropped
-    /// it): left out of the check.
+    /// the relay served in plain text, or under a retired or unlisted kid,
+    /// is never read (the migration dropped it): left out of the check.
     pub async fn verify_encryption_migration(&self) -> Result<()> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| anyhow!("migration key is missing"))?;
@@ -354,10 +354,11 @@ impl VaultClient {
     }
 
     /// Every vault's sealed fields moved under the counting `enabling`
-    /// state's kid. A field the relay served in plain text is dropped, never
-    /// read or sealed (encryption is the only mode): a plain entry is left
-    /// out of the rewrite (the relay keeps it, and nothing reads it), and a
-    /// plain summary, which the relay's rewrite always sets, goes empty. A
+    /// state's kid. A field the relay served in plain text, or under a
+    /// retired or unlisted kid, is dropped, never read or sealed (encryption
+    /// is the only mode): such an entry is left out of the rewrite (the
+    /// relay keeps it, and nothing reads it), and such a summary, which the
+    /// relay's rewrite always sets, goes empty. A
     /// field already under the counting kid is left out too, and a vault
     /// with nothing else to move isn't rewritten (re-review 2 of PR B, I-1
     /// (a)); the read-back checks the sealed ones.
@@ -383,10 +384,11 @@ impl VaultClient {
         let snapshot: Vec<(VaultListItem, Vec<VaultEntry>)> = snapshot
             .into_iter()
             .filter_map(|(mut item, entries)| {
-                let entries =
-                    encryption.without_plain(entries, "vault entries", |context, entry: &VaultEntry| {
-                        context.skips_vault_field(&entry.content)
-                    });
+                let entries = encryption.without_unreadable(
+                    entries,
+                    "vault entries",
+                    |context, entry: &VaultEntry| context.unreadable_vault_field(&entry.content),
+                );
                 let entries: Vec<VaultEntry> =
                     entries.into_iter().filter(|entry| !under(&entry.content)).collect();
                 if encryption.skips_vault_field(&item.summary) {
@@ -442,20 +444,21 @@ impl VaultClient {
 }
 
 /// Opens every sealed summary in one cred-agent round trip; a summary the
-/// relay served in plain text is never read: it reads as empty.
+/// relay served in plain text, or under a retired or unlisted kid, is never
+/// read: it reads as empty.
 fn open_summaries(encryption: &EncryptionContext, mut items: Vec<VaultListItem>) -> Result<Vec<VaultListItem>> {
-    let plain = items
-        .iter()
-        .filter(|item| encryption.skips_vault_field(&item.summary))
-        .count();
-    if plain > 0 {
-        crate::memory::crypto::skipped_plain("vault summaries", plain);
-        for item in &mut items {
-            if encryption.skips_vault_field(&item.summary) {
-                item.summary = String::new();
-            }
+    use crate::memory::crypto::{Unreadable, skipped};
+    let (mut plain, mut kid) = (0, 0);
+    for item in &mut items {
+        match encryption.unreadable_vault_field(&item.summary) {
+            None => continue,
+            Some(Unreadable::Plain) => plain += 1,
+            Some(Unreadable::Kid) => kid += 1,
         }
+        item.summary = String::new();
     }
+    skipped("vault summaries", Unreadable::Plain, plain);
+    skipped("vault summaries", Unreadable::Kid, kid);
     let opened = {
         let sealed: Vec<(&str, &str, &str)> = items.iter()
             .filter(|item| item.summary.starts_with("e1."))
@@ -474,10 +477,11 @@ fn open_summaries(encryption: &EncryptionContext, mut items: Vec<VaultListItem>)
 }
 
 /// Opens every sealed entry of `vault_id` in one cred-agent round trip; an
-/// entry the relay served in plain text is never read: it is dropped.
+/// entry the relay served in plain text, or under a retired or unlisted
+/// kid, is never read: it is dropped.
 fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<VaultEntry>) -> Result<Vec<VaultEntry>> {
-    let mut entries = encryption.without_plain(entries, "vault entries", |context, entry: &VaultEntry| {
-        context.skips_vault_field(&entry.content)
+    let mut entries = encryption.without_unreadable(entries, "vault entries", |context, entry: &VaultEntry| {
+        context.unreadable_vault_field(&entry.content)
     });
     let opened = {
         let sealed: Vec<(&str, &str, &str)> = entries.iter()
@@ -496,11 +500,15 @@ fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<Vau
     Ok(entries)
 }
 
-/// One vault's summary and every entry version, re-sealed under the current
-/// key (`enabling`) or opened to plain text (`disabling`): the body of
-/// `POST /api/vault/{id}/encryption`, in one or two cred-agent round trips.
+/// One vault's summary and every entry version, re-sealed under the counting
+/// `enabling` state's kid: the body of `POST /api/vault/{id}/encryption`,
+/// in two cred-agent round trips.
 fn migrated_vault(encryption: &EncryptionContext, item: &VaultListItem, entries: &[VaultEntry]) -> Result<Value> {
     use crate::memory::crypto::EncryptionMode;
+    anyhow::ensure!(
+        encryption.mode == EncryptionMode::Enabling,
+        "a migration seals only under `enabling`"
+    );
     let id = item.vault_id.as_str();
     let mut sealed: Vec<(&str, &str, &str)> = Vec::new();
     if item.summary.starts_with("e1.") {
@@ -521,15 +529,16 @@ fn migrated_vault(encryption: &EncryptionContext, item: &VaultListItem, entries:
     let contents = entries.iter()
         .map(|entry| plain(&entry.content, "vault entry is not UTF-8"))
         .collect::<Result<Vec<_>>>()?;
-    let (summary, contents) = if encryption.mode == EncryptionMode::Enabling {
-        let mut fields: Vec<(&str, &str, &[u8])> = vec![(id, "summary", summary.as_bytes())];
-        fields.extend(contents.iter().map(|content| (id, "content", content.as_bytes())));
-        let mut resealed = encryption.seal_many(&fields)?.into_iter();
-        let summary = resealed.next().unwrap_or_default();
-        (summary, resealed.collect::<Vec<_>>())
-    } else {
-        (summary, contents)
-    };
+    let mut fields: Vec<(&str, &str, &[u8])> = vec![(id, "summary", summary.as_bytes())];
+    fields.extend(
+        contents
+            .iter()
+            .map(|content| (id, "content", content.as_bytes())),
+    );
+    let mut resealed = encryption.seal_many(&fields)?.into_iter();
+    let summary = resealed.next().unwrap_or_default();
+    let contents = resealed.collect::<Vec<_>>();
+    anyhow::ensure!(contents.len() == entries.len(), "a migration batch lost entries");
     let rewritten: Vec<Value> = entries.iter().zip(contents)
         .map(|(entry, content)| json!({
             "entry_no": entry.entry_no,

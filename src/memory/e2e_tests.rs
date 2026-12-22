@@ -1200,10 +1200,10 @@ fn a_field_too_big_for_one_agent_request_fails_before_any_request() {
 async fn a_pushed_memory_reads_back_by_its_seq() {
     use crate::memory::sync::push_memory_and_read_back;
     let directory = tempfile::tempdir().unwrap();
-    // Plain on an unverified profile (K rotation v2: a verified host is
-    // never plain), sealed on a verified one once migrated.
-    let mut plain = UnlockedDevice::new(&directory.path().join("plain"));
-    plain.plain();
+    // Plain on the tests' plain baseline (K rotation v2: a verified host is
+    // never plain, an unverified device syncs nothing), sealed on a
+    // verified one once migrated.
+    let plain = UnlockedDevice::new(&directory.path().join("plain"));
     let mut device = UnlockedDevice::new(&directory.path().join("sealed"));
     let relay = Arc::new(Mutex::new(RelayState::seeded()));
     let base = stub_relay(relay.clone()).await;
@@ -1215,7 +1215,13 @@ async fn a_pushed_memory_reads_back_by_its_seq() {
         } else {
             &plain
         };
-        let (client, _) = clients(&base, device);
+        let client = if encrypted {
+            clients(&base, device).0
+        } else {
+            clients(&base, device)
+                .0
+                .plain_for_test(device.paths.clone())
+        };
         let memory = Memory { id: format!("mem_{}", if encrypted { "12345678" } else { "f00dbabe" }),
             content: format!("Exact  bytes with a newline\n{encrypted}"), scope: Scope::Global,
             content_hash: content_hash(&format!("Exact  bytes with a newline\n{encrypted}")), ..Default::default() };
@@ -1230,11 +1236,10 @@ async fn a_pushed_memory_reads_back_by_its_seq() {
     }
 }
 
-/// The sync's starting latch (re-review of PR B, M-4): `for_sync` reads the
-/// state it starts under, so a sync that started encrypting accepts no
-/// plain text later, even before its first seal or open; another client
-/// isn't latched. (Its read was once a future never awaited, which only
-/// clippy caught.)
+/// A device whose verification goes syncs nothing from then on (one gate,
+/// `crypto::require_verified`): a sync that started encrypting (its
+/// starting latch, re-review of PR B, M-4) and another client both get
+/// `NOT_VERIFIED`, never plain text.
 #[tokio::test]
 async fn a_sync_that_starts_encrypting_never_takes_plain_text_after() {
     let directory = tempfile::tempdir().unwrap();
@@ -1244,16 +1249,13 @@ async fn a_sync_that_starts_encrypting_never_takes_plain_text_after() {
     let base = stub_relay(state).await;
     let (knowledge, _) = clients(&base, &device);
     let sync = knowledge.for_sync().await;
-    // This device's verification goes: its contexts are `off` now.
+    // This device's verification goes: no context any more.
     device.plain();
-    let error = sync.pull_memories(0).await.unwrap_err().to_string();
-    assert!(
-        error.contains(crate::memory::api::NO_PLAIN_AFTER_SEALED),
-        "{error}"
-    );
-    let rows = knowledge.pull_memories(0).await.unwrap();
-    assert_eq!(
-        rows[0].content, "relay starts as plaintext",
-        "not a sync's: off"
-    );
+    for client in [&sync, &knowledge] {
+        let error = client.pull_memories(0).await.unwrap_err().to_string();
+        assert!(
+            error.contains(crate::memory::crypto::NOT_VERIFIED),
+            "{error}"
+        );
+    }
 }

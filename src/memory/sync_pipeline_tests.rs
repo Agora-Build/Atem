@@ -632,7 +632,7 @@ impl Downgrade {
     /// The note the sync stops with.
     fn note(self) -> &'static str {
         match self {
-            Downgrade::Unverified => "this sync started end-to-end encrypted",
+            Downgrade::Unverified => crate::memory::crypto::NOT_VERIFIED,
             Downgrade::OtherAccount => "isn't verified in the device list's account",
             // Its key lacking or no state counting, or (a pull) the relay's
             // plain rows refused first.
@@ -2517,11 +2517,7 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
     for mode in [EncryptionMode::On, EncryptionMode::Off] {
         let td = tempfile::tempdir().unwrap();
         let db = td.path().join("knowledge.db");
-        let mut device = device(td.path(), EncryptionMode::On);
-        if mode == EncryptionMode::Off {
-            // K rotation v2: plain only on an unverified profile.
-            device.plain();
-        }
+        let device = device(td.path(), EncryptionMode::On);
         let recorder = Recorder::new(device.agent.clone());
         let s = Store::open(&db).unwrap();
         // Chunk 1: 50 facts. Chunk 2: 8 facts, then one fact under each hash.
@@ -2538,11 +2534,13 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
         );
         let relay = Arc::new(Mutex::new(KeepingRelay::default()));
         let keeping = keeping_relay(relay.clone());
-        let (sealed, names, account) = (
-            recorder.clone(),
-            device.paths.project_names.clone(),
-            context(&device).data_account,
-        );
+        // K rotation v2: plain only on the tests' plain baseline, whose
+        // data account is the Astation's id.
+        let account = match mode {
+            EncryptionMode::Off => ASTATION_ID.to_string(),
+            _ => context(&device).data_account,
+        };
+        let (sealed, names) = (recorder.clone(), device.paths.project_names.clone());
         let (other_writer, hash, first) = (db.clone(), named.clone(), AtomicBool::new(true));
         let (base, log) = stub_relay(Box::new(move |m, p, body| {
             if m == "POST" && first.swap(false, Ordering::SeqCst) {
@@ -2563,7 +2561,10 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
         }))
         .await;
         let (_home, ctx) = test_ctx();
-        let client = client_with(&base, &device, recorder.clone());
+        let mut client = client_with(&base, &device, recorder.clone());
+        if mode == EncryptionMode::Off {
+            client = client.plain_for_test(device.paths.clone());
+        }
         let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
             .await
             .unwrap();
@@ -3316,6 +3317,12 @@ async fn a_key_not_held_or_a_locked_agent_stops_the_pull_without_holding() {
                 );
             }
         }
+        if case == "key not held" {
+            // The rotated kid listed here, its `K` not sent yet (a kid the
+            // list doesn't name is dropped instead: see
+            // `a_row_under_a_retired_or_unlisted_kid_is_dropped_and_read_again_once_listed`).
+            let _ = device.grant("89abcdef", [8; 32]);
+        }
         if case == "locked agent" {
             device.agent.lock_keys().unwrap();
         }
@@ -3344,6 +3351,78 @@ async fn a_key_not_held_or_a_locked_agent_stops_the_pull_without_holding() {
             "{case}"
         );
     }
+}
+
+/// A row under a kid an applied `on` retired, or under one the committed
+/// list doesn't name, is dropped like plain text (owner decision
+/// 2026-12-21): the pull goes on and its cursor passes it, and nothing of it
+/// is applied. A host whose list lagged behind a rotation dropped the new
+/// kid's rows that way, so once its list names the kid (and it holds `K`),
+/// its next sync starts the cursors over and applies them; the retired kid's
+/// row stays dropped.
+#[tokio::test]
+async fn a_row_under_a_retired_or_unlisted_kid_is_dropped_and_read_again_once_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::Enabling, "00112233", [6; 32]);
+    let retired = context(&device)
+        .encrypt_memory(valid("mem_retired", "sealed under the retired key"))
+        .unwrap();
+    device.set_key(EncryptionMode::On, KID, [7; 32]);
+    let current = context(&device)
+        .encrypt_memory(valid("mem_current", "sealed under the current key"))
+        .unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let mut rotated = UnlockedDevice::new(other_dir.path());
+    rotated.set_key(EncryptionMode::On, "89abcdef", [8; 32]);
+    let newer = context(&rotated)
+        .encrypt_memory(valid(
+            "mem_newer",
+            "sealed under a key this host's list lags behind",
+        ))
+        .unwrap();
+    let relay = a_relay(Versioning::Kept);
+    {
+        let mut r = relay.lock().unwrap();
+        r.put(retired);
+        r.put(newer);
+        r.put(current);
+    }
+    let (base, _log) = stub_relay(keeping_relay(relay.clone())).await;
+    let s = Store::open_in_memory().unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
+    let ids = |s: &Store| {
+        let mut ids: Vec<String> = s
+            .live_memories()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&s), ["mem_current"]);
+    assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 3);
+    // Nothing new listed: the next sync reads from the cursor, nothing again.
+    run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert_eq!(ids(&s), ["mem_current"]);
+    // The list names the newer kid, its `K` arrives and a manager's
+    // `enabling` counts (the rotation this host lagged behind): the cursors
+    // start over, the newer row is read; the retired one never is.
+    device.set_key(EncryptionMode::Enabling, "89abcdef", [8; 32]);
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
+    assert_eq!(ids(&s), ["mem_current", "mem_newer"]);
+    assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 3);
 }
 
 /// A crash inside the commit of a page with a held row leaves neither the
@@ -3978,49 +4057,47 @@ async fn the_resolve_step_stops_after_a_downgrade_and_keeps_unknown_projects() {
     }
 }
 
-/// A device that isn't verified, on an account that encrypts, sends its
-/// facts plain and the relay refuses them for now: that never counts
-/// toward the retry limit, however long it lasts (here more than a day of
-/// syncs), so once the device is verified again the fact goes, sealed.
+/// A device that isn't verified syncs nothing (Q5, owner decision
+/// 2026-12-21: one gate, `crypto::require_verified`): its sync says why,
+/// nothing reaches the relay (no push, no pull), and its queued fact stays
+/// queued, however many syncs; once it is verified again the fact goes,
+/// sealed.
 #[tokio::test]
-async fn an_unverified_device_never_gives_up_and_sends_once_verified() {
+async fn an_unverified_device_syncs_nothing_and_sends_once_verified() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = device(dir.path(), EncryptionMode::On);
     let verified = std::fs::read(&device.paths.trust).unwrap();
     Downgrade::Unverified.apply(&mut device);
     let relay = Arc::new(Mutex::new(KeepingRelay::default()));
-    let (base, _log) = stub_relay(mode_checking(relay.clone(), "on", Some(KID))).await;
+    relay
+        .lock()
+        .unwrap()
+        .put(valid("mem_planted", "planted by the relay"));
+    let (base, log) = stub_relay(mode_checking(relay.clone(), "on", Some(KID))).await;
     let s = Store::open_in_memory().unwrap();
     queue(&s, [fact(1, false)]);
     let queued = s.pending().unwrap();
     let (_home, ctx) = test_ctx();
-    let a_day_ago = now_secs() - REFUSED_FOR_NOW_SECS - 60;
-    for round in 0..2 * REFUSED_FOR_NOW_SYNCS {
+    for round in 0..3 {
         let out = run_sync(
             &s,
             Some(&client_with(&base, &device, device.agent.clone())),
             &ctx,
             &NO_HARVEST,
         )
-        .await
-        .unwrap();
+        .await;
+        let why = match out {
+            Ok(out) => out.notes.join(" | "),
+            Err(e) => format!("{e:#}"),
+        };
         assert!(
-            out.relay_error
-                && out.notes.len() == 1
-                && out.notes[0].contains("run `atem pair verify`"),
-            "{round}: {:?}",
-            out.notes
+            why.contains(crate::memory::crypto::NOT_VERIFIED),
+            "{round}: {why}"
         );
         assert_eq!(s.pending().unwrap(), queued, "{round}");
-        // As if the syncs spanned more than a day.
-        s.test_conn()
-            .execute(
-                "UPDATE pending_ops SET refused_since = ?1",
-                rusqlite::params![a_day_ago],
-            )
-            .unwrap();
+        assert!(s.get_memory("mem_planted").unwrap().is_none(), "{round}");
     }
-    assert_eq!(s.local_only_count().unwrap(), 0);
+    assert!(log.lock().unwrap().is_empty(), "nothing reached the relay");
     // Verified again: the fact goes, sealed.
     std::fs::write(&device.paths.trust, verified).unwrap();
     let out = run_sync(
