@@ -2374,7 +2374,7 @@ anything new (a later `expires_at` included) within 24 h of that
 service's last grant (its `add`, or a `set_roles` that granted something
 new; a narrowing doesn't restart the clock) by `signed_at` (a product
 default, `SERVICE_CHANGE_MIN_INTERVAL_MS`); narrowing and `remove` are
-never paced. `signed_at` is the signers' own clock: the guard is
+never paced; no `k_backup` that drops a listed kid (R9.5, "Signers"). `signed_at` is the signers' own clock: the guard is
 advisory by design, never a verifier rule. Managing devices show a
 warning from nearly full (`MembershipLog::capacity`); `atem status`
 shows `N/1024 entries, M/256 members, H/64 hosts` and a warning per
@@ -3500,6 +3500,22 @@ blob_version)`, put-if-absent (the same bytes again: `200`; other bytes:
 `409 {max_occupied}`, the highest version it holds for that log), and
 keeps those named by the two newest `k_backup` entries of
 each recovery key; an envelope no entry names is garbage after an hour.
+
+*Signers (non-normative; the verifier takes any order).* `kids` orders
+the account's keys and a Recovery Kit restores exactly the kids the
+newest `k_backup` lists, so a manager never drops a listed kid by
+accident: `check_change` refuses a `k_backup` whose `kids` leave out a
+kid the newest committed `k_backup` lists (`k_backup_drops_kid`; #234
+7964779752: a backup naming only the old kid while the account migrated
+to a new one rolled the key back) or whose `kids[0]` is a kid a
+committed `k_backup` listed but not the newest one's current kid
+(`k_backup_older_kid_first`; a new current kid is one never listed). A
+kid is dropped only once `on` for a newer kid retired it (account-trust.md
+"The order of `K`"), which the list can't show: the manager declares the
+kids it prunes with `check_k_backup_prune`, each a trailing kid of the
+newest `k_backup` after its current one, every kid listed after it
+pruned too (`k_backup_prune_not_trailing` otherwise; never the current
+kid). The account's first `k_backup` takes any `kids`.
 
 **Committed and occupied versions** (Astation r4 review 3). A version
 is **committed** only when a `k_backup` entry in the verified log names

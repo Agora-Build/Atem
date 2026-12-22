@@ -779,6 +779,17 @@ data_enum! {
         /// newest `add_host` (current, previous, retired or no longer
         /// kept): ask the host for a new key.
         EncKeyReused,
+        /// A `k_backup` whose `kids` leave out `kid`, which the newest
+        /// committed `k_backup` lists (not declared pruned,
+        /// `check_k_backup_prune`): it would roll the account's keys back.
+        KBackupDropsKid { kid: String },
+        /// A `k_backup` whose current kid (`kids[0]`), `kid`, a committed
+        /// `k_backup` listed before, isn't the newest one's current kid.
+        KBackupOlderKidFirst { kid: String },
+        /// `check_k_backup_prune` was told `kid` is pruned, but it isn't a
+        /// trailing kid of the newest committed `k_backup` after its
+        /// current one, or the action isn't a `k_backup`.
+        KBackupPruneNotTrailing { kid: String },
     }
 }
 

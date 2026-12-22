@@ -191,6 +191,13 @@ fn refusal_info(refusal: ChangeRefusal) -> ChangeRefusalInfo {
         ChangeRefusal::AlreadyRevoked => ChangeRefusalInfo::AlreadyRevoked,
         ChangeRefusal::NotRevoked => ChangeRefusalInfo::NotRevoked,
         ChangeRefusal::EncKeyReused => ChangeRefusalInfo::EncKeyReused,
+        ChangeRefusal::KBackupDropsKid { kid } => ChangeRefusalInfo::KBackupDropsKid { kid },
+        ChangeRefusal::KBackupOlderKidFirst { kid } => {
+            ChangeRefusalInfo::KBackupOlderKidFirst { kid }
+        }
+        ChangeRefusal::KBackupPruneNotTrailing { kid } => {
+            ChangeRefusalInfo::KBackupPruneNotTrailing { kid }
+        }
     }
 }
 
@@ -718,12 +725,34 @@ impl MembershipLog {
     /// paced and never restart the 24 h; `AlreadyRevoked`/`NotRevoked` for
     /// a host sender's revoke or readmit the verifier would refuse;
     /// `EncKeyReused` for a `host_enc_key` of a key already set for that
-    /// host since its newest `add_host`). Advisory, for signers only: hosts accept any valid entry.
+    /// host since its newest `add_host`; `KBackupDropsKid` for a
+    /// `k_backup` whose `kids` leave out a kid the newest committed
+    /// `k_backup` lists, `KBackupOlderKidFirst` for one whose current kid
+    /// is an older listed kid instead of the newest backup's or a new
+    /// one: to prune kids, `check_k_backup_prune`). Advisory, for signers only: hosts accept any valid entry.
     /// A malformed action is `Invalid`/`Membership` as in `draft_entry`.
     pub fn check_change(
         &self,
         action_json: String,
         now_ms: u64,
+    ) -> Result<Option<ChangeRefusalInfo>> {
+        self.check_k_backup_prune(action_json, now_ms, Vec::new())
+    }
+
+    /// `check_change` for a `k_backup` that drops kids on purpose: the
+    /// kids in `pruned` may be left out of its `kids`. Each must be a
+    /// trailing kid of the newest committed `k_backup` after its current
+    /// one, every kid listed after it pruned too (else
+    /// `KBackupPruneNotTrailing`): a manager prunes a kid only once `on`
+    /// for a newer kid retired it, which the list can't show, so it says
+    /// which here. `pruned` empty is `check_change`; with any other action
+    /// it must be empty. A malformed action is `Invalid`/`Membership` as in
+    /// `draft_entry`.
+    pub fn check_k_backup_prune(
+        &self,
+        action_json: String,
+        now_ms: u64,
+        pruned: Vec<String>,
     ) -> Result<Option<ChangeRefusalInfo>> {
         let action = strict(&action_json)?;
         // A placeholder signer: who signs isn't judged here.
@@ -735,7 +764,7 @@ impl MembershipLog {
         let entry = structural_entry(&body)?;
         let log = self.lock();
         Ok(
-            atem_client::membership::check_change(&log, &entry.action, now_ms)
+            atem_client::membership::check_k_backup_prune(&log, &entry.action, now_ms, &pruned)
                 .err()
                 .map(refusal_info),
         )
@@ -884,6 +913,82 @@ mod tests {
         )
         .unwrap();
         (log, now)
+    }
+
+    /// The vectors' KB7 and KB8 (kids `7a3c9e10`, `b982533d`, `1f2e3d4c`):
+    /// a `k_backup` that drops a listed kid, #234's rollback among them, is
+    /// refused unless declared pruned at the tail.
+    #[test]
+    fn a_k_backup_keeps_the_listed_kids_unless_pruned_at_the_tail() {
+        let (log, now) = log_l();
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../designs/protocol/fixtures/r9-vectors-membership-log.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let entry = |label: &str| {
+            v["others"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["label"] == label)
+                .unwrap()["entry"]
+                .clone()
+        };
+        let carried = log
+            .extend(
+                vec![entry("KB7").to_string(), entry("KB8").to_string()],
+                now,
+            )
+            .unwrap();
+        assert_eq!(carried.appended, 2);
+        let kb8 = entry("KB8")["body"]["k_backup"].clone();
+        let backup = |kids: &[&str]| {
+            let mut record = kb8.clone();
+            record["blob_version"] = 5.into();
+            record["kids"] = serde_json::json!(kids);
+            serde_json::json!({"action": "k_backup", "k_backup": record}).to_string()
+        };
+        let at = 1_793_264_100_009;
+        let kid = |kid: &str| kid.to_string();
+        assert_eq!(
+            log.check_change(backup(&["7a3c9e10", "b982533d", "1f2e3d4c"]), at)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            log.check_change(backup(&["b982533d", "1f2e3d4c"]), at)
+                .unwrap(),
+            Some(ChangeRefusalInfo::KBackupDropsKid {
+                kid: kid("7a3c9e10")
+            })
+        );
+        assert_eq!(
+            log.check_change(backup(&["b982533d", "7a3c9e10", "1f2e3d4c"]), at)
+                .unwrap(),
+            Some(ChangeRefusalInfo::KBackupOlderKidFirst {
+                kid: kid("b982533d")
+            })
+        );
+        assert_eq!(
+            log.check_k_backup_prune(
+                backup(&["7a3c9e10"]),
+                at,
+                vec![kid("b982533d"), kid("1f2e3d4c")]
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            log.check_k_backup_prune(backup(&["7a3c9e10", "1f2e3d4c"]), at, vec![kid("b982533d")])
+                .unwrap(),
+            Some(ChangeRefusalInfo::KBackupPruneNotTrailing {
+                kid: kid("b982533d")
+            })
+        );
     }
 
     /// A full log is `LogFull` from `check_change`, never a

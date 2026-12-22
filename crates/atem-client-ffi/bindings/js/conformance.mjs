@@ -274,6 +274,28 @@ check("capacity and the service change guard (D23)", () => {
   throwsCode(() => log.checkChange(str({ action: "remove" }), at), "membership_invalid");
 });
 
+check("check_change keeps a k_backup's listed kids; check_k_backup_prune prunes only the tail (#234)", () => {
+  const log = logL();
+  eq(log.extend([entry("KB7"), entry("KB8")], NOW).appended, 2);
+  const kb8 = byLabel.KB8.entry.body.k_backup;
+  eq(kb8.kids, ["7a3c9e10", "b982533d", "1f2e3d4c"]);
+  const backup = (kids) => str({ action: "k_backup", k_backup: { ...kb8, blob_version: 5, kids } });
+  const at = byLabel.KB8.entry.body.signed_at + 1;
+  eq(log.checkChange(backup(kb8.kids), at), null, "the same kids again");
+  eq(log.checkChange(backup(["c0ffee00", ...kb8.kids]), at), null, "a new current kid");
+  eq(log.checkChange(backup(["b982533d", "1f2e3d4c"]), at), { type: "k_backup_drops_kid", kid: "7a3c9e10" }, "the rollback");
+  eq(log.checkChange(backup(["7a3c9e10", "b982533d"]), at), { type: "k_backup_drops_kid", kid: "1f2e3d4c" }, "a prune not declared");
+  eq(log.checkChange(backup(["b982533d", "7a3c9e10", "1f2e3d4c"]), at), { type: "k_backup_older_kid_first", kid: "b982533d" }, "an older kid first");
+  eq(log.checkKBackupPrune(backup(["7a3c9e10", "b982533d"]), at, ["1f2e3d4c"]), null, "the oldest pruned");
+  eq(log.checkKBackupPrune(backup(["7a3c9e10"]), at, ["b982533d", "1f2e3d4c"]), null, "every older kid pruned");
+  eq(log.checkKBackupPrune(backup(["7a3c9e10", "1f2e3d4c"]), at, ["b982533d"]), { type: "k_backup_prune_not_trailing", kid: "b982533d" }, "not trailing");
+  eq(log.checkKBackupPrune(backup(["b982533d", "1f2e3d4c"]), at, ["7a3c9e10"]), { type: "k_backup_prune_not_trailing", kid: "7a3c9e10" }, "never the current kid");
+  const remove = str({ action: "remove", device_id: "svc-discord" });
+  eq(log.checkKBackupPrune(remove, at, []), null, "another action");
+  eq(log.checkKBackupPrune(remove, at, ["1f2e3d4c"]), { type: "k_backup_prune_not_trailing", kid: "1f2e3d4c" }, "another action prunes nothing");
+  eq(logL().checkChange(backup(["b982533d"]), at), null, "the account's first backup");
+});
+
 check("service builders: add, set_roles, renewal, narrowing (§R9.6)", () => {
   const log = logL();
   const e5 = byLabel.E5.entry.body;

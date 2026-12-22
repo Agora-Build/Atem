@@ -349,6 +349,30 @@ fun main(args: Array<String>) {
         throwsCode("membership_invalid") { log.checkChange("{\"action\":\"remove\"}", at) }
     }
 
+    check("check_change keeps a k_backup's listed kids; check_k_backup_prune prunes only the tail (#234)") {
+        val log = logL()
+        eq(log.extend(listOf(entry("KB7"), entry("KB8")), now).appended, 2uL)
+        val kb8 = byLabel.getValue("KB8")["entry"]["body"]["k_backup"]
+        eq(kb8["kids"].arr().map { it.s() }, listOf("7a3c9e10", "b982533d", "1f2e3d4c"))
+        fun backup(kids: List<String>) = Json.write(mapOf(
+            "action" to "k_backup", "k_backup" to kb8.obj() + mapOf("blob_version" to 5L, "kids" to kids)))
+        val at = byLabel.getValue("KB8")["entry"]["body"]["signed_at"].l().toULong() + 1uL
+        val kids = listOf("7a3c9e10", "b982533d", "1f2e3d4c")
+        eq(log.checkChange(backup(kids), at), null, "the same kids again")
+        eq(log.checkChange(backup(listOf("c0ffee00") + kids), at), null, "a new current kid")
+        eq(log.checkChange(backup(listOf("b982533d", "1f2e3d4c")), at), ChangeRefusalInfo.KBackupDropsKid("7a3c9e10"), "the rollback")
+        eq(log.checkChange(backup(listOf("7a3c9e10", "b982533d")), at), ChangeRefusalInfo.KBackupDropsKid("1f2e3d4c"), "a prune not declared")
+        eq(log.checkChange(backup(listOf("b982533d", "7a3c9e10", "1f2e3d4c")), at), ChangeRefusalInfo.KBackupOlderKidFirst("b982533d"), "an older kid first")
+        eq(log.checkKBackupPrune(backup(listOf("7a3c9e10", "b982533d")), at, listOf("1f2e3d4c")), null, "the oldest pruned")
+        eq(log.checkKBackupPrune(backup(listOf("7a3c9e10")), at, listOf("b982533d", "1f2e3d4c")), null, "every older kid pruned")
+        eq(log.checkKBackupPrune(backup(listOf("7a3c9e10", "1f2e3d4c")), at, listOf("b982533d")), ChangeRefusalInfo.KBackupPruneNotTrailing("b982533d"), "not trailing")
+        eq(log.checkKBackupPrune(backup(listOf("b982533d", "1f2e3d4c")), at, listOf("7a3c9e10")), ChangeRefusalInfo.KBackupPruneNotTrailing("7a3c9e10"), "never the current kid")
+        val remove = "{\"action\":\"remove\",\"device_id\":\"svc-discord\"}"
+        eq(log.checkKBackupPrune(remove, at, listOf()), null, "another action")
+        eq(log.checkKBackupPrune(remove, at, listOf("1f2e3d4c")), ChangeRefusalInfo.KBackupPruneNotTrailing("1f2e3d4c"), "another action prunes nothing")
+        eq(logL().checkChange(backup(listOf("b982533d")), at), null, "the account's first backup")
+    }
+
     check("service builders: add, set_roles, renewal, narrowing (§R9.6)") {
         val log = logL()
         val e5 = byLabel.getValue("E5")["entry"]["body"]

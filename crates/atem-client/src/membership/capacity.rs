@@ -10,8 +10,9 @@
 //! the verifier's own counters against its own limits, so the two can't
 //! drift; [`check_change`] is what a managing device asks before it drafts
 //! an entry, so a bot's renewals can't use up the list, and a host
-//! sender's redundant revoke or readmit, or a host encryption key set
-//! before, isn't drafted at all.
+//! sender's redundant revoke or readmit, a host encryption key set
+//! before, or a `k_backup` that drops a key the account still lists,
+//! isn't drafted at all.
 use super::entry::{Action, MemberKind, RolesChange, Scope};
 use super::{HostSenderState, MAX_ENTRIES, MAX_HOSTS, MAX_MEMBERS, MemberStatus, Membership};
 
@@ -134,7 +135,7 @@ impl Membership {
 }
 
 /// Why a signer shouldn't draft a change now ([`check_change`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeRefusal {
     /// The log holds [`MAX_ENTRIES`]: no verifier takes another entry, a
     /// removal included; the account needs re-pairing.
@@ -161,6 +162,23 @@ pub enum ChangeRefusal {
     /// e.g. two managers handed the same key, the second redrafting after
     /// the relay's compare-and-swap failure.
     EncKeyReused,
+    /// A `k_backup` whose `kids` leave out `kid`, which the newest
+    /// committed `k_backup` lists (and the caller didn't declare pruned,
+    /// [`check_k_backup_prune`]): hosts still open rows under it, and a
+    /// Recovery Kit restores only the kids the newest backup lists, so
+    /// dropping it rolls the account's keys back (#234 7964779752: a
+    /// `k_backup` naming only the old kid while the account migrated to the
+    /// new one).
+    KBackupDropsKid { kid: String },
+    /// A `k_backup` whose current kid (`kids[0]`), `kid`, a committed
+    /// `k_backup` listed before, isn't the newest one's current kid: the
+    /// current kid stays the newest backup's, or is a new key's.
+    KBackupOlderKidFirst { kid: String },
+    /// [`check_k_backup_prune`] was told `kid` is pruned, but it isn't a
+    /// trailing kid of the newest committed `k_backup` after its current
+    /// one (every kid listed after it pruned too), or the action isn't a
+    /// `k_backup`.
+    KBackupPruneNotTrailing { kid: String },
 }
 
 impl ChangeRefusal {
@@ -173,6 +191,9 @@ impl ChangeRefusal {
             ChangeRefusal::AlreadyRevoked => "already_revoked",
             ChangeRefusal::NotRevoked => "not_revoked",
             ChangeRefusal::EncKeyReused => "enc_key_reused",
+            ChangeRefusal::KBackupDropsKid { .. } => "k_backup_drops_kid",
+            ChangeRefusal::KBackupOlderKidFirst { .. } => "k_backup_older_kid_first",
+            ChangeRefusal::KBackupPruneNotTrailing { .. } => "k_backup_prune_not_trailing",
         }
     }
 }
@@ -222,8 +243,17 @@ impl std::error::Error for ChangeRefusal {}
 ///   verifier's `enc_key_reused`. The rest of the entry's validity (a
 ///   current host, its newest generation, the host's `enc_sig`) is the
 ///   verifier's to judge;
+/// - a `k_backup` (R9.5) is never paced, but its `kids` must keep the
+///   account's keys in order against the newest committed `k_backup`:
+///   every kid it lists stays listed ([`ChangeRefusal::KBackupDropsKid`]),
+///   and the current kid (`kids[0]`) is its current kid or one no
+///   committed `k_backup` listed, a new key
+///   ([`ChangeRefusal::KBackupOlderKidFirst`]). A manager drops a kid only
+///   once `on` for a newer kid retired it, which the list can't show: it
+///   declares the kids it prunes with [`check_k_backup_prune`]. With no
+///   committed `k_backup` (the account's first key) any `kids` go;
 /// - every other action (genesis, a native's roles, removals, recovery and
-///   kit entries, K backups) is never paced.
+///   kit entries) is never paced.
 ///
 /// Scope lists are compared as the verifier holds them: canonical (sorted,
 /// unique), as every parsed entry and the bindings' `action_json` are. A
@@ -290,8 +320,8 @@ pub fn check_change(log: &Membership, action: &Action, now_ms: u64) -> Result<()
         | Action::RemoveHost { .. }
         | Action::SetRecoveryKey { .. }
         | Action::RecoveryApprove { .. }
-        | Action::RecoveryVeto { .. }
-        | Action::KBackup(_) => Ok(()),
+        | Action::RecoveryVeto { .. } => Ok(()),
+        Action::KBackup(record) => k_backup_order(log, &record.kids, &[]),
         Action::ProjectSet { .. } | Action::ProjectRemove { .. } => Ok(()),
         Action::HostSenderRevoke { host_id, .. } => match log.host_sender_state(host_id) {
             Some(HostSenderState::Revoked { .. }) => Err(ChangeRefusal::AlreadyRevoked),
@@ -311,6 +341,73 @@ pub fn check_change(log: &Membership, action: &Action, now_ms: u64) -> Result<()
             }
         }
     }
+}
+
+/// [`check_change`] for a `k_backup` that drops kids on purpose: the same
+/// answer, except that the kids in `pruned` may be left out of its `kids`.
+/// Each must be a trailing kid of the newest committed `k_backup` after its
+/// current one, every kid listed after it pruned too (the oldest go first;
+/// the current kid never), else [`ChangeRefusal::KBackupPruneNotTrailing`].
+/// A manager prunes a kid only once `on` for a newer kid retired it
+/// (account-trust.md "The order of `K`"), which the list can't show, so it
+/// says which here. `pruned` empty is `check_change`; with any other action
+/// `pruned` must be empty.
+pub fn check_k_backup_prune(
+    log: &Membership,
+    action: &Action,
+    now_ms: u64,
+    pruned: &[String],
+) -> Result<(), ChangeRefusal> {
+    if log.capacity().entries_level() == CapacityLevel::Full {
+        return Err(ChangeRefusal::LogFull);
+    }
+    match (action, pruned.first()) {
+        (Action::KBackup(record), _) => k_backup_order(log, &record.kids, pruned),
+        (_, Some(kid)) => Err(ChangeRefusal::KBackupPruneNotTrailing { kid: kid.clone() }),
+        (_, None) => check_change(log, action, now_ms),
+    }
+}
+
+/// A `k_backup`'s `kids` against the newest committed `k_backup`'s
+/// (`newest`): `pruned` only trailing kids of `newest` after its current
+/// one; every other kid of `newest` kept; the new current kid `newest`'s,
+/// or one no committed `k_backup` ever listed. In that order, each naming
+/// the first kid it finds.
+fn k_backup_order(
+    log: &Membership,
+    kids: &[String],
+    pruned: &[String],
+) -> Result<(), ChangeRefusal> {
+    let newest: &[String] = log.k_backup().map_or(&[], |record| &record.kids);
+    for kid in pruned {
+        let trailing = newest
+            .iter()
+            .position(|listed| listed == kid)
+            .is_some_and(|at| {
+                at > 0 && newest[at + 1..].iter().all(|later| pruned.contains(later))
+            });
+        if !trailing {
+            return Err(ChangeRefusal::KBackupPruneNotTrailing { kid: kid.clone() });
+        }
+    }
+    if let Some(kid) = newest
+        .iter()
+        .find(|listed| !kids.contains(listed) && !pruned.contains(listed))
+    {
+        return Err(ChangeRefusal::KBackupDropsKid { kid: kid.clone() });
+    }
+    let Some(current) = kids.first() else {
+        return Ok(());
+    };
+    let listed_before = log.entries().iter().any(
+        |entry| matches!(&entry.action, Action::KBackup(record) if record.kids.contains(current)),
+    );
+    if newest.first() != Some(current) && listed_before {
+        return Err(ChangeRefusal::KBackupOlderKidFirst {
+            kid: current.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// How long a routine previous key is kept (II.4.1: 24 h on the host's
@@ -444,7 +541,7 @@ mod tests {
     use crate::encoding::Hash32;
     use crate::kit::RecoveryKit;
     use crate::membership::Entry;
-    use crate::membership::entry::{HostRecord, Member, Role};
+    use crate::membership::entry::{HostRecord, KBackupRecord, Member, Role};
     use crate::membership::{HostNow, RECOVERY_SIGNER, draft, sign_entry};
     use crate::provider::KeyProvider;
 
@@ -592,6 +689,29 @@ mod tests {
         }
     }
 
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A `k_backup` of `kids` (current first) at `version`, for the
+    /// genesis's kit.
+    fn backup(version: u64, kids: &[&str]) -> Action {
+        Action::KBackup(KBackupRecord {
+            blob_version: version,
+            kids: strings(kids),
+            recovery_key: keys(9).recovery_key(),
+            backup_hash: Hash32([version as u8; 32]),
+        })
+    }
+
+    fn drops(kid: &str) -> Result<(), ChangeRefusal> {
+        Err(ChangeRefusal::KBackupDropsKid { kid: kid.into() })
+    }
+
+    fn not_trailing(kid: &str) -> Result<(), ChangeRefusal> {
+        Err(ChangeRefusal::KBackupPruneNotTrailing { kid: kid.into() })
+    }
+
     #[test]
     fn a_genesis_log_is_far_from_full() {
         let log = Log::new();
@@ -637,6 +757,10 @@ mod tests {
                 Err(ChangeRefusal::LogFull)
             );
         }
+        assert_eq!(
+            check_k_backup_prune(&log.m, &backup(1, &["aaaa0001"]), T0, &[]),
+            Err(ChangeRefusal::LogFull)
+        );
     }
 
     #[test]
@@ -869,5 +993,149 @@ mod tests {
             member: native("phone", &keys(2), &[Role::View]),
         };
         assert_eq!(check_change(&log.m, &phone, soon), Ok(()));
+    }
+
+    #[test]
+    fn a_k_backup_keeps_every_kid_the_newest_one_lists() {
+        let mut log = Log::new();
+        // The account's first key: any kids.
+        assert_eq!(check_change(&log.m, &backup(1, &["b982533d"]), T0), Ok(()));
+        log.push(backup(1, &["b982533d"]), T0);
+        // A rotation lists the new kid first and keeps the old one.
+        let rotation = backup(2, &["180bd286", "b982533d"]);
+        assert_eq!(check_change(&log.m, &rotation, T0), Ok(()));
+        assert_eq!(
+            check_change(&log.m, &backup(2, &["180bd286"]), T0),
+            drops("b982533d")
+        );
+        log.push(rotation, T0 + 1);
+        // #234 7964779752: a backup naming only the old kid while the
+        // account migrates to the new one.
+        let rollback = backup(3, &["b982533d"]);
+        assert_eq!(check_change(&log.m, &rollback, T0 + 2), drops("180bd286"));
+        assert_eq!(
+            log.sign_check(&rollback, T0 + 2),
+            super::super::Check::Valid
+        );
+        // The same kids again (a new kit, a lost race) go; never paced.
+        let again = backup(3, &["180bd286", "b982533d"]);
+        assert_eq!(check_change(&log.m, &again, T0 + 2), Ok(()));
+        assert_eq!(check_change(&log.m, &again, T0 - DAY), Ok(()));
+        // An older kid first, every kid kept.
+        assert_eq!(
+            check_change(&log.m, &backup(3, &["b982533d", "180bd286"]), T0 + 2),
+            Err(ChangeRefusal::KBackupOlderKidFirst {
+                kid: "b982533d".into()
+            })
+        );
+        // The next rotation.
+        assert_eq!(
+            check_change(
+                &log.m,
+                &backup(3, &["7a3c9e10", "180bd286", "b982533d"]),
+                T0 + 2
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_change_advisories(&log.m, &rollback, T0 + 2),
+            drops("180bd286").map(|()| Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_k_backup_prunes_only_declared_trailing_kids() {
+        let mut log = Log::new();
+        log.push(backup(1, &["aaaa0001"]), T0);
+        log.push(backup(2, &["aaaa0002", "aaaa0001"]), T0);
+        log.push(backup(3, &["aaaa0003", "aaaa0002", "aaaa0001"]), T0);
+        let prune = |log: &Log, kids: &[&str], pruned: &[&str]| {
+            check_k_backup_prune(&log.m, &backup(4, kids), T0, &strings(pruned))
+        };
+        // Undeclared, a drop is refused: `check_change` never prunes.
+        let pruning = backup(4, &["aaaa0003", "aaaa0002"]);
+        assert_eq!(check_change(&log.m, &pruning, T0), drops("aaaa0001"));
+        assert_eq!(
+            check_k_backup_prune(&log.m, &pruning, T0, &[]),
+            drops("aaaa0001")
+        );
+        // The oldest, then every kid after the current one (after an
+        // `on`), declared in any order; a rotation that prunes too.
+        assert_eq!(
+            prune(&log, &["aaaa0003", "aaaa0002"], &["aaaa0001"]),
+            Ok(())
+        );
+        assert_eq!(
+            prune(&log, &["aaaa0003"], &["aaaa0002", "aaaa0001"]),
+            Ok(())
+        );
+        assert_eq!(
+            prune(&log, &["aaaa0003"], &["aaaa0001", "aaaa0002"]),
+            Ok(())
+        );
+        assert_eq!(
+            prune(&log, &["aaaa0004", "aaaa0003"], &["aaaa0002", "aaaa0001"]),
+            Ok(())
+        );
+        // Declared and kept anyway.
+        assert_eq!(
+            prune(&log, &["aaaa0003", "aaaa0002", "aaaa0001"], &["aaaa0001"]),
+            Ok(())
+        );
+        // Not trailing (a kid after it is kept), the current kid, a kid
+        // the newest backup doesn't list.
+        assert_eq!(
+            prune(&log, &["aaaa0003", "aaaa0001"], &["aaaa0002"]),
+            not_trailing("aaaa0002")
+        );
+        assert_eq!(
+            prune(&log, &["aaaa0002", "aaaa0001"], &["aaaa0003"]),
+            not_trailing("aaaa0003")
+        );
+        assert_eq!(
+            prune(&log, &["aaaa0003", "aaaa0002", "aaaa0001"], &["ffff0000"]),
+            not_trailing("ffff0000")
+        );
+        // One kid pruned, another dropped.
+        assert_eq!(prune(&log, &["aaaa0003"], &["aaaa0001"]), drops("aaaa0002"));
+        // Once pruned, a kid never comes back as the current one.
+        log.push(backup(4, &["aaaa0003"]), T0);
+        assert_eq!(
+            check_change(&log.m, &backup(5, &["aaaa0001", "aaaa0003"]), T0),
+            Err(ChangeRefusal::KBackupOlderKidFirst {
+                kid: "aaaa0001".into()
+            })
+        );
+        assert_eq!(
+            check_change(&log.m, &backup(5, &["aaaa0005", "aaaa0003"]), T0),
+            Ok(())
+        );
+        // Another action prunes nothing; no committed backup, nothing to prune.
+        let remove = Action::Remove {
+            device_id: "phone".into(),
+        };
+        assert_eq!(check_k_backup_prune(&log.m, &remove, T0, &[]), Ok(()));
+        assert_eq!(
+            check_k_backup_prune(&log.m, &remove, T0, &strings(&["aaaa0003"])),
+            not_trailing("aaaa0003")
+        );
+        assert_eq!(
+            check_k_backup_prune(
+                &Log::new().m,
+                &backup(1, &["aaaa0001"]),
+                T0,
+                &strings(&["aaaa0009"])
+            ),
+            not_trailing("aaaa0009")
+        );
+        assert_eq!(drops("x").unwrap_err().code(), "k_backup_drops_kid");
+        assert_eq!(
+            not_trailing("x").unwrap_err().code(),
+            "k_backup_prune_not_trailing"
+        );
+        assert_eq!(
+            ChangeRefusal::KBackupOlderKidFirst { kid: "x".into() }.to_string(),
+            "k_backup_older_kid_first"
+        );
     }
 }

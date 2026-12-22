@@ -1763,16 +1763,36 @@ impl MembershipLog {
     }
     /// `null` to go ahead, else `{type: "log_full" | "members_full" |
     /// "hosts_full" | "service_change_too_soon" | "already_revoked" |
-    /// "not_revoked" | "enc_key_reused", lastSignedAt?, retryAt?}`
+    /// "not_revoked" | "enc_key_reused" | "k_backup_drops_kid" |
+    /// "k_backup_older_kid_first", lastSignedAt?, retryAt?, kid?}`
     /// (advisory, for signers: `service_change_too_soon` carries
     /// `lastSignedAt` and `retryAt`; `already_revoked` is a
     /// `host_sender_revoke` of a host already revoked, `not_revoked` a
     /// `host_sender_readmit` of one that isn't revoked, a host never added
     /// included; `enc_key_reused` a `host_enc_key` of a key already set for
-    /// that host since its newest `add_host`).
+    /// that host since its newest `add_host`; `k_backup_drops_kid` a
+    /// `k_backup` leaving out `kid`, which the newest committed `k_backup`
+    /// lists, `k_backup_older_kid_first` one whose current kid `kid` is an
+    /// older listed kid: to prune kids, `checkKBackupPrune`).
     #[wasm_bindgen(js_name = checkChange)]
     pub fn check_change(&self, action_json: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.check_change(action_json, ms(now_ms)?))
+    }
+    /// `checkChange` for a `k_backup` that drops kids on purpose: the kids
+    /// in `pruned` (trailing kids of the newest committed `k_backup` after
+    /// its current one) may be left out; `{type:
+    /// "k_backup_prune_not_trailing", kid}` for one that isn't such a kid,
+    /// or any with another action.
+    #[wasm_bindgen(js_name = checkKBackupPrune)]
+    pub fn check_k_backup_prune(
+        &self,
+        action_json: String,
+        now_ms: f64,
+        pruned: Vec<String>,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .check_k_backup_prune(action_json, ms(now_ms)?, pruned))
     }
     /// `{refusal, advisories}`: `refusal` as `checkChange` gives it (then
     /// `advisories` is `[]`: the refusal stands), else `null` and

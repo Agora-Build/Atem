@@ -170,7 +170,10 @@ manager's removal of a device rotates it automatically) is a new
 grants, which each host judges at its own committed head, not a signing
 key Astation pins. The Recovery Kit restores exactly the kids the newest
 `k_backup` lists, so a manager drops a kid only after `on` for its
-successor.
+successor: the signer guard (`check_change`) refuses a `k_backup` that
+leaves out a kid the newest one lists, or puts an older listed kid first,
+unless the manager declares the trailing kids it prunes
+(`check_k_backup_prune`; #234 7964779752).
 
 **Pairing a new host during the recovery** (owner decision 2026-12-20,
 #234 item 2, option B; it replaces 2026-12-12's "pairing reads through an
