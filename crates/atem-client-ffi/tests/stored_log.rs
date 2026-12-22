@@ -613,6 +613,7 @@ fn a_restored_log_drives_a_k_backup_writer() {
         log.clone(),
         vec!["b982533d".into()],
         Vec::new(),
+        Vec::new(),
         kit_pub,
         "dev-mac".into(),
     )

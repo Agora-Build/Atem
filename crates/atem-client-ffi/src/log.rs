@@ -198,6 +198,7 @@ fn refusal_info(refusal: ChangeRefusal) -> ChangeRefusalInfo {
         ChangeRefusal::KBackupPruneNotTrailing { kid } => {
             ChangeRefusalInfo::KBackupPruneNotTrailing { kid }
         }
+        ChangeRefusal::KBackupOutOfOrder { kid } => ChangeRefusalInfo::KBackupOutOfOrder { kid },
     }
 }
 
@@ -729,7 +730,9 @@ impl MembershipLog {
     /// `k_backup` whose `kids` leave out a kid the newest committed
     /// `k_backup` lists, `KBackupOlderKidFirst` for one whose current kid
     /// is an older listed kid instead of the newest backup's or a new
-    /// one: to prune kids, `check_k_backup_prune`). Advisory, for signers only: hosts accept any valid entry.
+    /// one, `KBackupOutOfOrder` for kept kids moved, a new kid not first or
+    /// a re-listed kid before a kept one: to prune kids,
+    /// `check_k_backup_prune`). Advisory, for signers only: hosts accept any valid entry.
     /// A malformed action is `Invalid`/`Membership` as in `draft_entry`.
     pub fn check_change(
         &self,
@@ -971,6 +974,13 @@ mod tests {
                 .unwrap(),
             Some(ChangeRefusalInfo::KBackupOlderKidFirst {
                 kid: kid("b982533d")
+            })
+        );
+        assert_eq!(
+            log.check_change(backup(&["7a3c9e10", "1f2e3d4c", "b982533d"]), at)
+                .unwrap(),
+            Some(ChangeRefusalInfo::KBackupOutOfOrder {
+                kid: kid("1f2e3d4c")
             })
         );
         assert_eq!(

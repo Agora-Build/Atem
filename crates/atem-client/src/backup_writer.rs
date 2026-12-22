@@ -52,12 +52,18 @@ pub struct BackupJob {
     /// A first kid the newest committed `k_backup` doesn't list is the job's
     /// new current kid (a rotation); what is sealed is re-based on that
     /// backup ([`BackupWriter::kids_for`]), so these are the keys the
-    /// manager can seal, not the list it commits.
+    /// manager can seal, not the list it commits. A later kid the newest
+    /// backup doesn't list is not sealed unless `relist` names it.
     pub kids: Vec<String>,
     /// Kids of the newest committed `k_backup` the job drops on purpose:
     /// trailing ones after its current kid, which `on` for a newer kid
     /// retired (the list can't show it). Empty: every listed kid is kept.
     pub pruned: Vec<String>,
+    /// Kids of the job's the newest committed `k_backup` doesn't list that
+    /// it lists again, after that backup's kids (never first, never also
+    /// pruned): a kid an earlier backup listed and a rollback dropped
+    /// (#234 7964779752), never one an `on` retired. Empty: none.
+    pub relist: Vec<String>,
     /// The kit's recovery key (current or pending).
     pub kit: PublicKey,
     /// The manager's device id (the entry's `signer`).
@@ -131,10 +137,36 @@ pub enum BackupError {
     /// The re-based kids are more than a backup holds (`count` of
     /// [`MAX_BACKUP_KEYS`]): prune retired kids first.
     TooManyKids { count: usize },
+    /// The job names no kid to back up.
+    NoKids,
+    /// The job's `relist` names `kid`, which it also prunes or which is its
+    /// own current kid.
+    BadRelist { kid: String },
     /// The signer guard refuses the re-based `k_backup`
     /// ([`check_k_backup_prune`]): a declared prune that isn't trailing, an
     /// older kid as the current one, a full log.
     Refused(ChangeRefusal),
+}
+
+/// What became of the `k_backup` entry a saved writer state holds, against
+/// a verified log ([`BackupWriter::saved_entry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedEntry {
+    /// No entry was prepared: nothing was signed.
+    Nothing,
+    /// The entry was prepared and never signed: never sent.
+    Unsigned,
+    /// The log holds the entry at `seq`: it committed.
+    Committed { seq: u64 },
+    /// Another entry holds `seq`, or the log goes on from another head than
+    /// the one it was built on: it never commits.
+    Lost { seq: u64 },
+    /// The log still ends at the head it was built on: it never landed, or
+    /// its answer was lost. Any entry drafted now takes `seq` too.
+    Unanswered { seq: u64 },
+    /// The log is behind the head it was built on: fetch the relay's log
+    /// first.
+    Behind,
 }
 
 /// What was discarded durably: an envelope, and an entry that was sent and
@@ -224,26 +256,48 @@ impl BackupWriter {
     /// current kid, when `kids[0]` is a kid the newest committed `k_backup`
     /// doesn't list, then every kid that backup lists except the ones the
     /// job declares pruned (a declared kid the backup no longer lists is
-    /// already gone). With no committed `k_backup`, the job's kids but the
-    /// pruned. Refused when a kid to keep isn't one of the job's
-    /// ([`BackupError::MissingKey`]), when there are more than a backup
-    /// holds, and when [`check_k_backup_prune`] refuses it (a prune that
-    /// isn't trailing, an older kid first, a full log).
+    /// already gone), then the `relist` kids it doesn't list. Any other job
+    /// kid that backup doesn't list is not sealed. With no committed
+    /// `k_backup` (the account's first key), the job's kids, nothing to
+    /// prune. Refused when the job names no kid, when a kid to keep or to
+    /// re-list isn't one of the job's ([`BackupError::MissingKey`]), when
+    /// `relist` names a pruned kid or the job's current one, when there are
+    /// more than a backup holds, and when [`check_k_backup_prune`] refuses
+    /// it (a prune that isn't trailing, an older kid first, a re-listed kid
+    /// no backup listed, a full log).
     pub fn kids_for(&self, log: &Membership) -> Result<Vec<String>, BackupError> {
         let job = &self.job;
+        if job.kids.is_empty() {
+            return Err(BackupError::NoKids);
+        }
+        if let Some(kid) = job
+            .relist
+            .iter()
+            .find(|kid| job.pruned.contains(kid) || job.kids.first() == Some(kid))
+        {
+            return Err(BackupError::BadRelist { kid: kid.clone() });
+        }
+        if let Some(kid) = job.relist.iter().find(|kid| !job.kids.contains(kid)) {
+            return Err(BackupError::MissingKey { kid: kid.clone() });
+        }
         let newest = log.k_backup().map(|record| record.kids.as_slice());
         let kids: Vec<String> = match newest {
-            None => job
-                .kids
-                .iter()
-                .filter(|kid| !job.pruned.contains(kid))
-                .cloned()
-                .collect(),
+            None => {
+                if let Some(kid) = job.pruned.first() {
+                    return Err(BackupError::Refused(
+                        ChangeRefusal::KBackupPruneNotTrailing { kid: kid.clone() },
+                    ));
+                }
+                job.kids.clone()
+            }
             Some(newest) => {
                 let new_current = job.kids.first().filter(|kid| !newest.contains(kid));
+                // Never the job's current kid (refused above).
+                let relisted = job.relist.iter().filter(|kid| !newest.contains(kid));
                 new_current
                     .into_iter()
                     .chain(newest.iter().filter(|kid| !job.pruned.contains(kid)))
+                    .chain(relisted)
                     .cloned()
                     .collect()
             }
@@ -673,6 +727,7 @@ impl BackupWriter {
             "job": {
                 "kids": self.job.kids,
                 "pruned": self.job.pruned,
+                "relist": self.job.relist,
                 "kit": self.job.kit.to_json(),
                 "signer": self.job.signer,
             },
@@ -683,6 +738,44 @@ impl BackupWriter {
             "prepared": self.publisher.prepared().map(Prepared::to_json),
             "discarded": discarded,
         }))
+    }
+
+    /// What became of the entry in a saved writer state of any version (an
+    /// earlier build's `v: 1` too, which [`BackupWriter::from_json`]
+    /// refuses), judged against `log`, the relay's log verified up to its
+    /// head: only its `prepared` part is read, nothing is resumed or sent.
+    /// What an app does with a state it can't resume (never resend its
+    /// bytes): atem-client-bindings.md, "A saved writer state from an
+    /// earlier build". Refuses a state whose prepared entry is another
+    /// account's or another log's.
+    pub fn saved_entry(saved: &Value, log: &Membership) -> Result<SavedEntry, Invalid> {
+        let prepared = match saved.get("prepared") {
+            None | Some(Value::Null) => return Ok(SavedEntry::Nothing),
+            Some(value) => Prepared::from_json(value)?,
+        };
+        let genesis = log.genesis_hash().to_hex();
+        if prepared.body["account_id"].as_str() != Some(log.account_id())
+            || prepared.body["genesis_hash"].as_str() != Some(genesis.as_str())
+        {
+            return Err(Invalid::Malformed("the saved entry is another log's"));
+        }
+        let Some(entry) = &prepared.signed else {
+            return Ok(SavedEntry::Unsigned);
+        };
+        let seq = entry.seq;
+        if let Some(at) = log.entry(seq) {
+            return Ok(if at.hash() == entry.hash() {
+                SavedEntry::Committed { seq }
+            } else {
+                SavedEntry::Lost { seq }
+            });
+        }
+        let expected = prepared.expected;
+        Ok(match log.entry(expected.seq) {
+            Some(at) if at.hash() == expected.hash => SavedEntry::Unanswered { seq },
+            Some(_) => SavedEntry::Lost { seq },
+            None => SavedEntry::Behind,
+        })
     }
 
     /// A writer resumed from [`BackupWriter::to_json`] after a restart, and
@@ -697,7 +790,7 @@ impl BackupWriter {
             return Err(bad("writer state"));
         }
         let job = o.get("job").and_then(Value::as_object).ok_or(bad("job"))?;
-        if job.len() != 4 {
+        if job.len() != 5 {
             return Err(bad("job"));
         }
         let strings = |v: Option<&Value>, what: &'static str| {
@@ -709,6 +802,7 @@ impl BackupWriter {
         };
         let kids = strings(job.get("kids"), "job kids")?;
         let pruned = strings(job.get("pruned"), "job pruned")?;
+        let relist = strings(job.get("relist"), "job relist")?;
         let kit = PublicKey::from_json_as(
             job.get("kit").ok_or(bad("job kit"))?,
             crate::keys::Alg::Ed25519,
@@ -852,6 +946,7 @@ impl BackupWriter {
             job: BackupJob {
                 kids,
                 pruned,
+                relist,
                 kit,
                 signer,
             },

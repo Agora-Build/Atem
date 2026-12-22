@@ -1764,7 +1764,8 @@ impl MembershipLog {
     /// `null` to go ahead, else `{type: "log_full" | "members_full" |
     /// "hosts_full" | "service_change_too_soon" | "already_revoked" |
     /// "not_revoked" | "enc_key_reused" | "k_backup_drops_kid" |
-    /// "k_backup_older_kid_first", lastSignedAt?, retryAt?, kid?}`
+    /// "k_backup_older_kid_first" | "k_backup_out_of_order", lastSignedAt?,
+    /// retryAt?, kid?}`
     /// (advisory, for signers: `service_change_too_soon` carries
     /// `lastSignedAt` and `retryAt`; `already_revoked` is a
     /// `host_sender_revoke` of a host already revoked, `not_revoked` a
@@ -4168,6 +4169,18 @@ impl EntryPublisher {
     }
 }
 
+/// What became of the entry in a saved writer state `KBackupWriter.resume`
+/// refuses: `{type: "nothing" | "unsigned" | "committed" | "lost" |
+/// "unanswered" | "behind", seq?}` against `log`, the relay's log verified
+/// to its head. Never resend such a state's bytes.
+#[wasm_bindgen(js_name = kBackupSavedEntry)]
+pub fn k_backup_saved_entry(saved_json: String, log: &MembershipLog) -> JsResult<JsValue> {
+    ok(crate::publish::k_backup_saved_entry(
+        saved_json,
+        log.0.clone(),
+    ))
+}
+
 #[wasm_bindgen]
 pub struct KBackupWriter(Arc<crate::publish::KBackupWriter>);
 
@@ -4175,10 +4188,13 @@ pub struct KBackupWriter(Arc<crate::publish::KBackupWriter>);
 impl KBackupWriter {
     /// `pruned`: kids of the newest committed `k_backup` the job drops on
     /// purpose (trailing ones after its current kid); `[]` keeps them all.
+    /// `relist`: kids of `kids` that backup doesn't list that it lists
+    /// again, after its kids; `[]` re-lists none.
     pub fn start(
         log: &MembershipLog,
         kids: Vec<String>,
         pruned: Vec<String>,
+        relist: Vec<String>,
         recovery_alg: &str,
         recovery_raw: Vec<u8>,
         signer: String,
@@ -4187,6 +4203,7 @@ impl KBackupWriter {
             log.0.clone(),
             kids,
             pruned,
+            relist,
             key(recovery_alg, recovery_raw)?,
             signer,
         ))?))

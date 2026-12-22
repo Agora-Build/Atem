@@ -179,6 +179,13 @@ pub enum ChangeRefusal {
     /// one (every kid listed after it pruned too), or the action isn't a
     /// `k_backup`.
     KBackupPruneNotTrailing { kid: String },
+    /// A `k_backup` whose `kids` put `kid` out of order: a kid the newest
+    /// committed `k_backup` lists, kept but moved against the others it
+    /// keeps (a later prune would then judge "trailing" on the moved list);
+    /// a kid no committed `k_backup` listed anywhere but first; or a
+    /// re-listed kid (one an earlier committed `k_backup` listed, the newest
+    /// doesn't) before a kept one.
+    KBackupOutOfOrder { kid: String },
 }
 
 impl ChangeRefusal {
@@ -194,6 +201,7 @@ impl ChangeRefusal {
             ChangeRefusal::KBackupDropsKid { .. } => "k_backup_drops_kid",
             ChangeRefusal::KBackupOlderKidFirst { .. } => "k_backup_older_kid_first",
             ChangeRefusal::KBackupPruneNotTrailing { .. } => "k_backup_prune_not_trailing",
+            ChangeRefusal::KBackupOutOfOrder { .. } => "k_backup_out_of_order",
         }
     }
 }
@@ -246,9 +254,12 @@ impl std::error::Error for ChangeRefusal {}
 /// - a `k_backup` (R9.5) is never paced, but its `kids` must keep the
 ///   account's keys in order against the newest committed `k_backup`:
 ///   every kid it lists stays listed ([`ChangeRefusal::KBackupDropsKid`]),
-///   and the current kid (`kids[0]`) is its current kid or one no
-///   committed `k_backup` listed, a new key
-///   ([`ChangeRefusal::KBackupOlderKidFirst`]). A manager drops a kid only
+///   the current kid (`kids[0]`) is its current kid or one no committed
+///   `k_backup` listed, a new key
+///   ([`ChangeRefusal::KBackupOlderKidFirst`]), and the kept kids stay in
+///   its order, a new kid only first and a re-listed kid (one an earlier
+///   committed `k_backup` listed, a kid dropped by mistake) only after them
+///   ([`ChangeRefusal::KBackupOutOfOrder`]). A manager drops a kid only
 ///   once `on` for a newer kid retired it, which the list can't show: it
 ///   declares the kids it prunes with [`check_k_backup_prune`]. With no
 ///   committed `k_backup` (the account's first key) any `kids` go;
@@ -371,14 +382,22 @@ pub fn check_k_backup_prune(
 /// A `k_backup`'s `kids` against the newest committed `k_backup`'s
 /// (`newest`): `pruned` only trailing kids of `newest` after its current
 /// one; every other kid of `newest` kept; the new current kid `newest`'s,
-/// or one no committed `k_backup` ever listed. In that order, each naming
-/// the first kid it finds.
+/// or one no committed `k_backup` ever listed; the kept kids in `newest`'s
+/// order, a never-listed kid only first, and a re-listed one (a kid an
+/// earlier committed `k_backup` listed, `newest` doesn't) only after every
+/// kept kid. In that order, each naming the first kid it finds. With no
+/// committed `k_backup` (the account's first key), any `kids`.
 fn k_backup_order(
     log: &Membership,
     kids: &[String],
     pruned: &[String],
 ) -> Result<(), ChangeRefusal> {
     let newest: &[String] = log.k_backup().map_or(&[], |record| &record.kids);
+    let listed_before = |kid: &String| {
+        log.entries().iter().any(
+            |entry| matches!(&entry.action, Action::KBackup(record) if record.kids.contains(kid)),
+        )
+    };
     for kid in pruned {
         let trailing = newest
             .iter()
@@ -399,13 +418,33 @@ fn k_backup_order(
     let Some(current) = kids.first() else {
         return Ok(());
     };
-    let listed_before = log.entries().iter().any(
-        |entry| matches!(&entry.action, Action::KBackup(record) if record.kids.contains(current)),
-    );
-    if newest.first() != Some(current) && listed_before {
+    if newest.first() != Some(current) && listed_before(current) {
         return Err(ChangeRefusal::KBackupOlderKidFirst {
             kid: current.clone(),
         });
+    }
+    if newest.is_empty() {
+        return Ok(());
+    }
+    // The kids `newest` lists that stay, in its order.
+    let kept: Vec<&String> = newest.iter().filter(|kid| kids.contains(kid)).collect();
+    let (mut next, mut relisting) = (0, false);
+    for (at, kid) in kids.iter().enumerate() {
+        let in_order = match kept.iter().position(|listed| *listed == kid) {
+            Some(position) => {
+                next += 1;
+                !relisting && position + 1 == next
+            }
+            // A new current kid (never listed: checked above).
+            None if at == 0 => true,
+            None => {
+                relisting = true;
+                listed_before(kid)
+            }
+        };
+        if !in_order {
+            return Err(ChangeRefusal::KBackupOutOfOrder { kid: kid.clone() });
+        }
     }
     Ok(())
 }
@@ -1136,6 +1175,70 @@ mod tests {
         assert_eq!(
             ChangeRefusal::KBackupOlderKidFirst { kid: "x".into() }.to_string(),
             "k_backup_older_kid_first"
+        );
+    }
+
+    #[test]
+    fn a_k_backup_keeps_the_order_and_relists_only_after_the_kept_kids() {
+        let mut log = Log::new();
+        log.push(backup(1, &["b982533d"]), T0);
+        log.push(backup(2, &["180bd286", "b982533d"]), T0);
+        // #234 7964779752's rollback, signed without the guard: the verifier
+        // takes it.
+        log.push(backup(3, &["b982533d"]), T0);
+        let out_of_order = |kid: &str| Err(ChangeRefusal::KBackupOutOfOrder { kid: kid.into() });
+        // The repair: a new current kid, the kept kids, the dropped kid
+        // re-listed after them; or re-listed under the same current kid.
+        let repair = backup(4, &["d0d0d0d0", "b982533d", "180bd286"]);
+        assert_eq!(check_change(&log.m, &repair, T0), Ok(()));
+        assert_eq!(
+            check_change(&log.m, &backup(4, &["b982533d", "180bd286"]), T0),
+            Ok(())
+        );
+        // Never the dropped kid as the current one again.
+        assert_eq!(
+            check_change(&log.m, &backup(4, &["180bd286", "b982533d"]), T0),
+            Err(ChangeRefusal::KBackupOlderKidFirst {
+                kid: "180bd286".into()
+            })
+        );
+        // A re-listed kid only after the kept ones, a never-listed kid only
+        // first.
+        assert_eq!(
+            check_change(
+                &log.m,
+                &backup(4, &["d0d0d0d0", "180bd286", "b982533d"]),
+                T0
+            ),
+            out_of_order("b982533d")
+        );
+        assert_eq!(
+            check_change(&log.m, &backup(4, &["b982533d", "e0e0e0e0"]), T0),
+            out_of_order("e0e0e0e0")
+        );
+        // The kept kids in the newest one's order: a reorder would make a
+        // later prune judge "trailing" on the moved list.
+        log.push(repair, T0);
+        assert_eq!(
+            check_change(
+                &log.m,
+                &backup(5, &["d0d0d0d0", "180bd286", "b982533d"]),
+                T0
+            ),
+            out_of_order("180bd286")
+        );
+        assert_eq!(
+            check_k_backup_prune(
+                &log.m,
+                &backup(5, &["d0d0d0d0", "b982533d"]),
+                T0,
+                &strings(&["180bd286"])
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            ChangeRefusal::KBackupOutOfOrder { kid: "x".into() }.code(),
+            "k_backup_out_of_order"
         );
     }
 }

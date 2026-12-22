@@ -640,6 +640,7 @@ fn the_backup_writer_stores_the_body_before_signing() {
     let job = BackupJob {
         kids: vec!["k1".into()],
         pruned: Vec::new(),
+        relist: Vec::new(),
         kit: kit1.recovery_key(),
         signer: "dev-mac".into(),
     };
@@ -675,6 +676,7 @@ fn the_backup_writer_stores_the_body_before_signing() {
         BackupJob {
             kids: vec!["k1".into()],
             pruned: Vec::new(),
+            relist: Vec::new(),
             kit: kit1.recovery_key(),
             signer: "dev-mac".into(),
         },
@@ -971,6 +973,7 @@ fn a_fetch_without_progress_stops_the_writer() {
         BackupJob {
             kids: vec!["k1".into()],
             pruned: Vec::new(),
+            relist: Vec::new(),
             kit: kit1.recovery_key(),
             signer: "dev-mac".into(),
         },

@@ -538,6 +538,8 @@ final class ConformanceTests: XCTestCase {
             try eq(try log.checkChange(actionJson: backup(["b982533d", "1f2e3d4c"]), nowMs: at), .kBackupDropsKid(kid: "7a3c9e10"), "the rollback")
             try eq(try log.checkChange(actionJson: backup(["7a3c9e10", "b982533d"]), nowMs: at), .kBackupDropsKid(kid: "1f2e3d4c"), "a prune not declared")
             try eq(try log.checkChange(actionJson: backup(["b982533d", "7a3c9e10", "1f2e3d4c"]), nowMs: at), .kBackupOlderKidFirst(kid: "b982533d"), "an older kid first")
+            try eq(try log.checkChange(actionJson: backup(["7a3c9e10", "1f2e3d4c", "b982533d"]), nowMs: at), .kBackupOutOfOrder(kid: "1f2e3d4c"), "kept kids reordered")
+            try eq(try log.checkChange(actionJson: backup(kids + ["c0ffee00"]), nowMs: at), .kBackupOutOfOrder(kid: "c0ffee00"), "a new kid not first")
             try eq(try log.checkKBackupPrune(actionJson: backup(["7a3c9e10", "b982533d"]), nowMs: at, pruned: ["1f2e3d4c"]), nil, "the oldest pruned")
             try eq(try log.checkKBackupPrune(actionJson: backup(["7a3c9e10"]), nowMs: at, pruned: ["b982533d", "1f2e3d4c"]), nil, "every older kid pruned")
             try eq(try log.checkKBackupPrune(actionJson: backup(["7a3c9e10", "1f2e3d4c"]), nowMs: at, pruned: ["b982533d"]), .kBackupPruneNotTrailing(kid: "b982533d"), "not trailing")

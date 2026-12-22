@@ -1064,6 +1064,7 @@ impl<'a> ClientSide<'a> {
                 let job = BackupJob {
                     kids: labels(&spec["kids"]),
                     pruned: spec.get("pruned").map(labels).unwrap_or_default(),
+                    relist: spec.get("relist").map(labels).unwrap_or_default(),
                     kit,
                     signer: w.by.clone(),
                 };

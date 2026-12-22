@@ -371,7 +371,7 @@ UpperCamelCase types (`MembershipLog.verify(accountId:genesisHash:entries:now:)`
 | `check_member(member_json)` | a member object for `add` / `recovery_add`, checked |
 | `capacity()` | `CapacityInfo{entries, max_entries, members, max_members, hosts, max_hosts, level, entries_level, members_level, hosts_level}`: the verifier's own counts against its limits (1024 entries; 256 members, counting members in effect and pending `recovery_add`s; 64 current hosts); `level` `ok` / `nearly_full` (≥ 90 % of any) / `full`. From `nearly_full` show a warning per limit (D23): entries, "renewals use one entry each; a full list needs re-pairing"; members, "remove expired or unused services so a place stays free for a Recovery Kit" (a full member list refuses the kit's `recovery_add` too); hosts, "remove hosts no longer used" |
 | `change_advisories(action_json, now_ms)` | the same arguments as `check_change` (WASM `changeAdvisories`): `ChangeReviewInfo{refusal, advisories}` (JS `{refusal, advisories}`): `refusal` is `check_change`'s (then `advisories` is empty: the refusal stands), else `null` and `advisories`, today `PreviousKeyWindow{host_id, previous_enc_kid, replaced_at_seq, replaced_signed_at}` (JS `{type: "previous_key_window", hostId, previousEncKid, replacedAtSeq, replacedSignedAt}`) for a `host_enc_key` of a host whose previous key isn't retired in the derived state and was replaced by an entry signed less than 24 h before `now_ms`: the list keeps one previous key only, so this rotation, routine or `retire_previous`, ends the window in which the host still opens mail sealed to that key and refuses mail still in flight to it. Show it (`replaced_signed_at`, the signer's clock: how long ago the rotation was) and ask for an explicit confirmation; a compromise rotation stays possible at once. Approximate (optimistic): the signers' clocks stand in for the host's application, which comes later, so a window the host opened late can still be open when it is no longer reported. Advisory: it bypasses neither `check_change`'s refusals nor the signing gate |
-| `check_change(action_json, now_ms)` | before `draft_entry` (same `action_json`; `now_ms` the `signed_at` it would carry): `None` to go ahead, else `ChangeRefusalInfo` `LogFull` (no entry fits, a removal included), `MembersFull` (no `add`, and no `recovery_add`: a Recovery Kit can't bring the account back until a member is removed), `HostsFull` (no `add_host` of a host that isn't current), `ServiceChangeTooSoon{last_signed_at, retry_at}` (JS `service_change_too_soon`: a service `set_roles` that grants anything new, e.g. a renewal, within 24 h of that service's last grant; a narrowing doesn't restart the clock; narrowing and `remove` are never paced), `AlreadyRevoked` (JS `already_revoked`: a `host_sender_revoke` of a host already revoked; the verifier would refuse it, `already_revoked`), `NotRevoked` (JS `not_revoked`: a `host_sender_readmit` of a host that isn't revoked, a host never added included; `not_revoked`), `EncKeyReused` (JS `enc_key_reused`: a `host_enc_key` of a key already set for that host since its newest `add_host`, the current, previous, a retired or a dropped one; the verifier would refuse it, `enc_key_reused`: ask the host for a new key), `KBackupDropsKid{kid}` (JS `k_backup_drops_kid`: a `k_backup` whose `kids` leave out `kid`, which the newest committed `k_backup` lists: it would roll the account's keys back; to prune, `check_k_backup_prune`), `KBackupOlderKidFirst{kid}` (JS `k_backup_older_kid_first`: a `k_backup` whose current kid is a kid a committed `k_backup` listed but not the newest one's current kid). The project actions and a revoke of a host never added (the verifier refuses it, `unknown_host`) are never refused here; none of the five actions is paced, nor is a `k_backup`. Advisory for signers: hosts still accept any valid entry |
+| `check_change(action_json, now_ms)` | before `draft_entry` (same `action_json`; `now_ms` the `signed_at` it would carry): `None` to go ahead, else `ChangeRefusalInfo` `LogFull` (no entry fits, a removal included), `MembersFull` (no `add`, and no `recovery_add`: a Recovery Kit can't bring the account back until a member is removed), `HostsFull` (no `add_host` of a host that isn't current), `ServiceChangeTooSoon{last_signed_at, retry_at}` (JS `service_change_too_soon`: a service `set_roles` that grants anything new, e.g. a renewal, within 24 h of that service's last grant; a narrowing doesn't restart the clock; narrowing and `remove` are never paced), `AlreadyRevoked` (JS `already_revoked`: a `host_sender_revoke` of a host already revoked; the verifier would refuse it, `already_revoked`), `NotRevoked` (JS `not_revoked`: a `host_sender_readmit` of a host that isn't revoked, a host never added included; `not_revoked`), `EncKeyReused` (JS `enc_key_reused`: a `host_enc_key` of a key already set for that host since its newest `add_host`, the current, previous, a retired or a dropped one; the verifier would refuse it, `enc_key_reused`: ask the host for a new key), `KBackupDropsKid{kid}` (JS `k_backup_drops_kid`: a `k_backup` whose `kids` leave out `kid`, which the newest committed `k_backup` lists: it would roll the account's keys back; to prune, `check_k_backup_prune`), `KBackupOlderKidFirst{kid}` (JS `k_backup_older_kid_first`: a `k_backup` whose current kid is a kid a committed `k_backup` listed but not the newest one's current kid), `KBackupOutOfOrder{kid}` (JS `k_backup_out_of_order`: a kept kid moved against the others the newest committed `k_backup` lists, a never-listed kid anywhere but first, or a re-listed kid, one an earlier committed `k_backup` listed, before a kept one). The project actions and a revoke of a host never added (the verifier refuses it, `unknown_host`) are never refused here; none of the five actions is paced, nor is a `k_backup`. Advisory for signers: hosts still accept any valid entry |
 | `check_k_backup_prune(action_json, now_ms, pruned)` | `check_change` for a `k_backup` that drops kids on purpose (WASM `checkKBackupPrune`, `pruned` an array of kids): the kids in `pruned` may be left out of its `kids`. Each must be a trailing kid of the newest committed `k_backup` after its current one, every kid listed after it pruned too, else `KBackupPruneNotTrailing{kid}` (JS `k_backup_prune_not_trailing`; also any kid with another action). A manager prunes a kid only once `on` for a newer kid retired it, which the list can't show. `pruned` empty is `check_change` |
 | `admit_carrier(device_id, entries, more, now)` | host role, feature `host` only (never in an app build) |
 | `service_grant(device_id)` | `ServiceGrantInfo{scope, expires_at}` of an active service member (its scope in canonical order), else `None`: what a renewal or narrowing starts from. Status only: an expired service is still returned; compare `expires_at` with the time yourself |
@@ -603,27 +603,49 @@ start.
 
 ### KBackupWriter (§R9.5 "Writing a backup")
 
-`KBackupWriter::start(log, kids, pruned, kit_recovery_key, signer)` (WASM
-`start(log, kids, pruned, alg, raw, signer)`), then perform each
-`BackupStep` and feed the answer back. `kids` are the kids whose `K` the
-app holds, current first (a first kid the newest committed `k_backup`
-doesn't list is a new current kid); `pruned` the kids of the newest
-committed `k_backup` it drops on purpose, trailing ones after its current
-kid that `on` for a newer kid retired (`[]` keeps them all). **Never a
-rollback** (#234 7964779752): each seal is re-based on the newest
-committed `k_backup` the writer's log holds then, at the start and after
-every lost race or `409`: the job's new current kid, if it brings one,
-then every kid that backup lists except the pruned (a pruned kid it no
-longer lists is already gone), checked with `check_k_backup_prune`. A kid
-it must keep that isn't one of `kids` stops the job
-(`Failed{k_backup_missing_key}`, `detail` the kid: get its grant, then
-back up again), never a backup without it; a guard refusal stops it with
-the refusal's code (`k_backup_prune_not_trailing`,
-`k_backup_older_kid_first`; `detail` the kid), more than 8 kids with
-`k_backup_too_many_kids`. A log that moved between `Seal` and `sealed` so
-that the job re-bases on other kids asks for a new `Seal`; an entry is
-rebuilt on a new head only while the job still re-bases on its envelope's
-kids, else it is sealed again.
+`KBackupWriter::start(log, kids, pruned, relist, kit_recovery_key,
+signer)` (WASM `start(log, kids, pruned, relist, alg, raw, signer)`), then
+perform each `BackupStep` and feed the answer back:
+
+- `kids`: the kids whose `K` the app holds, current first. A first kid
+  the newest committed `k_backup` doesn't list is a new current kid (a
+  rotation). Any later kid that backup doesn't list is **not sealed**
+  unless `relist` names it.
+- `pruned`: kids of the newest committed `k_backup` the job drops on
+  purpose, trailing ones after its current kid that `on` for a newer kid
+  retired (`[]` keeps them all). With no committed `k_backup` it must be
+  `[]`.
+- `relist`: kids of `kids` the newest committed `k_backup` doesn't list
+  that the job lists again, after that backup's kids: a kid an earlier
+  backup listed and a rollback dropped, never one an `on` retired (`[]`:
+  none). Never first, never also pruned (`k_backup_bad_relist`).
+
+**Never a rollback** (#234 7964779752): each seal is re-based on the
+newest committed `k_backup` the writer's log holds then, at the start and
+after every lost race or `409`: the job's new current kid, if it brings
+one, then every kid that backup lists except the pruned (a pruned kid it
+no longer lists is already gone), then the `relist` kids it doesn't list,
+checked with `check_k_backup_prune`. A kid to keep or to re-list that
+isn't one of `kids` stops the job (`Failed{k_backup_missing_key}`,
+`detail` the kid: get its grant, then back up again), never a backup
+without it; a guard refusal stops it with the refusal's code
+(`k_backup_prune_not_trailing`, `k_backup_older_kid_first`,
+`k_backup_out_of_order`, `detail` the kid; `log_full`, `detail` the
+core's text); no kid at all with `k_backup_no_kids`, more than 8 with
+`k_backup_too_many_kids`. The job is `Done` only when the newest committed
+backup is exactly its re-based kids under the current kit, so never while
+a `relist` kid is missing from it. A log that moved between `Seal` and
+`sealed` so that the job re-bases on other kids asks for a new `Seal`; an
+entry is rebuilt on a new head only while the job still re-bases on its
+envelope's kids, else it is sealed again.
+
+**Repairing a rolled-back account** (#234 7964779752: `[180bd286,
+b982533d]` rolled back to `[b982533d]`): rotate again to a new kid `D`,
+re-listing the dropped one, `kids: [D, b982533d, 180bd286]`, `relist:
+["180bd286"]`, which seals `[D, b982533d, 180bd286]` (`check_change`
+accepts it; so is `[b982533d, 180bd286]`, a re-list under the same
+current kid). Making the dropped kid current again, `[180bd286,
+b982533d]`, is refused (`k_backup_older_kid_first`).
 
 | step | the app |
 |---|---|
@@ -633,14 +655,15 @@ kids, else it is sealed again.
 | `Append{request}` | append with the CAS, then `append_stored` / `append_conflict` |
 | `Fetch{after}` | fetch, then `fetched(log, entries, more, now, signed_at)` |
 | `Done{committed}` | the newest committed backup covers the job |
-| `Failed{code, detail}` | stop (`k_backup_missing_key`, `k_backup_too_many_kids`, a `check_k_backup_prune` code, `relay_misbehaviour`, `diverged`, `waiting`, …) |
+| `Failed{code, detail}` | stop: `k_backup_missing_key`, `k_backup_bad_relist` (`detail` the kid), `k_backup_no_kids`, `k_backup_too_many_kids`, a `check_k_backup_prune` code (`k_backup_prune_not_trailing`, `k_backup_older_kid_first`, `k_backup_out_of_order`: `detail` the kid; `log_full`: `detail` the core's text), `relay_misbehaviour`, `wrong_envelope`, `diverged`, `waiting`, … (`detail` the core's text) |
 
 `restart()` after an uncertain outcome resends the upload, then the entry.
 
 Durability (§R9.5 step 2, §R9.4 rules 1 and 4): **persist
 `prepared_json()` after every call, before performing the returned step**.
-It holds the job (its `kids` and `pruned`; `v: 2`, an earlier writer's
-state is refused), the phase (a `Seal` with its kids), the envelope bytes and their version, the
+It holds the job (its `kids`, `pruned` and `relist`; `v: 2`, an earlier
+build's state is refused: below), the phase (a `Seal` with its kids), the
+envelope bytes and their version, the
 versions uploaded and not committed, the last `max_occupied`, the prepared
 `k_backup` body (and its signature once signed) and what was discarded;
 `None` once nothing is in flight (`Done`, `Failed`). After a restart,
@@ -652,6 +675,38 @@ saved one exists. `resume` refuses state whose parts don't belong together
 (the phase and what it needs, the prepared body naming the stored
 envelope's `blob_version` and `backup_hash`, the job's signer, the
 account).
+
+**A saved writer state from an earlier build** (`v: 1`, or any state
+`resume` refuses). Its body's kids were never checked against the newest
+committed `k_backup`, so resending it could commit exactly the rollback
+the re-basing prevents (#234 7964779752). **Never resend its bytes**,
+neither the envelope nor the entry, whatever R9.4 rule 4 would say about
+an unanswered append. Instead:
+
+1. Fetch the relay's log and verify it into the app's `MembershipLog` up
+   to the relay's head (`extend`), so the answer below is against what
+   the relay holds now.
+2. `k_backup_saved_entry(saved_json, log)` (WASM `kBackupSavedEntry`)
+   reads only the state's prepared entry, of any build, and resumes
+   nothing:
+   - `committed{seq}`: the entry is in the log. If its `kids` dropped a
+     kid the `k_backup` before it listed, repair it as above.
+   - `lost{seq}`: another entry holds `seq` (or the log goes on from
+     another head): it never commits.
+   - `unsigned`, `nothing`: it was never signed, so never sent.
+   - `unanswered{seq}`: the log still ends at the head it was built on:
+     it never landed, or its answer was lost. Any entry drafted now takes
+     `seq` too, a sibling of the unanswered one. Drafting it anyway is the
+     one allowed exception to rule 4, for a refused earlier-build state
+     only: only a relay that kept the unanswered bytes can then show both,
+     and hosts that see both freeze (R9.4's availability cost, never a
+     wrong commit). Prefer waiting until the log moves past `seq` if
+     another device is about to write.
+   - `behind`: the log is behind the head the entry was built on: fetch
+     further, then ask again.
+3. Delete the saved state in every case, then `start` a new writer: it
+   re-bases on the newest committed `k_backup` and never drops a listed
+   kid.
 
 `sealed`, `sign`, `put_reply`, `append_*`, `fetched` and `restart` can
 also fail with `Publish{code: outstanding}`: applying the step would give
@@ -2054,7 +2109,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (204 checks in JS, 206 in Kotlin and in Swift: the same 204
+- **Conformance** (205 checks in JS, 207 in Kotlin and in Swift: the same 205
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2078,7 +2133,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 204 and 206 above): `custody/custody-v1.json`'s
+  language, of the 205 and 207 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2093,7 +2148,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 204 and 206 above):
+  conformance checks per language, of the 205 and 207 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2106,7 +2161,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  seven conformance checks per language, of the 204 and 206 above):
+  seven conformance checks per language, of the 205 and 207 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the rows' `c1.`
   texts, associated data and statements; the manifests, the directory and

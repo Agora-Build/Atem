@@ -286,6 +286,8 @@ check("check_change keeps a k_backup's listed kids; check_k_backup_prune prunes 
   eq(log.checkChange(backup(["b982533d", "1f2e3d4c"]), at), { type: "k_backup_drops_kid", kid: "7a3c9e10" }, "the rollback");
   eq(log.checkChange(backup(["7a3c9e10", "b982533d"]), at), { type: "k_backup_drops_kid", kid: "1f2e3d4c" }, "a prune not declared");
   eq(log.checkChange(backup(["b982533d", "7a3c9e10", "1f2e3d4c"]), at), { type: "k_backup_older_kid_first", kid: "b982533d" }, "an older kid first");
+  eq(log.checkChange(backup(["7a3c9e10", "1f2e3d4c", "b982533d"]), at), { type: "k_backup_out_of_order", kid: "1f2e3d4c" }, "kept kids reordered");
+  eq(log.checkChange(backup([...kb8.kids, "c0ffee00"]), at), { type: "k_backup_out_of_order", kid: "c0ffee00" }, "a new kid not first");
   eq(log.checkKBackupPrune(backup(["7a3c9e10", "b982533d"]), at, ["1f2e3d4c"]), null, "the oldest pruned");
   eq(log.checkKBackupPrune(backup(["7a3c9e10"]), at, ["b982533d", "1f2e3d4c"]), null, "every older kid pruned");
   eq(log.checkKBackupPrune(backup(["7a3c9e10", "1f2e3d4c"]), at, ["b982533d"]), { type: "k_backup_prune_not_trailing", kid: "b982533d" }, "not trailing");

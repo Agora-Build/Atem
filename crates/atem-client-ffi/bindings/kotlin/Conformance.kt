@@ -363,6 +363,8 @@ fun main(args: Array<String>) {
         eq(log.checkChange(backup(listOf("b982533d", "1f2e3d4c")), at), ChangeRefusalInfo.KBackupDropsKid("7a3c9e10"), "the rollback")
         eq(log.checkChange(backup(listOf("7a3c9e10", "b982533d")), at), ChangeRefusalInfo.KBackupDropsKid("1f2e3d4c"), "a prune not declared")
         eq(log.checkChange(backup(listOf("b982533d", "7a3c9e10", "1f2e3d4c")), at), ChangeRefusalInfo.KBackupOlderKidFirst("b982533d"), "an older kid first")
+        eq(log.checkChange(backup(listOf("7a3c9e10", "1f2e3d4c", "b982533d")), at), ChangeRefusalInfo.KBackupOutOfOrder("1f2e3d4c"), "kept kids reordered")
+        eq(log.checkChange(backup(kids + "c0ffee00"), at), ChangeRefusalInfo.KBackupOutOfOrder("c0ffee00"), "a new kid not first")
         eq(log.checkKBackupPrune(backup(listOf("7a3c9e10", "b982533d")), at, listOf("1f2e3d4c")), null, "the oldest pruned")
         eq(log.checkKBackupPrune(backup(listOf("7a3c9e10")), at, listOf("b982533d", "1f2e3d4c")), null, "every older kid pruned")
         eq(log.checkKBackupPrune(backup(listOf("7a3c9e10", "1f2e3d4c")), at, listOf("b982533d")), ChangeRefusalInfo.KBackupPruneNotTrailing("b982533d"), "not trailing")

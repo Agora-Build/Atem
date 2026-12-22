@@ -734,6 +734,7 @@ fn a_browser_grant_and_entries_hold_no_lock() {
         log.clone(),
         vec!["b982533d".into()],
         Vec::new(),
+        Vec::new(),
         (&kit.recovery_key()).into(),
         "dev-mac".into(),
     )

@@ -12,7 +12,7 @@ use atem_client::kit::RecoveryKit;
 use atem_client::membership::publish::{Published, Publisher};
 use atem_client::membership::{
     Action, Admission, ChangeRefusal, Check, Conflict, Effect, Entry, EvidenceReason, Head,
-    HostRecord, Invalid, KitMode, Member, MemberKind, Membership, RECOVERY_SIGNER,
+    HostRecord, Invalid, KBackupRecord, KitMode, Member, MemberKind, Membership, RECOVERY_SIGNER,
     RECOVERY_WAIT_MS, RecoveryState, Role, RolesChange, Scope, Stop, draft_on, sign_entry,
 };
 use atem_client::restore::restore;
@@ -879,6 +879,7 @@ fn write_backup(
     let job = BackupJob {
         kids: keys.iter().map(|k| k.kid.clone()).collect(),
         pruned: pruned.iter().map(|kid| kid.to_string()).collect(),
+        relist: Vec::new(),
         kit: kit.clone(),
         signer: device.id.clone(),
     };
@@ -1006,6 +1007,7 @@ fn k_backup_allocation_survives_repeated_409s() {
     let job = BackupJob {
         kids: vec!["7a3c9e10".into(), "b982533d".into()],
         pruned: vec!["1f2e3d4c".into()],
+        relist: Vec::new(),
         kit: kit_key.clone(),
         signer: "dev-mac".into(),
     };
@@ -1175,6 +1177,7 @@ fn a_writer_that_loses_to_a_backup_listing_a_kid_it_lacks_stops() {
     let job = BackupJob {
         kids: kid_list(&["c0ffee00", "b982533d"]),
         pruned: Vec::new(),
+        relist: Vec::new(),
         kit: kit_key.clone(),
         signer: "dev-mac".into(),
     };
@@ -1224,6 +1227,7 @@ fn a_writer_that_loses_the_race_rebases_and_keeps_the_newer_kids() {
     let job = BackupJob {
         kids: kid_list(&["c0ffee00", "180bd286", "b982533d"]),
         pruned: Vec::new(),
+        relist: Vec::new(),
         kit: kit_key.clone(),
         signer: "dev-mac".into(),
     };
@@ -1250,6 +1254,94 @@ fn a_writer_that_loses_the_race_rebases_and_keeps_the_newer_kids() {
     assert_eq!(step, Step::Done { committed: 4 });
     let newest = w.mac.log.k_backup().unwrap();
     assert_eq!(newest.kids, kid_list(&["c0ffee00", "180bd286", "b982533d"]));
+}
+
+/// #234 7964779752's account: `[180bd286, b982533d]` was rolled back to
+/// `[b982533d]`. A job lists `180bd286` again only when its `relist` names
+/// it, after the newest backup's kids: the repair rotates to a new kid and
+/// re-lists the dropped one, `[D, b982533d, 180bd286]`. The dropped kid is
+/// never made current again.
+#[test]
+fn a_writer_relists_a_dropped_kid_only_when_asked() {
+    let mut w = world();
+    let kit_key = w.kit.recovery_key();
+    let old = k_set(&[("b982533d", 1)]);
+    write_backup(&mut w.mac, &mut w.relay, &old, &[], &kit_key, |_, _| {});
+    let rotated = k_set(&[("180bd286", 3), ("b982533d", 1)]);
+    let (_, step, _) = write_backup(&mut w.mac, &mut w.relay, &rotated, &[], &kit_key, |_, _| {});
+    assert_eq!(step, Step::Done { committed: 2 });
+    // The rollback, hand-signed (no writer on this pin drafts it).
+    let rollback = Action::KBackup(KBackupRecord {
+        blob_version: 3,
+        kids: kid_list(&["b982533d"]),
+        recovery_key: kit_key.clone(),
+        backup_hash: Hash32([3; 32]),
+    });
+    assert!(matches!(
+        w.mac.publish(&mut w.relay, &rollback),
+        Published::Committed(_)
+    ));
+    assert_eq!(w.mac.log.k_backup().unwrap().kids, kid_list(&["b982533d"]));
+
+    let held = k_set(&[("d0d0d0d0", 5), ("b982533d", 1), ("180bd286", 3)]);
+    let job = |relist: &[&str]| BackupJob {
+        kids: kid_list(&["d0d0d0d0", "b982533d", "180bd286"]),
+        pruned: Vec::new(),
+        relist: kid_list(relist),
+        kit: kit_key.clone(),
+        signer: "dev-mac".into(),
+    };
+    // Without `relist`, a later kid the newest backup doesn't list isn't
+    // sealed.
+    let (_, step) = BackupWriter::start(&w.mac.log, job(&[]));
+    assert!(
+        matches!(step, Step::Seal { ref kids, .. } if *kids == kid_list(&["d0d0d0d0", "b982533d"]))
+    );
+    // A re-listed kid that is pruned too, or the job's current kid, or one
+    // the job doesn't hold.
+    let mut both = job(&["180bd286"]);
+    both.pruned = kid_list(&["180bd286"]);
+    let bad = |kid: &str| Step::Failed(BackupError::BadRelist { kid: kid.into() });
+    assert_eq!(BackupWriter::start(&w.mac.log, both).1, bad("180bd286"));
+    assert_eq!(
+        BackupWriter::start(&w.mac.log, job(&["d0d0d0d0"])).1,
+        bad("d0d0d0d0")
+    );
+    assert_eq!(
+        BackupWriter::start(&w.mac.log, job(&["e0e0e0e0"])).1,
+        Step::Failed(BackupError::MissingKey {
+            kid: "e0e0e0e0".into()
+        })
+    );
+    // The dropped kid made current again is refused; the repair goes.
+    let current_again = BackupJob {
+        kids: kid_list(&["180bd286", "b982533d"]),
+        ..job(&[])
+    };
+    assert_eq!(
+        BackupWriter::start(&w.mac.log, current_again).1,
+        Step::Failed(BackupError::Refused(ChangeRefusal::KBackupOlderKidFirst {
+            kid: "180bd286".into()
+        }))
+    );
+    let (mut writer, step) = BackupWriter::start(&w.mac.log, job(&["180bd286"]));
+    let rebased = writer.kids_for(&w.mac.log).unwrap();
+    assert!(
+        !BackupWriter::covers(&w.mac.log, &rebased),
+        "never done before the kid is listed"
+    );
+    let (step, sealed) = drive(&mut writer, step, &mut w.mac, &mut w.relay, &held, |_| {});
+    assert_eq!(sealed, [kid_list(&["d0d0d0d0", "b982533d", "180bd286"])]);
+    assert_eq!(step, Step::Done { committed: 4 });
+    assert_eq!(
+        w.mac.log.k_backup().unwrap().kids,
+        kid_list(&["d0d0d0d0", "b982533d", "180bd286"])
+    );
+    // Once it is listed, the same job re-bases on exactly what is
+    // committed: covered (before, the re-listed kid kept it from being).
+    let (writer, _) = BackupWriter::start(&w.mac.log, job(&["180bd286"]));
+    let kids = writer.kids_for(&w.mac.log).unwrap();
+    assert!(BackupWriter::covers(&w.mac.log, &kids));
 }
 
 /// A backup drops only the trailing kids its job declares pruned; one it
@@ -1298,6 +1390,7 @@ fn a_writer_prunes_only_declared_trailing_kids() {
     let job = BackupJob {
         kids: kid_list(&["7a3c9e10", "b982533d"]),
         pruned: kid_list(&["1f2e3d4c"]),
+        relist: Vec::new(),
         kit: kit_key.clone(),
         signer: "dev-mac".into(),
     };
