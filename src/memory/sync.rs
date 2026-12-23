@@ -1716,8 +1716,9 @@ where
 /// (`model::is_unresolved_project`), once it has one: recorded since in
 /// project_names.json, or learned now (the checkout this sync runs in, and
 /// after a rotation the projects it already knows). Skills under a hash it
-/// can never name are dropped (see `Store::resolve_projects`). Rows it
-/// still can't name stay unresolved: kept, listed, never applied.
+/// can never name are dropped, and so are the pulled memories under one of
+/// a kid it drops (see `Store::resolve_projects`). Rows it still can't name
+/// stay unresolved: kept, listed, never applied.
 ///
 /// Runs once the pull is over (`pull_all` returns after its last page
 /// committed, the pages fetched or opened beyond it discarded), never inside
@@ -1731,7 +1732,7 @@ async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx, kn
     }
     let current = ctx.repo.as_ref().map(|repo| repo.key.clone());
     let naming = client.learn_project_names(hashes, current, known).await?;
-    store.resolve_projects(&naming.named, &naming.stale)
+    store.resolve_projects(&naming.named, &naming.stale, &naming.dropped)
 }
 
 /// A store's mark that this host's recorded project names were all in the

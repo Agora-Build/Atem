@@ -882,7 +882,8 @@ impl KnowledgeClient {
     /// can't name: `left`) are counted, not checked: the count is the
     /// report's `remaining`. A row under the kid whose project this host
     /// can't name is checked like any other (its content opened, its project
-    /// kept as the hash).
+    /// kept as the hash). A row the pass skipped is skipped here by the same
+    /// judgement (`EncryptionContext::skips_memory`), never counted.
     pub async fn verify_encryption_migration(&self) -> Result<u64, ApiError> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| ApiError::Encryption("migration key is missing".into()))?;
@@ -891,10 +892,11 @@ impl KnowledgeClient {
             let kid = kid.clone();
             encryption.blocking(move |context| {
                 // A row the relay served in plain text, or under a retired
-                // or unlisted kid (its content, files or project hash), is
-                // never read (the migration skipped it) nor counted.
-                let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(row)).collect();
+                // or unlisted kid (its content, or a project hash this host
+                // can't name), is never read (the migration skipped it) nor
+                // counted. The same names judge it, then what is left.
                 let names = context.project_names()?;
+                let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(&names, row)).collect();
                 let (left, page): (Vec<Memory>, Vec<Memory>) = page.into_iter().partition(|row| {
                     !crate::memory::crypto::memory_under_kid(row, &kid) && context.leaves(&names, &row.project)
                 });
@@ -910,8 +912,8 @@ impl KnowledgeClient {
         let skills = self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
-                let page: Vec<Skill> = page.into_iter().filter(|row| !context.skips_skill(row)).collect();
                 let names = context.project_names()?;
+                let page: Vec<Skill> = page.into_iter().filter(|row| !context.skips_skill(&names, row)).collect();
                 let (left, page): (Vec<Skill>, Vec<Skill>) = page.into_iter().partition(|row| {
                     !crate::memory::crypto::skill_under_kid(row, &kid) && context.leaves(&names, &row.project)
                 });
@@ -971,7 +973,9 @@ impl KnowledgeClient {
     /// read-back counts them again for the report). `known`: the
     /// project-name directory's names, hashed under the rows' kids too. A
     /// row under a listed kid this host doesn't hold isn't left: it fails the
-    /// pass (`EncryptionContext::leaves`).
+    /// pass (`EncryptionContext::leaves`). Nor is one whose project hash it
+    /// can't name under a retired or unlisted kid: it is skipped, never
+    /// counted (`EncryptionContext::drops_project`).
     pub async fn migrate_encryption(&self, known: &[String]) -> Result<Rewritten, ApiError> {
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
@@ -1002,8 +1006,7 @@ impl KnowledgeClient {
         }
         // Only rows sealed under an older listed kid that isn't retired are
         // sealed again: a row the relay served in plain text, or under a
-        // retired or unlisted kid (its content, files or project hash: no
-        // host can ever name such a hash), is skipped, never read or sealed
+        // retired or unlisted kid, is skipped, never read or sealed
         // (encryption is the only mode), and one already under the counting
         // kid is left as it is (re-review 2 of PR B, I-1 (a): a rewrite gets
         // a fresh `seq` every host pulls again). The read-back checks the
@@ -1022,12 +1025,23 @@ impl KnowledgeClient {
             memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
             skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
         }
-        // The rows under a project this host can't name stay as they are.
+        // The rows under a project this host can't name stay as they are,
+        // but for those whose hash is under a retired or unlisted kid: this
+        // host can never learn that name (names are a lookup in
+        // project_names.json, which keeps every kid's hashes, so a host that
+        // recorded the name moves them), and they are skipped, never
+        // counted (`drops_project`), as the read-back and a pull skip them.
         let known = known.to_vec();
         let (memories, skills, left, digest) = encryption.blocking(move |context| {
             let projects = memories.iter().map(|row| row.project.as_str())
                 .chain(skills.iter().map(|row| row.project.as_str()));
             let names = context.learn_names(projects, &known)?;
+            let memories = context.without_unreadable(memories, "memory rows", |context, row| {
+                context.unreadable_memory_named(&names, row)
+            });
+            let skills = context.without_unreadable(skills, "skill versions", |context, row| {
+                context.unreadable_skill_named(&names, row)
+            });
             let (left_memories, memories): (Vec<Memory>, Vec<Memory>) =
                 memories.into_iter().partition(|row| context.leaves(&names, &row.project));
             let (left_skills, skills): (Vec<Skill>, Vec<Skill>) =
