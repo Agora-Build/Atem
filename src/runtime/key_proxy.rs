@@ -245,7 +245,7 @@ pub struct KeyProxy {
 }
 
 impl KeyProxy {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -259,7 +259,7 @@ impl KeyProxy {
     }
 
     /// Stops the proxy and waits until the listener and connections are gone.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub async fn shutdown(self) {
         let KeyProxy { stop, task, .. } = self;
         drop(stop);
