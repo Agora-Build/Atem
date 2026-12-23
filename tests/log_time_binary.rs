@@ -102,11 +102,16 @@ fn a_killed_runtime_leaves_its_lines_prefixed_and_no_prefixer_or_lock() {
     }
     // The prefixer ends once the runtime is gone.
     assert!(
-        within(10, || !std::path::Path::new(&format!(
-            "/proc/{}",
-            prefixers[0]
-        ))
-        .exists()),
+        within(10, || {
+            // Gone: no /proc entry, or a zombie (a container whose PID 1
+            // doesn't reap leaves one; it runs nothing).
+            match std::fs::read_to_string(format!("/proc/{}/stat", prefixers[0])) {
+                Err(_) => true,
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            }
+        }),
         "the prefixer {} still runs",
         prefixers[0]
     );

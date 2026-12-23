@@ -62,7 +62,10 @@ pub struct BackupJob {
     /// Kids of the job's the newest committed `k_backup` doesn't list that
     /// it lists again, after that backup's kids (never first, never also
     /// pruned): a kid an earlier backup listed and a rollback dropped
-    /// (#234 7964779752), never one an `on` retired. Empty: none.
+    /// (#234 7964779752), never one an `on` retired. Empty: none. The
+    /// writer can't see an `on`, so the app drops a kid from `relist` once
+    /// an `on` has retired it, and from any saved or resumed job too: a
+    /// stale `relist` would re-list the kid after another device pruned it.
     pub relist: Vec<String>,
     /// The kit's recovery key (current or pending).
     pub kit: PublicKey,
@@ -161,8 +164,11 @@ pub enum SavedEntry {
     /// Another entry holds `seq`, or the log goes on from another head than
     /// the one it was built on: it never commits.
     Lost { seq: u64 },
-    /// The log still ends at the head it was built on: it never landed, or
-    /// its answer was lost. Any entry drafted now takes `seq` too.
+    /// The log still ends at the head it was built on. After a fresh full
+    /// fetch the entry did not commit (an append either committed or it
+    /// didn't). Fetch again right before redrafting, and ask again if the
+    /// log has moved. The one residual: an old append still in flight that
+    /// lands after the fetch.
     Unanswered { seq: u64 },
     /// The log is behind the head it was built on: fetch the relay's log
     /// first.

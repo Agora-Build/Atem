@@ -618,7 +618,10 @@ perform each `BackupStep` and feed the answer back:
 - `relist`: kids of `kids` the newest committed `k_backup` doesn't list
   that the job lists again, after that backup's kids: a kid an earlier
   backup listed and a rollback dropped, never one an `on` retired (`[]`:
-  none). Never first, never also pruned (`k_backup_bad_relist`).
+  none). Never first, never also pruned (`k_backup_bad_relist`). The
+  writer can't see an `on`: the app drops a kid from `relist` once an `on`
+  has retired it, in a saved or resumed job too, or a stale job would
+  re-list a kid another device pruned.
 
 **Never a rollback** (#234 7964779752): each seal is re-based on the
 newest committed `k_backup` the writer's log holds then, at the start and
@@ -680,8 +683,7 @@ account).
 `resume` refuses). Its body's kids were never checked against the newest
 committed `k_backup`, so resending it could commit exactly the rollback
 the re-basing prevents (#234 7964779752). **Never resend its bytes**,
-neither the envelope nor the entry, whatever R9.4 rule 4 would say about
-an unanswered append. Instead:
+neither the envelope nor the entry. Instead:
 
 1. Fetch the relay's log and verify it into the app's `MembershipLog` up
    to the relay's head (`extend`), so the answer below is against what
@@ -694,14 +696,11 @@ an unanswered append. Instead:
    - `lost{seq}`: another entry holds `seq` (or the log goes on from
      another head): it never commits.
    - `unsigned`, `nothing`: it was never signed, so never sent.
-   - `unanswered{seq}`: the log still ends at the head it was built on:
-     it never landed, or its answer was lost. Any entry drafted now takes
-     `seq` too, a sibling of the unanswered one. Drafting it anyway is the
-     one allowed exception to rule 4, for a refused earlier-build state
-     only: only a relay that kept the unanswered bytes can then show both,
-     and hosts that see both freeze (R9.4's availability cost, never a
-     wrong commit). Prefer waiting until the log moves past `seq` if
-     another device is about to write.
+   - `unanswered{seq}`: the log still ends at the head it was built on.
+     After the fresh full fetch of step 1, the entry did not commit (an
+     append either committed or it didn't). Fetch again right before
+     redrafting, and if the log has moved, ask again. The one residual is
+     an old append still in flight that lands after that fetch.
    - `behind`: the log is behind the head the entry was built on: fetch
      further, then ask again.
 3. Delete the saved state in every case, then `start` a new writer: it

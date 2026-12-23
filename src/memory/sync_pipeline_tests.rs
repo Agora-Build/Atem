@@ -2673,13 +2673,13 @@ async fn a_vault_over_the_cap_is_resealed_in_calls_that_each_carry_its_summary()
     vault.verify_encryption_migration().await.unwrap();
 }
 
-/// A call refused midway, an unknown version (`404`) or a body too large
-/// (`413`), fails the pass: the calls before it stay re-sealed, nothing
-/// after it is sent. The next pass leaves out what is already under the
-/// kid and finishes.
+/// A call refused midway as an unknown version (`404`) fails the pass: the
+/// calls before it stay re-sealed, nothing after it is sent. The next pass
+/// leaves out what is already under the kid and finishes. (A `413` on a
+/// multi-entry call goes again in smaller calls: the next test.)
 #[tokio::test]
 async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
-    for status in [404, 413] {
+    for status in [404] {
         let dir = tempfile::tempdir().unwrap();
         let mut device = rotating_device(dir.path());
         let rows: Vec<(u32, u32, usize)> = (1..=20).map(|n| (n, 1, 120 << 10)).collect();
@@ -4700,4 +4700,37 @@ async fn an_unverified_device_syncs_nothing_and_sends_once_verified() {
             .content
             .starts_with(&format!("e1.{KID}."))
     );
+}
+
+/// A multi-entry call the relay refuses as too large (`413`, a Station with a
+/// smaller cap than the budget assumes) goes again in calls of half its
+/// bytes, as memory and skill POSTs do (follow-up to the review of #313,
+/// N-3): the pass finishes and every version is under the kid once.
+#[tokio::test]
+async fn a_multi_entry_call_refused_as_too_large_goes_again_in_smaller_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = rotating_device(dir.path());
+    let rows: Vec<(u32, u32, usize)> = (1..=20).map(|n| (n, 1, 120 << 10)).collect();
+    let vaults = seed_vault(&device, &rows);
+    rotate(&mut device);
+    let fail = Arc::new(Mutex::new(Some((2, 413))));
+    let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
+    let vault = vault_client(&base, &device, device.agent.clone());
+    vault.migrate_encryption().await.unwrap();
+    let bodies = rewrite_bodies(&log);
+    let first = rows_of(&bodies[0]).len();
+    let refused = rows_of(&bodies[1]);
+    assert!(refused.len() > 1);
+    // The refused call's versions come again, in smaller calls, in order.
+    let again: Vec<(u64, u64)> = bodies[2..]
+        .iter()
+        .flat_map(rows_of)
+        .take(refused.len())
+        .collect();
+    assert_eq!(again, refused);
+    assert!(rows_of(&bodies[2]).len() < refused.len());
+    let all: Vec<(u64, u64)> = rows.iter().map(|&(n, v, _)| (n as u64, v as u64)).collect();
+    assert_eq!(under_kid(&vaults, KID), all);
+    assert!(first >= 1);
+    vault.verify_encryption_migration().await.unwrap();
 }
