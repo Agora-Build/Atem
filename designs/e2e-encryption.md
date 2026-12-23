@@ -3250,6 +3250,17 @@ reading).
     and it never opens again, so a relay replaying old ciphertext can
     stall no rotation.
 
+  A memory row or skill version whose project hash is under such a kid is
+  dropped the same way, also when the hash is its only sealed field (a
+  fact with empty content, a skill version with no files, as a deleted
+  skill's): no host can ever name that hash, since the kid's `K` is wiped
+  everywhere, so a migration can neither move it nor leave it to a host
+  that can (it isn't counted in `remaining`). Before, such a row reached
+  the rewrite and failed every pass ("encrypted project name is unknown on
+  this Atem"), which blocked a rotation for good once an `on` had applied
+  with rows left behind under the kid it retired. The content hash is
+  computed again from the opened content, so its kid doesn't count.
+
   Every other listed kid that doesn't open stops the pull and fails a
   migration, as before: one whose `K` the host lacks, and one the agent
   retires only failing closed (the floor not reading, or rebuilt after
@@ -3424,7 +3435,12 @@ rest (built):
   under a listed kid this host doesn't hold isn't left: it fails the pass,
   as any row under that kid does (its content can't be opened either),
   with the way to get the key, never counted as a project this host never
-  used (`EncryptionContext::leaves`).
+  used (`EncryptionContext::leaves`). Nor is a row whose project hash is
+  under a kid the list doesn't name or an applied `on` retired: no host
+  can name it, so it is dropped unread, never counted ("A row under a
+  retired or unlisted kid", above). A rewrite that still meets a hash it
+  can't name fails naming the hash's kid ("encrypted project name is
+  unknown on this Atem (a project hash under <kid>); …").
 - The read-back counts the rows it finds so (not under the kid, under a
   project it can't name) and checks every other row as before; a row
   already under the kid whose project it can't name is checked, not

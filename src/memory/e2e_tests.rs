@@ -1377,6 +1377,104 @@ async fn a_row_under_a_kid_this_host_lacks_fails_the_pass() {
     assert_eq!(world.relay.lock().unwrap().next_seq, before, "nothing rewritten");
 }
 
+/// The kid the account rotates to after NEW_KID in the leave-behind tests.
+const THIRD_KID: &str = "c0ffee00";
+
+/// The main account's incident (Genie and Truck, `on feb70287` blocked): a
+/// pass under NEW_KID left the rows of ELSEWHERE whole under OLD_KID (this
+/// host can't name that project), a manager's `on` of NEW_KID applied
+/// anyway (the owner's leave-behind), which retired OLD_KID, and the
+/// account rotated on to THIRD_KID. Beside `Elsewhere`'s rows the relay
+/// holds what `other` sealed under OLD_KID for ELSEWHERE with no sealed
+/// field but the project hash: a fact with empty content (`empty_fact`)
+/// and a skill version with no files, a deleted skill (`bare_skill`). The
+/// host is at `enabling` THIRD_KID, its pass due.
+async fn left_behind(empty_fact: bool, bare_skill: bool) -> Elsewhere {
+    let mut world = Elsewhere::new().await;
+    if empty_fact {
+        world.publish(fact("mem-empty", Scope::Project, ELSEWHERE, "", 0));
+    }
+    if bare_skill {
+        let gone = Skill {
+            files: BTreeMap::new(),
+            content_hash: skill_hash(&BTreeMap::new()),
+            deleted: true,
+            ..skill_row("gone", Scope::Project, ELSEWHERE, "", 0)
+        };
+        let mut sealed = world.context(&world.other).encrypt_skills(vec![gone]).unwrap().remove(0);
+        assert!(sealed.files.is_empty() && sealed.project.starts_with(&format!("h1.{OLD_KID}.")), "{sealed:?}");
+        let mut relay = world.relay.lock().unwrap();
+        sealed.seq = relay.next_seq;
+        relay.next_seq += 1;
+        relay.skills.push(sealed);
+    }
+    let extra = u64::from(empty_fact) + u64::from(bare_skill);
+    world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 4 + extra, "ELSEWHERE's rows are left whole");
+    let left = world.knowledge.verify_encryption_migration().await.unwrap();
+    assert_eq!(left, 4 + extra);
+    assert_eq!(world.device.agent.migration_report(NEW_KID, left).unwrap().remaining, 4 + extra);
+    world.device.state(EncryptionMode::On, Some(NEW_KID));
+    let retired = world.device.agent.key_status().unwrap().retired_by_on;
+    assert!(retired.iter().any(|kid| kid == OLD_KID), "the `on` retired OLD_KID: {retired:?}");
+    world.device.set_key(EncryptionMode::Enabling, THIRD_KID, [9; 32]);
+    world
+}
+
+/// A row whose project hash is under a kid an applied `on` retired is
+/// dropped like one whose content is under it, even when the hash is its
+/// only sealed field (a fact with empty content, a skill version with no
+/// files): no host can ever name that hash, since the retired kid's `K` is
+/// wiped everywhere. The pass under THIRD_KID completes with nothing left
+/// and a report (before, such a row reached the rewrite and failed every
+/// pass, unnamed), its read-back passes, a row left whole under OLD_KID is
+/// still skipped as before, the dropped rows stay on the relay as they
+/// were, and a pull drops them too.
+#[tokio::test]
+async fn a_row_whose_project_hash_is_under_a_retired_kid_is_dropped() {
+    use atem_client::account_key::KeyNeed;
+    for (empty_fact, bare_skill) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("empty fact {empty_fact}, bare skill {bare_skill}");
+        let world = left_behind(empty_fact, bare_skill).await;
+        let before = world.relay.lock().unwrap().clone();
+        let rewritten = world.knowledge.migrate_encryption(&[]).await.unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(rewritten.left, 0, "{case}: nothing left: no host could name those rows");
+        let left = world.knowledge.verify_encryption_migration().await.unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(left, 0, "{case}");
+        let report = world.device.agent.migration_report(THIRD_KID, left).unwrap();
+        assert_eq!((report.kid.as_str(), report.remaining), (THIRD_KID, 0), "{case}");
+        assert_eq!(world.device.agent.key_status().unwrap().status.need, Some(KeyNeed::On), "{case}: its `on` is asked");
+        let under = |value: &str| value.is_empty() || value.starts_with(&format!("e1.{THIRD_KID}.")) || value.starts_with(&format!("h1.{THIRD_KID}."));
+        {
+            let relay = world.relay.lock().unwrap();
+            for row in &relay.memories {
+                let was = before.memories.iter().find(|was| was.id == row.id).unwrap();
+                if ["mem-global", "mem-atem"].contains(&row.id.as_str()) {
+                    assert!(under(&row.content) && under(&row.project) && under(&row.content_hash), "{case}: {} moved", row.id);
+                } else {
+                    assert_eq!((&row.project, &row.content, &row.content_hash, row.seq), (&was.project, &was.content, &was.content_hash, was.seq), "{case}: {} as it was", row.id);
+                    assert!(row.project.starts_with(&format!("h1.{OLD_KID}.")), "{case}: {}", row.project);
+                }
+            }
+            for row in &relay.skills {
+                let was = before.skills.iter().find(|was| was.name == row.name).unwrap();
+                if row.name == "lint" {
+                    assert!(under(&row.project) && row.files.keys().all(|path| under(path)), "{case}: lint moved");
+                } else {
+                    assert_eq!((&row.project, &row.files, row.seq), (&was.project, &was.files, was.seq), "{case}: {} as it was", row.name);
+                }
+            }
+        }
+        // A pull drops them too: never kept as unresolved, which no host
+        // could ever resolve.
+        let mut facts: Vec<String> = world.knowledge.pull_memories(0).await.unwrap().into_iter().map(|row| row.id).collect();
+        facts.sort();
+        assert_eq!(facts, ["mem-atem", "mem-global"], "{case}");
+        let skills: Vec<String> = world.knowledge.pull_skills(0).await.unwrap().into_iter().map(|row| row.name).collect();
+        assert_eq!(skills, ["lint"], "{case}");
+    }
+}
+
 /// The directory is written only while the host can seal under the
 /// current kid (Astation's note, #234 7946663809): with a new key whose `K`
 /// it doesn't hold yet, nothing; once it holds it, under that key.

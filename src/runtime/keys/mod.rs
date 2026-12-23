@@ -465,7 +465,7 @@ pub fn status_line(
                     format!("{kid} (a migration to it is due: {NO_RUNTIME})")
                 }
                 (Some(KeyMode::Enabling), Some(failure)) => format!(
-                    "{kid} (migrating to it; the last pass failed {} min ago: {}; tried again in {} min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)",
+                    "{kid} (migrating to it; the last pass failed {} min ago: {}; tried again in {} min; if it keeps failing, re-pair it: atem unpair, then atem pair)",
                     failure.ago_ms / 60_000,
                     crate::memory::unlock::shown(failure.why),
                     failure.retry_in_ms.div_ceil(60_000)

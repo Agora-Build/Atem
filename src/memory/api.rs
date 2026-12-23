@@ -891,7 +891,8 @@ impl KnowledgeClient {
             let kid = kid.clone();
             encryption.blocking(move |context| {
                 // A row the relay served in plain text, or under a retired
-                // or unlisted kid, is never read (the migration skipped it).
+                // or unlisted kid (its content, files or project hash), is
+                // never read (the migration skipped it) nor counted.
                 let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(row)).collect();
                 let names = context.project_names()?;
                 let (left, page): (Vec<Memory>, Vec<Memory>) = page.into_iter().partition(|row| {
@@ -1001,7 +1002,8 @@ impl KnowledgeClient {
         }
         // Only rows sealed under an older listed kid that isn't retired are
         // sealed again: a row the relay served in plain text, or under a
-        // retired or unlisted kid, is skipped, never read or sealed
+        // retired or unlisted kid (its content, files or project hash: no
+        // host can ever name such a hash), is skipped, never read or sealed
         // (encryption is the only mode), and one already under the counting
         // kid is left as it is (re-review 2 of PR B, I-1 (a): a rewrite gets
         // a fresh `seq` every host pulls again). The read-back checks the
