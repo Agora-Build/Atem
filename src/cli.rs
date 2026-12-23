@@ -108,6 +108,9 @@ pub enum Commands {
     /// Runs the cred agent (started automatically when keys are needed)
     #[command(hide = true)]
     CredAgent,
+    /// Prefixes each line of stdin with a UTC time (a daemon's log writer)
+    #[command(hide = true)]
+    LogPrefix,
     /// Atem's runtime (agent sessions, the Astation link): `atem runtime start` or `atem runtime restart`
     Runtime {
         #[command(subcommand)]
@@ -1281,6 +1284,11 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         Commands::Cred { command } => crate::memory::unlock::handle_cred(command).await,
         // `main` runs the cred agent itself, on its own one-thread runtime
         // (agent_socket::cred_agent_main), so it never gets here on Unix.
+        Commands::LogPrefix => {
+            #[cfg(unix)]
+            crate::log_time::run_prefixer();
+            Ok(())
+        }
         Commands::CredAgent => {
             #[cfg(unix)]
             {

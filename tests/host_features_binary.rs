@@ -1442,6 +1442,8 @@ fn a_revoked_service_removed_from_the_device_list_lets_an_opted_out_host_run_v1(
         rig.runtime_log()
             .lines()
             .rfind(|l| l.contains("atem runtime: delegated host work: "))
+            // A line starts with its UTC time.
+            .and_then(|l| l.split_once(' ').map(|(_, rest)| rest))
             == Some(
                 "atem runtime: delegated host work: off (not opted in; nothing kept from an earlier opt-in)",
             )

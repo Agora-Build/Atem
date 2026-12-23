@@ -416,7 +416,12 @@ impl Rig {
     pub fn custody_lines(&self) -> Vec<String> {
         self.runtime_log()
             .lines()
-            .filter_map(|l| l.strip_prefix("atem runtime: unlock custody: "))
+            // Each line starts with a UTC time (`2026-12-22T19:14:01.520Z `).
+            .filter_map(|l| {
+                l.split_once(' ')
+                    .map_or(l, |(_, rest)| rest)
+                    .strip_prefix("atem runtime: unlock custody: ")
+            })
             .map(str::to_string)
             .collect()
     }

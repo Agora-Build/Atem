@@ -36,7 +36,7 @@ set -euo pipefail
 SHARD_1=(runtime_fixtures_binary service_suspended_binary r9_push_binary
          r9_multi_device_binary host_features_binary host_mail_binary native_mail_binary
          r9_services_binary custody_unlock_binary r9_two_hosts_binary membership_binary
-         worker_binary runtime_build_binary keys_binary)
+         worker_binary runtime_build_binary keys_binary log_time_binary)
 SHARD_2=(control_feed_binary host_work_binary delegated_binary custody_binary collab_binary
          r9_revoked_binary cred_read_binary host_senders_binary custody_plumbing_binary)
 SHARDS=2

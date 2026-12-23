@@ -170,6 +170,9 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
         std::process::id(),
         files.socket.display()
     );
+    // Debug builds: the runtime is killed right after its first line
+    // (tests/log_time_binary.rs: the line must still reach the log).
+    test_hooks::crash_point("crash_after_listening", "right after its listening line");
     let paths =
         adopt::WorkerPaths::new(&state_dir(&config_dir), std::env::var_os("XDG_RUNTIME_DIR"))?;
     // Chat directories of workers that are gone (a live worker's names its pid).
