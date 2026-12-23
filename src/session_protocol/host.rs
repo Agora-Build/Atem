@@ -1219,11 +1219,6 @@ impl<J: Journal> SessionHost<J> {
         &mut self.journal
     }
 
-    /// The journal back, to build a host with another context over it.
-    pub fn into_journal(self) -> J {
-        self.journal
-    }
-
     /// The durable lease-epoch floor of `session_id` (0 when none was reserved).
     pub fn lease_floor(&self, session_id: &str) -> u64 {
         self.lease_floors.get(session_id).copied().unwrap_or(0)
