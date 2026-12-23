@@ -825,7 +825,8 @@ fn fence_error(reason: FenceReason) -> SessionError {
     }
 }
 
-/// The family error of a terminal-v1 or chat-v1 request (their r8 shapes).
+/// The detail of a `deny` whose text its principal may not send: the text
+/// needs `prompt` (session-v1 §G, "`message` needs `prompt`").
 const DETAIL_DENY_TEXT: &str = "deny text needs the prompt permission";
 
 /// The `message` of a `deny` approval answer in a session-v1 `submit` of
@@ -849,6 +850,7 @@ fn deny_text_of<'a>(family: &str, data: &'a Value) -> Option<&'a Value> {
     answer.get("message").filter(|m| !m.is_null())
 }
 
+/// The family error of a terminal-v1 or chat-v1 request (their r8 shapes).
 fn family_error(family: &str, data: &Value, code: &str) -> Vec<u8> {
     let body = if family == "agentChat" {
         serde_json::json!({"v": 1, "op": "error", "conversationId": data.get("conversationId"),

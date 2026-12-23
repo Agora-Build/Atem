@@ -395,11 +395,10 @@ exactly this command in this folder, for the rest of this Codex process, kept
 by Atem; later runs of
 the very same command are allowed without asking and show as "auto allowed",
 and the rule can be revoked from Astation) or **Deny** (with an optional
-note for the agent). **Planned (owner decision 2026-11-08), not implemented:**
-the note is accepted only from a device or service that may also send prompts
-(your own devices with control can; a service scoped to approvals only
-denies without text), because the agent presents it to the model as your
-reason.
+note for the agent). The note is accepted only from a device or service
+that may also send prompts (your own devices with control can; a service
+scoped to approvals only denies without text), because the agent presents it
+to the model as your reason.
 Answering needs no control of the session: any of your devices that can
 control it answers, whoever is typing, and the first answer wins. The
 finished card shows how it ended. The terminal can
