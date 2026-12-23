@@ -1804,6 +1804,15 @@ fn log_hourly(store: &Store, key: &str, line: &str) {
     eprintln!("{line}");
 }
 
+/// Whether the time `store` keeps at `key` is less than `secs` ago. A time
+/// ahead of the clock (set back since) counts as stale, so it never spares
+/// a read until the clock catches up.
+fn within(store: &Store, key: &str, secs: i64) -> bool {
+    now_secs()
+        .checked_sub(store.get_state(key).unwrap_or(0))
+        .is_some_and(|age| (0..secs).contains(&age))
+}
+
 /// The project-name directory in one sync (`SyncOptions::directory`).
 struct DirectorySync {
     vault: crate::vault_client::VaultClient,
@@ -1828,8 +1837,7 @@ impl DirectorySync {
         // reads at once); the publish rule below still applies.
         let (set, set_at) = directory_unresolved_keys(&context.data_account, &kid);
         let set_value = unresolved_value(&unresolved);
-        let spared = store.get_state(&set).unwrap_or(0) == set_value
-            && now_secs().saturating_sub(store.get_state(&set_at).unwrap_or(0)) < DIRECTORY_UNRESOLVED_SECS;
+        let spared = store.get_state(&set).unwrap_or(0) == set_value && within(store, &set_at, DIRECTORY_UNRESOLVED_SECS);
         let unresolved = !unresolved.is_empty() && !spared;
         if !unresolved {
             if !context.can_seal() {
@@ -1837,7 +1845,7 @@ impl DirectorySync {
             }
             let digest = context.blocking(|context| context.recorded_digest()).await.ok()?;
             let (mark, at) = directory_mark_keys(&context.data_account, &kid);
-            let fresh = now_secs().saturating_sub(store.get_state(&at).unwrap_or(0)) < DIRECTORY_MARK_SECS;
+            let fresh = within(store, &at, DIRECTORY_MARK_SECS);
             if fresh && store.get_state(&mark).unwrap_or(0) == directory_mark_value(&digest) {
                 return None;
             }

@@ -4734,3 +4734,19 @@ async fn a_multi_entry_call_refused_as_too_large_goes_again_in_smaller_calls() {
     assert!(first >= 1);
     vault.verify_encryption_migration().await.unwrap();
 }
+
+/// A stored time ahead of the clock (the clock set back since) spares no
+/// directory read: it counts as stale, not as fresh until the clock catches
+/// up.
+#[test]
+fn a_time_ahead_of_the_clock_is_stale() {
+    let store = Store::open_in_memory().unwrap();
+    let now = crate::memory::model::now_secs();
+    store.set_state("t", now - 10).unwrap();
+    assert!(super::within(&store, "t", 3600));
+    store.set_state("t", now - 7200).unwrap();
+    assert!(!super::within(&store, "t", 3600));
+    store.set_state("t", now + 7200).unwrap();
+    assert!(!super::within(&store, "t", 3600));
+    assert!(!super::within(&store, "missing", 3600));
+}
