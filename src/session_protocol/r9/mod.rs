@@ -49,6 +49,8 @@ pub mod envelope;
 #[cfg(test)]
 mod fixtures_tests;
 #[cfg(test)]
+mod deny_text_tests;
+#[cfg(test)]
 mod hold_tests;
 pub mod host_enc;
 #[cfg(test)]
@@ -821,6 +823,31 @@ fn fence_error(reason: FenceReason) -> SessionError {
         FenceReason::Frozen => error(code::ACCOUNT_FROZEN, None, None),
         FenceReason::NotRecorded => error(code::BUSY, None, Some(DETAIL_NOT_RECORDED)),
     }
+}
+
+/// The detail of a `deny` whose text its principal may not send: the text
+/// needs `prompt` (session-v1 §G, "`message` needs `prompt`").
+const DETAIL_DENY_TEXT: &str = "deny text needs the prompt permission";
+
+/// The `message` of a `deny` approval answer in a session-v1 `submit` of
+/// kind `approval` or a chat-v1 `submit` with `approval`, as received.
+fn deny_text_of<'a>(family: &str, data: &'a Value) -> Option<&'a Value> {
+    let answer = match family {
+        "session"
+            if data.get("op").and_then(Value::as_str) == Some("submit")
+                && data.get("kind").and_then(Value::as_str) == Some("approval") =>
+        {
+            data.get("payload")?
+        }
+        "agentChat" if data.get("op").and_then(Value::as_str) == Some("submit") => {
+            data.get("approval")?
+        }
+        _ => return None,
+    };
+    if answer.get("decision").and_then(Value::as_str) != Some("deny") {
+        return None;
+    }
+    answer.get("message").filter(|m| !m.is_null())
 }
 
 /// The family error of a terminal-v1 or chat-v1 request (their r8 shapes).
@@ -2563,6 +2590,14 @@ impl R9Host {
         };
         if let Err(denied) = verdict {
             refuse(self, denied.code(), None);
+            return Vec::new();
+        }
+        // Owner decision 2026-11-08 (#129): a deny's text reaches the agent
+        // as the denial reason, so only a principal that also holds
+        // `prompt` may attach one. Refused, not dropped, after the op
+        // scope check; nothing is recorded and the approval stays pending.
+        if deny_text_of(&family, &data).is_some() && !authority.allows(Need::Op(Op::Prompt)) {
+            refuse(self, code::INVALID_REQUEST, Some(DETAIL_DENY_TEXT));
             return Vec::new();
         }
         if family == "session" {

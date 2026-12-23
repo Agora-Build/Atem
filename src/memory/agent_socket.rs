@@ -3380,6 +3380,16 @@ mod tests {
         )
     }
 
+    /// The agent's log once it holds `line`, or as it is after `eventually`
+    /// gave up. The agent's lines reach the file through its `atem
+    /// log-prefix` process (src/log_time.rs), which can write them after the
+    /// agent has exited: slowly on a loaded runner, under Rosetta most of all.
+    pub(super) fn log_with(path: &Path, line: &str) -> String {
+        let read = || std::fs::read_to_string(path).unwrap_or_default();
+        eventually(|| read().contains(line));
+        read()
+    }
+
     /// Polls `done` every 100 ms for up to 30 seconds: a fresh `atem
     /// cred-agent` process on a loaded CI runner (the whole suite in
     /// parallel) can take more than five to answer. It returns as soon as
@@ -3420,7 +3430,7 @@ mod tests {
             "",
             "a clean exit clears its pid"
         );
-        let log = std::fs::read_to_string(dir.path().join("a.log")).unwrap();
+        let log = log_with(&dir.path().join("a.log"), "exiting");
         assert!(log.contains("exiting"), "{log}");
     }
 
@@ -3772,7 +3782,7 @@ mod tests {
             "the second agent kept running"
         );
         assert!(!sock(&run_b).exists());
-        let log = std::fs::read_to_string(dir.path().join("b.log")).unwrap();
+        let log = log_with(&dir.path().join("b.log"), "already running");
         assert!(log.contains("already running"), "{log}");
         // A client from the second session finds the first agent through
         // the socket path it recorded, and starts no other.

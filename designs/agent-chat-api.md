@@ -540,7 +540,7 @@ A `kind:"approval"` submission, from chat with `approval` in place of `text`:
   `always_rules`), `deny` (optional `message`, <= 512 bytes, handed to the agent
   with the denial). `rule_id` only with `allow_always`; `message` only with
   `deny`; anything else is refused. A submit carries `text` or `approval`, never both.
-  **Planned (owner decision 2026-11-08), not implemented:** `message` is
+  `message` (owner decision 2026-11-08, #129) is
   accepted only from a principal that also holds `prompt` (a native member
   with `control`, a service or browser grant with `prompt` in its ops);
   from any other it is refused `invalid_request`, nothing recorded, the

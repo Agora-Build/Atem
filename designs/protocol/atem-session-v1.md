@@ -1622,14 +1622,13 @@ moves it.
   as for `approval_rule_revoke` (r7.3): a stale epoch or someone else's
   isn't refused. chat-v1 answers (`submit` with `approval`) follow the same
   rules.
-- **Planned (owner decision 2026-11-08), not implemented: `message` needs
-  `prompt`.** The text of a `deny` reaches the agent as the denial reason (the
+- **`message` needs `prompt`** (owner decision 2026-11-08, #129). The text of a `deny` reaches the agent as the denial reason (the
   hook prints `{"behavior":"deny","message":…}`, and Claude Code shows the
-  model that message: [account-trust.md](../account-trust.md) §6a). Today any
-  principal that may answer approvals can attach up to 512 bytes of its own
-  words, including one that holds `approval` but not `prompt` (a scoped
-  service, a browser grant), which turns approvals into a prompt channel.
-  Planned: a `deny` carrying `message` is admitted only from a principal that
+  model that message: [account-trust.md](../account-trust.md) §6a). Without
+  this rule any principal that may answer approvals could attach up to 512
+  bytes of its own words, including one that holds `approval` but not
+  `prompt` (a scoped service, a browser grant), which would turn approvals
+  into a prompt channel. A `deny` carrying `message` is admitted only from a principal that
   also holds `prompt`: a native member with `control` (it holds every op), a
   service whose `scope.ops` has `prompt`, a browser grant whose `ops` has
   `prompt`. From any other principal the request is refused `invalid_request`,
@@ -1639,9 +1638,9 @@ moves it.
   payload digest covers it, and a sender must not believe its words reached
   the agent. The check sits with the op scope check (R9.6) and comes after
   it, so a principal without `approval` is still `forbidden`; it applies to
-  the session-v1 and the chat-v1 form alike. Clients show no text field to
-  such principals. This touches the scope contract, so it needs Astation's
-  agreement.
+  the session-v1 and the chat-v1 form alike. The refusal's `detail` is `deny
+  text needs the prompt permission` (session `error`). Clients show no text
+  field to such principals.
 - **Admission**, in order: a duplicate `request_id` returns its receipt
   (view only); `control` → `forbidden` (a verified attachment with
   `control`; view-only ones get no card and can't answer); a session that
@@ -3716,8 +3715,7 @@ required), `prompt` (prompt submits, with or without §F acquire),
 `interrupt`, `stop`, `terminal` (terminal input/resize), `approval`
 (§G answers), `rule_revoke`. Lease ops (`acquire`/`renew`/`release`)
 need one of `prompt`, `interrupt`, `stop`, `terminal`. A request outside
-the ops is `forbidden`. **Planned (owner decision 2026-11-08), not
-implemented:** a `deny` with `message` also needs `prompt` (§G, "`message`
+the ops is `forbidden`. A `deny` with `message` also needs `prompt` (§G, "`message`
 needs `prompt`"); without it the request is `invalid_request`.
 
 **Service scope:** `{"hosts":[host_id] (1–16), "projects"?:["h1.<kid>.<64
