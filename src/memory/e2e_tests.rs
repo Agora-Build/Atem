@@ -32,12 +32,16 @@ pub(crate) struct RelayState {
     /// The vault lists served (`GET /api/vault`): what reading the
     /// project-name directory costs first.
     pub(crate) vault_lists: usize,
+    /// A vault rewrite call over this many body bytes is refused 413.
+    pub(crate) vault_call_limit: Option<usize>,
+    /// The entry count of each `v-test` rewrite call taken or refused, in order.
+    pub(crate) vault_calls: Vec<(usize, bool, usize)>,
 }
 
 impl RelayState {
     /// A relay that stores nothing yet.
     pub(crate) fn empty() -> Self {
-        Self { memories: Vec::new(), skills: Vec::new(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1, vaults: BTreeMap::new(), vault_lists: 0 }
+        Self { memories: Vec::new(), skills: Vec::new(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1, vaults: BTreeMap::new(), vault_lists: 0, vault_call_limit: None, vault_calls: Vec::new() }
     }
 
     pub(crate) fn seeded() -> Self {
@@ -85,6 +89,8 @@ impl RelayState {
             next_seq: 7,
             vaults: BTreeMap::new(),
             vault_lists: 0,
+            vault_call_limit: None,
+            vault_calls: Vec::new(),
         }
     }
 }
@@ -218,10 +224,29 @@ pub(crate) async fn stub_relay(state: Arc<Mutex<RelayState>>) -> String {
                     request.extend_from_slice(&chunk[..count]);
                 }
                 let body = serde_json::from_slice(&request[header_end..]).unwrap_or(Value::Null);
-                let response = handle_request(&state, &method, &path, &body);
+                let mut status = "200 OK";
+                let refused = {
+                    let mut relay = state.lock().unwrap();
+                    let call = method == "POST" && path.starts_with("/api/vault/v-test/encryption?");
+                    let too_big = call
+                        && relay
+                            .vault_call_limit
+                            .is_some_and(|limit| request.len() - header_end > limit);
+                    if call {
+                        let entries = body["entries"].as_array().map_or(0, Vec::len);
+                        relay.vault_calls.push((entries, too_big, request.len() - header_end));
+                    }
+                    too_big
+                };
+                let response = if refused {
+                    status = "413 Payload Too Large";
+                    json!({"error": "too large"})
+                } else {
+                    handle_request(&state, &method, &path, &body)
+                };
                 let text = response.to_string();
                 let wire = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     text.len(),
                     text
                 );
@@ -385,6 +410,49 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
         return json!({"ok": true});
     }
     panic!("unexpected relay request: {method} {path} {body}");
+}
+
+#[tokio::test]
+async fn a_vault_call_the_relay_refuses_as_too_large_goes_again_in_smaller_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(directory.path());
+    let relay_state = Arc::new(Mutex::new(sealed_relay(&mut device)));
+    let base = stub_relay(relay_state.clone()).await;
+    let (_, vault) = clients(&base, &device);
+    device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
+
+    // What the whole vault costs in one call.
+    vault.migrate_encryption().await.unwrap();
+    let whole = {
+        let mut relay = relay_state.lock().unwrap();
+        assert_eq!(relay.vault_calls.len(), 1);
+        assert_eq!(relay.vault_calls[0].0, 3);
+        let whole = relay.vault_calls[0].2;
+        relay.vault_calls.clear();
+        whole
+    };
+    // A new kid makes every entry owed again.
+    device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    // The relay takes a little less than that: the call is cut and goes again.
+    relay_state.lock().unwrap().vault_call_limit = Some(whole - 1);
+    vault.migrate_encryption().await.unwrap();
+    {
+    let relay = relay_state.lock().unwrap();
+    assert_eq!(relay.vault_calls.first().map(|c| (c.0, c.1)), Some((3, true)), "{:?}", relay.vault_calls);
+    assert!(relay.vault_calls.iter().filter(|call| !call.1).all(|call| call.0 <= 2));
+    assert_eq!(relay.vault_calls.iter().filter(|call| !call.1).map(|call| call.0).sum::<usize>(), 3);
+    {
+        let envelope = format!("e1.{NEW_KID}.");
+        assert!(relay.vault_summary.starts_with(&envelope));
+        assert!(relay.vault_entries.iter().all(|entry| entry["content"].as_str().unwrap().starts_with(&envelope)));
+    }
+    }
+
+    // One entry version alone refused: the error names it, as before.
+    relay_state.lock().unwrap().vault_call_limit = Some(0);
+    device.set_key(EncryptionMode::Enabling, "76543210", [9; 32]);
+    let error = format!("{:#}", vault.migrate_encryption().await.unwrap_err());
+    assert!(error.contains("too large for the relay to re-seal"), "{error}");
 }
 
 #[tokio::test]
@@ -820,6 +888,8 @@ impl Elsewhere {
             next_seq: 8,
             vaults: BTreeMap::new(),
             vault_lists: 0,
+            vault_call_limit: None,
+            vault_calls: Vec::new(),
         }));
         let base = stub_relay(relay.clone()).await;
         let (knowledge, _) = clients(&base, &device);
@@ -1252,6 +1322,41 @@ async fn a_sync_reads_the_directory_only_when_it_can_serve() {
     let before = lists();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
     assert_eq!(lists(), before);
+}
+
+/// A hash no host can name stays unresolved for good: its directory read is
+/// spared an hour while the unresolved set is unchanged (follow-up to the
+/// review of #312, N2); a changed set reads at once.
+#[tokio::test]
+async fn an_unchanged_unresolved_set_reads_the_directory_at_most_once_an_hour() {
+    let world = Elsewhere::new().await;
+    world.sync_in(ATEM_PROJECT).await;
+    assert!(!world.store.unresolved_projects().unwrap().is_empty());
+    let context = world.context(&world.device);
+    let (account, kid) = (context.data_account.clone(), context.kid.clone().unwrap());
+    let lists = || world.relay.lock().unwrap().vault_lists;
+    let sync = || world.sync_with_directory(&world.device, &world.store, "home", Some(world.checkout(ATEM_PROJECT)));
+    let before = lists();
+    sync().await;
+    assert!(lists() > before, "the first sync reads the directory");
+    // Everything it records is published by now: only the unresolved set
+    // could ask for a read.
+    sync().await;
+    let settled = lists();
+    sync().await;
+    assert_eq!(lists(), settled, "an unchanged set, read within the hour: no directory request");
+    // An hour later: read again.
+    let at = format!("directory_unresolved_at:{account}:{kid}");
+    world.store.set_state(&at, crate::memory::model::now_secs() - 3601).unwrap();
+    sync().await;
+    assert!(lists() > settled, "an hour on, the set is read again");
+    let settled = lists();
+    sync().await;
+    assert_eq!(lists(), settled);
+    // A changed set reads at once.
+    world.store.set_state(&format!("directory_unresolved:{account}:{kid}"), 1).unwrap();
+    sync().await;
+    assert!(lists() > settled, "a changed set reads at once");
 }
 
 /// A row under a listed kid this host doesn't hold isn't counted as a

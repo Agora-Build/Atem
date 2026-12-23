@@ -475,7 +475,8 @@ impl KBackupWriter {
     /// newest committed `k_backup` dropped on purpose (trailing ones after
     /// its current kid, retired by an `on`). `relist`: kids of `kids` the
     /// newest committed `k_backup` doesn't list that it lists again, after
-    /// that backup's kids (a kid a rollback dropped); any other later kid
+    /// that backup's kids (a kid a rollback dropped; the app drops a kid
+    /// from `relist` once an `on` retired it); any other later kid
     /// of `kids` that backup doesn't list is not sealed. Each `Seal` step
     /// names the kids to seal, the job re-based on the newest committed
     /// `k_backup`; one it must keep that isn't in `kids` fails the job

@@ -516,16 +516,32 @@ impl VaultClient {
         // the other vaults go on, and the pass fails at the end with the
         // first such refusal. Any other failure stops the pass at once.
         let post = |vault_id: String, calls: Vec<Value>, prepared_ahead: bool| async move {
-            for (index, body) in calls.into_iter().enumerate() {
+            let mut calls: std::collections::VecDeque<Value> = calls.into();
+            let mut index = 0;
+            while let Some(body) = calls.pop_front() {
                 if prepared_ahead || index > 0 {
                     encryption
                         .blocking(|encryption| encryption.confirm_current())
                         .await?;
                 }
-                if let Err(error) = self.rewrite_call(&vault_id, body).await {
+                index += 1;
+                if let Err(error) = self.rewrite_call(&vault_id, body.clone()).await {
                     let too_large = error.downcast_ref::<VaultStatus>().is_some_and(|answer| {
                         answer.status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
                     });
+                    let entries = body["entries"].as_array().cloned().unwrap_or_default();
+                    // The route takes less than the budget assumes: a call of
+                    // several entry versions goes again in calls of half its
+                    // bytes (as memory and skill POSTs do); one that can't be
+                    // cut further ends its vault.
+                    if too_large && entries.len() > 1 {
+                        let half = crate::memory::api::json_len(&body) / 2;
+                        let summary = body["summary"].as_str().unwrap_or_default();
+                        for call in rewrite_calls(summary, entries, half).into_iter().rev() {
+                            calls.push_front(call);
+                        }
+                        continue;
+                    }
                     return if too_large {
                         Ok(Some(error))
                     } else {

@@ -1745,6 +1745,32 @@ const DIRECTORY_MARK: &str = "directory_mark";
 /// removed or rolled back is found again.
 const DIRECTORY_MARK_SECS: i64 = 24 * 60 * 60;
 
+/// How long an unchanged set of unresolved project hashes is spared the
+/// directory read after one: an hour. A hash no host can name stays unresolved
+/// for good, and would otherwise cost every sync the read.
+const DIRECTORY_UNRESOLVED_SECS: i64 = 60 * 60;
+
+/// The store's keys for the last directory read made for an unresolved set:
+/// its digest and when (`directory_unresolved:<account>:<kid>`, `…_at:…`).
+fn directory_unresolved_keys(account: &str, kid: &str) -> (String, String) {
+    (
+        format!("directory_unresolved:{account}:{kid}"),
+        format!("directory_unresolved_at:{account}:{kid}"),
+    )
+}
+
+/// An unresolved set as the store keeps it: the first 8 bytes of the digest
+/// of its sorted hashes, never 0.
+fn unresolved_value(hashes: &[String]) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let digest = Sha256::digest(sorted.join("\n").as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(first) | 1
+}
+
 /// The store's key for a directory line's last time (`log_hourly`).
 const DIRECTORY_LOG: &str = "directory_log";
 
@@ -1778,6 +1804,15 @@ fn log_hourly(store: &Store, key: &str, line: &str) {
     eprintln!("{line}");
 }
 
+/// Whether the time `store` keeps at `key` is less than `secs` ago. A time
+/// ahead of the clock (set back since) counts as stale, so it never spares
+/// a read until the clock catches up.
+fn within(store: &Store, key: &str, secs: i64) -> bool {
+    now_secs()
+        .checked_sub(store.get_state(key).unwrap_or(0))
+        .is_some_and(|age| (0..secs).contains(&age))
+}
+
 /// The project-name directory in one sync (`SyncOptions::directory`).
 struct DirectorySync {
     vault: crate::vault_client::VaultClient,
@@ -1793,23 +1828,34 @@ impl DirectorySync {
     /// doesn't show published (`directory_mark`). Otherwise none, at no
     /// request (the tests' plain baseline, a state that seals nothing, a
     /// read that failed: logged, and the sync goes on, as always too).
-    async fn start(store: &Store, client: &KnowledgeClient, unresolved: bool) -> Option<DirectorySync> {
+    async fn start(store: &Store, client: &KnowledgeClient, unresolved: Vec<String>) -> Option<DirectorySync> {
         let vault = client.vault()?;
         let context = vault.context().await.ok()?;
         let kid = context.kid.clone().filter(|_| context.should_encrypt())?;
+        // An unresolved set the directory was read for less than an hour ago
+        // and that hasn't changed since doesn't read it again (a changed set
+        // reads at once); the publish rule below still applies.
+        let (set, set_at) = directory_unresolved_keys(&context.data_account, &kid);
+        let set_value = unresolved_value(&unresolved);
+        let spared = store.get_state(&set).unwrap_or(0) == set_value && within(store, &set_at, DIRECTORY_UNRESOLVED_SECS);
+        let unresolved = !unresolved.is_empty() && !spared;
         if !unresolved {
             if !context.can_seal() {
                 return None;
             }
             let digest = context.blocking(|context| context.recorded_digest()).await.ok()?;
             let (mark, at) = directory_mark_keys(&context.data_account, &kid);
-            let fresh = now_secs().saturating_sub(store.get_state(&at).unwrap_or(0)) < DIRECTORY_MARK_SECS;
+            let fresh = within(store, &at, DIRECTORY_MARK_SECS);
             if fresh && store.get_state(&mark).unwrap_or(0) == directory_mark_value(&digest) {
                 return None;
             }
         }
         match Directory::load(&vault).await {
             Ok(directory) => {
+                if unresolved {
+                    let _ = store.set_state(&set, set_value);
+                    let _ = store.set_state(&set_at, now_secs());
+                }
                 for (key, line) in directory.log_lines() {
                     log_hourly(store, &key, &line);
                 }
@@ -1878,8 +1924,7 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
                 pull_all(store, c, &mut out).await?;
             }
             let mut directory = if opts.directory && !out.offline {
-                let unresolved = !store.unresolved_projects()?.is_empty();
-                DirectorySync::start(store, c, unresolved).await
+                DirectorySync::start(store, c, store.unresolved_projects()?).await
             } else {
                 None
             };
