@@ -3139,7 +3139,7 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
                 crate::memory::project_names::remember(&names, &account, resolved.clone()).unwrap();
                 Store::open(&other_writer)
                     .unwrap()
-                    .resolve_projects(&resolved, &[])
+                    .resolve_projects(&resolved, &[], &[])
                     .unwrap();
             }
             keeping(m, p, body)

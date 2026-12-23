@@ -3250,6 +3250,31 @@ reading).
     and it never opens again, so a relay replaying old ciphertext can
     stall no rotation.
 
+  A memory row's or skill version's project hash is judged otherwise: a
+  hash is named by a lookup in `project_names.json`, which keeps every
+  kid's hashes (never pruned at an `on`), so a host that recorded the name
+  still names a hash under a retired kid, and keeps the row: a pull applies
+  it, a migration moves it under the new kid (`replace_memory` makes such
+  rows on purpose: a replaced unresolved fact keeps its old hash, its
+  content under the newer kid). A row is dropped by its project hash only
+  when this host can't name it **and** its kid is one of those above
+  (`EncryptionContext::drops_project`), also when the hash is its only
+  sealed field (a fact with empty content, a skill version with no files,
+  as a deleted skill's): it can never learn the name, since names are
+  learned only by hashing under a kid it holds and hasn't retired, so a
+  migration can neither move it nor leave it (it isn't counted in
+  `remaining`); a host that recorded the name moves it, and the pull brings
+  it back under the new hash. A malformed `h1.<x>.<y>` whose `<x>` isn't
+  listed is dropped the same way (it used to fail the pull as malformed).
+  A pull, a pass and its read-back judge it alike, each with the names it
+  reads. The facts a host stored under such a hash go at its next sync
+  (`Store::resolve_projects`), so it doesn't keep asking the project-name
+  directory for it. Before, such a row reached the rewrite and failed
+  every pass ("encrypted project name is unknown on this Atem"), which
+  blocked a rotation for good once an `on` had applied with rows left
+  behind under the kid it retired. The content hash is computed again from
+  the opened content, so its kid doesn't count.
+
   Every other listed kid that doesn't open stops the pull and fails a
   migration, as before: one whose `K` the host lacks, and one the agent
   retires only failing closed (the floor not reading, or rebuilt after
@@ -3424,7 +3449,15 @@ rest (built):
   under a listed kid this host doesn't hold isn't left: it fails the pass,
   as any row under that kid does (its content can't be opened either),
   with the way to get the key, never counted as a project this host never
-  used (`EncryptionContext::leaves`).
+  used (`EncryptionContext::leaves`). Nor is a row whose project hash it
+  can't name under a kid the list doesn't name or an applied `on` retired:
+  it can never learn that name, so it is dropped unread, never counted (a
+  host that recorded the name moves it; "A row under a retired or unlisted
+  kid", above). A rewrite that still meets a hash it can't name fails
+  naming the hash's kid ("encrypted project name is unknown on this Atem
+  (a project hash under <kid>); …"), or, under a listed kid whose `K` it
+  doesn't hold (or one retired only failing closed), saying it lacks that
+  key ("this host lacks key <kid> …").
 - The read-back counts the rows it finds so (not under the kid, under a
   project it can't name) and checks every other row as before; a row
   already under the kid whose project it can't name is checked, not
@@ -3580,8 +3613,9 @@ Also Atem's, from building the host's side (PR B):
 - the runtime migrates (not `atem cred unlock`): when the counting state
   is `enabling`, the agent holds its `K` and no report is kept, one pass
   at a time, again 10 minutes after a failure (`atem status` says it
-  failed, why, and the way out: a manager signs `on` without this host's
-  report, or the host is paired again); a pass under a kid that moved
+  failed, why, and the way out: if it keeps failing, the host is paired
+  again, `atem unpair`, then `atem pair`; Astation's managers never sign
+  `on` without a host's report); a pass under a kid that moved
   reports nothing; a pass re-seals only what is under an older listed kid
   that isn't retired, skips plain text ([R-18]), and leaves a row, skill
   version or vault field already under the counting kid as it is (no

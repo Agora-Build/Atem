@@ -358,7 +358,7 @@ fn each_memory_key_line() {
             0
         ),
         format!(
-            "{KID} (migrating to it; the last pass failed 3 min ago: the relay refused the session; tried again in 7 min; if it keeps failing, a manager signs on without this host's report, or re-pair it: atem unpair, then atem pair)"
+            "{KID} (migrating to it; the last pass failed 3 min ago: the relay refused the session; tried again in 7 min; if it keeps failing, re-pair it: atem unpair, then atem pair)"
         )
     );
     // What the runtime says while the agent can't be read (review 2 of PR B, I2).

@@ -820,8 +820,14 @@ impl Store {
     /// unpushed edit (seq 0) always has the higher version. Skills under a
     /// `stale` hash are dropped: it can never be named here, and a migration
     /// delivers what is still live again. Memories are kept: the migration
-    /// rewrites each one by id. Held skill versions move and go the same way.
-    pub fn resolve_projects(&self, named: &[(String, String)], stale: &[String]) -> Result<()> {
+    /// rewrites each one by id. But those the relay gave it (seq > 0) under a
+    /// `dropped` hash go too (a kid this host drops: no migration of its own
+    /// moves them, and a pull drops them, so they would stay unresolved for
+    /// good and keep `unresolved_projects` asking the directory hourly); a
+    /// host that names the project migrates them under a fresh seq, and the
+    /// pull brings them back. A local write still queued (seq 0) stays until
+    /// it is pushed. Held skill versions move and go the same way.
+    pub fn resolve_projects(&self, named: &[(String, String)], stale: &[String], dropped: &[String]) -> Result<()> {
         self.in_transaction(|| {
             for (hash, name) in named {
                 self.conn.execute("UPDATE memories SET project = ?2 WHERE project = ?1", params![hash, name])?;
@@ -840,6 +846,9 @@ impl Store {
             for hash in stale {
                 self.conn.execute("DELETE FROM skills WHERE project = ?1", params![hash])?;
                 self.conn.execute("DELETE FROM held_skills WHERE project = ?1", params![hash])?;
+            }
+            for hash in dropped {
+                self.conn.execute("DELETE FROM memories WHERE project = ?1 AND seq > 0", params![hash])?;
             }
             Ok(())
         })
@@ -1116,10 +1125,10 @@ mod tests {
         let left: Vec<(String, i64)> = s.held_skills().unwrap().into_iter().map(|h| (h.name, h.version)).collect();
         assert_eq!(left, vec![("deploy".to_string(), 4), ("lint".to_string(), 1)]);
         // A hash named since moves with its skills; a stale one goes.
-        s.resolve_projects(&[("h1.0123abcd.ff".into(), "github.com/c/d".into())], &[]).unwrap();
+        s.resolve_projects(&[("h1.0123abcd.ff".into(), "github.com/c/d".into())], &[], &[]).unwrap();
         assert!(s.held_skills().unwrap().iter().any(|h| h.name == "lint" && h.project == "github.com/c/d"));
         s.hold_skill(&held("old", "h1.89abcdef.ee", 1)).unwrap();
-        s.resolve_projects(&[], &["h1.89abcdef.ee".into()]).unwrap();
+        s.resolve_projects(&[], &["h1.89abcdef.ee".into()], &[]).unwrap();
         assert!(s.held_skills().unwrap().iter().all(|h| h.name != "old"));
     }
     use crate::memory::model::{content_hash, skill_hash};
@@ -1793,7 +1802,7 @@ mod tests {
         s.put_skill(&Skill { name: "old".into(), ..at(1, 2, STALE) }).unwrap();
         assert_eq!(s.unresolved_projects().unwrap(), vec![UNNAMED.to_string(), STALE.to_string()], "well-formed hashes only");
 
-        s.resolve_projects(&[(UNNAMED.to_string(), "github.com/a/b".to_string())], &[STALE.to_string()]).unwrap();
+        s.resolve_projects(&[(UNNAMED.to_string(), "github.com/a/b".to_string())], &[STALE.to_string()], &[]).unwrap();
         assert_eq!(s.get_memory("mem_a").unwrap().unwrap().project, "github.com/a/b");
         assert_eq!(s.get_memory("mem_c").unwrap().unwrap().project, STALE, "a fact is kept: a migration rewrites it by id");
         assert_eq!(s.get_skill(Scope::Project, "github.com/a/b", "ship").unwrap().unwrap().version, 3);
@@ -1801,6 +1810,32 @@ mod tests {
         assert_eq!(s.get_skill(Scope::Project, "github.com/a/b", "deploy").unwrap().unwrap(), purged, "the purge stays");
         assert!(s.get_skill(Scope::Project, STALE, "old").unwrap().is_none(), "a stale hash's skill is dropped");
         assert!(s.all_skills().unwrap().iter().all(|skill| skill.project == "github.com/a/b"));
+        assert_eq!(s.unresolved_projects().unwrap(), vec![STALE.to_string()]);
+    }
+
+    /// A hash under a kid this host drops (`ProjectNaming::dropped`): the
+    /// facts the relay gave it go too, so the hash leaves
+    /// `unresolved_projects` (no hourly directory read for it for good); a
+    /// local write still queued stays until it is pushed, and a stale hash
+    /// that isn't dropped keeps its facts.
+    #[test]
+    fn facts_under_a_dropped_hash_go() {
+        const DROPPED: &str = "h1.00112233.efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";
+        let s = Store::open_in_memory().unwrap();
+        let at = |id: &str, project: &str, seq| Memory { scope: Scope::Project, project: project.into(), seq, ..mem(id, id) };
+        s.upsert_memory(&at("mem_pulled", DROPPED, 7)).unwrap();
+        s.upsert_memory(&at("mem_queued", DROPPED, 0)).unwrap();
+        s.upsert_memory(&at("mem_stale", STALE, 8)).unwrap();
+        s.put_skill(&Skill { scope: Scope::Project, project: DROPPED.into(), seq: 9, ..skill("ship", 1) }).unwrap();
+        assert_eq!(s.unresolved_projects().unwrap(), vec![DROPPED.to_string(), STALE.to_string()]);
+        s.resolve_projects(&[], &[DROPPED.to_string(), STALE.to_string()], &[DROPPED.to_string()]).unwrap();
+        assert!(s.get_memory("mem_pulled").unwrap().is_none(), "the relay's fact goes");
+        assert!(s.get_memory("mem_queued").unwrap().is_some(), "a queued local write stays until pushed");
+        assert!(s.get_memory("mem_stale").unwrap().is_some(), "a stale hash's fact is kept: a migration rewrites it");
+        assert!(s.all_skills().unwrap().is_empty());
+        s.set_memory_seq("mem_queued", 10).unwrap();
+        s.resolve_projects(&[], &[DROPPED.to_string()], &[DROPPED.to_string()]).unwrap();
+        assert!(s.get_memory("mem_queued").unwrap().is_none(), "once pushed");
         assert_eq!(s.unresolved_projects().unwrap(), vec![STALE.to_string()]);
     }
 
