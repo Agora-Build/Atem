@@ -46,8 +46,7 @@ no `chat-v1` capability.
   view-only one); answering it — allow once, always allow with one of the
   rules Claude itself suggested, or deny with an optional message — is an
   `approval` submission bound to that one prompt and process, under the
-  current lease or taking it with `acquire: true`. **Planned (owner decision
-  2026-11-08), not implemented:** the deny message is accepted only from a
+  current lease or taking it with `acquire: true`. The deny message (owner decision 2026-11-08, #129) is accepted only from a
   principal that also holds `prompt`, since the agent shows it to the model as
   the denial reason (contract §G). The terminal can always
   answer instead (first answer wins), and anything else — a failure, a

@@ -292,8 +292,7 @@ once (built in r9; before it the runtime admitted only the paired Astation).
 
 Since r8 (atem-session appendix §G) any attachment with `control` may answer the
 agent's permission prompts from the chat view or a phone, for the exact pending
-request; the lease is neither needed nor moved. **Planned (owner decision
-2026-11-08), not implemented:** a `deny` may carry its message only from a
+request; the lease is neither needed nor moved. A `deny` may carry its message only from a
 principal that also holds `prompt` (a native member with `control`; a service
 or browser grant only with `prompt` in its ops), because the model sees the
 message as the denial reason; others deny without text (§G). Both agents can take an external allow/deny without simulating keys:
