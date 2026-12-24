@@ -461,7 +461,6 @@ mod tests {
                 rows,
                 cols,
                 generation: "g".into(),
-                self_tags: vec![],
                 worker_build: None,
             },
             restore: String::new(),

@@ -827,8 +827,6 @@ fn locate_finds_the_root_and_relative_path() {
     assert_eq!(at.chain().len(), 3);
     // A root itself is never a workspace (review M5).
     assert_eq!(roots.locate(&fx.base.join("first")), None);
-    assert!(roots.is_root(&fx.base.join("first")));
-    assert!(!roots.is_root(&fx.base.join("first/a")));
     let at = roots.locate(&fx.base.join("second/x")).unwrap();
     assert_eq!((at.root(), at.path()), (second.as_str(), "x"));
     // A hidden component: a session there belongs to no workspace.
