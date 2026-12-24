@@ -9,10 +9,13 @@
 //! ```
 //!
 //! - `entries`: 0 to 1,024; no two entries with the same `ref` share a
-//!   scope. `ref` is a named value's or a connection's reference. `service`
-//!   is only on a named value, by the service rule. `description` is 0 to
-//!   256 bytes with no control or format character. `scopes` are 1 to 64
-//!   scopes, each once, a named value exactly one.
+//!   scope, and an entry with no scope is its `ref`'s only entry. `ref` is a
+//!   named value's or a connection's reference. `service` is only on a
+//!   named value, by the service rule. `description` is 0 to 256 bytes with
+//!   no control or format character. `scopes` are 0 to 64 scopes, each
+//!   once, a named value exactly one. A connection's entry with no scope
+//!   has no row anywhere: every host reads its name and description, and
+//!   none can use it.
 //! - `defaults`: 0 to 256; a service, the `ref` of an entry of that service
 //!   and an optional `project_id`; at most one for each service and
 //!   project, and one for each service with no project.
@@ -30,7 +33,7 @@ use crate::session::wire::is_uuid_v4;
 pub const MAX_LIST_ENTRIES: usize = 1024;
 /// A description is 0 to 256 bytes.
 pub const MAX_DESCRIPTION_BYTES: usize = 256;
-/// An entry names 1 to 64 scopes.
+/// An entry names at most 64 scopes.
 pub const MAX_ENTRY_SCOPES: usize = 64;
 /// The list holds 0 to 256 defaults.
 pub const MAX_DEFAULTS: usize = 256;
@@ -75,11 +78,9 @@ impl Entry {
         }
         let mut sorted: Vec<&Scope> = scopes.iter().collect();
         sorted.sort_unstable();
-        if !(1..=MAX_ENTRY_SCOPES).contains(&scopes.len())
-            || sorted.windows(2).any(|pair| pair[0] == pair[1])
-        {
+        if scopes.len() > MAX_ENTRY_SCOPES || sorted.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(Refusal::malformed(
-                "a names-list entry's scopes are 1 to 64, each once",
+                "a names-list entry's scopes are 0 to 64, each once",
             ));
         }
         if reference.kind() == RefKind::Value && scopes.len() != 1 {
@@ -111,7 +112,8 @@ impl Entry {
         &self.description
     }
 
-    /// Where the credential's rows are.
+    /// Where the credential's rows are; none for a connection that has no
+    /// row anywhere.
     pub fn scopes(&self) -> &[Scope] {
         &self.scopes
     }
@@ -223,6 +225,20 @@ impl NamesList {
         if places.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(Refusal::malformed(
                 "two names-list entries with the same ref share a scope",
+            ));
+        }
+        // By `ref`, an entry with scopes before one with none.
+        let mut unscoped: Vec<(String, bool)> = entries
+            .iter()
+            .map(|e| (e.reference.key(), e.scopes.is_empty()))
+            .collect();
+        unscoped.sort_unstable();
+        if unscoped
+            .windows(2)
+            .any(|pair| pair[0].0 == pair[1].0 && pair[1].1)
+        {
+            return Err(Refusal::malformed(
+                "a names-list entry with no scope is its ref's only entry",
             ));
         }
         if defaults.len() > MAX_DEFAULTS {
@@ -405,7 +421,7 @@ fn read_entry(json: &Json) -> CredResult<Entry> {
     })?;
     if scopes.len() > MAX_ENTRY_SCOPES {
         return Err(Refusal::malformed(
-            "a names-list entry's scopes are 1 to 64, each once",
+            "a names-list entry's scopes are 0 to 64, each once",
         ));
     }
     let scopes = scopes.iter().map(read_scope).collect::<CredResult<_>>()?;
@@ -490,11 +506,15 @@ mod tests {
             ),
             (
                 Entry::new(r("NAME"), None, "", vec![]),
-                "a names-list entry's scopes are 1 to 64, each once",
+                "a named value is in one scope",
             ),
             (
                 Entry::new(r("Agora:dev"), None, "", vec![Scope::Global, Scope::Global]),
-                "a names-list entry's scopes are 1 to 64, each once",
+                "a names-list entry's scopes are 0 to 64, each once",
+            ),
+            (
+                Entry::new(r("Agora:dev"), None, "", vec![Scope::Global; 65]),
+                "a names-list entry's scopes are 0 to 64, each once",
             ),
             (
                 Entry::new(r("NAME"), None, "", vec![Scope::Global, project(PROJECT)]),
@@ -508,6 +528,9 @@ mod tests {
             );
         }
         assert!(Entry::new(r("NAME"), None, &"d".repeat(256), global).is_ok());
+        // A connection with no scope: listed, with no row anywhere.
+        let ticked = Entry::new(r("Agora:dev"), None, "Test calls", vec![]).unwrap();
+        assert!(ticked.scopes().is_empty());
     }
 
     #[test]
@@ -526,6 +549,28 @@ mod tests {
             NamesList::new(shared, vec![]).unwrap_err().reason,
             "two names-list entries with the same ref share a scope"
         );
+        // An entry with no scope is its connection's only entry.
+        let ticked = vec![
+            entry("Agora:dev", None, vec![]),
+            entry("Agora:prod", None, vec![Scope::Global]),
+        ];
+        let list = NamesList::new(ticked, vec![]).unwrap();
+        assert_eq!(list.entry(&r("Agora:dev"), &Scope::Global), None);
+        for beside in [vec![], vec![Scope::Global]] {
+            for first in [true, false] {
+                let mut entries = vec![
+                    entry("Agora:dev", None, vec![]),
+                    entry("agora:dev", None, beside.clone()),
+                ];
+                if !first {
+                    entries.reverse();
+                }
+                assert_eq!(
+                    NamesList::new(entries, vec![]).unwrap_err().reason,
+                    "a names-list entry with no scope is its ref's only entry"
+                );
+            }
+        }
         let entries = || {
             vec![
                 entry("Agora:dev", None, vec![Scope::Global]),
@@ -627,6 +672,16 @@ mod tests {
         let none = list.service_alone("OpenRouter", None);
         assert!(none.credentials.is_empty());
         assert_eq!(none.only(), None);
+        // A connection with no scope is a credential in the list: a choice,
+        // and a default's target.
+        let ticked = NamesList::new(
+            vec![entry("OpenRouter:work", None, vec![])],
+            vec![DefaultFor::new("OpenRouter", r("OpenRouter:work"), None).unwrap()],
+        )
+        .unwrap();
+        let router = ticked.service_alone("OpenRouter", None);
+        assert_eq!(router.default, Some(&r("OpenRouter:work")));
+        assert_eq!(router.only(), Some(&r("OpenRouter:work")));
         // A word with no `:`.
         assert!(list.has_name("plain"));
         assert!(list.has_name("FISH"));

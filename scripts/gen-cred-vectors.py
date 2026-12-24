@@ -2,8 +2,10 @@
 """Generates, or checks, the account Credentials vectors (build step 5).
 
 The formats are designs/e2e-encryption.md "Credentials formats (build step
-5)" and designs/credentials.md (the four scopes and the references). This
-script writes them down a second time, from that text, with Python's
+5)" and designs/credentials.md (the four scopes, the references, a row's
+sealed value, the list of names, which commit needs no confirmation, who
+holds which key). This script writes them down a second time, from that
+text, with Python's
 standard library and the `cryptography` package only (as
 scripts/check-r9-vectors.py), and no code of this repository:
 
@@ -34,8 +36,13 @@ class the case was built for; a read model gives each whole read's outcome
 (the floor, the directory's pins, the manifest, the row); a floor model
 gives each step of a floor's sequence; and the rules of "The `credentials`
 launch mode" and "Reading" give the resolution cases (`resolve_anthropic`,
-`resolve_openai`, `cred_get`). `remote_label` and `project_key_of_remote` are written again
-from `atem_client::project`.
+`resolve_openai`, `cred_get`); a model of the commit builder gives each
+commit of `commits` (the confirmation it asks, its rows, manifests,
+directory and keys to grant, byte for byte with the case's nonces, or why
+it is refused); and a model of the device list's projects gives `holders`
+(which host is called for which key, and what a change to the list calls
+for). `remote_label` and `project_key_of_remote` are written again from
+`atem_client::project`.
 
 Usage:
   python3 -I scripts/gen-cred-vectors.py OUT.json          # write
@@ -1113,7 +1120,7 @@ def names_list(entries, defaults):
             kind = reference(e["ref"])
         except Refused:
             refuse(ref_reason)
-        count = "a names-list entry's scopes are 1 to 64, each once"
+        count = "a names-list entry's scopes are 0 to 64, each once"
         if len(e["scopes"]) > 64:
             refuse(count)
         scopes = []
@@ -1132,7 +1139,7 @@ def names_list(entries, defaults):
             refuse("a names-list entry's service is on a named value only, by the service rule")
         if not description_ok(e["description"]):
             refuse("a description is 0 to 256 bytes with no control or format character")
-        if not 1 <= len(scopes) <= 64 or len(set(scopes)) != len(scopes):
+        if len(scopes) > 64 or len(set(scopes)) != len(scopes):
             refuse(count)
         if kind == "value" and len(scopes) != 1:
             refuse("a named value is in one scope")
@@ -1161,6 +1168,9 @@ def names_list(entries, defaults):
     places = [(ascii_lower(e["ref"]), sc) for e in out_entries for sc in e["scopes"]]
     if len(set(places)) != len(places):
         refuse("two names-list entries with the same ref share a scope")
+    refs = [ascii_lower(e["ref"]) for e in out_entries]
+    if any(not e["scopes"] and refs.count(ascii_lower(e["ref"])) > 1 for e in out_entries):
+        refuse("a names-list entry with no scope is its ref's only entry")
     for d in out_defaults:
         if not any(
             ascii_lower(e["ref"]) == ascii_lower(d["ref"])
@@ -1429,6 +1439,23 @@ def list_entry(names, ref, scope):
     return None
 
 
+def only_ticks(old, names):
+    """credentials.md "A connection ticked as a whole": `names` is `old` with
+    entries added, each a connection's with no scope, and nothing else
+    changed (every entry `old` held as it was and in its order, the defaults
+    the same)."""
+    held = list(old["entries"])
+    added = False
+    for e in names["entries"]:
+        if held and held[0] == e:
+            held.pop(0)
+        elif reference(e["ref"]) == "connection" and not e["scopes"]:
+            added = True
+        else:
+            return False
+    return added and not held and names["defaults"] == old["defaults"]
+
+
 def commit_model(members, account, signer, index, directory, states, changes, nonces):
     """One commit, as the core's builder makes it (credentials.md "The two
     kinds", "The list of names"; e2e-encryption.md "Writing", "Versions and
@@ -1604,6 +1631,7 @@ def commit_model(members, account, signer, index, directory, states, changes, no
         w["changes"][nh] = row
 
     # The list of names describes the rows.
+    ticked = False
     if any(ch[0] in ("put", "delete", "delete_scope", "names") for ch in changes):
         old = {"entries": [], "defaults": []}
         g = hmac_of(("global", None))
@@ -1671,11 +1699,13 @@ def commit_model(members, account, signer, index, directory, states, changes, no
                             "a connection's rows are written together, one in each scope of its entries, "
                             "with the same content"
                         )
+        # "A connection ticked as a whole": the list's change, alone.
+        ticked = [ch[0] for ch in changes] == ["names"] and only_ticks(old, names)
 
     # Which confirmation.
     routine = True
     for ch in changes:
-        if ch[0] == "remove_sessions":
+        if ch[0] == "remove_sessions" or (ch[0] == "names" and ticked):
             continue
         if ch[0] == "put" and reference(ch[2]) == "connection":
             _, scope, ref, content = ch
@@ -2535,6 +2565,8 @@ def build_names_list():
             {"ref": "fish_audio_api_key", "service": "Fish Audio", "description": "The project's own", "scopes": [project]},
             {"ref": "OpenRouter:work", "description": "\u58f0\u7f51 \"quoted\"", "scopes": [repo, host]},
             {"ref": "DEPLOY_TOKEN", "description": "", "scopes": [host]},
+            # Ticked as a whole: listed, with no row anywhere.
+            {"ref": "ElevenLabs:studio", "description": "Voices for the studio", "scopes": []},
         ],
         "defaults": [
             {"service": "Agora", "ref": "Agora:Astation dev"},
@@ -2554,6 +2586,9 @@ def build_names_list():
 
     def entry(ref="NAME", description="", scopes=None, **more):
         return dict({"ref": ref, "description": description, "scopes": scopes or [{"scope": "global"}]}, **more)
+
+    def unscoped(ref):
+        return {"ref": ref, "description": "", "scopes": []}
 
     two = [{"scope": "global"}, {"scope": "project", "id": PROJECT_ID}]
     agora_entry = entry("Agora:dev", scopes=two)
@@ -2587,6 +2622,9 @@ def build_names_list():
         listed([entry(scopes=two)]),
         listed([entry("NAME"), entry("name")]),
         listed([entry("Agora:dev", scopes=two), entry("agora:dev", scopes=[{"scope": "project", "id": PROJECT_ID}])]),
+        listed([unscoped("Agora:dev"), entry("agora:dev")]),
+        listed([entry("Agora:dev", scopes=two), entry("NAME"), unscoped("Agora:dev")]),
+        listed([unscoped("Agora:dev"), unscoped("AGORA:dev")]),
         listed([agora_entry], ["Agora"]),
         listed([agora_entry], [{"service": "Agora"}]),
         listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "scope": "global"}]),
@@ -2609,7 +2647,7 @@ def build_names_list():
             invalid_cases.append({"json": text_, "reason": r.reason})
         else:
             raise AssertionError(f"{text_[:200]!r} is a names list")
-    assert len({c["reason"] for c in invalid_cases}) == 14
+    assert len({c["reason"] for c in invalid_cases}) == 15
 
     # The counts' bounds, each list given by its rule and its JSON's hash
     # rather than in full: `entries` named N0000, N0001, … in the global
@@ -2645,10 +2683,11 @@ def build_names_list():
         ("OpenRouter", PROJECT_ID),
         ("Anthropic", None),
         ("DEPLOY_TOKEN", None),
+        ("ElevenLabs", PROJECT_ID),
     ]:
         alone.append(dict({"service": service, "project_id": project_id}, **service_alone(names, service, project_id)))
     words = ["FISH_AUDIO_API_KEY", "deploy_token", "Agora", "OpenRouter", "Agora:Astation dev", "atem.names",
-             "NOT_LISTED", "not a name"]
+             "NOT_LISTED", "not a name", "ElevenLabs"]
     return {
         "valid": valid,
         "invalid": invalid_cases,
@@ -2927,6 +2966,37 @@ def build_commits(members):
         "fresh", 1,
     )
     assert counters(worlds["a_value_deleted"]) == (11, {G: 4, H: 7})
+    router = "OpenRouter:work"
+    router_entry = {"ref": router, "description": "Model calls for the team", "scopes": []}
+    playground_entry = {"ref": "Agora:Playground", "description": "", "scopes": []}
+    studio_entry = {"ref": "ElevenLabs:studio", "description": "Voices for the studio", "scopes": []}
+    commit(
+        "a_connection_ticked_as_a_whole",
+        "Routine: the owner ticks a connection as a whole, so the list gains its entry with no scope and "
+        "nothing else changes. The connection has no row anywhere: every host reads its name and "
+        "description, and none can use it. Only the list's row, the global scope's manifest and the "
+        "directory are signed.",
+        worlds["a_value_deleted"], [(G, [NAMES_LIST])],
+        [("names", listed([router_entry]))],
+        "routine", 1,
+    )
+    commit(
+        "ticked_and_an_entry_changed",
+        "Looks like the commit before it, and asks the owner: besides the entry it adds with no scope, it "
+        "changes the description of an entry the list held.",
+        worlds["a_connection_ticked_as_a_whole"], [(G, [NAMES_LIST])],
+        [("names", listed([dict(router_entry, description="Model calls"), playground_entry]))],
+        "fresh", 1,
+    )
+    commit(
+        "another_connection_ticked",
+        "Routine: one more entry with no scope, added between the two the list held, which stay as they "
+        "were and in their order.",
+        worlds["ticked_and_an_entry_changed"], [(G, [NAMES_LIST])],
+        [("names", listed([dict(router_entry, description="Model calls"), studio_entry, playground_entry]))],
+        "routine", 1,
+    )
+    assert counters(worlds["another_connection_ticked"]) == (14, {G: 7, H: 7})
 
     # ------------------------------------------------------- the refusals
     refused = []
@@ -3143,6 +3213,15 @@ def build_commits(members):
         "A commit by a manager whose auth_key isn't P-256.",
         w1, names_row + [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
         "signer_not_p256", "the signer's auth_key isn't P-256", signer="mgr-ed",
+    )
+    refuse(
+        "a_row_for_a_connection_with_no_scope",
+        "A row put for a connection whose entry has no scope: it has no row anywhere until its entry "
+        "names the scope.",
+        worlds["a_connection_ticked_as_a_whole"], names_row + [(H, [])],
+        [("put", H, router, {"kind": "connection", "public": {"base_url": "https://openrouter.ai/api/v1"},
+                             "secret": {"api_key": "sk-or-v1-test"}})],
+        "malformed", "the list of names doesn't name a row the commit puts",
     )
     # A directory at the last counter: nothing is signed above 2^62.
     at_cap = directory_statement(ACCOUNT, SIGNER, COUNTER_MAX, INDEX_KID, [])

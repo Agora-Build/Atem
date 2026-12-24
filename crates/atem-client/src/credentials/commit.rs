@@ -22,7 +22,8 @@
 //!   commit puts, spelled as it is put, and none it deletes; a list the
 //!   commit changes adds and drops exactly the rows the commit writes and
 //!   deletes. A named value in a second scope so needs its own entry
-//!   (Copy To). A row with `sessions` is never named;
+//!   (Copy To). A row with `sessions` is never named, and a connection
+//!   whose entry has no scope has no other row;
 //! - **a connection's rows are the same.** A commit that puts a
 //!   connection puts it in every scope its entries name, with one content;
 //! - the bounds (a sealed value's 65,536 bytes, a manifest's 1,024
@@ -37,7 +38,11 @@
 //!   sessions;
 //! - [`Change::RemoveSessions`]: session ids taken from a `sessions` row,
 //!   or that row deleted when none is left ("For one session"), built from
-//!   the committed row, nothing else changed.
+//!   the committed row, nothing else changed;
+//!
+//! or when its one change is the list of names with entries added, each a
+//! connection's with no scope, and nothing else changed: no entry it held,
+//! their order, or a default ("A connection ticked as a whole").
 //!
 //! Every other commit asks the owner's fresh confirmation.
 //!
@@ -170,8 +175,8 @@ pub enum Change {
 /// What the signer's key provider is asked for a commit's statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Confirmation {
-    /// No confirmation: the commit only gives a connection its new version
-    /// or takes sessions away.
+    /// No confirmation: the commit only gives a connection its new
+    /// version, takes sessions away, or lists connections with no scope.
     Routine,
     /// The owner's fresh confirmation, never a cached approval.
     Fresh,
@@ -633,10 +638,13 @@ fn build(
                 | Change::Names(_)
         )
     });
+    // "A connection ticked as a whole": the list's change, alone.
+    let mut ticked = false;
     if listed {
         let old_list = committed_list(input, &index, &work, &names_reference)?;
         let list = new_list.unwrap_or(&old_list);
         check_list(changes, &old_list, list, new_list.is_some(), &name_of)?;
+        ticked = matches!(changes, [Change::Names(_)]) && only_ticks(&old_list, list);
     }
 
     // Which confirmation.
@@ -645,6 +653,7 @@ fn build(
         let routine =
             match change {
                 Change::RemoveSessions { .. } => true,
+                Change::Names(_) => ticked,
                 Change::Put {
                     scope,
                     reference,
@@ -894,6 +903,24 @@ fn committed_list(
             "the commit lacks the stored row of the list of names",
         )),
     }
+}
+
+/// Whether `list` is `old` with entries added, each a connection's with no
+/// scope, and nothing else changed: every entry `old` held as it was and in
+/// its order, the defaults the same.
+fn only_ticks(old: &NamesList, list: &NamesList) -> bool {
+    let mut held = old.entries().iter().peekable();
+    let mut added = false;
+    for entry in list.entries() {
+        if held.peek() == Some(&entry) {
+            held.next();
+        } else if entry.reference().kind() == RefKind::Connection && entry.scopes().is_empty() {
+            added = true;
+        } else {
+            return false;
+        }
+    }
+    added && held.next().is_none() && list.defaults() == old.defaults()
 }
 
 /// The list after the commit against the rows the commit writes and

@@ -69,7 +69,9 @@ Where those sections say a project's scope and `project_key`, read the repo scop
 
 **A named value is in one scope.** Copy To makes a separate credential in another scope, with its own row and its own entry in the list. The same name may so exist in several scopes with different values.
 
-**A new key from the service.** When a service hands over a new key and the connection's scopes are the same, the manager signs the new version of its rows with no confirmation. Every other credential write asks for a fresh confirmation, except the removal below.
+**A new key from the service.** When a service hands over a new key and the connection's scopes are the same, the manager signs the new version of its rows with no confirmation. Every other credential write asks for a fresh confirmation, except the two below.
+
+**A connection ticked as a whole.** A commit that only adds entries with no scope to the list of names, each for a connection, needs no confirmation. It writes the list and changes nothing else: no other row, no manifest of another scope, no default, and no entry the list already holds. It gives no host access ("The list of names").
 
 **For one session.** A row in a `host` scope may carry one more member, `"sessions": ["ses-…", …]`, with 1 to 32 session ids. The host uses that row only for those sessions while they run, and treats it as absent for everything else. It is a rule the host applies, not a barrier against the user's other processes.
 
@@ -93,13 +95,14 @@ The list is one row in the `global` scope, named `atem.names`. It is signed, sea
 
 | Field | Rule |
 |---|---|
-| `entries` | 0 to 1,024. No two entries with the same `ref` share a scope |
+| `entries` | 0 to 1,024. No two entries with the same `ref` share a scope, and an entry with no scope is its `ref`'s only entry |
 | `ref` | The reference |
 | `service` | Only on a named value, and optional. A connection's service is in its `ref` |
 | `description` | 0 to 256 bytes of UTF-8, with no control or format character. Every host reads it, so it holds no secret |
-| `scopes` | 1 to 64 scopes, each once: where the credential's rows are. Each is written `{"scope": <kind>, "id": <id>}`, with the kind and the id of `projects.md`, section 5. `id` is absent for `global`. A named value has exactly one. A `sessions` row isn't listed |
+| `scopes` | 0 to 64 scopes, each once: where the credential's rows are. Each is written `{"scope": <kind>, "id": <id>}`, with the kind and the id of `projects.md`, section 5. `id` is absent for `global`. A named value has exactly one; a connection may have none. A `sessions` row isn't listed |
 | `defaults` | 0 to 256. `service`, the `ref` of an entry, and an optional `project_id`. At most one for each service and project, and one for each service with no project |
 
+- A connection's entry with no scope has no row anywhere: every host sees its name and description, none can use it, and an agent can ask for it.
 - The list holds no value and no key. The whole of it fits the sealed value's 65,536 bytes.
 - A manager writes it in the same commit as the rows it describes.
 - A host that finds no such row, or no directory yet, reads an empty list. A list that doesn't read strictly is refused as any row is (exit 6).

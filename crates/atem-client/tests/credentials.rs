@@ -778,7 +778,7 @@ fn the_names_list_follows_its_table() {
         assert_eq!(Content::parse(s(&c["json"])).unwrap(), content);
     }
     let invalid = names["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 41);
+    assert_eq!(invalid.len(), 44);
     let mut reasons = BTreeSet::new();
     for c in invalid {
         let refused = Content::parse(s(&c["json"])).unwrap_err();
@@ -786,7 +786,7 @@ fn the_names_list_follows_its_table() {
         assert_eq!(refused.reason, s(&c["reason"]), "{c}");
         reasons.insert(refused.reason);
     }
-    assert_eq!(reasons.len(), 14);
+    assert_eq!(reasons.len(), 15);
     // The counts' bounds: each list by its rule, checked by its JSON's hash.
     let entry = |i: usize| json!({"ref": format!("N{i:04}"), "description": "", "scopes": [{"scope": "global"}]});
     let default = |i: usize| {
@@ -852,7 +852,7 @@ fn a_service_alone_is_the_lists_default_or_its_one_credential() {
         None => Value::Null,
     };
     let cases = lookup["service_alone"].as_array().unwrap();
-    assert_eq!(cases.len(), 8);
+    assert_eq!(cases.len(), 9);
     for c in cases {
         let alone = list.service_alone(s(&c["service"]), c["project_id"].as_str());
         assert_eq!(shown(alone.project_default), c["project_default"], "{c}");
@@ -862,7 +862,7 @@ fn a_service_alone_is_the_lists_default_or_its_one_credential() {
         assert_eq!(shown(alone.only()), c["only"], "{c}");
     }
     let words = lookup["has_name"].as_array().unwrap();
-    assert_eq!(words.len(), 8);
+    assert_eq!(words.len(), 9);
     for c in words {
         assert_eq!(json!(list.has_name(s(&c["word"]))), c["named_value"], "{c}");
     }
@@ -2004,7 +2004,7 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
     let list = device_list();
     let keys = signer_keys(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 14);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);
@@ -2124,7 +2124,9 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
             "a_new_key_from_the_service",
             "a_session_ended",
             "a_new_key_with_its_sessions_row",
-            "the_last_session_ended"
+            "the_last_session_ended",
+            "a_connection_ticked_as_a_whole",
+            "another_connection_ticked"
         ]
     );
 }
@@ -2134,7 +2136,7 @@ fn the_builder_refuses_a_commit_that_breaks_a_rule() {
     let v = vectors();
     let list = device_list();
     let refused = v["commits"]["refused"].as_array().unwrap();
-    assert_eq!(refused.len(), 30);
+    assert_eq!(refused.len(), 31);
     let mut reasons = BTreeSet::new();
     for case in refused {
         let refusal = build_case(&v, &list, case).expect_err(s(&case["name"]));
@@ -2250,7 +2252,7 @@ fn a_commit_keeps_the_bounds_and_seals_with_fresh_nonces() {
 }
 
 #[test]
-fn only_a_connections_new_version_and_ended_sessions_are_routine() {
+fn only_three_kinds_of_commit_are_routine() {
     let v = vectors();
     let list = device_list();
     let case = |name: &str| {
@@ -2316,6 +2318,79 @@ fn only_a_connections_new_version_and_ended_sessions_are_routine() {
     let commit = build_case(&v, &list, &both).unwrap();
     assert_eq!(commit.confirmation, Confirmation::Routine);
     assert_eq!((commit.rows.len(), commit.deleted_rows.len()), (1, 1));
+
+    // A connection ticked as a whole: the list with entries added, each a
+    // connection's with no scope, and nothing else changed.
+    let ticked = case("another_connection_ticked");
+    assert_eq!(confirmation(&ticked), Ok(Confirmation::Routine));
+    let relisted = |edit: &dyn Fn(&mut Value)| {
+        let mut other = ticked.clone();
+        edit(&mut other["changes"][0]["content"]);
+        other.as_object_mut().unwrap().remove("expect");
+        confirmation(&other)
+    };
+    let entries = |content: &mut Value| content["entries"].as_array_mut().unwrap().clone();
+    assert_eq!(
+        entries(&mut ticked.clone()["changes"][0]["content"]).len(),
+        3
+    );
+    for (what, edit) in [
+        (
+            "the entries it held in another order",
+            (&|content: &mut Value| {
+                let all = entries(content);
+                content["entries"] = json!([all[2], all[1], all[0]]);
+            }) as &dyn Fn(&mut Value),
+        ),
+        ("an entry it held dropped", &|content: &mut Value| {
+            let all = entries(content);
+            content["entries"] = json!([all[0], all[1]]);
+        }),
+        ("an entry it held changed", &|content: &mut Value| {
+            content["entries"][2]["description"] = json!("Another description");
+        }),
+        ("no entry added", &|content: &mut Value| {
+            let all = entries(content);
+            content["entries"] = json!([all[0], all[2]]);
+        }),
+        ("a default", &|content: &mut Value| {
+            content["defaults"] = json!([{"service": "ElevenLabs", "ref": "ElevenLabs:studio"}]);
+        }),
+    ] {
+        assert_eq!(relisted(edit), Ok(Confirmation::Fresh), "{what}");
+    }
+    // Two added at once, anywhere among those it held, is still routine.
+    assert_eq!(
+        relisted(&|content: &mut Value| {
+            let mut all = entries(content);
+            all.insert(
+                0,
+                json!({"ref": "Deepgram:lab", "description": "", "scopes": []}),
+            );
+            content["entries"] = json!(all);
+        }),
+        Ok(Confirmation::Routine)
+    );
+    // Beside any other change it isn't: the same list change with a
+    // connection's new version, itself routine, asks the owner.
+    let mut beside = case("a_new_key_with_its_sessions_row");
+    let mut list_change = case("first")["changes"][2].clone();
+    list_change["content"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"ref": "OpenRouter:work", "description": "", "scopes": []}));
+    let alone = json!([list_change]);
+    beside["changes"].as_array_mut().unwrap().push(list_change);
+    beside["nonces"] = json!(
+        (6..12)
+            .map(|i| format!("{i:02x}").repeat(24))
+            .collect::<Vec<_>>()
+    );
+    beside.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&beside), Ok(Confirmation::Fresh));
+    beside["changes"] = alone;
+    beside["nonces"] = json!(["0c".repeat(24), "0d".repeat(24)]);
+    assert_eq!(confirmation(&beside), Ok(Confirmation::Routine));
 }
 
 #[test]
