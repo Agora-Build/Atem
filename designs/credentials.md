@@ -69,9 +69,11 @@ Where those sections say a project's scope and `project_key`, read the repo scop
 
 **A named value is in one scope.** Copy To makes a separate credential in another scope, with its own row and its own entry in the list. The same name may so exist in several scopes with different values.
 
-**A new key from the service.** When a service hands over a new key and the connection's scopes are the same, the manager signs the new version of its rows with no confirmation. Every other credential write asks for a fresh confirmation.
+**A new key from the service.** When a service hands over a new key and the connection's scopes are the same, the manager signs the new version of its rows with no confirmation. Every other credential write asks for a fresh confirmation, except the removal below.
 
 **For one session.** A row in a `host` scope may carry one more member, `"sessions": ["ses-…", …]`, with 1 to 32 session ids. The host uses that row only for those sessions while they run, and treats it as absent for everything else. It is a rule the host applies, not a barrier against the user's other processes.
+
+- A manager removes the ids of ended sessions from such a row, or deletes the row when none is left, with no confirmation: it only takes access away. The shared core builds that write from the committed row and the ids to remove, and changes nothing else.
 
 ## The list of names
 
@@ -215,7 +217,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 - The manager commits the write to Station first, then sends `cred_answer`. On an approval the host reads again.
 - The host gives the asking session one line of Atem's own, as it gives a task's answer (`messages-and-tasks.md`, section 8): as data, when the agent can take it. The line is `REF: approved for this session` (or `this repo`, `this project`, `this host`, `every host`), or `REF: denied`.
 - A session has one open request for each reference. After `denied`, the host sends no further request for that reference from that session.
-- **A `sessions` row ends** when its session ends or the host restarts: the host drops what it opened. A manager removes the id from the row, or the row, when it sees the session is gone or when the owner ends the access.
+- **A `sessions` row ends** when its session ends or the host restarts: the host drops what it opened. A manager removes the id from the row, or the row, when it sees the session is gone (with no confirmation, "The two kinds") or when the owner ends the access.
 
 ## Lock states
 
@@ -262,7 +264,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 - A host has at most one unlock open for the whole host, and one for each session, each with the one retry that unlock custody defines.
 - A `cred get` or `cred run` in a session on a Locked host opens a session unlock, waits for it, and exits 4 if it ends without a grant. After the owner's denial, that session opens no other. From a terminal outside a session, the unlock is for the whole host.
 
-**For one session.** A grant for a request whose `ask.by` is `session` opens the keys for that session only, and the state is `session`. It ends when the session ends, the host restarts or the host is locked. It is a rule the host applies: the keys are open meanwhile. When the owner picks Until Locked on a session's request, the app calls `unlock_begin` and answers that unlock instead. A grant for the whole host ends every open session unlock as granted.
+**For one session.** A grant for a request whose `ask.by` is `session` opens the keys for that session only, and the state is `session`. It ends when the session ends, the host restarts or the host is locked. It is a rule the host applies: the keys are open meanwhile. The apps end it with a lock by hand: no call ends one session's unlock alone. When the owner picks Until Locked on a session's request, the app calls `unlock_begin` and answers that unlock instead. A grant for the whole host ends every open session unlock as granted.
 
 **Automatic unlock** is on by default. A host that starts opens an unlock with `by: auto`, unless its newest lock statement has `locked` set or `auto` clear, or `atem cred lock` locked it. A custodian's app that is online reads the request with `unlock_get`, runs "A custodian's checks of an unlock request", and signs the grant with no confirmation (those checks' `auto_release` verdict) only when all of these hold:
 
@@ -274,8 +276,10 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | 4 | `ask.machine` verifies against the `machine` of the host's newest `add_host` at the custodian's head |
 | 5 | The copy it would release is inside the 7-day window, so no stale-key confirmation is due |
 
+- The rule is the same for every custodian, a Mac or a phone. An app that isn't open signs nothing.
 - When one fails, or can't be checked, the app asks a person, and says which one. The person's approval is an unlock by a person.
-- After a grant the host accepted, the custodian tells Station, which records the network of the host's link then.
+- **The same network** (condition 3) is the same public IPv4 address, or the same IPv6 /64. After a grant the host accepted, the custodian tells Station, which records the network of the host's link then. Station keeps a keyed hash of it, not the address, and compares for equality.
+- **A host that got no answer asks again** when a custodian's channel is welcomed, while it is still Locked from its start (`cause: start`), automatic unlock is allowed and no unlock for the whole host is open. After the owner's denial it asks no more until it starts again.
 - **What the owner accepted:** a copy of the host's disk, started on the same network while the real host is off, isn't stopped when it can give the proof. A copy on another machine can't sign with a hardware key, and can forge a fingerprint. A stolen host started on its own network is unlocked too, until it is locked or removed.
 
 **The machine proof.** A host registers one when it is paired. It reveals `machine` in `verifyReveal`, and the manager copies it unchanged into `host` of the `add_host` it signs. The host pins a list only when its `add_host` carries exactly what it revealed. `machine` is outside the commitment and the safety code. Its form in the entry is `projects.md`'s (section 1): the device-list verifier checks the form only, and a custodian checks the proof.
@@ -306,7 +310,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 - It is signed and put on the wire as a credential statement is: `{"statement", "signature"}`.
 - A manager signs `locked` set, or `auto` clear, with no confirmation. The apps also do so by themselves when Station reports a second copy of the host.
 - A manager signs `locked` clear, or `auto` set, only under the owner's fresh confirmation. An unlock by a person of a host locked by hand signs the clearing statement under the same confirmation, before the grant.
-- **Station** keeps the newest statement of each host. It takes one only from a current P-256 manager, with a counter one above the one it holds. It gives the newest to any manager, and to the host as `lock` in the answer of `GET device` (`null` when there is none).
+- **Station** keeps the newest statement of each host. It takes one only from a current P-256 manager, with a counter one above the one it holds. It gives the newest to any manager, and to the host as `lock` in the answer of `GET device` (`null` when there is none). The calls an app makes to Station for the statement, and for condition 3, are defined in Astation's designs.
 - **A custodian** reads it from Station before it approves by itself (condition 2).
 - **The host** gets it over a custodian's channel, `host_lock {id, lock}` → `host_lock_result {re, counter}`, under `host.creds`, and from `GET device`, which it calls each time its Station link comes up and at every read. It checks the signer, that `host_id` is its own and that the counter is above the last one it applied. With `locked` set it locks at once. An offline host locks when it is back, and the apps show Locked once the host's `cred` state says so.
 - **`atem cred lock`** on the host locks it at once, with `cause: command`. The host asks for no automatic unlock after it, also after a restart. The first manager's app that reads that state signs `locked` set, so that the lock is kept outside the host.
@@ -328,34 +332,12 @@ A removed host gets no grant: Station deletes its custody copies and every custo
 | A host's memory | Scope keys and values, in the cred agent only, while the state is `unlocked` or `session`. A session's key proxy holds its one credential. A command holds what `cred run` gave it |
 | A host's disk, sealed | Its device keys, under the storage key its custodians hold |
 | A host's disk, in the clear | Its last verified copy of the list, the public fields of the connections it has opened, its defaults, the floor, and its newest lock statement. No value and no key |
-| Station | The rows' ciphertext, `scope_hmac`s and `name_hmac`s, kids, versions, counters and sizes; each host's sealed grants; which host fetched which row, and when; the lock statements; the network each host's link comes from |
+| Station | The rows' ciphertext, `scope_hmac`s and `name_hmac`s, kids, versions, counters and sizes; each host's sealed grants; which host fetched which row, and when; the lock statements; a keyed hash of the network of each host's link at its last unlock |
 | Station never has | A name, a service, a description, a value, a scope key, or which repo a scope is. From the grants it can tell which hosts hold a scope's key |
 
 ## Not in v0.20.0
 
 - An MCP server for credentials.
 - `atem cred add`.
+- A service called from code that needs another header than `Authorization: Bearer`.
 - `atem login`, `atem logout`, `atem project`, and the saved Agora login and project list. The Agora connection does their work.
-
-## Open for Astation
-
-Each is Atem's proposal.
-
-1. **The scope hashes:** `enc("host", host_id)`, `enc("project", project_id)` and `enc("repo", repo_key)`, beside `enc("global")`.
-2. **The reference is the row's name.** A connection is `Service:name`, with `name` in any script by the display-name rule. An opaque id per connection would let a rename keep its rows, at the cost of a map on every host.
-3. **The sealed value's JSON**, its member bounds, and the `Agora`, `base_url` and `api_key` fields.
-4. **The list is a reserved row,** `atem.names`, in the `global` scope, with each entry's `scopes`. It is bounded by 65,536 bytes, which is about 450 entries of ordinary length. A larger account needs a larger bound for this one row.
-5. **Station's commit** takes rows and manifests of several scopes with one directory.
-6. **No confirmation** for a connection's new key from its service, for `locked` set, and for `auto` clear.
-7. **A request's approval is a credential write,** and This session is a `sessions` row in the asking host's scope. Station then holds a row for it until a manager removes it.
-8. **The request's carrier:** the `cred_requested` hint, `cred_requests` and `cred_answer`, under one feature, `host.creds`.
-9. **The `cred` state** in the r9 welcome, and `cred_changed`, to native members.
-10. **`ask` travels beside the unlock request,** not inside its signed statement, and an app approves by itself only what it read over its own r9 channel.
-11. **`unlock_begin`,** and Until Locked on a session's request done with it. An unlock answer carries no duration.
-12. **The machine proof:** `machine` in `verifyReveal` and in `add_host`, outside the commitment, with the label `atem-machine-proof-v1`.
-13. **The lock statement** `atem-host-lock-v1`, with both flags and one counter, and `lock` in the answer of `GET device`. The calls a manager makes to Station for it, and for the network check, are Astation's to define.
-14. **The same network** means the same public IPv4 address, or the same IPv6 /64, as at the host's last unlock.
-15. **`atem cred lock` on the host** is recorded outside the host only when a manager's app reads the host's state. A statement the host signs itself would close that gap, with a second kind of signer.
-16. **Ending a session's unlock from the apps** is a lock by hand. There is no call that ends one session's unlock alone. A terminal's unlock is for the whole host.
-17. **A local address** forwards only with `Authorization: Bearer`. A service that needs another header isn't covered.
-18. **The host keeps the list in the clear on disk,** so that names show while it is locked.
