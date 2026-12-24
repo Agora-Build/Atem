@@ -2314,6 +2314,23 @@ fn push_hint() {
         run.get(field);
     }
     run.pass("key_*: run by tests/key_carrier.rs");
+    // The astation_message entries (designs/messages-and-tasks.md §4.3):
+    // their runner is tests/astation_message_hint.rs
+    // (`the_push_hint_files_astation_message_vectors`).
+    for field in [
+        "astation_message",
+        "astation_message_acks",
+        "astation_message_cross_kind",
+        "astation_message_details",
+        "astation_message_invalid",
+        "astation_message_invalid_acks",
+        "astation_message_invalid_facts",
+        "astation_message_note",
+        "astation_message_sequences",
+    ] {
+        run.get(field);
+    }
+    run.pass("astation_message*: run by tests/astation_message_hint.rs");
     run.finish();
 }
 

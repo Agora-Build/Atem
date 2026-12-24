@@ -457,6 +457,8 @@ impl AwaitWelcome {
             host_enc_key_new: HashMap::new(),
             unlock: HashMap::new(),
             keys: HashMap::new(),
+            items: HashMap::new(),
+            activity: false,
             host_senders_status: None,
             channel: self.channel,
             authorization_deadline: now_ms + lifetime,
@@ -601,6 +603,12 @@ pub struct Attached {
     unlock: HashMap<String, UnlockAsked>,
     /// `key_get` and `key_put` requests awaiting their answers, by `id`.
     keys: HashMap<String, KeysAsked>,
+    /// `work_resume`, `work_done` and `activity_list` requests awaiting
+    /// their answers, by `id` (designs/messages-and-tasks.md §9, §12).
+    items: HashMap<String, crate::session::items::Request>,
+    /// An `activity_list` was answered on this attachment: the host may
+    /// send `activity_changed`.
+    activity: bool,
     host_senders_status: Option<String>,
     channel: Channel,
     welcome: Welcome,
@@ -746,7 +754,8 @@ impl Attached {
 
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
     /// work ops, `control_records`, `host_enc_key_get`, `host_enc_key_new`,
-    /// `unlock_get` and `unlock_answer` are checked first, as their own
+    /// `unlock_get` and `unlock_answer`, and `work_resume`, `work_done` and
+    /// `activity_list`, are checked first, as their own
     /// methods check them: against the features the host advertised, with
     /// their request tracked until the host answers.
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
@@ -779,6 +788,16 @@ impl Attached {
             && data["op"] == crate::session::host_senders_status::REQUEST
         {
             return self.send_host_senders_status_message(message, now_ms);
+        }
+        if message["type"] == "session"
+            && matches!(
+                data["op"].as_str(),
+                Some("work_resume" | "work_done" | "activity_list")
+            )
+        {
+            let request = crate::session::items::Request::from_data(data)
+                .map_err(|_| ConnectError::Request("invalid_request"))?;
+            return self.send_item_request(request, now_ms);
         }
         if message["type"] == "session"
             && data["op"] == "submit"
@@ -867,6 +886,7 @@ impl Attached {
             || self.host_enc_key_new.contains_key(id)
             || self.unlock.contains_key(id)
             || self.keys.contains_key(id)
+            || self.items.contains_key(id)
     }
 
     /// `list`: the registry snapshot (and subscribes to changes).
@@ -1442,10 +1462,168 @@ impl Attached {
         Ok(frame)
     }
 
+    /// `work_resume`: the decision to resume a task Paused with its turn
+    /// over ([`crate::session::items::Request::WorkResume`];
+    /// designs/messages-and-tasks.md §9). `request_id` is the decision's
+    /// own UUID v4: the same one again (after a lost answer) returns the
+    /// task's status and does nothing more. Only to a host that advertised
+    /// `host.work`. The answer, a `host_work_result` with the task's status
+    /// (`{"kind":"item","item"}`), arrives as a `session` [`Event::Family`]
+    /// message (read it with [`crate::session::items::Response::from_data`]).
+    pub fn send_work_resume(
+        &mut self,
+        task_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_resume(&id, &self.host_target(), task_id, request_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `work_done`: the decision that a task Paused with its turn over is
+    /// Completed as it stands ([`crate::session::items::Request::WorkDone`]).
+    /// As [`Attached::send_work_resume`].
+    pub fn send_work_done(
+        &mut self,
+        task_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_done(&id, &self.host_target(), task_id, request_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `activity_list`: one page of the host's activity list after the
+    /// cursor `after` (0 at first), of one project when `project_id` names
+    /// it ([`crate::session::items::Request::ActivityList`];
+    /// designs/messages-and-tasks.md §12). Only to a host that advertised
+    /// `host.activity`. The answer (`{"kind":"activity","entries","next",
+    /// "more"}`) arrives as a `session` [`Event::Family`] message (read it
+    /// with [`crate::session::items::Response::from_data`]); after it the
+    /// host's `activity_changed` messages arrive the same way (read each
+    /// with [`crate::session::items::ActivityChanged::from_data`]).
+    pub fn send_activity_list(
+        &mut self,
+        project_id: Option<&str>,
+        after: u64,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::activity_list(&id, &self.host_target(), project_id, after);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// The host triple the welcome named: what a request to this host
+    /// carries.
+    fn host_target(&self) -> crate::session::host_work::HostTarget {
+        crate::session::host_work::HostTarget {
+            account_id: self.welcome.account_id.clone(),
+            atem_device_id: self.welcome.atem_device_id.clone(),
+            host_trust_gen: self.welcome.host_trust_gen,
+        }
+    }
+
+    /// A `work_resume`, `work_done` or `activity_list`, however it was
+    /// built: checked as a host work request is (its fields, the welcome's
+    /// host, its feature listed) and tracked until its answer comes. At
+    /// most 64 wait at once.
+    fn send_item_request(
+        &mut self,
+        request: crate::session::items::Request,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        if !request.valid() {
+            return Err(ConnectError::Request("invalid_request"));
+        }
+        if *request.host() != self.host_target() {
+            return Err(ConnectError::Request("stale host target"));
+        }
+        if !request.available_in(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        if self.id_pending(request.id()) {
+            return Err(ConnectError::Request("duplicate host work message id"));
+        }
+        if self.items.len() >= 64 {
+            return Err(ConnectError::Request("too many host work requests"));
+        }
+        let frame = self.seal(&request.to_json(), now_ms)?;
+        self.items.insert(request.id().to_owned(), request);
+        Ok(frame)
+    }
+
+    /// The answer to a pending `work_resume`, `work_done` or
+    /// `activity_list` (bound to its request as a host work result is), or
+    /// an `activity_changed` once an `activity_list` was answered here: a
+    /// `session` [`Event::Family`] message. None for any other record,
+    /// which the machines below take. A record is parsed here only when one
+    /// of the two may come and its bytes hold that op's name as the host
+    /// writes it: a filter before the parse, which alone decides, so the
+    /// terminal and chat frames of a channel that listed its activity are
+    /// not parsed once more.
+    fn item_message(&mut self, plain: &[u8]) -> Result<Option<Event>, ConnectError> {
+        use crate::session::items::{ActivityChanged, Request, Response};
+        let text = std::str::from_utf8(plain).unwrap_or_default();
+        let may_answer = !self.items.is_empty() && text.contains("\"host_work_result\"");
+        let may_change = self.activity && text.contains("\"activity_changed\"");
+        if !may_answer && !may_change {
+            return Ok(None);
+        }
+        let Ok(root) = crate::canonical::parse_strict(
+            plain,
+            crate::channel::MAX_PLAINTEXT,
+            crate::canonical::Numbers::AllowFractions,
+        ) else {
+            return Ok(None);
+        };
+        if root["type"] != "session" {
+            return Ok(None);
+        }
+        let data = &root["data"];
+        let answered = data["re"]
+            .as_str()
+            .is_some_and(|re| self.items.contains_key(re));
+        match data["op"].as_str() {
+            Some("host_work_result") if answered => {
+                let response = Response::from_data(data).map_err(ConnectError::Malformed)?;
+                let bound = response.attachment_gen == self.welcome.attachment_gen
+                    && response.channel_id == self.channel_id()
+                    && self
+                        .items
+                        .get(&response.re)
+                        .is_some_and(|request| response.answers(request));
+                if !bound {
+                    return Err(ConnectError::Malformed("unbound host work result"));
+                }
+                if let Some(Request::ActivityList { .. }) = self.items.remove(&response.re) {
+                    self.activity = true;
+                }
+            }
+            Some("activity_changed") if self.activity => {
+                ActivityChanged::from_data(data).map_err(ConnectError::Malformed)?;
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(Event::Family(FamilyMessage {
+            family: "session".into(),
+            data: Some(data.clone()),
+            binding: None,
+            request: None,
+        })))
+    }
+
     /// Opens one record and runs it through the machines. A failed record
     /// closes the channel (`ConnectError::Channel`).
     pub fn on_frame(&mut self, frame: &[u8], now_ms: u64) -> Result<Vec<Event>, ConnectError> {
         let plain = self.channel.open(frame, now_ms)?;
+        if let Some(event) = self.item_message(&plain)? {
+            return Ok(vec![event]);
+        }
         let mut events = Vec::new();
         match Incoming::parse(&plain).map_err(ConnectError::Malformed)? {
             Incoming::Welcome(_) => return Err(ConnectError::Malformed("a second welcome")),
@@ -1614,6 +1792,7 @@ impl Attached {
                     self.host_enc_key_new.remove(re);
                     self.unlock.remove(re);
                     self.keys.remove(re);
+                    self.items.remove(re);
                     if self.host_senders_status.as_ref() == Some(re) {
                         self.host_senders_status = None;
                     }

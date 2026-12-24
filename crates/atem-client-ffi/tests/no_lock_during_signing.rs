@@ -1128,3 +1128,200 @@ fn send_key_ops_through_the_binding() {
         "malformed: a key_info of another device"
     );
 }
+
+/// `ClientConnection::send_work_resume`, `send_work_done` and
+/// `send_activity_list` (items of v0.20.0, designs/messages-and-tasks.md §9
+/// and §12; `host.work`, `host.activity`) through the binding, the test
+/// host answering as a host will: refused without their feature, nothing
+/// sealed; a decision checked as the host reads it before sealing, its
+/// answer a `host_work_result` read with `item_result_read`; the list's
+/// page read the same way, and the `activity_changed` after it with
+/// `activity_changed_read`.
+#[test]
+fn send_item_ops_through_the_binding() {
+    use atem_client::session::host_work::WORK_FEATURE;
+    use atem_client::session::items::{
+        ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, Item, Kind,
+        Response, ResultBody, Status,
+    };
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::items::{
+        ActivityTo, ItemKind, ItemResult, ItemStatus, activity_changed_read, item_result_read,
+    };
+    use atem_client_ffi::types::ClientEvent;
+    use serde_json::Value;
+    const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
+    const DECISION: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    const PROJECT: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const AT: u64 = 1_793_264_005_000;
+    fn entry(seq: u64, project: Option<&str>) -> Entry {
+        Entry::new(
+            seq,
+            TASK,
+            Kind::Task,
+            project,
+            EntryFrom {
+                sender: "member:dev-phone".into(),
+                session: None,
+            },
+            EntryTo::Host {
+                host_id: "host-a".into(),
+                sessions: vec!["ses-aaaaaaaaaaaa".into()],
+            },
+            Status::Working,
+            None,
+            4,
+            AT,
+            AT,
+        )
+        .unwrap()
+    }
+    // A decision's task as it then stands; one entry after the cursor, and
+    // the change after it.
+    fn serve(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let answer = |result: ResultBody| {
+            Response {
+                id: ANSWER.into(),
+                re: data["id"].as_str().unwrap().into(),
+                host: serde_json::from_value(data["host"].clone()).unwrap(),
+                attachment_gen: attachment_gen.into(),
+                channel_id: channel_id.into(),
+                result,
+            }
+            .to_json()
+        };
+        let task = data["task_id"].as_str().unwrap_or_default();
+        let status =
+            |status| ResultBody::Item(Item::new(task, Kind::Task, status, None, 7, AT).unwrap());
+        match data["op"].as_str() {
+            Some("work_resume") => vec![answer(status(Status::Delivered))],
+            Some("work_done") => vec![answer(status(Status::Completed))],
+            _ => {
+                let after = data["after"].as_u64().unwrap();
+                let project = data["project_id"].as_str();
+                let page = Activity::new(vec![entry(after + 1, project)], after + 1, false);
+                let changed = ActivityChanged {
+                    id: ANSWER.into(),
+                    entry: entry(after + 2, project),
+                };
+                vec![
+                    answer(ResultBody::Activity(page.unwrap())),
+                    changed.to_json(),
+                ]
+            }
+        }
+    }
+    let attach = |listed: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| {
+                w.features
+                    .extend([WORK_FEATURE, ACTIVITY_FEATURE].map(String::from))
+            });
+            core.items = Some(serve);
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+
+    let (_, _, conn) = attach(false);
+    for refused in [
+        conn.send_work_resume(TASK.into(), DECISION.into(), 1_000),
+        conn.send_work_done(TASK.into(), DECISION.into(), 1_000),
+        conn.send_activity_list(None, 0, 1_000),
+    ] {
+        assert_eq!(
+            request_refused(refused.unwrap_err()),
+            "host feature not available"
+        );
+    }
+    assert!(!conn.is_closed());
+
+    let (mut core, mut host, conn) = attach(true);
+    let mut exchange = |frame: Vec<u8>| -> Vec<ClientEvent> {
+        host.on_frame(&mut core, &frame)
+            .frames
+            .into_iter()
+            .flat_map(|reply| conn.on_frame(reply, 1_000).unwrap())
+            .collect()
+    };
+    let family = |event: &ClientEvent, want: &str| {
+        let ClientEvent::Family { family, op, json } = event else {
+            panic!("a family event: {event:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        json.clone()
+    };
+    // A decision the host's reader would refuse is refused before sealing.
+    for refused in [
+        conn.send_work_resume(TASK.into(), "again".into(), 1_000),
+        conn.send_work_done("task-1".into(), DECISION.into(), 1_000),
+        conn.send_activity_list(Some("atem".into()), 0, 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), "invalid_request");
+    }
+    for (done, status) in [
+        (false, ItemStatus::Delivered),
+        (true, ItemStatus::Completed),
+    ] {
+        let out = match done {
+            false => conn.send_work_resume(TASK.into(), DECISION.into(), 1_000),
+            true => conn.send_work_done(TASK.into(), DECISION.into(), 1_000),
+        }
+        .unwrap();
+        let events = exchange(out.frame);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let answer = item_result_read(family(&events[0], "host_work_result")).unwrap();
+        assert_eq!((answer.id.as_str(), answer.re), (ANSWER, out.id));
+        let ItemResult::Item { item } = answer.result else {
+            panic!("a decision's answer is the task's status");
+        };
+        assert_eq!(
+            (item.id.as_str(), item.kind, item.status, item.n, item.at),
+            (TASK, ItemKind::Task, status, 7, AT)
+        );
+        assert_eq!((item.reason, item.content), (None, None));
+    }
+    // The list, and the change the host sends after its answer.
+    let out = conn
+        .send_activity_list(Some(PROJECT.into()), 41, 1_000)
+        .unwrap();
+    let events = exchange(out.frame);
+    assert_eq!(events.len(), 2, "{events:?}");
+    let answer = item_result_read(family(&events[0], "host_work_result")).unwrap();
+    assert_eq!(answer.re, out.id);
+    let ItemResult::Activity { page } = answer.result else {
+        panic!("the list's answer is a page");
+    };
+    assert_eq!((page.entries.len(), page.next, page.more), (1, 42, false));
+    let listed = &page.entries[0];
+    assert_eq!(
+        (listed.seq, listed.id.as_str(), listed.project_id.as_deref()),
+        (42, TASK, Some(PROJECT))
+    );
+    assert_eq!(
+        listed.to,
+        ActivityTo::Host {
+            host_id: "host-a".into(),
+            sessions: vec!["ses-aaaaaaaaaaaa".into()],
+        }
+    );
+    let changed = activity_changed_read(family(&events[1], "activity_changed")).unwrap();
+    assert_eq!((changed.id.as_str(), changed.entry.seq), (ANSWER, 43));
+    assert_eq!(changed.entry.status, ItemStatus::Working);
+    assert!(!conn.is_closed());
+}
