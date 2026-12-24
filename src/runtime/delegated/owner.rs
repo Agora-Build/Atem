@@ -11,10 +11,9 @@
 //!   `local` (§11.2): only a delegated task of unknown outcome, a revoked
 //!   sender's too; the same resolution again returns the recorded status;
 //!   another is refused. It is committed (`BEGIN IMMEDIATE`) before the
-//!   runtime answers. It needs no sender authority and works **whether or
-//!   not `host.delegated` is on** (ruling T23a): with the hook off nothing
-//!   remote can settle such a task, so the owner's command is the only way.
-//!   `resolved` still reaches the wire only behind `host.delegated`.
+//!   runtime answers. It needs no sender authority and works **whether or not
+//!   hosting is on** (ruling T23a): with hosting off nothing remote can settle
+//!   such a task, so the owner's command is the only way.
 //! - **`done`'s snapshot** is taken as `atem message reply --memory/--vault`
 //!   takes one ([`collab_context::capture`], then the relay publication and
 //!   read-back), with the same rules (vault context only with the account's
@@ -77,8 +76,7 @@ impl HostBridge {
     pub fn delegated_status(&self) -> Option<DelegatedStatus> {
         let store = self.work.store.as_ref()?;
         let unresolved = store.unresolved().ok()?.0;
-        let shown =
-            self.custody_runs() || unresolved > 0 || store.has_delegated().unwrap_or(false);
+        let shown = self.custody_runs() || unresolved > 0 || store.has_delegated().unwrap_or(false);
         shown.then_some(DelegatedStatus { unresolved })
     }
 

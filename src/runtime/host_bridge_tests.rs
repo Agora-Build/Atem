@@ -1664,13 +1664,12 @@ fn an_invalid_configured_display_name_is_ignored_and_logged_once() {
     assert_eq!(bridge.display_name_line(&host), None);
 }
 
-/// The link rules' paired host on the broker's pass (`app::paired_host_for`,
-/// the owner's decision of 2026-12-20): a device list that fails to open
-/// pairs the host while a pairing record exists (fail closed: no local
-/// link), and doesn't without one (the local link is for pairing, whose
-/// ceremony replaces the files). With no profile (config.toml doesn't
-/// load), the default profile's files decide the same way
-/// (`App::link_pairing`).
+/// The link rules' paired host on the broker's pass (the owner's decision of
+/// 2026-12-20): a device list that fails to open pairs the host while a
+/// pairing record exists (fail closed: no local link), and doesn't without one
+/// (the local link is for pairing, whose ceremony replaces the files). With no
+/// profile (config.toml doesn't load), the default profile's files decide the
+/// same way (`App::link_pairing`).
 #[test]
 fn a_device_list_that_fails_to_open_pairs_the_host_only_with_a_record() {
     for record in [true, false] {
@@ -5624,9 +5623,7 @@ fn host_work_attachment_is_new_at_each_start_and_never_welcomed_over_a_link() {
     let dir = short_dir();
     let journal = dir.path().join("journal");
     let mut app = idle_app();
-    let open = || {
-        super::HostBridge::open(&journal, None, Clock::default()).unwrap()
-    };
+    let open = || super::HostBridge::open(&journal, None, Clock::default()).unwrap();
 
     let mut bridge = open();
     pass(&mut bridge, &mut app);
@@ -7357,8 +7354,7 @@ fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
     let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
     let pairing = sources.paths.pairing.clone();
     let journal = dir.path().join("journal");
-    let open =
-        || super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    let open = || super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
 
     // No pinned list: none.
     drop(open());

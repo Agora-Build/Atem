@@ -641,10 +641,10 @@ fn an_interrupt_record_waits_for_its_revokes_effects() {
     });
 }
 
-/// Session-v1 R9.8, host-work-v1 §11.1 ("Carriage"): with `host.senders`
-/// on, a native member's `control_records` reaches the runtime over its
-/// channel and is answered there, `control_records_result` with one result
-/// per record, after the records applied (the intent written).
+/// Session-v1 R9.8, host-work-v1 §11.1 ("Carriage"): a native member's
+/// `control_records` reaches the runtime over its channel and is answered
+/// there, `control_records_result` with one result per record, after the
+/// records applied (the intent written).
 #[test]
 fn control_records_on_a_natives_channel_are_answered() {
     use atem_client::connect::Event as CEvent;

@@ -1503,10 +1503,10 @@ fn services_are_busy_until_a_fresh_stores_first_complete_read() {
     });
 }
 
-/// Ruling T35d, A and B: on a hosting host (the hook on, hosting enabled) a
-/// fresh store keeps a control state, never read, from the moment a pass's
-/// `work_config` opens it, so no service's `hello` of that pass is admitted
-/// before the pass's first load makes the control tables.
+/// Ruling T35d, A and B: on a hosting host a fresh store keeps a control
+/// state, never read, from the moment a pass's `work_config` opens it, so no
+/// service's `hello` of that pass is admitted before the pass's first load
+/// makes the control tables.
 #[test]
 fn a_hosting_hosts_fresh_store_keeps_a_control_state_from_its_open() {
     use std::os::unix::fs::PermissionsExt;

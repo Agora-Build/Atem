@@ -5,10 +5,8 @@
 //!
 //! `HostClock` lives beside the host-work store (`host_work::Store`, table
 //! `clock`), held by the runtime's host bridge (`Option<HostClock>`). The
-//! bridge builds it once the store is open, with the control feeds on (opted
-//! in, or controls only) or while
-//! the store holds a delegated task (step 4's Decision 10): otherwise the
-//! host writes no clock row, no clock line and no status, as main does.
+//! bridge builds it once the store is open, on a host with a pinned device
+//! list.
 //!
 //! - **Readings.** The pass observes one a second (`tick`), and a Station's
 //!   `station_time` is observed with one (`station`). In debug builds
@@ -291,8 +289,7 @@ struct Damaged {
 
 impl HostClock {
     /// The clock as `store` recorded it (none: a fresh one; a damaged one:
-    /// see the module doc). Built by the host bridge once its store is open,
-    /// with the control feeds on or delegated tasks in the store.
+    /// see the module doc). Built by the host bridge once its store is open.
     pub fn load(store: &Store) -> Self {
         Self::with_reader(store, Arc::new(system_reading))
     }

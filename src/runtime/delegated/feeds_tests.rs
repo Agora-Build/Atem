@@ -964,8 +964,7 @@ fn one_feed_per_origin_is_kept() {
 }
 
 /// Task 32 review m8: the `control_*` tables come with the feeds (their
-/// first load), never with the store: with the hook off, as on main, a
-/// store has none.
+/// first load), never with the store.
 #[test]
 fn the_control_tables_come_with_the_feeds() {
     let dir = tempfile::tempdir().unwrap();

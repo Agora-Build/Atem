@@ -1,10 +1,9 @@
 // Unknown outcomes stay unresolved until `work_resolve` or a reply settles
 // them (design I.4.5, I.4.6; host-work-v1 §11.2, §11.6 "Unknown outcomes"
 // and "Capacity"), in the bridge: the rig's host with a pinned device list,
-// `host.delegated` (and for the alerts `host.alerts`) on, the phone (a
-// native member holding `control`), and for the authority the bot, the Mac
-// (the owner) and a viewer. Included beside the dispatch's, the lifecycle's
-// and the alerts' tests, whose helpers and imports it shares.
+// the phone (a native member holding `control`), and for the authority the
+// bot, the Mac (the owner) and a viewer. Included beside the dispatch's, the
+// lifecycle's and the alerts' tests, whose helpers and imports it shares.
 
 use atem_client::session::host_work::Resolution;
 
@@ -690,11 +689,7 @@ fn resolving_ends_the_alert() {
             (WorkState::OutcomeUnknown, details::AGENT_EXITED.into())
         );
         assert_eq!(stored_record(&rig, &tasks[0]).status.resolved, None);
-        assert!(
-            listed(&rig)
-                .iter()
-                .any(|a| a.alert_id == alert)
-        );
+        assert!(listed(&rig).iter().any(|a| a.alert_id == alert));
         let store = rig.bridge.work.store.as_ref().unwrap();
         assert_eq!(store.unresolved().unwrap().0, 64);
         store.db.execute_batch("DROP TRIGGER no_end").unwrap();
@@ -706,11 +701,7 @@ fn resolving_ends_the_alert() {
             store.unresolved().unwrap(),
             (63, BTreeMap::from([(PHONE.to_string(), 63)]))
         );
-        assert!(
-            !listed(&rig)
-                .iter()
-                .any(|a| a.alert_id == alert)
-        );
+        assert!(!listed(&rig).iter().any(|a| a.alert_id == alert));
         let rows = alert_rows(&rig);
         let row = rows.iter().find(|r| r.2 == tasks[0]).unwrap();
         assert!(row.3.is_some(), "ended, kept");

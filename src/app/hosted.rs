@@ -370,23 +370,21 @@ impl App {
     }
 
     /// host-work-v1 §11.4 "An identity change" (Astation's item 15 on
-    /// #120; the broker asks with the control feeds on, and in every build
-    /// when a relay link's route found another route identity at a fresh
-    /// challenge, §R9.7b: `identity_reconnect`): the host's identity moved
-    /// while its link was up, or while Astation authenticated it again (the
-    /// same socket), so that socket's association (Astation's
-    /// authentication of it, and on the relay the route proof its challenge
-    /// got) is the old identity's, and the host never relabels it the new
-    /// one's. Once nothing is in
-    /// flight (the waits of the route reconnect, above: the re-verify's own
-    /// operation first, and a re-authentication until Astation answered,
-    /// then the link is up again), the link is dropped and the normal
-    /// reconnect opens a new socket, which Astation authenticates and whose
-    /// challenge the host answers under the new identity; its Station link
-    /// then reads the feed from 0. Once per event: no link, or a link on
-    /// another socket already (a reconnect came first), ends it unused. Any
-    /// link kind: a local link's (`:8080`) authentication is the socket's
-    /// too.
+    /// #120; the broker asks, also when a relay link's route found another
+    /// route identity at a fresh challenge, §R9.7b: `identity_reconnect`): the
+    /// host's identity moved while its link was up, or while Astation
+    /// authenticated it again (the same socket), so that socket's association
+    /// (Astation's authentication of it, and on the relay the route proof its
+    /// challenge got) is the old identity's, and the host never relabels it
+    /// the new one's. Once nothing is in flight (the waits of the route
+    /// reconnect, above: the re-verify's own operation first, and a
+    /// re-authentication until Astation answered, then the link is up again),
+    /// the link is dropped and the normal reconnect opens a new socket, which
+    /// Astation authenticates and whose challenge the host answers under the
+    /// new identity; its Station link then reads the feed from 0. Once per
+    /// event: no link, or a link on another socket already (a reconnect came
+    /// first), ends it unused. Any link kind: a local link's (`:8080`)
+    /// authentication is the socket's too.
     pub fn identity_reconnect_due(&mut self, op_running: bool, admitting: bool) -> bool {
         let Some((since, socket)) = self.identity_reconnect else {
             return false;

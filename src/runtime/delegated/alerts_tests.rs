@@ -1,10 +1,9 @@
-// Alerts, `alert_list` and the capacity limits on unknown outcomes (design
-// I.4.6; host-work-v1 §11.3, §11.6 "Unknown outcomes" and "Capacity"), in
-// the bridge: the rig's host with a pinned device list, `host.delegated`
-// and `host.alerts` on, the phone (a native member holding `control`), and
-// for the authority and limits the bot (a service a feed covers), the Mac
-// and a viewer. Included beside the dispatch's and the lifecycle's tests,
-// whose helpers and imports it shares.
+// Alerts and the capacity limits on unknown outcomes (design I.4.6;
+// host-work-v1 §11.3, §11.6 "Unknown outcomes" and "Capacity"), in the bridge:
+// the rig's host with a pinned device list, the phone (a native member holding
+// `control`), and for the authority and limits the bot (a service a feed
+// covers), the Mac and a viewer. Included beside the dispatch's and the
+// lifecycle's tests, whose helpers and imports it shares.
 
 /// The host's unresolved alerts, in its order.
 fn listed(rig: &LocalRig) -> Vec<atem_client::session::alerts::Alert> {

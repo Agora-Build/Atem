@@ -55,7 +55,7 @@ const OTHER_HOST: &str = "host-other";
 /// of its re-verified trust generation 2.
 const SENDER_SEED: &str = "host mail sender";
 const SENDER_SEED_2: &str = "host mail sender, verified again";
-/// This host's encryption key (with `host.senders`): set by the list.
+/// This host's encryption key : set by the list.
 const HOST_ENC_SEED: &str = "host mail host enc";
 /// The fake Station's origin when no runtime reaches it (the fake
 /// mailbox's own tests).
@@ -141,12 +141,7 @@ impl Rig {
     /// reply another host sends back is delivered into the session that
     /// sent the message (design II.4.4).
     fn sending() -> Rig {
-        Rig::build_with(
-            Via::Relay,
-            Some("[collab]\nsend = true"),
-            true,
-            false,
-        )
+        Rig::build_with(Via::Relay, Some("[collab]\nsend = true"), true, false)
     }
 
     /// [`Rig::admitting`], the other host ([`OTHER_HOST`]) a second sending

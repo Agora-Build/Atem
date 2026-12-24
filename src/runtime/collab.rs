@@ -461,9 +461,8 @@ pub struct MessageView {
     pub delivery: String,
     pub detail: String,
     pub tasks: Vec<TaskView>,
-    /// Its delivery rows to other hosts (host senders, with `host.senders`
-    /// on) and what came back: shown with the message's own
-    /// tasks.
+    /// Its delivery rows to other hosts (host senders) and what came back:
+    /// shown with the message's own tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote: Vec<RemoteView>,
 }
@@ -560,8 +559,8 @@ pub(super) struct Publication {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<SendWorkspace>,
     pub context: Vec<super::collab_context::ContextSpec>,
-    /// Its part for other hosts (host senders, with `host.senders` on),
-    /// sealed once the context is frozen.
+    /// Its part for other hosts (host senders), sealed once the context is
+    /// frozen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<crate::runtime::delegated::remote_send::RemotePart>,
 }

@@ -35,10 +35,7 @@
 //! an unstarted task the grant no longer covers, a route change only an
 //! unstarted one; a removal or a revocation cancels an unstarted one
 //! (`sender revoked`). Tasks awaiting their result or of unknown outcome
-//! are kept (`Store::settle_lost` reads v1 rows only). With `host.delegated`
-//! off (the hook removed after tasks were accepted, step 4's Decision 10),
-//! an unstarted task stays `blocked`, `host.delegated is off`, and expires at
-//! its deadline on the delegated clock; a started one follows its receipt.
+//! are kept (`Store::settle_lost` reads v1 rows only).
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::start::{Event, StartTask, may_start};

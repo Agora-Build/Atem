@@ -69,28 +69,27 @@
 //! "no hint delivered").
 //!
 //! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
-//! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is, in
-//! every build): for a delegated native task the runtime hands over once
-//! its record is committed, at its admission and at each settling
+//! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is): for
+//! a delegated native task the runtime hands over once its record is
+//! committed, at its admission and at each settling
 //! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
-//! task's sender device alone (while it is a native member holding
-//! `control` at the head), the task, its state and its detail sealed to its
-//! `enc_key`, its window [`TASK_HINT_LIFETIME_MS`]. A task's later hint
-//! replaces what its earlier one still had to send (a resend queued for
-//! the link taken back too), and its `created_at` is after the earlier
-//! one's (bumped by 1 ms when the clock reads the same, or less) while the
-//! host tracks the task, its acknowledged hints' floor included, so the
-//! relay and the device take the later one as the task's: it dominates;
-//! otherwise it is the host's wall clock. The same facts again sign
-//! nothing. While the link is down nothing is signed: each task's latest
-//! fact waits ([`HostPush::defer_task`]) and is signed at the link's
-//! return, so a long outage never leaves a hint the relay refuses `skew`.
-//! Delivered as an open hint is: the same bytes every 10 s and at each reconnect
-//! until the relay acknowledges each, or `expires_at + 300 s` passes; no
-//! guard on Atem's side. Signed and first sent only while the welcome
-//! lists `host.task_hints` (`R9Host` checks it), resent whatever it lists
-//! then. Kept apart from the approvals and the unlocks (by
-//! `hint_id`). The bounds:
+//! task's sender device alone (while it is a native member holding `control`
+//! at the head), the task, its state and its detail sealed to its `enc_key`,
+//! its window [`TASK_HINT_LIFETIME_MS`]. A task's later hint replaces what its
+//! earlier one still had to send (a resend queued for the link taken back
+//! too), and its `created_at` is after the earlier one's (bumped by 1 ms when
+//! the clock reads the same, or less) while the host tracks the task, its
+//! acknowledged hints' floor included, so the relay and the device take the
+//! later one as the task's: it dominates; otherwise it is the host's wall
+//! clock. The same facts again sign nothing. While the link is down nothing is
+//! signed: each task's latest fact waits ([`HostPush::defer_task`]) and is
+//! signed at the link's return, so a long outage never leaves a hint the relay
+//! refuses `skew`. Delivered as an open hint is: the same bytes every 10 s and
+//! at each reconnect until the relay acknowledges each, or `expires_at + 300
+//! s` passes; no guard on Atem's side. Signed and first sent only while the
+//! welcome lists `host.task_hints` (`R9Host` checks it), resent whatever it
+//! lists then. Kept apart from the approvals and the unlocks (by `hint_id`).
+//! The bounds:
 //!
 //! - at most [`MAX_TASKS`] tasks tracked; to make room the oldest task
 //!   whose hints are all acknowledged is forgotten (its last `created_at`
@@ -131,10 +130,9 @@ use super::HostKey;
 use atem_client::PublicKey;
 use atem_client::membership::Membership;
 use atem_client::push::{
-    self, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain,
-    HostApproval, HostKeyNeed, HostUnlock, Identity, KeyHint, KeyNeedKey, KeyPlain, KeyReason,
-    Outbox, SeenOutcome, TaskHint, TaskHintKey, TaskPlain, UnlockHint, UnlockKey, UnlockPlain,
-    UnlockReason, Verifier,
+    self, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain, HostApproval, HostKeyNeed, HostUnlock,
+    Identity, KeyHint, KeyNeedKey, KeyPlain, KeyReason, Outbox, SeenOutcome, TaskHint, TaskHintKey,
+    TaskPlain, UnlockHint, UnlockKey, UnlockPlain, UnlockReason, Verifier,
 };
 use atem_client::session::host_work::WorkState;
 use std::collections::{BTreeMap, VecDeque};

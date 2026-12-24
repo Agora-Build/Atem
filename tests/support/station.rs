@@ -2845,8 +2845,13 @@ impl Online {
             )
             .unwrap();
         }
-        let mut station =
-            FakeStation::new(astation, &astation.relay_base(), log, host_id, host_trust_gen);
+        let mut station = FakeStation::new(
+            astation,
+            &astation.relay_base(),
+            log,
+            host_id,
+            host_trust_gen,
+        );
         station.require_relay_proof(super::astation::ASTATION, &atem_id(config));
         let station = std::sync::Arc::new(std::sync::Mutex::new(station));
         Online {

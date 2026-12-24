@@ -1,9 +1,8 @@
 //! Admission of host senders' mail on the receiving host, its store (the
 //! delegated host-work design II.4.2 step 7, II.4.4, II.7; host-work-v1
-//! §11.5, "On the receiving host"), behind `host.senders` (the
-//! `[host_senders]` opt-in, or the debug-only hook): its tables are made
-//! only then ([`prepare`]), with the mailbox's. The decisions themselves are
-//! the bridge's (`admit_pass.rs`); here is what they keep.
+//! §11.5, "On the receiving host"): its tables are made ([`prepare`]) with the
+//! mailbox's. The decisions themselves are the bridge's (`admit_pass.rs`);
+//! here is what they keep.
 //!
 //! - **Early stops** (`mail_stops`, ruling R38): a `cancel` or `complete`
 //!   opened before its request (a free between two pages can open a later
@@ -55,8 +54,7 @@ pub const MAX_REFUSALS_PER_SENDER: u64 = 1024;
 pub const MAX_EARLY_STOPS: u64 = 32;
 
 /// Admission's tables and the trigger that marks a status owed (made by
-/// [`prepare`], only with `host.senders`). Additive, as every host-work
-/// table.
+/// [`prepare`]). Additive, as every host-work table.
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mail_stops (
         sender_host TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,

@@ -1,8 +1,6 @@
 //! Host senders on the receiving host (the delegated host-work design
 //! II.2, II.3, II.7, II.8; host-work-v1 §11.5, §11.6): another Atem host of
-//! the account, `host:<host_id>`, sending work through the Station
-//! mailbox. Everything here is behind `host.senders` (the `[host_senders]`
-//! opt-in, or the debug-only hook only with `host.delegated`).
+//! the account, `host:<host_id>`, sending work through the Station mailbox.
 //!
 //! - **Who it is** ([`classify_host`], design I.1.3, II.2.1): a current host
 //!   of the device list (an `add_host`, no `remove_host` since), authorized
@@ -11,10 +9,8 @@
 //!   admission. Otherwise refused: it has no v1 path.
 //! - **Route consent** ([`Consent`], II.2.3): `runtime.toml`'s route
 //!   `principals` take `project:<name>` (every host the signed project
-//!   lists, when this host is in it too) and `host:<host_id>` (that host),
-//!   in every build, opted in or not (`host_work::Config::validate`: the
-//!   consent is kept while host senders are off; only a host that runs
-//!   `host.senders` admits by it).
+//!   lists, when this host is in it too) and `host:<host_id>` (that host;
+//!   `host_work::Config::validate`).
 //! - **What it may do** ([`host_sender_permits`], II.2.3, I.4.3 conditions 2
 //!   and 3): both locks, the route's consent and a signed project's grant,
 //!   and its standing in the device list: a current host, authorized, and,
@@ -53,8 +49,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Host-work's applied device-list `seq` (II.3.1, "Crash safety"): one row,
-/// naming the list it counts in. Made by the first pass that writes it,
-/// only with `host.senders` on (hook off: no table, as on main).
+/// naming the list it counts in. Made by the first pass that writes it.
 const APPLIED_TABLE: &str = "CREATE TABLE IF NOT EXISTS host_senders_applied (
     id INTEGER PRIMARY KEY CHECK (id = 1), genesis TEXT NOT NULL, seq INTEGER NOT NULL)";
 

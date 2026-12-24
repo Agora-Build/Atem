@@ -4413,14 +4413,13 @@ mod control_records {
             .collect()
     }
 
-    /// `host.senders` on (the debug hook, with `host.delegated`, hosting
-    /// on): the welcome lists it, and a native's `control_records` is served
-    /// (host-work-v1 §11.1, "Carriage"; design II.3.1): read strictly and
-    /// handed to the runtime, which holds the control state, with the
-    /// carrier's principal (no authority from carrying). Nothing is answered
-    /// until the runtime replies: its `control_records_result` (one result
-    /// per record), or its refusal naming the request. A service still gets
-    /// `forbidden`, and nothing of it reaches the runtime.
+    /// With hosting on the welcome lists it, and a native's `control_records`
+    /// is served (host-work-v1 §11.1, "Carriage"; design II.3.1): read
+    /// strictly and handed to the runtime, which holds the control state, with
+    /// the carrier's principal (no authority from carrying). Nothing is
+    /// answered until the runtime replies: its `control_records_result` (one
+    /// result per record), or its refusal naming the request. A service still
+    /// gets `forbidden`, and nothing of it reaches the runtime.
     #[test]
     fn control_records_is_handed_to_the_runtime_with_host_senders_on() {
         let mut rig = senders_rig();
@@ -4874,7 +4873,6 @@ mod delegated_work_ops {
         assert!(rig.engine.take_host_work().is_empty());
         assert!(rig.relay.is_empty());
     }
-
 }
 
 /// `host_enc_key_get` (delegated host-work design II.4.1, feature
@@ -5405,9 +5403,7 @@ fn relay_messages_are_peeked_by_their_op() {
 /// `host_profiles`.
 mod host_routes {
     use super::*;
-    use atem_client::session::host_work::{
-        ROUTES_FEATURE, Request,
-    };
+    use atem_client::session::host_work::{ROUTES_FEATURE, Request};
 
     const ID: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
 

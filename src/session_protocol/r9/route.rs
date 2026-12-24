@@ -1837,17 +1837,9 @@ mod tests {
         assert_eq!(relay.announcement(verdict.as_ref()), announced);
         let duplicate = relay.on_reply_at(&ok("host-1", head), at(2_000));
         assert_eq!(duplicate, None);
-        assert_eq!(
-            relay.announcement(duplicate.as_ref()),
-            None,
-            "a duplicate"
-        );
+        assert_eq!(relay.announcement(duplicate.as_ref()), None, "a duplicate");
         relay.retire();
-        assert_eq!(
-            relay.announcement(verdict.as_ref()),
-            None,
-            "retired"
-        );
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "retired");
 
         // A relay link whose proof was refused (Astation authenticated it,
         // so the relay left it open): nothing; its fresh proof's `ok`: sent.
@@ -1856,11 +1848,7 @@ mod tests {
         relay.authenticated_flag().store(true, Ordering::SeqCst);
         let verdict = relay.on_reply_at(&refused, at(1_000));
         assert_eq!(verdict, Some(RouteResult::Refused("stale_log".into())));
-        assert_eq!(
-            relay.announcement(verdict.as_ref()),
-            None,
-            "refused"
-        );
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "refused");
         assert!(
             relay
                 .answer_at(&challenge_for(ROOM).1, at(31_000))
@@ -1879,11 +1867,6 @@ mod tests {
         relay.authenticated_flag().store(true, Ordering::SeqCst);
         let verdict = relay.on_reply_at(&suspended(), at(1_000));
         assert_eq!(verdict, Some(RouteResult::Suspended(TEXT.into())));
-        assert_eq!(
-            relay.announcement(verdict.as_ref()),
-            None,
-            "suspended"
-        );
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "suspended");
     }
-
 }

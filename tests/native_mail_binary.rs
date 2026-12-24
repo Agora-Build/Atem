@@ -587,16 +587,6 @@ fn inbox_of(db: &rusqlite::Connection) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The native mailbox's tables (and admission's) in a store.
-fn native_tables(db: &rusqlite::Connection) -> i64 {
-    db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name GLOB 'native_*'",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
 fn host() -> Value {
     IDS.json()
 }
@@ -885,12 +875,11 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
 }
 
 /// The task hint (designs/offline-tasks.md §4.4, §8 row 9;
-/// `host.task_hints`, with `host.delegated`): a task put through the
-/// native mailbox while
-/// the host runs gets its `hint_id` at admission, and the phone, its
-/// sender, alone gets a sealed `task_status` hint at its admission and one
-/// at its settling (`completed`), under the same `hint_id`, the second
-/// later; nothing of the task in clear.
+/// `host.task_hints`): a task put through the native mailbox while the host
+/// runs gets its `hint_id` at admission, and the phone, its sender, alone gets
+/// a sealed `task_status` hint at its admission and one at its settling
+/// (`completed`), under the same `hint_id`, the second later; nothing of the
+/// task in clear.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

@@ -597,10 +597,10 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     }
 }
 
-/// VII.A test 11 (design I.1.3): with `host.delegated` on, a browser
-/// grant's task and a service no feed covers keep v1's lifecycle: no
-/// admission record, they wait for their sender's channel, and each fails
-/// at its sender's expiry (`sender's authorization expired`), never run.
+/// VII.A test 11 (design I.1.3): a browser grant's task and a service no feed
+/// covers keep v1's lifecycle: no admission record, they wait for their
+/// sender's channel, and each fails at its sender's expiry (`sender's
+/// authorization expired`), never run.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

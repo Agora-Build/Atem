@@ -511,8 +511,12 @@ impl Rig {
         let at = self.append(SVC, ControlAction::Cover);
         self.clock.add_mono(1_000);
         self.announce();
+        // A native's tasks wait for its native mailbox too, once announced
+        // (designs/offline-tasks.md §3.7).
         self.serve_until("the cover read", |rig| {
-            rig.cursor() == Some(at) && rig.gate_open()
+            rig.cursor() == Some(at)
+                && rig.gate_open()
+                && rig.dump()["station"]["native_part"] != "closed"
         });
     }
 
@@ -2025,7 +2029,7 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
 
 /// Ruling T35d, A: a host that keeps no control
 /// state (hosting never configured: no `runtime.toml`, no store) refuses
-/// no service: its `hello` is admitted as on main, the phone's too.
+/// no service: its `hello` is admitted, the phone's too.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

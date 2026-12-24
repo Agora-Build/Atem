@@ -949,7 +949,7 @@ fn a_deferred_carriage_blocks_every_delegated_remote_task_not_local() {
         );
         rig.until(|r| stored_record(r, &task).status.detail == details::DEVICE_LIST_UPDATE_PENDING)
             .await;
-        // Kept on disk with the hook on, beside `membership_applied`.
+        // Kept on disk, beside `membership_applied`.
         assert!(root.join("runtime/journal/membership_deferred").is_file());
         local_task_runs(&mut rig, "LOCAL_DURING_THE_DEFERRAL").await;
         assert!(attempts(&rig, &task).is_empty());

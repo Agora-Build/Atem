@@ -407,7 +407,10 @@ fn the_control_feeds_status_line() {
         assert!(mail(&rig).starts_with("; host senders' mailbox not checked ("));
         assert_eq!(
             rig.bridge.feeds_status().unwrap(),
-            format!("revocations not yet checked (waiting for the Station's heads); 0 kept as evidence, 0 pending{}; services are refused (busy) until this host's first complete read of its Station's control feed (it needs the Station's heads)", mail(&rig))
+            format!(
+                "revocations not yet checked (waiting for the Station's heads); 0 kept as evidence, 0 pending{}; services are refused (busy) until this host's first complete read of its Station's control feed (it needs the Station's heads)",
+                mail(&rig)
+            )
         );
         let head = s.log.log.head();
         bridge_heads(&mut rig, 1, head);
@@ -415,7 +418,10 @@ fn the_control_feeds_status_line() {
         bridge_page(&mut rig, 1, &[(1, &cover)]);
         assert_eq!(
             rig.bridge.feeds_status().unwrap(),
-            format!("revocations checked ({ORIGIN}); 0 kept as evidence, 0 pending{}", mail(&rig))
+            format!(
+                "revocations checked ({ORIGIN}); 0 kept as evidence, 0 pending{}",
+                mail(&rig)
+            )
         );
         // A record that fails verification (Task 33 review m7: the feed
         // store's alerts are in the summary too).
@@ -1090,8 +1096,8 @@ fn a_heads_before_host_works_pass_finds_the_delegated_clock() {
 /// apart. A control record that fails verification is kept as evidence
 /// and raises a control alert (Decision 12: `runtime.log`, at most hourly;
 /// counted on the `Control feeds:` line); a delegated task of unknown
-/// outcome raises an owner's alert (I.4.6, §11.3: `alert_list`, the
-/// `Delegated:` count, its push hint). Neither shows where the other does.
+/// outcome raises an owner's alert (I.4.6, §11.3: the `Delegated:` count).
+/// Neither shows where the other does.
 #[test]
 fn control_alerts_and_unknown_outcome_alerts_stay_apart() {
     use crate::runtime::protocol::DelegatedStatus;

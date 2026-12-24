@@ -1,18 +1,15 @@
 //! The receiving host's mailbox clients in the bridge (host-work-v1 §11.5,
 //! "The mailbox calls"; the delegated host-work design II.4.2, II.4.3,
-//! II.5; designs/offline-tasks.md §3.2): host senders' mailbox with
-//! `host.senders` on (the `[host_senders]` opt-in, or the debug-only hook),
-//! and the native mailbox with `host.native_mail` on (with `host.delegated`
-//! in the on mode, whichever opt-in turned it on), each run the same way
-//! ([`MailboxKind`]): the Station link's mailbox messages handed to their
-//! client ([`MailboxClient`]) with its store as committed, each page
-//! committed in one transaction before anything of it is visible
-//! ([`mailbox_store::commit_in`]: host senders' objects decided by
+//! II.5; designs/offline-tasks.md §3.2): host senders' mailbox and the native
+//! mailbox, each run the same way ([`MailboxKind`]): the Station link's
+//! mailbox messages handed to their client ([`MailboxClient`]) with its store
+//! as committed, each page committed in one transaction before anything of it
+//! is visible ([`mailbox_store::commit_in`]: host senders' objects decided by
 //! [`mailbox_store::DecideCx`], natives' by [`NativeCx`]), a reset marked
-//! durably before it is read, the clients' calls handed to the link at the
-//! end of the Station step, and each mailbox's gate part copied into the
-//! start view: host senders' ([`HostBridge::publish_mail_gate`]) and the
-//! native mailbox's with its inbox's senders, natives' only
+//! durably before it is read, the clients' calls handed to the link at the end
+//! of the Station step, and each mailbox's gate part copied into the start
+//! view: host senders' ([`HostBridge::publish_mail_gate`]) and the native
+//! mailbox's with its inbox's senders, natives' only
 //! ([`HostBridge::native_mail_gate`], [`HostBridge::publish_native_gate`];
 //! designs/offline-tasks.md §3.7).
 //!
@@ -217,20 +214,21 @@ impl HostBridge {
                 }),
             }
         }
-        let observed = self.mail_store().and_then(|(store, identity)| {
-            match mailbox_store::read_in(store, kind, &identity) {
-                Ok(observed) => Some(observed),
-                Err(error) => {
-                    log_limited(&UNREADABLE[slot(kind)], || {
-                        format!(
-                            "atem runtime: {}'s state unreadable ({error:#})",
-                            noun(kind)
-                        )
-                    });
-                    None
+        let observed =
+            self.mail_store().and_then(|(store, identity)| {
+                match mailbox_store::read_in(store, kind, &identity) {
+                    Ok(observed) => Some(observed),
+                    Err(error) => {
+                        log_limited(&UNREADABLE[slot(kind)], || {
+                            format!(
+                                "atem runtime: {}'s state unreadable ({error:#})",
+                                noun(kind)
+                            )
+                        });
+                        None
+                    }
                 }
-            }
-        });
+            });
         if let Some(station) = self.station.as_mut() {
             station.client_mut(kind).observe(observed);
         }
@@ -958,15 +956,13 @@ impl HostBridge {
                 client,
                 format!("the native mailbox not checked ({why})"),
             )),
-            NativePart::NoStation | NativePart::NotAnnounced => {
-                client.holding().map(|holding| {
-                    with_alerts(
-                        MailboxKind::Native,
-                        client,
-                        format!("the native mailbox not announced; {holding}"),
-                    )
-                })
-            }
+            NativePart::NoStation | NativePart::NotAnnounced => client.holding().map(|holding| {
+                with_alerts(
+                    MailboxKind::Native,
+                    client,
+                    format!("the native mailbox not announced; {holding}"),
+                )
+            }),
         };
         parts.extend(part);
         Some(parts.join("; "))

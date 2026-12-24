@@ -118,11 +118,10 @@ pub(crate) fn view_now(view: &StartView) -> Option<host_enc::DNow> {
     })
 }
 
-/// The device list's commit watch (`MembershipHost::set_commit_watch`), with
-/// `host.senders` or `host.native_mail` on (`HostFeatures::host_key`): a
-/// commit that turns a key this host holds into the
-/// list's previous key stamps it, just before the list is written, with
-/// `D` and the clock's mark as `view_now` reads them then.
+/// The device list's commit watch (`MembershipHost::set_commit_watch`): a
+/// commit that turns a key this host holds into the list's previous key stamps
+/// it, just before the list is written, with `D` and the clock's mark as
+/// `view_now` reads them then.
 pub(crate) fn commit_watch(
     view: &Arc<std::sync::Mutex<StartView>>,
 ) -> crate::session_protocol::membership::CommitWatch {

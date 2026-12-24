@@ -1,9 +1,9 @@
 //! (`impl HostBridge`) Admission of natives' objects on the receiving host
 //! (designs/offline-tasks.md §3.3 to §3.5 and §3.8; host-work-v1 §11.5,
-//! "Admission of natives' objects"), with `host.native_mail` on (with
-//! `host.delegated`, in the on mode). What the native mailbox committed
-//! (`native_mail_store`: an opened `task`, `cancel`, `interrupt` or
-//! `complete`, or a refused task's `closed` row) becomes a decision here.
+//! "Admission of natives' objects"), on every paired host. What the native
+//! mailbox committed (`native_mail_store`: an opened `task`, `cancel`,
+//! `interrupt` or `complete`, or a refused task's `closed` row) becomes a
+//! decision here.
 //!
 //! - **When.** While hosting runs, gate open or not (an inbox row holds its
 //!   own sender's starts, so admission never waits for the gate): on the
@@ -274,11 +274,11 @@ fn served_while_paused(row: &NativeRow) -> bool {
 }
 
 impl HostBridge {
-    /// Each pass while hosting runs, with `host.native_mail` on (and the
-    /// store this identity's, the native mailbox's tables made): every
-    /// native inbox row decided (the module docs). The natives whose starts
-    /// the inbox holds follow it as it now stands. Debug builds: held while
-    /// a test says (`<pty faults>/hold_admission`).
+    /// Each pass while hosting runs, the store this identity's and the native
+    /// mailbox's tables made: every native inbox row decided (the module
+    /// docs). The natives whose starts the inbox holds follow it as it now
+    /// stands. Debug builds: held while a test says (`<pty
+    /// faults>/hold_admission`).
     pub(super) fn admit_native(&mut self, cx: &mut Cx) {
         self.admit_native_rows(cx, false);
     }

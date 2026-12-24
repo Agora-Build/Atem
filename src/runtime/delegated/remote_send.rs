@@ -52,8 +52,7 @@ use atem_client::session::messages::{Destination, Message, Recipient};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-/// The rows' table and the triggers that move them (made by [`prepare`],
-/// only with `host.senders`).
+/// The rows' table and the triggers that move them (made by [`prepare`]).
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS remote_deliveries (
         object_id TEXT NOT NULL, host_id TEXT NOT NULL, host_trust_gen INTEGER NOT NULL,

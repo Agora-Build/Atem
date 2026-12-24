@@ -396,15 +396,15 @@ mod tests {
         assert!(gates.open_for(&service(ORIGIN), fetched));
     }
 
-    /// designs/offline-tasks.md §3.7: with `host.native_mail`, a native's
-    /// gate is its Station's (feed and device-list parts) or its own
-    /// caught-up channel, as before, and then the native mailbox's part:
-    /// open, or none announced (no Station on the link, or the live link's
-    /// `heads` told none: the caught-up channel alone opens it then); closed
-    /// (announced and not read to its head, or not known on the live link),
-    /// every native waits. Which part holds it is the wait's: the Station's
-    /// or channel's first (`revocations not yet checked`), then the
-    /// mailbox's (`waiting for the Station's mailbox`). Every combination.
+    /// designs/offline-tasks.md §3.7: a native's gate is its Station's (feed
+    /// and device-list parts) or its own caught-up channel, as before, and
+    /// then the native mailbox's part: open, or none announced (no Station on
+    /// the link, or the live link's `heads` told none: the caught-up channel
+    /// alone opens it then); closed (announced and not read to its head, or
+    /// not known on the live link), every native waits. Which part holds it is
+    /// the wait's: the Station's or channel's first (`revocations not yet
+    /// checked`), then the mailbox's (`waiting for the Station's mailbox`).
+    /// Every combination.
     #[test]
     fn a_natives_gate_needs_the_native_mailbox_part_too() {
         let parts = [

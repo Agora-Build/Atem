@@ -113,11 +113,10 @@ pub enum SenderClass {
     /// wouldn't stop (ruling T32b: damage loosens nothing). `classify`
     /// never gives it: the bridge does (`HostBridge::sender_class`).
     Unchecked,
-    /// A host sender (`host:<host_id>`) that may not send now: `host.senders`
-    /// off, not a current host of the list, or revoked as a sender. Never v1:
-    /// a host sender has no v1 path (it never opens a channel, design
-    /// II.2.1), so its work is refused. No channel principal is a `host:`
-    /// one, so with the hook off nothing reaches this (as on main).
+    /// A host sender (`host:<host_id>`) that may not send now: not a current
+    /// host of the list, or revoked as a sender. Never v1: a host sender has
+    /// no v1 path (it never opens a channel, design II.2.1), so its work is
+    /// refused. No channel principal is a `host:` one.
     Refused,
 }
 
@@ -703,10 +702,7 @@ mod tests {
         log.add_host("host-b", 1, &secret("host b"));
         let added = log.log.head().seq;
         let class = |log: &TestLog| classify("host:host-b", &log.log, &NoFeeds);
-        assert_eq!(
-            class(&log),
-            host_sender("host-b", added, added)
-        );
+        assert_eq!(class(&log), host_sender("host-b", added, added));
         // No `add_host` names it, or not a host principal of the grammar.
         for principal in ["host:host-z", "host:", "host:a b", "host:host-b "] {
             assert_eq!(
@@ -717,10 +713,7 @@ mod tests {
         }
         // Re-verification (a newer `add_host`, no removal): unchanged.
         log.add_host("host-b", 2, &secret("host b 2"));
-        assert_eq!(
-            class(&log),
-            host_sender("host-b", added, added)
-        );
+        assert_eq!(class(&log), host_sender("host-b", added, added));
         // Revoked: refused; readmitted: the readmit's generation.
         log.append(MAC, host_sender_revoke("host-b", false, 0).unwrap());
         assert_eq!(class(&log), SenderClass::Refused);
@@ -732,10 +725,7 @@ mod tests {
         );
         log.append(MAC, host_sender_readmit("host-b", 0).unwrap());
         let readmitted = log.log.head().seq;
-        assert_eq!(
-            class(&log),
-            host_sender("host-b", readmitted, added)
-        );
+        assert_eq!(class(&log), host_sender("host-b", readmitted, added));
         // Removed: refused; added again: a new epoch, the same generation.
         log.append(
             MAC,
@@ -746,10 +736,7 @@ mod tests {
         assert_eq!(class(&log), SenderClass::Refused);
         log.add_host("host-b", 4, &secret("host b 4"));
         let re_added = log.log.head().seq;
-        assert_eq!(
-            class(&log),
-            host_sender("host-b", readmitted, re_added)
-        );
+        assert_eq!(class(&log), host_sender("host-b", readmitted, re_added));
         // The admission record reads back (its sender is the task's).
         let SenderClass::Delegated(sender) = class(&log) else {
             unreachable!()
@@ -785,8 +772,7 @@ mod tests {
         let phone = resolve(Principal::Native {
             device_id: "dev-phone".into(),
         });
-        let SenderClass::Delegated(sender) = classify(&phone.name(), &log.log, &NoFeeds)
-        else {
+        let SenderClass::Delegated(sender) = classify(&phone.name(), &log.log, &NoFeeds) else {
             panic!("a native member is delegated");
         };
         let a = Admission::freeze(&phone, sender.clone(), "r", 3, head);
@@ -872,5 +858,4 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&a).unwrap(), old);
     }
-
 }

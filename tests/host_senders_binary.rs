@@ -83,13 +83,7 @@ impl Host {
     /// a route `backend` for the owner, `project:pair` and `local` that
     /// takes results, a route `launcher` that launches on message for
     /// `project:pair`, and `[collab]`'s `send = true` and `collab`.
-    fn new(
-        id: &'static str,
-        seed: &str,
-        enc: &str,
-        log: &TestLog,
-        collab: &str,
-    ) -> Host {
+    fn new(id: &'static str, seed: &str, enc: &str, log: &TestLog, collab: &str) -> Host {
         let sandbox = Sandbox::new();
         let config = sandbox.config();
         write_verified_pairing(&config, ACCOUNT, id, 1);
@@ -486,13 +480,7 @@ impl Pair {
             .unwrap(),
         );
         let a = Host::new(A, "host senders a", "host senders a enc", &log, "");
-        let b = Host::new(
-            B,
-            "host senders b",
-            "host senders b enc",
-            &log,
-            b_collab,
-        );
+        let b = Host::new(B, "host senders b", "host senders b enc", &log, b_collab);
         let courier = Courier::start(a.station.clone(), b.station.clone());
         a.launch_agent();
         b.launch_agent();

@@ -383,7 +383,7 @@ impl NativeSeen {
 pub enum Call {
     Fetch(MembershipFetch),
     Sync(ControlSync),
-    /// The host's own mailbox (host-work-v1 §11.5), with `host.senders`.
+    /// The host's own mailbox (host-work-v1 §11.5).
     MailboxSync(MailboxSync),
     MailboxDone(MailboxDone),
     /// An object into another host's mailbox (the sending host's puts).
@@ -1249,7 +1249,6 @@ mod tests {
             (NATIVE_MAILBOX, 3)
         );
         assert_eq!(s.dump()["unread"], 0);
-
     }
 
     /// The custody plan's row 7(c): the link's custody puts

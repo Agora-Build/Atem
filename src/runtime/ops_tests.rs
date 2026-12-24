@@ -4239,12 +4239,11 @@ fn the_storage_key_messages_have_no_effect() {
 
 /// The owner's decision of 2026-12-20 (Astation dropped its local Station
 /// proxy, #234 7879564098): a paired host (`paired_host`: a device list
-/// pinned, device-list files that don't open, or the control feeds on)
-/// connects only through the relay: the connect loop never tries the local
-/// `astation_ws`, even with a local Astation answering, also in a new App
-/// (a restarted runtime); with the relay unreachable it fails without
-/// trying local and retries in 30 s (no spin). A host that isn't paired so
-/// tries local first, as for its first pairing.
+/// pinned, device-list files that don't open) connects only through the relay:
+/// the connect loop never tries the local `astation_ws`, even with a local
+/// Astation answering, also in a new App (a restarted runtime); with the relay
+/// unreachable it fails without trying local and retries in 30 s (no spin). A
+/// host that isn't paired so tries local first, as for its first pairing.
 #[test]
 fn a_paired_host_never_connects_locally() {
     for paired_host in [true, false] {

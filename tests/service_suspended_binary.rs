@@ -334,13 +334,12 @@ impl Rig {
     /// files, the frozen genesis and the revoked grants' floor, the
     /// journal's device-list files, the host trust generation and its
     /// floor, the host's `host_channel_key`, the pairing record, the
-    /// session journal's principals; with the hook, the control parts, the
-    /// feeds' cursors and the reset marks; with `host.senders`, the host
-    /// encryption key and its record, the mailbox's cursor and owed dones
-    /// and the outbox rows (their tables checked to exist); the session
-    /// journal's refusal list, lease-epoch floors and runtime epoch. (The
-    /// acknowledgments' book is reset in memory by design: its rows go
-    /// again.)
+    /// session journal's principals; the control parts, the feeds' cursors and
+    /// the reset marks; the host encryption key and its record, the mailbox's
+    /// cursor and owed dones and the outbox rows (their tables checked to
+    /// exist); the session journal's refusal list, lease-epoch floors and
+    /// runtime epoch. (The acknowledgments' book is reset in memory by design:
+    /// its rows go again.)
     fn kept(&self) -> Value {
         let config = self.sandbox.config();
         let read = |path: &Path| std::fs::read(path).ok().map(hex);
@@ -369,27 +368,25 @@ impl Rig {
             .map(Result::unwrap)
             .collect()
         };
-        // With `host.senders` its tables and key exist: a typo in a table's
+        // Host senders' tables and key exist: a typo in a table's
         // name would compare nothing.
-        if self.senders {
-            let db = self.db();
-            for table in [
-                "mailbox_cursor",
-                "mailbox_dones",
-                "mail_outbox",
-                "remote_deliveries",
-            ] {
-                let found: i64 = db
-                    .query_row(
-                        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                        [table],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(found, 1, "{table}");
-            }
-            assert!(config.join("pairing/host_enc_key").exists());
+        let db = self.db();
+        for table in [
+            "mailbox_cursor",
+            "mailbox_dones",
+            "mail_outbox",
+            "remote_deliveries",
+        ] {
+            let found: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "{table}");
         }
+        assert!(config.join("pairing/host_enc_key").exists());
         let dump = self.dump();
         let membership_files: Vec<Option<String>> = [
             "pairing/membership.carriage",
@@ -465,17 +462,17 @@ fn names(ack: &ControlAck, record_id: &str) -> bool {
         .any(|r| matches!(r, AckResult::Record { record_id: id, .. } if id == record_id))
 }
 
-/// III.5 on a routed host with `host.delegated` (B-1, B-2, B-3 and the
-/// re-enabling): the Station closes the service's channel, sends the open
-/// link's notice and closes the link (the channel is gone either way). The host's gate closes at once (the
+/// III.5 on a routed host (B-1, B-2, B-3 and the re-enabling): the Station
+/// closes the service's channel, sends the open link's notice and closes the
+/// link (the channel is gone either way). The host's gate closes at once (the
 /// running turn goes on, nothing is cancelled), the next connect waits the
-/// usual 30 s (never at once) and is refused at its proof, its status
-/// shows the text on both lines, one runtime.log line in all, and nothing
-/// of its trust or state moves. A task queued behind the turn then waits
-/// behind the closed gate. Restored, the next connect is routed, the feed
-/// is read on from its cursor (never from 0), the gate opens and the task
-/// runs, and the cover's acknowledgment, sent on the suspended connection,
-/// is sent again exactly once.
+/// usual 30 s (never at once) and is refused at its proof, its status shows
+/// the text on both lines, one runtime.log line in all, and nothing of its
+/// trust or state moves. A task queued behind the turn then waits behind the
+/// closed gate. Restored, the next connect is routed, the feed is read on from
+/// its cursor (never from 0), the gate opens and the task runs, and the
+/// cover's acknowledgment, sent on the suspended connection, is sent again
+/// exactly once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

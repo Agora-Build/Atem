@@ -41,11 +41,10 @@
 //!   new pairing or verification, the only pairing change that permits a
 //!   fresh state: Astation on #120, 2026-11-13) makes it: the old one is
 //!   moved aside.
-//!   The `control_*` tables are made by an opted-in host's first load (and
-//!   by a new identity's store replacing one that kept a control state); a
-//!   host that isn't opted in loads only a store that has them (its load
-//!   adds a later build's tables beside them), so a store without a control
-//!   state never gets one there: as on main.
+//!   The `control_*` tables are made by a hosting host's first load (and by a
+//!   new identity's store replacing one that kept a control state); with
+//!   hosting off only a store that has them is loaded (its load adds a later
+//!   build's tables beside them).
 //! - **Pending records** (I.5.4) wait, written with the record's
 //!   transaction (a stop past the cursor survives a crash), and are applied
 //!   again by [`FeedStore::reverify_pending`] after every device-list
@@ -94,9 +93,9 @@ pub const ACK_RETRY_MS: u64 = 10_000;
 const MAX_PART_BYTES: usize = 1 << 20;
 /// A record kept as evidence keeps at most this much of its text.
 const MAX_KEPT_TEXT: usize = 16 * 1024;
-/// The feeds' tables, made by their first load (Task 32 review m8): a
-/// store whose feeds never load (the hook off, no delegated task: main)
-/// has none. Additive, as every host-work table.
+/// The feeds' tables, made by their first load (Task 32 review m8): a store
+/// whose feeds never load (hosting never on) has none. Additive, as every
+/// host-work table.
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS control_feeds (
         origin TEXT NOT NULL, feed_id TEXT NOT NULL, cursor INTEGER NOT NULL,
@@ -295,8 +294,7 @@ struct Mem {
     /// Station's feed up to its announced head.
     unread: bool,
     /// The results owed the host's own Station (Task 36, [`AckBook`]),
-    /// written with their records' transaction: with the control feeds on
-    /// only ([`FeedStore::with_acks`]).
+    /// written with their records' transaction ([`FeedStore::with_acks`]).
     acks: Option<AckBook>,
 }
 
@@ -801,9 +799,8 @@ impl FeedStore {
     }
 
     /// [`FeedStore::apply`] for a record `carrier` brought over a channel
-    /// (no position): its alerts are rate-limited per carrier. Channels
-    /// carry records only with `host.senders` (host principals' records:
-    /// `HostBridge::apply_carried_records`).
+    /// (no position): its alerts are rate-limited per carrier. Channels carry
+    /// host principals' records only (`HostBridge::apply_carried_records`).
     pub fn apply_carried(
         &mut self,
         tx: &FeedTx,

@@ -487,9 +487,7 @@ pub struct RuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<String>,
     /// The control feeds' line (host-work-v1 §11.4, `HostBridge::
-    /// feeds_status`): with the control feeds on (opted in, or controls
-    /// only: an opted-out host that keeps something of an earlier opt-in,
-    /// or a store that can't be read at the start), or a control state that
+    /// feeds_status`): while the host keeps a control state, or one that
     /// doesn't read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<String>,
@@ -566,7 +564,7 @@ pub struct WorkspacesStatus {
 }
 
 /// `atem message cancel` or `complete` of a task on another host (host
-/// senders, with `host.senders` on): its host and what became of the stop.
+/// senders): its host and what became of the stop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteStop {
     pub host: String,
@@ -648,7 +646,7 @@ pub enum RuntimeMsg {
     MessageSent {
         message_id: String,
         /// The hosts a `project:` fan-out skipped, each `<host>: <why>`
-        /// (host senders, with `host.senders` on).
+        /// (host senders).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skipped: Vec<String>,
     },

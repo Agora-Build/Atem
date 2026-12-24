@@ -6,14 +6,13 @@
 //! it changes; the pending records re-verified when the list moves; the
 //! `atem status` line.
 //!
-//! - **When the sync runs.** On every pass with the control feeds on, the
-//!   feeds loaded and the receipt database healthy, a pause included (an
-//!   invalid `runtime.toml`, hosting switched off): a record's standing is
-//!   published at its commit whatever host-work's pass does (Decision 16),
-//!   so a sender revoked during a pause doesn't keep its standing. A
-//!   runtime started paused loads the feeds when hosting resumes; until
-//!   then nothing syncs, services are `busy` and no delegated task starts
-//!   (fail closed).
+//! - **When the sync runs.** On every pass with the feeds loaded and the
+//!   receipt database healthy, a pause included (an invalid `runtime.toml`,
+//!   hosting switched off): a record's standing is published at its commit
+//!   whatever host-work's pass does (Decision 16), so a sender revoked during
+//!   a pause doesn't keep its standing. A runtime started paused loads the
+//!   feeds when hosting resumes; until then nothing syncs, services are `busy`
+//!   and no delegated task starts (fail closed).
 //! - **Re-verification** (Task 32 review). The pending records are applied
 //!   again once at start after the load, and whenever the device list the
 //!   start view holds moved (its head, every commit path alike: carriages,
@@ -21,15 +20,12 @@
 //!   applied device-list `seq` did, in their own transaction; after a
 //!   record whose revocation applied, in that record's own (the sync does
 //!   it). Host-work's applied device-list `seq` is the one host senders'
-//!   device-list effects are written up to (`host_senders_pass`), with
-//!   `host.senders` on; with it off it is 0, so a host principal's
-//!   interrupt waits, as in step 4.
+//!   device-list effects are written up to (`host_senders_pass`).
 //! - **Records carried on channels** (design II.3.1, host-work-v1 §11.1
-//!   "Carriage"), with `host.senders` on: a native member's
-//!   `control_records`, host principals' records only (the r9 engine
-//!   refused anything else), applied as a feed's records are, in one
-//!   transaction with their effects, and answered on the channel
-//!   ([`HostBridge::control_records_pass`]).
+//!   "Carriage"): a native member's `control_records`, host principals'
+//!   records only (the r9 engine refused anything else), applied as a feed's
+//!   records are, in one transaction with their effects, and answered on the
+//!   channel ([`HostBridge::control_records_pass`]).
 //! - **What the feed store sees** (Task 33 review I1). The sync runs
 //!   whether or not host-work's pass does (a pause skips it), so each step
 //!   gives the store the Station link's own origin itself (positions name
@@ -59,9 +55,9 @@ use crate::runtime::delegated::sync::{Clocks, Closed, PageCx};
 use crate::session_protocol::membership::ListState;
 use atem_client::control::{ControlSyncResult, Heads, RelayError};
 
-/// Why a `control_records` call isn't applied now (`busy`): the hook off,
-/// the device list not serving, the control state not loaded, or its
-/// transaction failed. The carrier delivers it again.
+/// Why a `control_records` call isn't applied now (`busy`): the device list
+/// not serving, the control state not loaded, or its transaction failed. The
+/// carrier delivers it again.
 const RECORDS_NOT_APPLIED: &str = "control records not applied now";
 
 /// The re-verified records kept for Task 35 at most (`keep_reapplied`).
@@ -187,7 +183,7 @@ impl HostBridge {
     /// gate closed (`Station::on_identity`), and the App asked to reconnect
     /// it at the pass's end.
     pub(crate) fn station_identity(&mut self) {
-        // No Station link without `host.delegated`: nothing to hand over.
+        // No Station link (no pinned list): nothing to hand over.
         if self.station.is_none() {
             return;
         }
@@ -642,8 +638,7 @@ impl HostBridge {
     /// its socket yet and the App's link still is; it is dropped only once
     /// neither is (the socket gone), the book's acknowledgments sent on
     /// that socket still read as never sent, so they go again on the next
-    /// link (review N2). With no Station link (the hook off) it does
-    /// nothing.
+    /// link (review N2). With no Station link it does nothing.
     pub(crate) fn station_suspension(&mut self, app: &crate::app::App) {
         if let Some(s) = app.service_suspension.as_ref()
             && let (Some(notice), Some(socket)) = (s.notice, s.socket())
@@ -715,18 +710,16 @@ impl HostBridge {
     /// transaction committed ([`Followup`], design I.5.5 to I.5.7), carried
     /// out after the Station's messages and in host-work's pass, hosting
     /// paused or not (a stop always wins), in their order:
-    /// - **the fences** first, at once (a later error drops none): with
-    ///   the control feeds on, session-v1's §H fence of the revoked service,
-    ///   each attachment closed after `unauthorized`, `revoked`
-    ///   (`R9Host::fence_revoked`, once per revoke), and of the held one,
-    ///   each closed after `busy`, `paused` (`R9Host::fence_held`, when the
-    ///   session host knows it), checked or not, released since or not, so
-    ///   a hold's result goes only after its fence; a hold of a service the
-    ///   same batch revokes (one page or pass, either order) asks none: the
-    ///   revoke's fence wins and closes after `unauthorized`, `revoked`;
-    ///   with it off a record
-    ///   still reaches the tasks it holds, but nothing of session-v1 (hook
-    ///   off = main);
+    /// - **the fences** first, at once (a later error drops none):
+    ///   session-v1's §H fence of the revoked service, each attachment closed
+    ///   after `unauthorized`, `revoked` (`R9Host::fence_revoked`, once per
+    ///   revoke), and of the held one, each closed after `busy`, `paused`
+    ///   (`R9Host::fence_held`, when the session host knows it), checked or
+    ///   not, released since or not, so a hold's result goes only after its
+    ///   fence; a hold of a service the same batch revokes (one page or pass,
+    ///   either order) asks none: the revoke's fence wins and closes after
+    ///   `unauthorized`, `revoked`; with it off a record still reaches the
+    ///   tasks it holds, but nothing of session-v1 (hook off = main);
     /// - then the services' r9 admission as the control state stands
     ///   ([`HostBridge::sync_services`]: the held services' `hello`s
     ///   refused, `HostBridge::sync_held`);
@@ -883,8 +876,8 @@ impl HostBridge {
         self.r9_exec(effects, cx);
     }
 
-    /// No service held in the r9 engine (the hook off, as on main; or
-    /// another identity's standings): nothing is fenced for it.
+    /// No service held in the r9 engine (another identity's standings, say):
+    /// nothing is fenced for it.
     fn clear_held(&mut self, cx: &mut Cx) {
         if self.r9.held_services().is_empty() {
             return;

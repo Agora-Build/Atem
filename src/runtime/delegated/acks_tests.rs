@@ -945,12 +945,7 @@ fn a_second_body_never_replaces_the_first_bodys_result() {
     // No result due for it on this connection (the cursor alone goes);
     // the next has the first body's result, with the other's.
     assert!(ids(&send(&db, &mut book, &link(1), 4, ISSUED + MIN)).is_empty());
-    let due = book.due(
-        &link(2),
-        Some((FEED, 4)),
-        &claim(),
-        Some(ISSUED + MIN),
-    );
+    let due = book.due(&link(2), Some((FEED, 4)), &claim(), Some(ISSUED + MIN));
     let results: Vec<AckResult> = due.into_iter().flat_map(|d| d.ack.results).collect();
     assert_eq!(
         results,
@@ -983,12 +978,7 @@ fn a_second_body_never_replaces_the_first_bodys_result() {
         &mut book,
         &[Acked::of(&late, &in_force(EffectKind::Hold), None)],
     );
-    let due = book.due(
-        &link(1),
-        Some((FEED, 5)),
-        &claim(),
-        Some(ISSUED + MIN),
-    );
+    let due = book.due(&link(1), Some((FEED, 5)), &claim(), Some(ISSUED + MIN));
     assert_eq!(
         due.into_iter()
             .flat_map(|d| d.ack.results)
@@ -1622,10 +1612,7 @@ fn an_older_table_gets_the_entry_column() {
         .map(Result::unwrap)
         .collect();
     assert!(
-        columns.ends_with(&[
-            "applied_seq".to_owned(),
-            "superseded_by".to_owned()
-        ]),
+        columns.ends_with(&["applied_seq".to_owned(), "superseded_by".to_owned()]),
         "{columns:?}"
     );
     commit(

@@ -1011,8 +1011,7 @@ use atem_client::KeyProvider as _;
 use atem_client::push::{TaskHint, TaskHintKey, TaskPlain};
 use atem_client::session::host_work::WorkState;
 
-/// The rig with `host.delegated` on and hosting on (the welcome lists
-/// `host.task_hints`).
+/// The rig with hosting on (the welcome lists `host.task_hints`).
 fn task_rig() -> Rig {
     let mut rig = Rig::new();
     rig.engine.enable_host_work(true);

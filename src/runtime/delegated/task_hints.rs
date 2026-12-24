@@ -196,5 +196,4 @@ impl Store {
         }
         Ok(facts)
     }
-
 }

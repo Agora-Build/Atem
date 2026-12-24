@@ -38,9 +38,9 @@
 //!   `outcome_unknown` (§3), the restart can't tell it never reached the
 //!   launcher.
 //!
-//! Only a delegated sender's (`host.delegated` on, the sender classified
-//! delegated, Decision 13): every other launch, local ones included, keeps
-//! its guard and hosting §5's rules, unchanged.
+//! Only a delegated sender's (the sender classified delegated, Decision 13):
+//! every other launch, local ones included, keeps its guard and hosting §5's
+//! rules, unchanged.
 use super::*;
 use crate::runtime::adopt::{NotSpawned, PreSpawn, PreSpawnCheck, SpawnGuard};
 use crate::runtime::delegated::start::{LaunchVerdict, StartLaunch, StartView, launch_check};

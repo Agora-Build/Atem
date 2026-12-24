@@ -698,7 +698,7 @@ pub struct HostBridge {
     channel_link: Option<u64>,
     channel_socket: u64,
     /// The host's Station link (its calls and the Station's messages,
-    /// host-work-v1 §11.4): only with the control feeds on (Decision 11).
+    /// host-work-v1 §11.4): only on a host with a pinned device list.
     station: Option<Station>,
     /// The Station link is withheld because the host doesn't run under
     /// its opened list's pin (`runs_under_pin`), as the last pass said in
@@ -942,7 +942,6 @@ impl HostBridge {
         // 16) and its deferral is kept on disk.
         let mut membership = membership;
         if let Some(m) = membership.as_mut() {
-            m.set_persist_deferred(true);
             m.set_publisher(list_publisher(&start_view));
             // The host encryption key: a commit that sets this host's
             // pending encryption key stamps its application first.
@@ -1471,7 +1470,6 @@ impl HostBridge {
         match self.membership.as_mut() {
             Some(m) if m.has_publisher() => {}
             Some(m) => {
-                m.set_persist_deferred(true);
                 m.set_publisher(list_publisher(&self.start_view));
                 m.set_commit_watch(host_work_bridge::commit_watch(&self.start_view));
             }
@@ -2745,8 +2743,8 @@ impl HostBridge {
             || (!attachment.is_empty() && attachment == self.local_attachment())
     }
 
-    /// The `host-work` principal's internal attachment, while the session
-    /// host has it (`host.delegated` on; session-v1 R9.14 item 1).
+    /// The `host-work` principal's internal attachment, while the session host
+    /// has it (session-v1 R9.14 item 1).
     pub fn host_work_attachment(&self) -> Option<&str> {
         self.host_work
             .as_deref()
@@ -2813,12 +2811,10 @@ impl HostBridge {
 
     /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
     /// every build since the cutover, row 13) on a host with a pinned
-    /// device list ([`HostBridge::custody_list`]), opted in to delegated
-    /// work or not: the Station link's device-list part and custody puts
-    /// (`sync_station_link`) and the delegated clock (`ensure_clock`); the
-    /// host is paired, so it connects only through the relay
-    /// (`app::paired_host_for`). None of it turns on the control feeds or
-    /// a delegated feature.
+    /// device list ([`HostBridge::custody_list`]), hosting on or off: the
+    /// Station link's device-list part and custody puts (`sync_station_link`)
+    /// and the delegated clock (`ensure_clock`); the host is paired, so it
+    /// connects only through the relay.
     pub(super) fn custody_runs(&self) -> bool {
         self.custody_list()
     }

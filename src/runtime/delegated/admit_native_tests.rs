@@ -1,10 +1,9 @@
 // Admission of natives' objects on the receiving host
-// (designs/offline-tasks.md §3.3 to §3.5, §3.8; host-work-v1 §11.5): the
-// rig's host as a `[delegated]` host (`nm_host`: native mail alone, its
-// encryption key set by a manager's entry, its Station link up by hand),
-// the phone (`dev-phone`, a native holding `control`) and its objects
-// written into the native inbox as the native mailbox writes an opened one
-// (or, end to end, sealed with the shared core and read through the
+// (designs/offline-tasks.md §3.3 to §3.5, §3.8; host-work-v1 §11.5): the rig's
+// host (`nm_host`: its encryption key set by a manager's entry, its Station
+// link up by hand), the phone (`dev-phone`, a native holding `control`) and
+// its objects written into the native inbox as the native mailbox writes an
+// opened one (or, end to end, sealed with the shared core and read through the
 // mailbox), then admission (`admit_native`). Included beside the native
 // mailbox's tests, whose rig and helpers it shares; every name here starts
 // with `an_`.

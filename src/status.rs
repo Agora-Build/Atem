@@ -114,9 +114,7 @@ pub struct StatusReport {
     /// The host encryption key (`Host key:`, host-work-v1 §11.5): from the
     /// key file, the current key's id, a pending one and the previous one
     /// with its deadline on the delegated clock. Only while the running
-    /// runtime reports its machinery on (`host.senders` or
-    /// `host.native_mail`: the opt-ins, or the debug hook) and the file
-    /// exists.
+    /// runtime runs under a pinned device list and the file exists.
     pub host_key: Option<Line>,
     /// Unlock custody (`Custody:`, e2e-encryption.md "Unlock custody
     /// (#234)"; the custody plan's row 9): what the running runtime's

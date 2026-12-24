@@ -424,7 +424,7 @@ mod tests {
     /// `outcome_unknown`, and ended in the one that moves it on, so a
     /// failure of either leaves the task as it was. A task saved again in
     /// the same state keeps its one alert, and only a delegated task has
-    /// one. The queries the passes and `alert_list` make read the
+    /// one. The queries the passes and `atem task list` make read the
     /// unresolved alerts through their own indexes, never the ended ones,
     /// which are kept for good.
     #[test]

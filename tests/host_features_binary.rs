@@ -895,8 +895,13 @@ fn a_native_members_tasks_run_with_its_channel_closed() {
     pace();
     let mut mac = Dev::new(&mut router, IDS, &rig.log, MAC, false);
     let launch = mac.session(&mut router, &rig);
-    let tasks = ["FEATURES_FIRST", "FEATURES_SECOND", "FEATURES_THIRD", "FEATURES_FOURTH"]
-        .map(|prompt| (prompt, task(IDS, &launch, prompt, 3_600_000)));
+    let tasks = [
+        "FEATURES_FIRST",
+        "FEATURES_SECOND",
+        "FEATURES_THIRD",
+        "FEATURES_FOURTH",
+    ]
+    .map(|prompt| (prompt, task(IDS, &launch, prompt, 3_600_000)));
     for (_, t) in &tasks {
         assert_eq!(enqueue(&mut mac, &mut router, t)["state"], "queued");
         assert!(

@@ -50,11 +50,6 @@
 //!    holding its session).
 //! 7. **Gates closed**: every Station's revocation gate. A native's own
 //!    caught-up channel was carried in this run, so it still opens its own.
-//!
-//! With `host.delegated` off (the hook removed after tasks were accepted,
-//! step 4's Decision 10), attempts are reconciled the same way, a task
-//! going back to `queued` is `blocked`, `host.delegated is off`, and only
-//! the deadlines settle the rest.
 use super::delegated_dispatch::WAITING_FOR_A_READY_AGENT;
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};

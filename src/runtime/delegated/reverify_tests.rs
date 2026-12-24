@@ -292,14 +292,14 @@ fn rv_tick(rig: &mut LocalRig, l: &mut RvLoop, op_running: bool) {
     }
 }
 
-/// Astation PR #81 with the hook on: the Station closes the re-verified
-/// host's socket with 1013, and the verification's hold
-/// (`App::verify_hold`) keeps the reconnect until the operation ended and
-/// the pass after it read the new list. Seen before the re-pin, the close
-/// leaves the identity change no link, so no identity reconnect is asked
-/// (without the hold the next link would come up under the old identity and
-/// be dropped again); seen after it, the identity reconnect asked for the
-/// old socket ends unused. Either way: one reconnect, on a link that stays.
+/// Astation PR #81: the Station closes the re-verified host's socket with
+/// 1013, and the verification's hold (`App::verify_hold`) keeps the reconnect
+/// until the operation ended and the pass after it read the new list. Seen
+/// before the re-pin, the close leaves the identity change no link, so no
+/// identity reconnect is asked (without the hold the next link would come up
+/// under the old identity and be dropped again); seen after it, the identity
+/// reconnect asked for the old socket ends unused. Either way: one reconnect,
+/// on a link that stays.
 #[test]
 fn a_station_close_after_a_reverify_reconnects_once_with_the_hook_on() {
     for close_first in [true, false] {
@@ -364,11 +364,11 @@ fn a_station_close_after_a_reverify_reconnects_once_with_the_hook_on() {
     }
 }
 
-/// §11.4 "An identity change" on a relay link (`host.delegated` on): the
-/// host's identity moving on the live link (a re-verify) retires the
-/// socket's route as the bridge's identity rules say, so its reader answers
-/// no fresh challenge on that socket, and the App reconnects it once; the
-/// next socket's route answers under the new identity.
+/// §11.4 "An identity change" on a relay link: the host's identity moving on
+/// the live link (a re-verify) retires the socket's route as the bridge's
+/// identity rules say, so its reader answers no fresh challenge on that
+/// socket, and the App reconnects it once; the next socket's route answers
+/// under the new identity.
 #[test]
 fn a_reverify_on_a_live_relay_link_retires_its_route_and_reconnects() {
     local_test(async |root| {
@@ -407,17 +407,16 @@ fn a_reverify_on_a_live_relay_link_retires_its_route_and_reconnects() {
 
 /// A relay link's route that found another route identity at a fresh
 /// challenge (a re-verify's `host_channel_key`, session-v1 R9.7b) has the
-/// App reconnect that socket once, as the bridge's identity rules do, with
-/// the hook off too: relay routes are release behaviour (#217's review L2). Here the
-/// rig has no Station link (the hook off) and the test plays the link's
-/// reader.
+/// App reconnect that socket once, as the bridge's identity rules do (#217's
+/// review L2). Here the rig has no Station link (no pinned list) and the test
+/// plays the link's reader.
 #[test]
-fn a_relay_route_retired_by_another_identity_reconnects_its_socket_with_the_hook_off() {
+fn a_relay_route_retired_by_another_identity_reconnects_its_socket() {
     use crate::session_protocol::membership::r9log::{TestLog, secret};
     use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        assert!(rig.bridge.station.is_none(), "the hook off");
+        assert!(rig.bridge.station.is_none(), "no Station link");
         rig.app.astation_connected = true;
         rig.app.astation_client.socket_id_for_test(41);
         let mut log = TestLog::genesis("acct-rv", &secret("rv astation"));

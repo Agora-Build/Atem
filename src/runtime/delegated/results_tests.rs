@@ -1027,33 +1027,6 @@ fn a_crash_after_the_deliverys_commit_dispatches_it_once() {
     });
 }
 
-/// Hook off = main: the results pass does nothing and makes no table.
-#[test]
-fn without_host_senders_no_result_is_judged() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.mail_observe();
-        rb_pass(&mut rig);
-        let made: bool = rig
-            .bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'remote_*'
-                    OR name GLOB 'mail_result*')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!made);
-    });
-}
-
 // ------------------------------------------------ `atem message status`
 
 /// Item 3: a message's rows to other hosts in `atem message status` (from

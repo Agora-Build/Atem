@@ -403,11 +403,8 @@ pub(super) struct State {
     /// session's refreshes (`cred_launch`; tests set their own).
     pub(super) creds: crate::runtime::cred_launch::Resolver,
     /// The delegated clock (host-work-v1 §11.6), beside the store whose
-    /// `clock` table holds its record: built with the control feeds on
-    /// (`HostFeatures::controls`: opted in, or controls only), or while the
-    /// store holds a delegated task (step 4's Decision 10, ruling T18a).
-    /// `None` otherwise, as on main; then, as with a damaged record,
-    /// delegated work waits.
+    /// `clock` table holds its record: built once the store is open. While it
+    /// is `None`, as with a damaged record, delegated work waits.
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).
     clock_due: Instant,
@@ -440,8 +437,7 @@ pub(super) struct State {
     /// (`host_senders_pass`; `host_applied_seq` reads it, the store only
     /// while it is unknown).
     applied_seq: Option<(HostTarget, atem_client::encoding::Hash32, u64)>,
-    /// Host senders' mailbox's pass state (with `host.senders` on), and
-    /// the native mailbox's (with `host.native_mail` on;
+    /// Host senders' mailbox's pass state, and the native mailbox's (
     /// designs/offline-tasks.md §3.2): the identity whose store has its
     /// tables, when its waiting objects were judged again and its records
     /// pruned (`delegated/mail_pass.rs`).
@@ -617,8 +613,7 @@ impl State {
             refused: HashMap::new(),
             sign_ins: Default::default(),
             creds: crate::runtime::cred_launch::host_resolver(),
-            // Constructed once the store is open (`ensure_clock`): with the
-            // control feeds on, or while the store holds a delegated task.
+            // Constructed once the store is open (`ensure_clock`).
             clock: None,
             clock_due: Instant::now(),
             read_due: Instant::now(),
@@ -981,8 +976,7 @@ impl HostBridge {
                     // With hosting on, a store keeps a control state from
                     // its open, never read if fresh (ruling T35d, B): this
                     // pass's `hello`s come before its first load.
-                    let prepared =
-                        !self.work.config.enabled || FeedStore::prepare(&store).is_ok();
+                    let prepared = !self.work.config.enabled || FeedStore::prepare(&store).is_ok();
                     self.work.store = Some(store);
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
@@ -1080,7 +1074,7 @@ impl HostBridge {
     /// the committed standings may be stale: damage loosens nothing)
     /// (tests: and no control view stands in for them). A service's
     /// revocation, hold and coverage are unknown then. A host that keeps
-    /// none refuses nothing for it: services as on main.
+    /// none refuses nothing for it.
     pub(super) fn controls_unchecked(&self) -> bool {
         if self.controls_stood_in() || !self.keeps_controls() {
             return false;
@@ -1182,7 +1176,8 @@ impl HostBridge {
             return;
         };
         // The results owed the Station too (Task 36).
-        let loaded = FeedStore::load(store, m.membership()).and_then(|feeds| feeds.with_acks(store));
+        let loaded =
+            FeedStore::load(store, m.membership()).and_then(|feeds| feeds.with_acks(store));
         let stood_in = self.controls_stood_in();
         match loaded {
             Ok(mut feeds) => {
@@ -2220,10 +2215,10 @@ impl HostBridge {
             );
         }
         self.work_fence_launches();
-        // Host senders' mail the mailbox committed (with `host.senders`):
-        // every inbox row decided, gate open or not, before anything of
-        // this pass is dispatched; on the pass a page committed, else on
-        // the scheduling pass's cadence (review L1).
+        // Host senders' mail the mailbox committed: every inbox row decided,
+        // gate open or not, before anything of this pass is dispatched; on the
+        // pass a page committed, else on the scheduling pass's cadence (review
+        // L1).
         if self.work.admit_due || Instant::now() >= self.work.scheduled {
             self.work.admit_due = false;
             self.admit_mail(cx);
@@ -2888,10 +2883,10 @@ impl HostBridge {
             // The welcome never lists `host.alerts`: the channel refused it.
             Request::AlertList { .. } => Err("busy".into()),
             // `host.delegated`'s ops: the channel takes them only while the
-            // host advertises the feature (opted in, or the debug-only hook;
-            // step 4's Decision 10); one that got here otherwise is refused as
-            // before, never half-served. `work_resolve` (design I.4.6) and
-            // `work_interrupt` (I.4.5) are served.
+            // host advertises the feature (hosting on); one that got here
+            // otherwise is refused as before, never half-served.
+            // `work_resolve` (design I.4.6) and `work_interrupt` (I.4.5) are
+            // served.
             Request::WorkResolve {
                 task_id,
                 resolution,
@@ -3076,20 +3071,21 @@ impl HostBridge {
             // Its delegated tasks (a delegated sender's agent recipients):
             // their caller rule decides (design I.4.5, Decision 15), and the
             // owner reads it but never publishes it again.
-            let delegated: Vec<WorkRecord> = old.receipt
-                    .recipients
-                    .iter()
-                    .filter(|p| matches!(p.delivery, Delivery::Work { .. }))
-                    .map(|p| {
-                        store
-                            .work(&p.recipient_id)
-                            .map_err(crate::runtime::store_busy::store_busy("work"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .flatten()
-                    .filter(|t| t.delegated.is_some())
-                    .collect();
+            let delegated: Vec<WorkRecord> = old
+                .receipt
+                .recipients
+                .iter()
+                .filter(|p| matches!(p.delivery, Delivery::Work { .. }))
+                .map(|p| {
+                    store
+                        .work(&p.recipient_id)
+                        .map_err(crate::runtime::store_busy::store_busy("work"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .filter(|t| t.delegated.is_some())
+                .collect();
             // Their launch projects, kept hashed (ruling T20c), so a
             // comparison that is pending now (`busy`) can be made: a task
             // that closed before this run isn't registered by the start's
@@ -3167,9 +3163,9 @@ impl HostBridge {
             }
             let store = self.work.store.as_ref().ok_or("busy")?;
             return Ok(ResultBody::Message {
-                message: store.message_receipt(&old).map_err(
-                    crate::runtime::store_busy::store_busy("message receipt"),
-                )?,
+                message: store
+                    .message_receipt(&old)
+                    .map_err(crate::runtime::store_busy::store_busy("message receipt"))?,
             });
         }
         let hw::Request::Publish { message, .. } = req else {

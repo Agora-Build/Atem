@@ -76,10 +76,7 @@ fn nm_object(rig: &LocalRig, host: &MbHost, plain: &atem_client::host_mail::Nati
 
 /// The native mailbox's store for the host's identity now.
 fn nm_store(rig: &LocalRig) -> crate::runtime::delegated::mailbox::Observed {
-    let (store, identity) = rig
-        .bridge
-        .mail_store()
-        .expect("the native mailbox's store");
+    let (store, identity) = rig.bridge.mail_store().expect("the native mailbox's store");
     crate::runtime::delegated::mailbox_store::read_in(
         store,
         crate::runtime::delegated::mailbox::MailboxKind::Native,
@@ -555,10 +552,10 @@ fn both_mailboxes_share_the_links_dones_and_its_sync() {
 
 /// Rule 8's dones split only while both mailboxes owe some (the final
 /// re-review, R3): host senders owing alone keep all 8 of the link's live,
-/// as on main (a `[host_senders]` host whose Station has no native
-/// mailbox); once the native mailbox owes too, each keeps at most 4, never
-/// more than 8 in all: the native mailbox's wait for room as host senders'
-/// are answered, and host senders' don't refill past their half.
+/// as on a Station with no native mailbox; once the native mailbox owes too,
+/// each keeps at most 4, never more than 8 in all: the native mailbox's wait
+/// for room as host senders' are answered, and host senders' don't refill past
+/// their half.
 #[test]
 fn a_mailbox_owing_dones_alone_keeps_all_eight() {
     local_test(async |root| {
@@ -921,10 +918,7 @@ fn a_retired_stores_owed_native_dones_go_and_their_answers_are_recorded() {
         );
         mb_receive(&mut rig, &nm_done_answer(&dones[0]));
         // Read afresh (a restart): only the done not answered.
-        let (store, identity) = rig
-            .bridge
-            .mail_store()
-            .expect("the native mailbox's store");
+        let (store, identity) = rig.bridge.mail_store().expect("the native mailbox's store");
         let mut logged = Default::default();
         let read =
             retired_dones::scan(store, &identity, host_now().wall_ms, None, &mut logged).unwrap();
@@ -939,10 +933,7 @@ fn a_retired_stores_owed_native_dones_go_and_their_answers_are_recorded() {
             }]
         );
         mb_receive(&mut rig, &nm_done_answer(&dones[1]));
-        let (store, identity) = rig
-            .bridge
-            .mail_store()
-            .unwrap();
+        let (store, identity) = rig.bridge.mail_store().unwrap();
         assert!(
             retired_dones::scan(store, &identity, host_now().wall_ms, None, &mut logged)
                 .unwrap()

@@ -2160,10 +2160,7 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
         reply_query(&mut dev, &mut r, &tid)["result"]["reply"],
         reply
     );
-    host_clock_at(
-        rig.clock.as_ref().unwrap(),
-        expires_at + 32 * 86_400_000,
-    );
+    host_clock_at(rig.clock.as_ref().unwrap(), expires_at + 32 * 86_400_000);
     drop(r);
     rig.restart();
     let mut r = Router::new(&rig.astation);
@@ -4762,14 +4759,13 @@ fn a_reply_is_redacted_before_it_is_stored_and_read() {
     );
 }
 
-/// The delegated clock in the real runtime (host-work-v1 §11.6), built
-/// because the debug hook turns `host.delegated` on, on the debug hook's
-/// readings (`ATEM_TEST_HOST_CLOCK` with its optional fields): a first
-/// reading the OS doesn't report synchronized carries the mark, a wall
-/// clock then set half an hour back holds deadlines back and `atem status`
-/// names the fix; the first synchronized reading lowers the record (one
-/// runtime.log line), and `atem status` then shows the lowering with its
-/// values instead of the fix.
+/// The delegated clock in the real runtime (host-work-v1 §11.6), on the debug
+/// hook's readings (`ATEM_TEST_HOST_CLOCK` with its optional fields): a first
+/// reading the OS doesn't report synchronized carries the mark, a wall clock
+/// then set half an hour back holds deadlines back and `atem status` names the
+/// fix; the first synchronized reading lowers the record (one runtime.log
+/// line), and `atem status` then shows the lowering with its values instead of
+/// the fix.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

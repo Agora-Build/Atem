@@ -3413,10 +3413,10 @@ fn profile_lines(profile: &Profile, named: &dyn Fn(&[String]) -> String) -> Vec<
 
 /// What `atem runtime check` prints of `route` (`named` renders a list of
 /// principals): who may send through it (consent), then how agents address
-/// it (labels), on lines of their own. A host-sender principal (design
-/// II.2.3, only with `host.senders`) says what it accepts, and a route that
-/// names one says what a `project:` label and a `project:` principal each
-/// mean; a route without one prints main's lines.
+/// it (labels), on lines of their own. A host-sender principal (design II.2.3)
+/// says what it accepts, and a route that names one says what a `project:`
+/// label and a `project:` principal each mean; a route without one prints
+/// main's lines.
 fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String> {
     use super::delegated::host_senders::Consent;
     let mut senders = false;
@@ -7384,7 +7384,7 @@ profile_id = "backend-codex"
             assert!(error.starts_with("route `backend`: "), "{error}");
             assert!(error.contains(problem), "{principals}: {error}");
         }
-        // Not the forms at all: as on main, and the list names the new ones.
+        // Not the forms at all, and the list names the new ones.
         for other in [r#"["Project:a"]"#, r#"["hosts:a"]"#, r#"["project"]"#] {
             let error = route_principals(other).validate().unwrap_err().to_string();
             assert!(error.contains("is not a principal"), "{error}");

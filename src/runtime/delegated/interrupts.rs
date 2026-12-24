@@ -458,13 +458,12 @@ impl HostBridge {
 
     /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`;
     /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only with
-    /// `host.delegated` on (off: `busy`, as before the hook,
-    /// [`crate::runtime::delegated::request`]). Only a delegated task, and
-    /// only its sender holding `interrupt` with current authority or the
-    /// owner ([`interrupter`]): anything else is `forbidden` (a v1 task,
-    /// one the host doesn't have, `local`), or `busy` while the rule can't
-    /// be decided yet (a service while the control state doesn't read,
-    /// ruling T32b; a `projects` comparison not made yet, its launch
+    /// hosting on (off: `busy`, [`crate::runtime::delegated::request`]). Only
+    /// a delegated task, and only its sender holding `interrupt` with current
+    /// authority or the owner ([`interrupter`]): anything else is `forbidden`
+    /// (a v1 task, one the host doesn't have, `local`), or `busy` while the
+    /// rule can't be decided yet (a service while the control state doesn't
+    /// read, ruling T32b; a `projects` comparison not made yet, its launch
     /// project registered first, ruling T20c), as for the task's other
     /// requests.
     ///

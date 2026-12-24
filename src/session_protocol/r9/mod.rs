@@ -43,11 +43,11 @@
 //! decisions. Only chat-v1 and terminal-v1 delivery
 //! ([`R9Host::deliver_family`]) and `host_routes` read the runtime's
 //! `ProjectScopes`, which the runtime keeps in step with it.
+#[cfg(test)]
+mod deny_text_tests;
 pub mod envelope;
 #[cfg(test)]
 mod fixtures_tests;
-#[cfg(test)]
-mod deny_text_tests;
 #[cfg(test)]
 mod hold_tests;
 pub mod host_enc;
@@ -152,18 +152,18 @@ const DETAIL_REVOKED_UNREADABLE: &str = "revoked grants unreadable";
 /// grants' bound, `max(until, high_water)` (the clock went back).
 const DETAIL_CLOCK_BACK: &str = "host clock went back";
 /// `unauthorized` for a service a control record revoked on this host
-/// (delegated host-work design I.5.5 step 2; behind `host.delegated`): its
-/// fenced attachments get it before their close, and its later `hello`s.
+/// (delegated host-work design I.5.5 step 2): its fenced attachments get it
+/// before their close, and its later `hello`s.
 pub const DETAIL_REVOKED: &str = "revoked";
 /// `busy` for every service while the host's control state can't be
-/// checked (damaged, or not loaded; ruling T35c, behind `host.delegated`):
-/// its `hello`s, and its attachments closed when that state begins. The
-/// start check's text for the same wait (host-work-v1 §11.6).
+/// checked (damaged, or not loaded; ruling T35c): its `hello`s, and its
+/// attachments closed when that state begins. The start check's text for the
+/// same wait (host-work-v1 §11.6).
 pub const DETAIL_UNCHECKED: &str = "revocations not yet checked";
 /// `busy` for a service a control record holds on this host (a `hold` not
-/// released since; behind `host.delegated`): its attachments get it before
-/// their close, and its later `hello`s, until a `release`. The start
-/// check's text for its held tasks (host-work-v1 §11.6).
+/// released since): its attachments get it before their close, and its later
+/// `hello`s, until a `release`. The start check's text for its held tasks
+/// (host-work-v1 §11.6).
 pub const DETAIL_PAUSED: &str = "paused";
 
 /// The detail of the refusal of a form session-v1 §0 removed (equal to
@@ -565,20 +565,20 @@ pub struct R9Host {
     /// The error a fenced principal's attachments get before their close.
     fence_errors: HashMap<String, SessionError>,
     /// The services a control record revoked on this host (design I.5.5
-    /// step 2), as the runtime's committed control state has them (only
-    /// behind `host.delegated`): their `hello`s are refused.
+    /// step 2), as the runtime's committed control state has them: their
+    /// `hello`s are refused.
     revoked_services: HashSet<String>,
     /// Of those, the ones [`R9Host::fence_revoked`] fenced in this run: a
     /// second fence of one with no attachment left does nothing (one §H
     /// fence per revoke).
     revoked_fenced: HashSet<String>,
     /// The host's control state can't be checked (damaged, or not loaded:
-    /// ruling T35c; only behind `host.delegated`): every service's `hello`
-    /// is refused `busy`, as host work answers its requests.
+    /// ruling T35c): every service's `hello` is refused `busy`, as host work
+    /// answers its requests.
     services_unchecked: bool,
     /// The services a control record holds on this host, as the runtime's
-    /// committed control state has them (only behind `host.delegated`):
-    /// their `hello`s and requests are refused `busy`, `paused`.
+    /// committed control state has them: their `hello`s and requests are
+    /// refused `busy`, `paused`.
     held_services: HashSet<String>,
     /// The `close` reason of an attachment the session host is about to
     /// close for a fence that ends its channel's lifetime (a service's or
@@ -2214,10 +2214,9 @@ impl R9Host {
     }
 
     /// The services a control record revoked on this host, as the
-    /// runtime's committed control state has them (design I.5.5 step 2;
-    /// only behind `host.delegated`, so empty otherwise): their `hello`s are
-    /// refused `unauthorized`, `revoked`. A live one's attachments are
-    /// fenced by [`R9Host::fence_revoked`].
+    /// runtime's committed control state has them (design I.5.5 step 2): their
+    /// `hello`s are refused `unauthorized`, `revoked`. A live one's
+    /// attachments are fenced by [`R9Host::fence_revoked`].
     pub fn set_revoked_services(&mut self, revoked: HashSet<String>) {
         self.revoked_fenced.retain(|p| revoked.contains(p));
         self.revoked_services = revoked;
@@ -2268,14 +2267,13 @@ impl R9Host {
         self.services_unchecked = true;
     }
 
-    /// The host's control state can (`false`) or can't (`true`) be checked
-    /// now (ruling T35c; only behind `host.delegated`). While it can't,
-    /// every service's `hello` is refused `busy`, `revocations not yet
-    /// checked`; entering that state fences every live service attachment
-    /// through §H (its `control_gen` raised, its queued work rejected), each
-    /// closed after the same error. Natives and browser grants are
-    /// untouched. Leaving it lifts the refusal: the revoked services
-    /// ([`R9Host::set_revoked_services`]) decide again.
+    /// The host's control state can (`false`) or can't (`true`) be checked now
+    /// (ruling T35c). While it can't, every service's `hello` is refused
+    /// `busy`, `revocations not yet checked`; entering that state fences every
+    /// live service attachment through §H (its `control_gen` raised, its
+    /// queued work rejected), each closed after the same error. Natives and
+    /// browser grants are untouched. Leaving it lifts the refusal: the revoked
+    /// services ([`R9Host::set_revoked_services`]) decide again.
     pub fn set_services_unchecked<J: Journal>(
         &mut self,
         unchecked: bool,
@@ -2309,10 +2307,9 @@ impl R9Host {
 
     /// The services a control record holds on this host (a `hold` not
     /// released since), as the runtime's committed control state has them
-    /// (only behind `host.delegated`, so empty otherwise; a revoked one is
-    /// never held: its revoke wins). The hold's reversible session-v1 fence
-    /// (host-work-v1 §11.1, **Atem's reading of Astation's item 7 on #120,
-    /// 2026-11-14**):
+    /// (a revoked one is never held: its revoke wins). The hold's reversible
+    /// session-v1 fence (host-work-v1 §11.1, **Atem's reading of Astation's
+    /// item 7 on #120, 2026-11-14**):
     /// - a service newly held that the session host still knows as a
     ///   remote principal (an attachment, a lease, accepted work, or
     ///   `control`) is fenced ([`R9Host::fence_held`]): normally the hold's
@@ -2652,8 +2649,7 @@ impl R9Host {
                     }
                     return Vec::new();
                 }
-                // Only with `host.senders` or `host.native_mail` listed
-                // (refused above otherwise).
+                // Only with either feature listed (refused above otherwise).
                 Some("host_enc_key_get") => {
                     self.host_enc_key_op(att, authority, plain, re.as_deref(), parts);
                     return Vec::new();

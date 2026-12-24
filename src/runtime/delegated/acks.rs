@@ -3,9 +3,8 @@
 //! delegated host-work design I.5.5, I.5.8 "Acknowledgment" and "Delivery
 //! progress is not application"; step 4's Decision 20): the results a host
 //! owes its Station, written in the transaction that applies their records,
-//! sent once it committed, and sent again as §11.4 says. Only with
-//! the control feeds on: the book and its table exist only then (the feed
-//! store's [`super::feeds::FeedStore::with_acks`]).
+//! sent once it committed, and sent again as §11.4 says (the feed store's
+//! [`super::feeds::FeedStore::with_acks`]).
 //!
 //! - **Durable before acknowledged.** A record's result is written in the
 //!   record's own transaction (the feed store's `FeedTx`:
@@ -130,21 +129,19 @@ pub const RESENT_PER_PRINCIPAL: usize = 4;
 /// lasts (a refusal answers an ack at once); else when the connection ends.
 pub const ONCE_KEPT_MS: u64 = 600_000;
 
-/// The book's table, made with the book (the control feeds on only).
-/// `resend_until_ms`: 0, sent once; `NULL`, once per connection; else
-/// every connection and every 10 minutes until then, on `D`. `sent_gen`
-/// and `sent_ms`: the link generation and `D` of its last send (`NULL`:
-/// never sent).
-/// `key`: the record's `record_id`, or `entry:<seq>` for a host sender's
-/// revoke entry. `digest`: the hex SHA-256 of the record's body's `jcs`, the
-/// body whose result the row holds (review m2), or the entry's
-/// `entry_hash`. `alone`: 1 when it replaced another body's result under
-/// its `record_id` (ruling T36b, N2): it goes in an ack of its own.
-/// `applied_seq`: an entry's, host-work's applied device-list `seq` its
-/// effects were written with; `NULL` for a record. `superseded_by`: an
+/// The book's table, made with the book. `resend_until_ms`: 0, sent once;
+/// `NULL`, once per connection; else every connection and every 10 minutes
+/// until then, on `D`. `sent_gen` and `sent_ms`: the link generation and `D`
+/// of its last send (`NULL`: never sent). `key`: the record's `record_id`, or
+/// `entry:<seq>` for a host sender's revoke entry. `digest`: the hex SHA-256
+/// of the record's body's `jcs`, the body whose result the row holds (review
+/// m2), or the entry's `entry_hash`. `alone`: 1 when it replaced another
+/// body's result under its `record_id` (ruling T36b, N2): it goes in an ack of
+/// its own. `applied_seq`: an entry's, host-work's applied device-list `seq`
+/// its effects were written with; `NULL` for a record. `superseded_by`: an
 /// entry's, the `seq` of the later `host_sender_readmit` of the same host
-/// host-work applied: the row is kept and never sent again (`NULL`: in
-/// force, or a record).
+/// host-work applied: the row is kept and never sent again (`NULL`: in force,
+/// or a record).
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS control_acks (
     origin TEXT NOT NULL, feed_id TEXT NOT NULL, key TEXT NOT NULL, principal TEXT NOT NULL,
     digest TEXT NOT NULL, effects TEXT NOT NULL, resend_until_ms INTEGER, sent_gen INTEGER,
@@ -601,39 +598,40 @@ fn read_rows(
     })?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.ok().and_then(
-            |(texts, resend, sent, alone, applied_seq, superseded)| {
-                let (Some(origin), Some(feed_id), Some(key), Some(principal)) =
-                    (texts.0, texts.1, texts.2, texts.3)
-                else {
-                    return None;
-                };
-                let digest = Hash32::from_hex(&texts.4?).ok()?;
-                let subject = Subject::read(key, digest, applied_seq?)?;
-                // Only an entry is lifted by a readmit.
-                let superseded = match (superseded?, &subject) {
-                    (None, _) => None,
-                    (Some(seq), Subject::Entry { .. }) => Some(u64::try_from(seq).ok()?),
-                    (Some(_), Subject::Record { .. }) => return None,
-                };
-                let row = Row {
-                    origin,
-                    feed_id,
-                    principal,
-                    subject,
-                    effects: read_effects(&texts.5?).ok()?,
-                    resend: Resend::read(resend?)?,
-                    sent: if sent?.is_some() {
-                        Sent::Earlier
-                    } else {
-                        Sent::Never
-                    },
-                    alone: alone? != 0,
-                    superseded,
-                };
-                writable(&row.result()).then_some(row)
-            },
-        ));
+        out.push(
+            row.ok()
+                .and_then(|(texts, resend, sent, alone, applied_seq, superseded)| {
+                    let (Some(origin), Some(feed_id), Some(key), Some(principal)) =
+                        (texts.0, texts.1, texts.2, texts.3)
+                    else {
+                        return None;
+                    };
+                    let digest = Hash32::from_hex(&texts.4?).ok()?;
+                    let subject = Subject::read(key, digest, applied_seq?)?;
+                    // Only an entry is lifted by a readmit.
+                    let superseded = match (superseded?, &subject) {
+                        (None, _) => None,
+                        (Some(seq), Subject::Entry { .. }) => Some(u64::try_from(seq).ok()?),
+                        (Some(_), Subject::Record { .. }) => return None,
+                    };
+                    let row = Row {
+                        origin,
+                        feed_id,
+                        principal,
+                        subject,
+                        effects: read_effects(&texts.5?).ok()?,
+                        resend: Resend::read(resend?)?,
+                        sent: if sent?.is_some() {
+                            Sent::Earlier
+                        } else {
+                            Sent::Never
+                        },
+                        alone: alone? != 0,
+                        superseded,
+                    };
+                    writable(&row.result()).then_some(row)
+                }),
+        );
     }
     Ok(out)
 }
@@ -882,9 +880,7 @@ impl AckBook {
         let due: Vec<&Row> = self
             .rows
             .iter()
-            .filter(|r| {
-                (r.origin.is_empty() || r.origin == origin) && r.due(id, self.held, now_d)
-            })
+            .filter(|r| (r.origin.is_empty() || r.origin == origin) && r.due(id, self.held, now_d))
             .collect();
         let moved = self
             .acked

@@ -207,10 +207,7 @@ fn a_local_link_carries_no_station_link() {
             .iter()
             .filter_map(|c| c["op"].as_str().map(str::to_string))
             .collect();
-        assert!(
-            ops.iter().any(|op| op == "membership_fetch"),
-            "{ops:?}"
-        );
+        assert!(ops.iter().any(|op| op == "membership_fetch"), "{ops:?}");
     });
 }
 
