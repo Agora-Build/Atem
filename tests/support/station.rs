@@ -2859,6 +2859,59 @@ impl Online {
             station,
         }
     }
+
+    /// [`Online::start`] on a fake Astation whose relay challenges no host
+    /// ([`FakeAstation::start`]), for the r9 rigs: the Station serves the
+    /// link Astation authenticated with no route proof (so a host whose
+    /// list moved past `log` is still served), `log`'s device list and an
+    /// empty control feed. A paired host reads its Station's control feed
+    /// and admits a service only once it has.
+    pub fn unproved(
+        astation: &FakeAstation,
+        log: &TestLog,
+        host_id: &str,
+        host_trust_gen: u64,
+    ) -> Online {
+        let station = FakeStation::new(
+            astation,
+            &astation.relay_base(),
+            log,
+            host_id,
+            host_trust_gen,
+        );
+        let station = std::sync::Arc::new(std::sync::Mutex::new(station));
+        Online {
+            _pump: Pump::start(station.clone()),
+            station,
+        }
+    }
+
+    /// Waits until the runtime of `sandbox` read its Station's control
+    /// feed (`atem status`'s `Control feeds: revocations checked`): until
+    /// then a service's `hello` is `busy`, `revocations not yet checked`.
+    /// Not for a host that reads no feed (a held or frozen list).
+    #[track_caller]
+    pub fn checked(sandbox: &super::Sandbox) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (out, err, _) = sandbox.atem(&["status"]);
+            let line = out
+                .lines()
+                .find_map(|l| l.strip_prefix("Control feeds:"))
+                .map(|v| v.trim().to_string());
+            if line
+                .as_deref()
+                .is_some_and(|l| l.starts_with("revocations checked"))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the Station's control feed was never read: {line:?}\n{out}{err}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl FakeStation {

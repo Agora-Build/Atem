@@ -1,4 +1,4 @@
-//! Opt-in host operations. Work reaches agents only through session-v1 receipts.
+//! Host operations. Work reaches agents only through session-v1 receipts.
 use super::*;
 use crate::runtime::delegated::authority::Caller;
 use crate::runtime::delegated::feeds::{FeedStore, Feeds, StandingsPublisher};
@@ -883,7 +883,11 @@ impl HostBridge {
         if !self.work.available {
             return;
         }
-        if Instant::now() < self.work.refresh {
+        // A list pinned since the last read (`atem pair` on a running
+        // runtime): the host hosts from this pass on, so its store opens
+        // now, not at the next second's read.
+        let opens = self.work.store.is_none() && !self.work.error && self.list_pinned();
+        if !opens && Instant::now() < self.work.refresh {
             return;
         }
         self.work.refresh = Instant::now() + Duration::from_secs(1);
@@ -6477,6 +6481,28 @@ principals = ["local"]
                 error.to_string(),
                 "collaboration unavailable: pair and verify this device with Astation (`atem pair`)"
             );
+        });
+    }
+
+    /// A device list pinned while the runtime runs (`atem pair`): the host
+    /// hosts from that pass on, so its store opens at once, not at the next
+    /// second's read of `runtime.toml` (the pass between would find hosting
+    /// on with no store, which reads as a receipt-database fault).
+    #[test]
+    fn a_list_pinned_while_running_opens_the_store_at_once() {
+        local_test(async |root| {
+            let mut bridge =
+                HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
+            bridge.work.available = true;
+            bridge.work_config();
+            assert!(bridge.work.store.is_none(), "no list: no store is made");
+            assert!(!bridge.hosting_enabled());
+            // Pinned within the same second as that read.
+            bridge.list_pinned_in_test = true;
+            bridge.work_config();
+            assert!(bridge.work.store.is_some());
+            assert!(!bridge.work.error);
+            assert!(bridge.hosting_enabled());
         });
     }
 
