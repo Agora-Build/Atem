@@ -225,7 +225,7 @@ pub fn after_pair(lookup: Option<&Lookup>, runner: &impl Runner) -> Option<Strin
 /// `atem pair` on an already paired host: installs a missing service.
 pub fn install_if_missing(lookup: Option<&Lookup>, runner: &impl Runner) -> Option<String> {
     match lookup? {
-        Lookup::Here(service) if !service.installed() => Some(service.install(runner)),
+        Lookup::Here(service) if !service.usable() => Some(service.install(runner)),
         _ => None,
     }
 }
@@ -239,31 +239,50 @@ pub fn after_unpair(lookup: Option<&Lookup>, runner: &impl Runner) -> Option<Str
     }
 }
 
-/// Starts the runtime through an installed service (`restart`: after one
-/// was stopped to be replaced, rewriting the unit for this build). `None`:
-/// no service, so the caller starts the runtime itself.
+/// Starts the runtime through a usable service (`restart`: after one was
+/// stopped to be replaced), its unit moved to this build first. `None`: no
+/// service, so the caller starts the runtime itself.
 pub fn start(
     lookup: Option<&Lookup>,
     runner: &impl Runner,
     restart: bool,
 ) -> Option<Result<(), String>> {
     match lookup? {
-        Lookup::Here(service) if service.installed() => Some(service.start(runner, restart)),
+        Lookup::Here(service) if service.usable() => Some(service.start(runner, restart)),
         _ => None,
     }
 }
 
-/// `atem status`'s `Service:` value.
+/// `atem runtime restart` with no runtime running: moves a usable service to
+/// this build without a start through it.
+pub fn follow(lookup: Option<&Lookup>, runner: &impl Runner) -> Result<(), String> {
+    match lookup {
+        Some(Lookup::Here(service)) if service.usable() && service.follow_this_build()? => {
+            run_all(runner, &service.reload_commands())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `atem status`'s `Service:` value, from files alone.
 pub fn status_line(lookup: Option<&Lookup>) -> Option<String> {
-    Some(match lookup? {
-        Lookup::Off => "off (ATEM_SERVICE=off)".into(),
-        Lookup::Here(service) if !service.installed() => {
-            "not installed: run atem pair again".into()
-        }
-        Lookup::Here(service) if service.platform == Platform::Linux && service.lingering() => {
-            "installed (starts at boot)".into()
-        }
-        Lookup::Here(_) => "installed (starts at login)".into(),
+    let service = match lookup? {
+        Lookup::Off => return Some("off (ATEM_SERVICE=off)".into()),
+        Lookup::Here(service) => service,
+    };
+    let linux = service.platform == Platform::Linux;
+    Some(if !service.installed() {
+        "not installed: run atem pair again".into()
+    } else if linux && !service.enabled() {
+        "not installed: run atem pair again (the unit isn't enabled)".into()
+    } else if linux && !service.lingering() {
+        "not installed: run atem pair again (lingering is off)".into()
+    } else if service.program_missing() {
+        "installed, but its program is missing: run atem runtime restart".into()
+    } else if linux {
+        "installed (starts at boot)".into()
+    } else {
+        "installed (starts at login)".into()
     })
 }
 
@@ -274,6 +293,29 @@ impl Service {
 
     fn lingering(&self) -> bool {
         self.linger_dir.join(&self.user).exists()
+    }
+
+    /// The link `systemctl enable` makes (Linux).
+    fn enable_link(&self) -> PathBuf {
+        self.file.with_file_name("default.target.wants").join(UNIT)
+    }
+
+    fn enabled(&self) -> bool {
+        self.enable_link().symlink_metadata().is_ok()
+    }
+
+    /// Whether the runtime may be started through it. On Linux only with
+    /// lingering: without it, the user's systemd manager ends at the last
+    /// logout, and the runtime and its agents with it.
+    fn usable(&self) -> bool {
+        self.installed() && (self.platform == Platform::Macos || self.enabled() && self.lingering())
+    }
+
+    fn program_missing(&self) -> bool {
+        std::fs::read_to_string(&self.file)
+            .ok()
+            .and_then(|content| program_of(self.platform, &content))
+            .is_some_and(|program| !program.exists())
     }
 
     /// `<home>/.config/atem/runtime.log`, where a detached runtime logs too.
@@ -330,6 +372,14 @@ impl Service {
         match self.platform {
             Platform::Linux => vec![systemctl(&["start", UNIT])],
             Platform::Macos => vec![Cmd::new("launchctl", &["kickstart", &self.target()])],
+        }
+    }
+
+    /// Makes the service manager read a rewritten file.
+    pub fn reload_commands(&self) -> Vec<Cmd> {
+        match self.platform {
+            Platform::Linux => vec![systemctl(&["daemon-reload"])],
+            Platform::Macos => vec![self.bootout().may_fail(), self.bootstrap()],
         }
     }
 
@@ -408,21 +458,36 @@ impl Service {
                 "Warning: couldn't install the Atem service ({error}); the runtime is started when a command needs it, as before."
             );
         }
-        match self.platform {
+        let mut line = match self.platform {
             Platform::Macos => {
-                "Installed the Atem service: the runtime starts when you log in.".into()
+                "Installed the Atem service: the runtime starts when you log in.".to_string()
             }
             Platform::Linux => {
-                if runner.run(&self.linger_command()).is_ok() || self.lingering() {
-                    "Installed the Atem service: the runtime starts when this machine boots.".into()
-                } else {
-                    format!(
-                        "Installed the Atem service: the runtime starts when you log in. To start it at boot, run `sudo loginctl enable-linger {}`.",
+                // Its own answer isn't enough: the file says.
+                let _ = runner.run(&self.linger_command());
+                if !self.lingering() {
+                    let _ = run_all(runner, &[systemctl(&["disable", UNIT]).may_fail()]);
+                    let _ = std::fs::remove_file(&self.file);
+                    let _ = runner.run(&systemctl(&["daemon-reload"]));
+                    return format!(
+                        "Atem service not installed (lingering is off): run `sudo loginctl enable-linger {}`, then `atem pair` again; until then the runtime is started when a command needs it.",
                         self.user
-                    )
+                    );
                 }
+                "Installed the Atem service: the runtime starts when this machine boots."
+                    .to_string()
             }
+        };
+        if self.profiles_name_variables() {
+            line.push_str("\nNote: runtime.toml profiles list env_names, which a runtime the service starts doesn't get (they won't be set after a reboot): put them in the profile's env_file.");
         }
+        line
+    }
+
+    fn profiles_name_variables(&self) -> bool {
+        crate::runtime::host_work::Config::load(&self.home.join(".config/atem")).is_ok_and(
+            |config| config.enabled && config.profiles.iter().any(|p| !p.env_names.is_empty()),
+        )
     }
 
     fn uninstall(&self, runner: &impl Runner) -> Option<String> {
@@ -445,24 +510,26 @@ impl Service {
         })
     }
 
-    fn start(&self, runner: &impl Runner, restart: bool) -> Result<(), String> {
-        self.create_log();
+    /// Rewrites the unit when the program it names isn't this build's, on
+    /// every start and restart through the service; whether it did.
+    fn follow_this_build(&self) -> Result<bool, String> {
         let current = std::fs::read_to_string(&self.file)
             .map_err(|error| format!("{}: {error}", self.file.display()))?;
-        let program = program_of(self.platform, &current);
-        // A restart moves the service to this build; a start only when the
-        // program it names is gone.
-        let stale = program
-            .as_ref()
-            .is_some_and(|program| *program != self.exe && (restart || !program.exists()));
-        if stale {
-            // Only the program changes: PATH and HOME stay as installed.
-            let content = with_program(self.platform, &current, &self.definition()?);
-            self.write(&content)
-                .map_err(|error| format!("{}: {error}", self.file.display()))?;
+        if program_of(self.platform, &current).is_none_or(|program| program == self.exe) {
+            return Ok(false);
         }
-        let commands = if restart || stale {
-            self.restart_commands(stale)
+        // Only the program changes: PATH and HOME stay as installed.
+        let content = with_program(self.platform, &current, &self.definition()?);
+        self.write(&content)
+            .map_err(|error| format!("{}: {error}", self.file.display()))?;
+        Ok(true)
+    }
+
+    fn start(&self, runner: &impl Runner, restart: bool) -> Result<(), String> {
+        self.create_log();
+        let rewritten = self.follow_this_build()?;
+        let commands = if restart || rewritten {
+            self.restart_commands(rewritten)
         } else {
             self.start_commands()
         };
@@ -507,6 +574,7 @@ fn unit(exe: &str, home: &str, path: &str, log: &str) -> String {
          StandardError=append:{log}\n\
          Restart=on-failure\n\
          KillMode=process\n\
+         OOMPolicy=continue\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n"

@@ -877,6 +877,13 @@ pub async fn restart() -> Result<()> {
     let log = locator.log.clone();
     let start = move || start_by_service(&log, true);
     let own = crate::memory::cred_agent::build_id();
+    // With nothing to restart, the service still moves to this build.
+    if RuntimeClient::existing_at(&locator, true).await?.is_none() {
+        let service = crate::service::find();
+        if let Err(error) = crate::service::follow(service.as_ref(), &crate::service::System) {
+            crate::diagnostics::warn(format!("Couldn't update the Atem service ({error})."));
+        }
+    }
     println!(
         "{}",
         restart_runtime(&locator, own, &start, START_WAIT).await?

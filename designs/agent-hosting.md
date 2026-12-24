@@ -356,9 +356,11 @@ The runtime's environment depends on how it started:
   names in the profiles' `env_names`, taken from the starting command.
 - A foreground `atem runtime` keeps its shell's environment.
 
+- Started by the service `atem pair` installs: only `PATH` and `HOME` (plus what
+  the service manager adds). Put keys in `env_file`.
+
 A repeated `atem runtime start` reuses the process; another terminal's exports
-never reach it. After changing `env_names`, run `atem runtime restart` from a
-shell that has the values, or use `env_file`.
+never reach it.
 
 **Reloads.** The runtime rereads `runtime.toml` every second. A changed or
 removed profile fences launches that haven't started, a launch waiting for

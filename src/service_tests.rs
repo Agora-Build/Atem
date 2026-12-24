@@ -8,6 +8,9 @@ struct Recorder {
     ran: RefCell<Vec<String>>,
     /// A command whose text contains one of these fails.
     failing: Vec<&'static str>,
+    /// What a successful `enable` and `enable-linger` leave behind.
+    enable_link: Option<PathBuf>,
+    linger_file: Option<PathBuf>,
 }
 
 impl Recorder {
@@ -16,6 +19,13 @@ impl Recorder {
             failing: vec![part],
             ..Self::default()
         }
+    }
+
+    /// Leaves the files `service`'s commands would.
+    fn of(mut self, service: &Service) -> Self {
+        self.enable_link = Some(service.enable_link());
+        self.linger_file = Some(service.linger_dir.join(&service.user));
+        self
     }
 
     fn take(&self) -> Vec<String> {
@@ -28,6 +38,23 @@ impl Runner for Recorder {
         self.ran.borrow_mut().push(cmd.text());
         if self.failing.iter().any(|part| cmd.text().contains(part)) {
             return Err(format!("`{}`: refused", cmd.text()));
+        }
+        let touch = |file: &Option<PathBuf>| {
+            if let Some(file) = file {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "").unwrap();
+            }
+        };
+        if cmd.text().contains(" enable atem") {
+            touch(&self.enable_link);
+        }
+        if cmd.text().contains("enable-linger") {
+            touch(&self.linger_file);
+        }
+        if cmd.text().contains(" disable ")
+            && let Some(link) = &self.enable_link
+        {
+            let _ = std::fs::remove_file(link);
         }
         Ok(())
     }
@@ -73,6 +100,7 @@ fn the_unit_text() {
          StandardError=append:/home/a da/.config/atem/runtime.log\n\
          Restart=on-failure\n\
          KillMode=process\n\
+         OOMPolicy=continue\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n"
@@ -138,11 +166,9 @@ fn install_and_uninstall_on_linux() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(Platform::Linux, dir.path());
     let lookup = Lookup::Here(service.clone());
-    let runner = Recorder::default();
-    assert_eq!(
-        status_line(Some(&lookup)).unwrap(),
-        "not installed: run atem pair again"
-    );
+    let runner = Recorder::default().of(&service);
+    let status = || status_line(Some(&lookup)).unwrap();
+    assert_eq!(status(), "not installed: run atem pair again");
     assert_eq!(after_unpair(Some(&lookup), &runner), None);
     assert!(runner.take().is_empty());
 
@@ -168,16 +194,29 @@ fn install_and_uninstall_on_linux() {
     }
     assert_eq!(install_if_missing(Some(&lookup), &runner), None);
     assert!(runner.take().is_empty());
+    assert_eq!(status(), "installed (starts at boot)");
+
+    // The status goes by the files.
+    std::fs::remove_file(&service.exe).unwrap();
     assert_eq!(
-        status_line(Some(&lookup)).unwrap(),
-        "installed (starts at login)"
+        status(),
+        "installed, but its program is missing: run atem runtime restart"
     );
-    std::fs::create_dir_all(&service.linger_dir).unwrap();
-    std::fs::write(service.linger_dir.join("ada"), "").unwrap();
+    std::fs::remove_file(service.linger_dir.join("ada")).unwrap();
     assert_eq!(
-        status_line(Some(&lookup)).unwrap(),
-        "installed (starts at boot)"
+        status(),
+        "not installed: run atem pair again (lingering is off)"
     );
+    std::fs::remove_file(service.enable_link()).unwrap();
+    assert_eq!(
+        status(),
+        "not installed: run atem pair again (the unit isn't enabled)"
+    );
+    // Not used to start the runtime, and `atem pair` repairs it.
+    assert_eq!(start(Some(&lookup), &runner, false), None);
+    assert!(runner.take().is_empty());
+    assert!(install_if_missing(Some(&lookup), &runner).is_some());
+    runner.take();
 
     assert_eq!(
         after_unpair(Some(&lookup), &runner).unwrap(),
@@ -194,19 +233,58 @@ fn install_and_uninstall_on_linux() {
 }
 
 #[test]
-fn a_lingering_failure_still_installs() {
+fn without_lingering_there_is_no_service() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(Platform::Linux, dir.path());
-    let line = after_pair(
-        Some(&Lookup::Here(service.clone())),
-        &Recorder::failing("enable-linger"),
+    let lookup = Lookup::Here(service.clone());
+    // Refused, and answered without doing it.
+    for mut runner in [
+        Recorder::failing("enable-linger").of(&service),
+        Recorder::default().of(&service),
+    ] {
+        runner.linger_file = None;
+        assert_eq!(
+            after_pair(Some(&lookup), &runner).unwrap(),
+            "Atem service not installed (lingering is off): run `sudo loginctl enable-linger ada`, then `atem pair` again; until then the runtime is started when a command needs it."
+        );
+        assert_eq!(
+            runner.take()[3..],
+            [
+                "systemctl --user disable atem-runtime.service",
+                "systemctl --user daemon-reload",
+            ]
+        );
+        assert!(!service.installed() && !service.enabled());
+        assert_eq!(start(Some(&lookup), &runner, false), None);
+    }
+}
+
+#[test]
+fn install_says_when_profiles_name_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(Platform::Linux, dir.path());
+    let config = service.home.join(".config/atem");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("runtime.toml");
+    crate::daemon::write_private(
+        &file,
+        format!(
+            "version = 2\nenabled = true\n[workspaces]\nroots = [{:?}]\n[[profiles]]\nid = \"p\"\nrevision = 1\nprovider = \"claude\"\nlabel = \"P\"\nprincipals = [\"member:dev-1\"]\nenv_names = [\"ANTHROPIC_API_KEY\"]\n",
+            std::fs::canonicalize(dir.path()).unwrap()
+        )
+        .as_bytes(),
     )
     .unwrap();
-    assert_eq!(
-        line,
-        "Installed the Atem service: the runtime starts when you log in. To start it at boot, run `sudo loginctl enable-linger ada`."
+    crate::runtime::host_work::Config::load(&config).unwrap();
+    let lines = after_pair(
+        Some(&Lookup::Here(service.clone())),
+        &Recorder::default().of(&service),
+    )
+    .unwrap();
+    assert!(
+        lines.contains("\nNote: runtime.toml profiles list env_names"),
+        "{lines}"
     );
-    assert!(service.installed());
 }
 
 #[test]
@@ -229,7 +307,7 @@ fn a_failed_stop_still_removes_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(Platform::Linux, dir.path());
     let lookup = Lookup::Here(service.clone());
-    after_pair(Some(&lookup), &Recorder::default());
+    after_pair(Some(&lookup), &Recorder::default().of(&service));
     let line = after_unpair(Some(&lookup), &Recorder::failing("disable")).unwrap();
     assert!(line.contains("but `systemctl --user disable"), "{line}");
     assert!(!service.installed());
@@ -239,7 +317,7 @@ fn a_failed_stop_still_removes_the_file() {
 fn start_and_restart_on_linux() {
     let dir = tempfile::tempdir().unwrap();
     let mut service = service(Platform::Linux, dir.path());
-    let runner = Recorder::default();
+    let runner = Recorder::default().of(&service);
     let here = |service: &Service| Lookup::Here(service.clone());
     // Not installed: the caller starts it itself.
     assert_eq!(start(Some(&here(&service)), &runner, false), None);
@@ -257,32 +335,31 @@ fn start_and_restart_on_linux() {
         runner.take(),
         ["systemctl --user restart atem-runtime.service"]
     );
+    assert_eq!(follow(Some(&here(&service)), &runner), Ok(()));
+    assert!(runner.take().is_empty());
 
-    // Another build: a start leaves the unit, a restart moves it, keeping
-    // the installed PATH.
+    // Another build: a plain start, a restart and `follow` all move the unit
+    // to it, keeping the installed PATH.
     let old = service.definition().unwrap();
+    let new = old.replace("bin/atem\"", "bin/atem-new\"");
     service.exe = dir.path().join("bin/atem-new");
     service.path_env = "/another".into();
-    start(Some(&here(&service)), &runner, false);
-    assert_eq!(std::fs::read_to_string(&service.file).unwrap(), old);
-    runner.take();
-    start(Some(&here(&service)), &runner, true);
-    assert_eq!(
-        runner.take(),
-        [
-            "systemctl --user daemon-reload",
-            "systemctl --user restart atem-runtime.service",
-        ]
-    );
-    assert_eq!(
-        std::fs::read_to_string(&service.file).unwrap(),
-        old.replace("bin/atem\"", "bin/atem-new\"")
-    );
-
-    // A program that is gone is replaced by a start too.
-    service.exe = dir.path().join("bin/atem");
-    start(Some(&here(&service)), &runner, false);
-    assert_eq!(std::fs::read_to_string(&service.file).unwrap(), old);
+    for restart in [false, true] {
+        std::fs::write(&service.file, &old).unwrap();
+        start(Some(&here(&service)), &runner, restart);
+        assert_eq!(
+            runner.take(),
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user restart atem-runtime.service",
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&service.file).unwrap(), new);
+    }
+    std::fs::write(&service.file, &old).unwrap();
+    assert_eq!(follow(Some(&here(&service)), &runner), Ok(()));
+    assert_eq!(runner.take(), ["systemctl --user daemon-reload"]);
+    assert_eq!(std::fs::read_to_string(&service.file).unwrap(), new);
 
     assert!(matches!(
         start(Some(&here(&service)), &Recorder::failing("start"), false),
