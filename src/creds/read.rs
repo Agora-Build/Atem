@@ -12,7 +12,7 @@
 //!    under its lock) before anything from the directory is used.
 //! 2. This read's index grant at the directory's `index_kid` (none: exit
 //!    3), and the cred agent's `scope_hmac`s and `name_hmac`s under it.
-//! 3. The scopes in order (`Scope::read_order`: the project's, then
+//! 3. The scopes in order (`Scope::read_order`: the repo's, then
 //!    global), each decided from signed data only: a scope not in the
 //!    directory is passed over; one in it that this read's grants don't
 //!    hold at the pinned kid stops the read (exit 3, never a fallback);
@@ -20,7 +20,8 @@
 //!    (exit 6), a manifest above the pin fetching the directory once more.
 //! 4. A name the manifest lists: its one row (exit 1 when it doesn't come),
 //!    exactly its manifest entry, then the cred agent opens the value under
-//!    this read's scope grant.
+//!    this read's scope grant: the row's sealed JSON, a named value's
+//!    (a row of another kind is refused, exit 6).
 //!
 //! The manifests the order may need are asked in one `POST read` (manifest
 //! only: no fetch logged), up to the first scope not granted; a value is
@@ -115,7 +116,7 @@ impl Failure {
         Self::new(
             2,
             RefusalClass::NotListed.code(),
-            "not found in this project or global",
+            "not found in this repo or global",
         )
     }
 
@@ -373,9 +374,9 @@ impl From<Failure> for LaunchRefusal {
 
 /// How a scope is named in a message.
 pub fn scope_words(scope: &Scope) -> String {
-    match scope {
-        Scope::Global => "the global scope".into(),
-        Scope::Project(key) => format!("the project scope ({key})"),
+    match scope.id() {
+        None => "the global scope".into(),
+        Some(id) => format!("the {} scope ({id})", scope.kind()),
     }
 }
 
@@ -827,17 +828,19 @@ impl Reader<'_> {
         }
     }
 
-    /// The value of `name_hmac` in a pinned manifest that lists it: its
-    /// row, exactly its manifest entry, then opened by the cred agent under
-    /// `grant`. A row that doesn't come (exit 1) or that isn't its entry
-    /// (exit 6: a write, a delete or a kid rotation in between) is `Stale`.
+    /// The value of `name` in `scope`, whose pinned manifest lists it as
+    /// `name_hmac`: its row, exactly its manifest entry, then opened by the
+    /// cred agent under `grant` as a named value's. A row that doesn't come
+    /// (exit 1) or that isn't its entry (exit 6: a write, a delete or a kid
+    /// rotation in between) is `Stale`.
     fn value(
         &self,
         manifest: &PinnedManifest,
         grant: &GrantWire,
         name_hmac: &Hash32,
+        at: (&Scope, &str),
     ) -> Result<(Row, Zeroizing<String>), Stop> {
-        self.value_kept(manifest, grant, name_hmac, None)
+        self.value_kept(manifest, grant, name_hmac, at, None)
     }
 
     /// [`Reader::value`], first from `kept` when it holds the row of
@@ -848,6 +851,7 @@ impl Reader<'_> {
         manifest: &PinnedManifest,
         grant: &GrantWire,
         name_hmac: &Hash32,
+        (scope, name): (&Scope, &str),
         mut kept: Option<&mut KeptRows>,
     ) -> Result<(Row, Zeroizing<String>), Stop> {
         let served = match kept.as_ref().and_then(|k| k.current(manifest, name_hmac)) {
@@ -872,7 +876,7 @@ impl Reader<'_> {
         .map_err(row_refusal)?;
         let value = self
             .agent
-            .cred_open(grant, &served.row, &served.value)
+            .cred_open(grant, &served.row, &served.value, name, scope.into())
             .map_err(Failure::agent)?;
         if let Some(kept) = kept.as_mut() {
             kept.keep(&manifest.scope_hmac, name_hmac, served, &checked);
@@ -895,7 +899,9 @@ impl Reader<'_> {
                 if manifest.entry(&names[0]).is_none() {
                     continue;
                 }
-                let (row, value) = reader.value(&manifest, &grant, &names[0]).map_err(at)?;
+                let (row, value) = reader
+                    .value(&manifest, &grant, &names[0], (scope, name))
+                    .map_err(at)?;
                 return Ok(Found {
                     scope: scope.clone(),
                     version: row.version,
@@ -1171,7 +1177,13 @@ impl Reader<'_> {
                 let key_hmac = &hmacs[at_kind];
                 let mut used = vec![(scope_hmac.0, key_hmac.0)];
                 let (_, credential) = reader
-                    .value_kept(&manifest, &grant, key_hmac, kept.as_deref_mut())
+                    .value_kept(
+                        &manifest,
+                        &grant,
+                        key_hmac,
+                        (scope, names[at_kind]),
+                        kept.as_deref_mut(),
+                    )
                     .map_err(at)?;
                 if !key_ok(&credential) {
                     return Ok(Err(LaunchRefusal::no_key(
@@ -1186,7 +1198,13 @@ impl Reader<'_> {
                 let upstream = if url {
                     used.push((scope_hmac.0, url_hmac.0));
                     let (_, base) = reader
-                        .value_kept(&manifest, &grant, url_hmac, kept.as_deref_mut())
+                        .value_kept(
+                            &manifest,
+                            &grant,
+                            url_hmac,
+                            (scope, base_url),
+                            kept.as_deref_mut(),
+                        )
                         .map_err(at)?;
                     if !base_url_ok(&base) {
                         return Ok(Err(LaunchRefusal::no_key(

@@ -4565,11 +4565,19 @@ sequenceDiagram
   Note over R: never sees the value, the scope key, or the names
 ```
 
-1. In Astation: Credentials, pick a project or global, Add / Update / Delete.
-2. Touch ID.
-3. Astation assigns the next `version` and encrypts the value and the
-   display name with the scope key: XChaCha20-Poly1305, random 24-byte
-   nonce, associated data
+The scopes (global, a host, a project, a repo), what a row holds (a named
+value, a connection, the list of names) and which commits need no
+confirmation are `credentials.md`'s ("Scopes and keys", "The two kinds",
+"The list of names"). The shared core builds a whole commit from the
+verified state and the changes (`atem_client::credentials::commit`,
+`build_commit`) and says which confirmation it asks.
+
+1. In Astation: Credentials, pick a scope, Add / Update / Delete.
+2. Touch ID (none for a routine commit, `credentials.md` "The two kinds").
+3. Astation assigns the next `version` and encrypts the row's sealed value
+   (`credentials.md` "The two kinds": strict JSON, `{"v":1,"kind":…}`) and
+   the display name, the row's reference, with the scope key:
+   XChaCha20-Poly1305, random 24-byte nonce, associated data
    `enc("atem-cred-v1", account, scope_hmac, kid, name_hmac, u64(version))`
    (the display name's under `atem-cred-name-v1`).
 4. It signs `atem-cred-row-v1`, bumps the scope's manifest counter and signs
@@ -4670,7 +4678,7 @@ sequenceDiagram
   R-->>C: signed directory + this device's credential grants
   C->>C: verify the grants (a bad one is ignored), raise the floor
   C->>C: verify the directory against the floor
-  C->>K: index grant: scope_hmac + name_hmac, project and global
+  C->>K: index grant: scope_hmac + name_hmac, repo and global
   K-->>C: HMACs
   C->>C: decide the scope from the directory and this read's grants
   C->>R: POST read, manifests only (no fetch logged)
@@ -4690,14 +4698,20 @@ sequenceDiagram
 question 2; the rest are Atem's readings, agreed with Astation, #236
 7671136081.)
 
+The host reads two of `credentials.md`'s four scopes today: the current
+repository's repo scope, then global, and in them named values only. The
+lookup across the repo's, the project's, the host's and the global scope,
+connections and the list of names (`credentials.md` "Lookup") aren't built
+on the host yet.
+
 1. `require_pairing`, a verified device (`cred/state.json`) and a pinned
    device list that serves (`pairing/membership.json`, read as committed:
    it says which managers may sign). A list that is held, frozen or faulted
    fails closed: exit 5, the list's state named. Find the project from the
    current repo's remote with the shared core
    (`atem_client::project::project_key_of_remote`, its canonical lowercase
-   key only); a `local:` project key, or no repository, means no project
-   scope.
+   key only: the repo key); a `local:` key, or no repository, means no
+   repo scope.
 2. Fetch the directory and this device's credential grants (Station's `GET
    device`, session auth). **The grant set of this read is exactly the
    verified grants this response carried**; no local copy decides anything
@@ -4713,14 +4727,14 @@ question 2; the rest are Atem's readings, agreed with Astation, #236
    and hash, written before anything from the directory is used.
 3. The cred agent opens this read's index grant whose kid is the
    directory's `index_kid` (none: exit 3, "this device has no credentials
-   grant yet") and computes `scope_hmac` for the project and for global,
-   and the name's `name_hmac` in each.
+   grant yet") and computes `scope_hmac` for the repo's scope and for
+   global, and the name's `name_hmac` in each.
 4. Decide the scope from **signed** data, never from what the relay omits:
    the directory and this read's grants alone. A scope is granted when this
    read holds a scope grant for its `scope_hmac` at the kid the directory
-   pins for it; an older kid's grant (a project unticked for this device
-   gets a new scope key) counts as no grant.
-   - If the project scope is in the directory but not granted: exit 3.
+   pins for it; an older kid's grant (a scope taken from this device gets
+   a new scope key) counts as no grant.
+   - If the repo scope is in the directory but not granted: exit 3.
      Never fall back to global, and never exit 1.
    - If it is in the directory and granted: its manifest is required. Fall
      back to global only if that signed manifest doesn't list the name.
@@ -4745,7 +4759,10 @@ question 2; the rest are Atem's readings, agreed with Astation, #236
    the texts received. A validly signed older row is refused (exit 6). A
    listed name whose row doesn't come: exit 1, never a fallback.
 7. The cred agent opens the scope grant (the op names the grant it uses)
-   and decrypts the value with its associated data.
+   and decrypts the value with its associated data. The plaintext is the
+   row's sealed value (`credentials.md` "The two kinds"), read strictly by
+   the shared core's `open_value`; the read takes a `kind: value` row's
+   `value`, and a row of another kind is refused (exit 6).
 8. Print the value to stdout. Messages go to stderr.
 
 `atem cred list` and the launch mode's preview and refresh read
@@ -4988,7 +5005,7 @@ withheld one). Never a 404 for it.
 - manifests only, of 1 to 64 scopes (no fetch logged):
 
 ```json
-{"v": 1, "form": "manifests", "scopes": ["11a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858", "b361db0b77ffb7687f3a9bc64a04d0a590aae47e33ccdc83b2479db7ec25ec34"]}
+{"v": 1, "form": "manifests", "scopes": ["0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad", "b361db0b77ffb7687f3a9bc64a04d0a590aae47e33ccdc83b2479db7ec25ec34"]}
 ```
 
   answered with the manifests served, keyed by the scope asked:
@@ -4997,7 +5014,7 @@ withheld one). Never a 404 for it.
 {
   "v": 1,
   "manifests": {
-    "11a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"}
+    "0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"}
   }
 }
 ```
@@ -5005,7 +5022,7 @@ withheld one). Never a 404 for it.
 - display names only, of 1 to 1,024 names of one scope (no fetch logged):
 
 ```json
-{"v": 1, "form": "names", "scope": "11a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858", "names": ["2b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae", "380340ae16555357c64a8439e84a93a07297eb2b71d3dd682a2fbe7fbd53e8ea"]}
+{"v": 1, "form": "names", "scope": "0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad", "names": ["05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df", "d57ab744d868130372b2509032e493ebc40f6a6fb2c99c5c23431d82c85a1046"]}
 ```
 
   answered with each row served, keyed by the name asked, without its value:
@@ -5014,9 +5031,9 @@ withheld one). Never a 404 for it.
 {
   "v": 1,
   "rows": {
-    "2b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae": {
+    "05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df": {
       "row": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"},
-      "name": "c1.3c4d5e6f.srKysrKysrKysrKysrKysrKysrKysrKyAdlmpSs9vU/6Saw40wEz3xgh6sngWu4NEzjooH3Vv956"
+      "name": "c1.3c4d5e6f.srKysrKysrKysrKysrKysrKysrKysrKyAdlmpSs9vU/6Saw40wEz3xhORPvNv+UrCNkQAVXRj+SG"
     }
   }
 }
@@ -5025,7 +5042,7 @@ withheld one). Never a 404 for it.
 - one value (the Station logs this fetch):
 
 ```json
-{"v": 1, "form": "value", "scope": "11a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858", "name": "2b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae"}
+{"v": 1, "form": "value", "scope": "0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad", "name": "05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df"}
 ```
 
   answered with its row and both texts:
@@ -5034,10 +5051,10 @@ withheld one). Never a 404 for it.
 {
   "v": 1,
   "rows": {
-    "2b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae": {
+    "05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df": {
       "row": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"},
-      "value": "c1.3c4d5e6f.oqKioqKioqKioqKioqKioqKioqKioqKi78g/02WcjbqJfLD829OmFpGfToWFon9r09Y3M1cAny6K",
-      "name": "c1.3c4d5e6f.srKysrKysrKysrKysrKysrKysrKysrKyAdlmpSs9vU/6Saw40wEz3xgh6sngWu4NEzjooH3Vv956"
+      "value": "c1.3c4d5e6f.oqKioqKioqKioqKioqKioqKioqKioqKi54FkkDHZjOyHZqq1nYDlDJY/kGicV4uH3egMCX3DirOJagsBgG0pEutsoV7cwFhXh7AYfbblLBHrN/w7+d3DUKQR",
+      "name": "c1.3c4d5e6f.srKysrKysrKysrKysrKysrKysrKysrKyAdlmpSs9vU/6Saw40wEz3xhORPvNv+UrCNkQAVXRj+SG"
     }
   }
 }
@@ -6002,9 +6019,13 @@ Astation calls the shared core's rule, with no parser of its own.
   `K`'s kid. A rotation makes a new kid; a kid is never used again for
   another key of its kind in the account.
 - Credential name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, ASCII only.
-  `ascii_lowercase` maps `A`–`Z` to `a`–`z` and nothing else, which is exact
-  for this alphabet.
-- Project key: the lowercase canonical key
+  `ascii_lowercase` maps `A`–`Z` to `a`–`z` and nothing else. A row's
+  reference is a named value's name, a connection's `Service:name` or the
+  list of names' `atem.names` (`credentials.md` "The two kinds").
+- A scope's id (`credentials.md` "Scopes and keys"): none for `global`; a
+  host's device-list `host_id`; a project's id, a lowercase UUID v4; a
+  repo's key.
+- Repo key: the lowercase canonical key
   `atem_client::project::project_key_of_remote` makes
   (`github.com/agora-build/dialf`), never empty, and only that: a
   `scope_hmac` is never computed over a remote as typed or its
@@ -6041,17 +6062,18 @@ An empty salt is 32 zero bytes (RFC 5869), as for the migration proof key.
 
 ```
 scope_hmac (global)    = HMAC-SHA256(I_scope, enc("global"))
-scope_hmac (a project) = HMAC-SHA256(I_scope, enc("project", project_key))
-name_hmac              = HMAC-SHA256(I_name,  enc(scope_hmac, ascii_lowercase(name)))
+scope_hmac (a host)    = HMAC-SHA256(I_scope, enc("host", host_id))
+scope_hmac (a project) = HMAC-SHA256(I_scope, enc("project", project_id))
+scope_hmac (a repo)    = HMAC-SHA256(I_scope, enc("repo", repo_key))
+name_hmac              = HMAC-SHA256(I_name,  enc(scope_hmac, ascii_lowercase(reference)))
 ```
 
-The `I_scope` input for `global` (#236 item 1, second point) is
-`enc("global")`, and a project's is `enc("project", project_key)` (the
-design said `project_key` alone). Why: no project key, whatever text a
-manager's picker accepts (it takes typed remotes), can give the global scope's hmac,
-and no project name is reserved. `name_hmac` binds the scope, so one name
-in two scopes has two hmacs and the relay can't link `openai` across
-projects.
+The four scopes are `credentials.md`'s ("Scopes and keys"). The `I_scope`
+input is `enc(kind)` for `global` and `enc(kind, id)` for the others. Why
+the kind is a field: no id, whatever text a manager's picker accepts (it
+takes typed remotes), can give another kind's hmac or the global scope's,
+and no name is reserved. `name_hmac` binds the scope, so one name in two
+scopes has two hmacs and the relay can't link `openai` across scopes.
 
 **Values and display names: `c1.`.**
 
@@ -6061,9 +6083,12 @@ c1.<kid>.<base64(nonce ‖ ciphertext ‖ tag)>
 
 XChaCha20-Poly1305 under the scope key `kid` names, with a random 24-byte
 nonce; RFC 4648 standard base64 with padding, as `e1.`; the payload is at
-least 24 + 1 + 16 bytes. A value's plaintext is 1 to 65,536 bytes of UTF-8
-with no NUL (an empty value is never stored: deleting is the way); a
-display name's is the name in its own spelling. Associated data:
+least 24 + 1 + 16 bytes. A value's plaintext is the row's sealed value,
+strict JSON of at most 65,536 bytes (`credentials.md` "The two kinds": a
+named value's `{"v":1,"kind":"value","value":…}`, a connection's fields,
+the list of names; a named value's `value` is at least 1 byte with no NUL,
+and an empty value is never stored: deleting is the way); a display name's
+is the row's reference in its own spelling. Associated data:
 
 ```
 value:        enc("atem-cred-v1",      account, scope_hmac, kid, name_hmac, u64(version))

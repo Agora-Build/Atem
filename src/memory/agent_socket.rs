@@ -2654,6 +2654,7 @@ mod tests {
     fn the_credential_ops_cross_the_socket_with_their_codes() {
         use crate::creds::scenario;
         use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredScope};
+        use atem_client::credentials::Scope;
         use base64::{Engine, engine::general_purpose::STANDARD};
         use serde_json::Value;
         let dir = short_dir();
@@ -2673,7 +2674,11 @@ mod tests {
             ciphertext: b64(&g["ciphertext"]),
         };
         let refused = client
-            .cred_hmacs(&grant(&v["grants"][0]), vec![CredScope::Global], vec![])
+            .cred_hmacs(
+                &grant(&v["grants"][0]),
+                vec![CredScope::from(&Scope::Global)],
+                vec![],
+            )
             .err()
             .unwrap();
         let coded = refused.downcast_ref::<Coded>().expect("a coded refusal");
@@ -2709,6 +2714,8 @@ mod tests {
                 &grant(&v["grants"][2]),
                 &signed(row),
                 row["value_c1"].as_str().unwrap(),
+                row["name"].as_str().unwrap(),
+                CredScope::from(&Scope::repo(v["inputs"]["repo_key"].as_str().unwrap()).unwrap()),
             )
             .unwrap();
         assert_eq!(&*value, row["value"].as_str().unwrap());
