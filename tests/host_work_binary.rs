@@ -5788,7 +5788,7 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
     within("the first turn ends", || {
         fake_events(&fake).contains("completed turn-1")
     });
-    mac.open_chat(&mut r, &sid, true);
+    turn_read(&mut mac, &mut r, &sid, "turn-1");
     std::fs::write(fake.join("steer"), "").unwrap();
     let p1 = uuid();
     send_prompt(&mut mac, &mut r, &sid, &p1, "Count to a hundred", None);
@@ -5850,6 +5850,26 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
     );
 }
 
+/// The runtime itself has read `turn`'s end in session `sid`: a chat opened
+/// `ready` shows the turn's messages in the page its open sent (the turn
+/// ended before the open) or its `complete` (after). The fake agent's own
+/// log runs ahead of the worker's reads, and Codex's chat is `ready` from
+/// its SessionStart on while the first prompt typed in the terminal still
+/// counts as unsent input until its hook is read: a prompt sent in that
+/// window is refused `the terminal has unsent input`. The opened
+/// conversation's id.
+fn turn_read(dev: &mut Dev, r: &mut Router, sid: &str, turn: &str) -> String {
+    let chat = dev.open_chat(r, sid, true);
+    let (c, t) = (chat.clone(), turn.to_string());
+    dev.wait(r, move |v| {
+        v["__type"] == "agentChat"
+            && v["conversationId"] == c.as_str()
+            && v["turnId"] == t.as_str()
+            && (v["op"] == "complete" || (v["op"] == "message" && v["history"] == true))
+    });
+    chat
+}
+
 /// A Codex session past its first turn (typed in its terminal, as Codex
 /// reports nothing before it), ready, its lease held by `mac`: the session
 /// id and the lease's binding.
@@ -5892,6 +5912,7 @@ fn codex_ready(rig: &Rig, fake: &Path, r: &mut Router, mac: &mut Dev) -> (String
     within("the first turn ends", || {
         fake_events(fake).contains("completed turn-1")
     });
+    turn_read(mac, r, &sid, "turn-1");
     (sid, binding)
 }
 
