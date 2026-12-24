@@ -1779,8 +1779,7 @@ pub(crate) mod tests {
             "{both}"
         );
         assert!(
-            with(Some("revocations checked"), None)
-                .ends_with(&format!("{clock}{feeds}{folders}"))
+            with(Some("revocations checked"), None).ends_with(&format!("{clock}{feeds}{folders}"))
         );
         assert!(with(None, Some(1)).ends_with(&format!("{clock}{delegated}{folders}")));
         assert!(with(None, None).ends_with(&format!("{clock}{folders}")));
@@ -3388,7 +3387,11 @@ pub(crate) mod tests {
         assert_eq!(got.config_problems.len(), 2);
         assert!(text.ends_with('\n') && text.lines().last().unwrap().starts_with("runtime.toml:"));
         // At most 8 lines, then a count of the rest.
-        let keys = |n: usize| (0..n).map(|i| format!("key{i:02} = 1\n")).collect::<String>();
+        let keys = |n: usize| {
+            (0..n)
+                .map(|i| format!("key{i:02} = 1\n"))
+                .collect::<String>()
+        };
         write(&keys(8));
         let got = report(&base);
         assert_eq!(got.config_problems.len(), 8);
@@ -3400,10 +3403,7 @@ pub(crate) mod tests {
         write(&keys(11));
         let got = report(&base);
         assert_eq!(got.config_problems.len(), 9);
-        assert_eq!(
-            got.config_problems[7].value,
-            "`key07` skipped: unknown key"
-        );
+        assert_eq!(got.config_problems[7].value, "`key07` skipped: unknown key");
         assert_eq!(got.config_problems[8].value, "3 more problems");
         assert_eq!(render(&got).matches("\nruntime.toml:   ").count(), 9);
         // The running runtime's own reading is the one shown.
@@ -3432,7 +3432,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let json = serde_json::to_string(&status).unwrap();
-        assert_eq!(serde_json::from_str::<RuntimeStatus>(&json).unwrap(), status);
+        assert_eq!(
+            serde_json::from_str::<RuntimeStatus>(&json).unwrap(),
+            status
+        );
         let old: RuntimeStatus = serde_json::from_str(r#"{"astation":false}"#).unwrap();
         assert_eq!(old.host_config, None);
     }

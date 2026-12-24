@@ -2,12 +2,11 @@
 
 Status: implemented and released (Atem v0.8.2; principals default to the paired Astation since v0.8.3).
 **Delegated work** (the host runs a
-native member's or a covered service's task while its sender is offline) is also used by the
-ordinary host-sender opt-in described in section 2. The debug hook in section 14 remains available
-for isolated development.
+native member's or a covered service's task while its sender is offline) and host senders
+run on every paired host (section 2).
 **Agent workspaces, Stages 1 and 2** ([agent-workspaces.md](agent-workspaces.md)):
-`runtime.toml` version 2 (profiles name no directory), launches into
-workspaces under the owner's roots, routes that cover any workspace,
+`runtime.toml`'s `folders` and profiles that name no directory, launches into
+workspaces under the owner's folders, routes that cover any workspace,
 `workspace_list` and `workspace_browse`, and created workspaces (`{create}`
 in `host_launch`, `workspace_delete`, idle expiry, the pruning of bare
 clones, `atem status`'s `Workspaces:`). Not built: launch on message with a
@@ -17,14 +16,14 @@ remote launch when work arrives, and durable delivery through the Station (outbo
 replay, offline senders); section 12 lists the rest.
 
 Agent hosting lets an authorized device or service start a new Claude Code or
-Codex session on this machine, send it messages and queue work for it. It is
-opt-in and uses the machine's one `atem runtime`. The wire contract is
+Codex session on this machine, send it messages and queue work for it. Every
+paired host does it, on the machine's one `atem runtime`. The wire contract is
 [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md). The runtime,
 workers and sessions are described in [agent-runtime.md](agent-runtime.md);
 principals, scopes and the device list in [account-trust.md](account-trust.md)
 and the r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md).
 
-Agent collaboration adds opt-in messaging between
+Agent collaboration adds messaging between
 agents in this runtime, including selectors, context publication, correlated
 replies and local launch on message (stage 1, released in v0.8.5). It adds one
 read-only remote op, `reply_query` (section 7); the remote contract described
@@ -32,9 +31,10 @@ here otherwise retains its existing admission rules.
 
 ## 1. What it does
 
-- **Remote launch.** A client picks a launch profile the owner approved in
-  `runtime.toml` and a workspace: a directory under one of the owner's
-  roots, which it can find with `workspace_list` and `workspace_browse`. The
+- **Remote launch.** A client picks a launch profile (the built-in `claude`
+  or `codex`, or one of `runtime.toml`'s) and a workspace: a directory under
+  one of the owner's folders, which it can find with `workspace_list` and
+  `workspace_browse`. The
   runtime starts the original `claude` or `codex` CLI there in a new worker,
   as `atem agent launch` does. No agent needs to run beforehand.
 - **Messages.** Text, exact memory/vault snapshots, or both, to one or many
@@ -52,27 +52,29 @@ Hosting needs:
 
 - A verified pairing with a pinned device list (r9). The host-work features
   exist only in r9's `welcome`; a host without a pinned list serves no remote client.
-- `atem runtime` running, with `enabled = true` in `runtime.toml` and no
-  configuration or database error.
+- `atem runtime` running, with no host-work database error. No setting turns
+  hosting on or off: a host with a pinned device list hosts.
+- A folder in `runtime.toml`'s `folders`, for anything to be launched from
+  outside.
 - The selected CLI installed and set up on this machine.
 
 ## 2. Configuration: `runtime.toml`
 
-`~/.config/atem/runtime.toml` holds the owner's approvals. `atem runtime start`
-creates it from [configs/runtime.example.toml](../configs/runtime.example.toml)
-when it is missing, with `enabled = false`. An existing file is never
-overwritten.
+`~/.config/atem/runtime.toml` says where agents may start and, optionally,
+how they are launched and who may send them work. None is needed: with no
+file the host has the built-in profiles and no folder. The sample is
+[configs/runtime.example.toml](../configs/runtime.example.toml).
 
 The file must be a regular file owned by this user, mode 0600 (no group or
-other bits), at most 256 KiB, UTF-8, and not a symlink. A missing file means
-hosting is off. Unknown keys are errors.
+other bits), at most 256 KiB, UTF-8, and not a symlink.
 
 ```toml
-version = 2
-enabled = true
+folders = ["~/Dev"]                             # where agents may start
 
-[workspaces]
-roots = ["~/Dev"]                               # every workspace lives under one of these
+# [workspaces]                                  # optional limits
+# idle_days = 14
+# max = 64
+# min_free_gb = 10
 
 # [[repos]]                                     # what Atem may clone into created workspaces
 # repo = "github.com/your-org/backend"
@@ -80,27 +82,58 @@ roots = ["~/Dev"]                               # every workspace lives under on
 # refs = ["main", "release/*"]                  # default ["*"]
 # agent_config = false                          # a clone's own agent configuration loads?
 
-[[profiles]]
-id = "backend-codex"
-revision = 1
-label = "Backend Codex"
-provider = "codex"
-args = ["--profile", "oss"]
-env_names = ["OSS_API_KEY"]
-# principals = ["member:<id>", "service:<id>"]  # default: the paired Astation
+# [[profiles]]                                  # optional: `claude` and `codex` are built in
+# id = "backend-codex"
+# revision = 1
+# label = "Backend Codex"
+# provider = "codex"
+# args = ["--profile", "oss"]
+# env_names = ["OSS_API_KEY"]
 # env_file = "/home/me/.config/atem/backend-env.json"
 
-[[routes]]
-id = "backend"
-revision = 1
-profile_id = "backend-codex"
+# [[routes]]
+# id = "backend"
+# revision = 1
+# profile_id = "backend-codex"
 # principals = [...]                            # default: the paired Astation
-# paths = ["src/backend"]                       # default: any workspace under the roots
+# paths = ["src/backend"]                       # default: any workspace under the folders
 ```
 
-`version = 2` is required ([agent-workspaces.md](agent-workspaces.md) §2): a
-profile says how to launch an agent, a workspace where it works, a route
-who may give it work.
+A profile says how to launch an agent, a workspace where it works, a route
+who may give it work ([agent-workspaces.md](agent-workspaces.md) §2).
+
+**Built-in profiles.** Every host has `claude` (Claude Code) and `codex`
+(Codex), revision 1, each its provider's minimal profile: no extra
+arguments, `auth` its default, the base environment and no `env_names` or
+`env_file`. A `[[profiles]]` entry with the id `claude` or `codex` replaces
+that built-in whole; another id adds a profile. A profile has no
+`principals`: pairing is the consent to launch, so whoever the device list
+lets launch (section 4) may use any profile.
+
+**One mistake doesn't turn the host off.** The file is read tolerantly, and
+what isn't in use is a problem, reported:
+
+- A bad entry is skipped whole, never one key of it (dropping one key can
+  widen access: a repo without its `refs` would allow every ref): a
+  `[[profiles]]`, `[[repos]]` or `[[routes]]` entry with an unknown key, a
+  wrong type or a failed rule, or sharing its id with another entry; a
+  `folders` path that fails its checks. A built-in profile whose
+  replacement was skipped is not used either: that id is unavailable, and
+  the problem says so. A route whose profile isn't in use is skipped too.
+- An unknown top-level key or table is skipped. A bad value of a limit is
+  too, and the limit takes its default.
+- A file that isn't TOML (or isn't private, or isn't UTF-8): a running
+  runtime keeps what it last loaded; a runtime that starts with it runs with
+  the built-in profiles and no folder. A syntax error's problem names its
+  line.
+
+A problem names the entry (its table and position, and its id) and the
+rule, never a value that could be a secret: ``[[profiles]] entry 1
+(`backend`) skipped: unknown key `cwd` ``. `atem status` shows a `Folders:`
+line with the folders in use (with none: `none (nothing can be launched
+from outside: set `folders` in runtime.toml)`) and one `runtime.toml:` line
+per problem, at most 8, then a count; `runtime.log` gets one line per
+problem when it first appears (`atem runtime: runtime.toml: …`).
 
 | Profile field | Rule |
 |---|---|
@@ -108,8 +141,7 @@ who may give it work.
 | `revision` | 1 to 2^53 − 1 (what every client reads); raise it when the profile's approvals or launch settings change |
 | `label` | 1–128 bytes, no control character (C0, DEL or C1); the label clients show (`host_profiles`, `host_routes`) |
 | `provider` | `claude` or `codex` |
-| `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL); a Claude profile's may not pass `--settings` (the file doesn't load), nor `CLAUDE_CLI_ARGS` in its environment (`atem runtime check`; a launch is refused `settings_args`) |
-| `principals` | Who may launch with it, and list and browse workspaces (below); ≤ 64 |
+| `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL); a Claude profile's may not pass `--settings` (the entry is skipped), nor `CLAUDE_CLI_ARGS` in its environment (a launch is refused `settings_args`) |
 | `env_names` | Variable names the agent may receive (≤ 128) |
 | `env_file` | Optional absolute path to a private JSON object of names to string values, or a dotenv file when its name ends in `.env` |
 | `auth` | Optional sign-in modes a launch may choose, 1–4 of `env`, `oauth`, `none` and `credentials` (Claude only), the first the default; absent: `none` only ([agent-auth.md](agent-auth.md) §1) |
@@ -121,16 +153,17 @@ and the session's project key is the workspace directory's (its normalized
 Git `origin`, else `local:<the checkout's folder>`, else `local:<its
 name>`), read from the directory at each use.
 
-**Workspaces.** `[workspaces] roots` (required, 1 to 64) are the
-directories every workspace lives under: each absolute or `~/…`, listed
-once, no `.` or `..` component. With `enabled = true` they are checked on
+**Folders and workspaces.** `folders` (at most 64; the wire calls them
+roots) are the directories every workspace lives under: each absolute or
+`~/…`, listed once, no `.` or `..` component. They are checked on
 disk at each load: each an existing directory of this user's with no
 symlinked component, writable by no other user (its group only when it's
 this user's private group), its ancestors this user's or the system's, and
-no root inside another. A workspace is any directory under a root (not
+no folder inside another; one that fails is skipped and reported, and the
+others stay in use. A workspace is any directory under a folder (not
 hidden, every directory on its way this user's and writable by no one
 else); Atem records one the first time an agent runs in it, in
-`runtime/workspaces.sqlite`. `idle_days` (default 14), `max` (64) and
+`runtime/workspaces.sqlite`. `[workspaces]`' `idle_days` (default 14), `max` (64) and
 `min_free_gb` (10) bound the workspaces Atem creates: a created Git
 workspace idle `idle_days` days with nothing unsaved expires (0: never; a
 created non-Git directory never does, and `workspace_delete` removes
@@ -159,8 +192,6 @@ one outside every root. A created workspace is an empty directory or a
 worktree of one bare clone per repo, kept in `runtime/repos/` (the repo's
 last segment, 8 hex of its key's hash, `.git`); how one is made, deleted,
 expired and pruned is [agent-workspaces.md](agent-workspaces.md) §3.
-`atem runtime check` warns for a `[[repos]]` entry whose `repo` isn't the
-normalized project key of its `url` (the clone's sessions take the url's).
 
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
 may send work to sessions that match it; its `revision` follows the profile's
@@ -177,70 +208,30 @@ A native member holding `control` (a phone, the Mac) needs no route to send
 a task: it names `direct`, the implied route that reaches every live session
 (section 4; [task-results.md](task-results.md) §2). Routes are for
 services, browser grants, host senders, messages and local collaboration.
-The id `direct` is reserved: a route or a profile of that id doesn't load
-("route `direct`: the id is reserved for native members' tasks; rename the
-route"), and `atem runtime check` says, before the routes, `Tasks from
-native members holding control: any live session (route direct; no route
-needed).`
+The id `direct` is reserved: a route or a profile of that id is skipped
+(``[[routes]] entry 1 (`direct`) skipped: the id is reserved for native
+members' tasks; rename the route``).
 
-**Upgrading from version 1.** There is no shim and no migration tool
-(owner): a version 1 file, a missing `version`, or a profile with `cwd` or
-`project` doesn't load. Hosting stays off, and `runtime.log`, `atem runtime
-check` and `atem status` (`Agent hosting:`) name the field and point to
-[agent-workspaces.md](agent-workspaces.md) §2; rewrite the file (Atem never
-does). A client of this build never replaces an older running runtime
-while the file is version 1 (the file fails this build's check, so the
-older one is kept, saying why). An older build refuses a version 2 file, so
-downgrading turns hosting off until the file is put back. Workers adopted from an older build have no
+Workers adopted from a build before workspaces have no
 workspace: no route reaches them (their queued tasks don't run) until
 they're launched again, and `runtime.log` says so for each as it is adopted.
 
 **Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
-`browser:<grant_id>`: enrolled identities, not hostnames or logins. A profile
-or route with no `principals` is open to the paired Astation only:
+`browser:<grant_id>`: enrolled identities, not hostnames or logins. A
+route with no `principals` is open to the paired Astation only:
 `member:<astation id>`, the id `atem status` shows on its Pairing line. A list
 of its own replaces that default. Without a pairing and without a list, the
-file is invalid. The local list adds consent; it never widens the caller's
+route is skipped. The local list adds consent; it never widens the caller's
 account permissions (section 4).
 
-**Delegated tasks (off by default).** A host can run delegated host work
-alone, without host senders (the owner's decision of 2026-12-13): a native
-member's task, or a service's whose Station's control feed covers it,
-keeps running after its sender leaves, and only signed data stops it (the
-device list, the task's deadline, the Station's control records; section
-4, "Delegated senders"). In the private `runtime.toml`:
+**Delegated tasks and host senders.** Every paired host runs both; no
+setting turns them on or off. A native member's task, or a service's whose
+Station's control feed covers it, keeps running after its sender leaves,
+and only signed data stops it (the device list, the task's deadline, the
+Station's control records; section 4, "Delegated senders"). The welcome
+lists `host.delegated`, `host.interrupt_rollback`, `host.native_mail`,
+`host.task_hints` and `host.senders`.
 
-```toml
-[delegated]
-enabled = true
-```
-
-It needs the top-level `enabled = true`, and is applied as host senders'
-setting is (below): read only at a runtime's start (`atem runtime check`,
-then `atem runtime restart`); a file that doesn't load at the start leaves
-it off for that whole run. Its welcome then lists `host.delegated` (and,
-with it, `host.interrupt_rollback`: `work_interrupt`'s optional `rollback`,
-designs/task-delete.md, and `host.native_mail`, designs/offline-tasks.md
-§3.1), not `host.senders`: the host reads its Station's control feed and
-fetches its device list as the revocation gate needs, and, for
-`host.native_mail`, makes its host encryption key at its start when it has
-none, hands it to a manager (`host_enc_key_get`, `host_enc_key_new`),
-keeps it following the device list, shows it as `atem status`'s `Host
-key:`, and announces `host.native_mail` alone in `host_features`; it reads
-no host senders' mailbox, and `host_senders_status` answers `disabled`.
-It reads its native mailbox, admits what it opens and holds natives'
-starts behind it (offline-tasks.md §8 rows 5 to 7, built, with row 8's
-binary tests). `[host_senders] enabled = true`
-implies it, so `[delegated] enabled = false` beside it doesn't load (the
-error names both fields). The start's `runtime.log` line names the setting
-(`delegated host work: on (opted in: runtime.toml [delegated] enabled =
-true)`; `[host_senders]` where both are set), and `atem runtime check`
-says `Delegated tasks after runtime restart:` (`on (opted in: …)`,
-`paused` with the top-level `enabled = false`, `controls only (…)` or
-`off (…)`). Opting out keeps what an earlier opt-in left, as "Host
-senders" says below.
-
-**Host senders (off by default).**
 A route's `principals` also take two forms for host senders, other Atem hosts
 of the account:
 
@@ -250,73 +241,18 @@ of the account:
 | `host:<host_id>` | That host only | The ops of every project in effect that lists both hosts |
 
 `<name>` is 1 to 32 of `a-z`, `0-9` and `-`; `<host_id>` is the host's id in
-the device list. These forms belong to routes and remain valid while host senders are disabled.
+the device list. These forms belong to routes.
 Labels never authorize:
 `labels = ["project:astation"]` addresses agents, `principals =
-["project:astation"]` consents to the signed project's hosts; `atem runtime
-check` prints them on separate lines and says so for a route that names one.
+["project:astation"]` consents to the signed project's hosts.
 Host senders' work travels through each receiving host's mailbox on the Station, sealed end to end.
-In the private `runtime.toml`, opt in on both hosts:
-
-```toml
-[host_senders]
-enabled = true
-```
-
-Set the top-level `enabled = true` for agent hosting and configure the receiving route and
-signed project grants. Sending from an agent also needs `[collab].send = true`.
-Run `atem runtime check` and `atem runtime restart` to apply the host-sender setting.
-The restart preserves running workers and reconnects the native and Station links.
-The setting is read only at a runtime's start. A `runtime.toml` that doesn't
-load at the start leaves it unread, so host senders stay off for that whole
-run, even once the file is fixed: the start's `runtime.log` line says so; fix
-the file, run `atem runtime check`, then `atem runtime restart`. Opted in with
-the top-level `enabled = false`, `atem runtime check` says `paused`, as the
-running host's status read does: the host offers no host work until hosting
-is enabled.
-
-To opt out, set `[host_senders].enabled = false` and restart. The host stops
-sending, syncing and admitting mailbox work, and its welcome no longer lists
-`host.senders`. Without `[delegated] enabled = true` (above) it lists no
-`host.delegated` either: new tasks of native members and services are v1.
-Pending host-sender work cannot start while disabled. What an earlier
-opt-in left in `runtime/host-work.sqlite` is read at each start. While it
-holds a service revoked or held, a control state not yet settled, or a
-delegated task still open, the host keeps only the control-feed enforcement
-security needs: it reads its Station's control feed, services are `busy`
-until it has, and revoked or held services stay refused. Delegated tasks
-already accepted finish or expire: unstarted ones wait `blocked`
-(`host.delegated is off`) until their deadlines, started ones follow their
-receipts, and an unknown outcome waits for `atem task resolve`. A revoked
-service keeps the host reading its feed until a manager removes that service
-from the device list (the removal: agreed with Astation, #120 7450924202) and
-the acknowledgments for its records are delivered (the acknowledgments:
-Atem's own condition, stricter than that answer): a result that goes once per
-connection is delivered once a connection it went on ended with no
-`control_ack_refused`, or lasted 10 minutes with none; one that goes once is
-owed until spent, and a service's own revoke until the store's book drops it,
-its window over (host-work-v1 §11). The revoke itself, its results and
-receipts stay in the store; a service held, then revoked, counts as revoked,
-so the removal ends its hold too. Any other hold lasts until it is released.
-Once nothing is kept, the next start runs host work v1 with no Station
-control call (results it still owed the Station for records that left
-nothing in force are then never sent).
-`atem status` (`Host senders:`) and `atem runtime check` say what is kept and
-what ends it. Moving `runtime/host-work.sqlite` aside is no way to opt out:
-it discards the evidence the store holds. Re-enabling goes through the
-existing authority and freshness checks before anything resumes.
-At each start `runtime.log` names what runs and why (`delegated host work:
-on`, `controls only` or `off`, with the reason). A `runtime/host-work.sqlite`
-that exists and can't be read at the start (damaged or not private), whether
-or not the host ever opted in, keeps for that run what reading a control
-state needs: the Station link with its device-list fetch, the relay link's route
-proof and the delegated clock. Services are refused
-(`busy`, `revocations not yet checked`) while the runtime can't open the store,
-and follow what it finds once it can; nothing delegated is admitted or
+A `runtime/host-work.sqlite` that can't be opened or recovered (damaged or not
+private) stops host work until `atem runtime restart`: services are refused
+(`busy`, `revocations not yet checked`), and nothing delegated is admitted or
 advertised. Restore it from a backup, then `atem runtime restart`; moving it
 aside instead loses its records and the evidence they hold. A store a crash
 left mid-write is rolled back and read as usual.
-An authenticated native manager can read the running host's state even while disabled
+An authenticated native manager can read the running host's state
 ([status wire contract](protocol/atem-host-work-v1.md#host-sender-status)).
 
 **Environment.** A remote request never carries paths, commands, arguments or
@@ -350,17 +286,16 @@ The model argument follows the profile's `args`.
 
 The runtime's environment depends on how it started:
 
-- Started detached by any `atem` command (`atem runtime start`, `atem agent
-  launch`, a restart): only `PATH`, `HOME`, `XDG_RUNTIME_DIR`, `RUST_LOG`,
-  `ATEM_*` (never `ATEM_TEST_*`), `ASTATION_*` and, when `enabled = true`, the
+- Started detached by any `atem` command (`atem agent launch`, `atem agent
+  list`, a restart): only `PATH`, `HOME`, `XDG_RUNTIME_DIR`, `RUST_LOG`,
+  `ATEM_*` (never `ATEM_TEST_*`), `ASTATION_*` and the
   names in the profiles' `env_names`, taken from the starting command.
 - A foreground `atem runtime` keeps its shell's environment.
 
 - Started by the service `atem pair` installs: only `PATH` and `HOME` (plus what
   the service manager adds). Put keys in `env_file`.
 
-A repeated `atem runtime start` reuses the process; another terminal's exports
-never reach it.
+A running runtime is reused; another terminal's exports never reach it.
 
 **Reloads.** The runtime rereads `runtime.toml` every second. A changed or
 removed profile fences launches that haven't started, a launch waiting for
@@ -372,11 +307,11 @@ under a route that no longer lists its sender, fails at once for every sender
 (`route changed`). A profile edit that keeps its id and revision is no change of
 approval: its queued work stays blocked until it expires, and clients keep
 reading the profile's options under the old revision. Running sessions keep
-what their launch had (their `models` too). A file that fails to load turns hosting off while it
-fails: launches that haven't started wait, requests are `busy`, queued work
-waits (nothing dispatches, fails or expires), and `runtime.log` names the
-problem once (the parser's reason and line, or the profile and rule); within a
-second of the file being fixed hosting follows it again, no restart needed. A host-work
+what their launch had (their `models` too). A mistake in the file turns nothing off: a
+skipped entry reads as a removed one (so a skipped profile fences its
+launches that haven't started), and with a file that isn't TOML the runtime
+keeps what it last loaded; within a second of the file being fixed the
+runtime follows it again, no restart needed. A host-work
 database fault (it can't be opened or recovered, or a write failed) turns
 hosting off until `atem runtime restart`, since a failed write leaves that
 step's outcome unknown (`runtime.log` names the database), and fences launches
@@ -386,51 +321,38 @@ that haven't started.
 
 | Command | Effect |
 |---|---|
-| `atem runtime start` | Create the disabled `runtime.toml` if missing, then start the runtime detached or reuse the running one (another build is kept; it says so and points to `atem runtime restart`) |
-| `atem runtime check` | Validate `runtime.toml`, its roots on disk (with `enabled = true`) and each profile's env file; list who may launch and each profile's sign-in modes and models; start nothing |
-| `atem runtime restart` | Run the check first, then replace the runtime with this build; workers are adopted |
+| `atem runtime restart` | Replace the runtime with this build; workers are adopted |
 | `atem runtime` | The runtime in the foreground (e.g. in tmux); exits if another one serves the profile |
 
-`start` and `check` need a pairing (`atem pair`) and refuse before any side
-effect. `start` with an invalid existing file fails and leaves the file and the
-running runtime alone. Errors name the parser's reason and line, or the
-profile or route and the broken rule. `atem runtime restart`, and any command
-of another build that would replace the running runtime, first run what
-`atem runtime check` checks, as the new build reads the file: if it fails,
-nothing is stopped, the runtime is kept, and the message names the problem
-(fix the file, then run `atem runtime restart`). Without a `runtime.toml`
-there is nothing to check; starting a runtime when none runs is never
-refused for it.
+No command only starts the runtime: the commands that need it (`atem agent
+launch|attach|list|stop`, `atem pair`, `atem cred unlock`, bare `atem`) start
+it, detached or through the service `atem pair` installs. `atem runtime
+restart`, and any command of another build that replaces the running
+runtime, never reads `runtime.toml` first: a mistake in the file keeps no
+runtime. `atem status` is the report of what the file gives (`Folders:`,
+`runtime.toml:`).
 
-`atem runtime check` prints whether hosting is enabled, the workspace roots
-and limits (and, with hosting off, why the roots wouldn't do), each repo
-with its ref patterns and `agent_config` (never its URL), each profile
-(provider, revision, who may launch), each route (profile, who may send,
-the workspaces it covers), then
-the device list's members and services with their principal ids and whether
-each may launch (natives with the `control` role; services with `launch`, no
-session restriction and an unexpired grant). The paired Astation is marked.
-
-**Lifetime.** With healthy hosting (`enabled = true`, no error) the runtime
-stays up with zero sessions. Otherwise the usual idle exit applies (10 minutes
-with no sessions and no clients). Enabling hosting doesn't install a service,
-start an agent or grant anyone access. Frontends in tmux, Herdr or any terminal
+**Lifetime.** On a host with a pinned device list (and no host-work database
+error) the runtime stays up with zero sessions. Otherwise the usual idle exit
+applies (10 minutes with no sessions and no clients). Frontends in tmux, Herdr or any terminal
 are clients; the runtime and its workers own the sessions.
 
 ## 4. Who may launch and send work
 
 Every request needs two things: the caller's current account permission
-(checked from the device list on each request) and, for launch and work, the
-owner's local consent in `runtime.toml`.
+(checked from the device list on each request) and, for work, the
+owner's local consent in `runtime.toml` (a route). A launch needs no local
+consent: pairing is the consent, and whoever the device list lets launch may
+use any profile.
 
 | Action | Native member | Service | Browser grant |
 |---|---|---|---|
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
-| List and browse workspaces | as launching, with a profile it may launch | same | same |
+| List and browse workspaces | as launching | same | same |
 | List routes (`host_routes`) | `control` role (`direct` alone) | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
-| Local consent | profile or route `principals` (messages); tasks need no route (`direct`) | profile or route `principals` | same |
+| Local consent | route `principals` (messages); tasks need no route (`direct`); a launch needs none | route `principals`; a launch needs none | same |
 
 - **Natives' tasks need no route** (owner decision 2026-12-13; agreed with
   Astation, #120 7689758065; [task-results.md](task-results.md) §2). A
@@ -439,7 +361,7 @@ owner's local consent in `runtime.toml`.
   alone: no `[[routes]]` entry is needed for phones or the Mac. Routes stay
   the consent for services, browser grants, host senders, messages and
   local collaboration. `direct` is reserved: a route or profile of that id
-  is refused when `runtime.toml` loads.
+  is skipped when `runtime.toml` loads.
 
 - Notices need no local consent. A native member can store host and project
   notices; a service needs `message` and its scope must cover the destination.
@@ -462,8 +384,7 @@ owner's local consent in `runtime.toml`.
   grant doesn't revive it, and its sender can no longer read it (`forbidden`).
   A sender that merely has no authorized channel open waits, and its task holds
   its session's queue until the task's deadline.
-- **Delegated senders** (on a host that opted in, section 2, "Delegated
-  tasks" and "Host senders"; host-work-v1 §11's **On** mode). With `host.delegated` on, the task of a native member, or
+- **Delegated senders** (section 2, "Delegated tasks and host senders"). The task of a native member, or
   of a service whose Station's control feed covers it, is delegated (decided
   when it is admitted). For it, the start check replaces the checks above, made when an
   attempt is created and again when it reaches `executing`
@@ -593,14 +514,12 @@ another principal is `request_id_reused`. After a runtime restart a `starting`
 launch becomes `started` when its worker was adopted with the reserved process
 generation, else `outcome_unknown`.
 
-A launch that hasn't started while `runtime.toml` doesn't load waits and starts
-once it loads again, while its sender's channel, `control_gen` and the profile
-approval hold and its expiry hasn't passed; requests are `busy` meanwhile.
-Switching hosting off (`enabled = false`) is a deliberate stop and fences it,
-as a receipt-database fault and a halted session journal do: it is never
-started and ends `outcome_unknown`, and switching hosting on again doesn't
-revive it. A launch already handed to the spawner re-reads the file at the
-spawn boundary: a file that doesn't load or hosting off fences it there too.
+A launch that hasn't started while `runtime.toml` stops being TOML starts as
+usual: the runtime keeps what it last loaded. A receipt-database fault and a
+halted session journal fence it: it is never started and ends
+`outcome_unknown`. A launch already handed to the spawner re-reads the file at
+the spawn boundary: its own profile and folder must still hold there, so one
+whose profile was changed, removed or skipped meanwhile never starts.
 
 A remote session is an ordinary session: `atem agent list` shows it, `atem
 agent attach` opens it locally, and remote terminal and chat work as for any
@@ -766,7 +685,7 @@ the turn and leaves a message's task awaiting its result, and fails a
 becomes `expired`; nothing is resubmitted. A task whose sender's authority or
 whose route approval changed fails before its deadline (section 4, section 2).
 
-**Delegated senders** (on a host that opted in, section 2;
+**Delegated senders** (section 2;
 [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.6). A delegated sender's task (section 4) is dispatched by the host
 itself, not on its sender's channel:
 
@@ -861,8 +780,7 @@ is not dropped (the upload limits hold it). The file grows by a compact row set
 per task and is never trimmed: moving it aside is the only reset. Files and the database are owner-private but not encrypted at
 rest; keep secrets out of screenshots and context.
 
-**Delegated work** (made by a host that opted in, section 2; what an earlier
-opt-in left is read at each start, host-work-v1 §11). The same database holds
+**Delegated work** (section 2; host-work-v1 §11). The same database holds
 the delegated state: each delegated task's
 admission record (in its work record), its attempts (`attempts`), the
 interrupt intents (`intents`), the owner alerts (`alerts`), the delegated
@@ -887,14 +805,14 @@ read, every service is `busy` (section 4; **Atem's reading, agreed with Astation
 | Open launch records | 4,096 (a record closes when its payloads are dropped; none is deleted) |
 | Open work records, messages, local sends | 4,096 each (same) |
 | Unfinished tasks (queued, blocked, submitting, submitted; not those awaiting a result or of unknown outcome) | 256 |
-| Local collaboration (`[collab]`) | 32 agents per message; 30 messages per session per hour and 8 per workflow by default (a message counts once, however many agents it reaches) |
+| Local collaboration | 32 agents per message; 30 messages per session per hour and 8 per workflow, built in (a message counts once, however many agents it reaches) |
 | Uploads | 256 identities, 128 MiB declared bytes (partial uploads included) |
 | Live sessions | 16 (remote launches included) |
 | Request size | 256 KiB; message envelope 240 KiB |
 | Request and task lifetime | ≤ 24 h |
 | Host-work requests waiting for the runtime's next pass | 64 |
 
-Delegated work adds these (on a host that opted in, section 2):
+Delegated work adds these (section 2):
 
 | Item | Limit |
 |---|---|
@@ -936,11 +854,11 @@ Delegated work adds these (on a host that opted in, section 2):
   while it is online.
 - **Not implemented:** work from an offline sender. Dispatch uses the sender's
   live channel, so its tasks wait until it reconnects. There is no origin proof
-  that would let the Station replay an envelope. On a host that opted in
-  (section 2), a delegated sender's accepted task runs while the sender is
+  that would let the Station replay an envelope. A delegated sender's
+  accepted task (section 2) runs while the sender is
   offline (section 7); it still has to reach the host to send it.
-  Cross-instance sending, as host senders whose sealed envelopes wait in the
-  receiving host's mailbox, is the same release opt-in.
+  Cross-instance sending is host senders', whose sealed envelopes wait in the
+  receiving host's mailbox.
 - **Not implemented:** remote selector routing and context subscriptions.
   Remote senders resolve recipients (host, route, session, process)
   themselves; `host_routes` (section 7) tells them the routes they may name
@@ -961,17 +879,14 @@ Delegated work adds these (on a host that opted in, section 2):
   its session's queue until it expires at its deadline ("expired with its
   outcome unknown"; nothing is resubmitted), unless its agent submits a reply
   first (the task becomes `awaiting_result`) or, for a local task, its sender
-  completes it. On a host that opted in, a delegated sender's unknown
-  outcome is resolved by hand (`work_resolve`; `atem task resolve`, which
-  also works once the host opted out; section 7).
+  completes it. A delegated sender's unknown
+  outcome is resolved by hand (`work_resolve`; `atem task resolve`; section 7).
 - **Not implemented:** deleting, archiving or compacting records in
   `host-work.sqlite` (every receipt is kept and only payloads go, section 9),
   and dropping an upload that no task ever named.
 - **Not implemented:** `atem cred get` as an environment source for profiles.
 - **Not implemented:** launching into a new clone or Git worktree; profiles name
   existing directories.
-- **Not implemented:** hosting state in `atem status` and `atem --version`;
-  `atem runtime check` is the only report.
 
 ### Sending work from Atem agents
 
@@ -985,16 +900,14 @@ sender with `work_complete`. `atem message` and `atem agent tag` connect only
 to the running runtime (they never start or replace one). An agent's sends are
 `local` whoever prompted it, so a route that lists `local` takes work from
 every principal that may reach the agents that send (agent collaboration,
-section 6). A `runtime.toml` that doesn't load, hosting off or a database
-fault pauses local work without fencing it (sends are refused, queued tasks
-wait, replies are stored, except that a database fault refuses a reply, a
-completion and a cancel until `atem runtime restart`), though hosting off
-fences launches not yet started; a halted session journal holds local tasks
-the same way until that restart; `[collab] send = false` only refuses new
-sends. A session is launched only for `atem message send --launch` on a route
+section 6). A database fault pauses local work without fencing it (sends, a
+reply, a completion and a cancel are refused until `atem runtime restart`,
+queued tasks wait); a halted session journal holds local tasks
+the same way until that restart; a mistake in `runtime.toml` pauses nothing.
+A session is launched only for `atem message send --launch` on a route
 with `launch = "on_message"`, and only for a Claude Code profile.
-Cross-instance sending, as host senders through the Station mailbox, is a
-release opt-in (section 2, "Host senders"; section 14, "Host senders on a dev
+Cross-instance sending, as host senders through the Station mailbox, runs on
+every paired host (section 2; section 14, "Host senders on a dev
 host"). **Not implemented:** the
 shared directory.
 
@@ -1022,12 +935,12 @@ design:
 ## 13. Tests
 
 `tests/host_work_binary.rs` runs the real runtime, encrypted r9 clients and
-fake CLIs in temp profiles: `runtime start`/`check` and pairing, concurrent
-starts, approved exports, launch deduplication and adoption after restart,
+fake CLIs in temp profiles: a skipped `runtime.toml` entry and a file that
+isn't TOML with the host still on, approved exports, launch deduplication and adoption after restart,
 scoped and local consent, drafts, leases, approvals, cancel and expiry, sender
 fencing and the failures it causes, route changes, a task composer's
-`host_routes` read and read again after a revision change, launches that
-wait out a pause, message fanout, uploads, mark tasks, replies read with
+`host_routes` read and read again after a revision change, launches through
+a file that stops being TOML, message fanout, uploads, mark tasks, replies read with
 `reply_query`, records kept with their payloads dropped, and sign-in modes and
 models (an `env` launch refused for no key, a signed-out `oauth` launch
 signed in through the fake CLI's login, one failed by a restart while it
@@ -1060,11 +973,10 @@ test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
 replies delivered as data, cancel, complete, launch on message, lost
 answers, a kill, a revoke, the limits, hook off). The delegated design's
 VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
-tests. The `runtime.toml` opt-in itself (section 2) runs in every build:
-`tests/host_features_binary.rs` turns it on and off across restarts and
-covers a host that never opted in and an opted-out host that keeps a
-revoke; `tests/host_senders_binary.rs` runs two hosts opted in through
-`runtime.toml` and restarts one opted out and in again.
+tests. In every build `tests/host_features_binary.rs` covers what a paired
+host runs from its start and across a restart, and
+`tests/host_senders_binary.rs` a message and its reply between two hosts
+across a runtime restart.
 
 ```bash
 cargo test --test host_mail_binary --test host_senders_binary -- --test-threads=1
@@ -1074,12 +986,7 @@ cargo test --test host_mail_binary --test host_senders_binary -- --test-threads=
 
 For the joint dev check of delegated work (the delegated host-work design's
 VII.A, its V.2 step 7). A release build ignores the hook: it compiles it
-out, whatever its environment holds; there the `runtime.toml` opt-ins of
-section 2 turn on `host.delegated` (`[delegated]`, the owner's decision of
-2026-12-13) or it and `host.senders` (`[host_senders]`), never
-`host.alerts`, and a host that isn't opted in runs the modes host-work-v1
-§11 names. A dev host that checks delegated work without the hook's
-`host.alerts` can set `[delegated] enabled = true` in any build instead.
+out, whatever its environment holds.
 
 1. **A debug build.** Build with `cargo build` (no `--release`), and use
    that one binary for every `atem` command on the dev host's profile (put
@@ -1090,8 +997,8 @@ section 2 turn on `host.delegated` (`[delegated]`, the owner's decision of
    `ATEM_TEST_HOST_FEATURES=host.delegated,host.alerts` and runs `atem
    runtime` directly, in the foreground (for example in a tmux window). The
    runtime reads the variable once, from its own environment, when it
-   starts. No client passes `ATEM_TEST_*` on, so a runtime started by `atem
-   runtime start`, `atem runtime restart`, `atem agent launch` or bare `atem`
+   starts. No client passes `ATEM_TEST_*` on, so a runtime started by
+   `atem runtime restart`, `atem agent launch` or bare `atem`
    has no hook:
    - start and restart the runtime only through `env.sh`, never with `atem
      runtime restart`, even where `atem status` suggests it;
@@ -1129,20 +1036,10 @@ section 2 turn on `host.delegated` (`[delegated]`, the owner's decision of
    - `atem task list --unknown` and `atem task resolve` still work;
    - while the store keeps a service revoked or held, a control state not
      yet settled or a delegated task open, the runtime keeps only the
-     control-feed enforcement for services, as an opted-out host does
-     (section 2, "Host senders"): it reads its Station's feed, and revoked
+     control-feed enforcement for services: it reads its Station's feed, and revoked
      or held services stay refused; once nothing is kept, the next start
      makes no Station call.
 6. **Known limits for the check.**
-   - **A runtime started paused** (hosting off in `runtime.toml`, or a file
-     that doesn't load) carries out no stop until hosting resumes. Control
-     records still apply and a revoked service is refused, but a revoke's
-     interrupt, the withdrawal of an attempt waiting `accepted` and the
-     deadline interrupt of a turn that was running before the start all
-     wait for the start's recovery, which runs once hosting is on
-     (`work_interrupt` is `busy` meanwhile). A runtime paused after it
-     started carries them out. Start the runtime with hosting on for the
-     stop checks.
    - **A re-verify during the check** (`atem pair verify` on the dev host)
      moves the host's records aside and starts a fresh store for the new
      identity. The live link is never carried over to the new identity
@@ -1202,17 +1099,12 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    `pairing/host_enc_generated`) is the one it revealed in the
    verification ceremony and kept with the pin, in every build; at its
    start a pinned host that holds none for its trust generation makes
-   one. Run `atem runtime check` with the same
-   variable in its environment (source `env.sh` first), so its `Host
-   senders after runtime restart:` line reads the hook as the runtime will
-   (a route that names a host-sender principal loads in every build). An
-   opted-in `runtime.toml` (section 2) does the same without the hook, in
-   any build, but without `host.alerts`.
+   one.
 2. **`runtime.toml`.** A route takes work from other hosts only when its
    `principals` consent: `project:<name>` (every host of that signed
    project) or `host:<host_id>` (that host; a host's `host_id` is its
-   `atem_id`), beside its other principals (section 2). To send, `[collab]
-   send = true` and a route for the sending agents that lists `local`; with
+   `atem_id`), beside its other principals (section 2). To send, a route for
+   the sending agents that lists `local`; with
    `results = true` on that route, replies come back into the session that
    sent. Labels only address: a `project:` selector reaches the agents of
    routes or instances labelled `project:<name>`, and an `atem:<atem_id>`
@@ -1220,9 +1112,6 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    sends and receives), with the profiles of section 2:
 
    ```toml
-   [collab]
-   send = true
-
    [[routes]]
    id = "backend"
    revision = 1

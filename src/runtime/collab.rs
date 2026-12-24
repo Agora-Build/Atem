@@ -34,6 +34,12 @@ pub const LIMITS: Limits = Limits {
 /// status report (built in: no setting).
 pub const RESULT_TIMEOUT_MS: u64 = 30 * 60_000;
 
+/// [`RESULT_TIMEOUT_MS`]; debug builds: the test hook's value in its place
+/// (`ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS`), so a binary test sees a report.
+pub fn result_timeout_ms() -> u64 {
+    crate::runtime::test_hooks::collab_result_timeout_ms().unwrap_or(RESULT_TIMEOUT_MS)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendRequest {
     pub to: Vec<String>,
@@ -1394,14 +1400,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         for n in 0..8 {
             let tx = store.db.unchecked_transaction().unwrap();
-            count_send(
-                &tx,
-                &LIMITS,
-                &format!("session-{n}"),
-                "workflow",
-                1_000,
-            )
-            .unwrap();
+            count_send(&tx, &LIMITS, &format!("session-{n}"), "workflow", 1_000).unwrap();
             tx.commit().unwrap();
         }
         let tx = store.db.unchecked_transaction().unwrap();

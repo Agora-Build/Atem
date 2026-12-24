@@ -5,7 +5,7 @@
 //! through the relay since the owner's decision of 2026-12-20), the
 //! delegated clock, the Station link's device-list fetch and custody puts,
 //! answered by the fake Station's custody slots (tests/support/station.rs,
-//! the shared core's reference store), with agent hosting off, on a routed
+//! the shared core's reference store), with no `runtime.toml`, on a routed
 //! relay link and beside delegated work; and, with no list pinned, none of
 //! it. The copies are the rotation driver's (row 9), sealed by the real cred
 //! agent (row 8), unlocked on the host's profile (tests/support/custody.rs).
@@ -99,20 +99,18 @@ fn round_trip(rig: &Rig) {
 }
 
 /// The custody plan's row 7, on the relay link with Astation in the room
-/// and agent hosting off: the host answers the Station's challenge at
+/// and no `runtime.toml`: the host answers the Station's challenge at
 /// connect with a relay proof (a): the fake Station's verifier of that kind
 /// takes it, and the host announces what it runs. At a `heads` naming a
 /// newer list head it fetches the list, then the rotation driver's first
 /// copy goes as `custody_put` and the fake Station's slot answers `stored`
-/// (c). With hosting off the store gets no control table, so no
-/// `control_sync`, `control_ack` or mailbox call goes. The delegated clock
-/// is built (b): the store holds its row.
+/// (c). The delegated clock is built (b): the store holds its row.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn custody_runs_on_the_relay_link_with_hosting_off() {
+fn custody_runs_on_the_relay_link_with_no_runtime_toml() {
     let mut rig = Rig::start(Setup::custody(Via::Astation));
     // (a) The relay proof: verified by the Station, then the announcement.
     rig.prove(&[HOST_SENDERS, HOST_NATIVE_MAIL]);
@@ -124,27 +122,19 @@ fn custody_runs_on_the_relay_link_with_hosting_off() {
     rig.until_complete(1);
     assert_eq!(rig.outcomes(), ["stored"]);
     assert!(rig.slot(MAC).is_some());
-    // Every call the host sent is the fetch or a put.
+    // The host fetched the list and put its one copy.
     let station = rig.dump()["station"].clone();
     assert_eq!(station["custody"]["answered"], 1, "{station}");
-    assert_eq!(rig.ops(), ["membership_fetch", "custody_put"]);
-    // (b) The delegated clock, with agent hosting off: its row, and no
-    // control table.
-    let db = rig.db().expect("the host-work store, opened for custody");
+    let ops = rig.ops();
+    assert!(ops.iter().any(|op| op == "membership_fetch"), "{ops:?}");
+    assert_eq!(ops.iter().filter(|op| *op == "custody_put").count(), 1);
+    // (b) The delegated clock: its row.
+    let db = rig.db().expect("the host-work store");
     rig.serve_until("the clock's row", |_| {
         count(&db, "SELECT count(*) FROM clock") == 1
     });
-    assert_eq!(
-        count(
-            &db,
-            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'"
-        ),
-        0
-    );
-    // `atem status` has no `Control feeds:` line: no control state kept.
     let (out, err, _) = rig.sandbox.atem(&["status"]);
     assert!(out.contains("Local agents:"), "{out}{err}");
-    assert!(!out.contains("Control feeds:"), "{out}");
     let log = rig.runtime_log();
     assert!(
         !log.contains("Station message(s) the reader refused"),
@@ -166,11 +156,14 @@ fn custody_puts_go_on_a_routed_link() {
     rig.until_complete(1);
     assert_eq!(rig.outcomes(), ["stored"]);
     assert_eq!(rig.dump()["station"]["link"]["kind"], "routed");
-    assert_eq!(rig.ops(), ["membership_fetch", "custody_put"]);
+    let ops = rig.ops();
+    assert!(ops.iter().any(|op| op == "membership_fetch"), "{ops:?}");
+    assert_eq!(ops.iter().filter(|op| *op == "custody_put").count(), 1);
 }
 
-/// With agent hosting on, the control feed still syncs and the gate opens,
-/// and custody's puts still go and are answered on the same link.
+/// With a `runtime.toml` (a profile and a route for the Mac), the control
+/// feed syncs and the gate opens, and custody's puts go and are answered on
+/// the same link.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

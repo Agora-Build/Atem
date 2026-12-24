@@ -1175,7 +1175,7 @@ impl HostBridge {
             // Its turn hasn't ended: its task's next write makes it due.
             None => return Ok(deadline),
         };
-        let report_at = since.saturating_add(collab::RESULT_TIMEOUT_MS);
+        let report_at = since.saturating_add(collab::result_timeout_ms());
         // A turn that ended interrupted keeps saying so.
         let reported = task.status.detail.starts_with(SILENT)
             || task.status.detail.starts_with(SILENT_INTERRUPTED);

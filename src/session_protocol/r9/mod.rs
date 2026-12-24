@@ -2492,8 +2492,7 @@ impl R9Host {
                         code::BUSY,
                         Some(&format!("{feature} is not advertised")),
                     );
-                } else if !self.host_work_enabled || self.host_work_requests.len() >= 64
-                {
+                } else if !self.host_work_enabled || self.host_work_requests.len() >= 64 {
                     refuse(self, code::BUSY, Some("agent hosting is disabled or busy"));
                 } else {
                     match atem_client::session::host_work::Request::decode(plain) {

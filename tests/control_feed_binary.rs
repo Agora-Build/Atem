@@ -35,8 +35,8 @@ use support::astation::{
 use support::delegated::WAIT;
 use support::delegated::{
     Dev, HostIds, HostRig, all_intents, complete_turn, enqueue, enqueue_data, escs, host_db,
-    hosting_toml, in_turn, input, intents, never_ran, private, record, refused_hello,
-    stored, take_over, task, uuid, wait_stored,
+    hosting_toml, in_turn, input, intents, never_ran, private, record, refused_hello, stored,
+    take_over, task, uuid, wait_stored,
 };
 use support::host_clock::HostClock;
 use support::r9::{Router, write_pin};

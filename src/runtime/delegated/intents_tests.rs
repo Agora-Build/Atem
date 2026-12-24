@@ -670,7 +670,10 @@ fn a_host_whose_list_stopped_opening_still_interrupts_a_turn_at_its_deadline() {
         passes(&mut rig, 5);
         settle(&mut rig).await;
         assert!(intents(&rig, &task)[0].done_ms.is_some(), "its turn ended");
-        assert!(attempts(&rig, &next).is_empty(), "no attempt without a list");
+        assert!(
+            attempts(&rig, &next).is_empty(),
+            "no attempt without a list"
+        );
         assert!(!input(&rig).contains("PAUSED_NEXT"));
         assert_eq!(settled(&rig, &task).0, WorkState::Submitted, "untouched");
         // The list opens again.

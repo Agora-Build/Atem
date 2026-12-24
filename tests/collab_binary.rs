@@ -30,6 +30,9 @@ struct Rig {
     runtime: Option<Child>,
     config: String,
     context_hook: bool,
+    /// `ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS` for the runtime (debug builds'
+    /// hook): how long a task awaits its result before its status report.
+    result_timeout_ms: Option<u64>,
     /// `ATEM_TEST_PTY_FAULTS` for the runtime (debug builds' hooks).
     faults: Option<PathBuf>,
     /// The pinned device list (none: `unstarted_as(false)`).
@@ -105,6 +108,7 @@ paths = ["{route}"]
             runtime: None,
             config,
             context_hook: false,
+            result_timeout_ms: None,
             faults: None,
             log,
         }
@@ -135,6 +139,9 @@ paths = ["{route}"]
         command.env_clear();
         if self.context_hook {
             command.env("ATEM_TEST_CONTEXT_DIR", context);
+        }
+        if let Some(ms) = self.result_timeout_ms {
+            command.env("ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS", ms.to_string());
         }
         if let Some(faults) = &self.faults {
             command.env("ATEM_TEST_PTY_FAULTS", faults);
@@ -331,7 +338,7 @@ fn one_message_reaches_two_agents_once_each() {
 }
 
 /// A message counts once against the workflow however many agents it
-/// reaches (`per_workflow` defaults to 8; this one reaches nine).
+/// reaches (8 messages per workflow; this one reaches nine agents).
 #[test]
 fn one_message_to_nine_agents_counts_once() {
     let rig = Rig::new();
@@ -350,7 +357,7 @@ fn one_message_to_nine_agents_counts_once() {
     assert_eq!(rig.status(&id)["tasks"].as_array().unwrap().len(), 9);
 }
 
-/// Results count against nothing: with the workflow's three messages used up,
+/// Results count against nothing: with the workflow's eight messages used up,
 /// the reply to the request still goes through, with context.
 #[test]
 #[cfg_attr(
@@ -361,9 +368,6 @@ fn replies_count_against_no_workflow_limit() {
     use sha2::{Digest, Sha256};
     let mut rig = Rig::new();
     rig.context_hook = true;
-    rig.config = rig
-        .config
-        .replace("send = true", "send = true\nper_workflow = 3");
     rig.restart();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
@@ -374,16 +378,17 @@ fn replies_count_against_no_workflow_limit() {
             .unwrap_or_default()
             .contains("request that will be answered")
     });
-    // b's turn belongs to the workflow: its sends use the remaining two.
-    rig.send(&b, 1, "tag:c", "child one");
-    rig.send(&b, 2, "tag:c", "child two");
-    let refused = rig.agent(&b, 3, &["message", "send", "--to", "tag:c", "child three"]);
+    // b's turn belongs to the workflow: its sends use the remaining seven.
+    for n in 1..=7 {
+        rig.send(&b, n, "tag:c", &format!("child {n}"));
+    }
+    let refused = rig.agent(&b, 8, &["message", "send", "--to", "tag:c", "child eight"]);
     assert_ne!(refused["code"], 0, "{refused}");
     assert!(
         refused["stderr"]
             .as_str()
             .unwrap()
-            .contains("limit: 3 messages per workflow"),
+            .contains("limit: 8 messages per workflow"),
         "{refused}"
     );
     let task = await_task(&rig, &first, &b);
@@ -401,7 +406,7 @@ fn replies_count_against_no_workflow_limit() {
     );
     let reply = rig.agent(
         &b,
-        4,
+        9,
         &[
             "message",
             "reply",
@@ -417,13 +422,13 @@ fn replies_count_against_no_workflow_limit() {
         rig.status(&first)["tasks"][0]["result"]["state"] == "submitted"
     });
     // The reply used none of the limit: the workflow is still exactly full.
-    let still = rig.agent(&b, 5, &["message", "send", "--to", "tag:c", "child four"]);
+    let still = rig.agent(&b, 10, &["message", "send", "--to", "tag:c", "child nine"]);
     assert_ne!(still["code"], 0, "{still}");
     assert!(
         still["stderr"]
             .as_str()
             .unwrap()
-            .contains("limit: 3 messages per workflow"),
+            .contains("limit: 8 messages per workflow"),
         "{still}"
     );
 }
@@ -439,9 +444,6 @@ fn a_context_over_the_task_bounds_is_refused_and_not_counted() {
     use sha2::{Digest, Sha256};
     let mut rig = Rig::new();
     rig.context_hook = true;
-    rig.config = rig
-        .config
-        .replace("send = true", "send = true\nper_hour = 1");
     rig.restart();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
@@ -481,27 +483,40 @@ fn a_context_over_the_task_bounds_is_refused_and_not_counted() {
     );
     assert!(status["tasks"].as_array().unwrap().is_empty());
     assert!(std::fs::read(b.join("input")).unwrap().is_empty());
-    // per_hour is 1, and the refused message did not use it.
+    // The refused message used none of the hour's 30: 30 more are sent,
+    // each a workflow of its own, and the next is over the limit.
     rig.send(&a, 2, "tag:b", "fits");
     within("the next send arrives", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()
             .contains("fits")
     });
+    for n in 3..=31 {
+        rig.send(&a, n, "tag:b", &format!("fits too, {n}"));
+    }
+    let over = rig.agent(
+        &a,
+        32,
+        &["message", "send", "--to", "tag:b", "one too many"],
+    );
+    assert_ne!(over["code"], 0, "{over}");
+    assert!(
+        over["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("limit: 30 messages per hour"),
+        "{over}"
+    );
 }
 
 /// Context sends count when they are accepted, after publication; those still
 /// publishing bound the sender meanwhile, so a loop of them is refused at send.
 #[test]
 fn context_sends_still_publishing_count_against_the_hourly_limit() {
-    let mut rig = Rig::new();
-    rig.config = rig
-        .config
-        .replace("send = true", "send = true\nper_hour = 1");
-    rig.restart();
+    let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
-    let vault = |n, text| {
+    let vault = |n, text: &str| {
         rig.agent(
             &a,
             n,
@@ -516,16 +531,19 @@ fn context_sends_still_publishing_count_against_the_hourly_limit() {
             ],
         )
     };
-    let first = vault(1, "first waits for its relay");
-    assert_eq!(first["code"], 0, "{first}");
-    let second = vault(2, "second must not queue behind it");
-    assert_ne!(second["code"], 0, "{second}");
+    // The hour's 30, each still waiting for its relay.
+    for n in 1..=30 {
+        let waits = vault(n, &format!("waits for its relay, {n}"));
+        assert_eq!(waits["code"], 0, "{waits}");
+    }
+    let over = vault(31, "one more must not queue behind them");
+    assert_ne!(over["code"], 0, "{over}");
     assert!(
-        second["stderr"]
+        over["stderr"]
             .as_str()
             .unwrap()
-            .contains("limit: 1 messages per hour"),
-        "{second}"
+            .contains("limit: 30 messages per hour"),
+        "{over}"
     );
     assert!(std::fs::read(b.join("input")).unwrap().is_empty());
 }
@@ -1648,11 +1666,13 @@ fn an_interrupted_turn_awaits_its_result_and_takes_a_reply() {
 /// An interrupted turn that also gets no reply within the result timeout
 /// says both: "turn interrupted without a reply".
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
+)]
 fn an_interrupted_silent_turn_says_both() {
     let mut rig = Rig::new();
-    rig.config = rig
-        .config
-        .replace("send = true", "send = true\nresult_timeout = \"1s\"");
+    rig.result_timeout_ms = Some(1_000);
     rig.config = rig.config.replace(
         "labels = [\"tag:a\"]",
         "labels = [\"tag:a\"]\nresults = true",
@@ -2380,11 +2400,13 @@ fn reply_needs_task_when_two_are_waiting() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
+)]
 fn a_silent_turn_gets_a_report_not_a_result() {
     let mut rig = Rig::new();
-    rig.config = rig
-        .config
-        .replace("send = true", "send = true\nresult_timeout = \"1s\"");
+    rig.result_timeout_ms = Some(1_000);
     rig.config = rig.config.replace(
         "labels = [\"tag:a\"]",
         "labels = [\"tag:a\"]\nresults = true",
@@ -2414,11 +2436,15 @@ fn a_silent_turn_gets_a_report_not_a_result() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
+)]
 fn a_final_message_report_stays_status_only_until_an_explicit_reply() {
     let mut rig = Rig::new();
+    rig.result_timeout_ms = Some(1_000);
     rig.config = rig
         .config
-        .replace("send = true", "send = true\nresult_timeout = \"1s\"")
         .replace(
             "labels = [\"tag:a\"]",
             "labels = [\"tag:a\"]\nresults = true",
@@ -2454,16 +2480,18 @@ fn a_final_message_report_stays_status_only_until_an_explicit_reply() {
 /// Spec section 10: the final message a silent-turn report quotes goes
 /// through the redactor chat-v1 applies to agent output.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
+)]
 fn a_final_message_report_quotes_no_credential_value() {
     const TOKEN: &str = "ghp_Zq8XfE2rT6yU1iO9pA3sD5fG7hJ4kL0mNbVc";
     let mut rig = Rig::new();
-    rig.config = rig
-        .config
-        .replace("send = true", "send = true\nresult_timeout = \"1s\"")
-        .replace(
-            "labels = [\"tag:b\"]",
-            "labels = [\"tag:b\"]\nauto_report = \"final_message\"",
-        );
+    rig.result_timeout_ms = Some(1_000);
+    rig.config = rig.config.replace(
+        "labels = [\"tag:b\"]",
+        "labels = [\"tag:b\"]\nauto_report = \"final_message\"",
+    );
     rig.restart();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
@@ -2605,7 +2633,6 @@ id = "d"
 revision = 1
 label = "d"
 provider = "codex"
-principals = ["member:astation"]
 [[routes]]
 id = "d"
 revision = 1
@@ -2736,7 +2763,12 @@ fn a_runtime_toml_that_stops_being_toml_keeps_what_was_loaded() {
         .find(|line| line.starts_with("Folders:"))
         .unwrap_or_else(|| panic!("{out}{err}"));
     assert!(
-        folders.ends_with(std::fs::canonicalize(&rig.sandbox.home).unwrap().to_str().unwrap()),
+        folders.ends_with(
+            std::fs::canonicalize(&rig.sandbox.home)
+                .unwrap()
+                .to_str()
+                .unwrap()
+        ),
         "{out}"
     );
     rig.send(&a, 3, "tag:b", "third task, sent meanwhile");

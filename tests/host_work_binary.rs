@@ -3669,7 +3669,7 @@ fn hooked_rig(configure: impl FnOnce(&mut TestLog)) -> (Rig, String) {
 
 /// The runtime's log once it read a `runtime.toml` that isn't TOML.
 fn not_toml_read(rig: &Rig) -> bool {
-    runtime_log(rig).contains("runtime.toml: line 1: not TOML")
+    runtime_log(rig).contains(": not TOML: ")
 }
 
 /// A remote launch that has not started when `runtime.toml` stops being
@@ -3758,10 +3758,9 @@ fn a_project_scoped_launch_starts_through_a_runtime_toml_that_isnt_toml() {
     rig.projects = Some(table);
     rig.start();
     let mut r = Router::new(&rig.astation);
-    let state =
-        launch_through_a_change(&rig, &mut r, "svc-restricted", "folders = [\n", |_, _| {
-            not_toml_read(&rig)
-        });
+    let state = launch_through_a_change(&rig, &mut r, "svc-restricted", "folders = [\n", |_, _| {
+        not_toml_read(&rig)
+    });
     assert_eq!(state, "started");
 }
 
@@ -5237,9 +5236,12 @@ fn an_oauth_launch_waits_for_its_sign_in_and_starts_signed_in() {
     let options = dev.request(&mut r, json!({"op":"host_agent_options","host":host()}));
     assert_eq!(
         options["result"],
-        json!({"kind":"agent_options","options":[{"profile_id":"backend",
-            "profile_revision":1,"auth":["oauth","env"],"model":"sonnet",
-            "models":["sonnet","opus"]}]}),
+        // The built-in profiles first, each its provider's minimal one.
+        json!({"kind":"agent_options","options":[
+            {"profile_id":"claude","profile_revision":1,"auth":["none"],"models":[]},
+            {"profile_id":"codex","profile_revision":1,"auth":["none"],"models":[]},
+            {"profile_id":"backend","profile_revision":1,"auth":["oauth","env"],
+            "model":"sonnet","models":["sonnet","opus"]}]}),
         "{options}"
     );
     let home = rig.sandbox.home.clone();

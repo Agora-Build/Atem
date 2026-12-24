@@ -140,11 +140,8 @@ aren't carried.
 - **A different request reusing the rollback id** (another task's
   interrupt, another requester, a `work_enqueue` of that id) is
   `request_id_reused`, as for `work_enqueue`.
-- **While hosting is paused** a `work_interrupt` with `rollback` is `busy`,
-  detail `rollback task refused: hosting is paused`, once the stop's own
-  checks passed: a stop alone is served then (§11.2), and the rollback is a
-  new task. With the session journal halted it is `busy`, as without
-  `rollback`.
+- **With the session journal halted** a `work_interrupt` with `rollback` is
+  `busy`, as without `rollback`.
 - **The refusal texts are contract** (**agreed with Astation, #120
   7808168877**; host-work-v1 §11.2): every refusal of the rollback part
   alone, and only such a refusal, starts with `rollback task refused: `, so

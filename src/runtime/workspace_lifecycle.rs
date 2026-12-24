@@ -44,8 +44,7 @@
 //!   the records and what the expiry and the lists last read of each
 //!   workspace's work (no Git for it), at most every [`STATUS_EVERY`].
 use super::workspace_bridge::{
-    InScope, PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE,
-    SCOPE_PENDING, busy, forbidden,
+    InScope, PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, SCOPE_PENDING, busy, forbidden,
 };
 use super::*;
 use crate::runtime::broker::SessionState;

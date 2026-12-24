@@ -829,10 +829,8 @@ fn per_workflow_bounds_a_chain_across_hosts() {
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_CHAIN");
     let send = |n: u32, text: &str| {
-        pair.b.agent(
-            n,
-            &["message", "send", "--to", &format!("atem:{A}"), text],
-        )
+        pair.b
+            .agent(n, &["message", "send", "--to", &format!("atem:{A}"), text])
     };
     let back = send(1, "HS_BACK");
     assert_eq!(back["code"], 0, "{back}");

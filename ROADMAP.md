@@ -50,7 +50,7 @@ Recent notable additions (see [releases](https://github.com/Agora-Build/Atem/rel
 
 - Atem Memory (`atem sync`, `atem memory`, `atem skill`) — agents share facts and skills across agents and machines, with fact history and offline search
 - `atem vault` — a shared, versioned context store for handing work between agents
-- Remote agent launch from host-approved profiles, notifications (directed work and messages to agents), Chisel/mark tasks with screenshots (`runtime.toml`, `atem runtime start|check`, v0.8.2); profiles and routes without `principals` default to the paired Astation (v0.8.3)
+- Remote agent launch from host-approved profiles, notifications (directed work and messages to agents), Chisel/mark tasks with screenshots (`runtime.toml`, v0.8.2); routes without `principals` default to the paired Astation (v0.8.3)
 - Access codes for every `atem serv` page and API (v0.8.1)
 - AI agents (`atem agent launch|attach|list|stop`, v0.8.0) — the original Claude Code and Codex CLIs in Atem terminals that outlive the runtime; Astation, your phone and approved services view, control and chat with them over atem-session r9, and answer their permission prompts
 - MCP server support in `convo.toml` — agents can call tools from MCP servers

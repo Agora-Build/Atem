@@ -532,7 +532,9 @@ fn ws_a_scoped_service_launches_only_into_its_projects() {
 fn ws_routes_reach_sessions_by_workspace() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
+        ws_configure(
+            &mut rig,
+            "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"local\"]\npaths = [\"proj-a\"]\n",
         );
         let outside_dir = tempfile::Builder::new()
@@ -687,7 +689,9 @@ async fn ws_until(rig: &mut LocalRig, mut done: impl FnMut(&mut LocalRig) -> boo
 fn ws_a_launch_waits_while_its_workspaces_project_is_read() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[profiles]]\nid = \"q\"\nrevision = 1\nlabel = \"q\"\nprovider = \"claude\"\n\
+        ws_configure(
+            &mut rig,
+            "[[profiles]]\nid = \"q\"\nrevision = 1\nlabel = \"q\"\nprovider = \"claude\"\n\
              [[routes]]\nid = \"q\"\nrevision = 1\n\
              profile_id = \"q\"\nprincipals = [\"local\"]\npaths = [\"launch-q\"]\n\
              launch = \"on_message\"\n",
@@ -926,7 +930,9 @@ fn ws_a_scoped_senders_task_is_read_after_a_restart() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
+        ws_configure(
+            &mut rig,
+            "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"service:svc-proj\"]\n",
         );
         let service = ws_scoped_service(&mut rig, &["notify", "prompt", "view"]);
@@ -1487,7 +1493,9 @@ fn ws_a_scoped_services_messages_follow_its_sessions_projects() {
     use atem_client::session::messages::Destination;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
+        ws_configure(
+            &mut rig,
+            "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"service:svc-proj\"]\n\
              [[routes]]\nid = \"rb\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"service:svc-proj\"]\npaths = [\"proj-b\"]\n",
@@ -1568,7 +1576,9 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
     use crate::runtime::delegated::{Admission, DelegatedSender};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
+        ws_configure(
+            &mut rig,
+            "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"member:dev-phone\", \"service:svc-proj\"]\n",
         );
         std::fs::create_dir_all(root.join("broken")).unwrap();
@@ -1715,7 +1725,9 @@ fn ws_messages_dont_take_direct() {
     use atem_client::session::messages::Destination;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
+        ws_configure(
+            &mut rig,
+            "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"member:dev-phone\"]\n",
         );
         let phone = ws_phone();
@@ -1753,7 +1765,9 @@ fn ws_a_root_itself_is_never_a_workspace() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let root = &rig.root.clone();
-        ws_configure(&mut rig, "[[routes]]\nid = \"q\"\nrevision = 1\nprofile_id = \"p\"\n\
+        ws_configure(
+            &mut rig,
+            "[[routes]]\nid = \"q\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"local\"]\n",
         );
         let state = root.join("runtime");
@@ -2717,8 +2731,7 @@ fn ws_a_restart_waits_only_for_a_running_preparation() {
             &["config", "core.sshCommand", script.to_str().unwrap()],
         );
         git(&bare, &["config", "ssh.variant", "ssh"]);
-        ws_configure(&mut rig, &ws_repo("ssh://example.invalid/x.git", "[\"*\"]"),
-        );
+        ws_configure(&mut rig, &ws_repo("ssh://example.invalid/x.git", "[\"*\"]"));
         let (slow, _) = ws_create(&mut rig, None, ws_clone("main", None));
         rig.until(|r| r.bridge.creating_workspaces()).await;
         ws_created(&mut rig, &slow).await;

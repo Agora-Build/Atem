@@ -438,11 +438,7 @@ const REVISION_RULE: &str = "revision must be 1 to 9007199254740991 (2^53 - 1)";
 /// characters, cut at 64 characters. A problem names keys, ids and rules,
 /// never an entry's other values (one could be a secret).
 fn shown(name: &str) -> String {
-    let cut: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let cut: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
     format!("`{cut}`")
 }
 
@@ -687,8 +683,7 @@ fn route_rule(r: &Route, profiles: &[Profile]) -> Option<String> {
         Some(REVISION_RULE.into())
     } else if profile.is_none() {
         Some("profile_id names no profile in use".into())
-    } else if r.launch == RouteLaunch::OnMessage
-        && profile.is_some_and(|p| p.provider != "claude")
+    } else if r.launch == RouteLaunch::OnMessage && profile.is_some_and(|p| p.provider != "claude")
     {
         // Codex reports nothing until a first prompt is typed in its
         // terminal, so a launched one would never become ready.
@@ -6534,7 +6529,14 @@ profile_id = "backend-codex"
             .config
             .profiles
             .iter()
-            .map(|p| (p.id.as_str(), p.label.as_str(), p.provider.as_str(), p.revision))
+            .map(|p| {
+                (
+                    p.id.as_str(),
+                    p.label.as_str(),
+                    p.provider.as_str(),
+                    p.revision,
+                )
+            })
             .collect();
         assert_eq!(
             shown,
@@ -6571,8 +6573,7 @@ profile_id = "backend-codex"
         assert!(
             loaded.problems[0].starts_with("can't be read: ")
                 && loaded.problems[0].contains("mode 0600")
-                && loaded.problems[0]
-                    .ends_with("; the built-in profiles and no folder are in use"),
+                && loaded.problems[0].ends_with("; the built-in profiles and no folder are in use"),
             "{:?}",
             loaded.problems
         );
@@ -6593,8 +6594,10 @@ profile_id = "backend-codex"
         let loaded = Config::load(dir.path());
         assert_eq!(
             loaded.problems,
-            ["[[routes]] entry 1 (`backend`) skipped: no principals: list them, or pair with \
-              Astation (`atem pair`) so the paired Astation is the default"]
+            [
+                "[[routes]] entry 1 (`backend`) skipped: no principals: list them, or pair with \
+              Astation (`atem pair`) so the paired Astation is the default"
+            ]
         );
         assert!(loaded.config.routes.is_empty());
         crate::pairing::tests::write_bound(dir.path(), "astation-X1", 2, "binding-1", ("s", "t"));
@@ -6650,11 +6653,17 @@ profile_id = "backend-codex"
                 "provider must be `claude` or `codex`",
             ),
             (
-                PROFILE.replace("provider = \"codex\"", "provider = \"codex\"\ncwd = \"/tmp\""),
+                PROFILE.replace(
+                    "provider = \"codex\"",
+                    "provider = \"codex\"\ncwd = \"/tmp\"",
+                ),
                 "unknown key `cwd`",
             ),
             (
-                PROFILE.replace("provider = \"codex\"", "provider = \"codex\"\nargs = \"-x\""),
+                PROFILE.replace(
+                    "provider = \"codex\"",
+                    "provider = \"codex\"\nargs = \"-x\"",
+                ),
                 "`args` must be a list of strings",
             ),
             (
@@ -6685,7 +6694,9 @@ profile_id = "backend-codex"
             "[[profiles]] entry 1 skipped: `id` is missing"
         );
         assert_eq!(
-            problem("[[profiles]]\nid = \"a b\"\nrevision = 1\nlabel = \"L\"\nprovider = \"codex\"\n"),
+            problem(
+                "[[profiles]]\nid = \"a b\"\nrevision = 1\nlabel = \"L\"\nprovider = \"codex\"\n"
+            ),
             "[[profiles]] entry 1 skipped: id must be 1-64 letters, digits, `.`, `_`, `:` or `-`"
         );
         // A route: its own rules, and one of a profile that isn't in use.
@@ -6722,7 +6733,11 @@ profile_id = "backend-codex"
         assert_eq!(ids(&config.profiles), ["codex", "claude"]);
         let replaced = config.profile("claude").unwrap();
         assert_eq!(
-            (replaced.revision, replaced.label.as_str(), replaced.model.as_deref()),
+            (
+                replaced.revision,
+                replaced.label.as_str(),
+                replaced.model.as_deref()
+            ),
             (4, "My Claude", Some("sonnet"))
         );
         assert!(config.profile("codex").unwrap() == &builtin_profiles()[1]);
@@ -6733,8 +6748,10 @@ profile_id = "backend-codex"
         ));
         assert_eq!(
             problems,
-            ["[[profiles]] entry 2 (`codex`) skipped: unknown key `sandbox`; the built-in \
-              profile `codex` is unavailable"]
+            [
+                "[[profiles]] entry 2 (`codex`) skipped: unknown key `sandbox`; the built-in \
+              profile `codex` is unavailable"
+            ]
         );
         assert_eq!(ids(&config.profiles), ["claude"]);
         assert!(config.profile("codex").is_none());
@@ -6839,7 +6856,9 @@ profile_id = "backend-codex"
         };
         assert_eq!(limits(&clean(PROFILE)), (14, 64, 10));
         assert_eq!(
-            limits(&clean("[workspaces]\nidle_days = 0\nmax = 3\nmin_free_gb = 1\n")),
+            limits(&clean(
+                "[workspaces]\nidle_days = 0\nmax = 3\nmin_free_gb = 1\n"
+            )),
             (0, 3, 1)
         );
         let (config, mut problems) = read(
@@ -7016,8 +7035,9 @@ profile_id = "backend-codex"
             assert!(problems[0].starts_with(&why), "{fields}: {problems:?}");
         }
         for pattern in ["**", "a*b", "-x", "release/**", "a..b", "*/x"] {
-            let (config, problems) =
-                read(&repo(&format!("{key}\n{url}\nrefs = [\"main\", {pattern:?}]")));
+            let (config, problems) = read(&repo(&format!(
+                "{key}\n{url}\nrefs = [\"main\", {pattern:?}]"
+            )));
             assert!(config.repos.is_empty(), "{pattern}");
             assert!(
                 problems[0].starts_with(&format!("{named}each ref pattern must be")),
@@ -7084,8 +7104,10 @@ profile_id = "backend-codex"
         let base = dir.path().canonicalize().unwrap();
         let with_folders = |folders: &[&Path]| {
             let list: Vec<String> = folders.iter().map(|r| format!("{r:?}")).collect();
-            format!("{PROFILE}principals = [\"member:owner\"]\n")
-                .replace("folders = [\"~\"]", &format!("folders = [{}]", list.join(", ")))
+            format!("{PROFILE}principals = [\"member:owner\"]\n").replace(
+                "folders = [\"~\"]",
+                &format!("folders = [{}]", list.join(", ")),
+            )
         };
         let (a, inner, missing) = (base.join("a"), base.join("a/inner"), base.join("missing"));
         std::fs::create_dir_all(&inner).unwrap();
@@ -7105,7 +7127,10 @@ profile_id = "backend-codex"
             "{:?}",
             loaded.problems
         );
-        assert_eq!(ids(&loaded.config.profiles), ["claude", "codex", "backend-codex"]);
+        assert_eq!(
+            ids(&loaded.config.profiles),
+            ["claude", "codex", "backend-codex"]
+        );
         assert_eq!(loaded.config.routes.len(), 1);
         // It is made: in use at the next load.
         std::fs::create_dir(&missing).unwrap();
@@ -7152,8 +7177,7 @@ profile_id = "backend-codex"
         assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
         assert!(
             loaded.problems[0].starts_with(&format!("line {line}: not TOML: "))
-                && loaded.problems[0]
-                    .ends_with("; the built-in profiles and no folder are in use"),
+                && loaded.problems[0].ends_with("; the built-in profiles and no folder are in use"),
             "{:?}",
             loaded.problems
         );
@@ -7185,7 +7209,10 @@ profile_id = "backend-codex"
         write_config(&base, &good.replace("Backend Codex", "Backend"));
         let fixed = Config::load(&base);
         assert!(fixed.problems.is_empty());
-        assert_eq!(fixed.config.profile("backend-codex").unwrap().label, "Backend");
+        assert_eq!(
+            fixed.config.profile("backend-codex").unwrap().label,
+            "Backend"
+        );
         std::fs::remove_file(base.join(CONFIG_FILE)).unwrap();
         assert!(Config::load(&base).config == Config::default());
         write_config(&base, &broken);
@@ -7267,7 +7294,15 @@ profile_id = "backend-codex"
         assert_eq!(config.folders, ["~/Dev"]);
         assert_eq!(ids(&config.profiles), ["claude", "codex"]);
         assert!(config.routes.is_empty() && config.repos.is_empty());
-        for gone in ["version", "enabled", "[collab]", "[delegated]", "[host_senders]", "runtime start", "runtime check"] {
+        for gone in [
+            "version",
+            "enabled",
+            "[collab]",
+            "[delegated]",
+            "[host_senders]",
+            "runtime start",
+            "runtime check",
+        ] {
             assert!(!EXAMPLE.contains(gone), "{gone}");
         }
     }
@@ -7297,7 +7332,14 @@ profile_id = "backend-codex"
         }
         assert_eq!(
             blocks,
-            ["workspaces", "repos", "profiles", "profiles", "routes", "instance"]
+            [
+                "workspaces",
+                "repos",
+                "profiles",
+                "profiles",
+                "routes",
+                "instance"
+            ]
         );
         let config = clean(&text);
         let claude = config.profile("mobile-claude").unwrap();
@@ -7306,10 +7348,16 @@ profile_id = "backend-codex"
             claude.launch_args(claude.model.as_deref()),
             ["--model", "sonnet"]
         );
-        assert_eq!(config.profile("backend-codex").unwrap().args, ["--profile", "oss"]);
+        assert_eq!(
+            config.profile("backend-codex").unwrap().args,
+            ["--profile", "oss"]
+        );
         assert_eq!(config.routes[0].paths, ["backend"]);
         assert_eq!(config.repos[0].refs, ["main", "release/*"]);
-        assert_eq!(config.instance.labels, ["project:backend", "tag:workstation"]);
+        assert_eq!(
+            config.instance.labels,
+            ["project:backend", "tag:workstation"]
+        );
         assert_eq!(config.workspaces.max, 64);
     }
 
@@ -7362,8 +7410,9 @@ profile_id = "backend-codex"
             "at most 64 labels"
         );
         // `[instance]` is read whole or not at all.
-        let (config, problems) =
-            read(&format!("{PROFILE}\n[instance]\nlabels = [\"tag:ok\", \"tag:Auth\"]"));
+        let (config, problems) = read(&format!(
+            "{PROFILE}\n[instance]\nlabels = [\"tag:ok\", \"tag:Auth\"]"
+        ));
         assert!(config.instance.labels.is_empty());
         assert_eq!(config.routes.len(), 1);
         assert_eq!(
@@ -7637,8 +7686,16 @@ profile_id = "backend-codex"
             later,
         );
         let authority = |principal: Principal| {
-            Authority::resolve(&log.log, &principal, None, "host-p", 1, &host_now(), &|_| false)
-                .unwrap()
+            Authority::resolve(
+                &log.log,
+                &principal,
+                None,
+                "host-p",
+                1,
+                &host_now(),
+                &|_| false,
+            )
+            .unwrap()
         };
         let native = |id: &str| {
             authority(Principal::Native {

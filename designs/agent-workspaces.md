@@ -1,7 +1,7 @@
 # Agent workspaces: profile, workspace and route
 
-**Status: Stages 1 and 2 built** (§8, "Stages"): `runtime.toml` version 2,
-launches into existing workspaces (`{id}` or `{root, path}`), routes that
+**Status: Stages 1 and 2 built** (§8, "Stages"): `runtime.toml`'s `folders`
+and profiles without directories, launches into existing workspaces (`{id}` or `{root, path}`), routes that
 cover any workspace, local launches inside a root, launch on message into
 an existing workspace, `workspace_list` and `workspace_browse` (feature
 `host.workspaces`). The Stage 1 wire was agreed
@@ -24,39 +24,35 @@ Related designs:
 
 ## 1. Why
 
-Before version 2, a profile named one fixed directory (`cwd`) and its
-project. A route found its agents by exact `cwd`, provider and project
-equality. So every project an agent might work in had to be set up on the
-host in advance, one profile per directory.
+A profile that named one fixed directory would need every project an agent
+might work in set up on the host in advance, one profile per directory.
 
 The owner wants Atem to be a general host-side agent execution runtime
 **(owner)**:
 
 | Who | Does what |
 |---|---|
-| **The host owner** | sets the bounds: the allowed agents, the workspace roots and the allowed Git repositories |
+| **The host owner** | sets the bounds: the folders agents may start in (the workspace roots) and the allowed Git repositories |
 | **Astation** (Desktop, Mobile, Web) | chooses the agent (Codex or Claude), the local path or the Git repository, the branch or tag, the workspace and the task |
 | **The Atem runtime** | checks each request against the bounds, prepares the workspace (an existing directory, a new one, or a clone), launches the agent and manages its lifecycle |
 
 Three concepts, kept apart **(owner)**:
 
-| Concept | Meaning | Before version 2 |
-|---|---|---|
-| **Profile** | how to launch an agent: provider, arguments, environment | a profile, minus its `cwd` and `project` |
-| **Workspace** | where the agent works: a directory under one of the owner's roots, a Git checkout or not | a profile's `cwd` |
-| **Route** | how the agent is addressed remotely, and who may give it work | a route, covering a profile in any workspace instead of one directory |
+| Concept | Meaning |
+|---|---|
+| **Profile** | how to launch an agent: provider, arguments, environment; it names no directory and no project |
+| **Workspace** | where the agent works: a directory under one of the owner's folders, a Git checkout or not |
+| **Route** | how the agent is addressed remotely, and who may give it work; it covers its profile in any workspace |
 
 A managed execution environment (a sandbox) comes later **(owner)**. It would
 attach to a workspace, and nothing here rules it out (§9).
 
-## 2. `runtime.toml`, version 2
+## 2. `runtime.toml`
 
 ```toml
-version = 2
-enabled = true
+folders = ["~/Dev", "~/atem-workspaces"]   # where agents may start: every workspace lives under one of these; new ones too
 
-[workspaces]
-roots = ["~/Dev", "~/atem-workspaces"]    # every workspace lives under one of these; new ones too
+[workspaces]                               # optional limits, with these defaults
 idle_days = 14                             # idle expiry of Atem-made Git workspaces; 0 = never
 max = 64                                   # Atem-made workspaces
 min_free_gb = 10                           # no new workspace below this much free disk
@@ -67,14 +63,13 @@ url = "git@github.com:Agora-Build/Atem.git" # how to clone, with the host's own 
 refs = ["release/*", "main", "v2/*"]       # branch and tag name patterns; default ["*"]
 agent_config = false                       # load the cloned repo's own agent configuration? default false
 
-[[profiles]]                               # how to launch: no cwd, no project
+[[profiles]]                               # optional: `claude` and `codex` are built in; this one replaces `claude`
 id = "claude"
 revision = 1
 label = "Claude Code"
 provider = "claude"
 args = []
 env_names = ["ANTHROPIC_AUTH_TOKEN"]
-principals = ["member:astation-…"]         # who may launch it, pick or create its workspace (with the signed `launch` op)
 
 [[routes]]                                 # consent and addressing (§6)
 id = "claude-any"
@@ -82,32 +77,58 @@ revision = 1
 profile_id = "claude"
 principals = ["member:astation-…", "project:atem"]
 labels = ["agent:claude"]
-paths = []                                 # optional narrowing: root-relative path prefixes; default any workspace
+paths = []                                 # optional narrowing: folder-relative path prefixes; default any workspace
 launch = "on_message"
 ```
 
-There are two parts: the owner's bounds (`[workspaces]`, `[[repos]]`), and
-profiles and routes as today, without directories.
+There are three parts: the owner's bounds (`folders`, `[workspaces]`'
+limits, `[[repos]]`), profiles (how to launch, without directories) and
+routes. `folders` are the workspace roots: the wire, and the rest of this
+design, call them roots. With no `folders` there is no workspace, so
+nothing can be launched from outside, and `atem status`'s `Folders:` line
+says so.
+
+**Built-in profiles.** Every host has two, `claude` (Claude Code) and
+`codex` (Codex), each its provider's minimal profile: no extra arguments,
+`auth` its default, the base environment and no `env_names` or `env_file`.
+A `[[profiles]]` entry with the id `claude` or `codex` replaces that
+built-in whole; another id adds a profile.
+
+**One mistake doesn't turn the host off.** A bad entry (a `[[profiles]]`,
+`[[repos]]` or `[[routes]]` entry with an unknown key, a wrong type or a
+failed rule; a `folders` path that fails its checks) is skipped whole,
+never one key of it, since dropping one key can widen access: a repo
+without its `refs` would allow every ref. A built-in profile whose
+replacement was skipped is unavailable. An unknown top-level key or table
+is skipped; a bad value of a limit is too, and the limit takes its default.
+With a file that isn't TOML a running runtime keeps what it last loaded,
+and one that starts with it runs with the built-in profiles and no folder.
+Each is a problem that names the entry and the rule, never a value that
+could be a secret: `atem status` shows one `runtime.toml:` line per problem
+(at most 8, then a count), and `runtime.log` gets a line when a problem
+first appears ([agent-hosting.md](agent-hosting.md) §2).
 
 ### Who may do what
 
-Two locks apply to every request, and the caller has to pass both. This
-already works this way for profiles and routes.
+Two locks apply to a request for work, and the caller has to pass both: the
+account's grant and a route's consent. A launch needs the first only:
+pairing is the consent to launch.
 
 | | The account's grant (signed) | The host's lists (`runtime.toml`) |
 |---|---|---|
 | Who sets it | the account's manager, through Astation, signed into the device list | the host's owner, in this host's file |
 | Where it applies | every host of the account | this host only |
-| What it says | what a member or integration may ever do: a native member's role, and an integration's ops (`launch`, `notify`, `prompt`, …), sessions and projects | what this machine allows: who may launch which profile (`principals`), who may give work through which route, the roots, and the repos Atem may clone |
+| What it says | what a member or integration may ever do: a native member's role, and an integration's ops (`launch`, `notify`, `prompt`, …), sessions and projects | what this machine allows: who may give work through which route, the folders, and the repos Atem may clone |
 
 **Launching an agent, and choosing or creating its workspace.** These need
-what launching needs today, and nothing more: the caller in the profile's
-`principals`, and the signed `launch` op (a native member needs the `control`
-role). Workspaces have no permission list of their own **(owner)**. Whoever
+the signed `launch` op (a native member needs the `control` role), and
+nothing more: a profile has no `principals`, so whoever the device list
+lets launch may use any profile. Workspaces have no permission list of
+their own **(owner)**. Whoever
 may launch an agent already acts through it with this user's permissions, so
 the agent can clone or make directories itself. A separate permission to
 create a workspace would be no real boundary. The owner bounds workspaces
-with the roots, `[[repos]]` and the limits.
+with the folders, `[[repos]]` and the limits.
 
 **An integration** only ever uses or creates workspaces whose project key is
 in its signed `projects` scope, whatever else it is allowed. An empty
@@ -134,8 +155,9 @@ create one only if its scope names that key.
 
 ### Roots
 
-- **Requirements.** Every root must exist, be a directory owned by this user,
-  and contain no symlinked component. `~` is this user's home.
+- **Requirements.** Every root (a `folders` path) must exist, be a directory
+  owned by this user, and contain no symlinked component. `~` is this user's
+  home. One that fails is skipped and reported; the others stay in use.
 
 ## 3. Workspaces
 
@@ -202,7 +224,7 @@ There's no background scan. Astation finds workspaces in two ways (§4):
 
 ### Who may use which
 
-Any caller allowed to launch a profile may pick any workspace under the roots,
+Any caller allowed to launch may pick any workspace under the roots,
 whoever made it **(owner)**, within a scoped service's projects scope.
 
 A workspace may hold several agent sessions, as an owner's directory can
@@ -231,8 +253,7 @@ today. A fresh workspace per task is the default that avoids conflicts.
      the launch was accepted with, and the ref must still be one its
      patterns allow. Otherwise the launch fails with that reason ("its repo
      is no longer one this host may clone", "its repo's URL changed in
-     runtime.toml", "the ref isn't one its repo's patterns allow", or
-     "runtime.toml doesn't load"). Then check the ref name against the
+     runtime.toml" or "the ref isn't one its repo's patterns allow"). Then check the ref name against the
      patterns and as Git takes it, clone the repo bare from the policy's
      `url` if not yet cloned (its `origin` is that URL), and fetch only the
      requested ref. A named `branch` must not already exist in the clone,
@@ -333,7 +354,7 @@ uncommitted work to list; delete with the owner at the host".
 
 #### Expiry
 
-Expiry applies to created Git workspaces only. With hosting on, five
+Expiry applies to created Git workspaces only. Five
 minutes after a start (once the last run's workspaces are settled) and then
 once a day, each one idle for `idle_days` (no session in it; any session
 restarts the count; `idle_days = 0` never) is checked:
@@ -492,7 +513,7 @@ any: `Workspaces: 3 (1 with work to save, 1 expiring)`, "work to save"
 being uncommitted, unpushed, or work Git couldn't tell. It counts from the
 records and what the expiry and the lists last read of each workspace's
 work (no Git runs for it), refreshed at most every 10 seconds. There is no
-line with hosting off or no created workspace.
+line without a pinned device list or with no created workspace.
 
 ### Limits
 
@@ -507,7 +528,7 @@ line with hosting off or no created workspace.
 
 ## 4. The wire (host-work v1, feature `host.workspaces`)
 
-The welcome lists `host.workspaces` while hosting is on.
+The welcome lists `host.workspaces`.
 
 ### Paths on the wire
 
@@ -679,15 +700,9 @@ A route stays what the owner writes: consent (`principals`) and addressing
 
 ## 8. Rollout
 
-- **A breaking change, released with Astation.** `runtime.toml` version 2
-  replaces version 1, with no compatibility shim (as with r8's removal) and no
-  migration tool **(owner)**.
-- **The new build refuses a file it doesn't support**, such as a version 1
-  file or a profile with a `cwd`. Hosting stays off, and `atem runtime check`,
-  `atem status` and `runtime.log` say which line or field is wrong and point to
-  this design's §2. The owner rewrites the file; Atem never does.
-- **Downgrading:** an older build refuses a version 2 file, so hosting stays
-  off until the file is put back. An older build also can't read a launch
+- **A breaking change, released with Astation**, with no compatibility shim
+  (as with r8's removal) and no migration tool **(owner)**.
+- **Downgrading:** an older build can't read a launch
   record that carries a `detail` (no backward compatibility): move
   `runtime/host-work.sqlite` aside to downgrade.
 - **Compatibility of `LaunchStatus.detail`.** There is no gate: Atem and
@@ -716,7 +731,7 @@ A route stays what the owner writes: consent (`principals`) and addressing
 ### Stages
 
 1. **Existing workspaces and the new file:**
-   - `runtime.toml` version 2, refused clearly when it isn't supported;
+   - `runtime.toml` without directories in its profiles;
    - paths and ids on the wire;
    - `workspace_list` and `workspace_browse`;
    - `host_launch` with `{"id"}` or `{"root","path"}`;

@@ -514,15 +514,12 @@ delegated one `sender's authorization narrowed` (the start check's ops,
   skips the provider and route match for `direct`; the process generation,
   the recorded project and readiness stay.
 
-### 2.5 `runtime.toml`, `atem runtime check`, docs
+### 2.5 `runtime.toml`, docs
 
-- `direct` is reserved: `Config::validate` refuses a route or a profile with
-  that id (`host_work.rs:709-711`, `744-745`): "route `direct`: the id is
-  reserved for native members' tasks; rename the route". The owner rewrites
-  such a file; hosting stays off until then (no backward compatibility).
-- `atem runtime check` prints, before the routes (`host_work.rs:3824`):
-  `Tasks from native members holding control: any live session (route
-  direct; no route needed).`
+- `direct` is reserved: a route or a profile with that id is skipped when
+  the file loads, as any bad entry is (`host_work.rs`): "`[[routes]]` entry
+  1 (`direct`) skipped: the id is reserved for native members' tasks; rename
+  the route", shown on a `runtime.toml:` line of `atem status`.
 - host-work-v1 §2 "Work" (`:112-116`), §4 "Routes for a task composer"
   (`:726-875`) and "Enqueue" (`:1011-1029`); agent-hosting §4's table
   (`:403-410`) and §7 (`:624-660`); AGENTS.md "Host work extension".
@@ -688,7 +685,7 @@ Atem's readings, made while building it; none changes the wire above.
 | 2 | `turn_answer` (pure) | `src/chat/history.rs`, `history_tests.rs` | S |
 | 3 | `WorkRecord::is_task`, `user_message_id`; `Reply.turn`; `Store::complete_task` | `src/runtime/host_work.rs`, `collab_results.rs` | S |
 | 4 | The turn-end rule: `reconcile_work`'s completed branch (with the sessions, and the reload wait), interrupted and deadline outcomes, `apply_reply` and the refusal path, details | `host_work_bridge.rs` (`:3671-3766`), `collab_bridge.rs`, `delegated/dispatch.rs` (`follow_receipt`), `delegated/details.rs` | L |
-| 5 | The `direct` route: `TaskRoute`, `Config::task_route`, the reserved id, `route_changed_as`, `host_routes`, the enqueue, condition 6, `atem runtime check` | `host_work.rs`, `host_work_bridge.rs`, `delegated/dispatch.rs`, `host_routes_tests.rs` | M |
+| 5 | The `direct` route: `TaskRoute`, `Config::task_route`, the reserved id, `route_changed_as`, `host_routes`, the enqueue, condition 6 | `host_work.rs`, `host_work_bridge.rs`, `delegated/dispatch.rs`, `host_routes_tests.rs` | M |
 | 6 | History marks: `ChatMessage.task`, `bytes`, `MessageBody.task`, `chat_outs`, re-marking after restore and reload, the feature | `src/chat/session.rs`, `src/chat/wire.rs`, `src/runtime/host_bridge.rs`, `broker.rs`, `session_protocol/revision.rs` | M |
 | 7 | Binary tests: a native's task over `direct` completes with its answer; interrupt fails it; a restart mid-turn | `tests/delegated_binary.rs`, `tests/support/delegated.rs` | M |
 | 8 | Documents | host-work-v1, agent-hosting, agent-chat-api, session-v1 r8 §B, AGENTS.md | M |

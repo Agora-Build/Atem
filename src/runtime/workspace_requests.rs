@@ -46,9 +46,7 @@
 //! [`MAX_BROWSE`] are cut). Every answer is built by the shared core's
 //! builders, and one a reader would refuse is never sent: `busy`, and why
 //! in `runtime.log`.
-use super::workspace_bridge::{
-    InScope, RECORDS_UNAVAILABLE, Spot, busy, forbidden,
-};
+use super::workspace_bridge::{InScope, RECORDS_UNAVAILABLE, Spot, busy, forbidden};
 use super::*;
 use crate::runtime::workspace_launch::{GitWork, Job, JobBudget, Polled, read_all};
 use crate::runtime::workspaces::browse::{Scan, scan};

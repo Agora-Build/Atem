@@ -23,9 +23,9 @@ fn problem(provider: &str, extra: &str) -> Option<String> {
     let (config, mut problems) = Config::read(&table, None);
     assert!(problems.len() <= 1, "{problems:?}");
     assert_eq!(config.profile("agent").is_none(), !problems.is_empty());
-    problems.pop().map(|problem| {
-        problem.replace("[[profiles]] entry 1 (`agent`) skipped", "profile `agent`")
-    })
+    problems
+        .pop()
+        .map(|problem| problem.replace("[[profiles]] entry 1 (`agent`) skipped", "profile `agent`"))
 }
 
 fn profile(provider: &str, extra: &str) -> Profile {

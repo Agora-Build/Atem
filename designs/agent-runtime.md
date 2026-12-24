@@ -12,15 +12,14 @@ it. The wire contract is [protocol/atem-session-v1.md](protocol/atem-session-v1.
 [shared-terminal.md](shared-terminal.md), [agent-chat-host.md](agent-chat-host.md)
 and [account-trust.md](account-trust.md).
 
-Optional hosting is described separately in [agent-hosting.md](agent-hosting.md).
-Atem v0.8.2 added `atem runtime start` (detached startup or reuse),
-`atem runtime check`, approved remote session creation and directed-work
-notifications; see [the host-work extension](protocol/atem-host-work-v1.md).
-Since v0.8.3 a launch profile or route without `principals` is open to the
-paired Astation only. Healthy hosting explicitly enabled in private
-`runtime.toml` keeps the same runtime online with zero sessions. Default
-on-demand lifetime below is unchanged. **Not implemented:** OS service
-installation and boot startup (planned).
+Hosting is described separately in [agent-hosting.md](agent-hosting.md):
+remote session creation from a profile and directed-work notifications; see
+[the host-work extension](protocol/atem-host-work-v1.md). A host with a
+pinned device list hosts, and keeps its runtime online with zero sessions;
+the private `runtime.toml` only says where agents may start (`folders`) and
+changes the built-in profiles. A route without `principals` is open to the
+paired Astation only. On a machine that isn't paired the on-demand lifetime
+below is unchanged.
 
 ## Product decisions
 
@@ -37,8 +36,8 @@ decided later: [account-trust.md](account-trust.md) and the contract's r9 append
   session keeps running and stays visible in Astation. The runtime starts on
   demand and exits when idle (no system service). Several sessions run at
   once, several of one provider included (at most 16). Launching is local
-  and needs no pairing; since v0.8.2 a remote client can also launch from a
-  profile the host approved in `runtime.toml` (opt-in).
+  and needs no pairing; a remote client the device list lets launch can
+  also launch from a profile of the host, in a folder `runtime.toml` lists.
 - **Workers own agents** and survive the broker, which adopts them only on a
   matching session id, process generation and OS start time. A worker or
   agent crash or a reboot shows `interrupted`/`recovery_required`: nothing is
@@ -114,7 +113,8 @@ differ:
 Deviations from the text below:
 
 - Lifetime: the runtime exits after 10 minutes with no live sessions, no
-  launch in progress and no non-passive client; there is no separate
+  launch in progress and no non-passive client, and never on a host with a
+  pinned device list (it hosts); there is no separate
   30-second rule for a runtime started only for an operation (the operation's
   CLI stays connected while it runs).
 - `atem pair` on an already paired profile only prints the status (Product
@@ -172,7 +172,7 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
 ### The runtime process
 
 - `atem runtime` (bare) is the runtime process, a subcommand of the same
-  binary (`atem runtime start|check|restart` are its client commands), started detached
+  binary (`atem runtime restart` is its client command), started detached
   by a client when no runtime answers (the `atem cred-agent` pattern: same
   binary, `setsid`, `chdir($HOME)`, output to `~/.config/atem/runtime.log`).
 - One per config directory: an exclusive `flock` on
@@ -265,9 +265,9 @@ runtime is kept, with a message saying why, when its `worker_protocol`
 differs from this build's (the message names the running sessions that block
 it), while an Astation operation runs, within 60 s of the last replacement
 (`runtime.replaced`), so two atem builds in use don't keep replacing each
-other, or while `runtime.toml` fails what `atem runtime check` checks, as the
-new build reads it (it would start without hosting). `atem runtime restart`
-does the same on request, without the 60 s guard.
+other. `runtime.toml` never keeps it: a mistake there costs the new runtime
+only the entry it is in. `atem runtime restart` does the same on request,
+without the 60 s guard.
 
 `atem agent tag` and `atem message …` are not such clients: agents run them
 inside the runtime, so they only connect to the one that is running

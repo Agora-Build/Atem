@@ -234,8 +234,7 @@ impl HostBridge {
     /// receipt-database fault, or a halted session journal alone (the
     /// device list usable). Nothing of its sender fences it.
     pub(super) fn delegated_launch_fenced(&self) -> bool {
-        !self.hosting_enabled()
-            || (self.host.journal_halted() && list_usable(&self.start_view()))
+        !self.hosting_enabled() || (self.host.journal_halted() && list_usable(&self.start_view()))
     }
 
     /// What this pass does with each queued delegated launch that isn't

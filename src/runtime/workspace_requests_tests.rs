@@ -171,7 +171,9 @@ fn wr_hash(i: usize) -> String {
 fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
+        ws_configure(
+            &mut rig,
+            "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
              refs = [\"main\", \"release/*\"]\n",
         );
         let phone = ws_phone();
@@ -592,7 +594,9 @@ fn wr_a_scoped_service_lists_and_browses_only_its_projects() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "[[repos]]\nrepo = \"example.com/a/in\"\nurl = \"file:///nowhere\"\n\
+        ws_configure(
+            &mut rig,
+            "[[repos]]\nrepo = \"example.com/a/in\"\nurl = \"file:///nowhere\"\n\
              [[repos]]\nrepo = \"example.com/a/out\"\nurl = \"file:///nowhere\"\n",
         );
         for name in ["proj-a", "proj-b"] {

@@ -117,8 +117,7 @@ pub fn runtime_env_from(
 fn start_runtime(log: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("could not find the atem executable")?;
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    let config =
-        super::host_work::Config::load(&crate::config::AtemConfig::config_dir()).config;
+    let config = super::host_work::Config::load(&crate::config::AtemConfig::config_dir()).config;
     let approved: Vec<&str> = config
         .profiles
         .iter()
