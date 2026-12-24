@@ -416,10 +416,11 @@ fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
 }
 
 /// Where custody doesn't run (no device list pinned), a store that exists
-/// and can't be opened with hosting off is no custody trouble: nothing said
-/// or held back, tried again at the next look.
+/// and can't be opened with hosting off is held back a minute as custody's
+/// is (never tried every pass: a locked store would stall each one), and
+/// opens at the first look after it.
 #[test]
-fn a_store_that_cant_open_without_custody_is_not_held_back() {
+fn a_store_that_cant_open_without_custody_is_retried_after_a_minute() {
     use std::os::unix::fs::PermissionsExt;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -433,11 +434,18 @@ fn a_store_that_cant_open_without_custody_is_not_held_back() {
         rig.bridge.work_config();
         assert!(!rig.bridge.hosting_enabled());
         assert!(rig.bridge.work.store.is_none());
-        assert!(rig.bridge.work.custody_store.is_none(), "not custody's");
+        let (_, retry) = rig.bridge.work.custody_store.clone().expect("held back");
+        assert!(retry > Instant::now() + Duration::from_secs(50));
+        // Readable again, but not looked at before the minute passed.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
-        assert!(rig.bridge.work.store.is_some(), "opened at the next look");
+        assert!(rig.bridge.work.store.is_none(), "held back");
+        rig.bridge.work.custody_store.as_mut().unwrap().1 = Instant::now();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_some(), "opened after the minute");
+        assert!(rig.bridge.work.custody_store.is_none());
     });
 }
 
