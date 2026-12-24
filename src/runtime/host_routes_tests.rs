@@ -96,7 +96,6 @@ fn route(id: &str, revision: u64, profile_id: &str, principals: &[&str]) -> Rout
         paths: vec![],
         launch: Default::default(),
         results: false,
-        auto_report: Default::default(),
     }
 }
 

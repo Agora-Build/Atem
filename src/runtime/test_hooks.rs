@@ -62,10 +62,6 @@
 //!   `<dir>/Library/Application Support/ClaudeCode/…`,
 //!   `agent_auth::managed_settings`), so no binary test reads the host's own
 //!   (designs/agent-auth.md §2).
-//! - `ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS=<ms>`, read once by the runtime:
-//!   how long a local task awaits its result before its status report, in
-//!   place of the built-in 30 minutes (`collab::result_timeout_ms`), so a
-//!   binary test sees a report.
 //! - `ATEM_TEST_CUSTODY_WAIT_MS=<ms>`, read once by `atem pair`'s CLI:
 //!   how long it waits for the runtime's first custody rotation after a
 //!   verification, in place of 60 s
@@ -630,15 +626,6 @@ mod imp {
         })
     }
 
-    pub fn collab_result_timeout_ms() -> Option<u64> {
-        static CELL: OnceLock<Option<u64>> = OnceLock::new();
-        *CELL.get_or_init(|| {
-            std::env::var("ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS")
-                .ok()
-                .and_then(|ms| ms.parse().ok())
-        })
-    }
-
     pub fn managed_settings_root() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_MANAGED_SETTINGS", &CELL)
@@ -1147,16 +1134,6 @@ pub fn results_held() -> bool {
 pub fn custody_wait() -> Option<std::time::Duration> {
     #[cfg(debug_assertions)]
     return imp::custody_wait_ms().map(std::time::Duration::from_millis);
-    #[cfg(not(debug_assertions))]
-    None
-}
-
-/// How long a local task awaits its result before its status report, in
-/// place of the built-in 30 minutes (`ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS`,
-/// read once by the runtime). Release builds: never.
-pub fn collab_result_timeout_ms() -> Option<u64> {
-    #[cfg(debug_assertions)]
-    return imp::collab_result_timeout_ms();
     #[cfg(not(debug_assertions))]
     None
 }

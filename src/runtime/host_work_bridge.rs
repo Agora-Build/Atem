@@ -5822,7 +5822,6 @@ principals = ["local"]
                 paths: vec![],
                 launch: Default::default(),
                 results: false,
-                auto_report: Default::default(),
             });
         let phone = Authority::resolve(
             &log.log,

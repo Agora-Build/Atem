@@ -197,14 +197,6 @@ pub enum RouteLaunch {
     OnMessage,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AutoReport {
-    #[default]
-    Status,
-    FinalMessage,
-}
-
 pub fn label_problem(label: &str) -> Option<String> {
     let Some(name) = ["project:", "tag:"]
         .iter()
@@ -295,7 +287,6 @@ pub struct Route {
     pub paths: Vec<String>,
     pub launch: RouteLaunch,
     pub results: bool,
-    pub auto_report: AutoReport,
 }
 
 impl Route {
@@ -644,7 +635,6 @@ fn read_route(
             "paths",
             "launch",
             "results",
-            "auto_report",
         ],
     )?;
     let mut principals = strings(entry, "principals")?.unwrap_or_default();
@@ -664,11 +654,6 @@ fn read_route(
             Some(_) => return Err("`launch` must be `off` or `on_message`".into()),
         },
         results: flag(entry, "results")?.unwrap_or_default(),
-        auto_report: match string(entry, "auto_report")?.as_deref() {
-            None | Some("status") => AutoReport::Status,
-            Some("final_message") => AutoReport::FinalMessage,
-            Some(_) => return Err("`auto_report` must be `status` or `final_message`".into()),
-        },
     };
     match route_rule(&route, profiles) {
         Some(problem) => Err(problem),
@@ -7384,12 +7369,11 @@ profile_id = "backend-codex"
         assert!(route.labels.is_empty());
         assert!(route.launch == RouteLaunch::Off);
         assert!(!route.results);
-        assert!(route.auto_report == AutoReport::Status);
         let config = clean(&format!(
-            "{PROFILE}results = true\nauto_report = \"final_message\"\nlabels = [\"tag:api\"]\n"
+            "{PROFILE}results = true\nlabels = [\"tag:api\"]\n"
         ));
         let route = &config.routes[0];
-        assert!(route.results && route.auto_report == AutoReport::FinalMessage);
+        assert!(route.results);
         assert_eq!(route.labels, ["tag:api"]);
     }
 

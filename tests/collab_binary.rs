@@ -30,9 +30,6 @@ struct Rig {
     runtime: Option<Child>,
     config: String,
     context_hook: bool,
-    /// `ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS` for the runtime (debug builds'
-    /// hook): how long a task awaits its result before its status report.
-    result_timeout_ms: Option<u64>,
     /// `ATEM_TEST_PTY_FAULTS` for the runtime (debug builds' hooks).
     faults: Option<PathBuf>,
     /// The pinned device list (none: `unstarted_as(false)`).
@@ -108,7 +105,6 @@ paths = ["{route}"]
             runtime: None,
             config,
             context_hook: false,
-            result_timeout_ms: None,
             faults: None,
             log,
         }
@@ -139,9 +135,6 @@ paths = ["{route}"]
         command.env_clear();
         if self.context_hook {
             command.env("ATEM_TEST_CONTEXT_DIR", context);
-        }
-        if let Some(ms) = self.result_timeout_ms {
-            command.env("ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS", ms.to_string());
         }
         if let Some(faults) = &self.faults {
             command.env("ATEM_TEST_PTY_FAULTS", faults);

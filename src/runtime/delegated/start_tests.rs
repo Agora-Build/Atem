@@ -1340,7 +1340,6 @@ fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
         paths: vec![],
         launch: Default::default(),
         results: false,
-        auto_report: Default::default(),
     };
     assert!(matches!(
         classify("host:host-b", &log.log, &super::super::NoFeeds),

@@ -30,16 +30,6 @@ pub const LIMITS: Limits = Limits {
     per_workflow: 8,
 };
 
-/// How long a sender's task waits for its result before its automatic
-/// status report (built in: no setting).
-pub const RESULT_TIMEOUT_MS: u64 = 30 * 60_000;
-
-/// [`RESULT_TIMEOUT_MS`]; debug builds: the test hook's value in its place
-/// (`ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS`), so a binary test sees a report.
-pub fn result_timeout_ms() -> u64 {
-    crate::runtime::test_hooks::collab_result_timeout_ms().unwrap_or(RESULT_TIMEOUT_MS)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendRequest {
     pub to: Vec<String>,
